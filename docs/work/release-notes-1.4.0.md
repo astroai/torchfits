@@ -132,6 +132,13 @@ without loading them, and compress images with fpack's controls.
   x = pipeline(batch.to("cuda", non_blocking=True))  # (B, C, H, W)
   ```
 
+- **Variable-length heaps past 2 GiB.** Table writers switch a
+  variable-length column to 64-bit `Q` heap descriptors when its heap passes
+  2^31 - 1 bytes: `table.write`, the streaming `table.writer()`,
+  `append_rows` / `insert_rows` / `update_rows` (which widen an existing `P`
+  table in place) and `insert_column` / `replace_column`. 1.3 stopped with a
+  CFITSIO overflow error. A `schema=` `1QJ` format asks for `Q` up front.
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,

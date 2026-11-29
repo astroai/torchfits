@@ -482,6 +482,13 @@ contention on hot image metadata.
 `fits_create_tbl`, `fits_write_col` (VLA, bit and converted columns),
 `fits_write_tblbytes` (fixed-width columns, row-packed in ~1 MiB chunks)
 
+Variable-length columns get 64-bit `Q` descriptors when the heap passes
+2^31 - 1 bytes: `write_table_hdu` knows the whole heap and picks `Q` up
+front; the row writers (stream batches, appends) widen an existing `P` table
+before the write that would overflow it, the way `fits_insert_col` makes
+room (`ffiblk` + `ffshft` of the heap, rows rewritten back to front with
+16-byte descriptors, `TFORMn` / `NAXIS1` updated, header re-parsed).
+
 ### Header I/O
 
 `fits_get_hdrspace`, `fits_read_keyn`, `fits_read_key`,

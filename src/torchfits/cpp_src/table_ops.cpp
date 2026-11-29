@@ -25,6 +25,15 @@
 
 namespace nb = nanobind;
 
+// CFITSIO internals (fitsio2.h, which has no C++ linkage guards) used to
+// rewrite a table's rows in place when its descriptors widen to 'Q'.
+extern "C" {
+int ffgbyt(fitsfile* fptr, LONGLONG nbytes, void* buffer, int* status);
+int ffpbyt(fitsfile* fptr, LONGLONG nbytes, void* buffer, int* status);
+int ffiblk(fitsfile* fptr, long nblock, int headdata, int* status);
+int ffshft(fitsfile* fptr, LONGLONG firstbyte, LONGLONG nbytes, LONGLONG nshift, int* status);
+}
+
 namespace {
 
 // Shared ndarray/string helpers live in internal_utils.h (single definition
@@ -218,6 +227,128 @@ long null_fill_elements(fitsfile* fptr, int colnum, int typecode, long repeat,
         }
     }
     return num_rows * (repeat > 0 ? repeat : 1);
+}
+
+// ---------------------------------------------------------------------------
+// 'P' -> 'Q' heap descriptors (FN-2)
+// ---------------------------------------------------------------------------
+//
+// A row writer (stream batches, append/insert/update rows) cannot know the
+// final heap size when the table is created, so the table starts with 32-bit
+// 'P' descriptors. Before a write would carry the heap past 2^31 - 1 bytes
+// (or store a row of more than 2^31 - 1 elements) in a 'P' column, every 'P'
+// column of the HDU is widened to 'Q' in place, the way CFITSIO's own
+// fits_insert_col makes room: blocks are inserted after the HDU if needed,
+// the heap is shifted down by the extra row bytes (offsets are relative to
+// the heap start, so they stay valid), and the rows are rewritten from the
+// last one back, each 8-byte (length, offset) pair widened to 16 bytes.
+// TFORMn and NAXIS1 change; THEAP moves with the heap when present.
+// Returns true when the HDU was rewritten.
+bool promote_vla_descriptors_to_q(fitsfile* fptr, int* status) {
+    if (*status > 0) return false;
+    // Sync NAXIS2/PCOUNT with rows and heap written on this handle so far:
+    // the re-parse at the end derives the layout from the cards.
+    fits_set_hdustruc(fptr, status);
+    if (*status > 0) return false;
+    FITSfile* f = fptr->Fptr;
+    if (f->hdutype != BINARY_TBL || f->tableptr == nullptr) return false;
+
+    struct Field {
+        LONGLONG offset;  // in the old row
+        LONGLONG width;   // old bytes
+        bool widen;       // a 'P' descriptor
+    };
+    std::vector<Field> fields;
+    std::vector<int> widened;
+    for (int c = 0; c < f->tfield; ++c) {
+        const tcolumn& tc = f->tableptr[c];
+        const bool widen =
+            tc.tdatatype < 0 && torchfits::table_pack::vla_descriptor(tc.tform) == 'P';
+        if (widen) widened.push_back(c + 1);
+        fields.push_back({tc.tbcol, 0, widen});
+    }
+    if (widened.empty()) return false;
+    const LONGLONG naxis1 = f->rowlength;
+    const LONGLONG naxis2 = f->numrows;
+    // Field widths from the byte offsets (row order is column order).
+    for (size_t i = 0; i < fields.size(); ++i) {
+        const LONGLONG end = i + 1 < fields.size() ? fields[i + 1].offset : naxis1;
+        fields[i].width = end - fields[i].offset;
+        if (fields[i].widen && fields[i].width != 8) {
+            *status = BAD_TFORM;
+            return false;
+        }
+    }
+    const LONGLONG extra = 8 * static_cast<LONGLONG>(widened.size());
+    const LONGLONG new_naxis1 = naxis1 + extra;
+    const LONGLONG nadd = extra * naxis2;
+
+    if (nadd > 0) {
+        // Room for the wider rows: same steps as fficls (editcol.c).
+        const LONGLONG datasize = f->heapstart + f->heapsize;
+        const LONGLONG freespace = ((datasize + 2879) / 2880) * 2880 - datasize;
+        if (freespace - nadd < 0) {
+            const long nblock = static_cast<long>((nadd - freespace + 2879) / 2880);
+            if (ffiblk(fptr, nblock, 1, status) > 0) return false;
+        }
+        if (f->heapsize > 0) {
+            if (ffshft(fptr, f->datastart + f->heapstart, f->heapsize, nadd, status) > 0) {
+                return false;
+            }
+        }
+        f->heapstart += nadd;
+        int tstatus = 0;
+        fits_modify_key_lng(fptr, "THEAP", f->heapstart, "&", &tstatus);
+
+        // Rewrite the rows, last chunk first: new row r starts at
+        // r * new_naxis1 >= r * naxis1, so a chunk never overwrites an old
+        // row that is still to be read.
+        constexpr LONGLONG kChunkBytes = 4LL << 20;
+        const LONGLONG chunk_rows = std::max<LONGLONG>(1, kChunkBytes / new_naxis1);
+        std::vector<uint8_t> in(static_cast<size_t>(std::min(chunk_rows, naxis2) * naxis1));
+        std::vector<uint8_t> out(static_cast<size_t>(std::min(chunk_rows, naxis2) * new_naxis1));
+        for (LONGLONG end_row = naxis2; end_row > 0 && *status <= 0;) {
+            const LONGLONG first = std::max<LONGLONG>(0, end_row - chunk_rows);
+            const LONGLONG n = end_row - first;
+            ffmbyt(fptr, f->datastart + first * naxis1, /*REPORT_EOF*/ 0, status);
+            ffgbyt(fptr, n * naxis1, in.data(), status);
+            if (*status > 0) break;
+            for (LONGLONG r = 0; r < n; ++r) {
+                const uint8_t* src = in.data() + r * naxis1;
+                uint8_t* dst = out.data() + r * new_naxis1;
+                for (const Field& fd : fields) {
+                    if (!fd.widen) {
+                        std::memcpy(dst, src + fd.offset, static_cast<size_t>(fd.width));
+                        dst += fd.width;
+                        continue;
+                    }
+                    for (int half = 0; half < 2; ++half) {
+                        // Big-endian 32-bit field -> big-endian 64-bit field.
+                        const uint8_t* p = src + fd.offset + 4 * half;
+                        std::memset(dst, 0, 4);
+                        std::memcpy(dst + 4, p, 4);
+                        dst += 8;
+                    }
+                }
+            }
+            ffmbyt(fptr, f->datastart + first * new_naxis1, /*IGNORE_EOF*/ 1, status);
+            ffpbyt(fptr, n * new_naxis1, out.data(), status);
+            end_row = first;
+        }
+    }
+
+    for (int colnum : widened) {
+        char keyname[FLEN_KEYWORD];
+        char value[FLEN_VALUE] = {0};
+        fits_make_keyn("TFORM", colnum, keyname, status);
+        fits_read_key(fptr, TSTRING, keyname, value, nullptr, status);
+        const std::string q = torchfits::table_pack::tform_with_q_descriptor(value);
+        fits_modify_key_str(fptr, keyname, q.c_str(), "&", status);
+    }
+    fits_modify_key_lng(fptr, "NAXIS1", new_naxis1, "&", status);
+    // Re-parse the header: column offsets, row length and heap start.
+    fits_set_hdustruc(fptr, status);
+    return *status <= 0;
 }
 
 }  // namespace
@@ -792,6 +923,44 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
     return plan;
 }
 
+// Before `plan` is committed: widen the HDU's 'P' descriptors to 'Q' when
+// its variable-length writes could carry the heap (or a row's element count)
+// past what a 'P' descriptor holds. Counts every row as appended to the heap
+// (CFITSIO may reuse a rewritten row's space, so this can widen early, never
+// late).
+void ensure_vla_descriptor_capacity(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
+                                    int* status) {
+    if (*status > 0 || fptr == nullptr || fptr->Fptr == nullptr) return;
+    FITSfile* f = fptr->Fptr;
+    if (f->hdutype != BINARY_TBL || f->tableptr == nullptr) return;
+    unsigned long long added = 0;
+    bool need_q = false;
+    bool writes_p = false;
+    for (const PlannedColumn& col : plan) {
+        if (col.is_string || col.is_null) continue;
+        for (const PlannedWrite& w : col.writes) {
+            if (w.colnum < 1 || w.colnum > f->tfield) continue;
+            const tcolumn& tc = f->tableptr[w.colnum - 1];
+            if (tc.tdatatype >= 0) break;  // not a variable-length column
+            const char desc = torchfits::table_pack::vla_descriptor(tc.tform);
+            const unsigned long long n = static_cast<unsigned long long>(
+                std::max<long>(0, w.nelements));
+            if (desc == 'P') {
+                writes_p = true;
+                if (n > torchfits::table_pack::kMaxPDescriptorValue) need_q = true;
+            }
+            added += torchfits::table_pack::vla_heap_bytes(
+                torchfits::table_pack::vla_element_code(tc.tform), n);
+        }
+    }
+    if (!writes_p) return;
+    const unsigned long long heap =
+        static_cast<unsigned long long>(std::max<LONGLONG>(0, f->heapsize)) + added;
+    if (need_q || heap > torchfits::table_pack::kMaxPDescriptorValue) {
+        promote_vla_descriptors_to_q(fptr, status);
+    }
+}
+
 // The plan as one row-packed write, when it is one: every column of a
 // binary table, each a single write of the same rows in its stored type
 // (no TSCAL/TZERO conversion unless `stored`), strings 'wA'. Returns false,
@@ -872,6 +1041,7 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
     // write_table_hdu's payload follows, since it writes before the scaling
     // cards exist).
     int commit_status = 0;
+    ensure_vla_descriptor_capacity(fptr, plan, &commit_status);
     const bool packed = commit_planned_rows_packed(fptr, plan, stored, &commit_status);
     for (const PlannedColumn& col : plan) {
         if (packed) break;
@@ -1376,6 +1546,8 @@ void TableStreamWriter::write_rows(nb::dict tensor_dict) {
         commit_planned_rows(fptr_, plan, "write", true);
     }
     num_rows_ += nrows;
+    // A batch that widened 'P' descriptors to 'Q' changed the row length.
+    row_bytes_ = static_cast<long>(fptr_->Fptr->rowlength);
 }
 
 void TableStreamWriter::write_raw_rows(const uint8_t* data, long nrows) {

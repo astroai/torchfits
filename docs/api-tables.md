@@ -444,6 +444,14 @@ numbers or booleans with no nulls (how the readers return a vector column)
 is written as a fixed-width vector column (`TFORM rX`); float nulls are
 written as NaN and string nulls as blanks.
 
+A list of 1-D arrays (or an Arrow list column) is written as a
+variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are
+32-bit `P` unless the heap would pass 2^31 - 1 bytes (or one cell 2^31 - 1
+elements): then every variable-length column of the table is written with
+64-bit `Q` descriptors (`1QX`). `schema={"V": {"format": "1QJ"}}` asks for
+`Q` up front; a `P` in `schema=` is widened when the heap needs it, and a
+`TFORMn` card in `header=` never relabels the descriptors.
+
 ---
 
 ## `table.writer()`
@@ -494,6 +502,12 @@ with torchfits.table.writer("out.fits", extname="CAT", checksum=True) as w:
 - **Empty streams.** A stream with no rows writes a zero-row table when a
   schema is known (a `RecordBatchReader`'s, or a zero-row batch); with no
   batches at all `close()` raises `ValueError` and nothing is written.
+- **Large heaps.** A variable-length column starts with 32-bit `P`
+  descriptors; the batch that would carry the heap past 2^31 - 1 bytes first
+  widens every `P` column of the table to `Q` in place (one pass over the
+  rows and the heap written so far), so a stream is not limited to a 2 GiB
+  heap. `append_rows`, `insert_rows` and `update_rows` widen an existing
+  table the same way.
 - Streams always create a new file (`overwrite=` as for `write()`); appending
   a table HDU to an existing file is not supported -- use
   `torchfits.insert_hdu` -- and `quantize=` is not available.
