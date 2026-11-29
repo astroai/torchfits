@@ -509,3 +509,15 @@ def test_text_cells_need_a_character_vla_format(tmp_path):
     )
     cells = torchfits.table.read_torch(str(tmp_path / "pa.fits"), hdu=1)["S"]
     assert [bytes(c.tolist()) for c in cells] == [b"ab", b"c"]
+
+
+def test_writer_attributes_survive_close(tmp_path):
+    """``num_rows`` still counts the published rows after ``close()`` (it
+    read 0), and ``hdu`` names the table's HDU."""
+    path = str(tmp_path / "n.fits")
+    with torchfits.table.writer(path) as w:
+        w.write({"A": np.arange(4)})
+        w.write({"A": np.arange(3)})
+        assert w.num_rows == 7
+    assert (w.closed, w.num_rows, w.hdu) == (True, 7, 1)
+    assert torchfits.read_nrows(path, w.hdu) == 7

@@ -215,6 +215,7 @@ class TableWriter:
         self._pending_empty: Optional[dict[str, Any]] = None
         self._append_hdu = append
         self._hdu = 1
+        self._rows_published = 0
         self._target: Any = None
         if append:
             # The new HDU is built in a scratch file next to the target; the
@@ -233,8 +234,10 @@ class TableWriter:
 
     @property
     def num_rows(self) -> int:
-        """Rows written so far."""
-        return int(self._native.num_rows) if self._native is not None else 0
+        """Rows written so far (after :meth:`close`, the published table's)."""
+        if self._native is not None:
+            return int(self._native.num_rows)
+        return self._rows_published
 
     @property
     def closed(self) -> bool:
@@ -291,6 +294,7 @@ class TableWriter:
         except BaseException:
             self.abort()
             raise
+        self._rows_published = int(self._native.num_rows)
         self._closed = True
         self._native = None
         if self._append_hdu:

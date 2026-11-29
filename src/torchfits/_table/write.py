@@ -477,6 +477,12 @@ class _CompressingTableWriter:
     def closed(self) -> bool:
         return bool(self._inner.closed)
 
+    @property
+    def hdu(self) -> int:
+        """Index of the table HDU in the published file (compression keeps
+        the HDU layout, and ``append=`` is refused with ``compress=``)."""
+        return int(self._inner.hdu)
+
     def write(self, batch: Any) -> None:
         self._inner.write(batch)
 

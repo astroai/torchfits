@@ -440,6 +440,9 @@ def test_streaming_writer_compresses(tmp_path):
         assert w.num_rows == 35
     assert torchfits.read_header(path, 1)["ZTABLE"] is True
     assert torchfits.table.read(path, "S").column("x").to_pylist() == list(range(35))
+    # The documented TableWriter attributes, compressed or not.
+    assert (w.path, w.num_rows, w.hdu, w.closed) == (path, 35, 1, True)
+    assert torchfits.read_header(path, w.hdu)["ZTABLE"] is True
     leftovers = [f for f in os.listdir(tmp_path) if f.startswith(".torchfits")]
     assert leftovers == []
     w = torchfits.table.writer(str(tmp_path / "a.fits"), compress=True)
