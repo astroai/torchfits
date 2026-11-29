@@ -6,17 +6,12 @@ from typing import Any, cast
 import torch
 
 from .base import FITSTransform, _to_input_dtype
-from .helpers import (
-    _ThreadedAttr,
-    _amin,
-    _amax,
-)
+from .helpers import _amin_amax, _ThreadedAttr
 from .state import (
     SCALABLE,
     DataState,
     as_state,
     check_state,
-    is_payload,
     set_state,
     stamp_state,
 )
@@ -194,8 +189,8 @@ class FITSHeaderScale(FITSTransform):
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         identity = self.bscale == 1.0 and self.bzero == 0.0
-        if identity or not is_payload(x):
-            # The payload path below validates the state once, in view().
+        if identity:
+            # The view() path below validates the state once itself.
             check_state(x, self.expects, type(self).__name__, state=self.state)
         # Stamp here, not only in FITSTransform.__call__: this class exists to
         # catch a payload that was scaled twice, and forward() is a public
@@ -205,37 +200,33 @@ class FITSHeaderScale(FITSTransform):
         # with no error -- the exact silent double-scaling this class guards.
         if identity:
             return stamp_state(x, self.produces)
-        if is_payload(x):
-            view = self.view(x, mask=mask, state=self.state)
-            return stamp_state(
-                view.replace(
-                    _linear_apply(view.flux, self.bscale, self.bzero),
-                    ivar=self.scale_ivar(view.ivar, self.bscale),
-                ),
-                self.produces,
-            )
-        # Functional ops: out-of-place arithmetic only.
-        return stamp_state(_linear_apply(x, self.bscale, self.bzero), self.produces)
+        # Bare tensors take the same path: a mask (or a non-finite value)
+        # means no data whatever the container.
+        view = self.view(x, mask=mask, state=self.state)
+        return stamp_state(
+            view.replace(
+                _linear_apply(view.flux, self.bscale, self.bzero),
+                ivar=self.scale_ivar(view.ivar, self.bscale),
+            ),
+            self.produces,
+        )
 
     def inverse(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         # No state= prior here: the prior describes forward() inputs, while an
         # inverse() input carries whatever forward() produced. Injecting the
         # forward prior would reject the transform's own output.
         identity = self.bscale == 1.0 and self.bzero == 0.0
-        if identity or not is_payload(x):
-            check_state(x, self.inverse_expects(), type(self).__name__)
         if identity:
+            check_state(x, self.inverse_expects(), type(self).__name__)
             return stamp_state(x, DataState.STORED)
-        if is_payload(x):
-            view = self.view(x, mask=mask, expects=self.inverse_expects())
-            return stamp_state(
-                view.replace(
-                    _linear_remove(view.flux, self.bscale, self.bzero),
-                    ivar=self.scale_ivar(view.ivar, 1.0 / self.bscale),
-                ),
-                DataState.STORED,
-            )
-        return _linear_remove(x, self.bscale, self.bzero)
+        view = self.view(x, mask=mask, expects=self.inverse_expects())
+        return stamp_state(
+            view.replace(
+                _linear_remove(view.flux, self.bscale, self.bzero),
+                ivar=self.scale_ivar(view.ivar, 1.0 / self.bscale),
+            ),
+            DataState.STORED,
+        )
 
     def __repr__(self) -> str:
         state = self.state.value if self.state is not None else None
@@ -564,18 +555,20 @@ class FITSHeaderNormalize(FITSTransform):
                 self.produces,
             )
         if self.scale_floats:
-            vmin = _amin(flux, tuple(range(flux.ndim)), mask=view.effective_mask(mask))
-            vmax = _amax(flux, tuple(range(flux.ndim)), mask=view.effective_mask(mask))
-            finite = bool(torch.isfinite(vmin) and torch.isfinite(vmax))
-            if not finite:
-                return stamp_state(
-                    view.replace(torch.full_like(flux, float("nan"))), self.produces
-                )
-            self._fit_range = (float(vmin.item()), float(vmax.item()))
-            if vmax == vmin:
-                return stamp_state(view.replace(torch.zeros_like(flux)), self.produces)
-            span = vmax - vmin
-            out = (flux - vmin) / span
+            # Tensor limits (no read-back to the host): a frame with no
+            # valid pixel comes back all-NaN, a constant one as zeros.
+            vmin, vmax = _amin_amax(
+                flux, tuple(range(flux.ndim)), mask=view.effective_mask(mask)
+            )
+            self._fit_range = (vmin, vmax)
+            finite = torch.isfinite(vmin) & torch.isfinite(vmax)
+            constant = vmax == vmin
+            usable = finite & ~constant
+            span = torch.where(usable, vmax - vmin, torch.ones_like(vmin))
+            low = torch.where(usable, vmin, torch.zeros_like(vmin))
+            out = (flux - low) / span
+            out = torch.where(constant, torch.zeros_like(out), out)
+            out = torch.where(finite, out, torch.full_like(out, float("nan")))
             return stamp_state(
                 view.replace(out, ivar=self.divide_ivar(view.ivar, span)),
                 self.produces,

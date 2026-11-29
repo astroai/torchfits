@@ -2370,6 +2370,30 @@ def test_rgb_accepts_a_batch_and_scales_each_image_alone() -> None:
     torch.testing.assert_close(rgb(*cubes.unbind(1)), batched, rtol=1e-6, atol=1e-6)
 
 
+def test_fits_header_scale_blanks_masked_pixels_of_a_bare_tensor() -> None:
+    # A mask means no data for a bare tensor exactly as for a payload: the
+    # bare-tensor path used to ignore it and scale the masked pixel.
+    x = torch.tensor([1.0, 2.0, float("inf")])
+    mask = torch.tensor([True, False, True])
+    out = FITSHeaderScale(bscale=2.0, bzero=1.0)(x, mask=mask)
+    assert out[0] == 3.0 and out[1:].isnan().all()
+    back = FITSHeaderScale(bscale=2.0, bzero=1.0).inverse(out, mask=mask)
+    assert back[0] == 1.0 and back[1:].isnan().all()
+
+
+def test_fits_header_normalize_scale_floats_keeps_limits_as_tensors() -> None:
+    # No host read-back: the fitted range stays on the device, per call.
+    t = FITSHeaderNormalize({"BITPIX": -32}, scale_floats=True)
+    x = torch.tensor([[2.0, 4.0], [6.0, float("nan")]])
+    out = t(x)
+    assert torch.allclose(out[~out.isnan()], torch.tensor([0.0, 0.5, 1.0]))
+    lo, hi = t._fit_range
+    assert torch.is_tensor(lo) and float(lo) == 2.0 and float(hi) == 6.0
+    assert torch.allclose(t.inverse(out)[:1], x[:1])
+    assert t(torch.full((2, 2), 3.0)).eq(0).all()  # constant frame -> zeros
+    assert t(torch.full((2, 2), float("nan"))).isnan().all()
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "make",
