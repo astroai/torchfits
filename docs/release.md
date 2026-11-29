@@ -9,6 +9,15 @@ CFITSIO: a new upstream release re-vendored with the local patches re-checked,
 or a security backport. No new features, public API or unrelated behaviour
 changes go into a patch release; they wait for the next minor release.
 
+**1.4.x.** After 1.4.0, every 1.4.x release is a patch release under this
+rule: bug fixes (each with a regression test) and CFITSIO updates (a new
+upstream release re-vendored with `extern/patches/` re-checked, each local
+patch dropped once upstream carries it). No dependency floor is raised
+unless a fix or a CFITSIO update needs it. The changelog section of every
+1.4.x release lists its fixes and names the bundled CFITSIO version and
+local patch count (`extern/VERSIONS.txt`, `extern/patches/`). New features
+wait for 1.5.
+
 ## 0. Supported PyTorch range
 
 The native extension links no libtorch (results reach PyTorch as DLPack

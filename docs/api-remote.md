@@ -354,8 +354,24 @@ The byte-range requests of partial reads (`torchfits.read(url)`,
 policy: a dropped connection, a truncated or stalled body, `429` and `5xx`
 are retried (an interrupted streamed body continues with ranged requests
 from where it stopped), and what remains raises
-`torchfits._sources.base.TransientFetchError` (an `OSError`),
+`TransientFetchError` (an `OSError`; see [Errors of remote reads](#errors-of-remote-reads)),
 `FileNotFoundError` or `PermissionError` naming the redacted URL.
+
+### Errors of remote reads
+
+Every error names the redacted URL. Only the three cache errors are
+importable (`torchfits.cache`); catch the others by the built-in type in the
+last column.
+
+| Exception | Raised when | Also a |
+|---|---|---|
+| `torchfits.cache.OfflineError` | `TORCHFITS_OFFLINE=1` and the source is not in the cache | `OSError` |
+| `torchfits.cache.CacheFullError` | the cache disk is still full after evicting every unpinned entry | `OSError` |
+| `torchfits.cache.IntegrityError` | a fetched file's `DATASUM` or size does not match (`TORCHFITS_CACHE_VERIFY=0` skips the checksum) | `OSError` |
+| `TransientFetchError` | a dropped connection, stalled or truncated body, `429` or `5xx` that is still failing after `TORCHFITS_FETCH_RETRIES` retries | `OSError` |
+| `SourceAuthError` | the source refused the credentials (`401` / `403`, expired tokens) | `PermissionError` |
+| `HttpBlockedError` | the SSRF guard refused a host or a redirect target (a private or loopback address without `TORCHFITS_ALLOW_PRIVATE_HOSTS=1`) | `OSError` |
+| `TimeoutError` | a cache lock was not acquired within `TORCHFITS_LOCK_TIMEOUT` seconds (default 3600); the message names the lock file | `OSError` |
 
 On a filesystem that refuses `flock` (Lustre mounted with `noflock`, NFSv3
 without `lockd`, some FUSE mounts) torchfits logs one warning per directory

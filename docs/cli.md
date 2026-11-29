@@ -156,6 +156,8 @@ find . -name "*.fits" | torchfits info --stdin -f jsonl
 ### `header`
 
 Dumps header cards from one or more HDUs in standard FITS card format, with support for keyword filtering and multi-file summary catalogs.
+`-k` / `--keyword` (repeatable, wildcards allowed) keeps only the matching
+cards and is required by `--keyword-table`.
 
 ```bash
 # Print all headers in all HDUs
@@ -716,6 +718,8 @@ transforms whose output stays in the input unit — `BackgroundSubtract`,
 ### `setkey`
 
 Inserts, updates, renames, or deletes header keywords in place via CFITSIO card updates. Preserves tile compression on compressed files.
+Set a keyword with `-k` / `--key KEY` and `--value VALUE`, rename it with
+`--rename OLD=NEW`, delete it with `--delete KEY`.
 
 Structural keywords describe the data layout and cannot be set, renamed, or
 deleted: `SIMPLE`, `XTENSION`, `BITPIX`, `NAXIS`, `NAXISn`, `PCOUNT`, `GCOUNT`,
@@ -819,10 +823,10 @@ act on every managed tier (`--tier local` or `--tier shared` picks one).
 |---|---|
 | `ls [PATTERN...] [--layout L] [--json]` | List entries: tier, layout (`raw`, `fits`, `blocks`), size, last use, pin flag, source URI |
 | `du [--json]` | Bytes, entries, pinned bytes, decoded-entry bytes and budget per tier, and which node-local tier was detected |
-| `stage SOURCE... [--to DIR] [-j N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT]` | Fetch URLs and copy filesystem paths in parallel; prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
+| `stage SOURCE... [--to DIR] [-j/--workers N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT] [-q/--quiet]` | Fetch URLs and copy filesystem paths in parallel (`-j`: transfers at a time, default 32; `-q`: no progress); prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
 | `derive LAYOUT [PATTERN...] [--pin]` | Derive the [decoded layout](api-remote.md#decoded-cache-layouts) `fits` or `blocks` from each cached raw entry; prints `SOURCE<TAB>DECODED-PATH`; current entries are reused; exit code 4 when any fails |
 | `verify [PATTERN...] [--layout L] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM` (`blocks` entries: every block's CRC-32); exit code 4 when any fails |
-| `prune [PATTERN...] [--layout L] [--max-bytes SIZE] [--older-than AGE] [--all] [-n]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. `--layout` alone removes every unpinned entry of that layout (`raw` drops downloads whose decoded entries stay usable). Stale partial transfers and orphan sidecars are always cleaned |
+| `prune [PATTERN...] [--layout L] [--max-bytes SIZE] [--older-than AGE] [--all] [-n/--dry-run]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. `--layout` alone removes every unpinned entry of that layout (`raw` drops downloads whose decoded entries stay usable). Stale partial transfers and orphan sidecars are always cleaned |
 | `pin PATTERN...` / `unpin PATTERN...` | Protect entries from eviction (or release them) |
 
 ```bash

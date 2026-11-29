@@ -62,6 +62,8 @@ working:
 | `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError` |
 | `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
 | `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError` |
+| `QuantizeError` | `quantize=` on a table write names no floating-point column, or a streamed column's first batch has no finite value (see [`table.write()`](api-tables.md#tablewrite)); not exported, catch `ValueError` | `ValueError` |
+| `torchfits.cache.OfflineError`, `CacheFullError`, `IntegrityError` and the transfer errors | remote sources and the cache; see [Errors of remote reads](api-remote.md#errors-of-remote-reads) | `OSError` |
 
 ```python
 import torchfits

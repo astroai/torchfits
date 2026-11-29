@@ -444,3 +444,92 @@ def test_p_descriptor_heap_between_2_and_4_gib(tmp_path):
         got = T.read_torch(str(path), hdu=1, mmap=mmap)["A"]
         assert [row.tolist() for row in got] == expected
     assert T.read(str(path), hdu=1).column("A").to_pylist() == expected
+
+
+# --- out-of-core writers and remote reads (FN-1, FN-3, RC-5) ------------------
+
+
+def test_image_writer_past_4_gib_in_bands(tmp_path):
+    """`image.writer()` streams a 4.3 GB float32 mosaic in 512-row bands, then
+    a cutout at the last pixel reads back the last band's value."""
+    import torch
+
+    if _free_bytes(tmp_path) < 6 * 2**30:
+        pytest.skip("needs ~6 GB free disk")
+    rows, cols, band = 33_000, 32_768, 512
+    path = str(tmp_path / "mosaic.fits")
+    with torchfits.image.writer(path, (rows, cols), torch.float32) as writer:
+        for y in range(0, rows, band):
+            writer.write(torch.full((min(band, rows - y), cols), float(y // band)))
+    assert os.path.getsize(path) > 4 * 2**30
+    stamp = torchfits.read_subset(path, 0, cols - 4, rows - 4, cols, rows)
+    assert stamp.eq(float((rows - 1) // band)).all()
+
+
+def test_compressed_image_writer_past_2_32_pixels(tmp_path):
+    """The tile-compressed writer takes the same 1.08e9-pixel mosaic."""
+    import torch
+
+    rows, cols, band = 33_000, 32_768, 512
+    path = str(tmp_path / "mosaic.fits.fz")
+    with torchfits.image.writer(
+        path, (rows, cols), torch.float32, compress="RICE_1"
+    ) as writer:
+        for y in range(0, rows, band):
+            writer.write(torch.full((min(band, rows - y), cols), float(y // band)))
+    stamp = torchfits.read_subset(path, 1, cols - 4, rows - 4, cols, rows)
+    assert stamp.eq(float((rows - 1) // band)).all()
+
+
+def test_ztable_stream_past_2_31_rows(tmp_path):
+    """A tile-compressed table (`ZTABLE`) written as a stream past 2^31 rows:
+    reads of rows past 2^31 decode only their tiles, and a filtered scan
+    walks every tile."""
+    n = 2**31 + 5
+    path = str(tmp_path / "ztable.fits")
+    batch = 1 << 24
+    with T.writer(path, overwrite=True, compress=True) as writer:
+        done = 0
+        while done < n:
+            k = min(batch, n - done)
+            values = np.zeros(k, dtype=np.uint8)
+            if done <= 2**31 < done + k:
+                values[2**31 - done] = 3
+            if done + k == n:
+                values[-1] = 4
+            writer.write({"X": values})
+            done += k
+    assert torchfits.read_nrows(path, 1) == n
+    assert T.read(path, 1, rows=[2**31, n - 1]).column("X").to_pylist() == [3, 4]
+    assert sum(b.num_rows for b in T.scan(path, 1, where="X > 2")) == 2
+
+
+def test_remote_cutout_of_a_4_gib_image_fetches_only_its_rows(tmp_path, monkeypatch):
+    """A 64 x 64 cutout at the far corner of a 4.46 GB image over HTTP fetches
+    the header and those 64 row segments (about 74 kB), not the file."""
+    sys.path.insert(0, os.path.dirname(__file__))
+    import _range_http_server as range_server
+    from torchfits import http_util
+    from torchfits._io_engine import range_fetch
+
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "rcache"))
+    monkeypatch.delenv("TORCHFITS_HTTP_PARTIAL", raising=False)
+    www = tmp_path / "www"
+    www.mkdir()
+    ny, nx = 47_000, 47_500
+    header, nbytes = _image(16, (nx, ny), primary=True)
+    marker = np.array([1234], dtype=">i2").tobytes()
+    _build_sparse(www / "big.fits", [(header, nbytes, {nbytes - 2: marker})])
+    proc, port, log = range_server.start(www, tmp_path)
+    range_fetch.close_connection_pools()
+    try:
+        url = f"http://127.0.0.1:{port}/big.fits"
+        stamp = torchfits.read_subset(url, 0, nx - 64, ny - 64, nx, ny)
+        assert stamp.shape == (64, 64) and stamp[-1, -1].item() == 1234
+        fetched = sum(hit[2] for hit in range_server.read_log(log))
+        assert fetched < 1 << 20, f"fetched {fetched} bytes of a 4.46 GB file"
+    finally:
+        range_fetch.close_connection_pools()
+        proc.kill()
+        proc.wait()

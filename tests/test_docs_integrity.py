@@ -1768,3 +1768,310 @@ def test_api_transforms_import_list_covers_all_exports() -> None:
     block = block[: block.index(")")]
     listed = set(re.findall(r"\b(\w+),", block))
     assert listed == set(torchfits.transforms.__all__)
+
+
+# -- DO-1: reference completeness -------------------------------------------
+#
+# The checks above prove that what the docs *name* exists. These prove the
+# reverse for the parts of the surface a user meets without reading code:
+# every CLI flag, exit code, environment variable, exception and return type
+# the package has is written down.
+
+
+def _cli_sections() -> tuple[str, dict[str, str]]:
+    """(global-options block, {subcommand: its `### `cmd`` section})."""
+    text = (ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
+    global_block = text.split("## Global Options", 1)[1].split("\n## ", 1)[0]
+    sections: dict[str, str] = {}
+    for match in re.finditer(r"^### `([a-z][a-z0-9-]*)`\s*$", text, re.M):
+        body = text[match.end() :]
+        nxt = re.search(r"^#{2,3} ", body, re.M)
+        sections[match.group(1)] = body[: nxt.start()] if nxt else body
+    return global_block, sections
+
+
+def test_every_cli_option_is_documented() -> None:
+    """Every spelling of every option of every subcommand appears in cli.md.
+
+    An option counts as documented when its exact spelling (`-k` and
+    `--keyword` separately) appears in the subcommand's own section -- table,
+    prose or example -- or in the shared "Global Options & Flags" table. Nested
+    actions (`cache stage`, `cache prune`, ...) are looked up in their parent
+    command's section.
+    """
+    import argparse
+
+    from torchfits.cli.main import build_parser
+
+    global_block, sections = _cli_sections()
+    parser = build_parser()
+    top_level = [
+        opt
+        for action in parser._actions
+        for opt in action.option_strings
+        if opt not in ("-h", "--help")
+    ]
+    text = (ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
+    missing = [
+        f"torchfits {opt}"
+        for opt in top_level
+        if not re.search(rf"(?<![\w-]){re.escape(opt)}(?![\w-])", text)
+    ]
+
+    def walk(label: str, sub: argparse.ArgumentParser, section: str) -> int:
+        seen = 0
+        for action in sub._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for name, nested in action.choices.items():
+                    seen += walk(f"{label} {name}", nested, section)
+                continue
+            for opt in action.option_strings:
+                if opt in ("-h", "--help"):
+                    continue
+                seen += 1
+                pattern = rf"(?<![\w-]){re.escape(opt)}(?![\w-])"
+                if not re.search(pattern, section) and not re.search(
+                    pattern, global_block
+                ):
+                    missing.append(f"torchfits {label} {opt}")
+        return seen
+
+    checked = 0
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                assert name in sections, f"cli.md has no `### `{name}`` section"
+                checked += walk(name, sub, sections[name])
+    assert checked > 100, f"only {checked} options found; the parser walk is broken"
+    assert not missing, (
+        "CLI options missing from docs/cli.md (document each spelling in the "
+        "subcommand's section):\n" + "\n".join(sorted(missing))
+    )
+
+
+def test_cli_exit_code_table_matches_source() -> None:
+    """The Exit Codes table lists exactly the codes `cli/common.py` defines."""
+    import torchfits.cli.common as common
+
+    defined = {
+        value
+        for name, value in vars(common).items()
+        if name.startswith("EXIT_") and isinstance(value, int)
+    }
+    text = (ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
+    block = text.split("## Exit Codes", 1)[1].split("\n## ", 1)[0]
+    documented = {int(code) for code in re.findall(r"^\| `(\d+)` \|", block, re.M)}
+    assert documented == defined, (
+        f"docs/cli.md exit codes {sorted(documented)} != source {sorted(defined)}"
+    )
+
+
+def test_every_torchfits_env_literal_is_documented() -> None:
+    """Any `"TORCHFITS_*"` string in src/torchfits is an env var docs must list.
+
+    `test_architecture_md_env_tables_cover_every_source_getenv` only sees
+    `os.environ.get` / `getenv` calls; a variable read through a helper
+    (`_env_float("TORCHFITS_LOCK_TIMEOUT")`) or set by `set_cache_policy`
+    slipped past it. Quoted names are what the code reads or writes.
+    """
+    arch = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    documented = set(re.findall(r"\|\s*`(TORCHFITS_[A-Z0-9_]+)`\s*\|", arch))
+    found: set[str] = set()
+    for path in (ROOT / "src" / "torchfits").rglob("*"):
+        if (
+            path.suffix not in {".py", ".h", ".hpp", ".cpp", ".cc"}
+            or not path.is_file()
+        ):
+            continue
+        found.update(
+            re.findall(
+                r"[\"'](TORCHFITS_[A-Z0-9_]+)[\"']",
+                path.read_text(encoding="utf-8", errors="ignore"),
+            )
+        )
+    found.discard("TORCHFITS_TORCH_ABI")  # compile-time CMake macro
+    assert len(found) > 20, "env scan found almost nothing; the regex is broken"
+    missing = sorted(found - documented)
+    assert not missing, (
+        f"docs/architecture.md env tables are missing variables used in src/: {missing}"
+    )
+
+
+# Exceptions a user can receive that are not exported. Each still needs an
+# errors-table row naming the built-in type to catch it by.
+_RAISED_NOT_EXPORTED = {
+    "QuantizeError": "torchfits._io_engine._write_helpers",
+    "TransientFetchError": "torchfits._sources.base",
+    "SourceAuthError": "torchfits._sources.base",
+    "HttpBlockedError": "torchfits.http_util",
+}
+# Exception classes that never reach a caller, with the reason.
+_INTERNAL_EXCEPTIONS = {
+    "FITSFileNotFoundError": "documented as FileNotFoundError (its public face)",
+    "FITSPermissionError": "documented as PermissionError (its public face)",
+    "FitsStructureError": "caught by verify / partial reads / HDU lookup",
+    "NotFitsBytes": "caught by the format check",
+    "RangeSourceChanged": "caught: the partial read restarts or falls back",
+    "PartialUnsupported": "caught: the read falls back to a whole download",
+    "HttpRangeNotSatisfied": "caught by the range fetcher",
+    "PrefetchCancelled": "internal to the dataset prefetcher",
+    "UInt64WriteError": "no longer raised; kept for compatibility",
+    "DataStateError": "exported from torchfits.transforms (checked as public)",
+    "CliError": "CLI internal: mapped to an exit code",
+    "UsageError": "CLI internal: exit code 2",
+    "IoError": "CLI internal: exit code 3",
+}
+
+
+def _error_rows() -> list[str]:
+    text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "docs").glob("api*.md"))
+    )
+    return [line for line in text.splitlines() if line.startswith("| `")]
+
+
+def _check_exception_row(name: str, cls: type, rows: list[str]) -> str | None:
+    """A row whose first cell names the class must name its direct bases."""
+    candidates = [
+        row
+        for row in rows
+        if re.search(rf"`(?:[\w.]+\.)?{re.escape(name)}`", row.split(" | ", 1)[0])
+    ]
+    if not candidates:
+        return f"{name}: no errors-table row in docs/api*.md"
+    bases = [base.__name__ for base in cls.__bases__ if base is not Exception]
+    for row in candidates:
+        if all(f"`{base}`" in row for base in bases):
+            return None
+    return f"{name}: its row does not name its base classes {bases}"
+
+
+def test_every_public_exception_has_an_errors_row() -> None:
+    """Exported and user-visible exceptions each have a table row with bases.
+
+    A row names the exception in its first cell, says when it is raised, and
+    names every direct base class, which is what an `except` clause written
+    against an older release catches. Any new exception class under
+    src/torchfits must be documented this way or listed as internal above.
+    """
+    import ast
+    import importlib
+    import inspect
+
+    import torchfits
+
+    rows = _error_rows()
+    offenders: list[str] = []
+    public: set[str] = set()
+    modules = [torchfits] + [
+        importlib.import_module(name) for name in torchfits._NAMESPACES.values()
+    ]
+    for module in modules:
+        for name in module.__all__:
+            obj = getattr(module, name)
+            if inspect.isclass(obj) and issubclass(obj, BaseException):
+                public.add(name)
+                problem = _check_exception_row(name, obj, rows)
+                if problem:
+                    offenders.append(f"{module.__name__}.{problem}")
+    for name, module_name in _RAISED_NOT_EXPORTED.items():
+        obj = getattr(importlib.import_module(module_name), name)
+        problem = _check_exception_row(name, obj, rows)
+        if problem:
+            offenders.append(problem)
+
+    known = public | set(_RAISED_NOT_EXPORTED) | set(_INTERNAL_EXCEPTIONS)
+    for path in (ROOT / "src" / "torchfits").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
+                continue
+            base_names = {
+                b.id if isinstance(b, ast.Name) else getattr(b, "attr", "")
+                for b in node.bases
+            }
+            if any(n.endswith(("Error", "Exception")) for n in base_names) or any(
+                n in base_names for n in ("Exception", "KeyError", "ValueError")
+            ):
+                if node.name not in known:
+                    offenders.append(
+                        f"{path.relative_to(ROOT)}: exception {node.name} is "
+                        "neither documented nor listed as internal in this test"
+                    )
+    assert len(public) >= 10, f"only {len(public)} public exceptions found"
+    assert not offenders, "\n".join(offenders)
+
+
+_TYPING_WORDS = {"typing", "Any", "Optional", "Union"}
+
+
+def test_return_types_table_matches_annotations() -> None:
+    """docs/api.md "Return types" lists every public function once, and its
+    return cell names every type in the function's live return annotation.
+
+    Where the annotation is `Any`, the cell must still say what comes back.
+    """
+    import importlib
+    import inspect
+
+    import torchfits
+
+    text = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
+    block = text.split("## Return types", 1)[1].split("\n## ", 1)[0]
+    rows: dict[str, list[str]] = {}
+    for first, cell in re.findall(r"^\| `([\w.]+)\(\)` \| (.+) \|$", block, re.M):
+        rows.setdefault(first, []).append(cell)
+
+    offenders: list[str] = []
+    seen: set[str] = set()
+    checked = 0
+    modules = [torchfits] + [
+        importlib.import_module(name) for name in torchfits._NAMESPACES.values()
+    ]
+    for module in modules:
+        prefix = (
+            "torchfits" if module is torchfits else module.__name__.split(".", 1)[1]
+        )
+        for name in module.__all__:
+            obj = getattr(module, name)
+            if (
+                inspect.isclass(obj)
+                or inspect.ismodule(obj)
+                or not callable(obj)
+                or type(obj).__name__ == "GenericAlias"
+            ):
+                continue
+            key = f"{prefix}.{name}"
+            seen.add(key)
+            cells = rows.get(key, [])
+            if len(cells) != 1:
+                offenders.append(f"{key}(): {len(cells)} rows (want exactly 1)")
+                continue
+            checked += 1
+            annotation = inspect.signature(obj).return_annotation
+            if annotation is inspect.Signature.empty:
+                offenders.append(f"{key}(): no return annotation in the source")
+                continue
+            rendered = (
+                annotation
+                if isinstance(annotation, str)
+                else inspect.formatannotation(annotation)
+            )
+            names = {
+                part.rsplit(".", 1)[-1]
+                for part in re.findall(r"[A-Za-z_][\w.]*", rendered)
+            } - _TYPING_WORDS
+            cell = cells[0]
+            for type_name in sorted(names):
+                if not re.search(rf"\b{re.escape(type_name)}\b", cell):
+                    offenders.append(
+                        f"{key}(): annotation {rendered!r} names {type_name}, "
+                        f"the docs say {cell!r}"
+                    )
+            if not names and len(re.sub(r"`?Any`?:?", "", cell).strip()) < 3:
+                offenders.append(f"{key}(): returns Any; say what comes back")
+    stale = sorted(set(rows) - seen)
+    offenders.extend(f"{key}(): row for a function that is not public" for key in stale)
+    assert checked > 80, f"only {checked} public functions checked"
+    assert not offenders, "\n".join(offenders)

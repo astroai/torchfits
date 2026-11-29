@@ -157,7 +157,7 @@ jobs:
           pip install numpy pytest nanobind scikit-build-core psutil pyarrow
           pip install -e . --no-build-isolation
       - name: Docs integrity
-        run: pytest tests/test_docs_integrity.py tests/test_docs_snippets.py tests/test_package_isolation.py -q
+        run: pytest tests/test_docs_integrity.py tests/test_docs_snippets.py tests/test_docs_recipes.py tests/test_format_coverage.py tests/test_package_isolation.py -q
       - name: Zensical build
         run: |
           pip install "zensical>=0.1.4"
