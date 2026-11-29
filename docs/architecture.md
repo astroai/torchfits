@@ -186,6 +186,21 @@ Uses `fits_read_col` per column. Handles VLA, BIT, complex and ASCII-table
 columns with type-specific dispatch, and every column when
 `TORCHFITS_TABLE_BUFFERED=0`.
 
+### Variable-length (VLA) columns
+
+`read_vla_column_flat` reads a row window's descriptors from the row bytes
+(`fits_read_tblbytes`, a chunk of rows at a time), validates every cell
+against the heap extent, then reads the heap in coalesced runs (rows whose
+cells lie within 64 KiB of each other, up to 16 MiB per read; a larger cell
+is read in place) with `ffmbyt` + `ffgbyt`, the same call on local, gzip,
+memory and remote handles. Each run splits into rows by their own
+descriptors (any order, shared or overlapping cells) with a vectorised byte
+swap. The column comes out as flat values + int64 offsets: Arrow builds its
+`ListArray` from them without copying, `read_torch` gets row views from one
+`split` of the values (one storage, no per-row export), and a non-CPU
+`device=` moves the values once and splits them on the device. 'P' and 'Q'
+descriptors decode alike.
+
 ### mmap table path
 
 Opens raw fd, mmaps the file, uses `fits_get_hduaddrll` for the data offset,
@@ -196,9 +211,17 @@ Activated when `mmap=True` and the table layout permits it.
 ### Filtered read (`where=`)
 
 - **`table.read_torch(..., where=)`:** simple compare / `BETWEEN` / `AND` only.
-  Reads projected columns and applies a torch mask one row window (about
-  64 MB of rows) at a time, keeping only matching rows. Unsupported
-  expressions raise `ValueError`.
+  Evaluated one row window (about 64 MB of rows) at a time, keeping only
+  matching rows. With mmap on, `_read_where_native` sends each window to the
+  native mmap-filtered scan (`read_fits_table_filtered`) when
+  `_native_where_filters` (with TNULL exclusion) accepts the predicate and the
+  outputs, plus one rule of the torch dialect: an integer literal on a float
+  column is pushed down only when the column type holds it exactly (torch
+  rounds it once, the scan through float64). Otherwise -- `mmap=False`,
+  compressed or remote files, scaled/logical/VLA columns -- each window is
+  read and masked in torch; VLA outputs are read as flat values + offsets and
+  only the matching rows are split out. Unsupported expressions raise
+  `ValueError`.
 - **`table.read` / `table.scan` / `table.scan_torch` (`where=`):** full
   dialect. When `choose_where_read_plan` selects pushdown (readable header, no
   VLA in the projection, and `backend="cpp"` or `backend="auto"` with
@@ -533,6 +556,13 @@ contention on hot image metadata.
 `fits_create_tbl`, `fits_write_col` (VLA, bit and converted columns),
 `fits_write_tblbytes` (fixed-width columns, row-packed in ~1 MiB chunks)
 
+Variable-length columns get 64-bit `Q` descriptors when the heap passes
+2^31 - 1 bytes: `write_table_hdu` knows the whole heap and picks `Q` up
+front; the row writers (stream batches, appends) widen an existing `P` table
+before the write that would overflow it, the way `fits_insert_col` makes
+room (`ffiblk` + `ffshft` of the heap, rows rewritten back to front with
+16-byte descriptors, `TFORMn` / `NAXIS1` updated, header re-parsed).
+
 ### Header I/O
 
 `fits_get_hdrspace`, `fits_read_keyn`, `fits_read_key`,
@@ -708,7 +738,6 @@ profiling or working around a specific bottleneck.
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` (64 MiB) | Process-wide budget for the HDU header offsets read-only handles learn (8 bytes per HDU, one table per path); a table that does not fit is not recorded. `0` disables the cache, so reaching HDU *n* always walks the *n*-1 headers before it |
 | `TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS` | `3000` | A file version's HDU offsets are recorded only once its ctime and mtime are this old, so a later same-size rewrite always changes its ctime even on filesystems with coarse timestamps (FAT: 2 s). Lowering it is only safe on filesystems with fine-grained timestamps |
 | `TORCHFITS_NUM_THREADS` | hardware concurrency (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
-| `TORCHFITS_VLA_HEAP_PREAD` | `0` (off) | Contiguous-heap single-`pread` fast path for VLA table columns; off by default until THEAP/offset edge cases are fully proven vs CFITSIO |
 
 ### Debug / bench-only
 

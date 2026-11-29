@@ -210,12 +210,41 @@ without loading them, and compress images with fpack's controls.
   rows = torchfits.table.read(f"{base}/catalog.fits", row_slice=(10**6, 10**6 + 10**4))
   ```
 
+- **Variable-length heaps past 2 GiB.** Table writers switch a
+  variable-length column to 64-bit `Q` heap descriptors when its heap passes
+  2^31 - 1 bytes: `table.write`, the streaming `table.writer()`,
+  `append_rows` / `insert_rows` / `update_rows` (which widen an existing `P`
+  table in place) and `insert_column` / `replace_column`. 1.3 stopped with a
+  CFITSIO overflow error. A `schema=` `1QJ` format asks for `Q` up front.
+
+- **Faster variable-length columns.** The heap is read in a few large reads
+  and split into rows natively, instead of one CFITSIO call per row; Arrow
+  reads build their list arrays from the flat values, `read_torch` row
+  tensors are views of one buffer, and `device=` moves a column's values in
+  one transfer. Reading a 1e5-row table with a `PJ` column: `table.read`
+  ~55 -> ~3 ms, `read_torch` ~145 -> ~63 ms (fitsio ~113 ms, astropy
+  ~550 ms).
+
+- **Native `read_torch(where=)`.** A conjunction of integer and float
+  comparisons now runs in the native scan, one row window at a time,
+  gathering only the matching rows, with the same rows and dtypes as the
+  torch evaluator (TNULL, unsigned and signed-byte columns, float literals
+  on integer columns); scaled, logical and VLA columns keep the torch
+  evaluator. The scan itself runs in parallel blocks. On a 10M-row,
+  300 MB table: a 0.1 % selection of every column 117 -> 26 ms (peak
+  +78 -> +2 MB over the result), of one column 59 -> 19 ms, a 50 % selection
+  of every column 406 -> 287 ms. VLA output columns are split into row
+  tensors only for the matching rows.
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,
 `example_tdim_cells.py`, `example_decode_errors.py`.
 
 ### Behaviour changes
+
+- `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
+  contiguous heaps is now the only VLA read path, for every heap layout.
 
 - **Breaking: string columns decode strictly.** A byte the encoding cannot
   decode raises `UnicodeDecodeError` naming the column, on every read path

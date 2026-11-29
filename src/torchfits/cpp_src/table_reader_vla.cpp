@@ -1,18 +1,24 @@
 // TableReader variable-length array (P/Q) columns: descriptors are read and
-// validated against the heap extent, then the heap is decoded per row through
-// CFITSIO (or, opt-in, with one contiguous pread).
+// validated against the heap extent, then the heap is read in coalesced runs
+// and split into rows without a per-row CFITSIO call.
 
-#include <cerrno>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <fcntl.h>
-#include <unistd.h>
 
 #include "table_reader.h"
+
 #include "checked_arithmetic.h"
 #include "hardware.h"
 #include "internal_utils.h"
+
+// CFITSIO's byte reader (fitsio2.h, which has no C++ linkage guards); ffmbyt
+// is public in fitsio.h.
+extern "C" int ffgbyt(fitsfile* fptr, LONGLONG nbytes, void* buffer, int* status);
+#ifndef REPORT_EOF
+#define REPORT_EOF 0
+#endif
 
 namespace torchfits {
 
@@ -51,9 +57,11 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
     std::vector<LONGLONG> repeats(descriptor_count, 0);
     std::vector<LONGLONG> heap_offsets(descriptor_count, 0);
     int status = 0;
-    fits_read_descriptsll(
-        fptr_, col_idx + 1, start_row, num_rows, repeats.data(), heap_offsets.data(), &status
-    );
+    if (!read_vla_descriptors(col, start_row, num_rows, repeats, heap_offsets)) {
+        fits_read_descriptsll(
+            fptr_, col_idx + 1, start_row, num_rows, repeats.data(), heap_offsets.data(),
+            &status);
+    }
     if (status != 0) {
         status = 0;
         for (long i = 0; i < num_rows; i++) {
@@ -102,12 +110,16 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
                 std::to_string(row) + ": negative heap offset " +
                 std::to_string(heap_offsets[i]));
         }
-        const int64_t rep = internal::checked_nonnegative_cast<int64_t>(
-            repeats[i], "Invalid VLA geometry for column " + col.name +
-                            " row " + std::to_string(row) + " repeat");
-        total = internal::checked_nonnegative_add<int64_t>(
-            total, rep, "Invalid VLA geometry for column " + col.name +
-                            " row " + std::to_string(row) + " aggregate repeat");
+        // The checked helpers build their message eagerly; call them only
+        // on the (failing) slow path so a clean row costs no allocation.
+        int64_t next = 0;
+        if (__builtin_add_overflow(total, static_cast<int64_t>(repeats[i]), &next)) {
+            total = internal::checked_nonnegative_add<int64_t>(
+                total, static_cast<int64_t>(repeats[i]),
+                "Invalid VLA geometry for column " + col.name + " row " +
+                    std::to_string(row) + " aggregate repeat");
+        }
+        total = next;
         offsets[i + 1] = total;
     }
 
@@ -158,6 +170,14 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
         throw std::runtime_error("Invalid VLA geometry for column " + col.name + ": heap extent");
     }
     for (long i = 0; i < num_rows; i++) {
+        LONGLONG fast_length = 0, fast_end = 0, fast_abs = 0;
+        if (!__builtin_mul_overflow(repeats[i], static_cast<LONGLONG>(elem_bytes), &fast_length) &&
+            !__builtin_add_overflow(heap_offsets[i], fast_length, &fast_end) &&
+            !__builtin_add_overflow(heap_base, fast_end, &fast_abs) &&
+            fast_abs <= data_extent) {
+            continue;
+        }
+        // Slow path: the same checks, raising their descriptive errors.
         const long row = start_row + i;
         const LONGLONG length = internal::checked_nonnegative_multiply<LONGLONG>(
             repeats[i], internal::checked_nonnegative_cast<LONGLONG>(
@@ -186,10 +206,8 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
         offsets.data(), static_cast<int64_t>(offsets.size()), native::kInt64);
 
     // TSCAL/TZERO/TNULL follow the fixed-width convention: raw cells in,
-    // float64 physical values (NaN at TNULL) out. Both heap paths read raw
-    // cells (the pread below copies heap bytes; the per-row fits_read_col
-    // path resets CFITSIO auto-scaling first), so the map is applied once
-    // here.
+    // float64 physical values (NaN at TNULL) out. The heap decode copies raw
+    // cells, so the map is applied once here.
     auto finish = [&]() {
         if (col.scaled && !col.is_unsigned_int && values.scalar_type() != native::kBool) {
             values = apply_scale_and_nulls(col, values);
@@ -197,223 +215,152 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
         return std::make_pair(values, offs);
     };
 
-    int type_code = 0;
-    switch (col.torch_type) {
-        case native::kFloat32: type_code = TFLOAT; break;
-        case native::kFloat64: type_code = TDOUBLE; break;
-        case native::kInt8: type_code = TSBYTE; break;
-        case native::kInt32: type_code = TINT; break;
-        case native::kInt16: type_code = TSHORT; break;
-        case native::kInt64: type_code = TLONGLONG; break;
-        case native::kUInt8: type_code = TBYTE; break;
-        case native::kBool: type_code = TLOGICAL; break;
-        default: type_code = TFLOAT;
+    if (total > 0) {
+        decode_vla_heap(col, heap_base, repeats, heap_offsets, elem_bytes, offsets, values);
     }
-    const bool heap_element_supported = values.scalar_type() != native::kBool;
+    return finish();
+}
 
-    // Contiguous heap → one pread + endian convert (skips N× fits_read_col).
-    // Default off until THEAP/offset edge cases are fully proven vs CFITSIO.
-    // env_flag_default_false rather than a local check, so the opt-in
-    // vocabulary matches every other flag ("1"/"true"/"yes"/"on", any
-    // casing). The previous first-character test accepted 't'/'y' but not
-    // 'o', so TORCHFITS_VLA_HEAP_PREAD=on silently stayed off.
-    static const bool heap_pread_enabled =
-        internal::env_flag_default_false("TORCHFITS_VLA_HEAP_PREAD");
-    bool heap_contiguous =
-        heap_pread_enabled && direct_io_ok() &&
-        (heap_element_supported && total > 0);
-    // uint64 math: long offsets × repeats from hostile headers must not
-    // wrap and fake contiguity (wrong bytes out, silently). Negative
-    // heap offsets disqualify the fast path outright.
-    uint64_t expect_off = 0;
-    uint64_t first_heap = 0;
-    bool have_first = false;
-    for (long i = 0; i < num_rows && heap_contiguous; i++) {
-        if (repeats[i] <= 0) {
-            continue;
-        }
-        if (heap_offsets[i] < 0) {
-            heap_contiguous = false;
-            break;
-        }
-        const uint64_t off = static_cast<uint64_t>(heap_offsets[i]);
-        const uint64_t eb = static_cast<uint64_t>(elem_bytes);
-        if (eb == 0 || static_cast<uint64_t>(repeats[i]) > UINT64_MAX / eb) {
-            heap_contiguous = false;
-            break;
-        }
-        const uint64_t len = static_cast<uint64_t>(repeats[i]) * eb;
-        if (off > UINT64_MAX - len) {
-            heap_contiguous = false;
-            break;
-        }
-        if (!have_first) {
-            first_heap = off;
-            expect_off = off + len;
-            have_first = true;
-        } else if (off != expect_off) {
-            heap_contiguous = false;
-        } else {
-            expect_off = off + len;
-        }
+// The (element count, heap offset) descriptors of rows [start_row,
+// start_row + num_rows) from the row bytes, read a chunk of rows at a time
+// (fits_read_descriptsll positions and reads every row's 8 or 16 bytes on
+// its own). False, having read nothing usable, when the layout is not the
+// one expected; the caller then asks CFITSIO.
+bool TableReader::read_vla_descriptors(const ColumnInfo& col, long start_row, long num_rows,
+                                       std::vector<LONGLONG>& repeats,
+                                       std::vector<LONGLONG>& heap_offsets) {
+    const long width = col.storage_bytes;
+    const long row_bytes = row_width_bytes_;
+    if (num_rows <= 0 || (width != 8 && width != 16) || row_bytes <= 0 ||
+        col.byte_offset < 0 || col.byte_offset + width > row_bytes) {
+        return num_rows <= 0;
     }
-
-    if (heap_contiguous && have_first &&
-        first_heap <= static_cast<uint64_t>(std::numeric_limits<LONGLONG>::max())) {
-        const LONGLONG absolute_offset = internal::checked_nonnegative_add<LONGLONG>(
-            heap_base, static_cast<LONGLONG>(first_heap),
-            "Invalid VLA geometry for column " + col.name + " pread offset");
-        const off_t file_off = internal::checked_nonnegative_cast<off_t>(
-            absolute_offset,
-            "Invalid VLA geometry for column " + col.name + " pread offset");
-        const size_t nbytes = internal::checked_nonnegative_multiply<size_t>(
-            total_size, elem_bytes,
-            "Invalid VLA geometry for column " + col.name + " pread size");
-        if (internal::checked_nonnegative_add<LONGLONG>(
-                absolute_offset,
-                internal::checked_nonnegative_cast<LONGLONG>(
-                    nbytes, "Invalid VLA geometry for column " + col.name + " pread size"),
-                "Invalid VLA geometry for column " + col.name + " pread range") <= data_extent) {
-            // The reader's own descriptor (open_data_fd), never the path.
-            const int fd = data_fd_;
-            if (fd >= 0) {
-                struct stat file_stat;
-                if (::fstat(fd, &file_stat) != 0 || file_stat.st_size < 0 ||
-                    internal::checked_nonnegative_cast<LONGLONG>(
-                        file_stat.st_size,
-                        "Invalid VLA geometry for column " + col.name + " file size") <
-                        internal::checked_nonnegative_add<LONGLONG>(
-                            absolute_offset,
-                            internal::checked_nonnegative_cast<LONGLONG>(
-                                nbytes,
-                                "Invalid VLA geometry for column " + col.name + " pread size"),
-                            "Invalid VLA geometry for column " + col.name + " pread range")) {
-                    throw std::runtime_error(
-                        "Invalid VLA geometry for column " + col.name +
-                        ": pread range exceeds file extent");
-                }
-                std::vector<uint8_t> raw(nbytes);
-                size_t got = 0;
-                bool ok = true;
-                while (got < nbytes) {
-                    const ssize_t n = ::pread(
-                        fd, raw.data() + got, nbytes - got,
-                        internal::checked_nonnegative_add<off_t>(
-                            file_off,
-                            internal::checked_nonnegative_cast<off_t>(
-                                got,
-                                "Invalid VLA geometry for column " + col.name +
-                                    " pread progress"),
-                            "Invalid VLA geometry for column " + col.name +
-                                " pread progress"));
-                    if (n < 0) {
-                        if (errno == EINTR) continue;
-                        ok = false;
-                        break;
-                    }
-                    if (n == 0) {
-                        ok = false;
-                        break;
-                    }
-                    got += static_cast<size_t>(n);
-                }
-                if (ok) {
-                    uint8_t* dst = static_cast<uint8_t*>(values.data_ptr());
-                    if (elem_bytes == 1 || !host_is_little_endian()) {
-                        std::memcpy(dst, raw.data(), nbytes);
-                    } else if (elem_bytes == 2) {
-                        for (size_t i = 0; i < static_cast<size_t>(total); i++) {
-                            uint16_t v;
-                            std::memcpy(&v, raw.data() + i * 2, 2);
-                            v = bswap_16(v);
-                            std::memcpy(dst + i * 2, &v, 2);
-                        }
-                    } else if (elem_bytes == 4) {
-                        for (size_t i = 0; i < static_cast<size_t>(total); i++) {
-                            uint32_t v;
-                            std::memcpy(&v, raw.data() + i * 4, 4);
-                            v = bswap_32(v);
-                            std::memcpy(dst + i * 4, &v, 4);
-                        }
-                    } else {
-                        for (size_t i = 0; i < static_cast<size_t>(total); i++) {
-                            uint64_t v;
-                            std::memcpy(&v, raw.data() + i * 8, 8);
-                            v = bswap_64(v);
-                            std::memcpy(dst + i * 8, &v, 8);
-                        }
-                    }
-                    return finish();
-                }
+    constexpr long kChunkBytes = 1L << 20;
+    const long chunk_rows = std::max(1L, kChunkBytes / row_bytes);
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min(chunk_rows, num_rows) * row_bytes));
+    for (long done = 0; done < num_rows; done += chunk_rows) {
+        const long n = std::min(chunk_rows, num_rows - done);
+        int status = 0;
+        fits_read_tblbytes(fptr_, start_row + done, 1, static_cast<LONGLONG>(n) * row_bytes,
+                           buf.data(), &status);
+        if (status != 0) {
+            fits_clear_errmsg();
+            return false;
+        }
+        const uint8_t* cell = buf.data() + col.byte_offset;
+        for (long r = 0; r < n; ++r, cell += row_bytes) {
+            const size_t k = static_cast<size_t>(done + r);
+            if (width == 8) {
+                // 'P': signed 32-bit fields, as CFITSIO reads them.
+                repeats[k] = static_cast<int32_t>(
+                    internal::bswap_32(internal::load_unaligned<uint32_t>(cell)));
+                heap_offsets[k] = static_cast<int32_t>(
+                    internal::bswap_32(internal::load_unaligned<uint32_t>(cell + 4)));
+            } else {
+                repeats[k] = static_cast<LONGLONG>(
+                    internal::bswap_64(internal::load_unaligned<uint64_t>(cell)));
+                heap_offsets[k] = static_cast<LONGLONG>(
+                    internal::bswap_64(internal::load_unaligned<uint64_t>(cell + 8)));
             }
         }
     }
+    return true;
+}
 
-    // Raw storage codes here as well: leaving CFITSIO auto-scaling on
-    // truncates scaled physical values into the raw integer destination
-    // (silent data loss), and the pread path above always reads raw.
-    {
-        int scale_status = 0;
-        fits_set_tscale(fptr_, col_idx + 1, 1.0, 0.0, &scale_status);
-    }
+// Copy the heap cells of the rows described by (repeats, heap_offsets) into
+// `values` (row i at offsets[i]), converted from big-endian storage. Rows are
+// coalesced into runs of nearby heap bytes, each read with one CFITSIO byte
+// read (ffmbyt + ffgbyt: a plain pread for large runs on a local file, and
+// the same call on gzip, memory or remote handles); a run then splits into
+// rows in one pass per row (memcpy, a vectorised byte swap, or T/F decode).
+// Descriptors may point anywhere in the heap, in any order, shared or
+// overlapping: each row is located on its own, only the reads are merged.
+// Raw storage values, like fits_read_col with scaling off; `finish` applies
+// TSCAL/TZERO/TNULL.
+void TableReader::decode_vla_heap(
+    const ColumnInfo& col, LONGLONG heap_base, const std::vector<LONGLONG>& repeats,
+    const std::vector<LONGLONG>& heap_offsets, size_t elem_bytes,
+    const std::vector<int64_t>& offsets, native::Tensor& values) {
+    // Bytes of heap between two rows that one read still spans, and the
+    // largest read staged through the scratch buffer. A row larger than that
+    // is read straight into `values` and swapped in place.
+    constexpr uint64_t kMaxGap = 64 * 1024;
+    constexpr uint64_t kMaxRun = 16 * 1024 * 1024;
+    uint8_t* const dst_base = static_cast<uint8_t*>(values.data_ptr());
+    const bool logical = values.scalar_type() == native::kBool;
+    const bool swap = elem_bytes > 1 && host_is_little_endian();
 
-    int64_t cursor = 0;
-    for (long i = 0; i < num_rows; i++) {
-        LONGLONG rep = repeats[i];
-        if (rep <= 0) {
+    auto convert = [&](const uint8_t* src, uint8_t* dst, size_t count) {
+        if (logical) {
+            bool* out = reinterpret_cast<bool*>(dst);
+            for (size_t k = 0; k < count; ++k) out[k] = src[k] == 'T';
+        } else if (!swap) {
+            if (src != dst) std::memcpy(dst, src, count * elem_bytes);
+        } else if (elem_bytes == 2) {
+            internal::bswap16_copy(src, dst, count);
+        } else if (elem_bytes == 4) {
+            internal::bswap32_copy(src, dst, count);
+        } else {
+            internal::bswap64_copy(src, dst, count);
+        }
+    };
+    auto read_bytes = [&](uint64_t heap_off, uint64_t nbytes, void* out) {
+        int status = 0;
+        ffmbyt(fptr_, heap_base + static_cast<LONGLONG>(heap_off), REPORT_EOF, &status);
+        ffgbyt(fptr_, static_cast<LONGLONG>(nbytes), out, &status);
+        if (status != 0) {
+            char err_msg[FLEN_STATUS];
+            fits_get_errstatus(status, err_msg);
+            throw std::runtime_error("Failed to read VLA data for column " + col.name + ": " +
+                                     std::string(err_msg));
+        }
+    };
+
+    const size_t n = repeats.size();
+    std::vector<uint8_t> scratch;
+    size_t i = 0;
+    while (i < n) {
+        if (repeats[i] <= 0) {
+            ++i;
             continue;
         }
-
-        long row = start_row + i;
-        int anynul = 0;
-        status = 0;
-
-        void* dst = nullptr;
-        switch (values.scalar_type()) {
-            case native::kBool:
-                dst = static_cast<void*>(values.data_ptr<bool>() + cursor);
-                break;
-            case native::kUInt8:
-                dst = static_cast<void*>(values.data_ptr<uint8_t>() + cursor);
-                break;
-            case native::kInt8:
-                dst = static_cast<void*>(values.data_ptr<int8_t>() + cursor);
-                break;
-            case native::kInt16:
-                dst = static_cast<void*>(values.data_ptr<int16_t>() + cursor);
-                break;
-            case native::kInt32:
-                dst = static_cast<void*>(values.data_ptr<int32_t>() + cursor);
-                break;
-            case native::kInt64:
-                dst = static_cast<void*>(values.data_ptr<int64_t>() + cursor);
-                break;
-            case native::kFloat32:
-                dst = static_cast<void*>(values.data_ptr<float>() + cursor);
-                break;
-            case native::kFloat64:
-                dst = static_cast<void*>(values.data_ptr<double>() + cursor);
-                break;
-            default:
-                throw std::runtime_error("Unsupported VLA scalar type");
+        const uint64_t first_off = static_cast<uint64_t>(heap_offsets[i]);
+        const uint64_t first_len = static_cast<uint64_t>(repeats[i]) * elem_bytes;
+        if (first_len > kMaxRun) {
+            // One large row: read in place, convert in place.
+            uint8_t* dst = dst_base + static_cast<size_t>(offsets[i]) * elem_bytes;
+            read_bytes(first_off, first_len, dst);
+            convert(dst, dst, static_cast<size_t>(repeats[i]));
+            ++i;
+            continue;
         }
-
-        fits_read_col(
-            fptr_, type_code, col_idx + 1, row, 1, rep, nullptr, dst, &anynul, &status
-        );
-        if (status != 0) {
-            char err_msg[81];
-            fits_get_errstatus(status, err_msg);
-            throw std::runtime_error("Failed to read VLA data: " + std::string(err_msg));
+        // Extend a run over the following rows while their cells stay near.
+        uint64_t run_begin = first_off;
+        uint64_t run_end = first_off + first_len;
+        size_t j = i + 1;
+        for (; j < n; ++j) {
+            if (repeats[j] <= 0) continue;
+            const uint64_t off = static_cast<uint64_t>(heap_offsets[j]);
+            const uint64_t end = off + static_cast<uint64_t>(repeats[j]) * elem_bytes;
+            const uint64_t lo = std::min(run_begin, off);
+            const uint64_t hi = std::max(run_end, end);
+            const bool near = off + kMaxGap >= run_begin && off <= run_end + kMaxGap;
+            if (!near || hi - lo > kMaxRun) break;
+            run_begin = lo;
+            run_end = hi;
         }
-        cursor = internal::checked_nonnegative_add<int64_t>(
-            cursor, internal::checked_nonnegative_cast<int64_t>(
-                        rep, "Invalid VLA geometry for column " + col.name +
-                                 " row " + std::to_string(row) + " repeat"),
-            "Invalid VLA geometry for column " + col.name + " cursor");
+        const uint64_t run_bytes = run_end - run_begin;
+        if (scratch.size() < run_bytes) scratch.resize(static_cast<size_t>(run_bytes));
+        read_bytes(run_begin, run_bytes, scratch.data());
+        for (size_t k = i; k < j; ++k) {
+            if (repeats[k] <= 0) continue;
+            const uint8_t* src =
+                scratch.data() + (static_cast<uint64_t>(heap_offsets[k]) - run_begin);
+            convert(src, dst_base + static_cast<size_t>(offsets[k]) * elem_bytes,
+                    static_cast<size_t>(repeats[k]));
+        }
+        i = j;
     }
-
-    return finish();
 }
 
 }  // namespace torchfits

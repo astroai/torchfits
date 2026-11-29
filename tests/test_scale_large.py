@@ -260,6 +260,83 @@ def test_stream_writer_and_append_cross_2_31_rows(tmp_path):
     assert torchfits.verify_checksums(path, 1)["ok"] is True
 
 
+# --- variable-length heaps past 2 GiB (FN-2) ---------------------------------
+
+# One 128 MiB int32 row shared by many cells: the payload costs 128 MiB of RAM
+# while the heap it writes passes 2^31 bytes after 16 rows.
+_HEAP_ROW = 1 << 25
+
+
+def _heap_rows(count: int, base: np.ndarray, tag: int) -> list[np.ndarray]:
+    rows = [base] * count
+    rows[-1] = np.arange(tag, tag + 5, dtype=np.int32)  # a small, distinct last row
+    return rows
+
+
+def _tform(path: str, n: int) -> str:
+    return str(torchfits.read_header(path, hdu=1)[f"TFORM{n}"]).lstrip("0123456789")
+
+
+def _check_heap_tail(path: str, rows: list[np.ndarray]) -> None:
+    """Rows near the end (heap offsets past 2^31) on every reader."""
+    n = len(rows)
+    for mmap in (False, True):
+        got = T.read_torch(path, hdu=1, start_row=n - 1, num_rows=2, mmap=mmap)["V"]
+        assert [t.tolist() for t in got] == [r.tolist() for r in rows[-2:]]
+    arrow = T.read(path, 1, columns=["V"], row_slice=(n - 1, n))
+    assert arrow.column("V").to_pylist() == [rows[-1].tolist()]
+    fitsio = pytest.importorskip("fitsio")
+    tail = fitsio.read(path, ext=1, rows=[0, n - 1], columns=["V"], vstorage="object")
+    assert tail["V"][1].tolist() == rows[-1].tolist()
+    assert tail["V"][0][-3:].tolist() == rows[0][-3:].tolist()
+
+
+def test_vla_heap_past_2_gib_writes_q_descriptors(tmp_path):
+    if _free_bytes(tmp_path) < 3 * 2**30:
+        pytest.skip("needs ~3 GB free disk")
+    base = np.arange(_HEAP_ROW, dtype=np.int32)
+    rows = _heap_rows(17, base, 900)
+    path = str(tmp_path / "heap.fits")
+    T.write(
+        path, {"ID": np.arange(len(rows), dtype=np.int32), "V": rows}, overwrite=True
+    )
+    assert _tform(path, 2).startswith("QJ")
+    header = torchfits.read_header(path, hdu=1)
+    assert int(header["PCOUNT"]) > 2**31
+    _check_heap_tail(path, rows)
+
+
+def test_vla_stream_and_append_widen_p_descriptors_past_2_gib(tmp_path):
+    if _free_bytes(tmp_path) < 4 * 2**30:
+        pytest.skip("needs ~4 GB free disk")
+    base = np.arange(_HEAP_ROW, dtype=np.int32)
+
+    # Stream: the first batches lay the table out with 'P' descriptors; the
+    # batch that carries the heap past 2^31 widens them to 'Q' in place.
+    rows = _heap_rows(18, base, 700)
+    path = str(tmp_path / "stream.fits")
+    with T.writer(path, overwrite=True) as writer:
+        for start in range(0, len(rows), 6):
+            chunk = rows[start : start + 6]
+            ids = np.arange(start, start + len(chunk), dtype=np.int32)
+            writer.write({"ID": ids, "V": chunk})
+    assert _tform(path, 2).startswith("QJ")
+    _check_heap_tail(path, rows)
+    os.remove(path)
+
+    # Append: a 'P' table just under 2 GiB grows past it.
+    path = str(tmp_path / "append.fits")
+    head = [base] * 15
+    T.write(path, {"ID": np.arange(15, dtype=np.int32), "V": head}, overwrite=True)
+    assert _tform(path, 2).startswith("PJ")
+    tail = _heap_rows(2, base, 500)
+    T.append_rows(path, {"ID": np.array([15, 16], dtype=np.int32), "V": tail}, hdu=1)
+    assert _tform(path, 2).startswith("QJ")
+    _check_heap_tail(path, head + tail)
+    torchfits.write_checksums(path, 1)
+    assert torchfits.verify_checksums(path, 1)["ok"] is True
+
+
 # --- many HDUs / many files --------------------------------------------------
 
 

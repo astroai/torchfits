@@ -16,17 +16,6 @@
 
 namespace torchfits {
 
-namespace {
-
-// Initial capacity of the matched-row index vector: the window up to 1 Mi
-// rows (8 MiB), after which the vector grows with the matches it holds.
-size_t initial_match_capacity(long window_rows) {
-    constexpr long kMaxInitial = 1L << 20;
-    return static_cast<size_t>(std::max(0L, std::min(window_rows, kMaxInitial)));
-}
-
-}  // namespace
-
 // Filtered reading over the row window [start_row, start_row + num_rows)
 // (1-based; num_rows = -1 means through the last row). The predicate is
 // evaluated only inside the window, so a windowed scan maps and compares
@@ -312,7 +301,88 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
     // Scan rows
     std::vector<long> valid_indices;
 
-    if (ctxs.size() == 1) {
+    // One more filter on one row (the 2nd..nth filters, applied to the rows
+    // the first one kept). IEEE NaN != x is true; SQL leaves it unknown, so
+    // NE excludes NaN as in the single-filter scan.
+    auto row_matches = [&](const FilterContext& ctx, const uint8_t* row_ptr) -> bool {
+        const uint8_t* val_ptr = row_ptr + ctx.offset;
+        bool match = false;
+        if (ctx.is_double) {
+            uint64_t tmp; std::memcpy(&tmp, val_ptr, 8); tmp = bswap_64(tmp);
+            double val; std::memcpy(&val, &tmp, 8);
+            double target = ctx.filter->val_d;
+            switch (ctx.op) {
+               case FilterOp::EQ: match = (val == target); break;
+               case FilterOp::NE: match = (val != target) && (val == val); break;
+               case FilterOp::GT: match = (val > target); break;
+               case FilterOp::LT: match = (val < target); break;
+               case FilterOp::GE: match = (val >= target); break;
+               case FilterOp::LE: match = (val <= target); break;
+            }
+        } else if (ctx.is_float) {
+            uint32_t tmp; std::memcpy(&tmp, val_ptr, 4); tmp = bswap_32(tmp);
+            float val; std::memcpy(&val, &tmp, 4);
+            float target = (float)ctx.filter->val_d;
+            switch (ctx.op) {
+               case FilterOp::EQ: match = (val == target); break;
+               case FilterOp::NE: match = (val != target) && (val == val); break;
+               case FilterOp::GT: match = (val > target); break;
+               case FilterOp::LT: match = (val < target); break;
+               case FilterOp::GE: match = (val >= target); break;
+               case FilterOp::LE: match = (val <= target); break;
+            }
+        } else if (ctx.is_long) {
+           uint64_t tmp; memcpy(&tmp, val_ptr, 8);
+           int64_t val = (int64_t)bswap_64(tmp);
+           int64_t target = ctx.target_i;
+           switch (ctx.op) {
+               case FilterOp::EQ: match = (val == target); break;
+               case FilterOp::NE: match = (val != target); break;
+               case FilterOp::GT: match = (val > target); break;
+               case FilterOp::LT: match = (val < target); break;
+               case FilterOp::GE: match = (val >= target); break;
+               case FilterOp::LE: match = (val <= target); break;
+           }
+        } else if (ctx.is_int) {
+           uint32_t tmp; memcpy(&tmp, val_ptr, 4);
+           int32_t val = (int32_t)bswap_32(tmp);
+           int64_t target = ctx.target_i;
+           switch (ctx.op) {
+               case FilterOp::EQ: match = (val == target); break;
+               case FilterOp::NE: match = (val != target); break;
+               case FilterOp::GT: match = (val > target); break;
+               case FilterOp::LT: match = (val < target); break;
+               case FilterOp::GE: match = (val >= target); break;
+               case FilterOp::LE: match = (val <= target); break;
+           }
+        } else if (ctx.is_short) {
+           uint16_t tmp; memcpy(&tmp, val_ptr, 2);
+           int16_t val = (int16_t)bswap_16(tmp);
+           int64_t target = ctx.target_i;
+           switch (ctx.op) {
+               case FilterOp::EQ: match = (val == target); break;
+               case FilterOp::NE: match = (val != target); break;
+               case FilterOp::GT: match = (val > target); break;
+               case FilterOp::LT: match = (val < target); break;
+               case FilterOp::GE: match = (val >= target); break;
+               case FilterOp::LE: match = (val <= target); break;
+           }
+        } else if (ctx.is_byte) {
+           uint8_t val = *val_ptr;
+           int64_t target = ctx.target_i;
+           switch (ctx.op) {
+               case FilterOp::EQ: match = (val == target); break;
+               case FilterOp::NE: match = (val != target); break;
+               case FilterOp::GT: match = (val > target); break;
+               case FilterOp::LT: match = (val < target); break;
+               case FilterOp::GE: match = (val >= target); break;
+               case FilterOp::LE: match = (val <= target); break;
+           }
+        }
+        return match;
+    };
+
+    {
         const auto& ctx = ctxs[0];
         const size_t offset = ctx.offset;
         const FilterOp op = ctx.op;
@@ -340,17 +410,15 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
             return t;
         }();
 
-        // Reserve for the matches, not the window: a full-window reserve is
-        // 8 bytes per scanned row, so where= on a 2^31-row table asked for
-        // 17 GB up front (std::bad_alloc) however few rows matched.
-        valid_indices.reserve(initial_match_capacity(row_end - row_begin));
+        // Sized for the matches, not the window (below): a full-window
+        // reserve is 8 bytes per scanned row, so where= on a 2^31-row table
+        // asked for 17 GB up front (std::bad_alloc) however few rows matched.
 
-        // Scan body. Called exactly once, sequentially, over the whole row
-        // range -- see the call site below for why a parallel chunk + merge
-        // was measured and dropped. `out` therefore receives indices in
-        // ascending order, which the result assembly relies on; a parallel
-        // dispatch would have to restore that order itself.
-        auto scan_chunk = [&](long start, long end, std::vector<long>& out) {
+        // Scan body over rows [start, end): appends the matching row indices,
+        // ascending, at out[n...] (room for end - start of them). The blocks
+        // below run it in parallel and join the blocks in row order, which
+        // the result assembly relies on.
+        auto scan_chunk = [&](long start, long end, long* out, size_t& n) {
             if (ctx.is_int) {
                 if (op == FilterOp::EQ || op == FilterOp::NE) {
                     // Raw-byte EQ/NE is exact only when the literal fits
@@ -358,7 +426,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                     // (EQ) / always differs from (NE) any int32 cell.
                     if (!ctx.target_fits_storage) {
                         if (op == FilterOp::NE) {
-                            for (long i = start; i < end; i++) out.push_back(i);
+                            for (long i = start; i < end; i++) out[n++] = i;
                         }
                     } else {
                         const int32_t pre_swapped = (int32_t)pre_swapped_target_int;
@@ -366,13 +434,13 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                             for (long i = start; i < end; i++) {
                                 const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                                 uint32_t raw; std::memcpy(&raw, val_ptr, 4);
-                                if (raw == (uint32_t)pre_swapped) out.push_back(i);
+                                out[n] = i; n += (raw == (uint32_t)pre_swapped) ? 1 : 0;
                             }
                         } else {
                             for (long i = start; i < end; i++) {
                                 const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                                 uint32_t raw; std::memcpy(&raw, val_ptr, 4);
-                                if (raw != (uint32_t)pre_swapped) out.push_back(i);
+                                out[n] = i; n += (raw != (uint32_t)pre_swapped) ? 1 : 0;
                             }
                         }
                     }
@@ -393,7 +461,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                             case FilterOp::LE: match = (val <= target); break;
                             default: break;
                         }
-                        if (match) out.push_back(i);
+                        out[n] = i; n += (match) ? 1 : 0;
                     }
                 }
             } else if (ctx.is_short) {
@@ -402,7 +470,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                     // vacuously false and NE vacuously true.
                     if (!ctx.target_fits_storage) {
                         if (op == FilterOp::NE) {
-                            for (long i = start; i < end; i++) out.push_back(i);
+                            for (long i = start; i < end; i++) out[n++] = i;
                         }
                     } else {
                         const int16_t pre_swapped = (int16_t)pre_swapped_target_int;
@@ -410,13 +478,13 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                             for (long i = start; i < end; i++) {
                                 const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                                 uint16_t raw; std::memcpy(&raw, val_ptr, 2);
-                                if (raw == (uint16_t)pre_swapped) out.push_back(i);
+                                out[n] = i; n += (raw == (uint16_t)pre_swapped) ? 1 : 0;
                             }
                         } else {
                             for (long i = start; i < end; i++) {
                                 const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                                 uint16_t raw; std::memcpy(&raw, val_ptr, 2);
-                                if (raw != (uint16_t)pre_swapped) out.push_back(i);
+                                out[n] = i; n += (raw != (uint16_t)pre_swapped) ? 1 : 0;
                             }
                         }
                     }
@@ -434,7 +502,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                             case FilterOp::LE: match = (val <= target); break;
                             default: break;
                         }
-                        if (match) out.push_back(i);
+                        out[n] = i; n += (match) ? 1 : 0;
                     }
                 }
             } else if (ctx.is_long) {
@@ -445,13 +513,13 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                     for (long i = start; i < end; i++) {
                         const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                         uint64_t raw; std::memcpy(&raw, val_ptr, 8);
-                        if (raw == (uint64_t)pre_swapped) out.push_back(i);
+                        out[n] = i; n += (raw == (uint64_t)pre_swapped) ? 1 : 0;
                     }
                 } else if (op == FilterOp::NE) {
                     for (long i = start; i < end; i++) {
                         const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                         uint64_t raw; std::memcpy(&raw, val_ptr, 8);
-                        if (raw != (uint64_t)pre_swapped) out.push_back(i);
+                        out[n] = i; n += (raw != (uint64_t)pre_swapped) ? 1 : 0;
                     }
                 } else {
                     const int64_t target = ctx.target_i;
@@ -467,7 +535,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                             case FilterOp::LE: match = (val <= target); break;
                             default: break;
                         }
-                        if (match) out.push_back(i);
+                        out[n] = i; n += (match) ? 1 : 0;
                     }
                 }
             } else if (ctx.is_float) {
@@ -487,7 +555,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                         case FilterOp::GE: match = (val >= target); break;
                         case FilterOp::LE: match = (val <= target); break;
                     }
-                    if (match) out.push_back(i);
+                    out[n] = i; n += (match) ? 1 : 0;
                 }
             } else if (ctx.is_double) {
                 const double target = ctx.filter->val_d;
@@ -505,7 +573,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                         case FilterOp::GE: match = (val >= target); break;
                         case FilterOp::LE: match = (val <= target); break;
                     }
-                    if (match) out.push_back(i);
+                    out[n] = i; n += (match) ? 1 : 0;
                 }
             } else {
                 // Fallback for byte type
@@ -525,101 +593,46 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                             case FilterOp::LE: match = (val <= target); break;
                         }
                     }
-                    if (match) out.push_back(i);
+                    out[n] = i; n += (match) ? 1 : 0;
                 }
             }
         };
 
-        // Sequential scan: parallel chunk + mutex merge + sort loses on
-        // typical predicate widths vs a single pass (no N threshold).
-        scan_chunk(row_begin, row_end, valid_indices);
-    } else {
-        // Multi-filter fallback (single-threaded, uncommon case)
-        std::vector<long> local;
-        local.reserve(initial_match_capacity(row_end - row_begin));
-        for (long i = row_begin; i < row_end; i++) {
-            uint8_t* row_ptr = data_ptr + i * row_width_bytes_;
-            bool row_match = true;
-            for (const auto& ctx : ctxs) {
-                uint8_t* val_ptr = row_ptr + ctx.offset;
-                bool match = false;
-                if (ctx.is_double) {
-                    uint64_t tmp; std::memcpy(&tmp, val_ptr, 8); tmp = bswap_64(tmp);
-                    double val; std::memcpy(&val, &tmp, 8);
-                    double target = ctx.filter->val_d;
-                    switch (ctx.op) {
-                       case FilterOp::EQ: match = (val == target); break;
-                       case FilterOp::NE: match = (val != target) && (val == val); break;
-                       case FilterOp::GT: match = (val > target); break;
-                       case FilterOp::LT: match = (val < target); break;
-                       case FilterOp::GE: match = (val >= target); break;
-                       case FilterOp::LE: match = (val <= target); break;
+        // Blocks of rows scanned in parallel, each into its own index list,
+        // joined in block order (ascending rows, no sort or lock). The first
+        // filter runs its typed scan; the others refine the rows it kept.
+        // Rows are emitted branch-free (a 50 % predicate made a per-row
+        // push_back a coin-flip branch).
+        constexpr long kBlockRows = 1L << 16;
+        const long nblocks = (row_end - row_begin + kBlockRows - 1) / kBlockRows;
+        std::vector<std::vector<long>> block_hits(static_cast<size_t>(std::max(0L, nblocks)));
+        native::parallel_for(0, nblocks, 1, [&](long first_block, long last_block) {
+            std::vector<long> block(static_cast<size_t>(kBlockRows));
+            for (long bi = first_block; bi < last_block; ++bi) {
+                const long blk = row_begin + bi * kBlockRows;
+                size_t n = 0;
+                scan_chunk(blk, std::min(row_end, blk + kBlockRows), block.data(), n);
+                // AND: every further filter narrows the rows the first kept.
+                for (size_t c = 1; c < ctxs.size() && n > 0; ++c) {
+                    size_t kept = 0;
+                    for (size_t k = 0; k < n; ++k) {
+                        const long i = block[k];
+                        block[kept] = i;
+                        kept += row_matches(ctxs[c], data_ptr + i * row_width_bytes_) ? 1 : 0;
                     }
-                } else if (ctx.is_float) {
-                    uint32_t tmp; std::memcpy(&tmp, val_ptr, 4); tmp = bswap_32(tmp);
-                    float val; std::memcpy(&val, &tmp, 4);
-                    float target = (float)ctx.filter->val_d;
-                    switch (ctx.op) {
-                       case FilterOp::EQ: match = (val == target); break;
-                       case FilterOp::NE: match = (val != target) && (val == val); break;
-                       case FilterOp::GT: match = (val > target); break;
-                       case FilterOp::LT: match = (val < target); break;
-                       case FilterOp::GE: match = (val >= target); break;
-                       case FilterOp::LE: match = (val <= target); break;
-                    }
-                } else if (ctx.is_long) {
-                   uint64_t tmp; memcpy(&tmp, val_ptr, 8);
-                   int64_t val = (int64_t)bswap_64(tmp);
-                   int64_t target = ctx.target_i;
-                   switch (ctx.op) {
-                       case FilterOp::EQ: match = (val == target); break;
-                       case FilterOp::NE: match = (val != target); break;
-                       case FilterOp::GT: match = (val > target); break;
-                       case FilterOp::LT: match = (val < target); break;
-                       case FilterOp::GE: match = (val >= target); break;
-                       case FilterOp::LE: match = (val <= target); break;
-                   }
-                } else if (ctx.is_int) {
-                   uint32_t tmp; memcpy(&tmp, val_ptr, 4);
-                   int32_t val = (int32_t)bswap_32(tmp);
-                   int64_t target = ctx.target_i;
-                   switch (ctx.op) {
-                       case FilterOp::EQ: match = (val == target); break;
-                       case FilterOp::NE: match = (val != target); break;
-                       case FilterOp::GT: match = (val > target); break;
-                       case FilterOp::LT: match = (val < target); break;
-                       case FilterOp::GE: match = (val >= target); break;
-                       case FilterOp::LE: match = (val <= target); break;
-                   }
-                } else if (ctx.is_short) {
-                   uint16_t tmp; memcpy(&tmp, val_ptr, 2);
-                   int16_t val = (int16_t)bswap_16(tmp);
-                   int64_t target = ctx.target_i;
-                   switch (ctx.op) {
-                       case FilterOp::EQ: match = (val == target); break;
-                       case FilterOp::NE: match = (val != target); break;
-                       case FilterOp::GT: match = (val > target); break;
-                       case FilterOp::LT: match = (val < target); break;
-                       case FilterOp::GE: match = (val >= target); break;
-                       case FilterOp::LE: match = (val <= target); break;
-                   }
-                } else if (ctx.is_byte) {
-                   uint8_t val = *val_ptr;
-                   int64_t target = ctx.target_i;
-                   switch (ctx.op) {
-                       case FilterOp::EQ: match = (val == target); break;
-                       case FilterOp::NE: match = (val != target); break;
-                       case FilterOp::GT: match = (val > target); break;
-                       case FilterOp::LT: match = (val < target); break;
-                       case FilterOp::GE: match = (val >= target); break;
-                       case FilterOp::LE: match = (val <= target); break;
-                   }
+                    n = kept;
                 }
-                if (!match) { row_match = false; break; }
+                block_hits[static_cast<size_t>(bi)].assign(
+                    block.begin(), block.begin() + static_cast<std::ptrdiff_t>(n));
             }
-            if (row_match) local.push_back(i);
+        });
+        size_t total_hits = 0;
+        for (const auto& hits : block_hits) total_hits += hits.size();
+        valid_indices.reserve(total_hits);
+        for (auto& hits : block_hits) {
+            valid_indices.insert(valid_indices.end(), hits.begin(), hits.end());
+            std::vector<long>().swap(hits);
         }
-        valid_indices = std::move(local);
     }
 
     // Gather results (num_valid==0 → empty tensors, keyed schema preserved)
@@ -643,6 +656,12 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         native::Tensor out_tensor = native::empty(shape, options);
 
         if (num_valid == 0) {
+            // Same dtype as a non-empty result (uint16/uint32/uint64, int8):
+            // an empty window must not come back in the storage type.
+            if (col.is_unsigned_int) {
+                out_tensor = apply_unsigned_offset(
+                    std::move(out_tensor), col.unsigned_target_type);
+            }
             result[col_idx] = out_tensor;
             continue;
         }

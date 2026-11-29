@@ -128,5 +128,62 @@ inline void write_packed_rows(fitsfile* fptr, const std::vector<PackedColumn>& c
     }
 }
 
+// ---------------------------------------------------------------------------
+// Variable-length (heap) column descriptors
+// ---------------------------------------------------------------------------
+// A 'P' descriptor holds the element count and heap offset as 32-bit
+// integers; 'Q' holds them as 64-bit integers (FITS 4.0 section 7.3.5). The
+// writers choose 'Q' when a 'P' field could not hold a value: a heap of more
+// than 2^31 - 1 bytes or a row of more than 2^31 - 1 elements.
+constexpr unsigned long long kMaxPDescriptorValue = 0x7FFFFFFFULL;
+
+// Index of the descriptor letter ('P'/'Q', either case) in a binary TFORM
+// such as "1PJ(7)", or npos when the TFORM is not a variable-length one.
+inline size_t vla_descriptor_index(const std::string& tform) {
+    size_t i = 0;
+    while (i < tform.size() && (tform[i] == ' ' || (tform[i] >= '0' && tform[i] <= '9'))) ++i;
+    if (i < tform.size() && (tform[i] == 'P' || tform[i] == 'p' || tform[i] == 'Q' ||
+                             tform[i] == 'q')) {
+        return i;
+    }
+    return std::string::npos;
+}
+
+// 'P' or 'Q' for a variable-length TFORM, '\0' otherwise.
+inline char vla_descriptor(const std::string& tform) {
+    const size_t i = vla_descriptor_index(tform);
+    if (i == std::string::npos) return '\0';
+    return (tform[i] == 'Q' || tform[i] == 'q') ? 'Q' : 'P';
+}
+
+// The element letter of a variable-length TFORM ("1PE(5)" -> 'E').
+inline char vla_element_code(const std::string& tform) {
+    const size_t i = vla_descriptor_index(tform);
+    if (i == std::string::npos || i + 1 >= tform.size()) return '\0';
+    const char c = tform[i + 1];
+    return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
+}
+
+// `tform` with a 64-bit 'Q' descriptor (element code and max length kept).
+inline std::string tform_with_q_descriptor(std::string tform) {
+    const size_t i = vla_descriptor_index(tform);
+    if (i != std::string::npos) tform[i] = 'Q';
+    return tform;
+}
+
+// Heap bytes taken by `nelem` elements of a variable-length column whose
+// element letter is `code` (bits for 'X', rounded up to whole bytes).
+inline unsigned long long vla_heap_bytes(char code, unsigned long long nelem) {
+    switch (code) {
+        case 'X': return (nelem + 7) / 8;
+        case 'L': case 'B': case 'A': return nelem;
+        case 'I': return nelem * 2;
+        case 'J': case 'E': return nelem * 4;
+        case 'K': case 'D': case 'C': return nelem * 8;
+        case 'M': return nelem * 16;
+        default: return nelem * 8;
+    }
+}
+
 }  // namespace table_pack
 }  // namespace torchfits
