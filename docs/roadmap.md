@@ -25,63 +25,40 @@ the notes. The changes that matter for what you call:
 
 **1.1** added checksummed writes, streaming `where=` filters, and the remote downloader. **1.0** (2026-08-09) was memory-mapped image reads, table filters, the datasets, and the CLI.
 
-**1.4.0** (unreleased) is in progress on `main`. Implemented so far:
+**1.4.0** (release candidate) aims to be the FITS release to beat: faster
+than every earlier torchfits release and every other FITS library on each
+benchmark case, and complete on the FITS 4.0 format. The
+[changelog](changelog.md) lists every change; the main lines are:
 
-- **Correctness and data integrity**: a sweep of silent-wrong-result and
-  partial-output bugs across reads, writes, the CLI and the datasets. String
-  columns now decode strictly by default; `decode_errors="replace"` or
-  `"ignore"` opts into a lossy decode. CLI outputs (FITS, Parquet, CSV,
-  Arrow) are written to a temporary file and renamed into place, and
-  `torchfits verify` reports a truncated uncompressed file as an I/O error.
-  A new column name the table already has raises `torchfits.ColumnExistsError`.
-- **Streaming table writes**: `torchfits.table.writer()` (and `table.write`
-  given a stream of batches) writes a table larger than memory incrementally
-  and atomically; `torchfits convert` streams through it.
-- **Native filtered reads without PyTorch**: `table.read`, `scan`,
-  `scan_torch` and the table datasets evaluate eligible `where=` predicates
-  natively, one row window at a time, and gather only the matching rows.
-- **Faster buffered table reads**: `mmap=False` column projections read the
-  table in parallel tiles instead of whole rows.
-- **Faster full table reads**: a full `read_torch` or `table.read` of a narrow
-  table (many rows of a few small columns) is about three times faster with
-  `mmap=True` or `mmap=False` and no longer trails `fitsio.read`.
-- **fpack-style compression controls**: `tile_shape=`, `quantize_level=`,
-  `quantize_method=`, `dither_seed=` and `int_to_float=` on the writers, and
-  `--tile`, `-q`, `--quantize-method`, `--dither-seed` and `--int-to-float`
-  on `torchfits compress`.
-- **Lazy map-style tables** (opt-in): `FitsTableDataset(..., lazy=True)`
-  reads cached row blocks on index instead of the whole table up front.
-- **Shaped `TDIM` cells** (opt-in): `shape_cells=True` reads a column with a
-  multi-axis `TDIMn` as N-D cells; N-D cells are written with `TDIM`.
+- **ML pre-processing**: batched transforms that run on the GPU without host
+  round trips, fast robust statistics on the device, astronomy-aware
+  augmentation (flips, crops, flux-conserving rebinning, noise from inverse
+  variance), multi-band samples assembled by `EXTNAME`, and loaders that
+  prefetch into device memory.
+- **Remote and cached fetching**: `s3://`, `gs://`, `az://`, VOSpace, HTTP and
+  shared filesystems, partial byte-range reads of headers, rows, tiles and
+  columns, `torchfits.stage()` onto node-local storage (`$SLURM_TMPDIR`,
+  CANFAR `/scratch`), a managed cache with a size budget, a decoded
+  device-ready layout, and cache statistics.
+- **Native throughput**: parallel tile decompression and compression, 64-bit
+  heap descriptors, faster variable-length columns, native `where=` for
+  `read_torch`, and command-line tools that start without PyTorch.
+- **Out of core**: streaming image and table writers, in-place image section
+  updates and one-call header edits (`update_header`).
+- **FITS 4.0 coverage**: tiled table compression, random groups (read and
+  write), `A3DTABLE`, `INHERIT`, shaped string arrays, nested columns with
+  nulls, time columns as timestamps, and grouping tables.
+- **Usability, CLI and docs**: errors that name the file, HDU, column or
+  keyword; CLI equivalents of common fpack, imcopy, fitscopy, fitsverify,
+  fitsdiff, ftools and STILTS tasks; migration guides; a performance guide and
+  a cookbook.
 
 ## Next
 
-**1.4.0** aims to be the FITS release to beat: faster than every earlier
-torchfits release and every other FITS library on each benchmark case, and
-complete on the FITS 4.0 format. All of the work below ships in 1.4.0; later
-1.4.x releases carry only bug fixes and newer bundled CFITSIO. Remaining work
-before 1.4.0, in order:
-
-- **ML pre-processing**: batched transforms that run on the GPU without host
-  round trips, fast robust statistics (percentiles, zscale, sigma clipping,
-  background) on the device, `torch.compile`-friendly pipelines, and loaders
-  that prefetch into device memory so data loading never stalls training.
-- **Remote and cached fetching**: S3 and other object stores alongside HTTP,
-  VOSpace and shared filesystems such as `$PROJECT`, staged into a managed
-  local cache on node NVMe (`$SLURM_TMPDIR`, CANFAR `/scratch`), with an
-  optional decoded, device-ready cache layout and a staging API.
-- **Native throughput**: parallel tile decompression and compression,
-  64-bit heap descriptors on write, faster variable-length columns, and
-  native `where=` for `read_torch`.
-- **Out of core and remote**: a streaming image writer, in-place image
-  section updates, and partial remote reads of compressed images, cubes and
-  tables.
-- **Format completeness**: tiled table compression, random groups,
-  `A3DTABLE`, the `INHERIT` convention, shaped string arrays, and lossless
-  nested columns with nulls.
-- **Usability, CLI and docs**: an error-message audit, CLI equivalents for
-  common fpack, ftools and STILTS tasks, migration guides per library, and a
-  performance guide backed by the published benchmarks.
+Later **1.4.x** releases carry only bug fixes (each with a regression test)
+and newer bundled CFITSIO. New features wait for **1.5**, which starts the
+work toward reading straight into GPU memory and toward the other formats
+astronomy uses alongside FITS.
 
 Every step is measured in
 [torchfits-harness](https://github.com/astroai/torchfits-harness) against
@@ -91,4 +68,4 @@ Out of scope: world coordinates, units, catalog cross-matching and source
 finding stay in other packages, and so do spectroscopy and continuum
 transforms.
 
-A later major version may read tiles with its own codecs and move bytes from storage into GPU memory without a host copy. That is not scheduled. The 1.x read and write calls stay as they are.
+A later major version may read tiles with its own codecs and move bytes from storage into GPU memory without a host copy. The 1.x read and write calls stay as they are.
