@@ -482,11 +482,7 @@ class RangeEntry:
             (int(s), int(e)) for s, e in raw.get("ranges", []) if 0 <= s < e
         )
         ident = _file_ident(data_path)
-        if (
-            ranges != self.ranges
-            or data_path != self.data_path
-            or ident != self._ident
-        ):
+        if ranges != self.ranges or data_path != self.data_path or ident != self._ident:
             # Bytes another process (or another entry object) fetched:
             # buffered readers of the data file must reopen, exactly as for
             # this entry's own fetches.
@@ -593,11 +589,7 @@ class RangeEntry:
                 self._ident = None
                 self._adopt(raw)
                 self.generation += 1
-            if (
-                raw is None
-                or self.data_path is None
-                or not self.data_path.is_file()
-            ):
+            if raw is None or self.data_path is None or not self.data_path.is_file():
                 self._reset_to(stat)
             elif self.stat is None or not self.stat.same_version(stat):
                 raise RangeSourceChanged(
@@ -923,9 +915,7 @@ class RangeEntry:
                     pos = job[0]
                     try:
                         while pos < job[1]:
-                            piece = _read_exactly(
-                                stream[0], min(1 << 20, job[1] - pos)
-                            )
+                            piece = _read_exactly(stream[0], min(1 << 20, job[1] - pos))
                             if not piece:
                                 raise TransientFetchError(
                                     f"{_shown(source)}: body ended at offset {pos}"

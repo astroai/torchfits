@@ -461,7 +461,9 @@ def test_a_same_second_last_modified_is_not_trusted_after_the_ttl(
     old = email.utils.formatdate(time.time() - 3600, usegmt=True)
     for last_modified, kept in ((now, False), (old, True)):
         root = tmp_path / ("lm-" + str(kept))
-        source = _MemorySource(_blob(300_000), etag='W/"w"', last_modified=last_modified)
+        source = _MemorySource(
+            _blob(300_000), etag='W/"w"', last_modified=last_modified
+        )
         entry = RangeCache(root, budget=1 << 30).entry(source)
         entry.open()
         entry.ensure([(200_000, 210_000)], gap=0)

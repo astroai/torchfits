@@ -38,14 +38,14 @@ _log = logging.getLogger(__name__)
 
 
 def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
-    """Serve a header-only read of an http(s) URL from ranged header fetches.
+    """Serve a header-only read of a remote URL from ranged header fetches.
 
     See :func:`remote_partial.localize_metadata`; local paths return at once
     without importing the remote machinery.
     """
-    if not (
-        isinstance(path, str) and path[:8].lower().startswith(("http://", "https://"))
-    ):
+    from .paths import is_remote_read_url
+
+    if not is_remote_read_url(path):
         return path, hdu
     from .remote_partial import localize_metadata as _localize
 

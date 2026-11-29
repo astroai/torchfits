@@ -6,7 +6,7 @@ import itertools
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
-from .._io_engine.paths import coerce_fits_path, guard_fits_path
+from .._io_engine.paths import coerce_fits_path, guard_fits_path, is_remote_read_url
 
 if TYPE_CHECKING:
     from .._io_engine.remote_partial import RemoteScan
@@ -43,19 +43,18 @@ def _localize_remote_table(
     requested row window of the projected (and ``where=``) columns, plus
     their heap cells; ``hdu`` becomes an index. Anything else is unchanged.
     """
-    if not (
-        isinstance(path, str) and path[:8].lower().startswith(("http://", "https://"))
-    ):
+    if not is_remote_read_url(path):
         return path, hdu
     from .._io_engine.remote_partial import (
         is_partial_url,
         localize_table,
         partial_enabled,
         row_ranges_for,
+        whole_file,
     )
 
     if not (partial_enabled() and is_partial_url(path)):
-        return path, hdu
+        return whole_file(path), hdu
     from .utils import _normalize_row_slice
 
     if row_slice is not None:
@@ -73,7 +72,7 @@ def _localize_remote_table(
         path, hdu, columns=columns or None, row_ranges=ranges, where=where
     )
     if found is None:
-        return path, hdu
+        return whole_file(path), hdu
     local, index = found
     return local.path, index
 
@@ -96,12 +95,7 @@ def _localize_remote_scan(
     :class:`remote_partial.RemoteScan` whose ``iterate`` drives the scan.
     Otherwise this is :func:`_localize_remote_table` and ``windows`` is None.
     """
-    if not (
-        lazy
-        and where is None
-        and isinstance(path, str)
-        and path[:8].lower().startswith(("http://", "https://"))
-    ):
+    if not (lazy and where is None and is_remote_read_url(path)):
         local_path, index = _localize_remote_table(
             path, hdu, columns=columns, row_slice=row_slice, where=where
         )
@@ -116,7 +110,9 @@ def _localize_remote_scan(
         batch_size=batch_size,
     )
     if found is None:
-        return path, hdu, None
+        from .._io_engine.remote_partial import whole_file
+
+        return whole_file(path), hdu, None
     return found.path, found.index, found
 
 

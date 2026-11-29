@@ -214,7 +214,9 @@ def test_small_object_prefetch_fills_the_shared_tier_too(tmp_path, monkeypatch):
     body = _fits_bytes(5000)
     url = "https://example.test/small.fits"
     with _serve({"small.fits": body}):
-        remote._prefetch_one(remote._cache_key(url), url, remote.cache_path_for_url(url))
+        remote._prefetch_one(
+            remote._cache_key(url), url, remote.cache_path_for_url(url)
+        )
     local = remote.cache_path_for_url(url)
     assert local.parent == local_root and local.read_bytes() == body
     assert store.entry_path(url, shared_root).read_bytes() == body

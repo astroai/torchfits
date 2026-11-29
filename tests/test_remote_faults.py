@@ -627,3 +627,132 @@ def test_a_forked_child_does_not_keep_its_parents_cache_lock(cache):
             os.kill(child, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+# ------------------------------------------------------- object-store reads
+
+
+def test_every_read_api_accepts_object_store_urls(s3, cache, tmp_path, monkeypatch):
+    """read / read_subset / read_header / table reads / scans of s3:// URLs go
+    through the partial-read engine (RC-1 + RC-5), bit-identical to local."""
+    import numpy as np
+
+    import torchfits
+    from torchfits._io_engine import range_cache
+
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "ranges"))
+    rng = np.random.default_rng(3)
+    image = rng.standard_normal((600, 800)).astype(np.float32)
+    plain = tmp_path / "plain.fits"
+    torchfits.write(str(plain), image, overwrite=True)
+    rice = tmp_path / "rice.fits"
+    torchfits.write(str(rice), image, compress="RICE", overwrite=True)
+    table = {
+        "A": np.arange(50_000, dtype=np.int32),
+        "B": rng.standard_normal(50_000),
+        "C": rng.standard_normal((50_000, 4)).astype(np.float32),
+    }
+    tab = tmp_path / "tab.fits"
+    torchfits.write(str(tab), table, overwrite=True)
+    urls = {p.name: s3(f"reads/{p.name}", p.read_bytes()) for p in (plain, rice, tab)}
+
+    range_cache.range_cache_stats(reset=True)
+    got = torchfits.read(urls["plain.fits"])
+    np.testing.assert_array_equal(np.asarray(got), image)
+    assert torchfits.read_header(urls["plain.fits"])["NAXIS1"] == 800
+    for local in (plain, rice):  # RICE of floats is quantized: compare locally
+        hdu = 0 if local is plain else 1
+        cut = torchfits.read_subset(urls[local.name], hdu, 100, 50, 228, 178)
+        want = torchfits.read_subset(str(local), hdu, 100, 50, 228, 178)
+        np.testing.assert_array_equal(np.asarray(cut), np.asarray(want))
+    before = range_cache.range_cache_stats()["bytes_fetched"]
+    torchfits.read_subset(urls["rice.fits"], 1, 600, 500, 664, 564)
+    assert (
+        range_cache.range_cache_stats()["bytes_fetched"] - before
+        < rice.stat().st_size / 4
+    )
+    cols = torchfits.table.read(urls["tab.fits"], hdu=1, columns=["A", "C"])
+    np.testing.assert_array_equal(cols["A"].to_numpy(), table["A"])
+    rows = torchfits.read(
+        urls["tab.fits"], hdu=1, mode="table", start_row=101, num_rows=10
+    )
+    np.testing.assert_array_equal(np.asarray(rows["B"]), table["B"][100:110])
+    total = sum(
+        len(batch["A"])
+        for batch in torchfits.table.scan(urls["tab.fits"], hdu=1, columns=["A"])
+    )
+    assert total == 50_000
+    # Nothing went through the whole-file cache.
+    assert not any(store.is_entry_name(p.name) for p in cache.glob("*"))
+
+
+def test_object_store_read_errors_are_typed(s3, cache, tmp_path, monkeypatch):
+    import torchfits
+
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "ranges"))
+    with pytest.raises(FileNotFoundError, match="s3://torchfits/none.fits"):
+        torchfits.read("s3://torchfits/none.fits")
+    url = s3("auth.fits", fault.fits_bytes(1000))
+    # Smaller than the validating probe: the range is clamped to the object.
+    assert torchfits.read(url).shape == (1000,)
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "ranges-2"))
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "expired-or-wrong-secret-0000")
+    with pytest.raises(PermissionError) as info:
+        torchfits.read_header(url)
+    assert "expired-or-wrong-secret-0000" not in str(info.value)
+
+
+def test_an_object_replaced_between_reads_is_read_as_the_new_version(
+    s3, cache, tmp_path, monkeypatch
+):
+    import numpy as np
+
+    import torchfits
+    from torchfits._io_engine import range_cache
+
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "ranges"))
+    monkeypatch.setattr(range_cache, "range_cache_ttl", lambda: 0.0)
+    a = np.zeros((300, 300), dtype=np.int16)
+    b = np.ones((300, 300), dtype=np.int16)
+    pa, pb = tmp_path / "a.fits", tmp_path / "b.fits"
+    torchfits.write(str(pa), a, overwrite=True)
+    torchfits.write(str(pb), b, overwrite=True)
+    url = s3("moving-read.fits", pa.read_bytes())
+    np.testing.assert_array_equal(
+        np.asarray(torchfits.read_subset(url, 0, 0, 0, 5, 5)), a[:5, :5]
+    )
+    s3("moving-read.fits", pb.read_bytes())
+    np.testing.assert_array_equal(
+        np.asarray(torchfits.read_subset(url, 0, 0, 0, 5, 5)), b[:5, :5]
+    )
+
+
+def test_vospace_urls_are_read_through_the_remote_cache(cache, tmp_path, monkeypatch):
+    """VOSpace has no ranged transport worth using here (each vos range is a
+    transfer negotiation): read APIs fetch the file once into the cache."""
+    import sys
+    import types
+
+    import numpy as np
+
+    import torchfits
+
+    image = np.arange(120 * 90, dtype=np.int32).reshape(120, 90)
+    src = tmp_path / "v.fits"
+    torchfits.write(str(src), image, overwrite=True)
+    copies: list[str] = []
+
+    class Client:
+        def copy(self, uri, dest):
+            copies.append(uri)
+            Path(dest).write_bytes(src.read_bytes())
+
+    fake = types.ModuleType("vos")
+    fake.Client = Client  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vos", fake)
+    url = "vos:alice/data/v.fits"
+    np.testing.assert_array_equal(np.asarray(torchfits.read(url)), image)
+    assert torchfits.read_header(url)["NAXIS1"] == 90
+    cut = torchfits.read_subset(url, 0, 10, 20, 30, 40)
+    np.testing.assert_array_equal(np.asarray(cut), image[20:40, 10:30])
+    assert len(copies) == 1

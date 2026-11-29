@@ -1188,8 +1188,7 @@ def test_partial_read_errors_never_carry_url_signatures(server, fn):
 
     base, _log = server
     url = (
-        f"{base}/missing.fits?X-Amz-Credential=AKIDSECRET"
-        "&X-Amz-Signature=TOPSECRETSIG"
+        f"{base}/missing.fits?X-Amz-Credential=AKIDSECRET&X-Amz-Signature=TOPSECRETSIG"
     )
     calls = {
         "read": lambda: torchfits.read(url),

@@ -347,6 +347,20 @@ export GOOGLE_APPLICATION_CREDENTIALS=$HOME/key.json
 export AZURE_STORAGE_ACCOUNT_NAME=...  AZURE_STORAGE_ACCOUNT_KEY=...
 ```
 
+Every read API also accepts these URLs and reads them partially -- only
+the headers, HDU, rows, columns or compressed tiles a call needs, by ranged
+GETs pinned to the object's ETag -- exactly as for
+[HTTP(S) URLs](api-core-io.md#remote-files):
+
+```python
+stamp = torchfits.read_subset("s3://survey/deep/tile-042.fits.fz", 1, 0, 0, 256, 256)
+cat = torchfits.table.read("s3://survey/cat.fits", columns=["RA", "DEC"])
+```
+
+VOSpace (`vos:` / `vault:`) files are fetched whole into the cache by the
+read APIs (the `vos` client negotiates a transfer per request, so ranged
+reads would cost more round trips than they save).
+
 Objects of 32 MiB or more are fetched as concurrent 16 MiB Range GETs pinned
 to the object's ETag; smaller ones stream, and one of 1 MiB or less is read
 in a single request. Credentials changed in the

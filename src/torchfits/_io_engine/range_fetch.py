@@ -474,3 +474,158 @@ class HttpRangeSource:
         if result is None:
             return self._read_via_urllib(start, end, expect)
         return result
+
+
+# ---------------------------------------------------------------------------
+# object stores (s3://, gs://, az://) through the optional obstore package
+# ---------------------------------------------------------------------------
+
+
+def _object_stat(meta: Any) -> SourceStat:
+    size = meta.get("size") if hasattr(meta, "get") else None
+    if size is None:
+        raise HttpRangeNotSatisfied("object store did not report the object size")
+    etag = meta.get("e_tag") or None
+    modified = meta.get("last_modified")
+    if modified is not None and hasattr(modified, "isoformat"):
+        modified = modified.isoformat()
+    return SourceStat(
+        size=int(size),
+        etag=str(etag) if etag else None,
+        last_modified=str(modified) if modified else None,
+    )
+
+
+class _ObjectStream:
+    """``read(n)`` / ``close()`` over an obstore streamed GET body."""
+
+    def __init__(self, result: Any, shown: str) -> None:
+        self._chunks = iter(result.stream(min_chunk_size=1 << 20))
+        self._buf = bytearray()
+        self._shown = shown
+
+    def read(self, n: int) -> bytes:
+        while len(self._buf) < n and self._chunks is not None:
+            try:
+                chunk = next(self._chunks)
+            except StopIteration:
+                self._chunks = None
+                break
+            except Exception as exc:
+                from torchfits._sources.objstore import _map_error
+
+                self._chunks = None
+                raise _map_error(exc, self._shown) from None
+            self._buf += memoryview(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def close(self) -> None:
+        self._chunks = None
+        self._buf = bytearray()
+
+
+class ObjectStoreRangeSource:
+    """:class:`RangeSource` over an object store (RC-1 + RC-5).
+
+    Ranged GETs pinned to the cached version with ``If-Match`` on the
+    object's ETag (a changed object answers 412: :class:`RangeSourceChanged`),
+    through the same obstore client, credentials chain and error mapping as
+    whole-object fetches (:class:`torchfits._sources.ObjectStoreSource`).
+    """
+
+    def __init__(self, url: str) -> None:
+        from torchfits._sources.objstore import ObjectStoreSource
+
+        self._source = ObjectStoreSource(url)
+
+    @property
+    def key(self) -> str:
+        return self._source.cache_key
+
+    @property
+    def display(self) -> str:
+        return self._source.display
+
+    def _call(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        from torchfits._sources.objstore import _map_error, obstore_module
+
+        _refuse_when_offline(self.display)
+        obs = obstore_module()
+        try:
+            return getattr(obs, fn)(
+                self._source._store(), self._source.key, *args, **kwargs
+            )
+        except Exception as exc:
+            try:
+                from obstore.exceptions import PreconditionError
+            except ImportError:  # pragma: no cover
+                PreconditionError = ()  # type: ignore[assignment,misc]
+            if isinstance(exc, PreconditionError):
+                raise RangeSourceChanged(
+                    f"{self.display}: object changed (ETag no longer matches)"
+                ) from None
+            raise _map_error(exc, self.display) from None
+
+    def stat(self) -> SourceStat:
+        return _object_stat(self._call("head"))
+
+    def read_range(
+        self, start: int, end: int, *, expect: SourceStat | None = None
+    ) -> tuple[bytes, SourceStat]:
+        if start < 0 or end <= start:
+            raise ValueError(f"invalid byte range [{start}, {end})")
+        if expect is not None:
+            end = min(end, expect.size)
+            if start >= end:
+                raise HttpRangeNotSatisfied(
+                    f"{self.display}: range starts at {start}, past the end"
+                )
+        options: dict[str, Any] = {"range": (start, end)}
+        if expect is not None and expect.etag:
+            options["if_match"] = expect.etag
+        result = self._call("get", options=options)
+        st = _object_stat(result.meta)
+        if expect is not None and not expect.same_version(st):
+            raise RangeSourceChanged(
+                f"{self.display}: object changed (now {st.version!r}, "
+                f"cached {expect.version!r})"
+            )
+        try:
+            data = bytes(result.bytes())
+        except Exception as exc:
+            from torchfits._sources.objstore import _map_error
+
+            raise _map_error(exc, self.display) from None
+        want = min(end, st.size) - start
+        if len(data) != want:
+            raise TransientFetchError(
+                f"{self.display}: short range ({len(data)} bytes, expected "
+                f"{want} at offset {start})"
+            )
+        return data, st
+
+    def open_stream(self, start: int = 0) -> tuple[Any, SourceStat]:
+        """An open-ended GET from *start*, unread (see HttpRangeSource)."""
+        result = self._call("get", options={"range": {"offset": start}})
+        return _ObjectStream(result, self.display), _object_stat(result.meta)
+
+
+def is_range_url(path: Any) -> bool:
+    """True for a URL partial reads can serve: ``http(s)://`` or an object
+    store (``s3://``, ``gs://``, ``az://``, ...)."""
+    if not isinstance(path, str):
+        return False
+    if path[:8].lower().startswith(("http://", "https://")):
+        return True
+    from torchfits._sources.objstore import is_object_store_url
+
+    return is_object_store_url(path)
+
+
+def range_source_for(url: str) -> RangeSource:
+    """The :class:`RangeSource` of *url* (HTTP(S) or object store)."""
+    if url[:8].lower().startswith(("http://", "https://")):
+        return HttpRangeSource(url)
+    return ObjectStoreRangeSource(url)

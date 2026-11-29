@@ -15,18 +15,14 @@ from ._hdu_lookup import (
     raise_lookup_failure,
     resolve_hdu_name,
 )
-from .paths import require_bz2_support
+from .paths import is_remote_read_url, require_bz2_support
 from torchfits._sources.base import redact_uri
 
 
-def _remote_helpers() -> tuple[
-    Callable[[str], bool],
-    Callable[[str], bool],
-    Callable[..., str],
-]:
-    from torchfits.data.remote import is_http_url, is_vos_path, resolve_local_path
+def _remote_helpers() -> tuple[Callable[[str], bool], Callable[..., str]]:
+    from torchfits.data.remote import is_remote_url, resolve_local_path
 
-    return is_http_url, is_vos_path, resolve_local_path
+    return is_remote_url, resolve_local_path
 
 
 def read_subset(
@@ -44,18 +40,18 @@ def read_subset(
     path = coerce_fits_path(path)
     # http(s) is fetched in Python below (range read or cached download).
     guard_fits_path(path, cfitsio_opens=False)
-    is_http_url, is_vos_path, resolve_local_path = _remote_helpers()
     source = path
-    if is_http_url(path):
-        # Partial read: fetch the headers and the rows (or compressed tiles)
-        # the window needs into the range cache, then cut out locally.
+    if is_remote_read_url(path):
+        is_remote_url, resolve_local_path = _remote_helpers()
+        # Partial read (http(s), object stores): fetch the headers and the
+        # rows (or compressed tiles) the window needs into the range cache,
+        # then cut out locally. Otherwise (VOSpace, no Range support) the
+        # whole file through the remote cache.
         localized = _localize_subset(path, hdu, x1, y1, x2, y2)
         if localized is not None:
             path, hdu = localized
-        else:
+        elif is_remote_url(path):
             path = resolve_local_path(path)
-    elif is_vos_path(path):
-        path = resolve_local_path(path)
     # Name the URL, not only the cache file, when a downloaded copy fails.
     label = path if source == path else f"{redact_uri(source)} (cached at {path})"
 
@@ -118,7 +114,8 @@ def _open_cached_copy(url: str, path: str, hdu: int | str) -> Any:
 
 
 class _RemoteSubset:
-    """Cutouts of one HDU of an http(s) URL through the range cache.
+    """Cutouts of one HDU of a remote URL (http(s), object store) through the
+    range cache.
 
     Each cutout fetches what its window needs into the sparse local copy and
     reads it with a native ``SubsetReader`` on that copy. The native reader is
@@ -224,15 +221,15 @@ class SubsetReader:
         self._reader: Any = None
         self._remote: _RemoteSubset | None = None
 
-        is_http_url, is_vos_path, resolve_local_path = _remote_helpers()
-        if is_http_url(path):
-            self._remote = _RemoteSubset.open(path, hdu)
-            if self._remote is None:
-                self._reader = _open_cached_copy(path, resolve_local_path(path), hdu)
-            return
-        elif is_vos_path(path):
-            self._reader = _open_cached_copy(path, resolve_local_path(path), hdu)
-            return
+        if is_remote_read_url(path):
+            is_remote_url, resolve_local_path = _remote_helpers()
+            if is_remote_url(path):
+                self._remote = _RemoteSubset.open(path, hdu)
+                if self._remote is None:
+                    self._reader = _open_cached_copy(
+                        path, resolve_local_path(path), hdu
+                    )
+                return
 
         if isinstance(hdu, str):
             hdu = resolve_hdu_name(path, hdu)

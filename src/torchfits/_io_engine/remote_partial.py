@@ -1,7 +1,7 @@
 """Partial remote reads: fetch only the bytes a read needs (RC-5 / PF-3).
 
-A read of an ``http(s)://`` URL is turned into a read of a *sparse local
-copy* (:mod:`.range_cache`): this module plans which byte ranges the local
+A read of an ``http(s)://`` or object-store (``s3://``, ``gs://``,
+``az://``) URL is turned into a read of a *sparse local copy* (:mod:`.range_cache`): this module plans which byte ranges the local
 reader will touch, makes sure they are cached, and hands back the local path.
 Everything after that -- CFITSIO, the native table reader, scaling, null
 handling, ``where=`` evaluation -- is the ordinary local read, so results are
@@ -21,7 +21,9 @@ What is fetched:
 
 Anything the planner does not understand (gzip-compressed files, servers
 without Range support, filesystems without sparse files) makes the hook
-return ``None`` and the caller takes its full-download path, unchanged.
+return ``None`` and the caller takes its full-download path, unchanged
+(CFITSIO's driver for http(s), the remote cache for object stores and
+VOSpace: see :func:`whole_file`).
 ``TORCHFITS_HTTP_PARTIAL=0`` forces that path for every read.
 """
 
@@ -56,7 +58,7 @@ from .range_cache import (
     coalesce,
     default_range_cache,
 )
-from .range_fetch import HttpRangeSource, RangeSourceChanged
+from .range_fetch import RangeSourceChanged, is_range_url, range_source_for
 
 _log = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -84,14 +86,29 @@ def partial_enabled() -> bool:
 
 
 def is_partial_url(path: Any) -> bool:
-    """True for an ``http(s)://`` URL that partial reads may serve."""
-    if not isinstance(path, str):
-        return False
-    lowered = path.lower()
-    if not lowered.startswith(("http://", "https://")):
+    """True for a URL partial reads may serve: ``http(s)://`` or an object
+    store (``s3://``, ``gs://``, ``az://``, ...)."""
+    if not is_range_url(path):
         return False
     # CFITSIO extended syntax (``url[1][1:10,1:10]``) is CFITSIO's to parse.
     return not path.rstrip().endswith("]")
+
+
+def whole_file(url: str) -> str:
+    """Where a read of *url* goes when partial reads cannot serve it.
+
+    ``http(s)://`` URLs stay URLs (CFITSIO's network drivers download them);
+    every other remote URL -- object stores, VOSpace -- is fetched whole
+    into the remote cache (retries, tiers, integrity checks) and read from
+    there.
+    """
+    if url[:8].lower().startswith(("http://", "https://")):
+        return url
+    from torchfits.data.remote import is_remote_url, resolve_local_path
+
+    if is_remote_url(url):
+        return resolve_local_path(url)
+    return url
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +225,7 @@ def open_entry(url: str, *, stream: bool = False) -> RangeEntry:
     ``stream=True`` keeps the opening request's body open for a read that
     will want the file from its start (see :meth:`RangeEntry.open`).
     """
-    entry = default_range_cache().entry(HttpRangeSource(url))
+    entry = default_range_cache().entry(range_source_for(url))
     entry.open(stream=stream)
     return entry
 
@@ -839,7 +856,7 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
     partial reads disabled or impossible -- comes back unchanged.
     """
     if not (partial_enabled() and is_partial_url(path)):
-        return path, hdu
+        return whole_file(path), hdu
     from .paths import guard_fits_path
 
     # Same contract as read(): https needs a libcurl build here, because a
@@ -847,7 +864,7 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
     guard_fits_path(path)
     local = localize_headers(path)
     if local is None:
-        return path, hdu
+        return whole_file(path), hdu
     if isinstance(hdu, int) and not isinstance(hdu, bool):
         if hdu >= 0:
             local.resolve(hdu)  # walks HDUs 0..hdu only
@@ -876,7 +893,7 @@ def localize_read(
     sparse local copy. Unchanged when partial reads are off or impossible.
     """
     if not (partial_enabled() and is_partial_url(path)):
-        return path, hdu
+        return whole_file(path), hdu
     whole = start_row == 1 and (num_rows is None or num_rows < 0)
 
     def plan(local: Localized) -> tuple[str, Any]:
@@ -907,7 +924,7 @@ def localize_read(
         return local.path, index
 
     found = _run(path, plan, stream=whole and _reads_from_front(hdu))
-    return (path, hdu) if found is None else found
+    return (whole_file(path), hdu) if found is None else found
 
 
 # Rows a lazy remote scan fetches per window: whole batches, about this many

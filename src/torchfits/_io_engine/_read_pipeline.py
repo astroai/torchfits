@@ -14,7 +14,7 @@ from ..fits_schema import bit_column_names, unsigned_column_dtypes_from_header
 from ..hdu import Header
 from .device import to_device, validate_device
 from ._hdu_lookup import raise_hdu_index_error, raise_lookup_failure
-from .paths import coerce_fits_path, require_bz2_support
+from .paths import coerce_fits_path, is_remote_read_url, require_bz2_support
 from .options import ReadOptions
 from .caches import (
     cache_stats,
@@ -258,7 +258,7 @@ def _read_unified(
     if force_image and (columns is not None or start_row != 1 or num_rows != -1):
         raise ValueError("mode='image' does not support table row/column options")
 
-    if path[:8].lower().startswith(("http://", "https://")):
+    if is_remote_read_url(path):
         # Partial remote read: only the headers and the requested HDU's
         # bytes (or table rows) are fetched; the read below is local.
         from .remote_partial import localize_read
