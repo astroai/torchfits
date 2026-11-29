@@ -160,6 +160,11 @@ CFITSIO, astropy and fitsio.
   rows = torchfits.table.read(f"{base}/catalog.fits", row_slice=(10**6, 10**6 + 10**4))
   ```
 
+- **Fewer requests for remote cutouts of wide images.** A cutout reads
+  each plane's rows as one range while fewer than 256 KiB separate two row
+  segments: a 64-row cutout of a 20000-pixel-wide `float32` image over
+  HTTP is 2 requests instead of 65.
+
 - **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
   byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on
   the image, tensor and cube datasets, derived on first use) keeps a decoded
@@ -344,6 +349,27 @@ CFITSIO, astropy and fitsio.
   )
   ```
 
+- **FITS time columns as timestamps.** `time_columns=True` (or column
+  names) on `table.read`, `table.scan`, `table.reader`, `table.schema`,
+  `table.to_pandas` / `to_polars` / `read_polars` and the root `to_arrow` /
+  `to_pandas` / `to_polars` reads `TIME` / `MJD` / `JD` columns as Arrow timestamps from
+  `TIMESYS`, `MJDREF[I/F]`, `TIMEUNIT`, `TIMEZERO` and `TUNITn` (FITS 4.0
+  section 9; matches astropy's time arithmetic to the nanosecond). `UTC` is
+  a `tz="UTC"` timestamp with leap seconds counted; `TT`, `TAI`, `TDB`, ...
+  are naive timestamps whose scale stays in the field metadata.
+
+  ```python
+  events = torchfits.table.read("events.fits", time_columns=True)
+  ```
+
+- **Random groups write.** `torchfits.write(path, groups)` writes a
+  `RandomGroups` (or a UVFITS `HDUList` opened with `torchfits.open`, its
+  extensions included) as a `GROUPS = T` primary that reads back
+  identically in torchfits and astropy and passes fitsverify.
+- **Grouping tables.** `torchfits.table.group_members(path)` lists the
+  members of a `GROUPING` table (the HEASARC convention), each resolved to
+  the `(path, hdu)` that `torchfits.read` takes.
+
 The [format coverage table](https://astroai.github.io/torchfits/compatibility/#fits-format-coverage)
 lists every FITS structure and convention with the tests that cover it.
 
@@ -429,6 +455,16 @@ lists every FITS structure and convention with the tests that cover it.
   drop columns, every CLI output is written atomically, 64-bit `arith` is
   exact, `verify` catches truncated files, and a write that fails when
   CFITSIO flushes (full disk) raises instead of reporting success.
+- **`row_slice=` on every table read.** `table.read_torch` takes the same
+  0-based `row_slice=` as `table.read`, `table.scan`, `table.scan_torch` and
+  `table.reader` (`start_row` / `num_rows` keep working and select the same
+  rows).
+- **One base class for torchfits errors.** `torchfits.TorchFitsError` is a
+  base of every exception torchfits raises on purpose (`HDUNotFoundError`,
+  `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and
+  remote errors, ...), so `except torchfits.TorchFitsError` catches them all;
+  each keeps its built-in bases. `QuantizeError`, `TransientFetchError`,
+  `SourceAuthError` and `HttpBlockedError` are exported at the root.
 - **Documentation.** Migration guides from
   [astropy](https://astroai.github.io/torchfits/migrate-astropy/) and
   [fitsio, CFITSIO and the FITS tools](https://astroai.github.io/torchfits/migrate-fitsio/),
@@ -437,40 +473,6 @@ lists every FITS structure and convention with the tests that cover it.
   [performance guide](https://astroai.github.io/torchfits/performance/),
   all executed by the docs tests; every public exception, return type, CLI
   flag, exit code and environment variable is documented and checked.
-
-- **FITS time columns as timestamps.** `time_columns=True` (or column
-  names) on `table.read`, `table.scan`, `table.reader`, `table.schema`,
-  `table.to_pandas` /
-  `to_polars` / `read_polars` and the root `to_arrow` / `to_pandas` /
-  `to_polars` reads `TIME` / `MJD` / `JD` columns as Arrow timestamps from
-  `TIMESYS`, `MJDREF[I/F]`, `TIMEUNIT`, `TIMEZERO` and `TUNITn` (FITS 4.0
-  section 9; matches astropy's time arithmetic to the nanosecond). `UTC` is
-  a `tz="UTC"` timestamp with leap seconds counted; `TT`, `TAI`, `TDB`, ...
-  are naive timestamps whose scale stays in the field metadata.
-
-  ```python
-  events = torchfits.table.read("events.fits", time_columns=True)
-  ```
-- **Random groups write.** `torchfits.write(path, groups)` writes a
-  `RandomGroups` (or a UVFITS `HDUList` opened with `torchfits.open`, its
-  extensions included) as a `GROUPS = T` primary that reads back
-  identically in torchfits and astropy and passes fitsverify.
-- **Grouping tables.** `torchfits.table.group_members(path)` lists the
-  members of a `GROUPING` table (the HEASARC convention), each resolved to
-  the `(path, hdu)` that `torchfits.read` takes.
-- **Fewer requests for remote cutouts of wide images.** A cutout reads
-  each plane's rows as one range while fewer than 256 KiB separate two row
-  segments: a 64-row cutout of a 20000-pixel-wide `float32` image over
-  HTTP is 2 requests instead of 65.
-- **`row_slice=` on every table read.** `table.read_torch` takes the same
-  0-based `row_slice=` as `table.read`, `table.scan` and the table datasets
-  (`start_row` / `num_rows` keep working and select the same rows).
-- **One base class for torchfits errors.** `torchfits.TorchFitsError` is a
-  base of every exception torchfits raises on purpose (`HDUNotFoundError`,
-  `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and
-  remote errors, ...), so `except torchfits.TorchFitsError` catches them all;
-  each keeps its built-in bases. `QuantizeError`, `TransientFetchError`,
-  `SourceAuthError` and `HttpBlockedError` are exported at the root.
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
@@ -505,32 +507,18 @@ The full list, with what to change, is in
 
 #### Reading
 
+- **Breaking: string columns decode strictly.** A byte the encoding cannot
+  decode raises `UnicodeDecodeError` naming the column, on every read path
+  and in `where=` string comparisons. 1.3 dropped such bytes silently. Pass
+  `encoding="latin-1"` (or the file's real encoding), or
+  `decode_errors="ignore"` for the old result (`"replace"` keeps U+FFFD).
 - A tile-compressed table (`ZTABLE`) reads as its uncompressed table instead
   of its raw tile columns; table mutations refuse it (`ValueError`), and
   `torchfits header` keeps showing its stored cards. A compressed table whose
   header claims more decoded bytes than its file (or a tile more than its
   compressed bytes) can expand to is refused as corrupt before anything is
-  allocated. Their `P` descriptors are read unsigned, like every other table
-  read, so a table whose `P` heap is between 2 and 4 GiB compresses and
-  expands (it was refused as "negative array descriptor"). `fpack -table`
-  output of a table with a `THEAP` card (heap at `THEAP`, gap not counted in
-  `PCOUNT`) reads, as with `funpack`.
-- A variable-length character column (`schema={"S": {"format": "PA"}}`)
-  takes `str` / `bytes` cells in `table.write` and `table.writer` (it failed
-  with a bare `std::bad_cast`), and `table.writer` no longer crashes on its
-  second batch of such a column.
-- `torchfits compress` writes `ZSIMPLE` just before `ZBITPIX`, where CFITSIO
-  puts it: funpack can now expand a file whose primary image was compressed
-  (it refused torchfits output with "1st key not SIMPLE or XTENSION").
-- Remote reads and caches: a URL served with neither a strong `ETag` nor a
-  `Last-Modified` is no longer read partially (a same-size change could
-  not be detected): it is downloaded whole. `TORCHFITS_OFFLINE=1` now also
-  stops the byte-range requests of partial reads. A process waits at most
-  `TORCHFITS_LOCK_TIMEOUT` seconds (default 3600) for a cache lock, then
-  raises `TimeoutError` naming the lock file; on filesystems without
-  `flock` (Lustre `noflock`, NFSv3 without `lockd`) the cache logs one
-  warning and works without cross-process locks instead of failing.
-
+  allocated. `fpack -table` output of a table with a `THEAP` card (heap at
+  `THEAP`, gap not counted in `PCOUNT`) reads, as with `funpack`.
 - A list of URLs given to `read(..., mmap=True)` or `read_batch()` is read
   partially, URL by URL (CFITSIO's batch reader downloaded every file
   whole), and `torchfits.open()` of an object-store or VOSpace URL opens its
@@ -545,26 +533,6 @@ The full list, with what to change, is in
   one raises `ValueError` naming it (1.3 wrote `BADK`). Big-endian numpy
   images and table columns are written (1.3 raised a "byte order"
   `ValueError` or `std::bad_cast`).
-- `TensorHDU(header=...)` without data writes a header-only (`NAXIS = 0`)
-  HDU, in an `HDUList` or in a list passed to `write()` (it failed with "No
-  file handle available"); a list passed to `write()` may now hold
-  `TensorHDU`s with data too.
-
-- `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
-  contiguous heaps is now the only VLA read path, for every heap layout.
-
-- **Breaking: string columns decode strictly.** A byte the encoding cannot
-  decode raises `UnicodeDecodeError` naming the column, on every read path
-  and in `where=` string comparisons. 1.3 dropped such bytes silently. Pass
-  `encoding="latin-1"` (or the file's real encoding), or
-  `decode_errors="ignore"` for the old result (`"replace"` keeps U+FFFD).
-- A tile-compressed table (`ZTABLE`) reads as its uncompressed table instead
-  of its raw tile columns; table mutations refuse it (`ValueError`), and
-  `torchfits header` keeps showing its stored cards. A compressed table
-  whose header claims more decoded bytes than its file (or a tile more than
-  its compressed bytes) can expand to is refused as corrupt before anything
-  is allocated. `fpack -table` output of a table with a `THEAP` card reads,
-  as with `funpack`.
 - A repeated `TTYPE` column is named `COL<n>` on every read path.
 - `num_rows` raises on a malformed `NAXIS2` instead of returning 0.
 - Variable-length reads: `P` descriptors are read unsigned, as CFITSIO
@@ -580,6 +548,14 @@ The full list, with what to change, is in
 
 #### Writing
 
+- A variable-length character column (`schema={"S": {"format": "PA"}}`)
+  takes `str` / `bytes` cells in `table.write` and `table.writer` (it failed
+  with a bare `std::bad_cast`), and `table.writer` no longer crashes on its
+  second batch of such a column.
+- `TensorHDU(header=...)` without data writes a header-only (`NAXIS = 0`)
+  HDU, in an `HDUList` or in a list passed to `write()` (it failed with "No
+  file handle available"); a list passed to `write()` may now hold
+  `TensorHDU`s with data too.
 - `append_rows` / `insert_rows` fill an omitted float column with NaN (was
   0).
 - Streamed table writes (`table.writer`, `table.write` of batches): an
