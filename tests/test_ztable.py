@@ -791,3 +791,21 @@ def test_metadata_helpers_report_the_stored_table(pair):
         plain, "CAT"
     )
     assert torchfits.read_colnames(packed, 2) == torchfits.read_colnames(plain, 2)
+
+
+def test_datasets_serve_compressed_tables(pair):
+    from torchfits.data import FitsTableDataset, FitsTableIterableDataset
+
+    plain, packed = pair
+    cols = ["i4", "f8", "vec"]
+    for lazy in (False, True):
+        a = FitsTableDataset(plain, hdu=2, columns=cols, lazy=lazy, return_label=False)
+        b = FitsTableDataset(packed, hdu=2, columns=cols, lazy=lazy, return_label=False)
+        assert len(a) == len(b) == N
+        for i in (0, 7, 33, N - 1):
+            _same_torch(a[i], b[i])
+    a = list(FitsTableIterableDataset(plain, hdu=2, columns=cols, batch_size=8))
+    b = list(FitsTableIterableDataset(packed, hdu=2, columns=cols, batch_size=8))
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        _same_torch(x, y)

@@ -123,6 +123,13 @@ class FitsTableDataset(Dataset[Any]):
         self._return_label = _check_return_label(return_label, labels)
         self.path = resolve_local_path(path)
         self.hdu = hdu
+        # A tile-compressed table (ZTABLE) is served from its decoded copy,
+        # kept for the life of the process (DataLoader workers read it too).
+        from .._table import ztable
+
+        self.path, self.hdu = ztable.localize(
+            self.path, hdu, columns=columns, where=where, pin=True
+        )
         self.columns = columns
         self.where = where
         self.transform = transform

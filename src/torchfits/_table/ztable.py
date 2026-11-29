@@ -538,6 +538,8 @@ class _Entry:
     columns: Optional[frozenset[int]]  # None: every column
     tiles: Optional[frozenset[int]]  # None: every tile
     pid: int
+    nbytes: int = 0  # allocated (a partial copy is sparse)
+    pinned: bool = False  # kept until exit (datasets hand it to workers)
 
     def covers(
         self, columns: Optional[frozenset[int]], tiles: Optional[frozenset[int]]
@@ -551,7 +553,11 @@ class _Entry:
         return True
 
 
-_MAX_ENTRIES = 8
+# Decoded copies kept per process (least recently used dropped first). A
+# reader that reopens its copy per batch (scans) relies on it staying put,
+# so copies are never dropped just because a newer one covers them.
+_MAX_ENTRIES = 16
+_MAX_BYTES = 4 << 30
 _lock = threading.Lock()
 _flags: "OrderedDict[tuple[Any, ...], Optional[tuple[int, tuple[str, ...]]]]" = (
     OrderedDict()
@@ -699,6 +705,28 @@ def _tile_set(
     return frozenset(tiles)
 
 
+def _evict_locked(newest: _Entry) -> list[_Entry]:
+    """Drop least recently used copies beyond the count and byte budgets."""
+    me = os.getpid()
+    dropped: list[_Entry] = []
+    while True:
+        live = [e for es in _entries.values() for e in es if not e.pinned]
+        total = sum(e.nbytes for e in live)
+        if len(live) <= _MAX_ENTRIES and total <= _MAX_BYTES:
+            return dropped
+        victim = next((e for e in live if e is not newest), None)
+        if victim is None:
+            return dropped
+        for key, entries in list(_entries.items()):
+            if victim in entries:
+                entries.remove(victim)
+                if not entries:
+                    del _entries[key]
+                break
+        if victim.pid == me:
+            dropped.append(victim)
+
+
 def row_ranges_for(
     *,
     row_slice: Any = None,
@@ -745,6 +773,7 @@ def localize(
     num_rows: int = -1,
     where: Optional[str] = None,
     row_ranges: Any = "auto",
+    pin: bool = False,
 ) -> tuple[Any, Any]:
     """``(path, hdu)`` of a decoded local copy when ``hdu`` is compressed.
 
@@ -752,7 +781,8 @@ def localize(
     ``start_row`` + ``num_rows``), or explicit 0-based half-open
     ``row_ranges``; ``columns`` is the projection (``None``: every column)
     and ``where=`` adds the columns its predicate names. Anything that is not
-    a tile-compressed table comes back unchanged.
+    a tile-compressed table comes back unchanged. ``pin=True`` keeps the
+    copy until the process exits (it is never evicted).
     """
     info = ztable_info(path, hdu)
     if info is None:
@@ -781,12 +811,14 @@ def localize(
         for entry in _entries.get(key, []):
             if entry.covers(cols, tiles) and os.path.exists(entry.path):
                 _entries.move_to_end(key)
+                entry.pinned = entry.pinned or pin
                 return entry.path, index
         key_lock = _key_locks.setdefault(key, threading.Lock())
     with key_lock:
         with _lock:
             for entry in _entries.get(key, []):
                 if entry.covers(cols, tiles) and os.path.exists(entry.path):
+                    entry.pinned = entry.pinned or pin
                     return entry.path, index
         fd, out = tempfile.mkstemp(suffix=".fits", dir=_private_dir())
         os.close(fd)
@@ -805,27 +837,21 @@ def localize(
             except OSError:
                 pass
             raise
-        entry = _Entry(out, cols, tiles, os.getpid())
+        try:
+            nbytes = int(getattr(os.stat(out), "st_blocks", 0)) * 512
+        except OSError:
+            nbytes = 0
+        entry = _Entry(out, cols, tiles, os.getpid(), nbytes, pin)
         evicted: list[_Entry] = []
         with _lock:
-            kept = [
-                e for e in _entries.get(key, []) if not entry.covers(e.columns, e.tiles)
-            ]
-            evicted.extend(e for e in _entries.get(key, []) if e not in kept)
-            _entries[key] = [*kept, entry]
+            _entries.setdefault(key, []).append(entry)
             _entries.move_to_end(key)
-            while sum(len(v) for v in _entries.values()) > _MAX_ENTRIES:
-                old_key = next(iter(_entries))
-                olds = _entries[old_key]
-                evicted.append(olds.pop(0))
-                if not olds:
-                    del _entries[old_key]
+            evicted = _evict_locked(entry)
         for old in evicted:
-            if old.pid == os.getpid():
-                try:
-                    os.unlink(old.path)
-                except OSError:
-                    pass
+            try:
+                os.unlink(old.path)
+            except OSError:
+                pass
         return out, index
 
 
