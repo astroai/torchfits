@@ -1,0 +1,169 @@
+"""User header cards that would make a written file wrong or non-standard.
+
+Each case used to write a file that fitsverify rejects, or that reads back
+different values: an int8 image whose replayed BZERO=0 undid the signed-byte
+convention, BLANK on a float image, and NaN / vector cells / TDIM in an ASCII
+table.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+import torch
+
+import torchfits
+from torchfits.hdu import HDUList, TensorHDU
+
+INT8 = torch.tensor([[-128, -1, 0, 127]], dtype=torch.int8)
+
+
+def _writers(path, data, header):
+    return {
+        "write": lambda: torchfits.write(path, data, header=header, overwrite=True),
+        "rice": lambda: torchfits.write(
+            path, data, header=header, overwrite=True, compress="RICE_1"
+        ),
+        "dict": lambda: torchfits.write(
+            path, {"data": data, "header": header}, overwrite=True
+        ),
+        "hdulist": lambda: HDUList([TensorHDU(data=data, header=header)]).write(
+            path, overwrite=True
+        ),
+        "write_tensor": lambda: torchfits.write_tensor(
+            path, data, header=header, overwrite=True
+        ),
+    }
+
+
+@pytest.mark.parametrize("writer", ["write", "rice", "dict", "hdulist", "write_tensor"])
+@pytest.mark.parametrize(
+    "header", [{"BZERO": 0}, {"bzero": 0, "BSCALE": 1}, {"BITPIX": 8, "BZERO": 0}]
+)
+def test_int8_header_bzero_does_not_override_signed_byte_convention(
+    tmp_path, writer, header
+):
+    path = str(tmp_path / "i8.fits")
+    _writers(path, INT8, {**header, "OBJECT": "x"})[writer]()
+    hdu = 1 if writer == "rice" else 0
+    assert torch.equal(torchfits.read(path, hdu=hdu), INT8)
+    assert torchfits.read_header(path, hdu=hdu)["OBJECT"] == "x"
+
+
+def test_int8_header_bzero_insert_and_replace_hdu(tmp_path):
+    path = str(tmp_path / "i8.fits")
+    torchfits.write(path, torch.zeros(1, 4, dtype=torch.int8), overwrite=True)
+    torchfits.insert_hdu(path, INT8, header={"BZERO": 0}, index=1)
+    torchfits.replace_hdu(path, 0, INT8, header={"BZERO": 0})
+    assert torch.equal(torchfits.read(path, hdu=0), INT8)
+    assert torch.equal(torchfits.read(path, hdu=1), INT8)
+
+
+@pytest.mark.parametrize("writer", ["write", "rice", "dict", "hdulist"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_blank_is_dropped_from_float_images(tmp_path, writer, dtype):
+    path = str(tmp_path / "f.fits")
+    data = torch.ones(4, 4, dtype=dtype)
+    with pytest.warns(UserWarning, match="BLANK"):
+        _writers(path, data, {"BLANK": -99, "OBJECT": "x"})[writer]()
+    hdu = 1 if writer == "rice" else 0
+    header = torchfits.read_header(path, hdu=hdu)
+    assert "BLANK" not in header and header["OBJECT"] == "x"
+    assert torch.equal(torchfits.read(path, hdu=hdu), data)
+
+
+def test_blank_from_an_integer_header_is_dropped_silently(tmp_path):
+    path = str(tmp_path / "f.fits")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        torchfits.write(
+            path, torch.ones(2, 2), header={"BITPIX": 16, "BLANK": -1}, overwrite=True
+        )
+    assert "BLANK" not in torchfits.read_header(path)
+
+
+def test_blank_kept_on_integer_images(tmp_path):
+    path = str(tmp_path / "i.fits")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        torchfits.write(
+            path,
+            torch.ones(2, 2, dtype=torch.int16),
+            header={"BLANK": -99},
+            overwrite=True,
+        )
+    assert torchfits.read_header(path)["BLANK"] == -99
+
+
+def _write_ascii(path, data, *, stream, **kw):
+    if stream:
+        with torchfits.table.writer(
+            path, overwrite=True, table_type="ascii", **kw
+        ) as w:
+            w.write(data)
+    else:
+        torchfits.table.write(path, data, overwrite=True, table_type="ascii", **kw)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "column",
+    [
+        np.array([1.0, np.nan]),
+        np.array([1.0, np.inf], dtype=np.float32),
+        torch.tensor([1.0, float("nan")]),
+        [1.0, float("-inf")],
+    ],
+    ids=["nan64", "inf32", "tensor", "list"],
+)
+def test_ascii_table_refuses_non_finite(tmp_path, stream, column):
+    path = tmp_path / "t.fits"
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        _write_ascii(str(path), {"a": column}, stream=stream)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "data, schema",
+    [
+        ({"a": np.arange(6.0).reshape(2, 3)}, None),
+        ({"a": np.arange(8.0).reshape(2, 2, 2)}, None),
+        ({"a": np.arange(4.0).reshape(2, 2)}, {"a": {"tdim": "(2)"}}),
+    ],
+    ids=["vector", "cell", "schema-tdim"],
+)
+def test_ascii_table_refuses_vector_cells_and_tdim(tmp_path, stream, data, schema):
+    path = tmp_path / "t.fits"
+    with pytest.raises(ValueError, match="ASCII tables"):
+        _write_ascii(str(path), data, stream=stream, schema=schema)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_ascii_table_drops_header_tdim(tmp_path, stream):
+    path = str(tmp_path / "t.fits")
+    with pytest.warns(UserWarning, match="TDIM1"):
+        _write_ascii(
+            path,
+            {"a": np.array([1.0, 2.0])},
+            stream=stream,
+            header={"TDIM1": "(1)", "OBJECT": "x"},
+        )
+    header = torchfits.read_header(path, hdu=1)
+    assert "TDIM1" not in header and header["OBJECT"] == "x"
+    assert torchfits.table.read(path).column("a").to_pylist() == [1.0, 2.0]
+
+
+def test_ascii_table_of_finite_scalars_still_writes(tmp_path):
+    path = str(tmp_path / "t.fits")
+    torchfits.table.write(
+        path,
+        {"a": np.array([1.5, -2.0]), "n": np.array([1, 2]), "s": ["x", "yy"]},
+        overwrite=True,
+        table_type="ascii",
+    )
+    got = torchfits.table.read(path).to_pydict()
+    assert got == {"a": [1.5, -2.0], "n": [1, 2], "s": ["x", "yy"]}

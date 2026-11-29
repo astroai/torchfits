@@ -170,6 +170,10 @@ class TableWriter:
         self._schema = (
             {str(k): dict(v or {}) for k, v in schema.items()} if schema else None
         )
+        if kind == "ascii":
+            from .._io_engine._write_helpers import _ascii_table_header
+
+            hdr = _ascii_table_header(hdr)
         self._header = _write_boundary_header(hdr) if hdr else None
         self._checksum = bool(checksum)
         self._native: Any = None

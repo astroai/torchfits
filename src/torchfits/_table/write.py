@@ -94,6 +94,10 @@ def write(
         hdr["EXTNAME"] = str(extname)
     else:
         hdr = header
+    if table_kind == "ascii":
+        from .._io_engine._write_helpers import _ascii_table_header
+
+        hdr = _ascii_table_header(hdr)
     import torchfits
     from .._io_engine._write_helpers import QuantizeError
     from .._io_engine._write_helpers import (

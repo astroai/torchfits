@@ -92,6 +92,11 @@ except for a `where=` predicate that compares a string column.
   `RuntimeWarning`, as the row mutations already did.
 - A column with an explicit repeat of 1 (`TFORM = '1E'`) reads as a scalar
   Arrow array, as `schema()` describes it, instead of `FixedSizeList[1]`.
+- `table.write` / `table.writer` with `table_type="ascii"` raise
+  `ValueError` for NaN or infinite values (1.3 wrote a file no reader could
+  parse back), for vector or N-D cells (1.3 wrote their elements as extra
+  rows) and for a `tdim` in `schema=`; a `TDIMn` card in `header=` is
+  dropped with a `UserWarning`. Use a binary table for such data.
 
 **Images and compression**
 
@@ -100,6 +105,11 @@ except for a `where=` predicate that compares a string column.
   NaN. 1.3 stored them as arbitrary integers that every reader decoded as
   garbage, so rewrite such files from their source data. NaN-free and
   lossless (`GZIP_1`) images are written exactly as before.
+- A `BZERO` / `BSCALE` in `header=` no longer applies to an `int8` image
+  (1.3 replayed `BZERO = 0` over the signed-byte `BZERO = -128`, shifting
+  every value by 128), as it already did not for unsigned images. `BLANK` in
+  `header=` is dropped from a float image, with a `UserWarning` (FITS allows
+  it only on integer images; fitsverify rejected the file).
 
 **Datasets and transforms**
 

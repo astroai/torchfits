@@ -396,7 +396,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `header` | `dict` or `None` | `None` | FITS header key-value pairs |
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`) |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
-| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"` |
+| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector or N-D cells and `schema=` `tdim` raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. Not supported for batch streams (`ValueError`). |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
 

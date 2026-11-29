@@ -147,6 +147,12 @@ Runnable examples for each feature:
   2); `BUNIT` / `DATAMIN` / `DATAMAX` dropped or checked when stale; `verify`
   exits 3 on a truncated file; strict-JSON `table` previews.
 
+- Header cards that contradicted the data are no longer written: a
+  `BZERO`/`BSCALE` in `header=` no longer shifts an `int8` image by 128,
+  `BLANK` is dropped from float images (with a `UserWarning`). ASCII tables
+  (`table_type="ascii"`) refuse NaN/infinite values and vector cells
+  (`ValueError`; 1.3 wrote unreadable files or extra rows) and drop `TDIMn`
+  header cards with a `UserWarning`.
 - Writers refuse to publish over a directory (`IsADirectoryError`) or a
   FIFO, socket or device (`OSError`) at the output path and leave it as it
   was; this covers `table.write_parquet` / `write_csv` / `write_ipc`,

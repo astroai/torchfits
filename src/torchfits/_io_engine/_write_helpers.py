@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -596,6 +597,42 @@ _STORAGE_BITPIX = {
 }
 
 
+def _without_cards(header: Any, names: tuple[str, ...]) -> Header:
+    """A copy of *header* without the cards *names* (any key spelling the
+    writer would upper-case to one of them)."""
+    out = Header(header)
+    for key in [k for k in out.keys() if str(k).strip().upper() in names]:
+        del out[key]
+    return out
+
+
+def _without_float_blank(header: Any) -> Any:
+    """*header* without ``BLANK``, which FITS forbids on a floating-point
+    image (NaN marks its undefined pixels; fitsverify rejects the file).
+
+    Dropped silently when the header's own ``BITPIX`` is an integer one (a
+    header copied from integer data, whose scale cards go the same way),
+    with a ``UserWarning`` otherwise.
+    """
+    keys = [k for k in header.keys() if str(k).strip().upper() == "BLANK"]
+    if not keys:
+        return header
+    getter = getattr(header, "get", None)
+    bitpix = getter("BITPIX") if getter is not None else None
+    try:
+        integer_source = bitpix is not None and int(bitpix) > 0
+    except (TypeError, ValueError):
+        integer_source = False
+    if not integer_source:
+        warnings.warn(
+            "dropped BLANK from the header of a floating-point image: FITS "
+            "allows BLANK only on integer images (NaN marks undefined pixels)",
+            UserWarning,
+            stacklevel=4,
+        )
+    return _without_cards(header, ("BLANK",))
+
+
 def _drop_stale_integer_scale_cards(
     header: Optional[Dict[str, Any]],
     tensor: Tensor,
@@ -610,9 +647,19 @@ def _drop_stale_integer_scale_cards(
     storage BITPIX; the unsigned/int8 conventions then add their own cards.
     Float headers (BITPIX < 0) keep an explicit BSCALE on floats; quantize
     stamps BITPIX=16 on its own header, so those writes keep the cards.
+
+    An int8 tensor always loses the header's BSCALE/BZERO: its storage is
+    the signed-byte convention (BITPIX = 8, BZERO = -128) that CFITSIO
+    writes itself, and a replayed ``BZERO = 0`` (a header copied from a
+    uint8 file) would shift every value by 128 -- the unsigned dtypes'
+    convention cards override the header the same way.
     """
     if header is None:
         return header
+    if tensor.dtype == torch.int8 and header:
+        header = _without_cards(header, ("BSCALE", "BZERO"))
+    if tensor.is_floating_point() and header:
+        header = _without_float_blank(header)
     getter = getattr(header, "get", None)
     bitpix = getter("BITPIX") if getter is not None else None
     try:
@@ -1365,6 +1412,75 @@ def _warn_clipped_string_columns(
             )
 
 
+def _check_ascii_table_columns(
+    table_dict: Dict[str, Any], schema: Dict[str, Dict[str, Any]]
+) -> None:
+    """Refuse what an ASCII table (``XTENSION = 'TABLE'``) cannot store.
+
+    Its cells are single values in fixed-width text: a vector or N-D cell
+    (CFITSIO wrote its elements as extra rows) and a ``TDIM`` are not part
+    of the format, and a NaN or infinity is written as text that no FITS
+    reader -- torchfits included -- can parse back. A binary table stores
+    all of them.
+    """
+    import numpy as np
+
+    hint = "; write a binary table (table_type='binary') instead"
+    for name, value in table_dict.items():
+        meta = schema.get(str(name)) or {}
+        if meta.get("dim") is not None or meta.get("tdim") is not None:
+            raise ValueError(
+                f"column {name!r}: ASCII tables have no TDIM (cell shape){hint}"
+            )
+        shape = getattr(value, "shape", None)
+        if shape is not None and len(shape) > 1:
+            raise ValueError(
+                f"column {name!r}: ASCII tables hold one value per cell, got "
+                f"cells of shape {tuple(shape[1:])}{hint}"
+            )
+        if isinstance(value, Tensor):
+            bad = value.is_floating_point() and not bool(torch.isfinite(value).all())
+        elif isinstance(value, np.ndarray):
+            bad = value.dtype.kind == "f" and not bool(np.isfinite(value).all())
+        elif isinstance(value, (list, tuple)):
+            bad = any(
+                isinstance(v, (float, np.floating)) and not math.isfinite(v)
+                for v in value
+            )
+        else:
+            continue
+        if bad:
+            raise ValueError(
+                f"column {name!r}: an ASCII table cannot store NaN or infinite "
+                f"values (they read back as unparseable text){hint}"
+            )
+
+
+def _ascii_table_header(header: Any) -> Any:
+    """*header* without ``TDIMn`` cards, which an ASCII table may not carry
+    (a header copied from a binary table has them); warns when it drops one."""
+    if not header:
+        return header
+    stale = [
+        k
+        for k in header.keys()
+        if str(k).strip().upper().startswith("TDIM") and str(k).strip()[4:].isdigit()
+    ]
+    if not stale:
+        return header
+    warnings.warn(
+        f"dropped {', '.join(str(k) for k in stale)} from the header: ASCII "
+        "tables have no TDIM (cell shape) keywords",
+        UserWarning,
+        stacklevel=3,
+    )
+    out = Header(header)
+    for key in stale:
+        if key in out:
+            del out[key]
+    return out
+
+
 def _prepare_unsigned_table_data_for_write(
     table_dict: Dict[str, Any],
     schema: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -1381,6 +1497,8 @@ def _prepare_unsigned_table_data_for_write(
     }
     for col_name, meta in prepared_schema.items():
         _validate_schema_numerics(col_name, meta)
+    if ascii_table:
+        _check_ascii_table_columns(table_dict, prepared_schema)
     changed = False
 
     for name, value in table_dict.items():
