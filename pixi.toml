@@ -88,6 +88,9 @@ current-source-gate = "pixi install --locked && pixi run preflight-push && pixi 
 test = "pixi run dev && KMP_DUPLICATE_LIB_OK=TRUE pytest tests/"
 # Large-scale probes: multi-GB sparse files, a real 2.1 GB table write, 10k HDUs/files (minutes, ~5 GB free disk).
 test-scale = "pixi run dev && KMP_DUPLICATE_LIB_OK=TRUE pytest tests/ -m performance --run-performance -q"
+# The fuzz lane (tests marked fuzz; engine and knobs in tests/_fuzz.py): the PR suite runs it at fixed seeds and
+# small counts; this runs 10x the cases, at most 2 minutes per fuzz test. fuzz-nightly.yml is the long run.
+test-fuzz = "pixi run dev && KMP_DUPLICATE_LIB_OK=TRUE TORCHFITS_FUZZ_SCALE=10 TORCHFITS_FUZZ_BUDGET=120 pytest tests/ -m fuzz -q -rfE"
 release-gate = "pixi run dev && KMP_DUPLICATE_LIB_OK=TRUE pytest tests/test_package_isolation.py tests/test_docs_integrity.py tests/test_fits_schema.py tests/test_read_policy.py tests/test_examples_runner.py tests/test_transforms.py tests/test_release_smoke.py tests/test_public_boundary.py tests/test_http_probe_fixture.py -q && pixi run docs-contract && pixi run docs-links"
 lint = "ruff check . && ruff format ."
 preflight-push = "ruff check . && ruff format --check . && mypy src/torchfits && python -m compileall -q src/torchfits tests && pixi run check-lane && pixi run changelog-check"

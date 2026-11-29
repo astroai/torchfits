@@ -12,12 +12,15 @@ the same rows in random batch splits.
 
 from __future__ import annotations
 
+import _fuzz as fuzz
 import numpy as np
 import pyarrow as pa
 import pytest
 
 import torchfits
 from torchfits.where import evaluate_where, parse_where_expression
+
+pytestmark = pytest.mark.fuzz
 
 INTS = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"]
 
@@ -127,8 +130,9 @@ def _predicate(rng, data) -> str:
     return " AND ".join(parts)
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", fuzz.seeds(8))
 def test_table_paths_agree(tmp_path, seed):
+    fuzz.check_budget("table-paths")
     rng = np.random.default_rng(seed)
     n = int(rng.choice([0, 1, 7, 300]))
     data, schema = _table(rng, n)
