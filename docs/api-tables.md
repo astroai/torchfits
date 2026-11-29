@@ -608,7 +608,11 @@ with torchfits.table.writer(
   `TSCAL`/`TZERO` as in `table.write()`: the first batch with rows gets
   exactly the robust range `table.write(quantize=)` would give it, and that
   scale is fixed for the stream -- later values outside the first batch's
-  range are clipped to it. Every quantized column declares `TNULL = -32767`
+  range are clipped to it. A first batch whose column holds a single value
+  (a constant, or all zeros under `keep_zero`) warns (`UserWarning`): every
+  later value of that column would be stored as that value. One with no
+  finite value at all raises `QuantizeError`, naming the column. Start the
+  stream with a representative batch. Every quantized column declares `TNULL = -32767`
   up front so NaN in any batch reads back as null. A selected column whose
   later batch is not floating-point raises `TypeError`; binary tables only.
 - **Append.** `append=True` adds the table as a new HDU after the last HDU of
@@ -663,7 +667,8 @@ cards as stored (`ZTABLE`, `ZFORMn`, `ZCTYPn`, ...), as for compressed images.
 
 A read decodes only the row tiles its `row_slice` / `rows` /
 `start_row`–`num_rows` window touches and the columns it projects (plus its
-`where=` columns), natively and on all cores, into an uncompressed temporary
+`where=` columns) -- reading only those tiles' compressed bytes, their
+variable-length arrays included -- natively and on all cores, into an uncompressed temporary
 copy (a sparse file under the system temp directory, `TMPDIR`); later reads
 that need no more than a copy holds reuse it, so a scan decodes once. A row
 window costs the whole tiles it touches: write with a smaller `tile_rows`
@@ -671,7 +676,10 @@ when random row access matters more than the last few percent of ratio. Copies
 are dropped least recently used first and removed at exit. Mutations
 (`append_rows`, `insert_column`, ...) refuse a compressed table with
 `ValueError`: expand it with `torchfits decompress` first. Corrupt tiles
-raise `ValueError` naming the tile and column.
+raise `ValueError` naming the tile and column. `fpack -table` output of a
+table that has a `THEAP` card keeps that `THEAP` and writes the heap there
+without counting the gap in `PCOUNT` (not standard, but what `funpack`
+reads): torchfits reads it too, with the heap bounded by the end of the file.
 
 **Writing.** `table.write(..., compress=...)` and
 `table.writer(..., compress=...)`:
@@ -701,6 +709,19 @@ variable-length bit columns (`PX`) cannot be compressed (`ValueError`; fpack
 would drop their bits). The output expands with `funpack` byte for byte to
 the uncompressed table, and with the default codecs and tiles it is as large
 as `fpack -table`'s.
+
+**Interoperability limits.**
+
+- `funpack` (CFITSIO up to at least 4.6) aborts with a double free on a
+  compressed table with a variable-length string column (`PA`), its own
+  `fpack -table` output included. torchfits writes and reads such tables
+  correctly; expand them with `torchfits decompress` rather than `funpack`.
+- A `THEAP` card of the source table is not kept in the compressed header (it
+  would describe the wrong heap). The decompressed table therefore lacks it --
+  harmless for the data, since `THEAP` then equals its default -- but a
+  `CHECKSUM` restored from `ZHECKSUM` no longer matches the restored header.
+  Run `torchfits.write_checksums()` on the
+  decompressed file if the source table carried both `THEAP` and `CHECKSUM`.
 
 ---
 

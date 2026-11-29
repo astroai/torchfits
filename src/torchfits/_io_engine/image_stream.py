@@ -559,6 +559,8 @@ class ImageWriter:
         else:
             if isinstance(at, (str, bytes)) or not isinstance(at, Sequence):
                 raise TypeError("at must be a sequence of ints (one per image axis)")
+            if any(isinstance(v, bool) for v in at):
+                raise TypeError("at must hold ints, not bools (True means index 1)")
             try:
                 start = tuple(operator.index(v) for v in at)
             except TypeError:

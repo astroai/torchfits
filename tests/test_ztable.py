@@ -559,6 +559,104 @@ def test_fpack_output_reads_identically(tmp_path):
     assert header[f"ZCTYP{ARROW_COLS.index('nul') + 2}"] == "GZIP_2"
 
 
+def _fpack_theap_layout(tmp_path, truncate=0):
+    """A compressed table laid out as fpack writes one whose source had a
+    THEAP card: THEAP kept (the uncompressed table's size), the heap at
+    THEAP, and PCOUNT counting the heap alone, not the gap."""
+    rng = np.random.default_rng(11)
+    data = {
+        "k": np.arange(400, dtype=np.int32),
+        "v": [rng.normal(size=i % 5) for i in range(400)],
+    }
+    plain = str(tmp_path / "theap_plain.fits")
+    torchfits.table.write(plain, data)
+    packed = str(tmp_path / "theap_packed.fits")
+    ztable.compress_file(plain, packed, tile_rows=50)
+    hstart, dstart, _end, raw = ztable._walk(packed)[1]
+    cards = ztable._cards(raw)
+    theap = ztable._int_value(cards, "ZNAXIS1") * ztable._int_value(cards, "ZNAXIS2")
+    table = ztable._int_value(cards, "NAXIS1") * ztable._int_value(cards, "NAXIS2")
+    heap = ztable._int_value(cards, "PCOUNT")
+    assert theap > table
+    with open(packed, "rb") as f:
+        blob = f.read()
+    body = blob[dstart : dstart + table] + bytes(theap - table)
+    body += blob[dstart + table : dstart + table + heap]
+    body = body[: len(body) - truncate]
+    out = str(tmp_path / "theap_fpack.fits")
+    with open(out, "wb") as f:
+        f.write(blob[:hstart])
+        f.write(ztable.header_block([*cards, ztable._int_card("THEAP", theap)]))
+        f.write(body + bytes(-len(body) % 2880))
+    return plain, out
+
+
+def test_row_window_reads_only_its_tiles_variable_length_arrays(tmp_path):
+    # A read of some tiles with a VLA column reads the heap ranges of their
+    # arrays, not the whole heap: a file cut short in the last tile's bytes
+    # still serves the first tiles (the whole-heap read refused it).
+    data = {"k": np.arange(400, dtype=np.int32)}
+    data["v"] = [np.arange(i % 7, dtype=np.float64) * i for i in range(400)]
+    packed = str(tmp_path / "vla.fits")
+    torchfits.table.write(packed, data, compress=True, tile_rows=50)
+    _hstart, dstart, _end, raw = ztable._walk(packed)[1]
+    cards = ztable._cards(raw)
+    used = dstart + ztable._int_value(cards, "NAXIS1") * ztable._int_value(
+        cards, "NAXIS2"
+    )
+    used += ztable._int_value(cards, "PCOUNT")
+    cut = str(tmp_path / "cut.fits")
+    with open(packed, "rb") as f:
+        blob = f.read()
+    with open(cut, "wb") as f:
+        f.write(blob[: used - 8])
+    got = torchfits.table.read_torch(cut, 1, start_row=1, num_rows=60)
+    want = torchfits.table.read_torch(packed, 1, start_row=1, num_rows=60)
+    _same_torch(got, want)
+    with pytest.raises(ValueError):
+        torchfits.table.read_torch(cut, 1)
+
+
+def test_fpack_theap_gap_layout_reads(tmp_path):
+    # Not counting the gap in PCOUNT is not standard, but it is what CFITSIO
+    # writes and funpack reads; the heap is bounded by the file instead.
+    plain, packed = _fpack_theap_layout(tmp_path)
+    _same_torch(
+        torchfits.table.read_torch(plain, 1), torchfits.table.read_torch(packed, 1)
+    )
+
+
+def test_fpack_theap_gap_past_the_file_end_names_the_cause(tmp_path):
+    _plain, packed = _fpack_theap_layout(tmp_path, truncate=3000)
+    with pytest.raises(ValueError, match="THEAP gap that PCOUNT does not count"):
+        torchfits.table.read_torch(packed, 1)
+
+
+def test_fpack_output_of_a_table_with_theap_reads(tmp_path):
+    fpack = _tool("fpack")
+    if fpack is None:
+        pytest.skip("fpack not available")
+    data, schema = _kitchen_sink(2000, seed=9)
+    plain = str(tmp_path / "plain.fits")
+    torchfits.table.write(plain, data, schema=schema)
+    nbytes = (
+        torchfits.read_header(plain, 1)["NAXIS1"]
+        * torchfits.read_header(plain, 1)["NAXIS2"]
+    )
+    hstart, dstart, end, raw = ztable._walk(plain)[1]
+    with open(plain, "rb") as f:
+        blob = f.read()
+    head = ztable.header_block([*ztable._cards(raw), ztable._int_card("THEAP", nbytes)])
+    with open(plain, "wb") as f:
+        f.write(blob[:hstart] + head + blob[dstart:end])
+    packed = str(tmp_path / "plain.fits.fz")
+    subprocess.run([fpack, "-table", plain], check=True, capture_output=True)
+    assert torchfits.read_header(packed, 1)["THEAP"] == nbytes
+    _same_torch(
+        torchfits.table.read_torch(plain, 1), torchfits.table.read_torch(packed, 1)
+    )
+
+
 # --- corrupt input -----------------------------------------------------------
 
 _FUZZ_SCRIPT = textwrap.dedent(
@@ -670,6 +768,67 @@ def test_header_sizes_the_file_cannot_hold_are_refused(tmp_path):
     bad = _lying_header(tmp_path, 10**9, 10**9)
     with pytest.raises(ValueError, match="cannot come from"):
         torchfits.table.read_torch(bad, 1)
+
+
+def test_p_descriptors_past_2_gib_are_unsigned(tmp_path, monkeypatch):
+    # A 'P' heap between 2 and 4 GiB is valid (CFITSIO writes the 32-bit
+    # descriptors unsigned and the table readers read them so); the codec
+    # read them signed and refused the table as "negative array descriptor".
+    off = 3 << 30
+    be = lambda v, dt: np.array(v, dtype=dt).tobytes()  # noqa: E731
+    rows = b"".join(
+        be([5, off if i % 2 else 0], ">u4") + be(i, ">i4") for i in range(4)
+    )
+    cards = [
+        ztable._str_card("XTENSION", "BINTABLE"),
+        ztable._int_card("BITPIX", 8),
+        ztable._int_card("NAXIS", 2),
+        ztable._int_card("NAXIS1", 12),
+        ztable._int_card("NAXIS2", 4),
+        ztable._int_card("PCOUNT", off + 5),
+        ztable._int_card("GCOUNT", 1),
+        ztable._int_card("TFIELDS", 2),
+        ztable._str_card("TTYPE1", "v"),
+        ztable._str_card("TFORM1", "1PB(5)"),
+        ztable._str_card("TTYPE2", "k"),
+        ztable._str_card("TFORM2", "J"),
+    ]
+    plain = str(tmp_path / "bigheap.fits")
+    with open(plain, "wb") as f:  # sparse: only the arrays are written
+        f.write(ztable._PRIMARY + ztable.header_block(cards))
+        start = f.tell()
+        f.write(rows + b"hello")
+        f.seek(start + len(rows) + off)
+        f.write(b"world")
+        end = start + len(rows) + off + 5
+        f.truncate(end + (-end % 2880))
+    if os.stat(plain).st_blocks * 512 > (1 << 30):
+        pytest.skip("no sparse files on this filesystem")
+    packed = str(tmp_path / "bigheap_z.fits")
+    ztable.compress_file(plain, packed)
+    # A mostly-hole heap is far beyond any codec ratio: lift that check to
+    # exercise the decoder.
+    monkeypatch.setattr(ztable, "_check_plausible", lambda *a, **k: None)
+    torchfits.table.clear_cache()
+    got = torchfits.table.read_torch(packed, 1)["v"]
+    assert [bytes(t.tolist()) for t in got] == [b"hello", b"world"] * 2
+    torchfits.table.clear_cache()
+
+
+def test_table_info_names_a_missing_zform(pair, tmp_path):
+    _plain, packed = pair
+    raw = bytearray(open(packed, "rb").read())
+    hstart, dstart = ztable._walk(packed)[2][:2]
+    head = raw[hstart:dstart]
+    at = next(i for i in range(0, len(head), 80) if head[i : i + 8] == b"ZFORM2  ")
+    head[at : at + 8] = b"XFORM2  "
+    raw[hstart:dstart] = head
+    bad = str(tmp_path / "nozform.fits")
+    with open(bad, "wb") as f:
+        f.write(raw)
+    name = torchfits.read_table_info(packed, 2)["colnames"][1]
+    with pytest.raises(ValueError, match=f"no ZFORM2 card .*{name}"):
+        torchfits.read_table_info(bad, 2)
 
 
 def test_a_copy_just_handed_out_survives_the_entry_budget(pair, monkeypatch):

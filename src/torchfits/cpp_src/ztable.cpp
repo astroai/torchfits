@@ -117,10 +117,12 @@ void store_be64(uint8_t* p, uint64_t v) {
     }
 }
 
-// Signed value of a big-endian descriptor field (P: 32-bit, Q: 64-bit).
-int64_t load_be_signed(const uint8_t* p, int nbytes) {
+// Value of a big-endian descriptor field. 'P' fields (32-bit) are unsigned,
+// as CFITSIO writes them and the table readers read them (a heap between 2
+// and 4 GiB); 'Q' fields (64-bit) are signed, so a negative one is refused.
+int64_t load_descriptor(const uint8_t* p, int nbytes) {
     const uint64_t v = load_be(p, nbytes);
-    if (nbytes == 4) return static_cast<int32_t>(static_cast<uint32_t>(v));
+    if (nbytes == 4) return static_cast<int64_t>(static_cast<uint32_t>(v));
     return static_cast<int64_t>(v);
 }
 
@@ -379,6 +381,7 @@ struct Layout {
     int64_t c_heap_size = 0;   // heap bytes (PCOUNT minus the gap)
     std::vector<int64_t> c_desc_offset;  // per column, in the compressed row
     std::vector<int> c_desc_width;       // 8 (P) or 16 (Q)
+    bool heap_clipped = false;  // THEAP gap: the file ends before THEAP + PCOUNT
 };
 
 bool read_key_string(fitsfile* f, const std::string& key, std::string* out) {
@@ -427,14 +430,34 @@ Layout read_layout(fitsfile* f) {
     const int64_t pcount = read_key_ll(f, "PCOUNT", false, 0);
     const int64_t table_bytes = checked_mul(L.c_naxis1, L.c_naxis2, "compressed table size");
     L.c_heap_start = read_key_ll(f, "THEAP", false, table_bytes);
-    if (pcount < 0 || L.c_heap_start < table_bytes || L.c_heap_start - table_bytes > pcount)
+    if (pcount < 0 || L.c_heap_start < table_bytes)
         corrupt("compressed heap outside the data unit (THEAP/PCOUNT)");
-    L.c_heap_size = pcount - (L.c_heap_start - table_bytes);
     if (L.c_naxis2 < L.ntiles) corrupt("fewer compressed rows than row tiles (NAXIS2 < ZNAXIS2 / ZTILELEN)");
 
     LONGLONG headstart = 0, dataend = 0;
     fits_get_hduaddrll(f, &headstart, &L.data_start, &dataend, &status);
     if (status) fits_fail("cannot locate the data unit", status);
+
+    const int64_t gap = L.c_heap_start - table_bytes;
+    if (gap == 0) {
+        L.c_heap_size = pcount;
+    } else {
+        // A THEAP gap. The standard counts it in PCOUNT (heap = PCOUNT -
+        // gap); CFITSIO (fpack) keeps the uncompressed table's THEAP and
+        // writes the heap there with PCOUNT = the heap alone, so its heap
+        // runs past the declared data unit (funpack reads it). Accept both,
+        // as CFITSIO does, but never past the end of the file.
+        const int64_t heap_pos = checked_add(static_cast<int64_t>(L.data_start), L.c_heap_start, "THEAP");
+        const int64_t file_size = static_cast<int64_t>(f->Fptr->logfilesize);
+        if (heap_pos > file_size)
+            corrupt("THEAP puts the heap past the end of the file (a THEAP gap that PCOUNT does not count?)");
+        if (gap > pcount && file_size - heap_pos < pcount)
+            corrupt("the heap at THEAP (a THEAP gap that PCOUNT does not count, as fpack writes "
+                    "it) runs past the end of the file");
+        L.c_heap_size = std::min<int64_t>(pcount, file_size - heap_pos);
+        L.heap_clipped = L.c_heap_size < pcount;
+        if (gap <= pcount) L.c_heap_size = std::max<int64_t>(L.c_heap_size, pcount - gap);
+    }
 
     int64_t row_offset = 0, c_offset = 0;
     for (int i = 0; i < L.ncols; ++i) {
@@ -549,8 +572,15 @@ int64_t block_bytes(const Layout& L, const Column& col, int64_t tile, int64_t* f
     return col.vla ? checked_add(fixed, checked_mul(16, trows, "tile size"), "tile size") : fixed;
 }
 
+// Bytes [start, start + len) of the compressed heap, held at `base`.
+struct HeapView {
+    const uint8_t* base = nullptr;
+    int64_t start = 0;
+    int64_t len = 0;
+};
+
 void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_t* src, const Block& blk,
-                  const uint8_t* cheap, const DecodeTarget& out) {
+                  const HeapView& heap, const DecodeTarget& out) {
     const int64_t first_row = tile * L.tile_rows;
     const int64_t trows = std::min(L.tile_rows, L.naxis2 - first_row);
     const std::string what = "tile " + std::to_string(tile + 1) + " of column " + std::to_string(col.index + 1);
@@ -587,12 +617,12 @@ void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_
     const uint8_t* pairs = cm.data() + fixed;
     HeapRun run(out);
     for (int64_t r = 0; r < trows; ++r) {
-        const int64_t clen = load_be_signed(pairs + 16 * r, 8);
-        const int64_t coff = load_be_signed(pairs + 16 * r + 8, 8);
+        const int64_t clen = load_descriptor(pairs + 16 * r, 8);
+        const int64_t coff = load_descriptor(pairs + 16 * r + 8, 8);
         if (clen == 0) continue;
         const uint8_t* d = cm.data() + r * col.row_bytes;
-        const int64_t vlen = load_be_signed(d, dw);
-        const int64_t voff = load_be_signed(d + dw, dw);
+        const int64_t vlen = load_descriptor(d, dw);
+        const int64_t voff = load_descriptor(d + dw, dw);
         const std::string rw = "row " + std::to_string(first_row + r + 1) + " of column " + std::to_string(col.index + 1);
         if (clen < 0 || coff < 0 || vlen < 0 || voff < 0) corrupt("negative array descriptor in " + rw);
         if (coff > L.c_heap_size || clen > L.c_heap_size - coff) corrupt("compressed array of " + rw + " lies outside the heap");
@@ -600,7 +630,9 @@ void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_
         if (voff > out.heap_size || vbytes > out.heap_size - voff) corrupt("array of " + rw + " lies outside the heap");
         if (clen != vbytes && !expands_plausibly(clen, vbytes))
             corrupt("array of " + rw + " declares more bytes than its compressed size can hold");
-        const uint8_t* csrc = cheap + coff;
+        if (coff < heap.start || clen > heap.start + heap.len - coff)
+            corrupt("compressed array of " + rw + " lies outside the heap bytes read for its tile");
+        const uint8_t* csrc = heap.base + (coff - heap.start);
         uint8_t* vdst = run.reserve(voff, vbytes);
         if (clen == vbytes) {
             std::memcpy(vdst, csrc, static_cast<size_t>(vbytes));  // stored uncompressed
@@ -681,6 +713,8 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
         int64_t tile;
         Block blk;
         size_t src = 0;  // offset of the block's bytes in `buf`
+        HeapView heap;   // VLA columns: the heap bytes holding its arrays
+        int64_t span_lo = 0, span_hi = 0;
     };
     std::vector<Job> jobs;
     bool any_vla = false;
@@ -690,10 +724,14 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
             if (col.repeat == 0) continue;
             const uint8_t* d = ctable.data() + t * L.c_naxis1 + L.c_desc_offset[c];
             const int w = L.c_desc_width[c] / 2;
-            Block b{load_be_signed(d, w), load_be_signed(d + w, w)};
+            Block b{load_descriptor(d, w), load_descriptor(d + w, w)};
             if (b.len <= 0 || b.off < 0 || b.off > L.c_heap_size || b.len > L.c_heap_size - b.off)
                 corrupt("tile " + std::to_string(t + 1) + " of column " + std::to_string(c + 1) +
-                        " has an invalid heap descriptor");
+                        " has an invalid heap descriptor" +
+                        (L.heap_clipped ? std::string(" (the file ends before THEAP + PCOUNT: a THEAP gap that "
+                                                      "PCOUNT does not count, as fpack writes it, with the heap "
+                                                      "truncated?)")
+                                        : std::string()));
             if (!expands_plausibly(b.len, block_bytes(L, col, t)))
                 corrupt("tile " + std::to_string(t + 1) + " of column " + std::to_string(c + 1) +
                         " declares more bytes than its compressed size can hold");
@@ -703,11 +741,13 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
     }
     if (jobs.empty()) return;
 
-    // Read the compressed bytes: the whole heap when VLA arrays are needed
-    // (their locations are only known after decoding), else the blocks.
+    // Read the compressed bytes: the whole heap for a read of every tile
+    // with VLA columns (or when the blocks are most of it), else the
+    // blocks, then the heap ranges their VLA arrays occupy.
     std::vector<uint8_t> buf;
+    std::vector<std::vector<uint8_t>> spans;
     const LONGLONG heap_pos = L.data_start + L.c_heap_start;
-    bool whole_heap = any_vla;
+    bool whole_heap = any_vla && static_cast<int64_t>(tiles.size()) == L.ntiles;
     if (!whole_heap) {
         int64_t total = 0;
         for (auto& j : jobs) total += j.blk.len;
@@ -721,7 +761,10 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
         }
         buf.resize(static_cast<size_t>(L.c_heap_size));
         read_bytes(h.fptr, heap_pos, L.c_heap_size, buf.data());
-        for (auto& j : jobs) j.src = static_cast<size_t>(j.blk.off);
+        for (auto& j : jobs) {
+            j.src = static_cast<size_t>(j.blk.off);
+            j.heap = HeapView{buf.data(), 0, L.c_heap_size};
+        }
     } else {
         std::vector<size_t> order(jobs.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -736,6 +779,64 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
             read_bytes(h.fptr, heap_pos + jobs[i].blk.off, jobs[i].blk.len, buf.data() + pos);
             jobs[i].src = pos;
             pos += static_cast<size_t>(jobs[i].blk.len);
+        }
+        if (any_vla) {
+            // Where each VLA block's arrays sit: its (len, off) pairs, read
+            // from the block (decoded again by decode_block). Pairs that are
+            // invalid are skipped here and refused by decode_block.
+            core::parallel_for(0, static_cast<int64_t>(jobs.size()), 1, [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    Job& j = jobs[static_cast<size_t>(i)];
+                    const Column& col = L.cols[j.col];
+                    if (!col.vla) continue;
+                    int64_t fixed = 0;
+                    const int64_t full = block_bytes(L, col, j.tile, &fixed);
+                    std::vector<uint8_t> cm(static_cast<size_t>(full));
+                    const std::string what =
+                        "tile " + std::to_string(j.tile + 1) + " of column " + std::to_string(j.col + 1);
+                    gunzip_exact(buf.data() + j.src, static_cast<size_t>(j.blk.len), cm.data(),
+                                 static_cast<size_t>(full), what.c_str());
+                    int64_t lo = INT64_MAX, hi = 0;
+                    for (int64_t k = 0; k < (full - fixed) / 16; ++k) {
+                        const int64_t clen = load_descriptor(cm.data() + fixed + 16 * k, 8);
+                        const int64_t coff = load_descriptor(cm.data() + fixed + 16 * k + 8, 8);
+                        if (clen <= 0 || coff < 0 || coff > L.c_heap_size || clen > L.c_heap_size - coff) continue;
+                        lo = std::min(lo, coff);
+                        hi = std::max(hi, coff + clen);
+                    }
+                    if (hi > 0) {
+                        j.span_lo = lo;
+                        j.span_hi = hi;
+                    }
+                }
+            });
+            // Merge the spans (gaps under 1 MiB are read through) and read them.
+            std::vector<std::pair<int64_t, int64_t>> ranges;
+            for (const auto& j : jobs)
+                if (j.span_hi > j.span_lo) ranges.emplace_back(j.span_lo, j.span_hi);
+            std::sort(ranges.begin(), ranges.end());
+            std::vector<std::pair<int64_t, int64_t>> merged;
+            for (const auto& r : ranges) {
+                if (!merged.empty() && r.first <= merged.back().second + (int64_t(1) << 20))
+                    merged.back().second = std::max(merged.back().second, r.second);
+                else
+                    merged.push_back(r);
+            }
+            spans.resize(merged.size());
+            for (size_t m = 0; m < merged.size(); ++m) {
+                const int64_t n = merged[m].second - merged[m].first;
+                ffmbyt(h.fptr, heap_pos + merged[m].second - 1, REPORT_EOF, &status);
+                if (status) corrupt("heap extends past the end of the file");
+                spans[m].resize(static_cast<size_t>(n));
+                read_bytes(h.fptr, heap_pos + merged[m].first, n, spans[m].data());
+            }
+            for (auto& j : jobs) {
+                if (j.span_hi <= j.span_lo) continue;
+                const auto it = std::upper_bound(
+                    merged.begin(), merged.end(), std::make_pair(j.span_lo, INT64_MAX));
+                const size_t m = static_cast<size_t>(it - merged.begin()) - 1;
+                j.heap = HeapView{spans[m].data(), merged[m].first, merged[m].second - merged[m].first};
+            }
         }
     }
     h.release();
@@ -777,7 +878,7 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
                 const size_t k = static_cast<size_t>(
                     std::find(batch_tiles.begin(), batch_tiles.end(), j.tile) - batch_tiles.begin());
                 DecodeTarget target{rows[k].p, fd, out_heap_offset, out_heap_size, L.naxis1};
-                decode_block(L, L.cols[j.col], j.tile, buf.data() + j.src, j.blk, buf.data(), target);
+                decode_block(L, L.cols[j.col], j.tile, buf.data() + j.src, j.blk, j.heap, target);
             }
         });
         for (size_t k = 0; k < batch_tiles.size(); ++k) {
@@ -907,8 +1008,8 @@ EncodeResult encode_impl(const std::string& src_path, int hdu, const std::string
                 const int dw = static_cast<int>(col.width) / 2;
                 for (int64_t r = 0; r < tr; ++r) {
                     const uint8_t* d = rows.data() + (fr - r0 + r) * naxis1 + col.row_offset;
-                    const int64_t vlen = load_be_signed(d, dw);
-                    const int64_t voff = load_be_signed(d + dw, dw);
+                    const int64_t vlen = load_descriptor(d, dw);
+                    const int64_t voff = load_descriptor(d + dw, dw);
                     if (vlen < 0 || voff < 0) corrupt("negative array descriptor");
                     const int64_t vb = checked_mul(vlen, col.vla_elem_bytes, "array size");
                     if (voff > heap_size || vb > heap_size - voff) corrupt("array descriptor outside the heap");

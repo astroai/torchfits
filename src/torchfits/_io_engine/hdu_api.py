@@ -574,10 +574,16 @@ def read_table_info(path: str, hdu: Union[int, str, None] = 1) -> dict[str, Any]
         from .._table.ztable import _int_value, _string_value, _find
 
         info["nrows"] = _int_value(packed, "ZNAXIS2")
-        info["tforms"] = [
-            _string_value(packed[_find(packed, f"ZFORM{i}")])
-            for i in range(1, len(info["tforms"]) + 1)
-        ]
+        tforms = []
+        for i, name in enumerate(info["colnames"], start=1):
+            at = _find(packed, f"ZFORM{i}")
+            if at < 0:
+                raise ValueError(
+                    f"corrupt tile-compressed table in HDU {hdu_index} of {path}: "
+                    f"no ZFORM{i} card (the format of column {i}, {name!r})"
+                )
+            tforms.append(_string_value(packed[at]))
+        info["tforms"] = tforms
     return info
 
 

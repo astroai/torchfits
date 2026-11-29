@@ -384,7 +384,11 @@ Runnable examples for each feature:
   `torchfits header` keeps showing its stored cards. A compressed table whose
   header claims more decoded bytes than its file (or a tile more than its
   compressed bytes) can expand to is refused as corrupt before anything is
-  allocated.
+  allocated. Their `P` descriptors are read unsigned, like every other table
+  read, so a table whose `P` heap is between 2 and 4 GiB compresses and
+  expands (it was refused as "negative array descriptor"). `fpack -table`
+  output of a table with a `THEAP` card (heap at `THEAP`, gap not counted in
+  `PCOUNT`) reads, as with `funpack`.
 - `torchfits compress` writes `ZSIMPLE` just before `ZBITPIX`, where CFITSIO
   puts it: funpack can now expand a file whose primary image was compressed
   (it refused torchfits output with "1st key not SIMPLE or XTENSION").
@@ -487,6 +491,15 @@ Runnable examples for each feature:
   HTTP(S) body under 1 MiB records its resume validators only if the
   transfer fails, so a process killed mid-transfer fetches such a file again
   instead of resuming it.
+
+- Streamed `quantize=` (`table.writer`): a first batch whose column holds a
+  single value warns (`UserWarning`; every later value would be stored as
+  it), and one with no finite value raises `QuantizeError` naming the column.
+- `write_subset` on a file whose image data unit is truncated raises
+  `OSError` before writing anything (it extended the file, or, with
+  checksums, failed half-way through the update).
+- `image.writer(...).write(at=...)` and `write_subset(start=...)` refuse
+  `bool` indices with `TypeError` (`True` was taken as index 1).
 
 The full list, with what to change, is in
 [Compatibility → Upgrading from 1.3](https://astroai.github.io/torchfits/compatibility/#upgrading-from-13).

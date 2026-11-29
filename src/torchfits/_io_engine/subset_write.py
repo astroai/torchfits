@@ -144,6 +144,8 @@ def _placement(
     ndim = len(full)
     if isinstance(start, (str, bytes)) or not isinstance(start, Sequence):
         raise TypeError("start must be a sequence of ints (one per image axis)")
+    if any(isinstance(v, bool) for v in start):
+        raise TypeError("start must hold ints, not bools (True means index 1)")
     try:
         begin = tuple(operator.index(v) for v in start)
     except TypeError:
@@ -234,8 +236,25 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
     track = target.has_datasum or target.has_checksum
     old_sum = new_sum = 0
     itemsize = stored.dtype.itemsize
+    # The box's last pixel ends the last run: check that the file holds it
+    # (and, with checksums, the rest of its 4-byte word) before any write, so
+    # a truncated file is refused untouched instead of half-updated.
+    last = 0
+    for full, start, n in zip(target.shape, begin, stored.shape):
+        last = last * full + start + n - 1
+    need = target.data_start + (last + 1) * itemsize
+    if track:
+        need = -(-need // 4) * 4
+    if need > target.end:
+        raise ValueError("image data unit extends past its HDU")
     fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
     try:
+        size = os.fstat(fd).st_size
+        if size < need:
+            raise OSError(
+                f"{path!r} is truncated: the image data unit needs {need} bytes, "
+                f"the file has {size}; nothing was written"
+            )
         for index, element in box_runs(target.shape, stored.shape, begin):
             run = memoryview(stored[index]).cast("B")
             offset = target.data_start + element * itemsize
