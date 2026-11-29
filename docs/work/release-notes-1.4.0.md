@@ -31,6 +31,41 @@ without loading them, and compress images with fpack's controls.
           w.write(batch)
   ```
 
+- **Streaming image writes.** `torchfits.image.writer()` writes a mosaic or
+  cube larger than memory section by section -- row bands, cube planes, or
+  boxes anywhere in any order for uncompressed images; bands of whole tile
+  rows for tile-compressed ones, encoded on all cores -- and publishes it
+  atomically on close, with `checksum=True` stamped then. The result matches
+  `write()` of the whole array (byte-identical uncompressed files and
+  compressed data for a fixed `dither_seed`). An 8192 x 8192 `float32`
+  mosaic in 512-row bands takes as long as `write()` of the array (0.12 s
+  uncompressed, 0.76 s RICE_1 on 4 cores) at ~50 MiB peak memory instead of
+  ~530 MiB.
+
+  ```python
+  with torchfits.image.writer(
+      "mosaic.fits.fz", (8192, 8192), torch.float32, compress="RICE_1"
+  ) as w:
+      for y in range(0, 8192, 512):
+          w.write(make_band(y))  # (512, 8192)
+  ```
+
+- **In-place image updates.** `torchfits.write_subset(path, data, start,
+  hdu=...)` overwrites a box of an uncompressed image in an existing file
+  without rewriting it: values go through the HDU's `BSCALE`/`BZERO`/`BLANK`
+  and unsigned conventions, `DATASUM`/`CHECKSUM` are updated from the bytes
+  replaced, and cached copies are dropped. In place (not atomic) by default;
+  `atomic=True` publishes an edited copy instead.
+
+- **Streaming table writes: append, quantize, integer nulls.**
+  `table.writer(path, append=True)` adds the table as a new HDU of an
+  existing file (published atomically on close, the file's HDUs
+  byte-identical); `quantize=` works on streams (`table.writer` and
+  `table.write` of batches), with the scale fixed by the first batch; and an
+  integer column with nulls no longer needs `schema={"col": {"tnull": ...}}`:
+  the writer picks a `TNULL` the first batch does not use (a later value equal
+  to it raises).
+
 - **Native `where=` without PyTorch.** `table.read`, `table.scan`,
   `table.scan_torch(where=...)` (new) and the table datasets evaluate a
   conjunction of numeric comparisons natively, one row window at a time, and
@@ -267,6 +302,10 @@ Runnable examples for each feature:
   not after the 1 s metadata validation window, and the read cache never
   serves a result read from a file version the path no longer names.
 - `append_rows` / `insert_rows` fill an omitted float column with NaN (was 0).
+- Streamed table writes (`table.writer`, `table.write` of batches): an
+  integer column with nulls in its first batch gets an automatic `TNULL`
+  (was `ValueError` without `schema=`), and `quantize=` is accepted (was
+  `ValueError`).
 - Quantized float compression keeps NaN pixels (1.3 wrote garbage values).
 - `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged
   batch, naming the field and suggesting `pad=True`; it now collates

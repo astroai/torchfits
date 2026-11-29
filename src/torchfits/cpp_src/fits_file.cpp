@@ -1049,6 +1049,185 @@ bool FITSFile::write_hdu_list(nb::list hdus, bool checksum) {
     return true;
 }
 
+namespace {
+
+// Keys a compressed image's header mapping never sets: CFITSIO writes the
+// structural, checksum and Z* (compression) cards itself.
+bool skip_compressed_header_key(const std::string& key_upper) {
+    if (key_upper == "END" || key_upper == "SIMPLE" || key_upper == "XTENSION" ||
+        key_upper == "BITPIX" || key_upper == "NAXIS" || key_upper == "EXTEND" ||
+        key_upper == "PCOUNT" || key_upper == "GCOUNT" || key_upper == "TFIELDS" ||
+        key_upper == "THEAP" || key_upper == "DATASUM" || key_upper == "CHECKSUM" ||
+        key_upper == "ZIMAGE" || key_upper == "ZCMPTYPE" || key_upper == "ZBITPIX" ||
+        key_upper == "ZNAXIS" || key_upper == "ZPCOUNT" || key_upper == "ZGCOUNT" ||
+        key_upper == "ZHECKSUM" || key_upper == "ZDATASUM" ||
+        key_upper.rfind("NAXIS", 0) == 0)
+        return true;
+    return key_upper.rfind("ZNAXIS", 0) == 0 || key_upper.rfind("ZTILE", 0) == 0 ||
+           key_upper.rfind("ZNAME", 0) == 0 || key_upper.rfind("ZVAL", 0) == 0;
+}
+
+// Write a compressed image HDU's header mapping (needs the GIL).
+void write_compressed_header_mapping(fitsfile* fptr, nb::handle header_obj) {
+    if (!header_obj.is_valid() || header_obj.is_none()) return;
+    nb::dict header = nb::cast<nb::dict>(header_obj);
+    for (auto item : header) {
+        std::string key = nb::cast<std::string>(item.first);
+        key = detail::sanitize_fits_key(key);
+        std::string key_upper = key;
+        std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (skip_compressed_header_key(key_upper)) continue;
+        int key_status = 0;
+        update_header_value(fptr, key, item.second, nullptr, &key_status);
+        if (key_status != 0) {
+            throw std::runtime_error("Failed to write FITS header keyword: " + key);
+        }
+    }
+}
+
+// Per-HDU options the Python layer validated and resolved (write(tile_shape=,
+// quantize_*=, dither_seed=)); absent keys keep the defaults.
+struct ImageCompressionRequest {
+    std::vector<long> tile;  // FITS axis order; empty: the default tile
+    bool has_qlevel = false;
+    float qlevel = 0.0f;
+    int quantize_method = 0;  // 0 = CFITSIO default (SUBTRACTIVE_DITHER_1)
+    int dither_seed = 0;      // 0 = CFITSIO picks one from the clock
+};
+
+ImageCompressionRequest parse_image_compression(nb::handle opts_obj, int naxis) {
+    ImageCompressionRequest req;
+    if (!opts_obj.is_valid() || opts_obj.is_none()) return req;
+    nb::dict opts = nb::cast<nb::dict>(opts_obj);
+    if (opts.contains("tile_dims")) {
+        req.tile = nb::cast<std::vector<long>>(opts["tile_dims"]);
+        if (req.tile.size() != static_cast<size_t>(naxis))
+            throw std::runtime_error("tile_dims must have one entry per image axis");
+        for (long t : req.tile)
+            if (t <= 0) throw std::runtime_error("tile_dims entries must be positive");
+    }
+    if (opts.contains("quantize_level")) {
+        req.has_qlevel = true;
+        req.qlevel = static_cast<float>(nb::cast<double>(opts["quantize_level"]));
+    }
+    if (opts.contains("quantize_method")) req.quantize_method = nb::cast<int>(opts["quantize_method"]);
+    if (opts.contains("dither_seed")) req.dither_seed = nb::cast<int>(opts["dither_seed"]);
+    return req;
+}
+
+// BITPIX and CFITSIO pixel type a compressed image of this dtype is written
+// with. uint16 is USHORT_IMG (BZERO = 32768): PLIO cannot store the negative
+// signed codes, but CFITSIO compresses TUSHORT pixels of a USHORT_IMG.
+void compressed_image_type(const nb::dlpack::dtype& dt, int* bitpix, int* datatype) {
+    using C = nb::dlpack::dtype_code;
+    auto is = [&](C code, int bits) { return dt.code == (uint8_t)code && dt.bits == bits; };
+    if (is(C::UInt, 8)) { *bitpix = BYTE_IMG; *datatype = TBYTE; }
+    else if (is(C::Int, 8)) { *bitpix = SBYTE_IMG; *datatype = TSBYTE; }
+    else if (is(C::Int, 16)) { *bitpix = SHORT_IMG; *datatype = TSHORT; }
+    else if (is(C::UInt, 16)) { *bitpix = USHORT_IMG; *datatype = TUSHORT; }
+    else if (is(C::Int, 32)) { *bitpix = LONG_IMG; *datatype = TINT; }
+    else if (is(C::Int, 64)) { *bitpix = LONGLONG_IMG; *datatype = TLONGLONG; }
+    else if (is(C::Float, 32)) { *bitpix = FLOAT_IMG; *datatype = TFLOAT; }
+    else if (is(C::Float, 64)) { *bitpix = DOUBLE_IMG; *datatype = TDOUBLE; }
+    else throw std::runtime_error("Unsupported tensor dtype for compressed write");
+}
+
+// Set the codec, quantization and tile geometry the next fits_create_img on
+// `fptr` uses; returns the quantize level in effect. CFITSIO work only (no
+// GIL needed).
+float configure_image_compression(fitsfile* fptr, int compression_type,
+                                  const ImageCompressionRequest& req, bool float_pixels,
+                                  const std::vector<long>& naxes, bool empty_image) {
+    const int naxis = static_cast<int>(naxes.size());
+    int status = 0;
+    fits_set_compression_type(fptr, empty_image ? 0 : compression_type, &status);
+    if (status != 0) throw std::runtime_error("Failed to set compression type");
+    // Default to lossless where CFITSIO supports it: CFITSIO quantizes
+    // float/double pixels (lossy) unless explicitly disabled, which would
+    // silently corrupt round-trips of compressed float images. GZIP and
+    // integer RICE compress losslessly with qlevel=0; float RICE and
+    // HCOMPRESS cannot be lossless (CFITSIO returns compression errors),
+    // so they keep the library default quantization (lossy, matching
+    // astropy and fitsio defaults).
+    bool lossless_capable = false;
+    if (compression_type == GZIP_1) {
+        lossless_capable = true;
+    } else if (compression_type == RICE_1) {
+        lossless_capable = !float_pixels;
+    }
+    // The request is per file, not per HDU: set it on every HDU so a
+    // lossless integer HDU does not leave a later float HDU at qlevel=0,
+    // which float RICE rejects (status 413). 4.0 is CFITSIO's own default
+    // for the default SUBTRACTIVE_DITHER_1 method (imcompress.c).
+    // Method and seed are per-file requests too: set them on every HDU
+    // (0 = CFITSIO's own defaults) so one HDU's choice cannot leak on.
+    const float quantize_level =
+        req.has_qlevel ? req.qlevel : (lossless_capable ? 0.0f : 4.0f);
+    fits_set_quantize_level(fptr, quantize_level, &status);
+    fits_set_quantize_method(fptr, req.quantize_method, &status);
+    fits_set_dither_seed(fptr, req.dither_seed, &status);
+    if (status != 0) throw std::runtime_error("Failed to set compression quantization");
+    if (compression_type == PLIO_1 && !empty_image && float_pixels) {
+        throw std::runtime_error("PLIO_1 compression algorithm does not support floating-point image data");
+    }
+    std::vector<long> tilesize(naxis, 1);
+    tilesize[0] = naxes[0];
+    if (!req.tile.empty()) {
+        tilesize = req.tile;
+    } else if (compression_type == HCOMPRESS_1 && !empty_image) {
+        // HCOMPRESS requires 2D tiles; use 16-row bands like fpack's
+        // default so output tiles match the reference CLI.
+        if (naxis < 2)
+            throw std::runtime_error(
+                "HCOMPRESS compression requires a 2D or higher-dimensional image");
+        tilesize[0] = naxes[0];
+        tilesize[1] = naxes[1] < 16 ? naxes[1] : 16;
+    }
+    if (!empty_image) {
+        fits_set_tile_dim(fptr, naxis, tilesize.data(), &status);
+        if (status != 0) throw std::runtime_error("Failed to set tile dimensions");
+    }
+    return quantize_level;
+}
+
+// Write `nelements` pixels from `first` to a compressed image (tiles encoded
+// on the core pool where worthwhile). fits_write_img does not flag NaNs as
+// nulls, so CFITSIO quantized NaN pixels into arbitrary integers (silent
+// garbage on every reader). Like fpack, write NaN as CFITSIO's null value when
+// floats are quantized: the tile records it as ZBLANK and decompresses back
+// to NaN. NaN-free pixels and lossless floats are written as they are.
+void write_compressed_pixels(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nelements,
+                             void* data_ptr, float quantize_level, int* status) {
+    auto write_nan_as_null = [&](auto* src, auto null_value, int ctype) {
+        using T = std::remove_const_t<std::remove_pointer_t<decltype(src)>>;
+        if (!std::any_of(src, src + nelements, [](T v) { return std::isnan(v); }))
+            return false;
+        std::vector<T> nulled(src, src + nelements);
+        for (T& v : nulled) if (std::isnan(v)) v = null_value;
+        detail::write_image_pixels(fptr, ctype, first, nelements, nulled.data(), &null_value,
+                                   status);
+        return true;
+    };
+    bool wrote = nelements == 0;
+    if (wrote) {
+        // nothing to write
+    } else if (quantize_level != 0.0f && datatype == TFLOAT)
+        wrote = write_nan_as_null(static_cast<const float*>(data_ptr), FLOATNULLVALUE, TFLOAT);
+    else if (quantize_level != 0.0f && datatype == TDOUBLE)
+        wrote = write_nan_as_null(static_cast<const double*>(data_ptr), DOUBLENULLVALUE, TDOUBLE);
+    if (!wrote) detail::write_image_pixels(fptr, datatype, first, nelements, data_ptr, nullptr, status);
+}
+
+[[noreturn]] void throw_compressed_status(const char* what, int status) {
+    char err_text[31];
+    fits_get_errstatus(status, err_text);
+    throw std::runtime_error(std::string(what) + ": status=" + std::to_string(status) +
+                             " msg=" + std::string(err_text));
+}
+
+}  // namespace
+
 bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type) {
     auto lock = lock_io_holding_gil();
     auto keep_open = require_open_for_write();
@@ -1066,30 +1245,7 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
             nb::dict d = nb::cast<nb::dict>(hdu_obj);
             if (d.contains("header")) header_obj = d["header"];
         }
-        if (!header_obj.is_valid()) return;
-        nb::dict header = nb::cast<nb::dict>(header_obj);
-        for (auto item : header) {
-            std::string key = nb::cast<std::string>(item.first);
-            key = detail::sanitize_fits_key(key);
-            std::string key_upper = key;
-            std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            if (key_upper == "END" || key_upper == "SIMPLE" || key_upper == "XTENSION" ||
-                key_upper == "BITPIX" || key_upper == "NAXIS" || key_upper == "EXTEND" ||
-                key_upper == "PCOUNT" || key_upper == "GCOUNT" || key_upper == "TFIELDS" ||
-                key_upper == "THEAP" || key_upper == "DATASUM" || key_upper == "CHECKSUM" ||
-                key_upper == "ZIMAGE" || key_upper == "ZCMPTYPE" || key_upper == "ZBITPIX" ||
-                key_upper == "ZNAXIS" || key_upper == "ZPCOUNT" || key_upper == "ZGCOUNT" ||
-                key_upper == "ZHECKSUM" || key_upper == "ZDATASUM" ||
-                key_upper.rfind("NAXIS", 0) == 0) continue;
-            if (key_upper.rfind("ZNAXIS", 0) == 0 || key_upper.rfind("ZTILE", 0) == 0 ||
-                key_upper.rfind("ZNAME", 0) == 0 || key_upper.rfind("ZVAL", 0) == 0) continue;
-            int key_status = 0;
-            update_header_value(fptr, key, item.second, nullptr, &key_status);
-            if (key_status != 0) {
-                throw std::runtime_error("Failed to write FITS header keyword: " + key);
-            }
-        }
+        write_compressed_header_mapping(fptr, header_obj);
     };
     for (auto handle : hdus) {
         (void)require_open_for_write();
@@ -1123,35 +1279,13 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
         std::vector<long> naxes(naxis);
         for (int i = 0; i < naxis; ++i) naxes[i] = tensor.shape(i);
         std::reverse(naxes.begin(), naxes.end());
-        // Per-HDU options the Python layer validated and resolved
-        // (write(tile_shape=..., quantize_*=..., dither_seed=...)); absent
-        // keys keep the defaults below.
-        std::vector<long> requested_tile;
-        bool has_qlevel = false;
-        float requested_qlevel = 0.0f;
-        int quantize_method = 0;  // 0 = CFITSIO default (SUBTRACTIVE_DITHER_1)
-        int dither_seed = 0;      // 0 = CFITSIO picks one from the clock
+        ImageCompressionRequest request;
         if (nb::isinstance<nb::dict>(hdu_obj)) {
             nb::dict d = nb::cast<nb::dict>(hdu_obj);
-            if (d.contains("_compression") && !d["_compression"].is_none()) {
-                nb::dict opts = nb::cast<nb::dict>(d["_compression"]);
-                if (opts.contains("tile_dims")) {
-                    requested_tile = nb::cast<std::vector<long>>(opts["tile_dims"]);
-                    if (requested_tile.size() != static_cast<size_t>(naxis))
-                        throw std::runtime_error("tile_dims must have one entry per image axis");
-                    for (long t : requested_tile)
-                        if (t <= 0) throw std::runtime_error("tile_dims entries must be positive");
-                }
-                if (opts.contains("quantize_level")) {
-                    has_qlevel = true;
-                    requested_qlevel = static_cast<float>(nb::cast<double>(opts["quantize_level"]));
-                }
-                if (opts.contains("quantize_method"))
-                    quantize_method = nb::cast<int>(opts["quantize_method"]);
-                if (opts.contains("dither_seed"))
-                    dither_seed = nb::cast<int>(opts["dither_seed"]);
-            }
+            if (d.contains("_compression")) request = parse_image_compression(d["_compression"], naxis);
         }
+        const nb::dlpack::dtype dt = tensor.dtype();
+        const bool float_pixels = dt.code == (uint8_t)nb::dlpack::dtype_code::Float;
         // CFITSIO cannot tile an image with a zero-length axis: it divides by
         // the tile count and the process dies of SIGFPE. Like fpack, store
         // such an HDU uncompressed (it has no pixels to compress). 0 clears
@@ -1164,121 +1298,184 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
         (void)require_open_for_write();
         std::optional<nb::gil_scoped_release> release;
         release.emplace();
-        status = 0;
-        fits_set_compression_type(
-            fptr, empty_image ? 0 : compression_type, &status);
-        if (status != 0) throw std::runtime_error("Failed to set compression type");
-        // Default to lossless where CFITSIO supports it: CFITSIO quantizes
-        // float/double pixels (lossy) unless explicitly disabled, which would
-        // silently corrupt round-trips of compressed float images. GZIP and
-        // integer RICE compress losslessly with qlevel=0; float RICE and
-        // HCOMPRESS cannot be lossless (CFITSIO returns compression errors),
-        // so they keep the library default quantization (lossy, matching
-        // astropy and fitsio defaults).
-        bool lossless_capable = false;
-        if (compression_type == GZIP_1) {
-            lossless_capable = true;
-        } else if (compression_type == RICE_1) {
-            nb::dlpack::dtype dt = tensor.dtype();
-            lossless_capable =
-                dt.code != (uint8_t)nb::dlpack::dtype_code::Float;
-        }
-        // The request is per file, not per HDU: set it on every HDU so a
-        // lossless integer HDU does not leave a later float HDU at qlevel=0,
-        // which float RICE rejects (status 413). 4.0 is CFITSIO's own default
-        // for the default SUBTRACTIVE_DITHER_1 method (imcompress.c).
-        // Method and seed are per-file requests too: set them on every HDU
-        // (0 = CFITSIO's own defaults) so one HDU's choice cannot leak on.
-        status = 0;
-        const float quantize_level =
-            has_qlevel ? requested_qlevel : (lossless_capable ? 0.0f : 4.0f);
-        fits_set_quantize_level(fptr, quantize_level, &status);
-        fits_set_quantize_method(fptr, quantize_method, &status);
-        fits_set_dither_seed(fptr, dither_seed, &status);
-        if (status != 0) throw std::runtime_error("Failed to set compression quantization");
-        if (compression_type == PLIO_1 && !empty_image) {
-            nb::dlpack::dtype dt_plio = tensor.dtype();
-            if (dt_plio.code == (uint8_t)nb::dlpack::dtype_code::Float) {
-                throw std::runtime_error("PLIO_1 compression algorithm does not support floating-point image data");
-            }
-        }
-        std::vector<long> tilesize(naxis, 1);
-        tilesize[0] = naxes[0];
-        if (!requested_tile.empty()) {
-            tilesize = requested_tile;
-        } else if (compression_type == HCOMPRESS_1 && !empty_image) {
-            // HCOMPRESS requires 2D tiles; use 16-row bands like fpack's
-            // default so output tiles match the reference CLI.
-            if (naxis < 2)
-                throw std::runtime_error(
-                    "HCOMPRESS compression requires a 2D or higher-dimensional image");
-            tilesize[0] = naxes[0];
-            tilesize[1] = naxes[1] < 16 ? naxes[1] : 16;
-        }
-        if (!empty_image) {
-            fits_set_tile_dim(fptr, naxis, tilesize.data(), &status);
-            if (status != 0) throw std::runtime_error("Failed to set tile dimensions");
-        }
+        const float quantize_level = configure_image_compression(
+            fptr, compression_type, request, float_pixels, naxes, empty_image);
         int bitpix = FLOAT_IMG, datatype = TFLOAT;
-        nb::dlpack::dtype dt = tensor.dtype();
-        if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) { bitpix = BYTE_IMG; datatype = TBYTE; }
-        else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 8) { bitpix = SBYTE_IMG; datatype = TSBYTE; }
-        else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 16) { bitpix = SHORT_IMG; datatype = TSHORT; }
-        // uint16 (BZERO = 32768): PLIO cannot store the negative signed
-        // codes, but CFITSIO compresses TUSHORT pixels of a USHORT_IMG.
-        else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 16) { bitpix = USHORT_IMG; datatype = TUSHORT; }
-        else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 32) { bitpix = LONG_IMG; datatype = TINT; }
-        else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 64) { bitpix = LONGLONG_IMG; datatype = TLONGLONG; }
-        else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 32) { bitpix = FLOAT_IMG; datatype = TFLOAT; }
-        else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 64) { bitpix = DOUBLE_IMG; datatype = TDOUBLE; }
-        else throw std::runtime_error("Unsupported tensor dtype for compressed write");
+        compressed_image_type(dt, &bitpix, &datatype);
+        status = 0;
         fits_create_img(fptr, bitpix, naxis, naxes.data(), &status);
-        if (status != 0) {
-            char err_text[31];
-            fits_get_errstatus(status, err_text);
-            throw std::runtime_error("Error creating compressed image: status=" + std::to_string(status) +
-                                     " msg=" + std::string(err_text));
-        }
+        if (status != 0) throw_compressed_status("Error creating compressed image", status);
         long nelements = static_cast<long>(
             torchfits::detail::checked_nelements_product(naxes));
         std::vector<uint8_t> contig_buf;
         void* data_ptr = torchfits::internal::ensure_c_contiguous_ndarray(
             tensor, nelements, contig_buf);
-        // fits_write_img does not flag NaNs as nulls, so CFITSIO quantized
-        // NaN pixels into arbitrary integers (silent garbage on every
-        // reader). Like fpack, write NaN as CFITSIO's null value when floats
-        // are quantized: the tile records it as ZBLANK and decompresses back
-        // to NaN. NaN-free images and lossless floats are written as before.
-        auto write_nan_as_null = [&](auto* src, auto null_value, int ctype) {
-            using T = std::remove_const_t<std::remove_pointer_t<decltype(src)>>;
-            if (!std::any_of(src, src + nelements, [](T v) { return std::isnan(v); }))
-                return false;
-            std::vector<T> nulled(src, src + nelements);
-            for (T& v : nulled) if (std::isnan(v)) v = null_value;
-            detail::write_image_pixels(fptr, ctype, 1, nelements, nulled.data(), &null_value,
-                                       &status);
-            return true;
-        };
-        bool wrote = nelements == 0;
-        if (wrote) {
-            // nothing to write
-        } else if (quantize_level != 0.0f && datatype == TFLOAT)
-            wrote = write_nan_as_null(static_cast<const float*>(data_ptr), FLOATNULLVALUE, TFLOAT);
-        else if (quantize_level != 0.0f && datatype == TDOUBLE)
-            wrote = write_nan_as_null(static_cast<const double*>(data_ptr), DOUBLENULLVALUE, TDOUBLE);
-        if (!wrote) detail::write_image_pixels(fptr, datatype, 1, nelements, data_ptr, nullptr, &status);
-        if (status != 0) {
-            char err_text[31];
-            fits_get_errstatus(status, err_text);
-            throw std::runtime_error("Error writing compressed image: status=" + std::to_string(status) +
-                                     " msg=" + std::string(err_text));
-        }
+        write_compressed_pixels(fptr, datatype, 1, nelements, data_ptr, quantize_level, &status);
+        if (status != 0) throw_compressed_status("Error writing compressed image", status);
         release.reset();
         (void)require_open_for_write();
         write_header_dict(hdu_obj);
     }
     (void)require_open_for_write();
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// ImageStreamWriter: torchfits.image.writer(compress=...)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+nb::dlpack::dtype stream_storage_dtype(const std::string& name) {
+    using C = nb::dlpack::dtype_code;
+    auto make = [](C code, int bits) {
+        nb::dlpack::dtype dt;
+        dt.code = static_cast<uint8_t>(code);
+        dt.bits = static_cast<uint8_t>(bits);
+        dt.lanes = 1;
+        return dt;
+    };
+    if (name == "uint8") return make(C::UInt, 8);
+    if (name == "int8") return make(C::Int, 8);
+    if (name == "int16") return make(C::Int, 16);
+    if (name == "uint16") return make(C::UInt, 16);
+    if (name == "int32") return make(C::Int, 32);
+    if (name == "float32") return make(C::Float, 32);
+    if (name == "float64") return make(C::Float, 64);
+    throw std::invalid_argument("Unsupported storage dtype for a compressed image stream: " + name);
+}
+
+}  // namespace
+
+ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<int64_t>& shape,
+                                     const std::string& storage, int compression_type,
+                                     nb::handle options, nb::handle header, int reserve_keys)
+    : path_(path), shape_(shape) {
+    // Called with the GIL held: the options and header are Python objects.
+    if (shape_.empty() || shape_.size() > 3)
+        throw std::invalid_argument("a compressed image stream has 1 to 3 axes");
+    for (int64_t n : shape_)
+        if (n <= 0) throw std::invalid_argument("a compressed image stream needs every axis > 0");
+    if (compression_type <= 0)
+        throw std::invalid_argument("a compressed image stream needs a compression algorithm");
+    dtype_ = stream_storage_dtype(storage);
+    const int naxis = static_cast<int>(shape_.size());
+    std::vector<long> naxes(naxis);
+    for (int i = 0; i < naxis; ++i) naxes[i] = static_cast<long>(shape_[naxis - 1 - i]);
+    const ImageCompressionRequest request = parse_image_compression(options, naxis);
+    if (header.is_valid() && !header.is_none()) validate_header_values(nb::cast<nb::dict>(header));
+    const bool float_pixels = dtype_.code == (uint8_t)nb::dlpack::dtype_code::Float;
+    compressed_image_type(dtype_, &bitpix_, &datatype_);
+    row_pixels_ = 1;
+    for (int i = 1; i < naxis; ++i) row_pixels_ *= shape_[i];
+    const long slow_tile = request.tile.empty()
+        ? (naxis == 1 ? naxes[0] : 1)
+        : request.tile[naxis - 1];
+    long tile_rows = slow_tile;
+    if (request.tile.empty() && compression_type == HCOMPRESS_1 && naxis == 2)
+        tile_rows = naxes[1] < 16 ? naxes[1] : 16;
+    tile_rows_ = std::min<int64_t>(tile_rows, shape_[0]);
+    {
+        nb::gil_scoped_release release;
+        int status = create_fits_file(&fptr_, path_);
+        if (status != 0) {
+            drop_failed_open(&fptr_, status);
+            throw_compressed_status("Error creating compressed image stream", status);
+        }
+        long naxes0[1] = {0};
+        fits_create_img(fptr_, BYTE_IMG, 0, naxes0, &status);
+        if (status != 0) {
+            abandon();
+            throw_compressed_status("Error creating primary HDU", status);
+        }
+        try {
+            quantize_level_ = configure_image_compression(fptr_, compression_type, request,
+                                                          float_pixels, naxes, false);
+        } catch (...) {
+            abandon();
+            throw;
+        }
+        fits_create_img(fptr_, bitpix_, naxis, naxes.data(), &status);
+        if (status != 0) {
+            abandon();
+            throw_compressed_status("Error creating compressed image", status);
+        }
+    }
+    try {
+        write_compressed_header_mapping(fptr_, header);
+    } catch (...) {
+        abandon();
+        throw;
+    }
+    // Room for the cards written after the pixels (the caller's replayed
+    // card list, ZBLANK, CHECKSUM/DATASUM), so they never move the heap.
+    int status = 0;
+    if (reserve_keys > 0) ffhdef(fptr_, reserve_keys, &status);
+    if (status != 0) {
+        abandon();
+        throw_compressed_status("Error reserving header space", status);
+    }
+}
+
+ImageStreamWriter::~ImageStreamWriter() { abandon(); }
+
+void ImageStreamWriter::abandon() {
+    if (fptr_ == nullptr) return;
+    int status = 0;
+    fits_close_file(fptr_, &status);
+    fptr_ = nullptr;
+}
+
+void ImageStreamWriter::write_rows(nb::ndarray<> block, int64_t first_row) {
+    // GIL held on entry (the binding): the array's metadata is read with it.
+    // try_lock: blocking here with the GIL held would deadlock against a
+    // writer that released it.
+    std::unique_lock<std::mutex> guard(mutex_, std::try_to_lock);
+    if (!guard.owns_lock()) throw std::runtime_error("ImageStreamWriter is in use by another thread");
+    if (fptr_ == nullptr) throw std::runtime_error("ImageStreamWriter is closed");
+    torchfits::internal::require_cpu_ndarray(block, "image block");
+    const nb::dlpack::dtype dt = block.dtype();
+    if (dt.code != dtype_.code || dt.bits != dtype_.bits || dt.lanes != 1)
+        throw std::invalid_argument("image block dtype does not match the stream's storage dtype");
+    if (block.ndim() != shape_.size())
+        throw std::invalid_argument("image block must have the stream's number of axes");
+    for (size_t i = 1; i < shape_.size(); ++i)
+        if (static_cast<int64_t>(block.shape(i)) != shape_[i])
+            throw std::invalid_argument("image block must span the full trailing axes");
+    if (!torchfits::internal::ndarray_is_c_contiguous(block))
+        throw std::invalid_argument("image block must be C-contiguous");
+    const int64_t nrows = static_cast<int64_t>(block.shape(0));
+    if (first_row != rows_written_)
+        throw std::invalid_argument("compressed image rows must be written in order");
+    if (nrows <= 0) return;
+    if (first_row + nrows > shape_[0])
+        throw std::invalid_argument("image block runs past the end of the image");
+    if (first_row % tile_rows_ != 0 ||
+        (nrows % tile_rows_ != 0 && first_row + nrows != shape_[0]))
+        throw std::invalid_argument("compressed image bands must hold whole tile rows");
+    const LONGLONG first = static_cast<LONGLONG>(first_row) * row_pixels_ + 1;
+    const LONGLONG nelements = static_cast<LONGLONG>(nrows) * row_pixels_;
+    void* data = block.data();
+    int status = 0;
+    {
+        nb::gil_scoped_release release;
+        write_compressed_pixels(fptr_, datatype_, first, nelements, data, quantize_level_, &status);
+    }
+    if (status != 0) throw_compressed_status("Error writing compressed image band", status);
+    rows_written_ += nrows;
+}
+
+void ImageStreamWriter::close() {
+    std::unique_lock<std::mutex> guard(mutex_, std::try_to_lock);
+    if (!guard.owns_lock()) throw std::runtime_error("ImageStreamWriter is in use by another thread");
+    if (fptr_ == nullptr) return;
+    int status = 0;
+    {
+        nb::gil_scoped_release release;
+        fits_close_file(fptr_, &status);
+    }
+    fptr_ = nullptr;
+    if (status != 0) throw_compressed_status("Error closing compressed image stream", status);
 }
 
 std::string FITSFile::read_header_to_string(int hdu_num) {

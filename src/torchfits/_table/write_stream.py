@@ -12,6 +12,12 @@ TFORM (including string widths), TSCAL/TZERO/TNULL -- exactly as the one-shot
 ``table.write`` would lay it out for that batch, unless ``schema=`` pins it.
 Later batches must match: same names in the same order, values safely
 castable to the first batch's dtypes, and strings that fit the fixed width.
+
+``append=True`` adds the table as a new HDU after the last HDU of an existing
+file: the table is built in a scratch file and the destination is replaced
+atomically by its old bytes followed by the new HDU. ``quantize=`` packs float
+columns to int16 with the scale the first batch's robust range gives, and an
+integer column with nulls in the first batch gets an automatic TNULL.
 """
 
 from __future__ import annotations
@@ -136,8 +142,10 @@ class TableWriter:
         overwrite: bool = False,
         checksum: bool = False,
         table_type: str = "binary",
+        quantize: Any = None,
+        append: bool = False,
     ) -> None:
-        from .._io_engine._file_ops import atomic_write_target
+        from .._io_engine._file_ops import _sibling_temp_path, atomic_write_target
         from .._io_engine._write_helpers import _write_boundary_header
         from .._io_engine.paths import guard_write_path
 
@@ -156,7 +164,23 @@ class TableWriter:
             raise TypeError("schema must be a dictionary when provided")
         if os.path.isdir(path):
             raise IsADirectoryError(path)
-        if not overwrite and os.path.exists(path):
+        if append and overwrite:
+            raise ValueError(
+                "append=True adds a table HDU to the existing file and "
+                "overwrite=True replaces it; pass only one"
+            )
+        if quantize is not None and quantize is not False and kind == "ascii":
+            raise ValueError("quantize= is only supported for binary tables")
+        if quantize is not None and quantize is not False:
+            from .._io_engine.quantize import parse_table_quantize_spec
+
+            if not isinstance(quantize, Mapping):
+                parse_table_quantize_spec(quantize, [])  # type errors now
+        # Appending to a file that does not exist yet creates it.
+        append = bool(append) and os.path.exists(path)
+        if append and not os.access(path, os.W_OK):
+            raise PermissionError(f"Cannot append to read-only FITS file: {path}")
+        if not overwrite and not append and os.path.exists(path):
             raise FileExistsError(
                 f"File '{path}' already exists. Use overwrite=True to overwrite."
             )
@@ -176,13 +200,29 @@ class TableWriter:
             hdr = _ascii_table_header(hdr)
         self._header = _write_boundary_header(hdr) if hdr else None
         self._checksum = bool(checksum)
+        self._user_schema = schema is not None
+        self._quantize = None if quantize is False else quantize
+        # name -> (scale, zero, lo, hi, keep_zero), fixed by the first batch.
+        self._qparams: Optional[dict[str, tuple[float, float, float, float, bool]]] = (
+            None
+        )
+        # Integer columns whose nulls are stored as a TNULL this writer chose.
+        self._auto_tnull: dict[str, int] = {}
         self._native: Any = None
         self._columns: Optional[list[str]] = None
         self._kinds: dict[str, tuple[Any, ...]] = {}
         self._widths: dict[str, int] = {}
         self._pending_empty: Optional[dict[str, Any]] = None
-        self._target = atomic_write_target(path, overwrite)
-        self._temp = self._target.__enter__()
+        self._append_hdu = append
+        self._hdu = 1
+        self._target: Any = None
+        if append:
+            # The new HDU is built in a scratch file next to the target; the
+            # target is replaced by its own bytes plus that HDU at close.
+            self._temp = _sibling_temp_path(os.path.realpath(path))
+        else:
+            self._target = atomic_write_target(path, overwrite)
+            self._temp = self._target.__enter__()
         self._closed = False
 
     # -- public API ----------------------------------------------------------
@@ -199,6 +239,12 @@ class TableWriter:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def hdu(self) -> int:
+        """Index of the table HDU in the published file (1 for a new file;
+        known once the writer has closed when appending)."""
+        return self._hdu
 
     def write(self, batch: Any) -> None:
         """Append one batch: a ``pyarrow.RecordBatch`` / ``Table``, a column
@@ -229,18 +275,50 @@ class TableWriter:
                 self._begin(self._pending_empty)
             self._native.close()
             if self._checksum:
-                from .._io_engine.write_api import _write_all_checksums
+                if self._append_hdu:
+                    # Only the new HDU: the file's own HDUs are copied as
+                    # they are.
+                    from .._io_engine.checksum_api import write_checksums
 
-                _write_all_checksums(self._temp)
+                    write_checksums(self._temp, hdu=1)
+                else:
+                    from .._io_engine.write_api import _write_all_checksums
+
+                    _write_all_checksums(self._temp)
             _invalidate_path_caches(self._temp)
+            if self._append_hdu:
+                self._publish_appended()
         except BaseException:
             self.abort()
             raise
         self._closed = True
         self._native = None
+        if self._append_hdu:
+            self._remove_scratch()
+            return
         self._target.__exit__(None, None, None)
         # After the rename, never before: see atomic_write_target.
         _invalidate_written_target(self._path)
+
+    def _publish_appended(self) -> None:
+        """Replace the target by its HDUs followed by the new table HDU."""
+        from .._io_engine._hdu_splice import publish_spliced, scan_hdus
+
+        existing = scan_hdus(self._path)
+        if not existing:
+            raise ValueError(f"'{self._path}' holds no FITS HDU to append to")
+        scratch = scan_hdus(self._temp)
+        publish_spliced(
+            self._path,
+            [(self._path, 0, existing[-1][2]), (self._temp, scratch[1][0], None)],
+        )
+        self._hdu = len(existing)
+
+    def _remove_scratch(self) -> None:
+        try:
+            os.unlink(self._temp)
+        except FileNotFoundError:
+            pass
 
     def abort(self) -> None:
         """Discard the stream: nothing is published and ``path`` is untouched."""
@@ -253,7 +331,10 @@ class TableWriter:
 
             _invalidate_path_caches(self._temp)
         finally:
-            self._target.__exit__(_Abandoned, _Abandoned(), None)
+            if self._append_hdu:
+                self._remove_scratch()
+            else:
+                self._target.__exit__(_Abandoned, _Abandoned(), None)
 
     def __enter__(self) -> "TableWriter":
         return self
@@ -283,28 +364,102 @@ class TableWriter:
                 return meta[key]
         return None
 
+    def _null_sentinel(self, name: str, col: Any) -> int:
+        """TNULL for the nulls of integer Arrow column ``col``.
+
+        The schema's ``tnull`` when given; else the one this writer chose for
+        the column; else (first batch only) a new one: the dtype's most
+        negative value (largest for unsigned types), or the other extreme,
+        or a value just outside the batch's range -- the first that no
+        non-null value of the batch uses.
+        """
+        import numpy as np
+        import pyarrow.compute as pc
+
+        tnull = self._user_tnull(name)
+        if tnull is not None:
+            return int(tnull)
+        if name in self._auto_tnull:
+            return self._auto_tnull[name]
+        if self._native is not None:
+            raise ValueError(
+                f"column {name!r} has null values but no TNULL: its first batch "
+                "had no nulls, so the column was laid out without one; pass "
+                f"schema={{{name!r}: {{'tnull': <sentinel>}}}} to store them"
+            )
+        info = np.iinfo(col.type.to_pandas_dtype())
+        bounds = pc.min_max(col)
+        lo, hi = bounds["min"].as_py(), bounds["max"].as_py()
+        extremes = (info.max, info.min) if info.min == 0 else (info.min, info.max)
+        candidates = list(extremes)
+        if lo is not None:
+            candidates += [lo - 1, hi + 1]
+        for value in candidates:
+            if not info.min <= value <= info.max:
+                continue
+            if lo is None or not pc.any(pc.equal(col, value)).as_py():
+                self._auto_tnull[name] = int(value)
+                return int(value)
+        if info.bits <= 16:
+            used = np.unique(col.drop_null().to_numpy())
+            free = np.setdiff1d(np.arange(info.min, info.max + 1, dtype=np.int64), used)
+            if free.size:
+                self._auto_tnull[name] = int(free[0])
+                return int(free[0])
+        raise ValueError(
+            f"column {name!r} has null values and uses every {col.type} value; "
+            f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
+        )
+
+    def _check_auto_tnull(self, name: str, values: Any) -> None:
+        """A value equal to an automatic TNULL would read back as null."""
+        import numpy as np
+
+        tnull = self._auto_tnull.get(name)
+        if tnull is None:
+            return
+        if hasattr(values, "type"):  # Arrow array: compare the non-null values
+            import pyarrow.compute as pc
+
+            hit = bool(pc.any(pc.equal(values, tnull)).as_py())
+        else:
+            arr = np.asarray(values)
+            hit = arr.dtype.kind in "iu" and bool((arr == tnull).any())
+        if hit:
+            raise ValueError(
+                f"column {name!r} holds the value {tnull}, which this stream "
+                "chose as the column's TNULL from the first batch (it would read "
+                f"back as null); pass schema={{{name!r}: {{'tnull': <sentinel>}}}} "
+                "with a value the column never holds"
+            )
+
     def _batch_columns(self, batch: Any) -> dict[str, Any]:
-        if isinstance(batch, Mapping):
-            return {str(k): _canonical_column(v) for k, v in batch.items()}
         if hasattr(batch, "column_names") and hasattr(batch, "column"):
             return self._arrow_columns(batch)
-        from .._io_engine._write_helpers import _normalize_table_input
+        if isinstance(batch, Mapping):
+            out = {str(k): _canonical_column(v) for k, v in batch.items()}
+        else:
+            from .._io_engine._write_helpers import _normalize_table_input
 
-        cols = _normalize_table_input(batch)
-        if not isinstance(cols, dict):
-            raise TypeError(
-                "each batch must be a pyarrow RecordBatch/Table, a column "
-                f"dictionary, or a dataframe; got {type(batch).__name__}"
-            )
-        return {str(k): _canonical_column(v) for k, v in cols.items()}
+            cols = _normalize_table_input(batch)
+            if not isinstance(cols, dict):
+                raise TypeError(
+                    "each batch must be a pyarrow RecordBatch/Table, a column "
+                    f"dictionary, or a dataframe; got {type(batch).__name__}"
+                )
+            out = {str(k): _canonical_column(v) for k, v in cols.items()}
+        for name, value in out.items():
+            self._check_auto_tnull(name, value)
+        return out
 
     def _arrow_columns(self, batch: Any) -> dict[str, Any]:
         """Arrow batch -> columns, with the one-shot writer's null handling.
 
         Float nulls become NaN and string nulls blank, as ``table.write``
         writes them. An integer column cannot widen to float mid-stream the
-        way the one-shot writer widens it, so its nulls need a TNULL sentinel
-        from ``schema=``; boolean nulls have no stored form at all.
+        way the one-shot writer widens it, so its nulls are stored as a TNULL
+        sentinel: the one ``schema=`` gives, or one chosen from the first
+        batch (``_null_sentinel``); boolean nulls have no stored form at all.
         """
         import numpy as np
         import pyarrow as pa
@@ -319,15 +474,11 @@ class TableWriter:
         for i, name in enumerate(names):
             col = batch.column(i)
             typ = col.type
+            if pa.types.is_integer(typ):
+                self._check_auto_tnull(name, col)
             if col.null_count:
                 if pa.types.is_integer(typ):
-                    tnull = self._user_tnull(name)
-                    if tnull is None:
-                        raise ValueError(
-                            f"column {name!r} has null values but no TNULL: pass "
-                            f"schema={{{name!r}: {{'tnull': <sentinel>}}}} to store "
-                            "them in a streamed integer column"
-                        )
+                    tnull = self._null_sentinel(name, col)
                     col = pc.fill_null(col, pa.scalar(int(tnull), type=typ))
                 elif pa.types.is_boolean(typ):
                     raise ValueError(
@@ -363,6 +514,8 @@ class TableWriter:
         if len(lengths) != 1:
             raise ValueError("batch columns have different lengths")
         nrows = lengths.pop()
+        if self._quantize is not None and nrows:
+            cols = self._quantize_columns(cols)
         if self._native is None:
             if nrows == 0:
                 # Zero-row batches (a filtered scan yields them) do not fix
@@ -373,6 +526,89 @@ class TableWriter:
             return
         if nrows:
             self._append(cols)
+
+    def _quantize_columns(self, cols: dict[str, Any]) -> dict[str, Any]:
+        """Float columns selected by ``quantize=`` as int16 codes.
+
+        The first batch with rows fixes each column's TSCAL/TZERO from its
+        robust range (exactly as ``table.write(quantize=)`` packs that batch);
+        later batches are packed with the same scale, values outside the
+        first batch's range clipped to it. Non-finite values are stored as
+        TNULL = -32767, which every quantized column of a stream declares.
+        """
+        import numpy as np
+        import torch
+
+        from .._io_engine._write_helpers import QuantizeError, _unsigned_table_tform
+        from .._io_engine.quantize import (
+            BLANK_CODE,
+            _pack_codes,
+            parse_table_quantize_spec,
+            quantize_int16_robust,
+        )
+
+        out = dict(cols)
+        if self._qparams is None:
+            # dtype probes only: Arrow-backed arrays are read-only, which
+            # torch.as_tensor warns about.
+            probes = {
+                name: np.empty(0, dtype=v.dtype) if isinstance(v, np.ndarray) else v
+                for name, v in cols.items()
+            }
+            per_col = parse_table_quantize_spec(self._quantize, list(cols), data=probes)
+            if not per_col:
+                raise QuantizeError(
+                    f"quantize={self._quantize!r} requested but no table column "
+                    "qualifies for packing (only floating-point columns can be "
+                    "quantized)"
+                )
+            params: dict[str, tuple[float, float, float, float, bool]] = {}
+            schema = {str(k): dict(v or {}) for k, v in (self._schema or {}).items()}
+            for name, opts in per_col.items():
+                values = torch.as_tensor(np.require(cols[name], requirements="W"))
+                packed = quantize_int16_robust(
+                    values, lo_q=opts.lo_q, hi_q=opts.hi_q, keep_zero=opts.keep_zero
+                )
+                params[name] = (
+                    packed.scale,
+                    packed.zero,
+                    packed.lo,
+                    packed.hi,
+                    opts.keep_zero,
+                )
+                codes = packed.codes.numpy()
+                out[name] = codes
+                meta = schema.setdefault(name, {})
+                meta["format"] = _unsigned_table_tform(packed.codes, "I")
+                meta["bscale"] = float(packed.scale)
+                meta["bzero"] = float(packed.zero)
+                meta["null"] = BLANK_CODE
+                meta.pop("tnull", None)
+            ordered = {name: schema[name] for name in cols if name in schema}
+            ordered.update({k: v for k, v in schema.items() if k not in ordered})
+            self._schema = ordered
+            self._qparams = params
+            return out
+        for name, (scale, zero, lo, hi, keep_zero) in self._qparams.items():
+            if name not in cols:
+                continue  # the column-name check reports it
+            arr = np.asarray(cols[name])
+            if arr.dtype.kind != "f":
+                raise TypeError(
+                    f"quantize column {name!r} must be floating-point, got "
+                    f"dtype={arr.dtype}"
+                )
+            values = torch.as_tensor(np.require(arr, requirements="W")).to(
+                torch.float64
+            )
+            finite = torch.isfinite(values)
+            clipped = values.clamp(0.0 if keep_zero else lo, hi)
+            clipped = torch.where(finite, clipped, torch.full_like(clipped, lo))
+            packed_codes = _pack_codes(clipped, scale, zero)
+            out[name] = torch.where(
+                finite, packed_codes, torch.full_like(packed_codes, BLANK_CODE)
+            ).numpy()
+        return out
 
     def _begin(self, cols: dict[str, Any], *, replay_header: Any = None) -> None:
         """Create the table HDU from the first batch and open the stream."""
@@ -390,11 +626,23 @@ class TableWriter:
 
         from ._cell_shape import shape_cells_for_write
 
-        flat, self._schema = shape_cells_for_write(dict(cols), self._schema)
+        if self._auto_tnull:
+            merged = {str(k): dict(v or {}) for k, v in (self._schema or {}).items()}
+            for name, tnull in self._auto_tnull.items():
+                merged.setdefault(name, {})["tnull"] = tnull
+            self._schema = merged
+        given = dict(cols)
+        flat, self._schema = shape_cells_for_write(given, self._schema)
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(
             flat, self._schema, ascii_table=self._ascii
         )
-        if self._schema is None and not _can_use_cpp_table_writer(prepared):
+        # A schema (the caller's, or the TDIM of N-D cells) may lay out what
+        # the native writer would not infer on its own.
+        if (
+            not self._user_schema
+            and flat is given
+            and not _can_use_cpp_table_writer(prepared)
+        ):
             raise ValueError(
                 "Dictionary table writes currently require CFITSIO-native column "
                 "types (numeric/bool/complex, strings, or VLA lists). Unsupported "
@@ -511,8 +759,11 @@ def write_batches(
     overwrite: bool = False,
     checksum: bool = False,
     table_type: str = "binary",
+    quantize: Any = None,
+    append: bool = False,
 ) -> int:
-    """Stream ``batches`` into a new FITS table at ``path``; returns rows written."""
+    """Stream ``batches`` into a new FITS table at ``path`` (or a new table HDU
+    of it, with ``append=True``); returns rows written."""
     arrow_schema = (
         getattr(batches, "schema", None)
         if hasattr(batches, "read_next_batch")
@@ -526,6 +777,8 @@ def write_batches(
         overwrite=overwrite,
         checksum=checksum,
         table_type=table_type,
+        quantize=quantize,
+        append=append,
     ) as writer:
         for batch in batches:
             writer.write(batch)

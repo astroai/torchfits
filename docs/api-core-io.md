@@ -764,6 +764,150 @@ torchfits.write_tensor("packed.fits", tensor, quantize="robust", overwrite=True)
 torchfits.write_tensor("checked.fits", tensor, checksum=True, overwrite=True)
 ```
 
+### `image.writer()`
+
+Write an image larger than memory -- a mosaic, a cube -- one section at a
+time: the image counterpart of [`table.writer()`](api-tables.md#tablewriter).
+
+```python
+torchfits.image.writer(
+    path,
+    shape,
+    dtype,
+    *,
+    header=None,
+    compress=False,
+    tile_shape=None,
+    quantize_level=None,
+    quantize_method=None,
+    dither_seed=None,
+    checksum=False,
+    overwrite=False,
+)
+```
+
+`shape` is in tensor axis order (`(ny, nx)`, `(nz, ny, nx)`); `dtype` is a
+torch or NumPy dtype (or its name): `uint8`, `int8`, `int16`, `uint16`,
+`int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`. `header=`,
+`checksum=`, `overwrite=` and the tile-compression keywords behave as in
+[`write()`](#write) (`quantize=` and `int_to_float=` are not available: they
+need the whole image).
+
+**Returns:** an `ImageWriter` with `write(block, at=None)`, `close()`,
+`abort()`, `rows_written`, `tile_rows`, `shape`, `dtype` and `closed`; it is a
+context manager (`close()` on a clean exit, `abort()` on an exception).
+
+```python
+import torch
+import torchfits
+
+ny, nx = 8192, 8192
+with torchfits.image.writer("mosaic.fits", (ny, nx), torch.float32) as w:
+    for y in range(0, ny, 512):
+        w.write(torch.zeros(512, nx))  # the next 512 rows
+
+# Boxes anywhere, in any order (uncompressed images only)
+with torchfits.image.writer("tiles.fits", (4096, 4096), "int16") as w:
+    w.write(torch.ones(512, 512, dtype=torch.int16), at=(1024, 2048))
+
+# Tile-compressed: bands of whole tile rows, in order
+with torchfits.image.writer(
+    "mosaic.fits.fz", (ny, nx), torch.float32, compress="RICE_1", tile_shape=(64, 64)
+) as w:
+    for y in range(0, ny, 512):
+        w.write(torch.zeros(512, nx))
+```
+
+- **Sections.** `write(block)` with `at=None` continues after the rows
+  written so far: `block` holds whole rows along the first axis
+  (`block.shape[1:] == shape[1:]`), or is one plane of a cube
+  (`block.shape == shape[1:]`). `at=(z, y, x)` (one start index per axis,
+  tensor order) places a box of any shape; a block with fewer axes than the
+  image gets leading axes of length 1. Blocks are cast to `dtype` when that is
+  safe (`int16` into `int32`, `bool` into any integer) or a float narrowing
+  (`float64` into `float32`); anything that could wrap or truncate raises
+  `TypeError`. A block that cannot be written raises and abandons the image.
+- **Uncompressed images** are written as the primary HDU, with exactly the
+  header and pixel storage [`write()`](#write) would give the whole array
+  (unsigned and `int8` conventions included): the data unit is pre-sized as a
+  sparse file and each section's big-endian bytes are written in place, so
+  sections may come in any order and may overwrite each other. Pixels never
+  written read as zero.
+- **Tile-compressed images** (`compress=`) are written as `write(compress=)`
+  lays them out (an empty primary plus one compressed image extension).
+  Sections must be bands of whole tile rows along the first axis
+  (`tile_rows` rows, the tile height; only the last band may be shorter),
+  written in order -- anything else raises `ValueError`. Each band's tiles
+  are encoded on the thread pool like a whole-image write; the compressed
+  data are byte-identical to `write()` of the whole array for a fixed
+  `dither_seed`. 1-3 dimensional images only; `close()` refuses an image
+  that is not complete.
+- **Bounded memory.** One block (plus its big-endian copy, or one band of
+  tiles) is in memory at a time. An 8192 x 8192 `float32` mosaic in 512-row
+  bands peaks ~50 MiB above the interpreter; `write()` of the array, ~530 MiB.
+- **Atomic.** The image goes to a temp file next to `path`, published only
+  when `close()` succeeds (`TORCHFITS_FSYNC=1` makes the publish durable, as
+  for `write()`). An exception, a failed `write()` or `abort()` leaves an
+  existing `path` byte-identical and no partial file behind.
+  `checksum=True` stamps `DATASUM`/`CHECKSUM` at `close()`, which reads the
+  data unit once.
+
+To change part of an image that is already on disk, use
+[`write_subset()`](#write_subset).
+
+### `write_subset()`
+
+Overwrite a box of an uncompressed image HDU in an existing file, in place:
+the write-side counterpart of [`read_subset()`](#read_subset).
+
+```python
+torchfits.write_subset(path, data, start, hdu=0, *, atomic=False)
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `path` | `str` or `os.PathLike` | *(required)* | Local FITS file (not gzip-wrapped, not a URL) |
+| `data` | `torch.Tensor` or array | *(required)* | New physical values, as `read()` returns them; fewer axes than the image get leading axes of length 1 |
+| `start` | sequence of `int` | *(required)* | First pixel of the box, one index per axis in tensor order (`(y, x)`, `(z, y, x)`) |
+| `hdu` | `int` or `str` | `0` | HDU index or EXTNAME |
+| `atomic` | `bool` | `False` | Copy the file, update the copy and publish it atomically instead of writing in place |
+
+```python
+# Mask a satellite trail in HDU "SCI" of an existing exposure
+cut = torchfits.read_subset("exp.fits", "SCI", x1=1000, y1=200, x2=1200, y2=260)
+cut[:] = float("nan")
+torchfits.write_subset("exp.fits", cut, (200, 1000), hdu="SCI")
+```
+
+`write_subset(path, cut, (y1, x1), hdu)` puts back
+`cut = read_subset(path, hdu, x1, y1, x2, y2)` (note the tensor order of
+`start`).
+
+- **Values.** The pixels are stored the way the HDU stores them: through
+  `BSCALE`/`BZERO` (rounded to the nearest stored integer, ties to even, as
+  `write(quantize=)` rounds; NaN becomes `BLANK`, and NaN in an integer image
+  without `BLANK` raises `ValueError`), the unsigned (`BZERO = 2**(n-1)`) and
+  signed-byte (`BZERO = -128`) conventions, big-endian. A value that does not
+  fit the stored type raises `ValueError` and nothing is written. Integer
+  values in an integer image with an integral `BZERO` are converted exactly;
+  other values go through `float64`.
+- **Checksums.** When the HDU has `DATASUM`, it is updated from the bytes the
+  box replaced (the rest of the data unit is not read again), and `CHECKSUM`
+  is re-derived from the header. An HDU with only `CHECKSUM` gets both
+  recomputed by CFITSIO (one pass over its data).
+- **Caches.** Every in-process cache of the file (headers, read plans, cached
+  data, native metadata) is dropped, and so are cached and decoded copies of
+  it in the managed cache tiers.
+- **Not atomic.** The bytes are written in place: a reader of the same file
+  during the update (or after a crash mid-update) can see some new and some
+  old pixels, and `DATASUM`/`CHECKSUM` are only valid once the call returns.
+  `atomic=True` copies the whole file to a temp file next to it, updates and
+  publishes that (a new inode; costs a full copy, so it suits small files).
+- **Refused.** Tile-compressed image HDUs (rewrite them with
+  [`replace_hdu(..., compress=...)`](#hdu-mutation) or stream a new file with
+  [`image.writer(compress=...)`](#imagewriter)), tables, random groups,
+  gzip/bzip2-wrapped files and URLs raise `ValueError`.
+
 ---
 
 ## HDU Mutation

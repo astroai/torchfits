@@ -26,6 +26,7 @@ __version__ = "1.3.3"
 
 _NAMESPACES: dict[str, str] = {
     "table": "torchfits.table",
+    "image": "torchfits.image",
     "cache": "torchfits.cache",
     "transforms": "torchfits.transforms",
     "data": "torchfits.data",
@@ -49,6 +50,7 @@ _ROOT_FUNCTIONS: dict[str, tuple[str, str]] = {
     "read_tensor": ("torchfits.io", "read_tensor"),
     "read_hdus": ("torchfits.io", "read_hdus"),
     "read_subset": ("torchfits.io", "read_subset"),
+    "write_subset": ("torchfits.io", "write_subset"),
     "open_subset_reader": ("torchfits.io", "open_subset_reader"),
     "open_table_reader": ("torchfits.io", "open_table_reader"),
     "read_batch": ("torchfits.io", "read_batch"),
@@ -124,6 +126,7 @@ __all__ = tuple(
         "read_tensor",
         "read_hdus",
         "read_subset",
+        "write_subset",
         "open_subset_reader",
         "open_table_reader",
         "Header",

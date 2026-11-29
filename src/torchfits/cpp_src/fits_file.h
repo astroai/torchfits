@@ -211,6 +211,49 @@ private:
     mutable std::recursive_mutex io_mutex_;
 };
 
+// Incremental tile-compressed image writer behind torchfits.image.writer(
+// compress=...): one handle on a new file (an empty primary plus one
+// compressed image HDU) that takes bands of whole tile rows along the slowest
+// axis, in order, each encoded on the core pool like a whole-image write.
+// Memory stays at one band. The Python layer replays the full header card
+// list and stamps checksums after close(), into the `reserve_keys` cards of
+// header space kept free here.
+class ImageStreamWriter {
+public:
+    // `shape` in tensor axis order; `storage` the pixel dtype blocks arrive
+    // in (uint8, int8, int16, uint16, int32, float32, float64);
+    // `options` the write(compress=) per-HDU mapping (tile_dims, ...);
+    // `header` a mapping written now (scale cards excluded by the caller).
+    ImageStreamWriter(const std::string& path, const std::vector<int64_t>& shape,
+                      const std::string& storage, int compression_type, nb::handle options,
+                      nb::handle header, int reserve_keys);
+    ~ImageStreamWriter();
+    ImageStreamWriter(const ImageStreamWriter&) = delete;
+    ImageStreamWriter& operator=(const ImageStreamWriter&) = delete;
+    // Rows [first_row, first_row + block.shape[0]) of the image; first_row
+    // must equal rows_written() and the band must hold whole tile rows.
+    void write_rows(nb::ndarray<> block, int64_t first_row);
+    // Flush and close; throws when CFITSIO reports a failure.
+    void close();
+    int64_t rows_written() const { return rows_written_; }
+    int64_t tile_rows() const { return tile_rows_; }
+    bool closed() const { return fptr_ == nullptr; }
+
+private:
+    void abandon();
+    std::string path_;
+    std::vector<int64_t> shape_;
+    nb::dlpack::dtype dtype_{};
+    fitsfile* fptr_ = nullptr;
+    int bitpix_ = FLOAT_IMG;
+    int datatype_ = TFLOAT;
+    float quantize_level_ = 0.0f;
+    int64_t row_pixels_ = 1;
+    int64_t tile_rows_ = 1;
+    int64_t rows_written_ = 0;
+    std::mutex mutex_;
+};
+
 class SubsetReader {
 public:
     SubsetReader(const std::string& filename, int hdu_num = 0);

@@ -2155,6 +2155,17 @@ void bind_fits(nb::module_& m) {
         .def_prop_ro("height", &SubsetReader::height)
         .def_prop_ro("hdu", &SubsetReader::hdu);
 
+    nb::class_<ImageStreamWriter>(m, "ImageStreamWriter")
+        .def(nb::init<const std::string&, const std::vector<int64_t>&, const std::string&, int,
+                      nb::handle, nb::handle, int>(),
+             nb::arg("path"), nb::arg("shape"), nb::arg("storage"), nb::arg("compression_type"),
+             nb::arg("options").none(), nb::arg("header").none(), nb::arg("reserve_keys") = 0)
+        .def("write_rows", &ImageStreamWriter::write_rows, nb::arg("block"), nb::arg("first_row"))
+        .def("close", &ImageStreamWriter::close)
+        .def_prop_ro("rows_written", &ImageStreamWriter::rows_written)
+        .def_prop_ro("tile_rows", &ImageStreamWriter::tile_rows)
+        .def_prop_ro("closed", &ImageStreamWriter::closed);
+
     m.def("read_full", [](const std::string& filename, int hdu_num, bool use_mmap) {
         native::Tensor tensor;
         {
@@ -2363,6 +2374,41 @@ void bind_fits(nb::module_& m) {
         }
         guard.close_checked("writing FITS checksums");
     }, nb::arg("path"), nb::arg("hdu_num") = 0);
+
+    // write_subset(): the data unit changed in place and the caller worked
+    // out its new DATASUM from the bytes it replaced. Store it and, when the
+    // HDU has a CHECKSUM, re-derive that from the header (ffupck): neither
+    // reads the data unit again.
+    m.def("update_hdu_datasum", [](const std::string& path, int hdu_num,
+                                   const std::string& datasum) {
+        nb::gil_scoped_release release;
+        fitsfile* fptr = nullptr;
+        int status = 0;
+        check_fits_filename_security(path);
+        invalidate_shared_meta(path);
+        evict_cached_reader(path);
+        status = open_fits_for_write(&fptr, path);
+        if (status != 0 || !fptr) {
+            throw std::runtime_error("Could not open FITS file for checksum writing");
+        }
+        FitsHandleGuard guard;
+        guard.fptr = fptr;
+        fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+        if (status != 0) {
+            throw std::runtime_error("Could not move to HDU");
+        }
+        char comment[] = "&";  // keep the card's comment
+        fits_modify_key_str(fptr, "DATASUM", datasum.c_str(), comment, &status);
+        char value[FLEN_VALUE];
+        int probe = 0;
+        if (status == 0 && fits_read_keyword(fptr, "CHECKSUM", value, nullptr, &probe) == 0) {
+            ffupck(fptr, &status);
+        }
+        if (status != 0) {
+            throw std::runtime_error("Failed to update FITS checksums");
+        }
+        guard.close_checked("updating FITS checksums");
+    }, nb::arg("path"), nb::arg("hdu_num"), nb::arg("datasum"));
 
     m.def("verify_hdu_checksums", [](const std::string& path, int hdu_num) {
         int datastatus = -1;

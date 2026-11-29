@@ -78,6 +78,45 @@ torchfits.write(
 [`write()`](api-core-io.md#write); [`example_fpack_compression.py`](published-examples/example_fpack_compression.py)
 runs them next to the matching `torchfits compress` flags.
 
+### Writing Images Larger than Memory {#writing-large-images}
+
+`torchfits.image.writer` builds a mosaic or cube one section at a time and
+publishes the file only when it closes cleanly:
+
+```python
+import torch
+import torchfits
+
+ny, nx = 4096, 4096  # the same code writes images far larger than memory
+
+with torchfits.image.writer(
+    "mosaic.fits",
+    (ny, nx),
+    torch.float32,
+    header={"OBJECT": "M31"},
+    checksum=True,
+    overwrite=True,
+) as w:
+    for y in range(0, ny, 512):
+        band = torch.randn(512, nx)  # e.g. one strip of reprojected exposures
+        w.write(band)
+
+# Tile-compressed (RICE_1): the same bands, encoded on all cores
+with torchfits.image.writer(
+    "mosaic.fits.fz",
+    (ny, nx),
+    torch.float32,
+    compress="RICE_1",
+    tile_shape=(128, 128),
+    overwrite=True,
+) as w:
+    for y in range(0, ny, 512):
+        w.write(torch.randn(512, nx))
+```
+
+Uncompressed images also take boxes in any order (`w.write(block, at=(y, x))`);
+see [`image.writer()`](api-core-io.md#imagewriter) for the rules.
+
 ---
 
 ## 2. Working with FITS Headers {#headers}
