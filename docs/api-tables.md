@@ -261,10 +261,23 @@ By default every reader returns such a column flat, as any vector column:
 | `read`, `scan`, `reader`, `schema` | `FixedSizeList<FixedSizeList<float>[3]>[2]` (Polars: `Array(Float32, shape=(2, 3))`) |
 | `to_astropy` / `read_astropy` | column of shape `(N, 2, 3)` (masked where `TNULL` matches) |
 
-Only numeric, logical and bit columns are shaped, and only when the `TDIM`
-has two or more axes whose product is the column's repeat count. A
-string (`A`) column's `TDIM` describes an array of fixed-width strings; the
-column still reads as one string per row.
+A column is shaped only when the `TDIM` has two or more axes whose product
+is the column's repeat count.
+
+**String arrays.** On a string (`A`) column, `TDIM = '(w,a,b)'` describes a
+`(b, a)` array of strings of `w` characters each. By default the column
+reads as one string per row (the elements back to back, blank padded). With
+`shape_cells=True`:
+
+| Call | `TDIM = '(5,2)'`, `TFORM = '10A'` |
+|---|---|
+| `read_torch`, `scan_torch` | `uint8` tensor of shape `(N, 2, 5)` (the raw bytes) |
+| `read`, `scan`, `reader`, `schema` | `FixedSizeList<string>[2]`; each element decoded and stripped like a string cell (`FixedSizeList<fixed_size_binary[5]>[2]` with `decode_bytes=False`) |
+
+Elements are cut from the raw bytes, so NUL-padded elements (astropy writes
+them) read whole. A `where=` that compares a string column decodes the rows
+first; then an element after an ASCII NUL inside the row is lost, as in a
+plain string read.
 
 Writing works the other way round, with no option: a column of shape
 `(N, d1, d2, ...)` -- numpy or torch, a nested Arrow `FixedSizeList`, an
@@ -275,6 +288,16 @@ describe the same cell, else `ValueError`). `update_rows`, `append_rows` and
 `insert_rows` take `(N, d1, d2, ...)` values for such a column too. A flat
 vector column whose Arrow field carries `fits_tdim` metadata (a
 `read(include_fits_metadata=True)` result) keeps that `TDIM` when written.
+
+An `(N, d1, d2, ...)` array of strings (numpy `U`/`S`, or an Arrow
+`FixedSizeList` of strings at any depth) is written as
+`TFORM = '<w*d1*d2*...>A'` with `TDIM = '(w, ..., d2, d1)'`, `w` being the
+array's declared width (numpy) or the longest element (Arrow; at least the
+`fits_tdim` width when the field carries one). A `dim=` must describe the
+same cell, and its width must fit every element. A string column read back
+flat with `fits_tdim` metadata keeps its `TFORM` and `TDIM` when written.
+Row updates (`append_rows`, ...) of a string-array column take the joined
+row strings.
 
 ```python
 import numpy as np
@@ -469,9 +492,28 @@ torchfits.table.write(
 ```
 
 An Arrow table or batch converts its columns as follows: a fixed-size list of
-numbers or booleans with no nulls (how the readers return a vector column)
-is written as a fixed-width vector column (`TFORM rX`); float nulls are
-written as NaN and string nulls as blanks.
+numbers or booleans (how the readers return a vector column) is written as a
+fixed-width vector column (`TFORM rX`, with `TDIM` when nested); float nulls
+are written as NaN and string nulls as blanks.
+
+**Nulls in vector and N-D cells** keep that fixed layout (`table.write`):
+
+| Column | Null element | Null cell (the whole list) |
+|---|---|---|
+| float | NaN | every element NaN |
+| integer | `TNULLn` sentinel | every element the sentinel |
+
+The integer sentinel is the `tnull` your `schema=` gives (a value of the
+column's dtype, as for scalar columns; one that the data also holds raises
+`ValueError`), else the dtype's minimum (signed) or maximum (unsigned), or
+the first value the column never holds; it is written as `TNULLn`. FITS
+nulls are per element, so a null cell reads back as a cell of nulls
+(`[None, None, None]`, or NaN for floats), not as a null cell; integer
+elements read back as nulls with `apply_fits_nulls=True` and as the stored
+sentinel from `read_torch`. An integer column that uses every value of its
+dtype, and a boolean column with nulls, cannot store them this way: the
+former is written as a variable-length float column, the latter raises
+`ValueError`.
 
 A list of 1-D arrays (or an Arrow list column) is written as a
 variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are

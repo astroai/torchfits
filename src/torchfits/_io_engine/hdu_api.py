@@ -130,6 +130,9 @@ def find_first_hdu(path: str) -> Optional[int]:
                     first_shaped_empty_hdu = i
                 continue
 
+            if hdu_type == "RANDOM_GROUPS":
+                return i
+
             if hdu_type in {"ASCII_TABLE", "BINARY_TABLE"}:
                 try:
                     hdr = read_header_fast(file_handle, i, fast_header=True)
@@ -202,6 +205,11 @@ def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
     follows). Returns a rebuilt card list, or ``None`` when nothing needs
     joining.
     """
+    # Without a CONTINUE card every '&' marker is restored as it was: nothing
+    # to join (the common case; a cheap scan for 100k-card headers).
+    if not any(card[0] == "CONTINUE" for card in cards):
+        return None
+
     from ..header_parser import FastHeaderParser
 
     from .._hdu.card import _COMMENTARY_KEYS, _is_string_typed
@@ -251,6 +259,7 @@ def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
             continue
         comment_start = FastHeaderParser._find_comment_separator(field)
         segment = (field[:comment_start] if comment_start != -1 else field).strip()
+        seg_comment = field[comment_start + 1 :].strip() if comment_start != -1 else ""
         changed = True  # the CONTINUE card itself is consumed
         if not segment:
             continue
@@ -264,13 +273,17 @@ def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
             seg_value = seg_value[:-1]
         head = out[target]
         out[target] = head._replace(value=head.value + seg_value)
+        if seg_comment:
+            out[target] = out[target]._replace(
+                comment=f"{head.comment} {seg_comment}" if head.comment else seg_comment
+            )
         marker = target if has_marker else None
 
     restore_marker()
     return out if changed else None
 
 
-def open_hdulist(path: str, mode: str = "r") -> HDUList:
+def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDUList:
     """Open a FITS file for reading/writing."""
     path = coerce_fits_path(path)
     guard_fits_path(path)
@@ -284,7 +297,7 @@ def open_hdulist(path: str, mode: str = "r") -> HDUList:
         raise FITSFileNotFoundError(f"FITS file not found: {path}")
 
     try:
-        hdul = HDUList.fromfile(path, mode)
+        hdul = HDUList.fromfile(path, mode, inherit=inherit)
         # r4c-15: join LONGSTRN '&'+CONTINUE chains in place (the object is
         # shared with TensorHDU's DataView) so open() headers carry the same
         # string values read_header produces.
@@ -420,11 +433,24 @@ def read_shape(
     path = coerce_fits_path(path)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    return call_with_lookup(path, hdu_index, _core_api.read_shape, path, hdu_index)
+    try:
+        return call_with_lookup(path, hdu_index, _core_api.read_shape, path, hdu_index)
+    except RuntimeError as exc:
+        if hdu_index != 0 or "GROUPS=T" not in str(exc):
+            raise
+    # A random-groups primary: the shape of RandomGroups.data.
+    from .._hdu.groups import groups_geometry
+
+    geometry = groups_geometry(get_header(path, 0, autodetect_hdu=autodetect_hdu))
+    return geometry.bitpix, geometry.shape
 
 
 def read_hdu_type(path: str, hdu: Union[int, str, None] = 0) -> str:
-    """Return HDU type string (``IMAGE`` / ``BINARY_TABLE`` / …) without full header."""
+    """Return HDU type string (``IMAGE`` / ``BINARY_TABLE`` / …) without full header.
+
+    A random-groups primary (``GROUPS = T``, ``NAXIS1 = 0``) is
+    ``RANDOM_GROUPS``.
+    """
     from .. import _core_api
 
     path = coerce_fits_path(path)

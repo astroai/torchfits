@@ -300,6 +300,26 @@ def _plan_edits(
 
 
 def _write_plan(path: str, plan: _Plan) -> None:
+    """Apply *plan* to *path* in place, unless a header would have to grow.
+
+    Edits that fit in each header's blank padding change only header bytes;
+    one that needs another 2880-byte block would make CFITSIO shift the rest
+    of the file inside it, so it runs on a copy published atomically instead.
+    """
+    from torchfits._io_engine._header_space import cards_needed, edit_header_safely
+
+    needs: dict[int, int] = {}
+    for hdu, ops, refresh_sums in plan:
+        header = torchfits.read_header(path, hdu)
+        updates = [(op[1], op[2]) for op in ops if op[0] == "set"]
+        need = cards_needed(header, updates)
+        if refresh_sums and ops:
+            need += sum(key not in header for key in _CHECKSUM_KEYS)
+        needs[hdu] = need
+    edit_header_safely(path, needs, lambda target: _apply_plan(target, plan))
+
+
+def _apply_plan(path: str, plan: _Plan) -> None:
     # Phase 2: apply via CFITSIO card update/delete only (never an HDUList
     # rewrite) and only for the edited cards -- replaying a full header would
     # append a second copy of the file's HISTORY/COMMENT cards.

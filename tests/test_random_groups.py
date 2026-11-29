@@ -1,0 +1,206 @@
+"""FN-5: random-groups primary arrays (``GROUPS = T``, ``NAXIS1 = 0``; UVFITS).
+
+The files are built by hand from the FITS 4.0 §6 layout, so the expected
+values come from NumPy, not from another FITS reader.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+import torchfits
+from torchfits.hdu import GroupsHDU, RandomGroups
+
+
+def _card(key: str, value: object) -> str:
+    if isinstance(value, bool):
+        text = ("T" if value else "F").rjust(20)
+    elif isinstance(value, str):
+        text = ("'" + value.ljust(8) + "'").ljust(20)
+    else:
+        text = (repr(value) if isinstance(value, float) else str(value)).rjust(20)
+    return f"{key:8}= {text}".ljust(80)
+
+
+def _hdu(cards: list[str], data: bytes) -> bytes:
+    header = ("".join(cards) + "END".ljust(80)).encode("ascii")
+    header += b" " * (-len(header) % 2880)
+    return header + data + b"\0" * (-len(data) % 2880)
+
+
+def groups_file(
+    params: np.ndarray,
+    data: np.ndarray,
+    parnames: list[str],
+    **keys: object,
+) -> bytes:
+    """A random-groups primary: *params* (G, P) and *data* (G, NAXISn..NAXIS2)."""
+    bitpix = {"u1": 8, "i2": 16, "i4": 32, "i8": 64, "f4": -32, "f8": -64}[
+        data.dtype.str[1:]
+    ]
+    gcount, pcount = params.shape
+    axes = data.shape[1:]
+    cards = [
+        _card("SIMPLE", True),
+        _card("BITPIX", bitpix),
+        _card("NAXIS", len(axes) + 1),
+        _card("NAXIS1", 0),
+    ]
+    cards += [_card(f"NAXIS{i + 2}", n) for i, n in enumerate(reversed(axes))]
+    cards += [
+        _card("EXTEND", True),
+        _card("GROUPS", True),
+        _card("PCOUNT", pcount),
+        _card("GCOUNT", gcount),
+    ]
+    cards += [_card(f"PTYPE{i + 1}", n) for i, n in enumerate(parnames)]
+    cards += [_card(k, v) for k, v in keys.items()]
+    big = data.dtype.newbyteorder(">")
+    rows = np.concatenate(
+        [params.astype(data.dtype), data.reshape(gcount, -1)], axis=1
+    ).astype(big)
+    return _hdu(cards, rows.tobytes())
+
+
+def image_ext(array: np.ndarray) -> bytes:
+    cards = [
+        _card("XTENSION", "IMAGE"),
+        _card("BITPIX", -32),
+        _card("NAXIS", array.ndim),
+    ]
+    cards += [_card(f"NAXIS{i + 1}", n) for i, n in enumerate(reversed(array.shape))]
+    cards += [_card("PCOUNT", 0), _card("GCOUNT", 1), _card("EXTNAME", "EXT")]
+    return _hdu(cards, array.astype(">f4").tobytes())
+
+
+RNG = np.random.default_rng(5)
+UV_PARAMS = RNG.standard_normal((9, 4)).astype(np.float32)
+UV_DATA = RNG.standard_normal((9, 1, 1, 2, 4, 3)).astype(np.float32)
+UV_NAMES = ["UU---SIN", "VV---SIN", "DATE", "DATE"]
+
+
+@pytest.fixture
+def uvfits(tmp_path):
+    path = tmp_path / "uv.fits"
+    path.write_bytes(
+        groups_file(
+            UV_PARAMS,
+            UV_DATA,
+            UV_NAMES,
+            PSCAL1=2.0,
+            PZERO3=2450000.5,
+            OBJECT="SYNTH",
+        )
+        + image_ext(np.arange(6, dtype=np.float32).reshape(2, 3))
+    )
+    return str(path)
+
+
+def test_read_returns_random_groups(uvfits):
+    got = torchfits.read(uvfits, hdu=0)
+    assert isinstance(got, RandomGroups)
+    assert len(got) == 9
+    assert got.parnames == tuple(UV_NAMES)
+    assert got.data.shape == (9, 1, 1, 2, 4, 3)
+    assert got.data.dtype == torch.float32
+    np.testing.assert_array_equal(got.data.numpy(), UV_DATA)
+    want = UV_PARAMS.astype(np.float64)
+    want[:, 0] = want[:, 0] * 2.0
+    want[:, 2] += 2450000.5
+    assert got.par_array.dtype == torch.float64
+    np.testing.assert_allclose(got.par_array.numpy(), want, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(got.par(0).numpy(), want[:, 0])
+    # Same-named parameters add up (extra precision for DATE).
+    np.testing.assert_allclose(got.par("DATE").numpy(), want[:, 2] + want[:, 3])
+    assert set(got.params) == {"UU---SIN", "VV---SIN", "DATE"}
+    np.testing.assert_allclose(got.params["DATE"].numpy(), want[:, 2] + want[:, 3])
+    with pytest.raises(KeyError):
+        got.par("WW")
+    assert got.header["OBJECT"] == "SYNTH"
+
+
+def test_autodetect_header_and_metadata(uvfits):
+    assert isinstance(torchfits.read(uvfits), RandomGroups)
+    got, header = torchfits.read(uvfits, hdu=0, return_header=True)
+    assert isinstance(got, RandomGroups) and header["GCOUNT"] == 9
+    assert torchfits.read_hdu_type(uvfits, 0) == "RANDOM_GROUPS"
+    assert torchfits.read_shape(uvfits, 0) == (-32, (9, 1, 1, 2, 4, 3))
+    # The image extension after the groups is unaffected.
+    assert torchfits.read(uvfits, hdu=1).tolist() == [[0, 1, 2], [3, 4, 5]]
+    assert torchfits.read_hdu_type(uvfits, 1) == "IMAGE"
+
+
+def test_tensor_only_apis_point_to_read(uvfits):
+    with pytest.raises(RuntimeError, match=r"torchfits.read\(path, hdu=0\)"):
+        torchfits.read_tensor(uvfits, hdu=0)
+    with pytest.raises(RuntimeError, match="random groups"):
+        torchfits.read(uvfits, hdu=0, start_row=2)
+
+
+def test_open_lists_a_groups_hdu(uvfits):
+    with torchfits.open(uvfits) as hdul:
+        assert isinstance(hdul[0], GroupsHDU)
+        assert hdul[0].shape == (9, 1, 1, 2, 4, 3)
+        np.testing.assert_array_equal(hdul[0].data.data.numpy(), UV_DATA)
+        np.testing.assert_array_equal(hdul[0].to_tensor().numpy(), UV_DATA)
+        assert "GroupsHDU" in repr(hdul)
+        assert hdul["EXT"].to_tensor().shape == (2, 3)
+
+
+def test_cli_info(uvfits):
+    out = subprocess.run(
+        [sys.executable, "-m", "torchfits.cli", "info", "--json", uvfits],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    record = json.loads(out)[0]
+    assert record["type"] == "RANDOM_GROUPS"
+    assert record["shape"] == "(9, 1, 1, 2, 4, 3)"
+    assert record["groups"] == 9
+    assert record["params"] == UV_NAMES
+
+
+def test_scaled_integer_groups_and_blank(tmp_path):
+    params = RNG.integers(-100, 100, (5, 2)).astype(np.int16)
+    data = RNG.integers(-1000, 1000, (5, 3, 2)).astype(np.int16)
+    data[0, 0, 0] = -32768
+    path = tmp_path / "int16.fits.gz"
+    blob = groups_file(
+        params, data, ["A", ""], BSCALE=0.5, BZERO=10.0, BLANK=-32768, PZERO2=7
+    )
+    path.write_bytes(gzip.compress(blob))
+    got = torchfits.read(str(path), hdu=0)
+    assert got.parnames == ("A", "PAR2")
+    assert got.data.dtype == torch.float32
+    want = data.astype(np.float32) * 0.5 + 10.0
+    want[0, 0, 0] = np.nan
+    np.testing.assert_array_equal(got.data.numpy(), want)
+    np.testing.assert_array_equal(got.par("A").numpy(), params[:, 0])
+    np.testing.assert_array_equal(got.par(1).numpy(), params[:, 1] + 7.0)
+
+
+def test_unscaled_groups_keep_the_stored_dtype(tmp_path):
+    params = RNG.integers(0, 50, (4, 3)).astype(np.int32)
+    data = RNG.integers(0, 50, (4, 7)).astype(np.int32)
+    path = tmp_path / "int32.fits"
+    path.write_bytes(groups_file(params, data, ["X", "Y", "Z"]))
+    got = torchfits.read(str(path))
+    assert got.data.dtype == torch.int32 and got.par_array.dtype == torch.int32
+    np.testing.assert_array_equal(got.data.numpy(), data)
+    np.testing.assert_array_equal(got.par_array.numpy(), params)
+
+
+def test_truncated_groups_data_raises(tmp_path):
+    blob = groups_file(UV_PARAMS, UV_DATA, UV_NAMES)
+    path = tmp_path / "short.fits"
+    path.write_bytes(blob[: 2880 + 100])
+    with pytest.raises(Exception, match="truncated|expected"):
+        torchfits.read(str(path), hdu=0)

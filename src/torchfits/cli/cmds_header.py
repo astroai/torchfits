@@ -49,6 +49,14 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
         dest="keyword_table",
         help="print a table of selected keywords across files",
     )
+    parser.add_argument(
+        "--inherit",
+        action="store_true",
+        help=(
+            "merge the primary header into extensions with INHERIT = T "
+            "(FITS INHERIT convention)"
+        ),
+    )
     add_emit_format_args(parser)
     parser.set_defaults(func=run)
 
@@ -199,13 +207,14 @@ def _print_headers_text(
     hdu: str | None,
     *,
     keywords: list[str] | None,
+    inherit: bool = False,
 ) -> None:
     first_block = True
-    for path, index, hdu_obj in iter_file_hdu_pairs(paths, hdu):
+    for path, index, hdu_obj in iter_file_hdu_pairs(paths, hdu, inherit=inherit):
         header = (
             hdu_obj.header
             if hasattr(hdu_obj, "header")
-            else torchfits.read_header(path, index)
+            else torchfits.read_header(path, index, inherit=inherit)
         )
         cards = list(header.cards)
         if keywords:
@@ -229,11 +238,13 @@ def run(args: argparse.Namespace) -> int:
 
     fmt = resolve_emit_format(args)
     if fmt == "text" and not args.keyword_table:
-        _print_headers_text(paths, args.hdu, keywords=keywords or None)
+        _print_headers_text(
+            paths, args.hdu, keywords=keywords or None, inherit=args.inherit
+        )
         return EXIT_OK
 
     pairs: list[tuple[str, int, Any]] = []
-    for path, index, hdu in iter_file_hdu_pairs(paths, args.hdu):
+    for path, index, hdu in iter_file_hdu_pairs(paths, args.hdu, inherit=args.inherit):
         header = (
             hdu.header if hasattr(hdu, "header") else torchfits.read_header(path, index)
         )

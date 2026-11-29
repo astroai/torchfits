@@ -92,7 +92,12 @@ without loading them, and compress images with fpack's controls.
 
 - **N-D table cells.** A `(N, d1, d2, ...)` column is written with `TDIM`;
   `shape_cells=True` reads such columns back with their cell shape (tensors,
-  nested Arrow lists, Polars `Array`).
+  nested Arrow lists, Polars `Array`). String arrays too: an `(N, d1, ...)`
+  array of strings is written as `nA` with `TDIM = '(w,...)'` and reads back
+  as nested lists of strings (or a `(N, ..., w)` `uint8` tensor), and the
+  `TDIM` survives an Arrow round trip. Nulls inside vector and N-D Arrow
+  cells no longer turn the column variable-length: `table.write` stores
+  them as NaN (floats) or a `TNULL` sentinel (integers) in the fixed `TFORM`.
 - **Typed column errors.** `torchfits.UnknownColumnError` and
   `torchfits.ColumnExistsError` (both `KeyError` and `ValueError`).
 - **Faster buffered reads.** `mmap=False` column projections read the table
@@ -278,6 +283,26 @@ without loading them, and compress images with fpack's controls.
   +78 -> +2 MB over the result), of one column 59 -> 19 ms, a 50 % selection
   of every column 406 -> 287 ms. VLA output columns are split into row
   tensors only for the matching rows.
+
+- **FITS format completeness.** Random groups (UVFITS) read:
+  `torchfits.read(path, hdu=0)` returns a `RandomGroups` with the data as
+  a `(GCOUNT, ...)` tensor and the group parameters by name (`PSCALn` /
+  `PZEROn` applied, same-named parameters summed), and `open()`,
+  `read_shape()`, `read_hdu_type()` (`"RANDOM_GROUPS"`) and
+  `torchfits info` describe the HDU (1.3 refused it). Legacy
+  `XTENSION = 'A3DTABLE'` (and
+  `'3DTABLE'`) HDUs read as binary tables on every path: `table.read`,
+  `scan`, `where=`, `open()`, `torchfits info` and partial remote reads.
+  `read_header(..., inherit=True)`, `open(..., inherit=True)` and
+  `torchfits header --inherit` apply the `INHERIT` convention (extension
+  headers with `INHERIT = T` carry the primary keywords; off by default).
+  Long string values written as `CONTINUE` chains declare `LONGSTRN` (clean
+  under fitsverify) and keep their comment on read; `HIERARCH` keywords
+  round-trip card for card. `write_checksums()` and `torchfits setkey`
+  reuse header padding in place and, when a header must grow, replace the
+  file atomically instead of shifting its data inside it. A header with
+  150k `HISTORY`/`COMMENT` cards writes ~1.6x faster (300 -> 180 ms) and
+  reads ~10 % faster.
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,

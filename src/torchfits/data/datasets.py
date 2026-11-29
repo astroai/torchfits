@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator, Sequence
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
+from .._fits_structure import BINARY_TABLE_XTENSIONS
 from .remote import (
     cleanup_downloaded_file,
     ephemeral_scratch_dir,
@@ -709,7 +710,8 @@ def discover_bands(
             # channels than the file has).
             header = torchfits.read_header(resolved, index)
             xtension = str(header.get("XTENSION") or "").upper()
-            if xtension in {"TABLE", "BINTABLE"} and not header.get("ZIMAGE"):
+            is_table = xtension == "TABLE" or xtension in BINARY_TABLE_XTENSIONS
+            if is_table and not header.get("ZIMAGE"):
                 continue
             raise
         if len(shape) < 2:

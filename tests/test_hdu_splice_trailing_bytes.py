@@ -69,3 +69,15 @@ def test_edit_keeps_trailing_bytes(tmp_path, kind, op):
     for i, name in enumerate(names[1:], start=1):
         assert str(torchfits.read_header(p, hdu=i).get("EXTNAME", "")).strip() == name
     assert torch.equal(torchfits.read(p, hdu="B"), torch.full((2, 2), 2.0))
+
+
+def test_primary_moved_to_an_extension_has_a_fixed_format_xtension(tmp_path):
+    path = tmp_path / "ins.fits"
+    torchfits.write(str(path), torch.ones(3, 3), overwrite=True)
+    torchfits.insert_hdu(str(path), torch.zeros(2, 2), index=0)
+    blob = path.read_bytes()
+    pos = blob.index(b"XTENSION=")
+    card = blob[pos : pos + 80].decode("ascii")
+    assert card[10] == "'"  # FITS 4.0 §4.2.1.1: the opening quote in column 11
+    assert card.startswith("XTENSION= 'IMAGE   '")
+    assert torchfits.read(str(path), hdu=1).tolist() == torch.ones(3, 3).tolist()

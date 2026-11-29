@@ -8,6 +8,7 @@ This module re-exports from ``_hdu/`` sub-modules:
 - TableHDURef: Lazy file-backed table handle
 - Header: FITS header management
 - Card: FITS header card
+- RandomGroups / GroupsHDU: random-groups primary arrays (UVFITS)
 
 ``Header`` and ``Card`` are pure Python and import eagerly.  The tensor-backed
 classes are module attributes resolved on first access, because importing any of
@@ -29,6 +30,8 @@ from ._hdu.header import Header as Header
 
 if TYPE_CHECKING:
     from ._hdu.dataview import DataView as DataView
+    from ._hdu.groups import GroupsHDU as GroupsHDU
+    from ._hdu.groups import RandomGroups as RandomGroups
     from ._hdu.hdu_list import HDUList as HDUList
     from ._hdu.table_hdu import TableHDU as TableHDU
     from ._hdu.table_hdu_ref import TableHDURef as TableHDURef
@@ -36,6 +39,8 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DataView": ("._hdu.dataview", "DataView"),
+    "GroupsHDU": ("._hdu.groups", "GroupsHDU"),
+    "RandomGroups": ("._hdu.groups", "RandomGroups"),
     "HDUList": ("._hdu.hdu_list", "HDUList"),
     "TableHDU": ("._hdu.table_hdu", "TableHDU"),
     "TableHDURef": ("._hdu.table_hdu_ref", "TableHDURef"),
@@ -57,8 +62,10 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "Card",
     "DataView",
+    "GroupsHDU",
     "Header",
     "HDUList",
+    "RandomGroups",
     "TableHDU",
     "TableHDURef",
     "TensorHDU",

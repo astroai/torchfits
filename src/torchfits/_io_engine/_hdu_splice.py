@@ -183,7 +183,12 @@ def publish_spliced(
 
 
 def _fixed_card(key: str, value: str, comment: str = "") -> str:
-    card = f"{key:<8}= {value:>20}"
+    # Fixed format (FITS 4.0 §4.2): a string's opening quote sits in column
+    # 11, other values end in column 30.
+    if value.startswith("'"):
+        card = f"{key:<8}= {value:<20}"
+    else:
+        card = f"{key:<8}= {value:>20}"
     if comment:
         card += f" / {comment}"
     return card[:_CARD].ljust(_CARD)

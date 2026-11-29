@@ -1094,6 +1094,20 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
                 // fits_update_key truncates at 68 chars silently;
                 // fits_update_key_longstr splits into CONTINUE cards.
                 fits_update_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                // Declare the convention (fitsverify warns without it), once.
+                if (*status == 0) {
+                    char existing[FLEN_VALUE];
+                    int probe = 0;
+                    fits_write_errmark();
+                    fits_read_key(fptr, TSTRING, "LONGSTRN", existing, nullptr, &probe);
+                    fits_clear_errmark();
+                    if (probe == KEY_NO_EXIST) {
+                        char version[] = "OGIP 1.0";
+                        fits_update_key(fptr, TSTRING, "LONGSTRN", version,
+                                        "The HEASARC Long String Convention may be used.",
+                                        status);
+                    }
+                }
             } else {
                 fits_update_key(fptr, TSTRING, key.c_str(), (void*)val.c_str(), comment, status);
             }

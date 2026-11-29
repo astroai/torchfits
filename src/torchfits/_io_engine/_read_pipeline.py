@@ -282,7 +282,11 @@ def _read_unified(
     is_cached_table_hdu = force_table or (
         not force_image and hdu_type_hint in {"ASCII_TABLE", "BINARY_TABLE"}
     )
-    skip_generic_image_fast_path = is_cached_table_hdu
+    # A random-groups primary is decoded by the fallback's groups reader;
+    # the image fast paths would only fail on it.
+    skip_generic_image_fast_path = (
+        is_cached_table_hdu or hdu_type_hint == "RANDOM_GROUPS"
+    )
 
     # --- batch HDUs ---
     if (
@@ -348,7 +352,7 @@ def _read_unified(
         and columns is None
         and start_row == 1
         and num_rows == -1
-        and not is_cached_table_hdu
+        and not skip_generic_image_fast_path
     ):
         result, fallback = _read_cpu_fast_path(
             cpp_module=cpp_module,

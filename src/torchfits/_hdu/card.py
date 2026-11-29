@@ -133,6 +133,10 @@ def _reassemble_longstr_cards(
             continue
         cpos = FastHeaderParser._find_comment_separator(field)
         segment = (field[:cpos] if cpos != -1 else field).strip()
+        if from_comment:
+            seg_comment = field[cpos + 1 :].strip() if cpos != -1 else ""
+        else:
+            seg_comment = comment.strip()
         if not segment:
             # Blank segment: contributes nothing and closes the marker chain.
             marker = None
@@ -144,7 +148,10 @@ def _reassemble_longstr_cards(
             # not content.
             seg_value = seg_value[:-1]
         head = out[target]
-        out[target] = Card(head.key, head.value + seg_value, head.comment)
+        joined = f"{head.comment} {seg_comment}" if head.comment else seg_comment
+        out[target] = Card(
+            head.key, head.value + seg_value, joined if seg_comment else head.comment
+        )
         marker = target if has_marker else None
 
     restore_marker()

@@ -43,7 +43,12 @@ from typing import (
     cast,
 )
 
-from torchfits._fits_structure import FitsStructureError, HduExtent, iter_fits_hdus
+from torchfits._fits_structure import (
+    BINARY_TABLE_XTENSIONS,
+    FitsStructureError,
+    HduExtent,
+    iter_fits_hdus,
+)
 from torchfits.http_util import HttpBlockedError, HttpRangeNotSatisfied
 
 from .range_cache import (
@@ -168,13 +173,15 @@ class Hdu:
 
     @property
     def is_compressed_image(self) -> bool:
-        return self.xtension == "BINTABLE" and (
+        return self.xtension in BINARY_TABLE_XTENSIONS and (
             (card_text(self.cards.get("ZIMAGE")) or "").upper() == "T"
         )
 
     @property
     def is_table(self) -> bool:
-        return self.xtension in ("BINTABLE", "TABLE") and not self.is_compressed_image
+        return (
+            self.xtension == "TABLE" or self.xtension in BINARY_TABLE_XTENSIONS
+        ) and not self.is_compressed_image
 
     def int(self, key: str, default: int | None = None) -> int:
         return card_int(self.cards, key, default)

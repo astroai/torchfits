@@ -162,9 +162,11 @@ def test_tnull_and_string_tdim_columns(tmp_path):
         },
         overwrite=True,
     )
+    # Without shape_cells a string array reads as one string per row.
+    assert T.read(path)["s"].to_pylist() == ["ab   cd", "efghijklmn"]
     got = T.read(path, shape_cells=True)
-    # A string column's TDIM is kept as metadata; the column stays one string.
-    assert got["s"].to_pylist() == ["ab   cd", "efghijklmn"]
+    # With it, TDIM = '(5,2)' gives two 5-character strings per row (FN-8).
+    assert got["s"].to_pylist() == [["ab", "cd"], ["efghi", "jklmn"]]
     assert got["v"].to_pylist() == [
         [[1, None, 3], [4, 5, 6]],
         [[7, 8, 9], [10, 11, None]],
@@ -207,3 +209,138 @@ def test_zero_row_mutations_of_nd_cells(tmp_path):
     assert torchfits.read_nrows(path, 1) == 3
     out = torchfits.table.read_torch(path, shape_cells=True)
     assert out["img"].shape == (3, 2, 3)
+
+
+# -- string arrays (FN-8) ---------------------------------------------------------
+
+WORDS = np.array(
+    [
+        [["a", "bb", "ccc"], ["d", "e", "f"]],
+        [["g", "h", "i"], ["jjjj", "k", ""]],
+        [["l", "m", "n"], ["o", "p", "q"]],
+    ]
+)
+
+
+@pytest.fixture
+def words(tmp_path):
+    path = tmp_path / "words.fits"
+    T.write(
+        str(path),
+        {
+            "w": WORDS,
+            "pair": WORDS[:, 0, :2].astype("U2"),
+            "id": np.arange(3, dtype=np.int16),
+        },
+        overwrite=True,
+    )
+    return str(path)
+
+
+def test_string_arrays_write_tform_and_tdim(words):
+    hdr = torchfits.read_header(words, 1)
+    assert (hdr["TFORM1"], hdr["TDIM1"]) == ("24A", "(4,3,2)")
+    assert (hdr["TFORM2"], hdr["TDIM2"]) == ("4A", "(2,2)")
+    # Flat reads keep one (blank-padded) string per row.
+    assert T.read(words)["pair"].to_pylist() == ["a bb", "g h", "l m"]
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"mmap": False}, {"where": "id > 0"}, {"row_slice": (1, 3)}]
+)
+def test_string_arrays_read_shaped(words, kwargs):
+    got = T.read(words, shape_cells=True, **kwargs)
+    nested = pa.list_(pa.list_(pa.string(), 3), 2)
+    assert got.schema.field("w").type == nested
+    assert got.schema.field("pair").type == pa.list_(pa.string(), 2)
+    rows = slice(1, 3) if set(kwargs) & {"where", "row_slice"} else slice(None)
+    assert got["w"].to_pylist() == WORDS[rows].tolist()
+    assert T.schema(words, shape_cells=True).field("w").type == nested
+    batches = list(T.scan(words, shape_cells=True, batch_size=2, **kwargs))
+    assert {b.schema.field("w").type for b in batches} == {nested}
+    assert [w for b in batches for w in b["w"].to_pylist()] == WORDS[rows].tolist()
+    empty = T.reader(words, shape_cells=True, where="id > 10")
+    assert empty.schema.field("w").type == nested
+
+
+def test_string_arrays_string_where_and_raw_bytes(words):
+    got = T.read(words, shape_cells=True, where="pair == 'g h'")
+    assert got["w"].to_pylist() == WORDS[1:2].tolist()
+    raw = T.read(words, shape_cells=True, decode_bytes=False)
+    assert raw.schema.field("pair").type == pa.list_(pa.binary(2), 2)
+    assert raw["pair"].to_pylist()[0] == [b"a ", b"bb"]
+
+
+def test_string_arrays_torch_cells(words):
+    got = T.read_torch(words, shape_cells=True)
+    assert got["w"].shape == (3, 2, 3, 4) and got["w"].dtype == torch.uint8
+    assert bytes(got["w"][1, 1, 0].tolist()) == b"jjjj"
+    assert [b["pair"].shape for b in T.scan_torch(words, shape_cells=True)] == [
+        (3, 2, 2)
+    ]
+
+
+def test_nul_padded_string_elements(tmp_path):
+    # astropy pads each element with NULs; a plain decode stops at the first.
+    path = tmp_path / "nul.fits"
+    T.write(
+        str(path),
+        {"s": np.array([["aXXX", "bbXX"], ["cccX", "dddd"]])},
+        overwrite=True,
+    )
+    blob = path.read_bytes()
+    start = blob.index(b"aXXX")
+    patched = blob[:start] + blob[start : start + 16].replace(b"X", b"\0")
+    path.write_bytes(patched + blob[start + 16 :])
+    got = T.read(str(path), shape_cells=True)["s"].to_pylist()
+    assert got == [["a", "bb"], ["ccc", "dddd"]]
+
+
+@pytest.mark.parametrize("via", ["shape_cells", "metadata"])
+def test_string_arrays_arrow_round_trip_keeps_tdim(words, tmp_path, via):
+    table = (
+        T.read(words, shape_cells=True, include_fits_metadata=True)
+        if via == "shape_cells"
+        else T.read(words, include_fits_metadata=True)
+    )
+    out = tmp_path / "rt.fits"
+    T.write(str(out), table, overwrite=True)
+    hdr = torchfits.read_header(str(out), 1)
+    assert (hdr["TFORM1"], hdr["TDIM1"]) == ("24A", "(4,3,2)")
+    assert (hdr["TFORM2"], hdr["TDIM2"]) == ("4A", "(2,2)")
+    assert T.read(str(out), shape_cells=True)["w"].to_pylist() == WORDS.tolist()
+
+
+def test_nested_arrow_strings_write(tmp_path):
+    table = pa.table(
+        {"s": pa.array([["ab", "c"], ["defgh", ""]], type=pa.list_(pa.string(), 2))}
+    )
+    out = tmp_path / "nested.fits"
+    T.write(str(out), table, overwrite=True)
+    hdr = torchfits.read_header(str(out), 1)
+    assert (hdr["TFORM1"], hdr["TDIM1"]) == ("10A", "(5,2)")
+    assert T.read(str(out), shape_cells=True)["s"].to_pylist() == [
+        ["ab", "c"],
+        ["defgh", ""],
+    ]
+
+
+def test_string_array_dim_is_checked(tmp_path):
+    out = str(tmp_path / "d.fits")
+    T.write(
+        out,
+        {"s": np.array([["a", "b"]])},
+        schema={"s": {"dim": "(3,2)"}},
+        overwrite=True,
+    )
+    hdr = torchfits.read_header(out, 1)
+    assert (hdr["TFORM1"], hdr["TDIM1"]) == ("6A", "(3,2)")
+    with pytest.raises(ValueError, match="does not describe"):
+        T.write(out, {"s": np.array([["a", "b"]])}, schema={"s": {"dim": "(3,3)"}})
+    with pytest.raises(ValueError, match="wider"):
+        T.write(
+            out,
+            {"s": np.array([["abcd", "b"]])},
+            schema={"s": {"dim": "(2,2)"}},
+            overwrite=True,
+        )

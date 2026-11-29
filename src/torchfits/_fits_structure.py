@@ -17,6 +17,9 @@ from typing import IO, Iterator
 
 FITS_BLOCK = 2880
 FITS_CARD = 80
+# XTENSION values that name a binary table: the standard BINTABLE plus the
+# legacy names it was proposed under (CFITSIO reads both as BINARY_TBL).
+BINARY_TABLE_XTENSIONS = frozenset({"BINTABLE", "A3DTABLE", "3DTABLE"})
 ByteStream = IO[bytes] | gzip.GzipFile | bz2.BZ2File
 
 

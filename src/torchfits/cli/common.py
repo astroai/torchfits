@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, TextIO, TypeVar
 
+from torchfits._fits_structure import BINARY_TABLE_XTENSIONS
 from torchfits._io_engine.paths import cfitsio_base_path
 
 EXIT_OK = 0
@@ -246,10 +247,14 @@ def hdu_type_name(header: Any, hdu_obj: Any) -> str:
     if isinstance(hdu_obj, TableHDURef):
         return "TABLE"
     xtension = str(header.get("XTENSION", "")).strip().upper()
-    if xtension in {"BINTABLE", "TABLE", "A3DTABLE"}:
+    if xtension == "TABLE" or xtension in BINARY_TABLE_XTENSIONS:
         return "TABLE"
     if xtension == "IMAGE":
         return "IMAGE"
+    from .._hdu.groups import is_random_groups_header
+
+    if is_random_groups_header(header):
+        return "RANDOM_GROUPS"
     naxis = header.get("NAXIS")
     try:
         if naxis is not None and int(naxis) > 0:
@@ -691,7 +696,7 @@ def emit_records(
 
 
 def iter_file_hdu_pairs(
-    paths: Iterable[str], hdu: str | None
+    paths: Iterable[str], hdu: str | None, *, inherit: bool = False
 ) -> Iterator[tuple[str, int, Any]]:
     import torchfits
 
@@ -699,7 +704,7 @@ def iter_file_hdu_pairs(
         if is_remote_path(path):
             raise IoError(f"remote paths are not supported: {path}")
         try:
-            with torchfits.open(path) as hdul:
+            with torchfits.open(path, inherit=inherit) as hdul:
                 for index in selected_hdu_indices(len(hdul), hdu, path=path):
                     yield path, index, hdul[index]
         except CliError:

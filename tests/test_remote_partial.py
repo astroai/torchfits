@@ -731,6 +731,49 @@ def test_narrow_projection_of_wide_rows_fetches_only_that_column(server, www):
     assert fetched < 2 * 64 * 1024 + 100 * 4
 
 
+def test_legacy_a3dtable_is_read_partially(server, www):
+    """FN-6: XTENSION='A3DTABLE' is a binary table to the partial planner too."""
+    import torchfits.table as T
+
+    base, log = server
+    n = 300
+    cols: list[tuple[str, str, object]] = [
+        ("BLOB", "70000B", np.zeros((n, 70000), np.uint8)),
+        ("ID", "1J", (np.arange(n) * 7).astype(">i4")),
+    ]
+    blob = image_hdu(np.zeros((0,), np.int16), primary=True) + bintable_hdu(n, cols)
+    blob = blob.replace(b"XTENSION= 'BINTABLE'", b"XTENSION= 'A3DTABLE'", 1)
+    path = www / "a3d_table.fits"
+    path.write_bytes(blob)
+    url = f"{base}/a3d_table.fits"
+    since = _mark(log)
+    got = T.read(url, hdu=1, columns=["ID"], row_slice=(100, 200))
+    assert got.column("ID").to_pylist() == [7 * i for i in range(100, 200)]
+    fetched = sum(h[2] for h in _hits(log, "/a3d_table.fits", since))
+    assert fetched < 2 * 64 * 1024 + 100 * 4
+
+
+def test_random_groups_read_matches_the_local_read(server, www):
+    """FN-5: a random-groups primary read over HTTP is the local read."""
+    from test_random_groups import groups_file
+
+    rng = np.random.default_rng(3)
+    params = rng.standard_normal((40, 3)).astype(np.float32)
+    data = rng.standard_normal((40, 2, 5)).astype(np.float32)
+    path = www / "groups.fits"
+    path.write_bytes(
+        groups_file(params, data, ["UU", "VV", "DATE"], PZERO3=2450000.5)
+        + image_hdu(np.zeros((30, 30), np.float32), primary=False, extname="EXT")
+    )
+    base, _log = server
+    remote = torchfits.read(f"{base}/groups.fits", hdu=0)
+    local = torchfits.read(str(path), hdu=0)
+    assert remote.parnames == local.parnames
+    assert np.array_equal(remote.data.numpy(), local.data.numpy())
+    assert np.array_equal(remote.par_array.numpy(), local.par_array.numpy())
+    assert torchfits.read_hdu_type(f"{base}/groups.fits", 0) == "RANDOM_GROUPS"
+
+
 def test_ascii_table_read_matches(server, www):
     import torchfits.table as T
 

@@ -159,6 +159,9 @@ torchfits header science.fits -e 0 -f json
 
 # Build a tabular summary across multiple files
 torchfits header *.fits --keyword-table -k OBJECT -k FILTER -k EXPTIME
+
+# Show extensions with INHERIT = T merged with the primary header
+torchfits header science.fits -e 1 --inherit
 ```
 
 ---
@@ -568,6 +571,11 @@ written.
 With `-o` / `--out-dir` the edit is validated against the input before the
 copy is made, so a rejected edit (missing keyword, structural keyword, …)
 leaves no output file behind.
+
+An in-place edit that fits in the header's blank padding rewrites only header
+bytes. One that needs another 2880-byte header block (a full header) is made
+on a copy that atomically replaces the file, never by shifting the data
+inside it; the replaced file has a new inode.
 
 !!! note "Card comments"
     `setkey` writes the value only; it cannot set a card's comment text. Use a

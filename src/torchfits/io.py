@@ -492,9 +492,13 @@ def open_table_reader(path: str, hdu: int | str = 1) -> Any:
     return _open_table_reader_impl(path, hdu=hdu)
 
 
-def open(path: str, mode: str = "r") -> HDUList:
-    """Open a FITS file and return an HDUList for low-level HDU/header access."""
-    return _open_hdulist_impl(path, mode=mode)
+def open(path: str, mode: str = "r", *, inherit: bool = False) -> HDUList:
+    """Open a FITS file and return an HDUList for low-level HDU/header access.
+
+    ``inherit=True`` merges the primary header into each extension header
+    that has ``INHERIT = T`` (see :func:`read_header`).
+    """
+    return _open_hdulist_impl(path, mode=mode, inherit=inherit)
 
 
 def write(
@@ -677,12 +681,23 @@ def delete_hdu(
     return _delete_hdu_impl(path, hdu, compress=compress)
 
 
-def read_header(path: str, hdu: Any = 0) -> Any:
+def read_header(path: str, hdu: Any = 0, *, inherit: bool = False) -> Any:
     """Read the FITS header for the given HDU as a Header dict-like object.
 
     Default ``hdu=0``. Pass ``hdu=None`` or ``hdu="auto"`` to autodetect.
+    ``inherit=True`` applies the ``INHERIT`` convention: an extension header
+    with ``INHERIT = T`` also carries the primary header's keywords (its own
+    values win; mandatory/structural keywords, ``CHECKSUM``/``DATASUM`` and
+    ``COMMENT``/``HISTORY`` are not inherited) and reads back ``INHERIT = F``.
     """
-    return _get_header_impl(path, hdu, autodetect_hdu=_autodetect_hdu_impl)
+    header = _get_header_impl(path, hdu, autodetect_hdu=_autodetect_hdu_impl)
+    if inherit and "XTENSION" in header:
+        from ._hdu.header import _header_flag, merge_inherited
+
+        if _header_flag(header.get("INHERIT")):
+            primary = _get_header_impl(path, 0, autodetect_hdu=_autodetect_hdu_impl)
+            header = merge_inherited(primary, header)
+    return header
 
 
 def read_nrows(path: str, hdu: Any = 1) -> int:

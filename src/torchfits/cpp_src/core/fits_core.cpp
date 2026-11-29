@@ -91,9 +91,10 @@ void read_image_params_9d(
     std::array<LONGLONG, 9>& naxes,
     int* status
 ) {
-    // Random Groups data (GROUPS=T with PCOUNT/GCOUNT) is not supported:
-    // decoding it as an ordinary image would silently return wrong-shaped
-    // values. Fail loudly instead of guessing. Compressed-image HDUs are
+    // Random Groups data (GROUPS=T with PCOUNT/GCOUNT) is not an image:
+    // decoding it as one would silently return wrong-shaped values. The
+    // image paths fail loudly; torchfits.read() routes the HDU (typed
+    // RANDOM_GROUPS by hdu_type_name) to the Python groups reader. Compressed-image HDUs are
     // unaffected — cfitsio virtualizes them as plain images and they never
     // carry a GROUPS keyword.
     {
@@ -102,7 +103,9 @@ void read_image_params_9d(
         fits_read_key(fptr, TLOGICAL, "GROUPS", &groups_val, nullptr, &groups_status);
         if (groups_status == 0 && groups_val != 0) {
             throw std::runtime_error(
-                "Random Groups FITS images (GROUPS=T) are not supported");
+                "Random Groups FITS images (GROUPS=T) are not a single image: "
+                "read them with torchfits.read(path, hdu=0), which returns "
+                "torchfits.hdu.RandomGroups");
         }
     }
     int declared_naxis = 0;
