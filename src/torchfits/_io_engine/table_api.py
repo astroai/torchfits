@@ -98,6 +98,10 @@ def _thin_read_table_torch(
 
     col_names = list(columns) if columns is not None else []
     use_mmap = _resolve_mmap(mmap)
+    if str(device) != "cpu":
+        return _thin_read_table_to_device(
+            path, int(hdu), col_names, int(start_row), int(num_rows), device, use_mmap
+        )
     try:
         data = cpp.read_fits_table_rows(
             path, int(hdu), col_names, int(start_row), int(num_rows), bool(use_mmap)
@@ -121,6 +125,52 @@ def _thin_read_table_torch(
     result: dict[str, Any] = _squeeze_scalar_columns(
         _move_table_dict(dict(data), device)
     )
+    return result
+
+
+def _thin_read_table_to_device(
+    path: str,
+    hdu: int,
+    col_names: list[str],
+    start_row: int,
+    num_rows: int,
+    device: str | torch.device,
+    use_mmap: bool,
+) -> dict[str, Any]:
+    """:func:`_thin_read_table_torch` for a non-CPU *device*.
+
+    The same reader, with each VLA column kept as flat values + offsets
+    (the NumPy binding's transport) so its values move to the device in one
+    transfer and split into row views there; fixed columns move as tensors.
+    """
+    import numpy as np
+
+    import torchfits._C as cpp
+
+    from .device import to_device, vla_rows_to_device
+
+    try:
+        data = cpp.read_fits_table_rows_numpy(
+            path, hdu, col_names, start_row, num_rows, use_mmap
+        )
+    except (RuntimeError, OSError, ValueError):
+        if not use_mmap:
+            raise
+        data = cpp.read_fits_table_rows_numpy(
+            path, hdu, col_names, start_row, num_rows, False
+        )
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        if isinstance(value, tuple):
+            values, offsets = value
+            out[key] = vla_rows_to_device(torch.from_numpy(values), offsets, device)
+        elif isinstance(value, np.ndarray):
+            out[key] = to_device(torch.from_numpy(value), device)
+        elif isinstance(value, list):
+            out[key] = move_table_columns({key: value}, device)[key]
+        else:
+            out[key] = value
+    result: dict[str, Any] = _squeeze_scalar_columns(out)
     return result
 
 

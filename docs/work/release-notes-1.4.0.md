@@ -139,12 +139,23 @@ without loading them, and compress images with fpack's controls.
   table in place) and `insert_column` / `replace_column`. 1.3 stopped with a
   CFITSIO overflow error. A `schema=` `1QJ` format asks for `Q` up front.
 
+- **Faster variable-length columns.** The heap is read in a few large reads
+  and split into rows natively, instead of one CFITSIO call per row; Arrow
+  reads build their list arrays from the flat values, `read_torch` row
+  tensors are views of one buffer, and `device=` moves a column's values in
+  one transfer. Reading a 1e5-row table with a `PJ` column: `table.read`
+  ~55 -> ~3 ms, `read_torch` ~145 -> ~63 ms (fitsio ~113 ms, astropy
+  ~550 ms).
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,
 `example_tdim_cells.py`, `example_decode_errors.py`.
 
 ### Behaviour changes
+
+- `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
+  contiguous heaps is now the only VLA read path, for every heap layout.
 
 - **Breaking: string columns decode strictly.** A byte the encoding cannot
   decode raises `UnicodeDecodeError` naming the column, on every read path

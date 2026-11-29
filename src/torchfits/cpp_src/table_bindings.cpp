@@ -548,6 +548,37 @@ nb::dict tensor_map_to_raw_python(
     return result;
 }
 
+// A VLA column as a list of torch row views of `values` (row i is
+// values[offsets[i]:offsets[i + 1]]).
+nb::list vla_rows_to_python(const native::Tensor& values, const native::Tensor& offsets) {
+    const int64_t* op = offsets.data_ptr<int64_t>();
+    const long n = static_cast<long>(offsets.size(0)) - 1;
+    if (n <= 0) {
+        return nb::list();
+    }
+    // Row i of `values` starts at op[i] - op[0] (a window's offsets start at 0).
+    PyObject* sizes = PyList_New(static_cast<Py_ssize_t>(n));
+    if (sizes == nullptr) {
+        throw nb::python_error();
+    }
+    for (long i = 0; i < n; ++i) {
+        PyObject* item = PyLong_FromLongLong(static_cast<long long>(op[i + 1] - op[i]));
+        if (item == nullptr) {
+            Py_DECREF(sizes);
+            throw nb::python_error();
+        }
+        PyList_SetItem(sizes, static_cast<Py_ssize_t>(i), item);  // steals item
+    }
+    nb::object size_list = nb::steal(sizes);
+    nb::object flat = tensor_to_python(values.slice(0, op[0], op[n]));
+    nb::object parts = flat.attr("split")(size_list);
+    PyObject* rows = PySequence_List(parts.ptr());
+    if (rows == nullptr) {
+        throw nb::python_error();
+    }
+    return nb::steal<nb::list>(rows);
+}
+
 nb::dict table_result_to_python(
     const std::vector<std::pair<std::string, torchfits::TableReader::ColumnData>>& result_map,
     bool as_numpy
@@ -567,15 +598,11 @@ nb::dict table_result_to_python(
                     );
                     continue;
                 }
-                // One flat buffer → list of row views (avoids per-row CFITSIO + extra C++ vector).
-                const native::Tensor& values = col_data.fixed_data;
-                const int64_t* op = col_data.vla_offsets.data_ptr<int64_t>();
-                const long n = col_data.vla_offsets.size(0) - 1;
-                nb::list vla_list;
-                for (long i = 0; i < n; i++) {
-                    vla_list.append(tensor_to_python(values.slice(0, op[i], op[i + 1])));
-                }
-                result_dict[key.c_str()] = vla_list;
+                // One flat buffer → list of row views: the values cross to
+                // torch once and torch splits them (one storage shared by
+                // every row view, no per-row DLPack export).
+                result_dict[key.c_str()] = vla_rows_to_python(
+                    col_data.fixed_data, col_data.vla_offsets);
                 continue;
             }
             nb::list vla_list;

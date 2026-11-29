@@ -193,6 +193,13 @@ private:
     std::vector<native::Tensor> read_vla_column(int col_idx, long start_row, long num_rows, const ColumnInfo& col);
     std::pair<native::Tensor, native::Tensor> read_vla_column_flat(
         int col_idx, long start_row, long num_rows, const ColumnInfo& col);
+    bool read_vla_descriptors(const ColumnInfo& col, long start_row, long num_rows,
+                              std::vector<LONGLONG>& repeats,
+                              std::vector<LONGLONG>& heap_offsets);
+    void decode_vla_heap(const ColumnInfo& col, LONGLONG heap_base,
+                         const std::vector<LONGLONG>& repeats,
+                         const std::vector<LONGLONG>& heap_offsets, size_t elem_bytes,
+                         const std::vector<int64_t>& offsets, native::Tensor& values);
 
     fitsfile* fptr_ = nullptr;
     std::string filename_;
