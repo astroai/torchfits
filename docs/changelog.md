@@ -56,6 +56,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ml: Per-survey recipes for HST, JWST, Euclid, Rubin, Legacy, SDSS, DESI
 - image: Unwritten image.writer pixels are stored 0, not zero
 - release: Note ZTABLE size checks and the ZSIMPLE card position
+- compat: Mark FITS time columns as supported (opt-in)
+- api: List update_header in the return-types table
+- cfitsio: Draft upstream reports for every torchfits-only CFITSIO fix
+- Cookbook of the common FITS tasks, executed as a tour
+- Release note for the torch-free CLI startup
+- release: Final 1.4.0 release-notes draft and the 1.4.x patch policy
+- compat: Scale limits for the out-of-core writers and remote reads
+- compat: Generate the FITS format coverage table from its tests
+- Performance guide, every claim tied to its measurement
+- Migration guides for astropy, fitsio, CFITSIO and the FITS tools
+- api: Document every exception, return type and CLI option spelling
 ### Fixed
 - io: Keep the failing path's own error in read_batch(strict=True)
 - hdu: Slice numpy and tuple columns in TableHDU.iter_rows/head/filter
@@ -205,6 +216,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Automatic TNULL for uint64 columns in table.writer()
 - io: Refuse 2**63 in write_subset to 64-bit integer images
 - table: Bound ZTABLE decode allocations by the compressed bytes
+- data: Give a prefetcher transform the payload of a list batch
+- cfitsio: Fail a table header whose NAXIS1/NAXIS2 is not an integer
+- io: Name unknown URL schemes, refuse bad keywords, write big-endian arrays
+- Write TensorHDU(header=...) without data as a header-only HDU
+- table: Stream variable-length string columns without crashing
+- cfitsio: Refuse compressed images with no tiles along an axis
+- compress: Refuse HCOMPRESS tile shapes that leave a short last tile
 ### Performance
 - native: Release the GIL while deleting table rows
 - cli: Stream convert --columns/--where for non-FITS output
@@ -275,6 +293,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Decode and encode compressed image tiles in parallel
 - data: Cut image dataset per-item overhead on a warm epoch
 - table: Read only the needed tiles' VLA heap ranges of a ZTABLE
+- remote: Coalesce the rows of a wide-image cutout into one request
+- cli: Run pixel-moving commands without importing torch
 ### Added
 - Compress integer images as quantized floats (fpack -i2f)
 - compress: Explicit float quantization and dither controls
@@ -326,6 +346,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - cli: Copy -e extracts HDUs; refuse [...] filters on copy
 - cli: Diff --ignore-keyword, --ignore-comment, --rtol/--atol
 - cli: Convert --row-slice and several input tables
+- Write random groups (GROUPS = T) primary HDUs
+- table: List the members of a FITS grouping table
+- table: Read FITS time columns as Arrow timestamps (time_columns=)
+- io: Update_header edits header keywords in place
+- table: Accept row_slice= in table.read_torch
+- errors: Add torchfits.TorchFitsError as a common exception base
 
 ## [1.3.3] — 2026-11-20
 
