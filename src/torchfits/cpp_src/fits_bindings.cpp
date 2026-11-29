@@ -34,6 +34,7 @@
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/optional.h>
 
 #include "native_tensor.h"
 #include "native_py.h"
@@ -58,6 +59,13 @@ namespace torchfits {
 
 namespace d = detail;
 
+namespace {
+// What the last path-level image read on this thread can vouch for: the
+// SharedReadMeta generation whose caches describe the file version it read,
+// or 0. See last_read_generation().
+thread_local uint64_t tl_last_read_generation = 0;
+}  // namespace
+
 void invalidate_shared_meta(const std::string& filename) {
     d::invalidate_shared_meta_for_path(filename);
 }
@@ -81,14 +89,8 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
         return file.read_tensor(hdu_num, use_mmap);
     }
 
-    // Sample the metadata generation before opening: the handle below reads
-    // the file as it is now, and only answers from this same generation may
-    // be read from or published to the shared caches (see meta_is_current).
     auto meta = d::get_shared_meta_for_path(path);
-    const uint64_t generation = meta->uid.load(std::memory_order_relaxed);
-    auto meta_is_current = [&]() {
-        return meta->uid.load(std::memory_order_relaxed) == generation;
-    };
+    tl_last_read_generation = 0;
 
     // Private per-call handle (CFITSIO §4 Option A): never share one fitsfile*
     // across threads. SharedReadMeta + shared raw fd remain the shared caches.
@@ -100,6 +102,20 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
     FitsHandleGuard guard;
     guard.fptr = fptr;
     guard.remember_path = path;
+
+    // Only answers that describe the file this handle opened (its
+    // descriptor's version), under one generation, may be read from or
+    // published to the shared and per-thread caches (see read_full_nocache).
+    uint64_t generation = 0;
+    bool consistent = false;
+    {
+        d::FileVersion opened;
+        consistent = d::handle_file_version(fptr, path, &opened) &&
+                     d::sync_meta_to_version(meta, opened, &generation);
+    }
+    auto meta_is_current = [&]() {
+        return consistent && meta->uid.load(std::memory_order_relaxed) == generation;
+    };
 
     int status = 0;
     const int target_hdu = hdu_num + 1;
@@ -139,8 +155,14 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
 
     LocalKey key{generation, hdu_num};
     LocalHduMeta* local = nullptr;
-    auto cache_it = tl_cache.find(key);
-    if (cache_it != tl_cache.end()) {
+    // A handle whose file the caches do not describe works from a scratch
+    // entry: a per-thread entry under `generation` would otherwise pair that
+    // generation with another file's metadata.
+    LocalHduMeta scratch;
+    auto cache_it = consistent ? tl_cache.find(key) : tl_cache.end();
+    if (!consistent) {
+        local = &scratch;
+    } else if (cache_it != tl_cache.end()) {
         tl_lru.splice(tl_lru.end(), tl_lru, cache_it->second.lru_it);
         local = &cache_it->second;
     } else {
@@ -285,14 +307,21 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
     resolved.bzero = bzero;
     resolved.compressed = compressed;
 
-    // Hold the refcounted fd for the duration of the canonical read so an
+    // Raw pread/mmap through this handle's own descriptor; without one, the
+    // shared fd while it is the version this handle opened. The holder keeps
+    // a shared fd open for the duration of the canonical read so an
     // invalidation cannot close it underneath pread/mmap.
-    auto fd_holder = d::get_shared_raw_fd(meta, path);
-    // The shared fd follows the current generation; once that is no longer the
-    // file this handle opened, read through the handle instead.
-    if (!meta_is_current()) fd_holder.reset();
-    const int fd = fd_holder ? fd_holder->fd : -1;
-    return d::read_tensor_canonical(fptr, path, resolved, use_mmap, fd, /*use_chunking=*/true);
+    std::shared_ptr<d::RawFdHolder> fd_holder;
+    int fd = d::handle_file_descriptor(fptr);
+    if (fd < 0) {
+        fd_holder = d::get_shared_raw_fd(meta, path);
+        if (!meta_is_current()) fd_holder.reset();
+        fd = fd_holder ? fd_holder->fd : -1;
+    }
+    auto tensor =
+        d::read_tensor_canonical(fptr, path, resolved, use_mmap, fd, /*use_chunking=*/true);
+    tl_last_read_generation = meta_is_current() ? generation : 0;
+    return tensor;
 }
 
 // ---------------------------------------------------------------------------
@@ -340,16 +369,12 @@ int resolve_hdu_name_cached(const std::string& path, const std::string& hdu_name
     }
 
     auto meta = d::get_shared_meta_for_path(path);
-    // Generation observed before the open; the answer is published only if it
-    // is still current (a replace mid-scan must not pin the old index).
-    uint64_t generation = 0;
     if (meta) {
         std::shared_lock<std::shared_mutex> lock(meta->mutex);
         auto it = meta->hdu_name_cache.find(hdu_name_key);
         if (it != meta->hdu_name_cache.end()) {
             return it->second;
         }
-        generation = meta->uid.load(std::memory_order_relaxed);
     }
 
     fitsfile* fptr = nullptr;
@@ -380,7 +405,13 @@ int resolve_hdu_name_cached(const std::string& path, const std::string& hdu_name
     int current_hdu = 0;
     fits_get_hdu_num(fptr, &current_hdu);
     const int resolved = std::max(0, current_hdu - 1);
-    if (meta) {
+    // Publish only into a cache that describes the file this handle read (a
+    // replace mid-scan, or a rewrite inside the validation window, must not
+    // pin one file's index under another file's generation).
+    d::FileVersion opened;
+    uint64_t generation = 0;
+    if (meta && d::handle_file_version(fptr, path, &opened) &&
+        d::sync_meta_to_version(meta, opened, &generation)) {
         std::unique_lock<std::shared_mutex> lock(meta->mutex);
         if (meta->uid.load(std::memory_order_relaxed) == generation) {
             meta->hdu_name_cache[hdu_name_key] = resolved;
@@ -541,6 +572,7 @@ std::vector<native::Tensor> read_images_batch(const std::vector<std::string>& pa
 // read_hdus_batch
 // ---------------------------------------------------------------------------
 std::vector<native::Tensor> read_hdus_batch(const std::string& path, const std::vector<int>& hdus, bool use_mmap) {
+    tl_last_read_generation = 0;
     FITSFile file(path.c_str(), 0);
     std::vector<native::Tensor> results;
     results.reserve(hdus.size());
@@ -558,6 +590,7 @@ std::vector<native::Tensor> read_hdus_batch(const std::string& path, const std::
                 "Error reading " + path + " HDU " + std::to_string(hdu_num) + ": unknown error");
         }
     }
+    tl_last_read_generation = file.consistent_generation();
     return results;
 }
 
@@ -580,19 +613,29 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
     fitsfile* fptr = nullptr;
     int status = 0;
     auto shared_meta = d::get_shared_meta_for_path(path);
-    // Generation observed before the open. A replace that lands while this
-    // reader scans rotates it; from then on this handle reads the old file, so
-    // it must neither use nor publish the shared answers (they belong to the
-    // replacement).
-    const uint64_t generation =
-        shared_meta ? shared_meta->uid.load(std::memory_order_relaxed) : 0;
-    auto meta_is_current = [&]() {
-        return shared_meta->uid.load(std::memory_order_relaxed) == generation;
-    };
+    tl_last_read_generation = 0;
     status = d::open_fits_readonly(&fptr, path);
     if (status != 0 || !fptr) {
         throw std::runtime_error(d::open_failure_message(path, status));
     }
+    // The shared answers may be used (and published) only while they describe
+    // the file this handle opened -- its descriptor's version -- under one
+    // generation. Sampling the generation before the open was not enough: a
+    // rewrite inside the validation window, or a replace that a writer has
+    // published but not yet invalidated, left the caches describing the old
+    // file while the handle read the new one, and the read returned the old
+    // shape and dtype filled with the new file's bytes.
+    uint64_t generation = 0;
+    bool consistent = false;
+    if (shared_meta) {
+        d::FileVersion opened;
+        consistent = d::handle_file_version(fptr, path, &opened) &&
+                     d::sync_meta_to_version(shared_meta, opened, &generation);
+    }
+    auto meta_is_current = [&]() {
+        return consistent && shared_meta->uid.load(std::memory_order_relaxed) == generation;
+    };
+    auto note_read = [&]() { tl_last_read_generation = meta_is_current() ? generation : 0; };
 
     auto close_guard = [&]() {
         if (fptr) {
@@ -663,6 +706,7 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
                 case DOUBLE_IMG:   dtype = native::kFloat64; break;
                 default:           dtype = native::kUInt8; break;
             }
+            note_read();
             close_guard();
             return native::empty({0}, native::TensorOptions().dtype(dtype));
         }
@@ -713,6 +757,7 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
                 throw std::runtime_error(
                     "Error reading image data: " + d::image_read_status(status, fptr));
             }
+            note_read();
             close_guard();
             return tensor;
         }
@@ -757,17 +802,25 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
         resolved.bzero = bzero;
         resolved.compressed = compressed;
 
-        // Hold the refcounted fd for the duration of the canonical read so an
-        // invalidation cannot close it underneath pread/mmap.
+        // Raw pread/mmap through this handle's own descriptor (the file the
+        // metadata above describes); without one, the shared fd while it is
+        // that same version. The holder keeps a shared fd open for the
+        // duration of the canonical read so an invalidation cannot close it
+        // underneath pread/mmap.
         std::shared_ptr<d::RawFdHolder> fd_holder;
-        if (!resolved.compressed && shared_meta) {
+        int fd = -1;
+        if (!resolved.compressed && !has_cfitsio_extended_filename_syntax(path)) {
+            fd = d::handle_file_descriptor(fptr);
+        }
+        if (fd < 0 && !resolved.compressed && shared_meta) {
             fd_holder = d::get_shared_raw_fd(shared_meta, path);
             if (!meta_is_current()) fd_holder.reset();
+            fd = fd_holder ? fd_holder->fd : -1;
         }
-        const int fd = fd_holder ? fd_holder->fd : -1;
         auto tensor = d::read_tensor_canonical(
             fptr, path, resolved, resolved.compressed ? false : use_mmap, fd,
             /*use_chunking=*/false);
+        note_read();
         close_guard();
         return tensor;
     } catch (...) {
@@ -2062,8 +2115,10 @@ void bind_fits(nb::module_& m) {
             // Open + read without the GIL: network opens and disk IO must
             // not stall other Python threads.
             nb::gil_scoped_release release;
+            tl_last_read_generation = 0;
             FITSFile file(filename.c_str(), 0);
             tensor = file.read_tensor(hdu_num, use_mmap);
+            tl_last_read_generation = file.consistent_generation();
         }
         return tensor_to_python(tensor);
     }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("use_mmap") = true);
@@ -2589,6 +2644,38 @@ void bind_fits(nb::module_& m) {
         nb::arg("hdu_num"));
 
     m.def("clear_shared_read_meta_cache", &clear_shared_read_meta_cache);
+
+    // The generation the last path-level image read on this thread
+    // (read_full, read_full_nocache, read_full_cached, read_hdus_batch) can
+    // vouch for: the shared metadata under that generation describes exactly
+    // the file version the read's bytes came from. 0 when it cannot (the file
+    // changed under the read, or there is no version to compare). A plan that
+    // replays an EXTNAME resolved under generation G trusts the data only
+    // when this is G.
+    m.def("last_read_generation", []() { return tl_last_read_generation; });
+
+    // (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) of the file a
+    // read-only handle opened, from its own descriptor; None when unknown.
+    // Compare with os.stat() of the path to tell whether the path still
+    // names the bytes the handle read.
+    m.def("handle_file_version", [](FITSFile& file)
+              -> std::optional<std::tuple<unsigned long long, unsigned long long, long long,
+                                          long long, long long>> {
+        d::FileVersion v;
+        if (!file.open_version(&v)) return std::nullopt;
+        return std::make_tuple(static_cast<unsigned long long>(v.dev),
+                               static_cast<unsigned long long>(v.ino),
+                               static_cast<long long>(v.size), static_cast<long long>(v.mtime_ns),
+                               static_cast<long long>(v.ctime_ns));
+    }, nb::arg("file"));
+
+    // resolve_hdu_name_cached() answered on an open handle: the index always
+    // belongs to the file this handle reads (the path's name cache is used
+    // only while it describes that file).
+    m.def("resolve_hdu_name_on_handle", [](FITSFile& file, const std::string& hdu_name) {
+        nb::gil_scoped_release release;
+        return file.resolve_hdu_name(hdu_name);
+    }, nb::arg("file"), nb::arg("hdu_name"));
 
     // Identity of the metadata generation the native readers currently trust
     // for *filename*. It changes whenever the shared metadata is invalidated

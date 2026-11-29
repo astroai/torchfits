@@ -10,6 +10,11 @@ The cap is read once at native static init, so it can only be set in a child,
 and the descriptors are per-process state, so they are counted there too. The
 unbounded run (``TORCHFITS_MAX_CACHED_FDS=0``) is the control: it proves the
 probe counts the memo at all, so a green bounded run is not vacuous.
+
+Whole-image reads no longer use the memo: they pread/mmap through their own
+CFITSIO handle's descriptor, the file version their metadata came from. The
+probes read cutouts (``read_subset``), whose mapped reader still borrows the
+memoised descriptor.
 """
 
 from __future__ import annotations
@@ -42,7 +47,7 @@ _FD_PROBE = textwrap.dedent(
 
     before = open_fds()
     for p in paths:
-        torchfits.read(p, hdu=0)
+        torchfits.read_subset(p, 0, 0, 0, 4, 4)
     print(open_fds() - before)
     """
 )
@@ -108,7 +113,7 @@ _RECENCY_PROBE = textwrap.dedent(
         return out
 
     for p in (a, b, a, c, a, d):
-        torchfits.read(p, hdu=0)
+        torchfits.read_subset(p, 0, 0, 0, 2, 2)
     held = open_paths()
     print(",".join(name for name, p in zip("abcd", (a, b, c, d)) if p in held))
     """

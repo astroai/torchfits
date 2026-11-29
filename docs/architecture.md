@@ -250,8 +250,10 @@ The two Python modules are layers, not rival caches:
   here. `clear_cache()` and `get_cache_stats()` delegate the in-process part
   to the engine.
 - The engine caches (`src/torchfits/_io_engine/caches.py`) hold every piece
-  of in-process state: cached read results, header/meta and HDU-type LRUs
-  validated against the file's size, mtime and inode, the open-`HDUList`
+  of in-process state: cached read results (keyed on the exact version --
+  device, inode, size, mtime, ctime -- of the file the read handle opened, and
+  served only while the path still names that version), header/meta and
+  HDU-type LRUs validated against the file's size, mtime and inode, the open-`HDUList`
   registry that mutations close before writing, and the counters behind
   `get_cache_performance()`. `clear_file_cache(...)` clears them and the
   native shared metadata; `invalidate_path_caches(path)` drops one file's
@@ -286,7 +288,20 @@ resolves to is remembered for the same validation interval as the `stat()`
 snapshot (a retargeted symlink is noticed when the interval runs out, an
 in-process write at once), so a cached probe costs a hash lookup rather than a
 `readlink()` per path component (a first sight of a name is resolved through
-`/proc/self/fd` on Linux, three syscalls at any depth). Validated via `stat()`. The HDU
+`/proc/self/fd` on Linux, three syscalls at any depth). Validated via `stat()`
+of the whole file version (device, inode, size, mtime, ctime). The window only
+bounds how stale a probe answered *without* opening the file can be: every
+per-HDU entry (image shape, compression, BSCALE/BZERO, EXTNAME index, table
+probes) describes the one version the entry holds, a reader that opened a
+handle uses an entry only when its descriptor's `fstat()` is that version, and
+it publishes only under that version. A handle that opened another version (a
+rewrite inside the window, a replace a writer has published but not yet
+invalidated) re-reads its parameters from the handle and, when the path names
+the version it opened, moves the entry over to it; raw `pread`/`mmap` go
+through the handle's own descriptor. So the order of a writer's publish and
+its invalidation does not matter to readers. A Python read plan (PF-4) that
+replays an EXTNAME checks that the native read vouches for the generation the
+name was resolved under (`last_read_generation`). The HDU
 offsets are tied to the exact file version they were read from (device, inode,
 size, mtime and ctime of the file the handle opened: `fstat()` of the
 descriptor CFITSIO reads through, or with an environment CFITSIO a `stat()` of

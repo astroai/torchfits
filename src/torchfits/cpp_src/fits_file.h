@@ -14,6 +14,7 @@
 #include <nanobind/ndarray.h>
 #include <fitsio.h>
 
+#include "core/fits_core.h"
 #include "native_tensor.h"
 
 namespace torchfits {
@@ -89,6 +90,26 @@ public:
     // the file this handle opened. False after an out-of-band replace: the
     // shared fd then reads the new file, so callers must use the handle.
     bool shares_current_file() const;
+
+    // The SharedReadMeta generation under which the shared caches describe
+    // the file this handle reads, or 0 when they describe another version
+    // (or none). A Python plan that resolved an EXTNAME under generation G
+    // may trust a read through this handle only if this returns G.
+    uint64_t consistent_generation() const;
+
+    // The version of the file this read-only handle opened (its descriptor's
+    // fstat), or false when it has none (write handles, URLs).
+    bool open_version(detail::FileVersion* out) const {
+        if (mode_ != 0 || !open_identity_valid_) return false;
+        *out = open_version_;
+        return true;
+    }
+
+    // 0-based index of the first HDU named `name` (EXTNAME/HDUNAME, as
+    // fits_movnam_hdu matches), resolved on this handle. The path's
+    // hdu_name_cache is consulted and filled only while it describes the file
+    // this handle opened, so the answer always belongs to this handle's file.
+    int resolve_hdu_name(const std::string& name);
 
     // False when this read-only handle's path now names a different file than
     // the one it opened (an out-of-band replace: new inode, size or mtime).
@@ -179,9 +200,7 @@ private:
     off_t raw_file_size_ = 0;
     bool raw_fd_ready_ = false;
     bool open_identity_valid_ = false;
-    ino_t open_inode_ = 0;
-    off_t open_size_ = 0;
-    int64_t open_mtime_ns_ = 0;
+    detail::FileVersion open_version_;
     std::unordered_map<int, ScaleInfo> scale_cache_;
     std::unordered_map<int, bool> compressed_cache_;
     std::unordered_map<int, std::tuple<int, int, std::array<LONGLONG, 9>>> image_info_cache_;
