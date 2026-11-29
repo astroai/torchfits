@@ -144,6 +144,8 @@ def _placement(
     ndim = len(full)
     if isinstance(start, (str, bytes)) or not isinstance(start, Sequence):
         raise TypeError("start must be a sequence of ints (one per image axis)")
+    if any(isinstance(v, bool) for v in start):
+        raise TypeError("start must hold ints, not bools (True means index 1)")
     try:
         begin = tuple(operator.index(v) for v in start)
     except TypeError:

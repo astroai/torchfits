@@ -429,5 +429,8 @@ Runnable examples for each feature:
   transfer fails, so a process killed mid-transfer fetches such a file again
   instead of resuming it.
 
+- `image.writer(...).write(at=...)` and `write_subset(start=...)` refuse
+  `bool` indices with `TypeError` (`True` was taken as index 1).
+
 The full list, with what to change, is in
 [Compatibility → Upgrading from 1.3](https://astroai.github.io/torchfits/compatibility/#upgrading-from-13).

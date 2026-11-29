@@ -167,6 +167,18 @@ def test_unwritten_pixels_hold_stored_zero(tmp_path, dtype, fill):
     assert back[0].tolist() == [1] * 3
 
 
+def test_bool_section_starts_are_refused(tmp_path):
+    out = tmp_path / "b.fits"
+    with torchfits.image.writer(out, (4, 4), "int16") as w:
+        with pytest.raises(TypeError, match="not bools"):
+            w.write(torch.ones(1, 1, dtype=torch.int16), at=(True, 0))
+    assert not out.exists()  # the failed write abandoned the image
+    path = tmp_path / "s.fits"
+    torchfits.write(str(path), torch.zeros(4, 4, dtype=torch.int16))
+    with pytest.raises(TypeError, match="not bools"):
+        torchfits.write_subset(path, torch.ones(1, 1, dtype=torch.int16), (0, True))
+
+
 def test_block_casts(tmp_path):
     out = tmp_path / "cast.fits"
     with torchfits.image.writer(out, (2, 4), torch.float32) as w:
