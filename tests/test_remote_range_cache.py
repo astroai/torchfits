@@ -287,3 +287,32 @@ def test_staged_bytes_of_an_old_version_are_never_committed(
     entry.commit_staged()
     assert (100_000, 101_000) not in entry.ranges
     assert entry.read(100_000, 1000) == new[100_000:101_000]
+
+
+def _bytes_at(path: Path, offset: int, n: int) -> bytes:
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        return fh.read(n)
+
+
+def test_entry_evicted_and_recreated_elsewhere_never_serves_holes(server, tmp_path):
+    """Another process evicts the entry and re-creates it for the same
+    version: the warm entry must not answer from its in-memory ranges for
+    the new, empty file (review H1)."""
+    root, base, _log = server
+    blob = _blob(3_000_000, seed=1)
+    (root / "e.bin").write_bytes(blob)
+    url = f"{base}/e.bin"
+    a = RangeCache(tmp_path / "shared", budget=1 << 30)  # "process A"
+    b = RangeCache(tmp_path / "shared", budget=1 << 30)  # "process B"
+    ea = _entry(a, url)
+    ea.ensure([(1_000_000, 1_100_000)], gap=0)
+    b._evict(ea.digest)
+    eb = _entry(b, url)
+    eb.ensure([(2_000_000, 2_000_100)], gap=0)
+    assert eb.data_path != ea.data_path  # a re-created file is a new name
+    ea.open()  # within the TTL: the warm path
+    ea.ensure([(1_000_000, 1_100_000)], gap=0)
+    assert ea.data_path is not None
+    assert _bytes_at(ea.data_path, 1_000_000, 100_000) == blob[1_000_000:1_100_000]
+    assert ea.read(2_000_000, 100) == blob[2_000_000:2_000_100]

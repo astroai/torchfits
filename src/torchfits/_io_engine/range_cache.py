@@ -7,14 +7,18 @@ sparse file as if it were the whole object -- they only ever touch bytes the
 partial-read planner fetched first. Next to it a small JSON index records
 which ranges are present and which version of the object they belong to::
 
-    {root}/{digest}.json             index: key digest, size, validators, ranges
-    {root}/{digest}-{version}.fits   sparse data file of that version
+    {root}/{digest}.json                   index: key digest, size, validators, ranges
+    {root}/{digest}-{version}-{nonce}.fits sparse data file of that version
     {root}/{digest}.lock             cross-process lock (flock)
 
 * **Coalescing**: requested ranges are merged with their neighbours (gaps up
   to ``gap`` bytes are fetched too, to save round trips), cached ranges are
   subtracted, and what is left is fetched by a bounded thread pool in chunks
   of at most :data:`CHUNK_BYTES` over keep-alive connections.
+* **File identity**: every data file gets a random nonce in its name, so a
+  file evicted and re-created by another process (same object, same version)
+  is a different file; a warm entry checks that the file it trusts is still
+  the one at its path (device and inode) before answering from memory.
 * **Versions**: the index stores the object's size, ``ETag`` and
   ``Last-Modified``. Every ranged GET carries ``If-Range`` and is checked
   against them, and an entry not checked for ``TORCHFITS_RANGE_CACHE_TTL``
@@ -38,6 +42,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -283,6 +288,15 @@ def _flock(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _file_ident(path: Path) -> tuple[int, int] | None:
+    """``(st_dev, st_ino)`` of *path*, or ``None`` when it is not a file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def _version_tag(stat: SourceStat) -> str:
     return hashlib.sha256(stat.version.encode("utf-8")).hexdigest()[:12]
 
@@ -300,6 +314,8 @@ class RangeEntry:
         self._lock = threading.RLock()
         self._fd: int | None = None
         self._fd_path: Path | None = None
+        # (st_dev, st_ino) of the data file this entry trusts, once known.
+        self._ident: tuple[int, int] | None = None
         self.stat: SourceStat | None = None
         self.data_path: Path | None = None
         self.ranges: list[Range] = []
@@ -357,11 +373,21 @@ class RangeEntry:
         ranges = coalesce(
             (int(s), int(e)) for s, e in raw.get("ranges", []) if 0 <= s < e
         )
-        if ranges != self.ranges or data_path != self.data_path:
+        ident = _file_ident(data_path)
+        if (
+            ranges != self.ranges
+            or data_path != self.data_path
+            or ident != self._ident
+        ):
             # Bytes another process (or another entry object) fetched:
             # buffered readers of the data file must reopen, exactly as for
             # this entry's own fetches.
             self.generation += 1
+        if ident != self._ident or data_path != self.data_path:
+            # Another file (evicted and re-created elsewhere): the open
+            # descriptor names the old one.
+            self._close_fd()
+        self._ident = ident
         if data_path != self.data_path:
             # Another version's file: bytes staged for the old one must
             # never be committed into it.
@@ -373,7 +399,9 @@ class RangeEntry:
     # -- data file --------------------------------------------------------
 
     def _data_name(self, stat: SourceStat) -> str:
-        return f"{self.digest}-{_version_tag(stat)}.fits"
+        # The nonce makes every created file a new name: a reader holding the
+        # old one never mistakes a re-created (empty) file for its own.
+        return f"{self.digest}-{_version_tag(stat)}-{secrets.token_hex(8)}.fits"
 
     def _create_data_file(self, path: Path, size: int) -> None:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -393,30 +421,73 @@ class RangeEntry:
             raise
         os.close(fd)
 
+    def _close_fd(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+            self._fd_path = None
+
     def _open_fd(self) -> int:
         assert self.data_path is not None
         if self._fd is not None and self._fd_path == self.data_path:
             return self._fd
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
-        self._fd = os.open(self.data_path, os.O_RDWR)
+        self._close_fd()
+        fd = os.open(self.data_path, os.O_RDWR)
+        st = os.fstat(fd)
+        self._fd = fd
         self._fd_path = self.data_path
-        return self._fd
+        self._ident = (st.st_dev, st.st_ino)
+        return fd
+
+    def _file_is_current(self) -> bool:
+        """The data file at :attr:`data_path` is still the one this entry
+        trusts (not evicted, not replaced by a re-created file)."""
+        if self.data_path is None:
+            return False
+        ident = _file_ident(self.data_path)
+        if ident is None:
+            return False
+        return self._ident is None or ident == self._ident
+
+    def _resync(self) -> None:
+        """Follow the index after the data file was evicted or replaced by
+        another process: adopt the file it names now (its ranges, not ours),
+        or start a fresh one for the same version."""
+        assert self.stat is not None
+        stat = self.stat
+        self._close_fd()
+        self._staged = []
+        with _flock(self.lock_path):
+            raw = self._load_index()
+            if raw is not None:
+                self._ident = None
+                self._adopt(raw)
+                self.generation += 1
+            if (
+                raw is None
+                or self.data_path is None
+                or not self.data_path.is_file()
+            ):
+                self._reset_to(stat)
+            elif self.stat is None or not self.stat.same_version(stat):
+                raise RangeSourceChanged(
+                    f"{self.source.key}: remote file changed during the read"
+                )
 
     def _reset_to(self, stat: SourceStat) -> None:
         """Start a fresh, empty data file for *stat* (caller holds the flock)."""
         old = self.data_path
-        if self._fd is not None:
-            # The descriptor may name an unlinked file of the same name.
-            os.close(self._fd)
-            self._fd = None
+        # The descriptor may name an unlinked file.
+        self._close_fd()
         name = self._data_name(stat)
         path = self._cache.root / name
         if old is not None and old != path:
             old.unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
         self._create_data_file(path, stat.size)
+        self._ident = _file_ident(path)
         self._write_index(stat, name, [])
         self.stat = stat
         self.data_path = path
@@ -452,7 +523,7 @@ class RangeEntry:
                 and self.stat is not None
                 and self.data_path is not None
                 and time.monotonic() - self._checked_at < ttl
-                and self.data_path.is_file()
+                and self._file_is_current()
             ):
                 # Checked recently in this process: the warm path costs no
                 # request and no index read.
@@ -536,9 +607,8 @@ class RangeEntry:
             if self.data_path is not None:
                 self.data_path.unlink(missing_ok=True)
             self.index_path.unlink(missing_ok=True)
-            if self._fd is not None:
-                os.close(self._fd)
-                self._fd = None
+            self._close_fd()
+            self._ident = None
             self.stat = None
             self.data_path = None
             self.ranges = []
@@ -615,6 +685,10 @@ class RangeEntry:
                 # staged these ranges after the caller's commit_staged().
                 # Write them now, or they read back as holes (zeros).
                 self.commit_staged(within=wanted)
+            if not self._file_is_current():
+                # Evicted (or evicted and re-created) by another process:
+                # the in-memory ranges describe a file that is gone.
+                self._resync()
             if not self.missing(wanted):
                 # Ranges only grow within a version: nothing to fetch, and no
                 # index read either (the warm path).
