@@ -66,6 +66,7 @@ _ROOT_FUNCTIONS: dict[str, tuple[str, str]] = {
     "to_arrow": ("torchfits.interop", "to_arrow"),
     "to_polars": ("torchfits.interop", "to_polars"),
     "to_astropy": ("torchfits.interop", "to_astropy"),
+    "stage": ("torchfits.staging", "stage"),
 }
 
 # These entry points return metadata or manage metadata caches only.  Keep
@@ -90,6 +91,7 @@ _METADATA_ROOT_FUNCTIONS = frozenset(
         "verify_checksums",
         "delete_hdu",
         "write_checksums",
+        "stage",
     }
 )
 
@@ -148,6 +150,7 @@ __all__ = tuple(
         "to_arrow",
         "to_polars",
         "to_astropy",
+        "stage",
         *_NAMESPACES,
     ]
 )
@@ -281,3 +284,4 @@ if TYPE_CHECKING:
     from .interop import to_astropy as to_astropy
     from .interop import to_pandas as to_pandas
     from .interop import to_polars as to_polars
+    from .staging import stage as stage

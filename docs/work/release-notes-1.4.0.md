@@ -123,6 +123,32 @@ without loading them, and compress images with fpack's controls.
   x = pipeline(batch.to("cuda", non_blocking=True))  # (B, C, H, W)
   ```
 
+- **Remote sources, staging and a managed cache.** Datasets and the new
+  `torchfits.stage()` read from `s3://`, `gs://` and `az://` object stores
+  (S3-compatible endpoints such as MinIO, Ceph and CANFAR/Arbutus included;
+  `pip install 'torchfits[cloud]'`), HTTP(S), VOSpace and shared filesystems
+  (`$PROJECT`, Lustre, GPFS, `/arc`). `stage()` fetches a working set in
+  parallel to node-local storage, detected from `$SLURM_TMPDIR`, a PBS/LSF/SGE
+  job's `$TMPDIR` or CANFAR `/scratch` (or `TORCHFITS_LOCAL_CACHE`), one fetch
+  per node, with a manifest; `make_loader(..., stage=True)` does it before the
+  first epoch. The cache now has a size budget with LRU eviction and pinning
+  (`TORCHFITS_CACHE_MAX_BYTES`), offline mode (`TORCHFITS_OFFLINE=1`), retries
+  with backoff that resume partial transfers, `DATASUM` verification, and a
+  `torchfits cache` command (`ls`, `du`, `stage`, `verify`, `prune`, `pin`,
+  `unpin`).
+
+  ```python
+  import torchfits
+
+  torchfits.cache.set_cache_policy(max_bytes="500G")
+  staged = torchfits.stage(
+      [f"s3://survey/tiles/{i:05d}.fits" for i in range(1000)],
+      workers=16,
+      pin=True,
+      manifest="staged.json",
+  )
+  ```
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,
@@ -170,6 +196,14 @@ Runnable examples for each feature:
   by default (`exact=True` restores full-frame values); `float16` /
   `bfloat16` input keeps its dtype through every transform; `FITSHeaderScale`
   honours `mask=` on bare tensors.
+
+- Remote cache: transient fetch failures (dropped connections, timeouts,
+  429, 5xx) are retried 3 times with backoff (`TORCHFITS_FETCH_RETRIES`); a
+  fetched FITS file whose `DATASUM` does not match is not cached and raises
+  `torchfits.cache.IntegrityError` (`TORCHFITS_CACHE_VERIFY=0` to skip); a
+  presigned URL's cache entry no longer depends on its signature; in a Slurm
+  job (or CANFAR session) remote files are also copied to node-local storage
+  (`TORCHFITS_LOCAL_CACHE=off` to keep 1.3's single cache).
 
 The full list, with what to change, is in
 [Compatibility → Upgrading from 1.3](https://astroai.github.io/torchfits/compatibility/#upgrading-from-13).

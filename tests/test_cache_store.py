@@ -1,0 +1,544 @@
+"""Tiered, budgeted remote cache (``torchfits._cache_store``, RC-3).
+
+Budget and LRU eviction, pinning, the node-local tier over the shared one,
+offline mode, retries with backoff, a full cache disk, DATASUM integrity,
+``set_cache_policy`` and the ``torchfits cache`` CLI. Transfers are mocked at
+the HTTP layer; real servers and processes are in ``test_remote_faults.py``.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import time
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from torchfits import _cache_store as store
+from torchfits._sources import FileSource, open_source
+from torchfits._sources import base as source_base
+from torchfits.cache import (
+    CacheFullError,
+    IntegrityError,
+    OfflineError,
+    set_cache_policy,
+)
+from torchfits.data import remote
+
+
+def _fits_bytes(n_bytes: int, fill: int = 7) -> bytes:
+    cards = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                    8",
+        "NAXIS   =                    1",
+        f"NAXIS1  = {n_bytes:20d}",
+        "END",
+    ]
+    header = "".join(c.ljust(80) for c in cards).ljust(2880).encode("ascii")
+    data = bytes((i * fill) % 251 for i in range(n_bytes))
+    return header + data + b"\0" * (-n_bytes % 2880)
+
+
+class _Resp:
+    def __init__(self, body: bytes, status: int = 200, headers=None):
+        self.status = status
+        self.headers = {"Content-Length": str(len(body)), "ETag": '"v1"'}
+        self.headers.update(headers or {})
+        self._body = body
+
+    def read(self, n: int = -1) -> bytes:
+        out, self._body = self._body[: max(n, 0) or None], self._body[max(n, 0) :]
+        if n < 0:
+            self._body = b""
+        return out
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _serve(bodies: dict[str, bytes], hits: list[str] | None = None):
+    def fake_http_open(url, *, headers=None, timeout=None):
+        if hits is not None:
+            hits.append(url)
+        name = url.rsplit("/", 1)[1].split("?", 1)[0]
+        return _Resp(bodies[name])
+
+    return mock.patch("torchfits._sources.http.http_open", side_effect=fake_http_open)
+
+
+@pytest.fixture
+def shared(tmp_path, monkeypatch) -> Path:
+    root = tmp_path / "shared"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(root))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    return root
+
+
+@pytest.fixture
+def no_sleep(monkeypatch) -> list[float]:
+    delays: list[float] = []
+    monkeypatch.setattr(source_base, "sleep", delays.append)
+    return delays
+
+
+# ---------------------------------------------------------------- budget/LRU
+
+
+def test_budget_evicts_least_recently_used(shared, monkeypatch):
+    bodies = {f"f{i}.fits": _fits_bytes(20_000, fill=i + 1) for i in range(4)}
+    size = len(bodies["f0.fits"])
+    monkeypatch.setenv("TORCHFITS_CACHE_MAX_BYTES", str(3 * size))
+    urls = [f"https://example.test/f{i}.fits" for i in range(4)]
+    with _serve(bodies):
+        paths = [Path(remote.resolve_local_path(u)) for u in urls[:3]]
+        # Use f0 again so f1 is the least recently used.
+        now = time.time()
+        for age, path in ((300, paths[1]), (200, paths[2]), (100, paths[0])):
+            os.utime(store.sidecar_path(path), (now - age, now - age))
+        remote.resolve_local_path(urls[3])
+    assert paths[0].exists() and paths[2].exists()
+    assert not paths[1].exists()
+    assert not store.sidecar_path(paths[1]).exists()
+    assert store.tier_usage(store.tiers()[0]) <= 3 * size
+
+
+def test_pinned_entries_are_never_evicted(shared, monkeypatch):
+    bodies = {f"f{i}.fits": _fits_bytes(20_000, fill=i + 1) for i in range(3)}
+    size = len(bodies["f0.fits"])
+    urls = [f"https://example.test/f{i}.fits" for i in range(3)]
+    with _serve(bodies):
+        first = Path(remote.resolve_local_path(urls[0]))
+        store.set_pinned(first, True)
+        old = time.time() - 1000
+        os.utime(store.sidecar_path(first), (old, old))
+        monkeypatch.setenv("TORCHFITS_CACHE_MAX_BYTES", str(size + 10))
+        remote.resolve_local_path(urls[1])
+        remote.resolve_local_path(urls[2])
+    assert first.exists()
+    assert store.read_sidecar(first)["pinned"] is True
+
+
+def test_sidecar_records_source_and_version_without_secrets(shared):
+    body = _fits_bytes(1000)
+    url = (
+        "https://example.test/a.fits?X-Amz-Credential=AKIAFAKE&"
+        "X-Amz-Signature=s3cr3tsig&X-Amz-Date=1"
+    )
+    with _serve({"a.fits": body}):
+        local = Path(remote.resolve_local_path(url))
+    meta = store.read_sidecar(local)
+    assert meta["uri"] == "https://example.test/a.fits"
+    assert meta["version"] == {"size": len(body), "tag": '"v1"'}
+    assert "s3cr3tsig" not in local.name and "AKIAFAKE" not in json.dumps(meta)
+
+
+def test_parse_size_units():
+    assert store.parse_size("1048576") == 1 << 20
+    assert store.parse_size("500G") == 500 * 1024**3
+    assert store.parse_size("1.5k") == 1536
+    assert store.parse_size("") is None
+    with pytest.raises(ValueError):
+        store.parse_size("lots")
+
+
+# ---------------------------------------------------------------- tiers
+
+
+def test_local_tier_detection(tmp_path, monkeypatch):
+    monkeypatch.delenv("TORCHFITS_LOCAL_CACHE", raising=False)
+    monkeypatch.delenv("TMPDIR", raising=False)
+    assert store.local_tier_root()[0] is None
+    slurm = tmp_path / "slurm"
+    slurm.mkdir()
+    monkeypatch.setenv("SLURM_TMPDIR", str(slurm))
+    assert store.local_tier_root() == (slurm / "torchfits-cache", "SLURM_TMPDIR")
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    assert store.local_tier_root()[0] is None
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", str(tmp_path / "nvme"))
+    assert store.local_tier_root()[0] == tmp_path / "nvme"
+    monkeypatch.delenv("TORCHFITS_LOCAL_CACHE")
+    monkeypatch.delenv("SLURM_TMPDIR")
+    job_tmp = tmp_path / "pbs.123"
+    job_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(job_tmp))
+    assert store.local_tier_root()[0] is None  # no scheduler sentinel
+    monkeypatch.setenv("PBS_JOBID", "123.server")
+    assert store.local_tier_root()[0] == job_tmp / "torchfits-cache"
+    monkeypatch.delenv("PBS_JOBID")
+    arc, scratch = tmp_path / "arc", tmp_path / "scratch"
+    arc.mkdir()
+    scratch.mkdir()
+    monkeypatch.setattr(store, "_CANFAR_ARC", arc)
+    monkeypatch.setattr(store, "_CANFAR_SCRATCH", scratch)
+    assert store.local_tier_root() == (scratch / "torchfits-cache", "CANFAR /scratch")
+
+
+def test_local_tier_fetches_once_into_shared_then_copies(tmp_path, monkeypatch):
+    shared_root, local_root = tmp_path / "shared", tmp_path / "local"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(shared_root))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", str(local_root))
+    body = _fits_bytes(5000)
+    url = "https://example.test/a.fits"
+    hits: list[str] = []
+    with _serve({"a.fits": body}, hits):
+        local = Path(remote.resolve_local_path(url))
+        assert local.parent == local_root
+        shared_copy = store.entry_path(url, shared_root)
+        assert shared_copy.read_bytes() == body == local.read_bytes()
+        assert store.read_sidecar(local)["uri"] == url
+        # A new node (empty local tier) copies from the shared tier.
+        local.unlink()
+        again = Path(remote.resolve_local_path(url))
+    assert again.read_bytes() == body
+    assert hits == [url]
+
+
+def test_offline_serves_shared_tier_into_empty_local_tier(tmp_path, monkeypatch):
+    shared_root, local_root = tmp_path / "shared", tmp_path / "local"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(shared_root))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", str(local_root))
+    body = _fits_bytes(5000)
+    url = "https://example.test/a.fits"
+    with _serve({"a.fits": body}):
+        Path(remote.resolve_local_path(url)).unlink()
+    monkeypatch.setenv("TORCHFITS_OFFLINE", "1")
+    with mock.patch("torchfits._sources.http.http_open") as fetch:
+        assert Path(remote.resolve_local_path(url)).read_bytes() == body
+    assert fetch.call_count == 0
+
+
+# ---------------------------------------------------------------- offline
+
+
+def test_offline_serves_hits_and_refuses_misses(shared, monkeypatch):
+    body = _fits_bytes(1000)
+    with _serve({"a.fits": body}):
+        cached = remote.resolve_local_path("https://example.test/a.fits")
+    monkeypatch.setenv("TORCHFITS_OFFLINE", "1")
+    with mock.patch("torchfits._sources.http.http_open") as fetch:
+        assert remote.resolve_local_path("https://example.test/a.fits") == cached
+        with pytest.raises(OfflineError, match="TORCHFITS_OFFLINE"):
+            remote.resolve_local_path("https://example.test/b.fits")
+        remote.prefetch_urls(["https://example.test/c.fits"])
+    assert fetch.call_count == 0
+    assert not store.entry_path("https://example.test/b.fits", shared).exists()
+
+
+def test_offline_blocks_every_network_path(monkeypatch):
+    import torchfits.http_util as hu
+
+    monkeypatch.setenv("TORCHFITS_OFFLINE", "1")
+    with pytest.raises(OfflineError):
+        hu.http_open("https://example.test/a.fits")
+    with pytest.raises(OfflineError):
+        hu.guard_cfitsio_remote_path("https://example.test/a.fits")
+    hu.guard_cfitsio_remote_path("/local/file.fits")  # local paths unaffected
+
+
+# ---------------------------------------------------------------- retries
+
+
+def test_transient_errors_are_retried_with_backoff(shared, no_sleep):
+    body = _fits_bytes(3000)
+    url = "https://example.test/flaky.fits"
+    calls = []
+
+    def flaky(u, *, headers=None, timeout=None):
+        calls.append(u)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(u, 503, "Unavailable", {}, None)
+        if len(calls) == 2:
+            raise ConnectionResetError(errno.ECONNRESET, "reset by peer")
+        return _Resp(body)
+
+    with mock.patch("torchfits._sources.http.http_open", side_effect=flaky):
+        local = remote.resolve_local_path(url)
+    assert Path(local).read_bytes() == body
+    assert len(calls) == 3 and len(no_sleep) == 2
+
+
+def test_retry_after_is_honoured(shared, no_sleep):
+    body = _fits_bytes(3000)
+    calls = []
+
+    def throttled(u, *, headers=None, timeout=None):
+        calls.append(u)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(
+                u, 429, "Too Many Requests", {"Retry-After": "7"}, None
+            )
+        return _Resp(body)
+
+    with mock.patch("torchfits._sources.http.http_open", side_effect=throttled):
+        remote.resolve_local_path("https://example.test/t.fits")
+    assert no_sleep == [7.0]
+
+
+def test_permanent_errors_are_not_retried(shared, no_sleep):
+    def gone(u, *, headers=None, timeout=None):
+        raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
+
+    with mock.patch("torchfits._sources.http.http_open", side_effect=gone) as fetch:
+        with pytest.raises(FileNotFoundError, match="HTTP 404"):
+            remote.resolve_local_path("https://example.test/missing.fits")
+    assert fetch.call_count == 1 and no_sleep == []
+
+
+def test_retries_give_up_with_the_last_error(shared, no_sleep, monkeypatch):
+    monkeypatch.setenv("TORCHFITS_FETCH_RETRIES", "2")
+
+    def down(u, *, headers=None, timeout=None):
+        raise urllib.error.HTTPError(u, 502, "Bad Gateway", {}, None)
+
+    with mock.patch("torchfits._sources.http.http_open", side_effect=down) as fetch:
+        with pytest.raises(OSError, match="HTTP 502"):
+            remote.resolve_local_path("https://example.test/down.fits")
+    assert fetch.call_count == 3
+    assert list(shared.glob("*.fits")) == []
+
+
+def test_dropped_connection_resumes_from_the_partial(shared, no_sleep):
+    body = _fits_bytes(50_000)
+    calls: list[dict] = []
+
+    class Dropping(_Resp):
+        def read(self, n=-1):
+            if not self._body:
+                return b""
+            if len(self._body) <= len(body) - 20_000:
+                # Connection drops after 20 kB: the body ends early.
+                self._body = b""
+                return b""
+            return super().read(min(n, 10_000))
+
+    def fake(u, *, headers=None, timeout=None):
+        calls.append(dict(headers or {}))
+        if len(calls) == 1:
+            return Dropping(body)
+        start = int(headers["Range"].split("=")[1].rstrip("-"))
+        return _Resp(
+            body[start:],
+            status=206,
+            headers={
+                "Content-Range": f"bytes {start}-{len(body) - 1}/{len(body)}",
+            },
+        )
+
+    with mock.patch("torchfits._sources.http.http_open", side_effect=fake):
+        local = remote.resolve_local_path("https://example.test/big.fits")
+    assert Path(local).read_bytes() == body
+    assert calls[1]["Range"] == "bytes=20000-" and calls[1]["If-Range"] == '"v1"'
+
+
+# ---------------------------------------------------------------- disk full
+
+
+def test_disk_full_evicts_lru_and_retries(shared, no_sleep):
+    bodies = {f"f{i}.fits": _fits_bytes(10_000, fill=i + 1) for i in range(2)}
+    with _serve(bodies):
+        old = Path(remote.resolve_local_path("https://example.test/f0.fits"))
+    attempts = []
+    from torchfits._sources import http as http_source
+
+    real = http_source.HttpSource.download
+
+    def full_once(self, tmp, **kw):
+        attempts.append(tmp)
+        if len(attempts) == 1:
+            tmp.write_bytes(b"x" * 100)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, tmp, **kw)
+
+    with (
+        _serve(bodies),
+        mock.patch.object(http_source.HttpSource, "download", full_once),
+    ):
+        new = Path(remote.resolve_local_path("https://example.test/f1.fits"))
+    assert new.read_bytes() == bodies["f1.fits"]
+    assert not old.exists()  # evicted to make room
+    assert list(shared.glob("*.partial*")) == []
+
+
+def test_persistent_disk_full_raises_typed_error_without_partials(shared, no_sleep):
+    from torchfits._sources import http as http_source
+
+    def always_full(self, tmp, **kw):
+        tmp.write_bytes(b"x" * 100)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with mock.patch.object(http_source.HttpSource, "download", always_full):
+        with pytest.raises(CacheFullError, match="cache disk full") as info:
+            remote.resolve_local_path("https://example.test/f.fits")
+    assert info.value.errno == errno.ENOSPC
+    assert [p for p in shared.iterdir() if not p.name.startswith(".")] == []
+
+
+# ---------------------------------------------------------------- DATASUM
+
+
+@pytest.fixture
+def checksummed(tmp_path) -> bytes:
+    import torch
+
+    import torchfits
+
+    path = tmp_path / "sum.fits"
+    torchfits.write(str(path), torch.arange(5000, dtype=torch.float32), overwrite=True)
+    torchfits.write_checksums(str(path))
+    return path.read_bytes()
+
+
+def test_datasum_matches_cfitsio(checksummed, tmp_path):
+    path = tmp_path / "copy.fits"
+    path.write_bytes(checksummed)
+    assert store.check_datasums(path) == "ok"
+
+
+def test_datasum_mismatch_is_never_cached(shared, checksummed):
+    corrupt = bytearray(checksummed)
+    corrupt[2880 + 100] ^= 0xFF
+    with _serve({"bad.fits": bytes(corrupt)}):
+        with pytest.raises(IntegrityError, match="DATASUM mismatch"):
+            remote.resolve_local_path("https://example.test/bad.fits")
+    assert list(shared.glob("*.fits")) == []
+    assert list(shared.glob("*.partial*")) == []
+
+
+def test_datasum_check_can_be_disabled(shared, checksummed, monkeypatch):
+    set_cache_policy(verify=False)
+    corrupt = bytearray(checksummed)
+    corrupt[2880 + 100] ^= 0xFF
+    with _serve({"bad.fits": bytes(corrupt)}):
+        local = remote.resolve_local_path("https://example.test/bad.fits")
+    assert Path(local).read_bytes() == bytes(corrupt)
+    set_cache_policy(verify=None)
+
+
+def test_good_datasum_is_recorded(shared, checksummed):
+    with _serve({"good.fits": checksummed}):
+        local = Path(remote.resolve_local_path("https://example.test/good.fits"))
+    assert store.read_sidecar(local)["datasum"] == "ok"
+
+
+# ---------------------------------------------------------------- configure
+
+
+def test_set_cache_policy_sets_and_restores_environment(monkeypatch, tmp_path):
+    for name in (
+        "TORCHFITS_CACHE_MAX_BYTES",
+        "TORCHFITS_LOCAL_CACHE",
+        "TORCHFITS_OFFLINE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    set_cache_policy(max_bytes="2G", local_dir=tmp_path, offline=True)
+    assert os.environ["TORCHFITS_CACHE_MAX_BYTES"] == str(2 * 1024**3)
+    assert os.environ["TORCHFITS_LOCAL_CACHE"] == str(tmp_path)
+    assert os.environ["TORCHFITS_OFFLINE"] == "1"
+    set_cache_policy(local_dir=False)
+    assert os.environ["TORCHFITS_LOCAL_CACHE"] == "off"
+    set_cache_policy(max_bytes=None, local_dir=None, offline=None)
+    for name in (
+        "TORCHFITS_CACHE_MAX_BYTES",
+        "TORCHFITS_LOCAL_CACHE",
+        "TORCHFITS_OFFLINE",
+    ):
+        assert name not in os.environ
+    with pytest.raises(ValueError):
+        set_cache_policy(max_bytes="huge")
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def _cli(*argv: str) -> int:
+    from torchfits.cli.main import main
+
+    return main(list(argv))
+
+
+def _populate(shared: Path, n: int = 3) -> list[Path]:
+    bodies = {f"f{i}.fits": _fits_bytes(10_000, fill=i + 1) for i in range(n)}
+    with _serve(bodies):
+        return [
+            Path(remote.resolve_local_path(f"https://example.test/f{i}.fits"))
+            for i in range(n)
+        ]
+
+
+def test_cli_ls_du_pin_unpin(shared, capsys):
+    paths = _populate(shared)
+    assert _cli("cache", "ls") == 0
+    out = capsys.readouterr().out
+    assert all(f"https://example.test/f{i}.fits" in out for i in range(3))
+    assert _cli("cache", "pin", "*f1.fits") == 0
+    assert store.read_sidecar(paths[1])["pinned"] is True
+    capsys.readouterr()
+    assert _cli("cache", "ls", "--json") == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert {r["uri"]: r["pinned"] for r in rows}["https://example.test/f1.fits"]
+    assert _cli("cache", "du", "--json") == 0
+    du = json.loads(capsys.readouterr().out)
+    assert du["tiers"][0]["entries"] == 3
+    assert du["tiers"][0]["pinned_bytes"] == paths[1].stat().st_size
+    assert _cli("cache", "unpin", "https://example.test/f1.fits") == 0
+    assert store.read_sidecar(paths[1])["pinned"] is False
+    assert _cli("cache", "pin", "nothing-matches*") == 2
+
+
+def test_cli_prune_by_pattern_age_and_budget(shared, capsys):
+    paths = _populate(shared)
+    store.set_pinned(paths[0], True)
+    assert _cli("cache", "prune", "--all", "--dry-run") == 0
+    assert all(p.exists() for p in paths)
+    old = time.time() - 3 * 86400
+    os.utime(store.sidecar_path(paths[2]), (old, old))
+    assert _cli("cache", "prune", "--older-than", "2d") == 0
+    assert not paths[2].exists() and paths[1].exists()
+    assert _cli("cache", "prune", "--max-bytes", "1") == 0
+    assert paths[0].exists() and not paths[1].exists()  # pinned survives
+    store.set_pinned(paths[0], False)
+    assert _cli("cache", "prune", "*f0*") == 0
+    assert not paths[0].exists()
+
+
+def test_cli_prune_cleans_stale_partials_and_orphan_sidecars(shared):
+    paths = _populate(shared, 1)
+    partial = paths[0].with_name(paths[0].name + ".partial")
+    partial.write_bytes(b"x")
+    old = time.time() - 2 * 86400
+    os.utime(partial, (old, old))
+    orphan = shared / ".0123456789abcdef0123456789abcdef.fits.json"
+    orphan.write_text("{}")
+    assert _cli("cache", "prune") == 0
+    assert not partial.exists() and not orphan.exists() and paths[0].exists()
+
+
+def test_cli_verify_reports_and_removes_bad_entries(shared, capsys):
+    paths = _populate(shared, 2)
+    paths[1].write_bytes(paths[1].read_bytes()[:4000])  # truncated in place
+    assert _cli("cache", "verify") == 4
+    out = capsys.readouterr().out
+    assert "OK    https://example.test/f0.fits" in out
+    assert "FAIL  https://example.test/f1.fits" in out
+    assert _cli("cache", "verify", "--remove") == 4
+    assert not paths[1].exists() and paths[0].exists()
+    assert _cli("cache", "verify") == 0
+
+
+def test_filesystem_source_entry_layout(tmp_path):
+    src = tmp_path / "a.fits"
+    src.write_bytes(_fits_bytes(100))
+    path, fetched = store.ensure(FileSource(str(src)), cache_dir=tmp_path / "c")
+    assert fetched
+    assert path.name == store.entry_name("file://" + str(src))
+    assert open_source(str(src)).cache_key == "file://" + str(src)

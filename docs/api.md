@@ -86,6 +86,8 @@ Destination-qualified spelling of `table.read` (same object): `table.read_arrow`
 | Reset in-process + disk caches | `clear_all_caches()` | [Core I/O](api-core-io.md#cache-utilities) |
 | Evict one file's cached state | `clear_file_cache(data=True, ..., cpp=True)` | [Core I/O](api-core-io.md#cache-utilities) |
 | Cache hit / eviction counters | `get_cache_performance()` | [Core I/O](api-core-io.md#cache-utilities) |
+| Stage remote / shared-filesystem files to local disk | `stage(sources, to=None, workers=8)` | [Remote](api-remote.md#stage) |
+| Cache budget, node-local tier, offline mode | `cache.set_cache_policy(max_bytes=..., offline=...)` | [Remote](api-remote.md#budget-pinning-offline) |
 
 
 ### Datasets and loaders
@@ -123,6 +125,7 @@ and [Transforms](api-transforms.md). Runnable scripts are indexed in
 | [Core I/O](api-core-io.md) | `read`, `read_tensor`, `read_subset`, `read_hdus`, `write_tensor`, `write`, `open`, headers, HDU mutation, checksums, batch reads, cache |
 | [Tables](api-tables.md) | FITS tables as dataframes: `table.read` / `read_torch` / `read_polars`, mutations, interop |
 | [Data](api-data.md) | `FitsTensorDataset`, `FitsTensorIterableDataset`, `FitsCubeDataset`, `FitsSpectrumDataset`, table/cutout datasets, `make_loader`, remote prefetch |
+| [Remote sources and caching](api-remote.md) | HTTP(S), VOSpace, S3/GCS/Azure and shared-filesystem sources, `stage()`, cache tiers, budget, offline mode, integrity, credentials |
 | [Transforms](api-transforms.md) | Transform classes (callable protocol, not `nn.Module`) with verified math, parameters, invertibility, and when-to-use guidance |
 | [Architecture](architecture.md) | C++/Python layering, I/O paths, caching, threading, CFITSIO mapping, environment variables |
 
@@ -137,7 +140,7 @@ and [Transforms](api-transforms.md). Runnable scripts are indexed in
 | `torchfits.table` | FITS table / dataframe I/O, mutation, interop |
 | `torchfits.data` | Dataset classes and loader factory |
 | `torchfits.transforms` | Transform classes |
-| `torchfits.cache` | Where downloaded files and sample data are stored |
+| `torchfits.cache` | Where downloaded files and sample data are stored; cache policy (`set_cache_policy`) and its errors (`OfflineError`, `CacheFullError`, `IntegrityError`) |
 | `torchfits.where` | Predicate parser and evaluator |
 
 The compiled reader is not a public module. Use `read`, `table`, and `open`.
@@ -157,6 +160,7 @@ The root `torchfits.__all__` (public surface; see `__all__`):
 - **Checksums / HDU mutation:** `verify_checksums`, `write_checksums`,
   `insert_hdu`, `replace_hdu`, `delete_hdu`
 - **Cache:** `get_cache_performance`, `clear_all_caches`, `clear_file_cache`
+- **Remote:** `stage` (see [Remote sources and caching](api-remote.md))
 - **Interop:** `to_astropy`, `to_pandas`, `to_arrow`, `to_polars`
 - **HDU types:** `Header`, `Card`, `HDUList`, `TensorHDU`, `TableHDU`,
   `TableHDURef`

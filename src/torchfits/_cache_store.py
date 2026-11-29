@@ -81,7 +81,7 @@ MakeDir = Callable[[Path], None]
 Progress = Callable[[int], None]
 
 # --------------------------------------------------------------------------
-# Configuration (environment; ``torchfits.cache.configure_cache`` sets these).
+# Configuration (environment; ``torchfits.cache.set_cache_policy`` sets these).
 
 _OFF = frozenset({"0", "off", "no", "false", "none", "disable", "disabled"})
 _SIZE_UNITS = {

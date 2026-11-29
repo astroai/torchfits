@@ -362,16 +362,27 @@ lock with `lock_io_holding_gil()`, which never waits for it with the GIL held.
 
 ```mermaid
 flowchart LR
-  remote["Remote URL"] --> prefetch["Prefetch cache<br/>TORCHFITS_CACHE_DIR/remote"]
-  prefetch --> worker["DataLoader worker"]
+  remote["Source: HTTP(S), vos, s3/gs/az, shared FS"] --> shared["Shared tier<br/>TORCHFITS_CACHE_DIR/remote"]
+  shared --> localtier["Node-local tier<br/>SLURM_TMPDIR, /scratch"]
+  localtier --> worker["DataLoader worker"]
+  shared -.->|no local tier| worker
   worker --> train["Train step"]
-  prefetch -.->|overlap| train
   local["Local paths"] --> worker
 ```
 
-HTTP(S) and vos/vault paths on Dataset classes download into the remote cache
-(`TORCHFITS_CACHE_DIR` / `TORCHFITS_REMOTE_CACHE`, or `cache_dir=` on the
-Dataset). Remote-capable datasets materialize URLs in the configured cache on
+Every fetch goes through one byte-source interface (`torchfits._sources`:
+`stat()` for the version, `read_range()`, and a resumable `download()`) with
+implementations for HTTP(S), VOSpace, object stores (`obstore`, optional) and
+filesystems. The cache store (`torchfits._cache_store`) owns the layout, the
+per-entry lock, completeness and `DATASUM` checks, atomic promotion, retries,
+the node-local and shared tiers, the size budget and offline mode;
+`data/remote.py` keeps the per-process prefetch threads on top of it, and
+`torchfits.stage()` drives it in parallel. See
+[Remote sources and caching](api-remote.md).
+
+HTTP(S), vos/vault and object-store paths on Dataset classes download into
+the remote cache (`TORCHFITS_CACHE_DIR` / `TORCHFITS_REMOTE_CACHE`, or
+`cache_dir=` on the Dataset). Remote-capable datasets materialize URLs in the configured cache on
 access; `FitsCutoutDataset` prefers HTTP Range cutouts instead. Short forms
 `vos:<user>/...` and `vault:<user>/...` normalize to
 `vos://cadc.nrc.ca~vault/<user>/...` via the optional `vos` client.
@@ -561,7 +572,7 @@ Variables a typical caller sets to point caching at a different disk location.
 | `TORCHFITS_HTTP_TIMEOUT` | `120` | HTTP(S) download / Range timeout in seconds. Must be a positive, finite number; anything else (a typo like `30s`, or `0`, a negative, `nan`, `inf`) is ignored with a `UserWarning` naming the value and the fallback |
 | `TORCHFITS_HTTP_AUTHORIZATION` | unset | Full `Authorization` header value for remotes (wins over `_TOKEN`) |
 | `TORCHFITS_HTTP_TOKEN` | unset | Sent as `Authorization: Bearer <token>` when `_AUTHORIZATION` is unset |
-| `TORCHFITS_LOCAL_CACHE` | auto-detected | Node-local fast cache tier for remote files. Unset: `$SLURM_TMPDIR/torchfits-cache`, the per-job `$TMPDIR` under PBS/LSF/SGE, or CANFAR `/scratch/torchfits-cache`, else none. A path forces one; `off` disables it |
+| `TORCHFITS_LOCAL_CACHE` | auto-detected | Node-local fast cache tier for remote files. Unset: `$SLURM_TMPDIR/torchfits-cache`, the per-job `$TMPDIR` under PBS/LSF/SGE, or CANFAR `/scratch/torchfits-cache`, else none. A path forces one; `off` disables it (see [Remote sources and caching](api-remote.md)) |
 | `TORCHFITS_CACHE_MAX_BYTES` | unset (no limit) | Size budget for each managed cache tier (`500G`, `2T`, or bytes); least recently used unpinned entries are evicted after each fetch |
 | `TORCHFITS_OFFLINE` | unset | `1` serves remote files from the cache only: a miss raises `torchfits.cache.OfflineError` and nothing is fetched |
 | `TORCHFITS_CACHE_VERIFY` | `1` | `0` skips the `DATASUM` check of fetched FITS files (the completeness walk always runs) |

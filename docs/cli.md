@@ -119,6 +119,7 @@ A downstream consumer that closes the pipe early (`torchfits info many.fits | he
 | [`transform`](#transform) | Apply astronomical stretch and normalization transforms |
 | [`setkey`](#setkey) | Insert, update, rename, or delete header keywords |
 | [`probe`](#probe) | Peek at local or remote HTTP(S) / VOSpace FITS headers without downloading |
+| [`cache`](#cache) | Stage remote or shared-filesystem files into the cache; list, verify, prune and pin entries |
 
 ---
 
@@ -623,6 +624,42 @@ torchfits probe https://example.edu/survey/galaxy.fits --header-bytes 5760 --tim
 
 # Probe CADC VOSpace URI
 torchfits probe vos:username/data/sample.fits
+```
+
+---
+
+### `cache`
+
+Manages the disk cache that remote sources (HTTP(S), VOSpace, `s3://`,
+`gs://`, `az://`) and staged files land in; see
+[Remote sources and caching](api-remote.md) for the layout, the node-local
+tier and the budget. `PATTERN` is a glob matched against the source URI or the
+entry file name. Without `--dir`, `ls`, `verify`, `prune`, `pin` and `unpin`
+act on every managed tier (`--tier local` or `--tier shared` picks one).
+
+| Action | Purpose |
+|---|---|
+| `ls [PATTERN...] [--json]` | List entries: tier, size, last use, pin flag, source URI |
+| `du [--json]` | Bytes, entries, pinned bytes and budget per tier, and which node-local tier was detected |
+| `stage SOURCE... [--to DIR] [-j N] [--pin] [--refresh] [--manifest PATH]` | Fetch URLs and copy filesystem paths in parallel; prints `SOURCE<TAB>LOCAL-PATH` per source. `@FILE` reads sources from a file |
+| `verify [PATTERN...] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM`; exit code 4 when any fails |
+| `prune [PATTERN...] [--max-bytes SIZE] [--older-than AGE] [--all] [-n]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. Stale partial transfers and orphan sidecars are always cleaned |
+| `pin PATTERN...` / `unpin PATTERN...` | Protect entries from eviction (or release them) |
+
+```bash
+# Stage a working set to node-local storage before a job's first epoch
+torchfits cache stage @files.txt -j 16 --pin --manifest staged.json
+
+# What is cached, and how much space it takes
+torchfits cache ls '*legacysurvey*'
+torchfits cache du
+
+# Keep the cache under 500 GiB; drop entries unused for two weeks
+torchfits cache prune --max-bytes 500G
+torchfits cache prune --older-than 2w
+
+# Re-check every entry (exit code 4 on a corrupt one) and drop the bad ones
+torchfits cache verify --remove
 ```
 
 ---

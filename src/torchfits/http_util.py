@@ -506,6 +506,7 @@ def guard_cfitsio_remote_path(path: str) -> None:
     lowered = candidate.lower()
     if not any(lowered.startswith(scheme) for scheme in _CFITSIO_NETWORK_SCHEMES):
         return
+    _refuse_when_offline(candidate)
     # CFITSIO splits user:password@host on its own and has historically taken
     # the host after an '@' in the path or query, so the host validated below
     # need not be the one it dials. URL credentials are not supported here
@@ -519,12 +520,27 @@ def guard_cfitsio_remote_path(path: str) -> None:
     _resolve_public_addrs(candidate)
 
 
+def _refuse_when_offline(url: str) -> None:
+    """``TORCHFITS_OFFLINE=1``: no network request leaves torchfits."""
+    flag = os.environ.get("TORCHFITS_OFFLINE", "").strip().lower()
+    if flag in ("", "0", "off", "no", "false", "none", "disable", "disabled"):
+        return
+    # Lazy: torchfits._sources imports this module.
+    from torchfits._sources.base import OfflineError, redact_uri
+
+    raise OfflineError(
+        errno.ENETUNREACH,
+        f"{redact_uri(url)}: network access is disabled (TORCHFITS_OFFLINE is set)",
+    )
+
+
 def http_request(
     url: str,
     *,
     headers: Mapping[str, str] | None = None,
     method: str | None = None,
 ) -> urllib.request.Request:
+    _refuse_when_offline(url)
     addrs = _resolve_public_addrs(url)
     merged = dict(auth_headers())
     if headers:

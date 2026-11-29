@@ -148,6 +148,30 @@ except for a `where=` predicate that compares a string column.
 - `FITSHeaderScale` on a bare tensor treats `mask=` and non-finite values as
   no data (returns `NaN` there), as it always did for payloads.
 
+**Remote files and the cache** (see [Remote sources and caching](api-remote.md))
+
+- A fetch that fails transiently (dropped connection, timeout, HTTP 408, 429
+  or 5xx) is retried 3 times with exponential backoff and jitter, honouring
+  `Retry-After`, and resumes from the partial file; 1.3 failed at once. Set
+  `TORCHFITS_FETCH_RETRIES=0` for the 1.3 behaviour. HTTP errors are raised as
+  `FileNotFoundError` (404), `PermissionError` (401/403) or `OSError` naming
+  the status, with credentials redacted from the URL (1.3 raised
+  `urllib.error.HTTPError`, whose message carried the full URL).
+- A fetched FITS file whose `DATASUM` does not match its data is not cached
+  and raises `torchfits.cache.IntegrityError`; `TORCHFITS_CACHE_VERIFY=0`
+  caches it as 1.3 did.
+- A presigned or token-bearing URL is cached under the URL without its
+  signature and token parameters, so a re-signed URL hits the cache; an entry
+  1.3 cached under the full signed URL is fetched once more.
+- Inside a Slurm job (`$SLURM_TMPDIR`), a PBS/LSF/SGE job with a per-job
+  `$TMPDIR`, or a CANFAR session (`/scratch`), remote files are fetched into
+  the shared cache as before and copied to that node-local directory, which
+  is the path datasets read. `TORCHFITS_LOCAL_CACHE=off` keeps the single
+  1.3 cache.
+- `torchfits.cache.clear_cache(disk=True)` also clears the node-local tier.
+- `TORCHFITS_OFFLINE=1` makes every network fetch, `torchfits.read()` of an
+  `http(s)`/`ftp` URL included, raise `torchfits.cache.OfflineError`.
+
 **CLI** (see [CLI](cli.md))
 
 - Every output (FITS, Parquet, CSV, TSV, Arrow, PNG, `copy`, `setkey -o`) is

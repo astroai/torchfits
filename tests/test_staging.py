@@ -1,0 +1,224 @@
+"""``torchfits.stage`` and ``make_loader(stage=...)`` (RC-6)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest import mock
+
+import pytest
+import torch
+
+import torchfits
+from torchfits import _cache_store as store
+from torchfits.data import FitsImageDataset, make_loader
+from torchfits.data import remote
+from torchfits.staging import StageProgress, _rotate_for_rank
+
+
+def _write_images(root: Path, n: int) -> list[Path]:
+    root.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for i in range(n):
+        p = root / f"img{i}.fits"
+        torchfits.write(str(p), torch.full((8, 8), float(i)), overwrite=True)
+        paths.append(p)
+    return paths
+
+
+class _Resp:
+    def __init__(self, body: bytes):
+        self.status = 200
+        self.headers = {"Content-Length": str(len(body)), "ETag": '"e"'}
+        self._body = body
+
+    def read(self, n: int = -1) -> bytes:
+        out, self._body = self._body[:n], self._body[n:]
+        return out
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _serve(blobs: dict[str, bytes], hits: list[str]):
+    def fake(url, *, headers=None, timeout=None):
+        hits.append(url)
+        return _Resp(blobs[url.rsplit("/", 1)[1].split("?", 1)[0]])
+
+    return mock.patch("torchfits._sources.http.http_open", side_effect=fake)
+
+
+@pytest.fixture
+def caches(tmp_path, monkeypatch) -> Path:
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(shared))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    return shared
+
+
+def test_stage_filesystem_paths_into_a_directory(tmp_path, caches):
+    sources = _write_images(tmp_path / "project", 3)
+    events: list[StageProgress] = []
+    out = tmp_path / "nvme"
+    result = torchfits.stage(
+        [str(p) for p in sources] + [str(sources[0])],  # duplicate staged once
+        to=out,
+        workers=2,
+        manifest=True,
+        progress=events.append,
+    )
+    assert list(result) == [str(p) for p in sources]
+    for src in sources:
+        local = Path(result[str(src)])
+        assert local.parent == out and local.read_bytes() == src.read_bytes()
+    assert sorted(e.done for e in events) == [1, 2, 3]
+    assert all(e.fetched and e.total == 3 for e in events)
+    assert result.bytes_fetched == sum(p.stat().st_size for p in sources)
+    doc = json.loads(Path(result.manifest).read_text())
+    assert doc["format"] == "torchfits-stage-manifest"
+    assert [e["source"] for e in doc["entries"]] == [str(p) for p in sources]
+    # A second call hits the staged copies.
+    again = torchfits.stage([str(p) for p in sources], to=out)
+    assert again.fetched == [] and again.paths == result.paths
+
+
+def test_stage_revalidates_filesystem_sources(tmp_path, caches):
+    (src,) = _write_images(tmp_path / "project", 1)
+    out = tmp_path / "nvme"
+    first = torchfits.stage(str(src), to=out)
+    torchfits.write(str(src), torch.zeros(4, 4), overwrite=True)
+    second = torchfits.stage(str(src), to=out)
+    assert second.fetched == [str(src)]
+    assert Path(second[str(src)]).read_bytes() == src.read_bytes()
+    assert first.paths == second.paths
+
+
+def test_stage_urls_into_the_cache_then_datasets_hit_it(tmp_path, caches):
+    sources = _write_images(tmp_path / "srv", 2)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    signed = "?X-Amz-Signature=topsecret&X-Amz-Credential=AKIAFAKE"
+    urls = [f"https://example.test/{p.name}{signed}" for p in sources]
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        result = torchfits.stage(urls, pin=True, manifest=tmp_path / "m.json")
+    assert len(hits) == 2
+    manifest = (tmp_path / "m.json").read_text()
+    assert "topsecret" not in manifest and "AKIAFAKE" not in manifest
+    for url in urls:
+        entry = Path(result[url])
+        assert entry.parent == caches
+        assert store.read_sidecar(entry)["pinned"] is True
+    with mock.patch("torchfits._sources.http.http_open") as fetch:
+        # Re-signed URLs hit the same entries.
+        resigned = [u.replace("topsecret", "other") for u in urls]
+        assert [remote.resolve_local_path(u) for u in resigned] == result.paths
+    assert fetch.call_count == 0
+
+
+def test_stage_reports_every_failure_after_finishing_the_rest(tmp_path, caches):
+    (good,) = _write_images(tmp_path / "p", 1)
+    missing = tmp_path / "p" / "missing.fits"
+    out = tmp_path / "out"
+    with pytest.raises(FileNotFoundError) as info:
+        torchfits.stage([str(missing), str(good)], to=out, workers=1)
+    assert str(missing) in info.value.failures  # type: ignore[attr-defined]
+    staged = info.value.stage_result  # type: ignore[attr-defined]
+    assert Path(staged[str(good)]).read_bytes() == good.read_bytes()
+
+
+def test_stage_cleanup_removes_only_what_it_fetched(tmp_path, caches):
+    sources = _write_images(tmp_path / "p", 2)
+    out = tmp_path / "out"
+    kept = torchfits.stage(str(sources[0]), to=out)
+    with torchfits.stage([str(p) for p in sources], to=out, cleanup=True) as staged:
+        assert staged.fetched == [str(sources[1])]
+        assert all(Path(p).exists() for p in staged.paths)
+    assert Path(kept.paths[0]).exists()
+    assert not Path(staged[str(sources[1])]).exists()
+
+
+def test_stage_decode_is_reserved():
+    with pytest.raises(NotImplementedError, match="decode"):
+        torchfits.stage("x.fits", decode=True)
+
+
+def test_ranks_start_at_different_offsets(monkeypatch):
+    items = [f"f{i}" for i in range(8)]
+    assert _rotate_for_rank(items) == items
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    assert _rotate_for_rank(items)[0] == "f2"
+    assert sorted(_rotate_for_rank(items)) == sorted(items)
+
+
+def test_make_loader_stages_remote_working_set_before_first_epoch(tmp_path, caches):
+    sources = _write_images(tmp_path / "srv", 3)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    urls = [f"https://example.test/{p.name}" for p in sources]
+    ds = FitsImageDataset(urls)
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        loader = make_loader(ds, batch_size=3, shuffle=False, stage=True)
+    assert sorted(hits) == sorted(urls)
+    assert all(Path(f).parent == caches for f in ds.files)
+    with mock.patch("torchfits._sources.http.http_open") as fetch:
+        (batch,) = list(loader)
+    assert fetch.call_count == 0
+    flux = batch[0] if isinstance(batch, (list, tuple)) else batch
+    flux = getattr(flux, "flux", flux)
+    assert torch.equal(flux.reshape(3, -1)[:, 0], torch.tensor([0.0, 1.0, 2.0]))
+
+
+def test_make_loader_stage_directory_copies_filesystem_files(tmp_path, caches):
+    sources = _write_images(tmp_path / "project", 2)
+    ds = FitsImageDataset([str(p) for p in sources])
+    out = tmp_path / "nvme"
+    make_loader(ds, batch_size=2, shuffle=False, stage=out)
+    assert all(Path(f).parent == out for f in ds.files)
+    assert all(store.read_sidecar(Path(f))["pinned"] for f in ds.files)
+
+
+def test_make_loader_stage_needs_a_file_list():
+    class NoFiles(torch.utils.data.Dataset):
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, i):
+            return torch.zeros(1)
+
+    with pytest.raises(TypeError, match="files"):
+        make_loader(NoFiles(), stage=True)
+
+
+def test_cli_cache_stage(tmp_path, caches, capsys):
+    from torchfits.cli.main import main
+
+    sources = _write_images(tmp_path / "p", 2)
+    listing = tmp_path / "list.txt"
+    listing.write_text("\n".join(str(p) for p in sources) + "\n")
+    out = tmp_path / "out"
+    manifest = tmp_path / "m.json"
+    rc = main(
+        [
+            "cache",
+            "stage",
+            f"@{listing}",
+            "--to",
+            str(out),
+            "-j",
+            "2",
+            "--manifest",
+            str(manifest),
+        ]
+    )
+    assert rc == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert [line.split("\t")[0] for line in lines] == [str(p) for p in sources]
+    assert all(Path(line.split("\t")[1]).parent == out for line in lines)
+    assert len(json.loads(manifest.read_text())["entries"]) == 2
