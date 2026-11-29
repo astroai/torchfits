@@ -667,6 +667,11 @@ instead of crashing the process; `tests/test_cfitsio_backports.py` holds the
 crafted inputs. The vendor stamp covers the patches, so a tree vendored
 before one was added is re-vendored (git checkout) or refused by the build.
 
+One more is about writes: `flush-write-error` makes `ffflsh()` report a
+failed system flush. The disk driver writes through `fwrite()`, so a full disk
+or a file-size limit usually surfaces only at the flush, whose result was
+ignored: closing the file reported success with its last blocks never written.
+
 Six more make CFITSIO safe to call from several threads at once, which the
 tile-parallel paths and multi-threaded data loaders do (none is upstream yet;
 each patch header says so):
