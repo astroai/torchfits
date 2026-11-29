@@ -377,7 +377,8 @@ access; `FitsCutoutDataset` prefers HTTP Range cutouts instead. Short forms
 `vos://cadc.nrc.ca~vault/<user>/...` via the optional `vos` client.
 
 Reads of an HTTP(S) URL are partial (`_io_engine/remote_partial.py`): the
-planner walks every header by Range requests, works out the bytes the read
+planner walks the headers by Range requests (as far as the HDU read, or all
+of them for a count or a name), works out the bytes the read
 needs (an HDU's data unit, a window's image rows, the tiles a window of a
 tile-compressed image intersects and their heap spans, a table's row window
 narrowed to the projected columns plus their heap cells), and fetches them

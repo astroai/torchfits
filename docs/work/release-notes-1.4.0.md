@@ -125,7 +125,7 @@ without loading them, and compress images with fpack's controls.
 
 - **Partial remote reads.** Reading an `http(s)://` URL fetches only the
   bytes the call needs, by concurrent HTTP Range requests over keep-alive
-  connections: every header, then one HDU's data, the rows a cutout covers
+  connections: the headers up to the HDU read, then that HDU's data, the rows a cutout covers
   (any BITPIX, scaled, unsigned, cubes), only the tiles a cutout of a
   tile-compressed image intersects, or a table's row window of the
   projected and `where=` columns plus their variable-length heap cells.

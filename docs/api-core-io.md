@@ -126,7 +126,8 @@ columns = torchfits.read("catalog.fits", hdu=1)
 the other header readers below, and the [table readers](api-tables.md)
 fetch only the bytes the call needs, with HTTP Range requests:
 
-- every HDU header (one request covers a run of small HDUs);
+- the HDU headers up to the one read (every header for an HDU count or an
+  `EXTNAME` lookup; one request covers a run of small HDUs);
 - for an image read, that HDU's data unit only -- not the other HDUs;
 - for a cutout, only the image rows the window covers (only the row
   segments when rows are wide), in every plane of a cube; for a
