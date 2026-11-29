@@ -109,6 +109,10 @@ NB_MODULE(_core, m) {
     m.def("tile_parallel_stats", []() {
         return std::make_pair(d::tile_parallel_reads(), d::tile_parallel_writes());
     });
+    // Peak bytes of encoded tiles waiting to be stored during the last
+    // parallel write (bounded by the in-flight window; tests).
+    m.def("tile_parallel_last_write_pending_peak",
+          []() { return d::tile_parallel_last_write_pending_peak(); });
 
     nb::class_<c::FitsReader>(m, "Metadata",
         "Read-only FITS handle for metadata queries. Holds no tensor state.\n\n"

@@ -192,3 +192,43 @@ def test_vla_rows_to_device_splits_flat_values():
     rows = vla_rows_to_device(values, np.array([3, 5, 5, 9]), "cpu")
     assert [r.tolist() for r in rows] == [[0, 1], [], [2, 3, 4, 5]]
     assert vla_rows_to_device(values, np.array([0]), "cpu") == []
+
+
+@pytest.mark.parametrize("field", ["repeat", "offset"])
+def test_p_descriptor_fields_are_unsigned(tmp_path, field):
+    """'P' fields are unsigned 32-bit (CFITSIO ffgdessll/ffpdes): a field
+    with the top bit set is a count or heap offset past 2 GiB, which here
+    lies outside the tiny heap. Read as signed it was reported as negative.
+    (The real >2 GiB heap is read in test_scale_large.py.)"""
+    top = -(2**31) + 64  # packs as 0x80000040 under ">ii"
+    cell = (top, 0) if field == "repeat" else (1, top)
+    path = str(tmp_path / f"p_unsigned_{field}.fits")
+    _write(path, "J", [cell, (1, 0)], np.array([5], ">i4").tobytes())
+    for read in (
+        lambda: T.read_torch(path, hdu=1),
+        lambda: T.read(path, hdu=1),
+        lambda: T.read_torch(path, hdu=1, start_row=1, num_rows=1),
+    ):
+        with pytest.raises(RuntimeError, match="exceeds HDU extent") as info:
+            read()
+        assert "negative" not in str(info.value)
+
+
+def test_descriptors_sharing_the_heap_cannot_force_a_huge_allocation(tmp_path):
+    """Every row may lie inside the heap and still name the same cells: 20k
+    descriptors of one 64 KiB cell would decode to 1.3 GB from a 220 KB file.
+    The decoded size of the rows read is capped by the heap present (or 256
+    MiB, for legitimately shared cells in a small heap)."""
+    cell = np.arange(16384, dtype=">i4")
+    path = str(tmp_path / "shared_heap.fits")
+    _write(path, "J", [(cell.size, 0)] * 20_000, cell.tobytes())
+    for read in (
+        lambda: T.read_torch(path, hdu=1),
+        lambda: T.read(path, hdu=1),
+        lambda: T.read_torch(path, hdu=1, start_row=100, num_rows=19_000),
+    ):
+        with pytest.raises(RuntimeError, match="Invalid VLA geometry.*decode to"):
+            read()
+    # A window that fits under the cap still reads.
+    rows = T.read_torch(path, hdu=1, start_row=1, num_rows=3)["V"]
+    assert [r.tolist() for r in rows] == [cell.tolist()] * 3

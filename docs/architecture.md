@@ -605,7 +605,15 @@ Variable-length columns get 64-bit `Q` descriptors when the heap passes
 front; the row writers (stream batches, appends) widen an existing `P` table
 before the write that would overflow it, the way `fits_insert_col` makes
 room (`ffiblk` + `ffshft` of the heap, rows rewritten back to front with
-16-byte descriptors, `TFORMn` / `NAXIS1` updated, header re-parsed).
+16-byte descriptors, `TFORMn` / `NAXIS1` updated, header re-parsed). That
+rewrite is not crash-safe, so it only runs on a file nothing else depends on
+yet: the stream writer's temp file, or, for `append_rows` / `insert_rows` /
+`update_rows`, a temp copy. The native mutators return `False` without
+touching the file when the payload needs widening (`widen_in_place=False`);
+`_table/mutation.py` (`_commit_rows`) then copies the file, repeats the call
+on the copy with widening allowed and publishes it with
+`_atomic_replace_target`. `TORCHFITS_TEST_VLA_WIDEN_AT=<bytes>` lowers the
+2^31 - 1 threshold, a test hook that makes small tables take this path.
 
 ### Header I/O
 
@@ -706,7 +714,12 @@ instead of crashing the process; `tests/test_cfitsio_backports.py` holds the
 crafted inputs. The vendor stamp covers the patches, so a tree vendored
 before one was added is re-vendored (git checkout) or refused by the build.
 
-Six more make CFITSIO safe to call from several threads at once, which the
+One more is about writes: `flush-write-error` makes `ffflsh()` report a
+failed system flush. The disk driver writes through `fwrite()`, so a full disk
+or a file-size limit usually surfaces only at the flush, whose result was
+ignored: closing the file reported success with its last blocks never written.
+
+Seven more make CFITSIO safe to call from several threads at once, which the
 tile-parallel paths and multi-threaded data loaders do (none is upstream yet;
 each patch header says so):
 
@@ -723,6 +736,9 @@ each patch header says so):
   global, a data race on every locked call;
 - `file-close-lock`: the disk driver released a handle-table slot outside the
   lock that concurrent opens scan the table under;
+- `mem-close-lock`: the same for the memory driver (memory, `mem://` and
+  gzip files), whose gzip-writing close also read the slot's file pointer
+  after releasing the slot;
 - `thread-safe-lazy-init`: the "initialised" flag, the stream driver number
   and the decimal-point cache, computed on first use and read without the
   lock, are published with release/acquire atomics.
@@ -792,6 +808,7 @@ during benchmarking.
 |---|---|---|
 | `TORCHFITS_DEBUG_SCALE` | `0` | Log which BSCALE/BZERO branch an image read took, at `DEBUG` level on the `torchfits.io` logger |
 | `TORCHFITS_COLD_NOMMAP` | `0` | Force non-mmap image reads |
+| `TORCHFITS_TEST_VLA_WIDEN_AT` | unset (2^31 - 1) | Test hook: a heap size in bytes below the `P` descriptor limit at which the row writers already widen `P` columns to `Q`, so small tables exercise the widening path |
 | `TORCHFITS_EXAMPLE_FAST` | unset | `examples/` runner + sample-data helper: skip network downloads and fail fast, and bound the `example_megacam_cr_denoise.py` training run. `examples/test_examples.py` sets it for every example under CI and unconditionally for the denoise example; that runner also refuses to start under `PYTHONOPTIMIZE` |
 
 ### Build / docs / bench-only

@@ -28,6 +28,8 @@
 
 #include <fitsio.h>
 
+#include "core/fits_core.h"
+
 #include "core/core_export.h"
 
 namespace torchfits {
@@ -47,6 +49,13 @@ using SiblingOpener = std::function<fitsfile*(fitsfile* primary)>;
 // that changed.
 TORCHFITS_CORE_API fitsfile* open_sibling_handle(fitsfile* primary);
 
+// The same, but the sibling must read `opened`: the version the caller's
+// handle opened (FITSFile::open_version), not the version its descriptor
+// shows now. Both descriptors fstat the same inode, so a file rewritten in
+// place after the caller opened it passed the plain check, and the sibling
+// decoded the new bytes with offsets copied from the old version's headers.
+TORCHFITS_CORE_API fitsfile* open_sibling_handle(fitsfile* primary, const FileVersion& opened);
+
 // fits_read_subset(fptr, datatype, fpixel, lpixel, inc = 1, nulval, out,
 // anynul, status) with tile bands decoded concurrently when worthwhile.
 // `naxis` is the length of fpixel / lpixel.
@@ -59,7 +68,8 @@ TORCHFITS_CORE_API int read_image_subset(fitsfile* fptr, int datatype, int naxis
 // 1-3 D compressed image (a full read always is).
 TORCHFITS_CORE_API int read_image_pixels(fitsfile* fptr, int datatype, LONGLONG first,
                                          LONGLONG nelements, void* nulval, void* out,
-                                         int* anynul, int* status);
+                                         int* anynul, int* status,
+                                         const SiblingOpener& opener = {});
 
 // fits_write_img (nulval == nullptr) or fits_write_imgnull, with the tiles of
 // a whole-image write to a freshly created compressed HDU encoded
@@ -78,6 +88,9 @@ TORCHFITS_CORE_API int64_t tile_parallel_min_pixels();
 // Requests that took the parallel path so far (reads, writes).
 TORCHFITS_CORE_API uint64_t tile_parallel_reads();
 TORCHFITS_CORE_API uint64_t tile_parallel_writes();
+// The most encoded-but-not-yet-stored tile bytes the last parallel write held
+// at once (tiles are stored in order, so faster encoders' tiles wait).
+TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();
 
 }  // namespace detail
 }  // namespace torchfits

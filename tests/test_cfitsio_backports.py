@@ -504,3 +504,41 @@ def test_outfile_copy_request_is_not_consumed_by_another_thread(
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert proc.stdout.startswith("bad 0 "), proc.stdout
+
+
+# --------------------------------------------------------------------------
+# cfitsio-4.7.0-flush-write-error.patch: a write that fails at the stdio
+# flush (here EFBIG from RLIMIT_FSIZE) used to be dropped by ffflsh(), so
+# closing the file reported success with its last block never written.
+
+_FLUSH_FAILURE = """
+import os, resource, signal, sys
+import numpy as np
+import torchfits.table as T
+
+path = sys.argv[1]
+limit = os.path.getsize(path) + 100
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+try:
+    T.append_rows(path, {"ID": np.arange(1)})  # one block, below stdio's buffer
+except RuntimeError as exc:
+    print("raised:", exc)
+    sys.exit(0)
+print("append reported success")
+sys.exit(3)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_FSIZE")
+def test_write_error_at_flush_is_reported(tmp_path: Path) -> None:
+    path = tmp_path / "full.fits"
+    torchfits.table.write(str(path), {"ID": np.arange(360, dtype=np.int64)})
+    result = subprocess.run(
+        [sys.executable, "-c", _FLUSH_FAILURE, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Failed to close" in result.stdout

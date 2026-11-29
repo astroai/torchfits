@@ -818,6 +818,52 @@ def _torch_dtype(name: str) -> "torch.dtype":
     return dtype
 
 
+_MAX_BLOCKS_NDIM = 64
+
+
+def _entry_geometry(
+    path: Path | str, entry: dict[str, Any], file_size: int
+) -> tuple["torch.dtype", tuple[int, ...], int, int]:
+    """``(dtype, shape, offset, nbytes)`` of a stored array, cross-checked.
+
+    The index is data read from disk: its CRC catches torn writes, not a
+    crafted or inconsistent entry. Before anything is allocated or mapped
+    from it, the shape must be a short list of non-negative ints whose
+    element count times the dtype's item size is ``nbytes``, and
+    ``[offset, offset + nbytes)`` must lie inside the file past its header
+    page. :class:`IntegrityError` otherwise (callers drop the entry).
+    """
+
+    def bad(why: str) -> IntegrityError:
+        return IntegrityError(
+            errno.EIO, f"{path}: blocks entry for HDU {entry.get('index')}: {why}"
+        )
+
+    try:
+        dtype = _torch_dtype(str(entry["dtype"]))
+    except (KeyError, ValueError) as exc:
+        raise bad("unknown dtype") from exc
+    shape = entry.get("shape")
+    offset = entry.get("offset")
+    nbytes = entry.get("nbytes")
+    if (
+        not isinstance(shape, list)
+        or len(shape) > _MAX_BLOCKS_NDIM
+        or not all(type(n) is int and n >= 0 for n in shape)
+    ):
+        raise bad(f"invalid shape {shape!r}")
+    if type(offset) is not int or type(nbytes) is not int or nbytes < 0:
+        raise bad(f"invalid offset/nbytes {offset!r}/{nbytes!r}")
+    count = 1
+    for n in shape:
+        count *= n
+    if count * dtype.itemsize != nbytes:
+        raise bad(f"{nbytes} bytes do not hold a {dtype} array of shape {shape}")
+    if nbytes and (offset < PAGE or offset + nbytes > file_size):
+        raise bad(f"bytes [{offset}, {offset + nbytes}) lie outside the file")
+    return dtype, tuple(shape), offset, nbytes
+
+
 def read_blocks(
     path: Path | str,
     hdu: Any,
@@ -847,12 +893,9 @@ def read_blocks(
             _verify_once(index.path, index)
         elif verify:
             verify_blocks(index.path, index)
-        dtype = _torch_dtype(entry["dtype"])
-        shape = tuple(entry["shape"])
-        nbytes = int(entry["nbytes"])
+        dtype, shape, offset, nbytes = _entry_geometry(path, entry, index.stamp[0])
         if nbytes == 0:
             return torch.empty(shape, dtype=dtype)
-        offset = int(entry["offset"])
         if pin_memory:
             out = torch.empty(shape, dtype=dtype, pin_memory=True)
             _pread_into(fd, out, offset, nbytes)
@@ -886,16 +929,13 @@ def read_blocks_into(path: Path, hdu: Any, out: "torch.Tensor") -> bool:
     if entry is None:
         return False
     _verify_once(path, index)
-    if (
-        tuple(out.shape) != tuple(entry["shape"])
-        or str(out.dtype).removeprefix("torch.") != entry["dtype"]
-        or not out.is_contiguous()
-    ):
+    dtype, shape, offset, nbytes = _entry_geometry(path, entry, index.stamp[0])
+    if tuple(out.shape) != shape or out.dtype != dtype or not out.is_contiguous():
         raise ValueError("read_blocks_into: out does not match the stored array")
-    if int(entry["nbytes"]):
+    if nbytes:
         fd = os.open(path, os.O_RDONLY)
         try:
-            _pread_into(fd, out, int(entry["offset"]), int(entry["nbytes"]))
+            _pread_into(fd, out, offset, nbytes)
         finally:
             os.close(fd)
     return True

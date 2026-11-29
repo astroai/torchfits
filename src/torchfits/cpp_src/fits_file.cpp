@@ -420,6 +420,16 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
 
 namespace {
 
+// Parallel tile reads open sibling handles on the file; they must read the
+// version this handle opened, not whatever its descriptor shows now (an
+// in-place rewrite keeps the inode). Write handles and handles without a
+// recorded version keep the default opener.
+detail::SiblingOpener sibling_opener_for(const FITSFile& file) {
+    detail::FileVersion opened;
+    if (!file.open_version(&opened)) return {};
+    return [opened](fitsfile* primary) { return detail::open_sibling_handle(primary, opened); };
+}
+
 std::string normalize_hdu_name_key(const std::string& s) {
     size_t i = 0;
     size_t j = s.size();
@@ -601,11 +611,13 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
         }
         guard.active = true;
     }
+    const detail::SiblingOpener siblings = sibling_opener_for(*this);
     detail::read_float_image_pixels(
         fptr_, bitpix, datatype, tensor.data_ptr(), nelements,
         [&](void* nulval, void* out, int* st) {
             int anynul = 0;
-            detail::read_image_pixels(fptr_, datatype, 1, nelements, nulval, out, &anynul, st);
+            detail::read_image_pixels(fptr_, datatype, 1, nelements, nulval, out, &anynul, st,
+                                      siblings);
         },
         &status);
     if (status != 0) {
@@ -901,12 +913,13 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     for (int i = 2; i < naxis; ++i) {
         lpixel[i] = naxes[i];
     }
+    const detail::SiblingOpener siblings = sibling_opener_for(*this);
     detail::read_float_image_pixels(
         fptr_, bitpix, datatype, tensor.data_ptr(), tensor.numel(),
         [&](void* nulval, void* out, int* st) {
             int anynul = 0;
             detail::read_image_subset(fptr_, datatype, naxis, fpixel.data(), lpixel.data(),
-                                      nulval, out, &anynul, st);
+                                      nulval, out, &anynul, st, siblings);
         },
         &status);
     if (status != 0) {
@@ -1789,12 +1802,13 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
     }
     int status = 0;
     fitsfile* fptr = file_.get_fptr();
+    const detail::SiblingOpener siblings = sibling_opener_for(file_);
     detail::read_float_image_pixels(
         fptr, bitpix_, datatype_, tensor.data_ptr(), tensor.numel(),
         [&](void* nulval, void* out, int* st) {
             int anynul = 0;
             detail::read_image_subset(fptr, datatype_, naxis_, fpixel.data(), lpixel.data(),
-                                      nulval, out, &anynul, st);
+                                      nulval, out, &anynul, st, siblings);
         },
         &status);
     if (status != 0) {

@@ -262,7 +262,8 @@ without loading them, and compress images with fpack's controls.
   variable-length column to 64-bit `Q` heap descriptors when its heap passes
   2^31 - 1 bytes: `table.write`, the streaming `table.writer()`,
   `append_rows` / `insert_rows` / `update_rows` (which widen an existing `P`
-  table in place) and `insert_column` / `replace_column`. 1.3 stopped with a
+  table on a temp copy published atomically, so a crash mid-widening keeps
+  the original) and `insert_column` / `replace_column`. 1.3 stopped with a
   CFITSIO overflow error. A `schema=` `1QJ` format asks for `Q` up front.
 
 - **Faster variable-length columns.** The heap is read in a few large reads
@@ -349,6 +350,13 @@ Runnable examples for each feature:
   integer column with nulls in its first batch gets an automatic `TNULL`
   (was `ValueError` without `schema=`), and `quantize=` is accepted (was
   `ValueError`).
+- A write that fails when CFITSIO flushes its buffers (full disk, file-size
+  limit) now raises; 1.3 reported success with the file's last blocks never
+  written (vendored CFITSIO patch `flush-write-error`).
+- Variable-length reads: `P` descriptors are read unsigned, as CFITSIO
+  writes them, so a `P` heap between 2 and 4 GiB reads; descriptors that
+  share heap cells may decode to at most the heap's size (or 256 MiB), past
+  which the read raises "Invalid VLA geometry" instead of allocating.
 - Quantized float compression keeps NaN pixels (1.3 wrote garbage values).
 - `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged
   batch, naming the field and suggesting `pad=True`; it now collates

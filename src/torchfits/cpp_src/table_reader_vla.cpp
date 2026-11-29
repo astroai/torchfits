@@ -198,6 +198,25 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
                 std::to_string(row) + ": heap range exceeds HDU extent");
         }
     }
+    // Each row lies inside the heap, but rows may share or overlap cells,
+    // so the decoded size is bounded per row, not in sum: a small file whose
+    // many descriptors all name the whole heap would make the allocation
+    // below (and its fill) arbitrarily large. The rows asked for may decode
+    // to at most the heap present in the HDU, or kSharedDecodeFloor bytes
+    // when that is larger (legitimately shared cells in a small heap).
+    {
+        constexpr uint64_t kSharedDecodeFloor = 256ULL << 20;
+        const uint64_t heap_present = static_cast<uint64_t>(data_extent - heap_base);
+        const uint64_t decoded = static_cast<uint64_t>(total_size) * elem_bytes;
+        if (decoded > std::max(heap_present, kSharedDecodeFloor)) {
+            throw std::runtime_error(
+                "Invalid VLA geometry for column " + col.name + " rows " +
+                std::to_string(start_row) + "-" + std::to_string(start_row + num_rows - 1) +
+                ": descriptors decode to " + std::to_string(decoded) +
+                " bytes, more than the " + std::to_string(heap_present) +
+                "-byte heap they point into (shared or overlapping cells)");
+        }
+    }
 
     native::Tensor values = native::empty(
         {total}, native::TensorOptions().dtype(col.torch_type)
@@ -251,10 +270,12 @@ bool TableReader::read_vla_descriptors(const ColumnInfo& col, long start_row, lo
         for (long r = 0; r < n; ++r, cell += row_bytes) {
             const size_t k = static_cast<size_t>(done + r);
             if (width == 8) {
-                // 'P': signed 32-bit fields, as CFITSIO reads them.
-                repeats[k] = static_cast<int32_t>(
+                // 'P': unsigned 32-bit fields, as CFITSIO reads them
+                // (ffgdessll) and writes them (ffpdes stores heap offsets up
+                // to UINT_MAX): a heap may lie between 2 and 4 GiB.
+                repeats[k] = static_cast<LONGLONG>(
                     internal::bswap_32(internal::load_unaligned<uint32_t>(cell)));
-                heap_offsets[k] = static_cast<int32_t>(
+                heap_offsets[k] = static_cast<LONGLONG>(
                     internal::bswap_32(internal::load_unaligned<uint32_t>(cell + 4)));
             } else {
                 repeats[k] = static_cast<LONGLONG>(

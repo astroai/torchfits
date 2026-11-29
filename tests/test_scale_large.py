@@ -307,8 +307,9 @@ def test_vla_heap_past_2_gib_writes_q_descriptors(tmp_path):
 
 
 def test_vla_stream_and_append_widen_p_descriptors_past_2_gib(tmp_path):
-    if _free_bytes(tmp_path) < 4 * 2**30:
-        pytest.skip("needs ~4 GB free disk")
+    # The append widens a temp copy of the 2 GB table: ~4.3 GB at its peak.
+    if _free_bytes(tmp_path) < 5 * 2**30:
+        pytest.skip("needs ~5 GB free disk")
     base = np.arange(_HEAP_ROW, dtype=np.int32)
 
     # Stream: the first batches lay the table out with 'P' descriptors; the
@@ -330,7 +331,9 @@ def test_vla_stream_and_append_widen_p_descriptors_past_2_gib(tmp_path):
     T.write(path, {"ID": np.arange(15, dtype=np.int32), "V": head}, overwrite=True)
     assert _tform(path, 2).startswith("PJ")
     tail = _heap_rows(2, base, 500)
+    inode = os.stat(path).st_ino
     T.append_rows(path, {"ID": np.array([15, 16], dtype=np.int32), "V": tail}, hdu=1)
+    assert os.stat(path).st_ino != inode  # widened on a copy, published atomically
     assert _tform(path, 2).startswith("QJ")
     _check_heap_tail(path, head + tail)
     torchfits.write_checksums(path, 1)
@@ -409,3 +412,35 @@ def test_ten_thousand_files_keep_descriptors_bounded(tmp_path):
     assert fits_fds() <= 32  # TORCHFITS_MAX_CACHED_FDS default
     torchfits.clear_all_caches()
     assert fits_fds() == 0
+
+
+def test_p_descriptor_heap_between_2_and_4_gib(tmp_path):
+    """CFITSIO writes 'P' heap offsets up to UINT_MAX (ffpdes) and reads them
+    unsigned (ffgdessll): a row at heap offset 2^31 + 64 decodes (sparse)."""
+    offset = 2**31 + 64
+    values = np.array([1, 2, 3, 4], dtype=">i4")
+    pcount = offset + values.nbytes
+    header, nbytes = _bintable(8, 1, [("A", "1PJ(4)")])
+    header = header.replace(
+        _card("PCOUNT", 0).encode("ascii"), _card("PCOUNT", pcount).encode("ascii")
+    )
+    path = tmp_path / "p_heap_2g.fits"
+    _build_sparse(
+        path,
+        [
+            (*_image(8, (), True), None),
+            (
+                header,
+                nbytes + pcount,
+                {
+                    0: np.array([4, offset], ">u4").tobytes(),
+                    8 + offset: values.tobytes(),
+                },
+            ),
+        ],
+    )
+    expected = [[1, 2, 3, 4]]
+    for mmap in (False, True):
+        got = T.read_torch(str(path), hdu=1, mmap=mmap)["A"]
+        assert [row.tolist() for row in got] == expected
+    assert T.read(str(path), hdu=1).column("A").to_pylist() == expected
