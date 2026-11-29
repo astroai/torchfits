@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _PRELUDE = """
-import os, resource, signal, sys
+import atexit, os, resource, signal, sys
 import numpy as np
 import torchfits
 
@@ -37,6 +37,13 @@ path = sys.argv[1]
 limit = int(sys.argv[2])
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 resource.setrlimit(resource.RLIMIT_FSIZE, (limit, resource.RLIM_INFINITY))
+# Lift the limit again before exit: a coverage build dumps its .gcda
+# files then, and a file cut short at the limit corrupts them.
+atexit.register(
+    resource.setrlimit,
+    resource.RLIMIT_FSIZE,
+    (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+)
 try:
 {body}
 except Exception as exc:  # noqa: BLE001

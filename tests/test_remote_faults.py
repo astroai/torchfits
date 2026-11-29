@@ -265,9 +265,16 @@ def test_cache_disk_full_raises_cache_full_and_leaves_nothing(server, cache):
     base, _log = server
     url = f"{base}/big.fits?k=9&size=400000"
     code = """
-    import resource, signal
+    import atexit, resource, signal
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, 100_000))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, resource.RLIM_INFINITY))
+    # Lift the limit again before exit: a coverage build dumps its .gcda
+    # files then, and a file cut short at the limit corrupts them.
+    atexit.register(
+        resource.setrlimit,
+        resource.RLIMIT_FSIZE,
+        (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+    )
     from torchfits.cache import CacheFullError
     try:
         remote.resolve_local_path({url!r})

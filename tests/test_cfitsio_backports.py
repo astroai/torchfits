@@ -576,14 +576,21 @@ def test_outfile_copy_request_is_not_consumed_by_another_thread(
 # closing the file reported success with its last block never written.
 
 _FLUSH_FAILURE = """
-import os, resource, signal, sys
+import atexit, os, resource, signal, sys
 import numpy as np
 import torchfits.table as T
 
 path = sys.argv[1]
 limit = os.path.getsize(path) + 100
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, resource.RLIM_INFINITY))
+# Lift the limit again before exit: a coverage build dumps its .gcda
+# files then, and a file cut short at the limit corrupts them.
+atexit.register(
+    resource.setrlimit,
+    resource.RLIMIT_FSIZE,
+    (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+)
 try:
     T.append_rows(path, {"ID": np.arange(1)})  # one block, below stdio's buffer
 except RuntimeError as exc:
