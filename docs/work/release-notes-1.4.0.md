@@ -323,8 +323,9 @@ without loading them, and compress images with fpack's controls.
   common fpack/funpack, imcopy, fitscopy, fitsverify, ftools, astropy
   script and STILTS task to its torchfits command. New:
   `torchfits convert --row-slice START:STOP` (fitscopy `[#row ...]`, STILTS
-  `head`/`rowrange`) and several input tables appended into one output
-  (`ftmerge`, STILTS `tcat`).
+  `head`/`rowrange`), several input tables appended into one output
+  (`ftmerge`, STILTS `tcat`), and `torchfits diff --ignore-keyword`,
+  `--ignore-comment`, `--rtol` / `--atol` (fitsdiff `-k`, `-c`, `-r`, `-a`).
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,

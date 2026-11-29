@@ -205,7 +205,20 @@ identical, `1` if anything differs; each difference is listed on stderr.
 ```bash
 # Compare two files
 torchfits diff image_v1.fits image_v2.fits
+
+# fitsdiff -k DATE,ORIGIN -c '*' -r 1e-6: skip keywords, comments, and
+# tolerate small floating-point differences
+torchfits diff a.fits b.fits --ignore-keyword DATE,ORIGIN --ignore-comment '*' --rtol 1e-6
 ```
+
+| Flag | Purpose |
+|---|---|
+| `--ignore-keyword KEY` | Leave these header keywords out of the comparison (comma list, `fnmatch` wildcards, case-insensitive; repeatable). Like `fitsdiff -k` |
+| `--ignore-comment KEY` | Do not compare the comments of these keywords' cards (`'*'` for every card). Like `fitsdiff -c` |
+| `--rtol R` / `--atol A` | Floating-point header values, pixels and table cells are equal when `abs(a - b) <= A + R * abs(b)` (numpy `isclose`; NaN equals NaN). Default `0`: exact. Integer values are always compared exactly. A negative or non-finite tolerance is a usage error (exit `2`) |
+
+Ignored keywords are removed before the cards are compared position by
+position, so a keyword present in only one file does not shift the rest.
 
 ---
 
