@@ -19,6 +19,7 @@ import os
 import random
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -470,6 +471,111 @@ def check_cache_dir(path: str | os.PathLike[str]) -> None:
             RuntimeWarning,
             stacklevel=3,
         )
+
+
+# --------------------------------------------------------------------------
+# Cross-process cache locks: bounded waits, and no lock outliving its owner
+# through a forked child.
+
+_LOCK_POLL_MAX = 0.05
+_held_flocks: set[int] = set()
+_held_flocks_guard = threading.Lock()
+
+
+def lock_timeout() -> float:
+    """Seconds to wait for a cache lock (``TORCHFITS_LOCK_TIMEOUT``, 3600;
+    ``0`` waits forever)."""
+    raw = os.environ.get("TORCHFITS_LOCK_TIMEOUT", "").strip()
+    if not raw:
+        return 3600.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 3600.0
+    return value if value == value and value >= 0 else 3600.0
+
+
+def flock_exclusive(fcntl_mod: Any, fd: int, path: str | os.PathLike[str]) -> bool:
+    """Take an exclusive ``flock`` on *fd* (the lock file *path*).
+
+    Returns ``False`` when the filesystem does not support ``flock`` (see
+    :func:`flock_unsupported`; the caller degrades). Waits at most
+    :func:`lock_timeout` seconds, then raises :class:`TimeoutError` naming
+    the lock file: a holder that never lets go (a hung process, or the
+    forked child of a killed one on a system where the lock was inherited)
+    surfaces as an error instead of a silent hang.
+    """
+    where = os.path.dirname(os.fspath(path)) or "."
+    deadline: float | None = None
+    delay = 0.001
+    while True:
+        try:
+            fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+        except OSError as exc:
+            if flock_unsupported(exc, where):
+                return False
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise
+        else:
+            with _held_flocks_guard:
+                _held_flocks.add(fd)
+            return True
+        timeout = lock_timeout()
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + timeout
+        elif timeout > 0 and now >= deadline:
+            raise TimeoutError(
+                errno.ETIMEDOUT,
+                f"torchfits cache lock {os.fspath(path)} has been held by another "
+                f"process for more than {timeout:g}s; if no torchfits process "
+                "is using this cache any more, a stale holder (for example a "
+                "hung DataLoader worker) still has it open. Stop it, or raise "
+                "TORCHFITS_LOCK_TIMEOUT",
+            )
+        time.sleep(delay)
+        delay = min(delay * 2, _LOCK_POLL_MAX)
+
+
+def flock_noted(fd: int) -> None:
+    """Record *fd* as a held lock taken without :func:`flock_exclusive`."""
+    with _held_flocks_guard:
+        _held_flocks.add(fd)
+
+
+def flock_released(fd: int) -> None:
+    """Forget *fd* as a held lock (call before unlocking/closing it)."""
+    with _held_flocks_guard:
+        _held_flocks.discard(fd)
+
+
+def _drop_inherited_flocks() -> None:
+    # A forked child shares the parent's lock file descriptions: if it kept
+    # them, a parent killed mid-fetch would leave the lock held for as long
+    # as the child lives. Point the child's copies at /dev/null instead (the
+    # descriptor numbers stay valid for whoever closes them later).
+    global _held_flocks_guard
+    _held_flocks_guard = threading.Lock()
+    fds = list(_held_flocks)
+    _held_flocks.clear()
+    if not fds:
+        return
+    try:
+        null = os.open(os.devnull, os.O_RDWR)
+    except OSError:
+        return
+    try:
+        for fd in fds:
+            try:
+                os.dup2(null, fd)
+            except OSError:
+                pass
+    finally:
+        os.close(null)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_inherited_flocks)
 
 
 def durable() -> bool:

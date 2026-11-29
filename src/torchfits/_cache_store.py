@@ -419,6 +419,7 @@ class HeldLock:
     def release(self) -> None:
         fd, self._fd = self._fd, None
         if fd is not None and _fcntl is not None:
+            _base.flock_released(fd)
             try:
                 _fcntl.flock(fd, _fcntl.LOCK_UN)
             except OSError:
@@ -438,18 +439,17 @@ def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock
         if _lockless(entry):
             return HeldLock(lock, None)
         _ensure_dir(entry.parent, make_dir)
-        fd = os.open(lock_path(entry), _LOCK_FLAGS, 0o644)
+        path = lock_path(entry)
+        fd = os.open(path, _LOCK_FLAGS, 0o644)
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
-        except OSError as exc:
-            os.close(fd)
-            if _base.flock_unsupported(exc, entry.parent):
-                _lockless_dirs.add(str(entry.parent))
-                return HeldLock(lock, None)
-            raise
+            locked = _base.flock_exclusive(_fcntl, fd, path)
         except BaseException:
             os.close(fd)
             raise
+        if not locked:
+            os.close(fd)
+            _lockless_dirs.add(str(entry.parent))
+            return HeldLock(lock, None)
         return HeldLock(lock, fd)
     except BaseException:
         lock.release()
@@ -502,6 +502,7 @@ def _try_entry_lock(entry: Path) -> int | None:
             _lockless_dirs.add(str(entry.parent))
             return -1
         return None
+    _base.flock_noted(fd)
     return fd
 
 
@@ -509,6 +510,7 @@ def _release(fd: int | None) -> None:
     if fd is None or fd < 0:
         return
     try:
+        _base.flock_released(fd)
         if _fcntl is not None:
             _fcntl.flock(fd, _fcntl.LOCK_UN)
     finally:

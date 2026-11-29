@@ -560,3 +560,70 @@ def test_filesystems_without_flock_degrade_to_lock_free_fetches(
     entry.open(stream=True)  # this server answers open-ended ranges only
     assert entry.read(0, 9) == b"SIMPLE  ="
     entry.close_stream()
+
+
+def test_a_lock_held_too_long_is_a_clear_error(cache, monkeypatch):
+    """A holder that never lets go surfaces as TimeoutError naming the lock
+    file instead of a silent hang (review LOW)."""
+    entry = cache / ("1" * 32 + ".fits")
+    cache.mkdir(parents=True, exist_ok=True)
+    holder = _client(
+        f"""
+        import time
+        from pathlib import Path
+        held = store.acquire_entry_lock(Path({str(entry)!r}))
+        print("held", flush=True)
+        time.sleep(30)
+        """,
+        cache,
+    )
+    try:
+        assert holder.stdout.readline().strip() == b"held"
+        monkeypatch.setenv("TORCHFITS_LOCK_TIMEOUT", "0.3")
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="TORCHFITS_LOCK_TIMEOUT") as info:
+            store.acquire_entry_lock(entry)
+        assert str(store.lock_path(entry)) in str(info.value)
+        assert time.monotonic() - t0 < 5
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_does_not_keep_its_parents_cache_lock(cache):
+    """A DataLoader worker forked while a prefetch held an entry lock must
+    not hold that lock after the parent is gone (review LOW)."""
+    entry = cache / ("2" * 32 + ".fits")
+    cache.mkdir(parents=True, exist_ok=True)
+    parent = _client(
+        f"""
+        import os, sys, time
+        from pathlib import Path
+        held = store.acquire_entry_lock(Path({str(entry)!r}))
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # the "worker": outlives the parent
+            os.close(r)
+            os.write(w, b"x")
+            time.sleep(30)
+            os._exit(0)
+        os.close(w)
+        os.read(r, 1)
+        print(pid, flush=True)
+        time.sleep(30)
+        """,
+        cache,
+    )
+    child = int(parent.stdout.readline())
+    try:
+        parent.kill()  # kill -9 while "fetching"
+        parent.wait()
+        fd = store._try_entry_lock(entry)
+        assert fd is not None, "the forked child still holds the parent's lock"
+        store._release(fd)
+    finally:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass

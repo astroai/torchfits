@@ -58,7 +58,8 @@ from torchfits._sources.base import (
     O_CLOEXEC,
     O_NOFOLLOW,
     check_cache_dir,
-    flock_unsupported,
+    flock_exclusive,
+    flock_released,
 )
 
 from .range_fetch import RangeSource, RangeSourceChanged, SourceStat
@@ -304,18 +305,17 @@ def _flock(path: Path) -> Iterator[None]:
         yield
         return
     fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    locked = False
     try:
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
-        except OSError as exc:
-            # No flock on this filesystem: index updates are still atomic
-            # renames and data only ever goes from hole to fetched, so the
-            # worst case is ranges another process recorded being lost
-            # (fetched again later), never wrong bytes.
-            if not flock_unsupported(exc, path.parent):
-                raise
+        # False: no flock on this filesystem. Index updates are still atomic
+        # renames and data only ever goes from hole to fetched, so the worst
+        # case is ranges another process recorded being lost (fetched again
+        # later), never wrong bytes.
+        locked = flock_exclusive(_fcntl, fd, path)
         yield
     finally:
+        if locked:
+            flock_released(fd)
         os.close(fd)
 
 
