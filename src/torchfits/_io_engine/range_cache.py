@@ -1128,6 +1128,22 @@ def default_range_cache() -> RangeCache:
         return _default[1]
 
 
+def _reset_locks_in_child() -> None:
+    # A forked child (a DataLoader worker) inherits these locks in whatever
+    # state the parent's threads held them -- a held one would block it
+    # forever -- and the parent's cache object with its entries' locks: it
+    # starts over with fresh ones (pools and entries are per pid anyway).
+    global _stats_lock, _executor_lock, _default_lock, _default
+    _stats_lock = threading.Lock()
+    _executor_lock = threading.Lock()
+    _default_lock = threading.Lock()
+    _default = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_locks_in_child)
+
+
 def _invalidate_local_caches(path: str) -> None:
     """Drop torchfits' handle/metadata caches for a data file that grew."""
     try:

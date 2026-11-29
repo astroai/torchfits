@@ -192,6 +192,16 @@ _index_lock = threading.Lock()
 _index_memo: dict[tuple[str, str], _Walk] = {}
 
 
+def _reset_index_lock_in_child() -> None:
+    # A forked worker must not inherit the lock held by a parent thread.
+    global _index_lock
+    _index_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_index_lock_in_child)
+
+
 def open_entry(url: str, *, stream: bool = False) -> RangeEntry:
     """The range-cache entry of *url*, opened and version-checked.
 

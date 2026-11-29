@@ -495,3 +495,39 @@ def test_offline_mode_refuses_pooled_range_requests(server, tmp_path, monkeypatc
     again = _entry(RangeCache(tmp_path / "off", budget=1 << 30), f"{base}/o.bin")
     assert again.read(100_000, 100) == blob[100_000:100_100]
     assert len(range_server.read_log(log)) == before
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_never_inherits_a_held_range_cache_lock(tmp_path):
+    """Locks a parent thread held at fork time are fresh in the child
+    (review LOW)."""
+    import signal
+
+    from torchfits._io_engine import remote_partial
+
+    held = [
+        range_cache._stats_lock,
+        range_cache._executor_lock,
+        range_cache._default_lock,
+        remote_partial._index_lock,
+    ]
+    for lock in held:
+        lock.acquire()
+    try:
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - child
+            signal.alarm(10)
+            try:
+                range_cache.range_cache_stats()
+                range_cache._pool()
+                range_cache.default_range_cache()
+                with remote_partial._index_lock:
+                    pass
+            except BaseException:
+                os._exit(2)
+            os._exit(0)
+    finally:
+        for lock in held:
+            lock.release()
+    _pid, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
