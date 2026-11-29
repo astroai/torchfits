@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Docs
 - work: List the steps from 1.4.0rc1 to the final tag
+- Plan everything incremental for 1.4.0; 2.0 is direct-to-GPU only
 
 ## [1.4.0rc1] — 2026-11-29
 
