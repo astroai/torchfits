@@ -289,6 +289,40 @@ def test_ten_axis_image_reads_raise(tmp_path: Path) -> None:
 # Tables
 
 
+@pytest.mark.parametrize(
+    ("xtension", "naxis1", "naxis2"),
+    [("BINTABLE", 8, "-1J"), ("BINTABLE", "x", 4), ("TABLE", 8, "abc")],
+)
+def test_table_with_a_non_integer_naxis_raises(
+    tmp_path: Path, xtension: str, naxis1: object, naxis2: object
+) -> None:
+    """getkey-naxes-status: ffgttb returned `*status == BAD_NAXES` (0) for a
+    NAXIS1/NAXIS2 that is not an integer, so ffbinit/ffainit went on with
+    TFIELDS, PCOUNT and NAXIS2 never read and calloc'd column descriptors
+    for an uninitialised TFIELDS -- petabyte requests (AddressSanitizer
+    aborts on them in the sanitizer workflow) or gigabytes it then
+    initialised. Found by the fuzz lane under ASan."""
+    cards = [
+        _card("XTENSION", xtension),
+        _card("BITPIX", 8),
+        _card("NAXIS", 2),
+        _card("NAXIS1", naxis1),
+        _card("NAXIS2", naxis2),
+        _card("PCOUNT", 0),
+        _card("GCOUNT", 1),
+        _card("TFIELDS", 2),
+        _card("TFORM1", "J" if xtension == "BINTABLE" else "I4"),
+        _card("TFORM2", "J" if xtension == "BINTABLE" else "I4"),
+    ]
+    if xtension == "TABLE":
+        cards += [_card("TBCOL1", 1), _card("TBCOL2", 5)]
+    path = tmp_path / "naxes.fits"
+    path.write_bytes(_PRIMARY_NULL + _header(cards) + _pad(b"\0" * 64))
+    out = _run_child(_EXPECT_NUM_HDUS_ERROR, str(path))
+    assert out.startswith(("RAISED", "COUNTED")), out
+    _assert_read_raises(str(path), hdu=1)
+
+
 def test_ascii_table_with_too_many_fields_raises(tmp_path: Path) -> None:
     """getkey-tfields: ffgttb compared instead of assigning BAD_TFIELDS, so
     TFIELDS > 999 opened as a valid ASCII table."""
