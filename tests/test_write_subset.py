@@ -150,6 +150,18 @@ def test_out_of_range_and_bad_values_change_nothing(tmp_path):
     assert torchfits.read(str(path))[1, 1].item() == 3
 
 
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+def test_float_values_one_past_a_64bit_range_are_refused(tmp_path, dtype):
+    # float(2**63 - 1) == 2**63: the bound must not let 2**63 wrap to -2**63.
+    path = tmp_path / "i64.fits"
+    torchfits.write(path, torch.zeros(2, 2, dtype=dtype))
+    before = path.read_bytes()
+    big = 2.0**63 if dtype == torch.int64 else 2.0**64
+    with pytest.raises(ValueError, match="stored range"):
+        torchfits.write_subset(path, np.array([[big]]), (0, 0))
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize(
     "dtype", [torch.uint8, torch.int16, torch.float32, torch.float64]
 )

@@ -124,8 +124,10 @@ def _stored_values(
             )
         codes[nan] = blank
     valid = codes[~nan]
+    # ``hi + 1`` (a power of two) is exact in float64 where ``hi`` is not:
+    # 2**63 compares equal to float(2**63 - 1) and would wrap on the cast.
     if valid.size and (
-        not np.isfinite(valid).all() or valid.min() < lo or valid.max() > hi
+        not np.isfinite(valid).all() or valid.min() < lo or valid.max() >= hi + 1
     ):
         raise ValueError(
             "values do not fit this image's stored range after inverse scaling "
