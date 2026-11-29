@@ -313,6 +313,67 @@ process.
 
 ---
 
+## Defaults
+
+Every default below is chosen so that a call without options is correct
+first and fast second; the reason is given with each. The environment
+variables are listed with their effect under
+[Environment variables](architecture.md#environment-variables).
+
+### Reading
+
+| Setting | Default | Why |
+|---|---|---|
+| `mmap=` on image reads | `"auto"` | Memory-maps small files (under 1 MiB), tile-compressed images and `BITPIX` 8 / 64 / -64 images; reads larger `BITPIX` 16 / 32 / -32 images with a direct `pread` into the output tensor. Those need a byte swap anyway, and copying them once into fresh memory avoids faulting in a mapping that the swap would touch a second time. `True` / `False` force one path; `TORCHFITS_COLD_NOMMAP=1` forces the direct read. |
+| `mmap=` on table reads | `"auto"` (on) / `True` | Tables are read by column runs over the mapped file with a parallel byte swap; `mmap=False` reads the projection in parallel tiles instead (for filesystems where mapping is slow). |
+| `decode_errors=` | `"strict"` | A byte the encoding cannot decode raises `UnicodeDecodeError` naming the column. 1.3 dropped such bytes silently, which changes string values without telling anyone; `"replace"` / `"ignore"` opt into a lossy decode. |
+| `shape_cells=` | `False` | A `TDIMn` column reads as `(N, prod(cell))`, as in 1.3. **Decision: stays `False` through 1.x**; flipping it would change the shape of every N-D column existing code reads. Revisit for 2.0. |
+| `apply_fits_nulls=` | `True` | `TNULL` cells read as nulls (Arrow) or NaN (scaled columns), never as the sentinel value; `where=` follows SQL three-valued logic. **Decision: `NOT (...)` keeps three-valued logic** (a null row is never selected by a negated predicate, so `NOT (A == 1)` and `A != 1` agree), as documented under [How null rows are filtered](api-tables.md#row-filters-where). |
+| `cache_capacity=` (read cache) | `10` results | Repeated reads of the same small HDU are served from memory; entries are dropped when the file changes, and `0` turns the cache off. |
+| `TORCHFITS_MAX_CACHED_FDS` | `32` descriptors | Raw descriptors kept open across reads. Unbounded retention starved every other library in the process (measured: 90 reads at `RLIMIT_NOFILE=64` held all 64 descriptors). Up to 8 table readers per thread are cached on top. |
+| `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | 64 MiB | Header offsets of visited HDUs (8 bytes each), so reaching HDU *n* of a 10,000-HDU file does not walk *n* - 1 headers again (~0.04 ms per read after the first visit). |
+| `where=` window (`read_torch`) | ~64 MB of rows | Bounds peak memory of a filtered read to the matching rows plus one window (a 2.1 GB column peaks at 0.26 GB RSS). |
+
+### Threads
+
+| Setting | Default | Why |
+|---|---|---|
+| `TORCHFITS_NUM_THREADS` | hardware concurrency, capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores (a 4096 x 4096 RICE `int16` read takes 38 ms on 4 cores, 115 ms when tiles were decoded serially). One process-wide pool, so `DataLoader` workers and CLI `-J` share it instead of multiplying threads. |
+| CLI `-j` / `--jobs` | `0` = all cores | Intra-file threads for one file at a time. Output does not depend on it (byte-identical compressed files). |
+| CLI `-J` / `--file-jobs` | `0` = all cores when 2+ files, else 1 | Files are independent; each worker caps PyTorch to one intra-op thread so the two knobs do not oversubscribe. |
+
+### Datasets, loaders and remote files
+
+| Setting | Default | Why |
+|---|---|---|
+| `make_loader(prefetch_factor=)` | `2` | PyTorch's own default: two batches per worker in flight. |
+| `make_loader(prefetch_depth=)` | `1` | One batch copied to the device ahead of the one in use is enough to overlap the copy with a training step; more only holds more pinned memory. |
+| `FitsTableDataset(lazy=True)` `block_rows=` / `cache_blocks=` | `256` / `64` | 16,384 rows cached per process (per worker): ~9 MB on a 2M-row, 8-column table, with sequential access near eager speed (~80-95k vs ~100k rows/s). Uniformly random access misses on most rows whatever the block size (~22k rows/s), so the small block keeps each miss cheap; raise `block_rows` for windowed shuffles (see [lazy tables](api-data.md)). |
+| Remote dataset look-ahead | 16 files, 64 once files are small | Per-file latency dominates small files (staging 128 small files over a 20 ms link: 0.11-0.15 s); large files are bandwidth-bound and need fewer in flight. |
+| `TORCHFITS_HTTP_RANGE_WORKERS` | `8` | Concurrent ranged GETs per partial read: enough to fill a high-latency link without opening more keep-alive connections per host than servers usually allow. |
+| `TORCHFITS_RANGE_CACHE_BYTES` / `_TTL` | 256 MiB / 60 s | Partial-read bytes kept on disk, LRU-evicted; a cached file's version is trusted for a minute before one small request re-validates it. |
+| `TORCHFITS_CACHE_MAX_BYTES` | unset (no limit) | The managed cache never evicts unless a budget is set: a silent eviction mid-job would refetch a training set. |
+| `TORCHFITS_HTTP_TIMEOUT` / `TORCHFITS_FETCH_RETRIES` | 120 s / 3 | A stalled transfer fails instead of hanging a job; transient failures (dropped connection, 429, 5xx) retry with backoff and resume. |
+
+### Writing
+
+| Setting | Default | Why |
+|---|---|---|
+| `overwrite=` | `False` | An existing file is never replaced by accident. |
+| Atomic publish | always | Every write goes to a temp file renamed into place when complete, so a failure or Ctrl-C never leaves a partial file. |
+| `TORCHFITS_FSYNC` | unset | Atomic but not synced, as in 1.3: an `fsync` per write costs milliseconds; set it to `1` for durability against power loss. |
+| `checksum=` | `False` | `DATASUM` / `CHECKSUM` cost a pass over the data; opt in when the file is archived or shared. |
+
+### Platforms
+
+**Decision: Windows is not supported in 1.4.0** (no wheels, no CI lane, and
+the native code has not been audited for Windows' LLP64 integer model). It
+is out of scope for this release
+and will be revisited for 1.5 or later; astropy and fitsio remain the options
+on Windows.
+
+---
+
 ## Verification
 
 To verify that your installation matches your current Python and PyTorch runtime:
