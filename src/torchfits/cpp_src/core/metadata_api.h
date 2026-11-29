@@ -41,7 +41,7 @@ TORCHFITS_CORE_API std::string header_text(fitsfile* fptr);
 // Row-major (torch order) shape, i.e. NAXISn reversed.
 TORCHFITS_CORE_API std::vector<long> image_shape(fitsfile* fptr);
 TORCHFITS_CORE_API int image_bitpix(fitsfile* fptr);
-// "IMAGE" / "ASCII_TABLE" / "BINARY_TABLE" / "UNKNOWN".
+// "IMAGE" / "RANDOM_GROUPS" / "ASCII_TABLE" / "BINARY_TABLE" / "UNKNOWN".
 TORCHFITS_CORE_API std::string hdu_type_name(fitsfile* fptr);
 TORCHFITS_CORE_API long table_nrows(fitsfile* fptr);
 TORCHFITS_CORE_API std::vector<std::string> table_colnames(fitsfile* fptr);

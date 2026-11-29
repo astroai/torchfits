@@ -130,6 +130,9 @@ def find_first_hdu(path: str) -> Optional[int]:
                     first_shaped_empty_hdu = i
                 continue
 
+            if hdu_type == "RANDOM_GROUPS":
+                return i
+
             if hdu_type in {"ASCII_TABLE", "BINARY_TABLE"}:
                 try:
                     hdr = read_header_fast(file_handle, i, fast_header=True)
@@ -420,11 +423,24 @@ def read_shape(
     path = coerce_fits_path(path)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    return call_with_lookup(path, hdu_index, _core_api.read_shape, path, hdu_index)
+    try:
+        return call_with_lookup(path, hdu_index, _core_api.read_shape, path, hdu_index)
+    except RuntimeError as exc:
+        if hdu_index != 0 or "GROUPS=T" not in str(exc):
+            raise
+    # A random-groups primary: the shape of RandomGroups.data.
+    from .._hdu.groups import groups_geometry
+
+    geometry = groups_geometry(get_header(path, 0, autodetect_hdu=autodetect_hdu))
+    return geometry.bitpix, geometry.shape
 
 
 def read_hdu_type(path: str, hdu: Union[int, str, None] = 0) -> str:
-    """Return HDU type string (``IMAGE`` / ``BINARY_TABLE`` / …) without full header."""
+    """Return HDU type string (``IMAGE`` / ``BINARY_TABLE`` / …) without full header.
+
+    A random-groups primary (``GROUPS = T``, ``NAXIS1 = 0``) is
+    ``RANDOM_GROUPS``.
+    """
     from .. import _core_api
 
     path = coerce_fits_path(path)

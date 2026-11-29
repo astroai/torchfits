@@ -251,6 +251,10 @@ def hdu_type_name(header: Any, hdu_obj: Any) -> str:
         return "TABLE"
     if xtension == "IMAGE":
         return "IMAGE"
+    from .._hdu.groups import is_random_groups_header
+
+    if is_random_groups_header(header):
+        return "RANDOM_GROUPS"
     naxis = header.get("NAXIS")
     try:
         if naxis is not None and int(naxis) > 0:

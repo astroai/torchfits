@@ -272,7 +272,25 @@ std::string hdu_type_name(fitsfile* fptr) {
     int hdutype = 0;
     fits_get_hdu_type(fptr, &hdutype, &status);
     if (status != 0) throw std::runtime_error("Could not read HDU type");
-    if (hdutype == IMAGE_HDU) return "IMAGE";
+    if (hdutype == IMAGE_HDU) {
+        // A random-groups primary (GROUPS = T, NAXIS1 = 0) is not an image:
+        // name it so callers route it to the groups reader.
+        int hdunum = 0;
+        fits_get_hdu_num(fptr, &hdunum);
+        if (hdunum == 1) {
+            int key_status = 0;
+            int groups = 0;
+            long naxis1 = -1;
+            fits_write_errmark();
+            fits_read_key(fptr, TLOGICAL, "GROUPS", &groups, nullptr, &key_status);
+            if (key_status == 0 && groups != 0) {
+                fits_read_key(fptr, TLONG, "NAXIS1", &naxis1, nullptr, &key_status);
+            }
+            fits_clear_errmark();
+            if (key_status == 0 && groups != 0 && naxis1 == 0) return "RANDOM_GROUPS";
+        }
+        return "IMAGE";
+    }
     if (hdutype == ASCII_TBL) return "ASCII_TABLE";
     if (hdutype == BINARY_TBL) return "BINARY_TABLE";
     return "UNKNOWN";

@@ -236,7 +236,13 @@ without loading them, and compress images with fpack's controls.
   of every column 406 -> 287 ms. VLA output columns are split into row
   tensors only for the matching rows.
 
-- **FITS format completeness.** Legacy `XTENSION = 'A3DTABLE'` (and
+- **FITS format completeness.** Random groups (UVFITS) read:
+  `torchfits.read(path, hdu=0)` returns a `RandomGroups` with the data as
+  a `(GCOUNT, ...)` tensor and the group parameters by name (`PSCALn` /
+  `PZEROn` applied, same-named parameters summed), and `open()`,
+  `read_shape()`, `read_hdu_type()` (`"RANDOM_GROUPS"`) and
+  `torchfits info` describe the HDU (1.3 refused it). Legacy
+  `XTENSION = 'A3DTABLE'` (and
   `'3DTABLE'`) HDUs read as binary tables on every path: `table.read`,
   `scan`, `where=`, `open()`, `torchfits info` and partial remote reads.
   `read_header(..., inherit=True)`, `open(..., inherit=True)` and

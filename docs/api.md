@@ -183,6 +183,8 @@ quick-path row.
 | `TensorHDU` | Image HDU with lazy `.data` (returns `DataView`) and `.header` |
 | `TableHDU` | In-memory table HDU with tensor columns |
 | `TableHDURef` | Lazy file-backed table handle |
+| `GroupsHDU` | Random-groups primary HDU (UVFITS) in `torchfits.open()`; `.data` returns `RandomGroups` (`torchfits.hdu` only) |
+| `RandomGroups` | Decoded random groups: `data`, `par_array`, `parnames`, `params`, `par()` ([Random groups](api-core-io.md#random-groups)) |
 | `Header` | Dict-like FITS header preserving card order and semantics |
 | `Card` | Single FITS header card: `Card(key, value, comment)` |
 

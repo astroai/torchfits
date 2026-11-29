@@ -179,6 +179,10 @@ class HDUList:
                         source_path=path,
                         lazy_handle=lazy,
                     )
+                elif hdu_type == "RANDOM_GROUPS":
+                    from .groups import GroupsHDU
+
+                    hdu = GroupsHDU(header=header, source_path=path)
                 elif hdu_type in ["ASCII_TABLE", "BINARY_TABLE"]:
                     hdu = _hdu_class("TableHDURef")(
                         header=header, source_path=path, source_hdu=i
@@ -394,6 +398,8 @@ class HDUList:
 
             if self._is_table_hdu(hdu):
                 hdu_type = "TableHDU"
+            elif type(hdu).__name__ == "GroupsHDU":
+                hdu_type = "GroupsHDU"
             else:
                 if idx == 0 and name == "PRIMARY":
                     hdu_type = "PrimaryHDU"
@@ -436,7 +442,11 @@ class HDUList:
                 fmt = "Table"
             elif hasattr(hdu, "_get_shape_str"):
                 hdu_type = (
-                    "PrimaryHDU" if idx == 0 and name == "PRIMARY" else "ImageHDU"
+                    "GroupsHDU"
+                    if type(hdu).__name__ == "GroupsHDU"
+                    else "PrimaryHDU"
+                    if idx == 0 and name == "PRIMARY"
+                    else "ImageHDU"
                 )
                 dims = getattr(hdu, "_get_shape_str")()
                 fmt = getattr(hdu, "_get_dtype_str")()

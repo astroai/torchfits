@@ -91,8 +91,9 @@ torchfits.read(
 | `fast_header` | `bool` | `True` | Use the fast header path in the unified-reader fallback |
 
 **Returns:** `torch.Tensor` (images), a column mapping for tables (scalar
-columns are tensors; VLA columns may use list/tuple values), or a tuple if
-`return_header=True`. Multiple paths or HDUs return results in input order.
+columns are tensors; VLA columns may use list/tuple values), a
+[`RandomGroups`](#random-groups) for a random-groups primary HDU, or a tuple
+if `return_header=True`. Multiple paths or HDUs return results in input order.
 
 The options after `return_header` are keyword-only. Unknown keywords raise
 `TypeError`; a `use_cache` that is not a boolean or `None` raises
@@ -118,6 +119,40 @@ data, hdr = torchfits.read("image.fits", hdu=0, return_header=True)
 # Auto-detect table → column → tensor dict
 columns = torchfits.read("catalog.fits", hdu=1)
 ```
+
+### Random groups (UVFITS) {#random-groups}
+
+A primary HDU with `GROUPS = T` and `NAXIS1 = 0` (the random-groups format
+radio interferometry writes as UVFITS) holds `GCOUNT` groups, each made of
+`PCOUNT` parameters and an array of shape `(NAXIS2, ..., NAXISn)`.
+`read(path, hdu=0)` (or autodetection) returns it as
+`torchfits.hdu.RandomGroups`:
+
+| Attribute | Value |
+|---|---|
+| `data` | Tensor `(GCOUNT, NAXISn, ..., NAXIS2)`, `BSCALE`/`BZERO` applied and integer `BLANK` as NaN, with the image dtype rules |
+| `par_array` | Tensor `(GCOUNT, PCOUNT)`; column `i` is `PTYPE{i+1}` with its own `PSCALn`/`PZEROn` (float64 once any parameter is scaled, else the stored dtype) |
+| `parnames` | The `PTYPEn` names in order (`PAR<n>` for a blank one); names may repeat |
+| `params` | `{name: (GCOUNT,) tensor}`, one entry per distinct name |
+| `par(key)` | One parameter by 0-based index, or by name: parameters sharing a name are summed in float64 (the convention UVFITS uses to split `DATE` for precision) |
+| `header` | The primary `Header` |
+
+```python
+uv = torchfits.read("vis.uvfits", hdu=0)
+uu, vv = uv.par("UU---SIN"), uv.par("VV---SIN")
+jd = uv.par("DATE")  # both DATE parameters, summed
+vis = uv.data  # (GCOUNT, NAXISn, ..., NAXIS2), e.g. complex/stokes/freq axes
+```
+
+`read_hdu_type()` reports `"RANDOM_GROUPS"`, `read_shape()` the shape of
+`data`, `torchfits.open()` lists the HDU as a `torchfits.hdu.GroupsHDU`
+(`.header`, `.shape`, lazy `.data` returning `RandomGroups`,
+`.to_tensor()`), and `torchfits info` prints `type=RANDOM_GROUPS` with the
+group count and parameter names. Image-only calls (`read_tensor()`,
+`read_subset()`) refuse the HDU and name `read()`. Row and column options do
+not apply. Writing random groups is not supported: store the parameters as a
+binary table and the data as an image, or write UVFITS with another tool.
+Remote (`http(s)://`) and `.gz`/`.bz2` files are read like local ones.
 
 ### Remote files (HTTP/HTTPS) {#remote-files}
 
@@ -485,14 +520,16 @@ Image BITPIX + shape via CFITSIO image params (no full header).
 torchfits.read_shape(path, hdu=0)
 ```
 
-**Returns:** `(bitpix, shape)` with torch / row-major `shape`.
+**Returns:** `(bitpix, shape)` with torch / row-major `shape` (for a
+random-groups primary, the `(GCOUNT, NAXISn, ..., NAXIS2)` shape of its
+`data`).
 
 ## Skinny HDU type / count / EXTNAME
 
 `read_hdu_type()` / `read_num_hdus()` / `read_extname()`
 
 ```python
-torchfits.read_hdu_type(path, hdu=0)  # "IMAGE" / "BINARY_TABLE" / ...
+torchfits.read_hdu_type(path, hdu=0)  # "IMAGE" / "BINARY_TABLE" / "RANDOM_GROUPS" / ...
 torchfits.read_num_hdus(path)
 torchfits.read_extname(path, hdu=0)  # EXTNAME or None
 ```

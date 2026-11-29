@@ -32,6 +32,30 @@ from .caches import (
 _log = logging.getLogger(__name__)
 
 
+def _read_random_groups(
+    path: str,
+    *,
+    device: str,
+    return_header: bool,
+    columns: Any,
+    start_row: int,
+    num_rows: int,
+) -> Any:
+    """A random-groups primary HDU as ``RandomGroups`` (FN-5)."""
+    from .._hdu.groups import read_random_groups
+    from ..io import read_header as read_header_api
+
+    if columns is not None or start_row != 1 or num_rows != -1:
+        raise ValueError(
+            f"{path}: HDU 0 holds random groups; columns=, start_row= and "
+            "num_rows= do not apply to it"
+        )
+    header = read_header_api(path, 0)
+    validate_device(device)
+    groups = read_random_groups(path, header, device=device)
+    return (groups, header) if return_header else groups
+
+
 def read_fallback(
     *,
     cpp_module: Any,
@@ -156,6 +180,16 @@ def read_fallback(
                     set_cached_hdu_type(path, hdu_num, hdu_type, signature)
                 except (RuntimeError, TypeError, ValueError):
                     hdu_type = None
+
+            if hdu_type == "RANDOM_GROUPS" and not force_table:
+                return _read_random_groups(
+                    path,
+                    device=device,
+                    return_header=return_header,
+                    columns=columns,
+                    start_row=start_row,
+                    num_rows=num_rows,
+                )
 
             is_table_hdu = force_table or (hdu_type in {"ASCII_TABLE", "BINARY_TABLE"})
             if force_image:

@@ -753,6 +753,30 @@ def test_legacy_a3dtable_is_read_partially(server, www):
     assert fetched < 2 * 64 * 1024 + 100 * 4
 
 
+def test_random_groups_read_matches_the_local_read(server, www):
+    """FN-5: a random-groups primary read over HTTP is the local read."""
+    from test_random_groups import groups_file
+
+    rng = np.random.default_rng(3)
+    params = rng.standard_normal((40, 3)).astype(np.float32)
+    data = rng.standard_normal((40, 2, 5)).astype(np.float32)
+    path = www / "groups.fits"
+    path.write_bytes(
+        groups_file(params, data, ["UU", "VV", "DATE"], PZERO3=2450000.5)
+        + image_hdu(np.zeros((1000, 1000), np.float32), primary=False, extname="BIG")
+    )
+    base, log = server
+    since = _mark(log)
+    remote = torchfits.read(f"{base}/groups.fits", hdu=0)
+    local = torchfits.read(str(path), hdu=0)
+    assert remote.parnames == local.parnames
+    assert np.array_equal(remote.data.numpy(), local.data.numpy())
+    assert np.array_equal(remote.par_array.numpy(), local.par_array.numpy())
+    fetched = sum(h[2] for h in _hits(log, "/groups.fits", since))
+    # The groups plus header read-ahead windows, not the 4 MB extension.
+    assert fetched < 1_300_000 < path.stat().st_size
+
+
 def test_ascii_table_read_matches(server, www):
     import torchfits.table as T
 

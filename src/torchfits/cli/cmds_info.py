@@ -53,6 +53,18 @@ def _info_record(path: str, index: int, hdu: Any) -> dict[str, Any]:
                 record["shape"] = shape
             if dtype is not None:
                 record["dtype"] = dtype
+    elif record["type"] == "RANDOM_GROUPS":
+        from .._hdu.groups import groups_geometry
+
+        try:
+            groups = groups_geometry(header)
+        except ValueError:
+            groups = None
+        if groups is not None:
+            record["shape"] = str(groups.shape)
+            record["dtype"] = getattr(hdu, "dtype_str", None) or str(groups.bitpix)
+            record["groups"] = groups.gcount
+            record["params"] = list(groups.parnames)
     elif record["type"] == "TABLE":
         nrows = header.get("NAXIS2")
         if nrows is not None:
