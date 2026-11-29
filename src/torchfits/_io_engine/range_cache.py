@@ -713,6 +713,10 @@ class RangeReader:
     def tell(self) -> int:
         return self._pos
 
+    def set_readahead(self, nbytes: int) -> None:
+        """Bytes a later miss fetches at once (at least what it reads)."""
+        self._readahead = max(0, int(nbytes))
+
 
 class RangeCache:
     """The directory of sparse entries, with its byte budget."""

@@ -217,13 +217,20 @@ class _Walk:
     complete: bool = False
 
 
-def hdu_index(entry: RangeEntry, upto: int | None = None) -> list[Hdu]:
+def hdu_index(
+    entry: RangeEntry, upto: int | None = None, *, want_data: bool = False
+) -> list[Hdu]:
     """HDUs of the remote file, walked by Range requests (headers only).
 
     With *upto*, the walk stops once HDU *upto* is known (or the file ends):
     reaching HDU *k* costs the headers of HDUs 0..k, not of the whole file.
     Without it every HDU is walked. The result is a prefix of the HDU list
     when the walk stopped early.
+
+    ``want_data=True`` (the caller will read HDU *upto* whole) sizes the
+    request for its header like the extension before it, so that in a run of
+    equal extensions -- the usual MEF -- the data arrives with the header
+    instead of one round trip later.
     """
     assert entry.stat is not None
     key = (entry.digest, entry.stat.version)
@@ -237,9 +244,11 @@ def hdu_index(entry: RangeEntry, upto: int | None = None) -> list[Hdu]:
             # directory): make sure every known header is still there -- a
             # no-op when it is, concurrent ranged GETs instead of a walk
             # when not.
-            entry.ensure(
-                [(h.extent.header_start, h.data_start) for h in walk.hdus], gap=0
-            )
+            spans = [(h.extent.header_start, h.data_start) for h in walk.hdus]
+            if want_data and upto is not None and upto < len(walk.hdus):
+                target_hdu = walk.hdus[upto]
+                spans.append((target_hdu.data_start, target_hdu.data_end))
+            entry.ensure(spans, gap=0)
         target = upto if upto is not None else -1
         if not walk.complete and (upto is None or target >= len(walk.hdus)):
             if walk.hdus:
@@ -258,6 +267,10 @@ def hdu_index(entry: RangeEntry, upto: int | None = None) -> list[Hdu]:
                     if upto is not None and extent.index >= upto:
                         complete = False
                         break
+                    if want_data and upto is not None and extent.index == upto - 1:
+                        reader.set_readahead(
+                            _final_hop_readahead(walk.hdus, entry.size)
+                        )
             except FitsStructureError as exc:
                 raise PartialUnsupported(f"not a plain FITS file: {exc}") from exc
             walk.complete = complete
@@ -266,6 +279,21 @@ def hdu_index(entry: RangeEntry, upto: int | None = None) -> list[Hdu]:
                 _index_memo.clear()
             _index_memo[key] = walk
         return walk.hdus
+
+
+# Cap on the speculative read-ahead of the final header hop.
+FINAL_HOP_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _final_hop_readahead(hdus: list[Hdu], size: int) -> int:
+    """Read-ahead for the header of the HDU after ``hdus[-1]`` when its data
+    is wanted too: the size of that previous extension (header + data), if it
+    is an extension; the plain header read-ahead otherwise."""
+    last = hdus[-1].extent
+    if last.index == 0:
+        return HEADER_READAHEAD
+    span = last.end - last.header_start
+    return max(HEADER_READAHEAD, min(span, FINAL_HOP_MAX_BYTES, size))
 
 
 # ---------------------------------------------------------------------------
@@ -568,10 +596,13 @@ class Localized:
         self._check_version()
         return hdu_index(self.entry)
 
-    def get(self, index: int) -> Hdu:
-        """HDU *index*, walking only as far as it; IndexError past the end."""
+    def get(self, index: int, *, want_data: bool = False) -> Hdu:
+        """HDU *index*, walking only as far as it; IndexError past the end.
+
+        ``want_data``: the caller reads that HDU whole (see hdu_index).
+        """
         self._check_version()
-        hdus = hdu_index(self.entry, upto=index)
+        hdus = hdu_index(self.entry, upto=index, want_data=want_data)
         if index >= len(hdus):
             raise IndexError(index)
         return hdus[index]
@@ -581,7 +612,7 @@ class Localized:
         assert self.entry.data_path is not None
         return str(self.entry.data_path)
 
-    def resolve(self, hdu: Any) -> int:
+    def resolve(self, hdu: Any, *, want_data: bool = False) -> int:
         """Index of *hdu* (int or EXTNAME) with torchfits' own lookup rules."""
         from .._errors import HDUNotFoundError
 
@@ -590,7 +621,7 @@ class Localized:
         if isinstance(hdu, int):
             if hdu >= 0:
                 try:
-                    self.get(hdu)
+                    self.get(hdu, want_data=want_data)
                     return hdu
                 except IndexError:
                     pass
@@ -813,6 +844,7 @@ def localize_read(
     """
     if not (partial_enabled() and is_partial_url(path)):
         return path, hdu
+    whole = start_row == 1 and (num_rows is None or num_rows < 0)
 
     def plan(local: Localized) -> tuple[str, Any]:
         target = hdu
@@ -828,7 +860,7 @@ def localize_read(
                 h = local.get(local.resolve(item))
                 local.ensure([(h.data_start, h.data_end)])
             return local.path, target
-        index = local.resolve(target)
+        index = local.resolve(target, want_data=whole)
         h = local.get(index)
         if h.is_table and mode != "image":
             ensure_table_rows(
@@ -841,7 +873,6 @@ def localize_read(
             local.ensure([(h.data_start, h.data_end)])
         return local.path, index
 
-    whole = start_row == 1 and (num_rows is None or num_rows < 0)
     found = _run(path, plan, stream=whole and _reads_from_front(hdu))
     return (path, hdu) if found is None else found
 
