@@ -134,7 +134,12 @@ without loading them, and compress images with fpack's controls.
   and `torchfits cutout` all do it, with results identical to a full
   download; remote scans fetch window by window, one window ahead. Fetched
   ranges stay in a byte-range cache (`TORCHFITS_RANGE_CACHE`, 256 MiB
-  budget) keyed by the file's version.
+  budget) keyed by the file's version. Over a 20 ms / 100 MB/s link: a
+  256 x 256 cutout of a 65 MB RICE image is 74 ms and 0.3 MB cold, 3.6 ms
+  warm (a full download: 0.9 s; astropy + fsspec `.section`: 0.57 s and
+  4.2 MB); a 1 % row window of a 184 MB table is 76 ms and 1.9 MB (astropy +
+  fsspec: 2.7 s and the whole table). A cold whole-image or MEF-extension
+  read is one to three requests, where 1.3 sent about forty.
 
   ```python
   base = "https://archive.example.org/survey"
