@@ -393,6 +393,83 @@ def _read_images(
     return list(tensors)
 
 
+def _read_decoded_images(
+    entry: str,
+    hdus: Sequence[HduRef],
+    *,
+    layout: str,
+    device: str,
+    mmap: bool | str,
+    fallback: Callable[[], str],
+) -> list[torch.Tensor]:
+    """IMAGE tensors of *hdus* from a decoded cache entry (RC-4).
+
+    ``blocks``: each array maps the entry's pages (zero copy, no decode or
+    byte swap); for a CUDA *device* it is read straight into pinned memory
+    and copied with ``non_blocking=True``. ``fits``: a plain read of the
+    uncompressed copy. An HDU the entry does not hold (a table, a name it
+    cannot resolve) reads every HDU from the source instead; an entry that
+    fails its checks is dropped (the next use derives it again) and the
+    source is read.
+    """
+    from torchfits import _decoded
+    from torchfits._sources.base import IntegrityError
+
+    if layout == "fits":
+        try:
+            return _read_images(entry, hdus, device=device, mmap=mmap)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _decoded.drop_corrupt(Path(entry), exc)
+            return _read_images(fallback(), hdus, device=device, mmap=mmap)
+    dev = torch.device(device)
+    pinned = dev.type == "cuda" and torch.cuda.is_available()
+    tensors: list[torch.Tensor] = []
+    try:
+        for hdu in hdus:
+            tensor = _decoded.read_blocks(Path(entry), hdu, pin_memory=pinned)
+            if tensor is None:
+                return _read_images(fallback(), hdus, device=device, mmap=mmap)
+            tensors.append(tensor)
+    except (IntegrityError, ValueError, FileNotFoundError) as exc:
+        _decoded.drop_corrupt(Path(entry), exc)
+        return _read_images(fallback(), hdus, device=device, mmap=mmap)
+    if dev.type == "cpu":
+        return tensors
+    from .._io_engine.device import to_device
+
+    return [to_device(t, str(device), non_blocking=pinned) for t in tensors]
+
+
+def _decoded_entry(
+    item: str,
+    layout: str,
+    *,
+    cache_dir: Path | None,
+    fetch: Callable[[str], str],
+) -> str | None:
+    """The decoded cache entry for dataset item *item*, deriving it if needed.
+
+    ``None`` when no entry can be derived (the source cannot be decoded into
+    this layout): the caller reads the source as usual, so a decoded layout
+    is never less available than the plain read.
+    """
+    from torchfits import _decoded
+    from torchfits._sources import redact_uri
+
+    try:
+        return str(_decoded.resolve(item, layout, cache_dir=cache_dir, fetch=fetch))
+    except (FileNotFoundError, PermissionError):
+        raise
+    except Exception as exc:
+        _decoded._log.warning(
+            "cannot derive the %r cache layout of %s (%s); reading the source",
+            layout,
+            redact_uri(item),
+            exc,
+        )
+        return None
+
+
 def _stack_flux(tensors: list[torch.Tensor]) -> torch.Tensor:
     if len(tensors) == 1:
         return tensors[0]
@@ -748,10 +825,16 @@ def _load_image_payload(
     transform: Callable[..., Any] | None,
     mask_is_dq: bool = False,
     bad_bits: Any = None,
+    layout: str | None = None,
+    fallback: Callable[[], str] | None = None,
 ) -> torch.Tensor | dict[str, torch.Tensor]:
-    tensors = _read_images(
-        path, [*hdus, *(ivar_hdus or ()), *(mask_hdus or ())], device=device, mmap=mmap
-    )
+    wanted = [*hdus, *(ivar_hdus or ()), *(mask_hdus or ())]
+    if layout is not None and fallback is not None:
+        tensors = _read_decoded_images(
+            path, wanted, layout=layout, device=device, mmap=mmap, fallback=fallback
+        )
+    else:
+        tensors = _read_images(path, wanted, device=device, mmap=mmap)
     n_flux, n_ivar = len(hdus), len(ivar_hdus or ())
     flux = _stack_flux(tensors[:n_flux])
     if add_channel_dim and flux.ndim == 2:
@@ -815,8 +898,12 @@ class FitsTensorDataset(Dataset[Any]):
         mask_is_dq: bool = False,
         bad_bits: int | Sequence[int] | None = None,
         return_label: bool | None = None,
+        cache_layout: str | None = None,
     ) -> None:
+        from torchfits._decoded import check_layout
+
         self._return_label = _check_return_label(return_label, labels, label_key)
+        self.cache_layout = check_layout(cache_layout)
         self.files = _resolve_paths(paths)
         self.hdus = _as_hdu_list(hdu)
         self.ivar_hdus = None if ivar_hdu is None else _as_hdu_list(ivar_hdu)
@@ -859,7 +946,13 @@ class FitsTensorDataset(Dataset[Any]):
     def __len__(self) -> int:
         return len(self.files)
 
-    def _load(self, path: str) -> torch.Tensor | dict[str, torch.Tensor]:
+    def _load(
+        self,
+        path: str,
+        *,
+        layout: str | None = None,
+        fallback: Callable[[], str] | None = None,
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         return _load_image_payload(
             path,
             hdus=self.hdus,
@@ -871,11 +964,26 @@ class FitsTensorDataset(Dataset[Any]):
             transform=self.transform,
             mask_is_dq=self.mask_is_dq,
             bad_bits=self.bad_bits,
+            layout=layout,
+            fallback=fallback,
         )
 
     def __getitem__(self, idx: int) -> Any:
-        path = _item_read_path(self, idx)
-        payload = self._load(path)
+        layout = self.__dict__.get("cache_layout")
+        entry = None
+        if layout is not None:
+            entry = _decoded_entry(
+                self.files[idx],
+                layout,
+                cache_dir=self.cache_dir,
+                fetch=lambda _item: _item_read_path(self, idx),
+            )
+        if entry is not None:
+            payload = self._load(
+                entry, layout=layout, fallback=lambda: _item_read_path(self, idx)
+            )
+        else:
+            payload = self._load(_item_read_path(self, idx))
         if not self._return_label:
             return payload
         label = torch.tensor(self._labels[idx], dtype=torch.long)
@@ -1086,7 +1194,11 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
         bad_bits: int | Sequence[int] | None = None,
         label_key: str | None = None,
         labels: Sequence[int] | torch.Tensor | None = None,
+        cache_layout: str | None = None,
     ) -> None:
+        from torchfits._decoded import check_layout
+
+        self.cache_layout = check_layout(cache_layout)
         self.files = _resolve_paths(paths)
         self.hdus = _as_hdu_list(hdu)
         self.ivar_hdus = None if ivar_hdu is None else _as_hdu_list(ivar_hdu)
@@ -1136,11 +1248,23 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
                 sharded_files[indices[j]]
                 for j in range(i + 1, min(i + 1 + PREFETCH_AHEAD, len(indices)))
             ]
-            path = _local_read_path(
-                sharded_files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
+            item = sharded_files[idx]
+
+            def local(_item: str = item, _ahead: list[str] = ahead) -> str:
+                return _local_read_path(
+                    _item, prefetch_ahead=_ahead, cache_dir=self.cache_dir
+                )
+
+            layout = self.__dict__.get("cache_layout")
+            entry = (
+                _decoded_entry(item, layout, cache_dir=self.cache_dir, fetch=local)
+                if layout is not None
+                else None
             )
             payload = _load_image_payload(
-                path,
+                entry if entry is not None else local(),
+                layout=layout if entry is not None else None,
+                fallback=local if entry is not None else None,
                 hdus=self.hdus,
                 ivar_hdus=self.ivar_hdus,
                 mask_hdus=self.mask_hdus,

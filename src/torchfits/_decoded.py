@@ -1,0 +1,953 @@
+"""Decoded cache layouts (internal, RC-4).
+
+A *derived* cache entry holds a decoded copy of a FITS file so that a warm
+read does no tile decompression, scaling or byte swapping. Two layouts:
+
+``fits``
+    An uncompressed FITS copy: every tile-compressed image HDU is written as
+    a plain IMAGE extension at the same HDU index (``BITPIX``/``BSCALE``/
+    ``BZERO``/``BLANK`` of the original image, big-endian stored values, the
+    header translated the way CFITSIO/funpack do it, a fresh ``DATASUM``);
+    every other HDU is copied byte for byte. Any FITS tool reads it and it
+    mmaps. A gzip-wrapped source becomes its plain FITS body.
+
+``blocks``
+    A torchfits-specific file of native-endian arrays (the layout 1.5's
+    GPU-direct path reads)::
+
+        0   b"TFBLOCKS"            magic
+        8   u32 LE                 format version (1)
+        12  u32 LE                 index length (bytes)
+        16  u64 LE                 total file size
+        24  u32 LE                 CRC-32 of the index
+        28  u32                    reserved (0)
+        32  u64 LE                 index offset
+        ... zero padding to 4096: the arrays follow, then the index
+            (UTF-8 JSON) on the page after the last array
+
+    Each stored image HDU is one C-contiguous array starting on a 4096-byte
+    boundary (2 MiB for arrays of 64 MiB or more), split into row bands
+    (slices along the leading axis) of about 4 MiB, each with its own CRC-32;
+    the file is padded to a multiple of 4096 bytes. The index records the
+    source key and version, byte order, value kind, and per HDU its index,
+    names, dtype, shape, offset, size and ``blocks`` (``[offset, nbytes,
+    crc32]``). Values are *physical* by default -- exactly what
+    ``torchfits.read(path, hdu)`` returns (scaled ``int16`` -> ``float32``,
+    ``BLANK`` -> NaN, ``BZERO = 32768`` -> ``uint16``) -- or *stored*
+    (``raw_scale=True``). Table HDUs are not stored (reads fall back).
+
+Both are entries of the cache tier (or explicit cache directory) holding
+the source's raw entry: named ``<sha256(key)[:32]>.decoded.fits`` /
+``.<values>.tfblocks`` beside their sidecar, created under the entry lock
+(one derivation per node), published by an atomic rename, counted in the
+budget and evicted like any entry. The sidecar records the source version
+(and the raw entry's fetch time) the entry was derived from; a changed
+source makes it stale and the next use derives it again.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import logging
+import mmap
+import os
+import struct
+import sys
+import time
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+
+from torchfits import _cache_store as store
+from torchfits._sources.base import (
+    CacheFullError,
+    IntegrityError,
+    SourceVersion,
+    is_disk_full,
+    redact_uri,
+)
+
+if TYPE_CHECKING:
+    import torch
+
+_log = logging.getLogger("torchfits.cache")
+
+LAYOUTS = ("fits", "blocks")
+VALUES = ("physical", "stored")
+BLOCKS_MAGIC = b"TFBLOCKS"
+BLOCKS_VERSION = 1
+PAGE = 4096
+_HUGE_ALIGN = 2 << 20
+_HUGE_ARRAY = 64 << 20
+BLOCK_TARGET = 4 << 20
+# magic, version, index length, file size, index CRC-32, 0, index offset
+_HEAD = struct.Struct("<8sIIQIIQ")
+FITS_BLOCK = 2880
+
+
+def check_layout(layout: Any, *, allow_none: bool = True) -> str | None:
+    """Normalise a user-facing layout name (``None``/``False``/``"raw"`` = none)."""
+    if layout is None or layout is False or layout == "raw":
+        if allow_none:
+            return None
+    if isinstance(layout, str) and layout in LAYOUTS:
+        return layout
+    raise ValueError(
+        f"cache layout must be one of {', '.join(map(repr, LAYOUTS))}"
+        + (" or None" if allow_none else "")
+        + f"; got {layout!r}"
+    )
+
+
+def derived_name(key: str, layout: str, values: str = "physical") -> str:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    if layout == "fits":
+        return f"{digest}.decoded.fits"
+    tag = "phys" if values == "physical" else "stored"
+    return f"{digest}.{tag}.tfblocks"
+
+
+def layout_of_name(name: str) -> str:
+    """``"raw"``, ``"fits"`` or ``"blocks"`` for a cache entry file name."""
+    if name.endswith(".tfblocks"):
+        return "blocks"
+    if name.endswith(".decoded.fits"):
+        return "fits"
+    return "raw"
+
+
+# --------------------------------------------------------------------------
+# Where a derived entry comes from.
+
+
+def _stat_version(st: os.stat_result) -> SourceVersion:
+    from torchfits._sources.fs import _version_of
+
+    return _version_of(st)
+
+
+@dataclass(frozen=True)
+class Origin:
+    """The source a derived entry is keyed by and derived from.
+
+    ``key`` is the source's cache key (the canonical URL, or ``file://`` plus
+    the absolute path of a plain file); ``local`` the readable FITS file to
+    derive from (the raw cache entry or the file itself) when it exists;
+    ``token`` what identifies its current version (``None``: unknown, so an
+    existing derived entry is trusted, as remote raw entries are).
+    """
+
+    key: str
+    local: Path | None
+    token: dict[str, Any] | None
+    entry_dir: Path | None  # directory of the raw cache entry, if one
+
+
+def _cache_entry_key(path: Path) -> tuple[str, dict[str, Any]] | None:
+    """``(key, token)`` when *path* is a raw cache entry (sidecar names it)."""
+    if not store.is_entry_name(path.name) or layout_of_name(path.name) != "raw":
+        return None
+    meta = store.read_sidecar(path)
+    uri = meta.get("uri")
+    if not isinstance(uri, str) or store.entry_name(uri) != path.name:
+        return None
+    return uri, {"version": meta.get("version"), "fetched": meta.get("fetched")}
+
+
+def origin_of(item: str | os.PathLike[str], *, cache_dir: Path | None = None) -> Origin:
+    """Identify *item* (a URL or a local path) without fetching anything."""
+    from torchfits._sources import is_fetchable_url, open_source
+
+    text = os.fspath(item)
+    if is_fetchable_url(text):
+        key = open_source(text).cache_key
+        roots = (
+            [cache_dir] if cache_dir is not None else [t.root for t in store.tiers()]
+        )
+        for root in roots:
+            raw = store.entry_path(key, root)
+            if raw.is_file():
+                hit = _cache_entry_key(raw)
+                return Origin(key, raw, hit[1] if hit else None, raw.parent)
+        return Origin(key, None, None, None)
+    path = Path(text.removeprefix("file://")).expanduser()
+    hit = _cache_entry_key(path) if path.is_file() else None
+    if hit is not None:
+        return Origin(hit[0], path, hit[1], path.parent)
+    absolute = Path(os.path.abspath(path))
+    try:
+        token: dict[str, Any] | None = {
+            "version": _stat_version(os.stat(absolute)).to_json()
+        }
+        local: Path | None = absolute
+    except OSError:
+        token, local = None, None
+    return Origin("file://" + str(absolute), local, token, None)
+
+
+def derived_root(origin: Origin, cache_dir: Path | None) -> Path:
+    if origin.entry_dir is not None:
+        return origin.entry_dir
+    if cache_dir is not None:
+        return cache_dir
+    return store.tiers()[0].root
+
+
+def derived_path(
+    origin: Origin, layout: str, values: str = "physical", cache_dir: Path | None = None
+) -> Path:
+    return derived_root(origin, cache_dir) / derived_name(origin.key, layout, values)
+
+
+# --------------------------------------------------------------------------
+# Validity (memoised per process by the entry's and its sidecar's stamps).
+
+_valid_memo: dict[str, tuple[Any, ...]] = {}
+
+
+def _stamp(st: os.stat_result) -> tuple[int, int, int]:
+    return (st.st_size, st.st_mtime_ns, st.st_ino)
+
+
+def is_current(dest: Path, origin: Origin, layout: str, values: str) -> bool:
+    """*dest* exists, is a complete entry of this layout and matches *origin*."""
+    try:
+        st = dest.stat()
+    except OSError:
+        return False
+    token_key = json.dumps(origin.token, sort_keys=True)
+    memo_key = (_stamp(st), token_key)
+    if _valid_memo.get(str(dest)) == memo_key:
+        return True
+    meta = store.read_sidecar(dest)
+    if meta.get("layout") != layout or (
+        layout == "blocks" and meta.get("values") != values
+    ):
+        return False
+    if meta.get("key") != origin.key:
+        return False
+    if origin.token is not None and meta.get("origin") != origin.token:
+        return False
+    if layout == "blocks":
+        try:
+            open_blocks(dest)
+        except (OSError, ValueError):
+            return False
+    elif not store.entry_is_complete(dest):
+        return False
+    _valid_memo[str(dest)] = memo_key
+    return True
+
+
+# --------------------------------------------------------------------------
+# Derivation.
+
+
+def ensure_derived(
+    origin: Origin,
+    layout: str,
+    *,
+    values: str = "physical",
+    cache_dir: Path | None = None,
+    pin: bool = False,
+    refresh: bool = False,
+) -> tuple[Path, bool]:
+    """``(path, derived)``: a current derived entry for *origin*.
+
+    Derives it from ``origin.local`` under the entry lock when it is missing
+    or stale (another process deriving the same entry is waited for, and its
+    result reused). Raises :class:`FileNotFoundError` when there is nothing to
+    derive from.
+    """
+    if layout not in LAYOUTS:
+        raise ValueError(f"unknown cache layout {layout!r}")
+    if values not in VALUES:
+        raise ValueError(f"values must be 'physical' or 'stored', got {values!r}")
+    dest = derived_path(origin, layout, values, cache_dir)
+    if not refresh and is_current(dest, origin, layout, values):
+        store.touch(dest)
+        store.count("decoded_hits")
+        if pin:
+            store.set_pinned(dest, True)
+        return dest, False
+    with store.entry_lock(dest):
+        if not refresh and is_current(dest, origin, layout, values):
+            store.touch(dest)
+            store.count("decoded_hits")
+            if pin:
+                store.set_pinned(dest, True)
+            return dest, False
+        if origin.local is None or not origin.local.is_file():
+            raise FileNotFoundError(
+                errno.ENOENT,
+                f"no local copy of {redact_uri(origin.key)} to derive "
+                f"the {layout!r} cache layout from",
+            )
+        if dest.exists():
+            store.remove_entry_locked(dest)
+        _valid_memo.pop(str(dest), None)
+        _derive_with_eviction(origin, dest, layout, values)
+        store.write_sidecar(
+            dest,
+            {
+                "uri": redact_uri(origin.key),
+                "key": origin.key,
+                "layout": layout,
+                "values": values if layout == "blocks" else None,
+                "origin": origin.token,
+                "version": (origin.token or {}).get("version"),
+                "derived": time.time(),
+                "size": dest.stat().st_size,
+                "pinned": bool(pin),
+            },
+        )
+    store.count("decoded_derivations")
+    store.enforce_budget(dest)
+    return dest, True
+
+
+def _derive_with_eviction(origin: Origin, dest: Path, layout: str, values: str) -> None:
+    assert origin.local is not None
+    evicted = False
+    started = time.perf_counter()
+    while True:
+        tmp = store.partial_path(dest)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if layout == "fits":
+                write_fits_layout(origin.local, tmp)
+            else:
+                write_blocks_layout(
+                    origin.local, tmp, values=values, key=origin.key, token=origin.token
+                )
+            tmp.replace(dest)
+            _log.info(
+                "derived %s cache entry %s from %s in %.2fs",
+                layout,
+                dest.name,
+                redact_uri(origin.key),
+                time.perf_counter() - started,
+            )
+            return
+        except BaseException as exc:
+            tmp.unlink(missing_ok=True)
+            if isinstance(exc, Exception) and is_disk_full(exc) and not evicted:
+                evicted = True
+                tier = store.tier_of(dest) or store.Tier(dest.parent, "dir")
+                if store.evict(tier, free_bytes=origin.local.stat().st_size * 2):
+                    continue
+            if isinstance(exc, Exception) and is_disk_full(exc):
+                raise CacheFullError(
+                    getattr(exc, "errno", None) or errno.ENOSPC,
+                    f"cache disk full at {dest.parent} while deriving the "
+                    f"{layout!r} layout of {redact_uri(origin.key)}",
+                ) from None
+            raise
+
+
+# --------------------------------------------------------------------------
+# layout="fits": uncompressed FITS copy.
+
+_ZBITPIX_DTYPE = {8: ">u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
+# Cards of a tile-compressed HDU that describe the table or the compression,
+# not the image (CFITSIO imcomp_copy_comp2img); dropped from the image header.
+_DROP_EXACT = frozenset(
+    {
+        "XTENSION",
+        "BITPIX",
+        "NAXIS",
+        "PCOUNT",
+        "GCOUNT",
+        "TFIELDS",
+        "THEAP",
+        "ZIMAGE",
+        "ZSIMPLE",
+        "ZTENSION",
+        "ZBITPIX",
+        "ZNAXIS",
+        "ZEXTEND",
+        "ZBLOCKED",
+        "ZPCOUNT",
+        "ZGCOUNT",
+        "ZCMPTYPE",
+        "ZQUANTIZ",
+        "ZDITHER0",
+        "ZBLANK",
+        "ZSCALE",
+        "ZZERO",
+        "ZHECKSUM",
+        "ZDATASUM",
+        "CHECKSUM",
+        "DATASUM",
+        "END",
+    }
+)
+_DROP_INDEXED = (
+    "NAXIS",
+    "ZNAXIS",
+    "ZTILE",
+    "ZNAME",
+    "ZVAL",
+    "TTYPE",
+    "TFORM",
+    "TUNIT",
+    "TDIM",
+    "TNULL",
+    "TSCAL",
+    "TZERO",
+    "TDISP",
+)
+
+
+def _dropped(key: str) -> bool:
+    if key in _DROP_EXACT:
+        return True
+    for prefix in _DROP_INDEXED:
+        if key.startswith(prefix) and key[len(prefix) :].isdigit():
+            return True
+    return False
+
+
+def _card_value(cards: list[str], key: str) -> str | None:
+    for card in cards:
+        if card[:8].rstrip() == key and card[8:10] == "= ":
+            return card[10:].split("/", 1)[0].strip()
+    return None
+
+
+def is_compressed_image(cards: list[str]) -> bool:
+    return _card_value(cards, "ZIMAGE") == "T"
+
+
+def _datasum(data: bytes) -> int:
+    import numpy as np
+
+    total = int(np.frombuffer(data, dtype=">u4").sum(dtype=np.uint64))
+    while total >> 32:
+        total = (total & 0xFFFFFFFF) + (total >> 32)
+    return total
+
+
+def _image_header(cards: list[str], datasum: int) -> bytes:
+    from torchfits._io_engine._hdu_splice import _fixed_card, _pad_header
+
+    zbitpix = int(_card_value(cards, "ZBITPIX") or "0")
+    znaxis = int(_card_value(cards, "ZNAXIS") or "0")
+    out = [
+        # Fixed format: a string value's opening quote sits in column 11.
+        "XTENSION= 'IMAGE   '           / IMAGE extension".ljust(80),
+        _fixed_card("BITPIX", str(zbitpix), "number of bits per data pixel"),
+        _fixed_card("NAXIS", str(znaxis), "number of data axes"),
+    ]
+    for axis in range(1, znaxis + 1):
+        value = _card_value(cards, f"ZNAXIS{axis}") or "0"
+        out.append(_fixed_card(f"NAXIS{axis}", value, f"length of data axis {axis}"))
+    out.append(_fixed_card("PCOUNT", "0", "required keyword; must = 0"))
+    out.append(_fixed_card("GCOUNT", "1", "required keyword; must = 1"))
+    for card in cards:
+        key = card[:8].rstrip()
+        if _dropped(key):
+            continue
+        if (
+            key == "EXTNAME"
+            and (_card_value([card], "EXTNAME") or "").strip("'").strip()
+            == "COMPRESSED_IMAGE"
+        ):
+            continue
+        out.append(card)
+    out.append(_fixed_card("DATASUM", f"'{datasum}'", "data unit checksum"))
+    return _pad_header(out)
+
+
+def _decompressed_hdu(src: Path, index: int, cards: list[str]) -> tuple[bytes, bytes]:
+    """(header, padded big-endian data) of compressed image HDU *index*."""
+    import numpy as np
+    import torch
+
+    from torchfits import read
+
+    zbitpix = int(_card_value(cards, "ZBITPIX") or "0")
+    znaxis = int(_card_value(cards, "ZNAXIS") or "0")
+    shape = tuple(
+        int(_card_value(cards, f"ZNAXIS{axis}") or "0") for axis in range(znaxis, 0, -1)
+    )
+    want = _ZBITPIX_DTYPE.get(zbitpix)
+    if want is None:
+        raise ValueError(f"HDU {index}: unsupported ZBITPIX = {zbitpix}")
+    tensor = read(str(src), hdu=index, mode="image", raw_scale=True, mmap=False)
+    if not isinstance(tensor, torch.Tensor):
+        raise ValueError(f"HDU {index}: expected an image tensor")
+    array = tensor.contiguous().numpy()
+    if array.dtype.newbyteorder(">") != np.dtype(want) or tuple(array.shape) != shape:
+        raise ValueError(
+            f"HDU {index}: decoded {array.dtype}{tuple(array.shape)} does not "
+            f"match ZBITPIX={zbitpix} / ZNAXIS {shape}"
+        )
+    data = array.astype(want, copy=False).tobytes()
+    data += b"\0" * (-len(data) % FITS_BLOCK)
+    return _image_header(cards, _datasum(data)), data
+
+
+def write_fits_layout(src: Path, dest: Path) -> None:
+    """Write the uncompressed FITS copy of *src* to *dest*."""
+    from torchfits._io_engine._hdu_splice import (
+        _copy_range,
+        _header_cards,
+        open_fits_bytes,
+        scan_hdus,
+    )
+
+    with open(src, "rb") as probe:
+        head = probe.read(9)
+    if not (head.startswith(b"SIMPLE  =") or head.startswith(b"\x1f\x8b")):
+        raise ValueError(
+            f"{src}: the 'fits' cache layout needs a plain or gzip FITS file"
+        )
+    spans = scan_hdus(str(src))
+    if not spans:
+        raise ValueError(f"{src}: no HDU found")
+    with open(dest, "wb") as out, open_fits_bytes(str(src)) as fh:
+        for index, (start, _data_start, end, raw) in enumerate(spans):
+            cards = _header_cards(raw)
+            if index > 0 and is_compressed_image(cards):
+                header, data = _decompressed_hdu(src, index, cards)
+                out.write(header)
+                out.write(data)
+            else:
+                _copy_range(fh, out, start, end)
+        _maybe_fsync(out)
+
+
+def _maybe_fsync(handle: Any) -> None:
+    if os.environ.get("TORCHFITS_FSYNC", "").strip().lower() not in (
+        "",
+        *store._OFF,
+    ):
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+# --------------------------------------------------------------------------
+# layout="blocks": native-endian, page-aligned arrays.
+
+
+def _align(n: int, to: int) -> int:
+    return -(-n // to) * to
+
+
+def _hdu_names(header: Any) -> list[str]:
+    names = []
+    for key in ("EXTNAME", "HDUNAME"):
+        value = header.get(key) if header is not None else None
+        if isinstance(value, str) and value.strip():
+            names.append(value.strip())
+    return names
+
+
+def _image_hdus(src: Path) -> list[tuple[int, bool, list[str]]]:
+    """``(index, is_image, names)`` per HDU of *src*."""
+    from torchfits import open as fits_open
+    from torchfits.hdu import TensorHDU
+
+    out = []
+    with fits_open(str(src)) as hdul:
+        for index in range(len(hdul)):
+            hdu = hdul[index]
+            out.append((index, isinstance(hdu, TensorHDU), _hdu_names(hdu.header)))
+    return out
+
+
+def _tensor_bytes(tensor: "torch.Tensor") -> memoryview:
+    import torch
+
+    flat = tensor.contiguous().reshape(-1)
+    if flat.numel() == 0:
+        return memoryview(b"")
+    return memoryview(flat.view(torch.uint8).numpy())
+
+
+def write_blocks_layout(
+    src: Path,
+    dest: Path,
+    *,
+    values: str = "physical",
+    key: str = "",
+    token: dict[str, Any] | None = None,
+    block_target: int = BLOCK_TARGET,
+) -> None:
+    """Write the ``blocks`` layout of every image HDU of *src* to *dest*.
+
+    HDUs are decoded and written one at a time (peak memory: one decoded
+    HDU); the index goes after the last array and the header, written last,
+    points at it.
+    """
+    import torch
+
+    from torchfits import read
+
+    hdus: list[dict[str, Any]] = []
+    with open(dest, "wb") as out:
+        out.write(b"\0" * PAGE)  # header page, written at the end
+        cursor = PAGE
+        for index, is_image, names in _image_hdus(src):
+            if not is_image:
+                hdus.append({"index": index, "kind": "table", "names": names})
+                continue
+            try:
+                tensor = read(
+                    str(src),
+                    hdu=index,
+                    mode="image",
+                    raw_scale=values == "stored",
+                    mmap=False,
+                )
+            except Exception as exc:  # not readable as an image: reads fall back
+                _log.debug(
+                    "blocks layout: HDU %d of %s not stored: %s", index, src, exc
+                )
+                tensor = None
+            if not isinstance(tensor, torch.Tensor):
+                hdus.append({"index": index, "kind": "unreadable", "names": names})
+                continue
+            tensor = tensor.contiguous()
+            buf = _tensor_bytes(tensor)
+            nbytes = len(buf)
+            shape = list(tensor.shape)
+            row_bytes = nbytes // shape[0] if shape and shape[0] > 0 else nbytes
+            rows = max(1, block_target // max(row_bytes, 1)) if shape else 1
+            step = max(rows * row_bytes, 1)
+            offset = _align(cursor, _HUGE_ALIGN if nbytes >= _HUGE_ARRAY else PAGE)
+            if offset > cursor:
+                out.write(b"\0" * (offset - cursor))
+            blocks = []
+            for start in range(0, nbytes, step):
+                chunk = buf[start : start + step]
+                out.write(chunk)
+                blocks.append([offset + start, len(chunk), zlib.crc32(chunk)])
+            cursor = offset + nbytes
+            hdus.append(
+                {
+                    "index": index,
+                    "kind": "image",
+                    "names": names,
+                    "dtype": str(tensor.dtype).removeprefix("torch."),
+                    "shape": shape,
+                    "offset": offset,
+                    "nbytes": nbytes,
+                    "block_rows": rows if shape else 0,
+                    "blocks": blocks,
+                }
+            )
+            del tensor, buf
+        doc = {
+            "format": "torchfits-blocks",
+            "version": BLOCKS_VERSION,
+            "key_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest(),
+            "uri": redact_uri(key) if key else None,
+            "origin": token,
+            "byteorder": sys.byteorder,
+            "values": values,
+            "page": PAGE,
+            "checksum": "crc32",
+            "created": time.time(),
+            "hdus": hdus,
+        }
+        raw_index = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        index_offset = _align(cursor, PAGE)
+        out.write(b"\0" * (index_offset - cursor))
+        out.write(raw_index)
+        total = _align(index_offset + len(raw_index), PAGE)
+        out.write(b"\0" * (total - out.tell()))
+        out.seek(0)
+        out.write(
+            _HEAD.pack(
+                BLOCKS_MAGIC,
+                BLOCKS_VERSION,
+                len(raw_index),
+                total,
+                zlib.crc32(raw_index),
+                0,
+                index_offset,
+            )
+        )
+        _maybe_fsync(out)
+
+
+# --------------------------------------------------------------------------
+# Reading blocks entries.
+
+
+@dataclass(frozen=True)
+class BlocksIndex:
+    path: Path
+    stamp: tuple[int, int, int]
+    doc: dict[str, Any]
+
+    def hdu(self, ref: Any) -> dict[str, Any] | None:
+        """The stored image entry for HDU *ref* (int or name), or ``None``."""
+        hdus = self.doc["hdus"]
+        if isinstance(ref, bool):
+            return None
+        if isinstance(ref, int):
+            if 0 <= ref < len(hdus) and hdus[ref].get("index") == ref:
+                entry = hdus[ref]
+                return entry if entry.get("kind") == "image" else None
+            return None
+        if isinstance(ref, str):
+            wanted = ref.strip().upper()
+            if not wanted or wanted == "AUTO" or any(c in wanted for c in ",[]"):
+                return None
+            for entry in hdus:
+                if wanted in (n.upper() for n in entry.get("names", ())):
+                    return entry if entry.get("kind") == "image" else None
+        return None
+
+
+_index_memo: dict[str, BlocksIndex] = {}
+
+
+def open_blocks(path: Path) -> BlocksIndex:
+    """Parse and check a blocks entry's header and index (memoised by stamp).
+
+    Raises :class:`ValueError` for a file that is not a complete, current
+    blocks entry for this host (wrong magic/version/byte order, truncated,
+    index checksum mismatch).
+    """
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        stamp = _stamp(st)
+        hit = _index_memo.get(str(path))
+        if hit is not None and hit.stamp == stamp:
+            return hit
+        head = os.pread(fd, PAGE, 0)
+        if len(head) < _HEAD.size:
+            raise ValueError(f"{path}: truncated blocks entry")
+        magic, version, index_len, total, crc, _, index_offset = _HEAD.unpack_from(head)
+        if magic != BLOCKS_MAGIC:
+            raise ValueError(f"{path}: not a torchfits blocks entry")
+        if version != BLOCKS_VERSION:
+            raise ValueError(f"{path}: blocks format version {version} unsupported")
+        if total != st.st_size:
+            raise ValueError(
+                f"{path}: blocks entry is {st.st_size} bytes, its header says {total}"
+            )
+        if index_offset + index_len > total:
+            raise ValueError(f"{path}: blocks index lies past the end of the file")
+        raw = os.pread(fd, index_len, index_offset)
+        if zlib.crc32(raw) != crc:
+            raise ValueError(f"{path}: blocks index fails its checksum")
+        doc = json.loads(raw)
+        if doc.get("byteorder") != sys.byteorder:
+            raise ValueError(
+                f"{path}: blocks entry has {doc.get('byteorder')} byte order"
+            )
+    finally:
+        os.close(fd)
+    index = BlocksIndex(path, stamp, doc)
+    _index_memo[str(path)] = index
+    return index
+
+
+_verified_memo: dict[str, tuple[int, int, int]] = {}
+
+
+def verify_blocks(path: Path, index: BlocksIndex | None = None) -> None:
+    """Check every block's CRC-32; raise :class:`IntegrityError` on mismatch."""
+    index = index or open_blocks(path)
+    with open(path, "rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        if size == 0:
+            raise IntegrityError(errno.EIO, f"{path}: empty blocks entry")
+        with mmap.mmap(handle.fileno(), size, access=mmap.ACCESS_READ) as view:
+            for entry in index.doc["hdus"]:
+                for number, (offset, length, crc) in enumerate(entry.get("blocks", ())):
+                    if (
+                        offset + length > size
+                        or zlib.crc32(view[offset : offset + length]) != crc
+                    ):
+                        raise IntegrityError(
+                            errno.EIO,
+                            f"{path}: block {number} of HDU {entry['index']} "
+                            "fails its checksum",
+                        )
+
+
+def _verify_once(path: Path, index: BlocksIndex) -> None:
+    """Verify on first use: once per process, and once per entry when the
+    sidecar can record it (later processes trust the mark)."""
+    if not store.verify_datasum_enabled():
+        return
+    if _verified_memo.get(str(path)) == index.stamp:
+        return
+    meta = store.read_sidecar(path)
+    if meta.get("verified") == list(index.stamp):
+        _verified_memo[str(path)] = index.stamp
+        return
+    verify_blocks(path, index)
+    _verified_memo[str(path)] = index.stamp
+    fd = store._try_entry_lock(path)
+    if fd is None:
+        return
+    try:
+        meta = store.read_sidecar(path)
+        if meta:
+            meta["verified"] = list(index.stamp)
+            store.write_sidecar(path, meta)
+    finally:
+        store._release(fd)
+
+
+def _torch_dtype(name: str) -> "torch.dtype":
+    import torch
+
+    dtype = getattr(torch, name, None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"blocks entry: unknown dtype {name!r}")
+    return dtype
+
+
+def read_blocks(
+    path: Path,
+    hdu: Any,
+    *,
+    pin_memory: bool = False,
+    verify: bool | None = None,
+) -> "torch.Tensor | None":
+    """HDU *hdu* of a blocks entry as a tensor, or ``None`` if not stored.
+
+    By default the tensor maps the entry's pages copy-on-write (zero copy:
+    in-place edits stay private to the tensor). With *pin_memory* the array
+    is read with ``pread`` straight into page-locked host memory, ready for a
+    ``non_blocking`` copy to a CUDA device. Blocks are checked against their
+    CRC-32 on first use (see :func:`_verify_once`); ``verify=True`` checks
+    them on this read, ``False`` skips the check. A failed check raises
+    :class:`IntegrityError`.
+    """
+    import torch
+
+    index = open_blocks(path)
+    entry = index.hdu(hdu)
+    if entry is None:
+        return None
+    if verify is None:
+        _verify_once(path, index)
+    elif verify:
+        verify_blocks(path, index)
+    dtype = _torch_dtype(entry["dtype"])
+    shape = tuple(entry["shape"])
+    nbytes = int(entry["nbytes"])
+    offset = int(entry.get("offset", 0))
+    if nbytes == 0:
+        return torch.empty(shape, dtype=dtype)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if pin_memory:
+            out = torch.empty(shape, dtype=dtype, pin_memory=True)
+            _pread_into(fd, out, offset, nbytes)
+            return out
+        view = mmap.mmap(fd, nbytes, offset=offset, access=mmap.ACCESS_COPY)
+    finally:
+        os.close(fd)
+    count = nbytes // torch.empty((), dtype=dtype).element_size()
+    return torch.frombuffer(view, dtype=dtype, count=count).view(shape)
+
+
+def _pread_into(fd: int, out: "torch.Tensor", offset: int, nbytes: int) -> None:
+    import torch
+
+    buf = memoryview(out.reshape(-1).view(torch.uint8).numpy())
+    done = 0
+    while done < nbytes:
+        got = os.preadv(fd, [buf[done:]], offset + done)
+        if got <= 0:
+            raise IntegrityError(errno.EIO, "blocks entry ends early")
+        done += got
+
+
+def read_blocks_into(path: Path, hdu: Any, out: "torch.Tensor") -> bool:
+    """``pread`` HDU *hdu* into the contiguous tensor *out* (same dtype/shape).
+
+    Returns ``False`` when the HDU is not stored. Used to fill a caller's
+    (pinned or shared) buffer without an intermediate copy.
+    """
+    index = open_blocks(path)
+    entry = index.hdu(hdu)
+    if entry is None:
+        return False
+    _verify_once(path, index)
+    if (
+        tuple(out.shape) != tuple(entry["shape"])
+        or str(out.dtype).removeprefix("torch.") != entry["dtype"]
+        or not out.is_contiguous()
+    ):
+        raise ValueError("read_blocks_into: out does not match the stored array")
+    if int(entry["nbytes"]):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            _pread_into(fd, out, int(entry["offset"]), int(entry["nbytes"]))
+        finally:
+            os.close(fd)
+    return True
+
+
+def drop_corrupt(path: Path, exc: BaseException) -> None:
+    """Remove a derived entry that failed a check (the next use derives it)."""
+    _log.warning("dropping corrupt decoded cache entry %s: %s", path, exc)
+    _index_memo.pop(str(path), None)
+    _verified_memo.pop(str(path), None)
+    _valid_memo.pop(str(path), None)
+    store.remove_entry(path)
+
+
+# --------------------------------------------------------------------------
+# Dataset-facing resolution.
+
+
+def resolve(
+    item: str,
+    layout: str,
+    *,
+    cache_dir: Path | None = None,
+    fetch: Callable[[str], str] | None = None,
+    values: str = "physical",
+) -> Path:
+    """Path of a current derived entry for *item*, deriving it if needed.
+
+    *fetch(item)* returns a local path for a remote *item* whose raw entry is
+    not cached (the dataset's own resolve, with its prefetch bookkeeping).
+    """
+    origin = origin_of(item, cache_dir=cache_dir)
+    dest = derived_path(origin, layout, values, cache_dir)
+    if is_current(dest, origin, layout, values):
+        store.touch(dest)
+        store.count("decoded_hits")
+        return dest
+    if origin.local is None and fetch is not None:
+        origin = origin_of(fetch(item), cache_dir=cache_dir)
+    path, _ = ensure_derived(origin, layout, values=values, cache_dir=cache_dir)
+    return path
+
+
+__all__ = [
+    "LAYOUTS",
+    "BlocksIndex",
+    "Origin",
+    "check_layout",
+    "derived_name",
+    "drop_corrupt",
+    "ensure_derived",
+    "is_current",
+    "layout_of_name",
+    "open_blocks",
+    "origin_of",
+    "read_blocks",
+    "read_blocks_into",
+    "resolve",
+    "verify_blocks",
+    "write_blocks_layout",
+    "write_fits_layout",
+]

@@ -256,6 +256,8 @@ _stats: dict[str, float] = {
     "remote_retries": 0,
     "remote_errors": 0,
     "remote_evictions": 0,
+    "decoded_hits": 0,
+    "decoded_derivations": 0,
 }
 _stats_lock = threading.Lock()
 
