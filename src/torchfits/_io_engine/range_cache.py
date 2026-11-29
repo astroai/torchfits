@@ -84,6 +84,11 @@ class PartialUnsupported(RuntimeError):
     """This object cannot be read partially here; use a full download."""
 
 
+class _DataFileReplaced(RangeSourceChanged):
+    """The data file was evicted or replaced while bytes were written to it:
+    they landed in an unlinked file and must not be recorded."""
+
+
 # ---------------------------------------------------------------------------
 # configuration
 # ---------------------------------------------------------------------------
@@ -582,7 +587,10 @@ class RangeEntry:
             if head:
                 fd = self._open_fd()
                 os.pwrite(fd, head, 0)
-                self._record([(0, len(head))])
+                try:
+                    self._record([(0, len(head))])
+                except _DataFileReplaced:
+                    self._resync()  # the head is fetched again when needed
             if body is not None:
                 self.close_stream()
                 if head is not None and len(head) < self.size:
@@ -659,7 +667,12 @@ class RangeEntry:
                 written = 0
                 while written < len(view):
                     written += os.pwrite(fd, view[written:], offset + written)
-            self._record([(o, o + len(b)) for o, b in staged])
+            try:
+                self._record([(o, o + len(b)) for o, b in staged])
+            except _DataFileReplaced:
+                # Prefetched into a file that is gone: drop them (the read
+                # fetches what it still needs).
+                self._resync()
 
     def ensure(
         self,
@@ -675,10 +688,23 @@ class RangeEntry:
         (after dropping the entry) when the remote object changed under the
         cached version.
         """
+        wanted = list(ranges)
+        try:
+            return self._ensure_once(wanted, gap, defer)
+        except _DataFileReplaced:
+            # Evicted (and maybe re-created) by another process while this
+            # fetch wrote: follow the index and fetch again, once.
+            with self._lock:
+                self._resync()
+            try:
+                return self._ensure_once(wanted, gap, defer)
+            except _DataFileReplaced as exc:
+                raise RangeSourceChanged(str(exc)) from exc
+
+    def _ensure_once(self, wanted: list[Range], gap: int, defer: bool) -> int:
         with self._lock:
             assert self.stat is not None and self.data_path is not None
             _count(ensure_calls=1)
-            wanted = list(ranges)
             if not defer and self._staged:
                 # missing() counts staged bytes as cached, but the caller
                 # reads the data file next: a background prefetch may have
@@ -803,6 +829,17 @@ class RangeEntry:
         if _fsync_enabled() and self._fd is not None:
             os.fsync(self._fd)
         with _flock(self.lock_path):
+            if self._fd is not None:
+                # The bytes went through the descriptor: they are only in
+                # the cache if it still names the file at data_path (another
+                # process may have evicted it, or evicted and re-created it,
+                # meanwhile; NFS/Lustre can also serve a stale name).
+                held = os.fstat(self._fd)
+                ident = _file_ident(self.data_path)
+                if held.st_nlink == 0 or ident != (held.st_dev, held.st_ino):
+                    raise _DataFileReplaced(
+                        f"{self.source.key}: cache file replaced during the read"
+                    )
             raw = self._load_index()
             have = self.ranges
             if raw is not None and raw.get("data") == self.data_path.name:
@@ -810,11 +847,12 @@ class RangeEntry:
                     (int(s), int(e)) for s, e in raw.get("ranges", []) if s < e
                 )
             elif raw is not None:
-                # Another process moved the entry to a new version; the bytes
-                # just written belong to a file it already unlinked.
+                # Another process moved the entry to another file (a new
+                # version, or the same one re-created); the bytes just
+                # written belong to a file it already unlinked.
                 self._adopt(raw)
-                raise RangeSourceChanged(
-                    f"{self.source.key}: remote file changed during the read"
+                raise _DataFileReplaced(
+                    f"{self.source.key}: cache file replaced during the read"
                 )
             self.ranges = coalesce([*have, *done])
             self._write_index(self.stat, self.data_path.name, self.ranges)

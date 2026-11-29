@@ -316,3 +316,39 @@ def test_entry_evicted_and_recreated_elsewhere_never_serves_holes(server, tmp_pa
     assert ea.data_path is not None
     assert _bytes_at(ea.data_path, 1_000_000, 100_000) == blob[1_000_000:1_100_000]
     assert ea.read(2_000_000, 100) == blob[2_000_000:2_000_100]
+
+
+def test_eviction_during_a_fetch_never_poisons_the_shared_index(
+    server, tmp_path, monkeypatch
+):
+    """Bytes written through a descriptor of an evicted file must not be
+    recorded in the index of the file re-created under it (review H2)."""
+    root, base, _log = server
+    blob = _blob(3_000_000, seed=3)
+    (root / "p.bin").write_bytes(blob)
+    url = f"{base}/p.bin"
+    a = RangeCache(tmp_path / "shared", budget=1 << 30)
+    b = RangeCache(tmp_path / "shared", budget=1 << 30)
+    ea = _entry(a, url)
+    real = ea._record
+    raced = []
+
+    def racing_record(done):
+        if not raced:  # while A fetched, B evicted and re-created the entry
+            raced.append(True)
+            b._evict(ea.digest)
+            _entry(b, url)
+        real(done)
+
+    monkeypatch.setattr(ea, "_record", racing_record)
+    ea.ensure([(1_000_000, 1_000_100)], gap=0)
+    assert ea.read(1_000_000, 100) == blob[1_000_000:1_000_100]
+    # A fresh process trusts the index: what it claims must be on disk.
+    c = RangeCache(tmp_path / "shared", budget=1 << 30)
+    ec = _entry(c, url)
+    for start, end in ec.ranges:
+        assert ec.data_path is not None
+        assert _bytes_at(ec.data_path, start, end - start) == blob[start:end]
+    ec.ensure([(1_000_000, 1_000_100)], gap=0)
+    assert ec.data_path is not None
+    assert _bytes_at(ec.data_path, 1_000_000, 100) == blob[1_000_000:1_000_100]
