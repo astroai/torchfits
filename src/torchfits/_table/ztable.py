@@ -43,7 +43,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 
 FITS_BLOCK = 2880
@@ -569,6 +569,7 @@ class _Entry:
     pid: int
     nbytes: int = 0  # allocated (a partial copy is sparse)
     pinned: bool = False  # kept until exit (datasets hand it to workers)
+    used_ns: int = field(default_factory=time.monotonic_ns)  # last handed out
 
     def covers(
         self, columns: Optional[frozenset[int]], tiles: Optional[frozenset[int]]
@@ -587,6 +588,9 @@ class _Entry:
 # so copies are never dropped just because a newer one covers them.
 _MAX_ENTRIES = 16
 _MAX_BYTES = 4 << 30
+# A copy handed out this recently may not be open yet (another thread's
+# read is between localize() and its open): it outlives the budgets.
+_GRACE_NS = 10_000_000_000
 _lock = threading.Lock()
 _flags: "OrderedDict[tuple[Any, ...], Optional[tuple[int, tuple[str, ...]]]]" = (
     OrderedDict()
@@ -778,7 +782,11 @@ def _evict_locked(newest: _Entry) -> list[_Entry]:
         total = sum(e.nbytes for e in live)
         if len(live) <= _MAX_ENTRIES and total <= _MAX_BYTES:
             return dropped
-        victim = next((e for e in live if e is not newest), None)
+        now = time.monotonic_ns()
+        victim = next(
+            (e for e in live if e is not newest and now - e.used_ns >= _GRACE_NS),
+            None,
+        )
         if victim is None:
             return dropped
         for key, entries in list(_entries.items()):
@@ -880,6 +888,7 @@ def localize(
             if entry.covers(cols, tiles) and os.path.exists(entry.path):
                 _entries.move_to_end(key)
                 entry.pinned = entry.pinned or pin
+                entry.used_ns = time.monotonic_ns()
                 return entry.path, index
         key_lock = _key_locks.setdefault(key, threading.Lock())
     with key_lock:
@@ -887,6 +896,7 @@ def localize(
             for entry in _entries.get(key, []):
                 if entry.covers(cols, tiles) and os.path.exists(entry.path):
                     entry.pinned = entry.pinned or pin
+                    entry.used_ns = time.monotonic_ns()
                     return entry.path, index
         fd, out = tempfile.mkstemp(suffix=".fits", dir=_private_dir())
         os.close(fd)

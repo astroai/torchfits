@@ -672,6 +672,24 @@ def test_header_sizes_the_file_cannot_hold_are_refused(tmp_path):
         torchfits.table.read_torch(bad, 1)
 
 
+def test_a_copy_just_handed_out_survives_the_entry_budget(pair, monkeypatch):
+    # Another thread's read sits between localize() and its open: evicting
+    # (unlinking) the copy it was just given made that read fail with
+    # FITSFileNotFoundError. Copies handed out within the grace period stay.
+    _plain, packed = pair
+    torchfits.table.clear_cache()
+    monkeypatch.setattr(ztable, "_MAX_ENTRIES", 2)
+    first, _ = ztable.localize(packed, 2, row_ranges=[(0, 1)])
+    for tile in range(1, 6):
+        ztable.localize(packed, 2, row_ranges=[(tile * TILE, tile * TILE + 1)])
+    assert os.path.exists(first)
+    # Past the grace period the budget applies again.
+    monkeypatch.setattr(ztable, "_GRACE_NS", 0)
+    ztable.localize(packed, 2, row_ranges=[(7 * TILE, 7 * TILE + 1)])
+    assert not os.path.exists(first)
+    torchfits.table.clear_cache()
+
+
 def test_gzip_wrapped_compressed_table_still_reads(pair, tmp_path):
     # The size cap allows for the wrapper's own ratio: a .gz file is smaller
     # than the FITS bytes CFITSIO expands it to.
