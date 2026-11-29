@@ -13,7 +13,7 @@ every error names the file, the HDU, the band and the plane involved.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -112,6 +112,7 @@ class Band:
 
     name: str
     sci: Any
+    _: KW_ONLY
     ivar: Any = None
     variance: Any = None
     sigma: Any = None

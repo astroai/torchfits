@@ -127,6 +127,14 @@ def test_missing_extver_and_extname_name_the_file_and_band(tmp_path: Path) -> No
     assert path in str(info.value)
 
 
+def test_band_planes_after_sci_are_keyword_only() -> None:
+    """``Band(name, sci, *, ivar=..., ...)``: a third positional is refused,
+    so ``Band("g", 1, 2)`` cannot silently mean ``ivar=2``."""
+    assert Band("g", 1).sci == 1
+    with pytest.raises(TypeError):
+        Band("g", 1, 2)  # type: ignore[misc]
+
+
 def test_spec_errors_are_raised_at_construction(tmp_path: Path) -> None:
     path = str(_hst_like(tmp_path / "hst.fits", 3))
     with pytest.raises(ValueError, match="one of ivar=, variance= or sigma="):
