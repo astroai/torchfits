@@ -326,6 +326,24 @@ def _local_read_path(
     return resolve_local_path(path, cache_dir=cache_dir)
 
 
+def _item_read_path(dataset: Any, idx: int) -> str:
+    """Local path of map-style item *idx*, prefetching the next remote files.
+
+    A dataset whose files are all local (the usual case) skips the remote
+    checks on every item; the answer is computed once per dataset object.
+    """
+    files = dataset.files
+    cached = dataset.__dict__.get("_all_local_files")
+    if cached is None or cached[0] is not files or cached[1] != len(files):
+        cached = (files, len(files), not any(is_remote_url(f) for f in files))
+        dataset.__dict__["_all_local_files"] = cached
+    if cached[2]:
+        return files[idx]  # type: ignore[no-any-return]
+    return _local_read_path(
+        files[idx], prefetch_ahead=files[idx + 1 : idx + 3], cache_dir=dataset.cache_dir
+    )
+
+
 def _read_image(
     path: str,
     hdu: HduRef,
@@ -847,10 +865,7 @@ class FitsTensorDataset(Dataset[Any]):
         )
 
     def __getitem__(self, idx: int) -> Any:
-        ahead = self.files[idx + 1 : idx + 3]
-        path = _local_read_path(
-            self.files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
-        )
+        path = _item_read_path(self, idx)
         payload = self._load(path)
         if not self._return_label:
             return payload
@@ -1407,10 +1422,7 @@ class FitsSpectrumDataset(Dataset[Any]):
         return out
 
     def __getitem__(self, idx: int) -> Any:
-        ahead = self.files[idx + 1 : idx + 3]
-        path = _local_read_path(
-            self.files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
-        )
+        path = _item_read_path(self, idx)
         if self.column is not None:
             payload = self._read_table_arm(path)
         else:

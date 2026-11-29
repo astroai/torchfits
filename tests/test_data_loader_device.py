@@ -370,3 +370,19 @@ def test_table_batched_fetch_through_make_loader(tmp_path):
     tds = FitsTableDataset(path, transform=lambda r: {"A": r["A"] * 2})
     rows = tds.__getitems__([3])
     assert rows[0][0]["A"].item() == 6.0
+
+
+def test_local_dataset_skips_remote_checks_per_item(tmp_path, monkeypatch):
+    from torchfits.data import datasets
+
+    ds = FitsImageDataset(_images(tmp_path, 3))
+    ds[0]
+    calls = []
+    monkeypatch.setattr(datasets, "is_remote_url", lambda p: calls.append(p) or False)
+    for i in range(3):
+        ds[i]
+    assert calls == []
+    # Replacing the file list is noticed.
+    ds.files = list(ds.files) + ["https://example.invalid/x.fits"]
+    assert datasets._item_read_path(ds, 0) == ds.files[0]
+    assert calls  # re-checked against the new list
