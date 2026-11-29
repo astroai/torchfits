@@ -1318,3 +1318,27 @@ def test_persistent_partial_read_failures_are_typed_errors(server, faulty, no_ba
                 2,
                 2,
             )
+
+
+def test_cold_primary_header_is_one_small_pooled_request(server, faulty, monkeypatch):
+    """A header-only read of HDU 0 is one ranged GET of at most eight blocks,
+    sent on a keep-alive connection (no urllib opener), and a redirected
+    URL is still followed (item 5)."""
+    from torchfits._io_engine import remote_partial
+
+    base, log = server
+
+    def no_opener():
+        raise AssertionError("the first ranged GET went through urllib")
+
+    monkeypatch.setattr(range_fetch, "build_http_opener", no_opener)
+    mark = _mark(log)
+    header = torchfits.read_header(f"{base}/faulty.fits?k=hdr", 0)
+    assert header["NAXIS1"] == 1024
+    hits = _hits(log, "faulty.fits?k=hdr", mark)
+    assert len(hits) == 1 and hits[0][2] <= remote_partial.HEADER_PROBE_BYTES
+    monkeypatch.undo()
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    path, data = faulty
+    got = torchfits.read_subset(f"{base}/redirect/faulty.fits?k=redir", 0, 0, 0, 4, 4)
+    np.testing.assert_array_equal(np.asarray(got), data[:4, :4])

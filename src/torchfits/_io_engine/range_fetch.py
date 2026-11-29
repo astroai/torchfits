@@ -194,6 +194,8 @@ class HttpRangeSource:
     and re-validates redirects; later ranged GETs go straight to the final
     URL over a pooled connection (or through urllib again when a proxy is
     configured for the scheme, or when a pooled request is redirected).
+    Ranged GETs go out on a pooled connection from the first one; only a
+    redirect (or a proxy) takes the urllib path.
     Credentials from ``TORCHFITS_HTTP_AUTHORIZATION`` / ``_TOKEN`` are sent to
     the final URL only when the redirect policy would have kept them.
     """
@@ -468,11 +470,19 @@ class HttpRangeSource:
             raise ValueError(f"invalid byte range [{start}, {end})")
         # Pooled keep-alive requests bypass http_open: check here.
         _refuse_when_offline(self._url)
-        if self._final_url is None or _uses_proxy(self._final_url):
+        target = self._final_url or self._request_url
+        if _uses_proxy(target):
             return self._read_via_urllib(start, end, expect)
+        # Pooled keep-alive first, the very first request too (no urllib
+        # opener to build, and its connection serves the next ranges); a
+        # redirect answers None and urllib follows (and re-checks) it.
         result = self._read_pooled(start, end, expect)
         if result is None:
             return self._read_via_urllib(start, end, expect)
+        if self._final_url is None:
+            with self._lock:
+                if self._final_url is None:
+                    self._final_url = self._request_url
         return result
 
 

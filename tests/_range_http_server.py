@@ -11,7 +11,8 @@ Every request appends one line to the log: ``GET <path> <status> <bytes>
 <client port> <Range header or ->``, so tests can count requests, bytes and
 connections.
 
-Paths starting with ``/norange/`` ignore ``Range`` (always 200, whole file).
+Paths starting with ``/norange/`` ignore ``Range`` (always 200, whole file);
+``/redirect/<path>`` answers 302 to ``/<path>``.
 
 Fault injection (RC-7), counted per request path *with* its query string,
 so each test picks its own counter with an extra ``k=`` parameter:
@@ -97,6 +98,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             self._log(code, 0)
+            return
+        if self.path.startswith("/redirect/"):
+            self.send_response(302)
+            self.send_header("Location", self.path[len("/redirect") :])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self._log(302, 0)
             return
         path = urllib.parse.unquote(self.path.split("?", 1)[0])
         honor_range = True

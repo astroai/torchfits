@@ -219,14 +219,20 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_index_lock_in_child)
 
 
-def open_entry(url: str, *, stream: bool = False) -> RangeEntry:
+# Validating probe of a header-only read of the primary HDU: eight FITS
+# blocks (288 cards) instead of the general 64 KiB read-ahead.
+HEADER_PROBE_BYTES = 8 * 2880
+
+
+def open_entry(url: str, *, stream: bool = False, head_bytes: int = 0) -> RangeEntry:
     """The range-cache entry of *url*, opened and version-checked.
 
     ``stream=True`` keeps the opening request's body open for a read that
-    will want the file from its start (see :meth:`RangeEntry.open`).
+    will want the file from its start (see :meth:`RangeEntry.open`);
+    *head_bytes* sizes the validating probe of a new entry.
     """
     entry = default_range_cache().entry(range_source_for(url))
-    entry.open(stream=stream)
+    entry.open(stream=stream, head_bytes=head_bytes)
     return entry
 
 
@@ -689,7 +695,11 @@ class Localized:
 
 
 def _run(
-    url: str, plan: Callable[[Localized], _T], *, stream: bool = False
+    url: str,
+    plan: Callable[[Localized], _T],
+    *,
+    stream: bool = False,
+    head_bytes: int = 0,
 ) -> _T | None:
     """Open *url*'s entry, walk its headers and run *plan*; ``None`` = fall back.
 
@@ -698,7 +708,7 @@ def _run(
     for attempt in (0, 1):
         entry: RangeEntry | None = None
         try:
-            entry = open_entry(url, stream=stream)
+            entry = open_entry(url, stream=stream, head_bytes=head_bytes)
             local = Localized(url, entry)
             local.get(0)  # a plain FITS file at all? (gzip etc. fall back)
             return plan(local)
@@ -721,9 +731,9 @@ def _run(
     return None  # pragma: no cover
 
 
-def localize_headers(url: str) -> Localized | None:
+def localize_headers(url: str, *, head_bytes: int = 0) -> Localized | None:
     """Cache every header of *url* (metadata reads); ``None`` = fall back."""
-    return _run(url, lambda local: local)
+    return _run(url, lambda local: local, head_bytes=head_bytes)
 
 
 def localize_subset(
@@ -862,7 +872,8 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
     # Same contract as read(): https needs a libcurl build here, because a
     # file partial reads cannot serve falls back to CFITSIO's driver.
     guard_fits_path(path)
-    local = localize_headers(path)
+    primary = isinstance(hdu, int) and not isinstance(hdu, bool) and hdu == 0
+    local = localize_headers(path, head_bytes=HEADER_PROBE_BYTES if primary else 0)
     if local is None:
         return whole_file(path), hdu
     if isinstance(hdu, int) and not isinstance(hdu, bool):

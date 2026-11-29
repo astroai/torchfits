@@ -596,8 +596,10 @@ class RangeEntry:
                     f"{_shown(self.source)}: remote file changed during the read"
                 )
 
-    def _reset_to(self, stat: SourceStat) -> None:
-        """Start a fresh, empty data file for *stat* (caller holds the flock)."""
+    def _reset_to(self, stat: SourceStat, head: bytes | None = None) -> None:
+        """Start a fresh data file for *stat* (caller holds the flock),
+        holding *head* (the object's leading bytes) when given: one index
+        write for a new entry instead of two."""
         old = self.data_path
         # The descriptor may name an unlinked file.
         self._close_fd()
@@ -608,10 +610,24 @@ class RangeEntry:
         self._create_data_file(path, stat.size)
         self._ident = _file_ident(path)
         self._created = time.time()
-        self._write_index(stat, name, [])
+        ranges: list[Range] = []
+        if head:
+            head = head[: stat.size]
+            fd = os.open(path, os.O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            try:
+                view = memoryview(head)
+                written = 0
+                while written < len(view):
+                    written += os.pwrite(fd, view[written:], written)
+                if _fsync_enabled():
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            ranges = [(0, len(head))]
+        self._write_index(stat, name, ranges)
         self.stat = stat
         self.data_path = path
-        self.ranges = []
+        self.ranges = ranges
         self._staged = []  # fetched for the old version
         self._validated_at = time.monotonic()
         self.generation += 1
@@ -623,7 +639,7 @@ class RangeEntry:
         assert self.stat is not None
         return self.stat.size
 
-    def open(self, *, stream: bool = False) -> None:
+    def open(self, *, stream: bool = False, head_bytes: int = 0) -> None:
         """Load (or create) the entry and make sure its version is current.
 
         Validation costs one small ranged GET; when the leading bytes of the
@@ -670,6 +686,7 @@ class RangeEntry:
                         return
             # Validate (or learn) the version: one small ranged GET.
             head: bytes | None = None
+            head_written = False
             body: Any = None
             if raw is None or not self.ranges or self.ranges[0][0] != 0:
                 opener = getattr(self.source, "open_stream", None)
@@ -685,7 +702,9 @@ class RangeEntry:
                             got.close()
                             raise
                         return head, current, got
-                    head, current = self.source.read_range(0, OPEN_HEAD_BYTES)
+                    head, current = self.source.read_range(
+                        0, head_bytes or OPEN_HEAD_BYTES
+                    )
                     return head, current, None
 
                 head, current, body = _with_retries(probe, self.source)
@@ -714,13 +733,14 @@ class RangeEntry:
                     or self.data_path is None
                     or not self.data_path.is_file()
                 ):
-                    self._reset_to(current)
+                    self._reset_to(current, head)
+                    head_written = True  # in the new file and its index
                 else:
                     self._write_index(self.stat, self.data_path.name, self.ranges)
                     self._validated_at = time.monotonic()
                 self._touch()
                 self._checked_at = time.monotonic()
-            if head:
+            if head and not head_written:
                 fd = self._open_fd()
                 os.pwrite(fd, head, 0)
                 try:
