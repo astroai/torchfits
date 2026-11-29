@@ -1,0 +1,518 @@
+"""Fault injection against real servers and processes (RC-7).
+
+A fault-injecting HTTP server (``_fault_http_server.py``, out of process) and,
+when available, a local MinIO (``minio`` on PATH, ``$MINIO_BINARY``, or
+``pixi exec -s minio-server``) drive truncated bodies, dropped connections,
+throttling, 5xx/429, bad credentials, a full cache disk, concurrent writer
+processes and ``kill -9`` at every step of a transfer. The invariant: never a
+corrupt or partial cache entry -- a typed error or a successful retry.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+import _fault_http_server as fault
+from torchfits import _cache_store as store
+from torchfits._sources import base as source_base
+from torchfits.cache import CacheFullError
+from torchfits.data import remote
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32" or remote._fcntl is None, reason="POSIX processes"
+)
+
+SRC = str(Path(__file__).resolve().parents[1] / "src")
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    root = tmp_path_factory.mktemp("fault-server")
+    proc, port, log = fault.start(root)
+    yield f"http://127.0.0.1:{port}", log
+    proc.kill()
+    proc.wait()
+
+
+@pytest.fixture
+def cache(tmp_path, monkeypatch) -> Path:
+    import torchfits.http_util as hu
+
+    root = tmp_path / "cache"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(root))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    monkeypatch.setattr(hu, "_is_blocked_ip", lambda ip: False)
+    monkeypatch.setattr(source_base, "sleep", lambda s: None)
+    return root
+
+
+def _hits(log: Path, path: str) -> list[dict]:
+    return [h for h in fault.hits(log) if h["path"] == path]
+
+
+def _assert_clean(root: Path) -> None:
+    """Every entry in *root* is complete; no partial transfer is left."""
+    assert [p.name for p in root.glob("*.partial*")] == []
+    for entry in root.iterdir():
+        if store.is_entry_name(entry.name):
+            store.verify_fits_payload(entry, framed=True)
+
+
+def _client(code: str, cache_root: Path, extra_env: dict | None = None):
+    script = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, {src!r})
+        import torchfits.http_util as hu
+        hu._is_blocked_ip = lambda ip: False
+        from torchfits import _cache_store as store
+        from torchfits.data import remote
+        """
+    ).format(src=SRC) + textwrap.dedent(code)
+    env = {
+        **os.environ,
+        "TORCHFITS_REMOTE_CACHE": str(cache_root),
+        "TORCHFITS_LOCAL_CACHE": "off",
+        "PYTHONNOUSERSITE": "1",
+        **(extra_env or {}),
+    }
+    return subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+# ------------------------------------------------------------------ HTTP
+
+
+def test_dropped_connection_is_resumed_with_if_range(server, cache):
+    base, log = server
+    url = f"{base}/drop.fits?k=1&size=60000&drop=25000&times=1"
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == fault.fits_bytes(60000)
+    hits = _hits(log, "/drop.fits")
+    assert len(hits) == 2
+    assert hits[1]["range"] == "bytes=25000-" and hits[1]["if_range"] == fault.ETAG
+    _assert_clean(cache)
+
+
+def test_5xx_and_429_with_retry_after_are_retried(server, cache):
+    base, log = server
+    for code in (503, 429):
+        url = f"{base}/s{code}.fits?k=2&status={code}&times=2&retry_after=0"
+        assert Path(remote.resolve_local_path(url)).read_bytes() == (
+            fault.fits_bytes(20000)
+        )
+        assert len(_hits(log, f"/s{code}.fits")) == 3
+    _assert_clean(cache)
+
+
+def test_persistent_throttling_gives_a_typed_error_and_no_entry(server, cache):
+    base, log = server
+    url = f"{base}/always429.fits?k=3&status=429&times=-1"
+    with pytest.raises(source_base.TransientFetchError, match="HTTP 429"):
+        remote.resolve_local_path(url)
+    assert len(_hits(log, "/always429.fits")) == 1 + source_base.fetch_retries()
+    assert not remote.cache_path_for_url(url).exists()
+    _assert_clean(cache)
+
+
+def test_truncated_connection_close_body_is_never_cached(server, cache):
+    base, _log = server
+    url = f"{base}/cut.fits?k=4&size=60000&nolen=1&drop=30000&times=-1"
+    with pytest.raises(OSError, match="incomplete FITS download"):
+        remote.resolve_local_path(url)
+    assert not remote.cache_path_for_url(url).exists()
+    _assert_clean(cache)
+
+
+def test_concurrent_processes_fetch_once_per_node(server, cache):
+    base, log = server
+    url = f"{base}/shared.fits?k=5&size=200000&rate=2000000"
+    procs = [
+        _client(f"print(remote.resolve_local_path({url!r}))", cache) for _ in range(4)
+    ]
+    outs = [p.communicate(timeout=60) for p in procs]
+    assert all(p.returncode == 0 for p in procs), [o[1][-500:] for o in outs]
+    paths = {o[0].decode().strip() for o in outs}
+    assert len(paths) == 1
+    assert Path(paths.pop()).read_bytes() == fault.fits_bytes(200000)
+    assert len(_hits(log, "/shared.fits")) == 1
+    _assert_clean(cache)
+
+
+def test_concurrent_threads_under_a_budget_leave_only_whole_entries(
+    server, cache, monkeypatch
+):
+    base, _log = server
+    one = len(fault.fits_bytes(30000))
+    monkeypatch.setenv("TORCHFITS_CACHE_MAX_BYTES", str(4 * one))
+    urls = [f"{base}/b{i}.fits?k=6&size=30000" for i in range(12)]
+    errors: list[BaseException] = []
+
+    def worker(chunk: list[str]) -> None:
+        try:
+            for u in chunk:
+                Path(remote.resolve_local_path(u)).stat()
+        except FileNotFoundError:
+            pass  # evicted by a peer between resolve and stat: allowed
+        except BaseException as exc:  # noqa: BLE001 - recorded
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(urls[i::4],)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert errors == []
+    assert store.tier_usage(store.tiers()[0]) <= 4 * one + one  # one in flight
+    _assert_clean(cache)
+
+
+def test_kill_9_mid_transfer_leaves_a_resumable_partial(server, cache):
+    base, log = server
+    # Bodies are read in 1 MiB slices: the partial grows once per slice.
+    url = f"{base}/slow.fits?k=7&size=3000000&rate=2000000"
+    proc = _client(f"remote.resolve_local_path({url!r})", cache)
+    dest = remote.cache_path_for_url(url)
+    partial = store.partial_path(dest)
+    deadline = time.monotonic() + 30
+    while not (partial.exists() and partial.stat().st_size >= 1 << 20):
+        assert time.monotonic() < deadline and proc.poll() is None
+        time.sleep(0.02)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+    assert not dest.exists()
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == fault.fits_bytes(3000000)
+    resumed = [h for h in fault.hits(log) if h["path"] == "/slow.fits"][-1]
+    assert resumed["range"] is not None and resumed["if_range"] == fault.ETAG
+    _assert_clean(cache)
+
+
+@pytest.mark.parametrize("stage", ["promote", "sidecar"])
+def test_kill_9_around_promotion_never_leaves_a_corrupt_entry(server, cache, stage):
+    base, log = server
+    url = f"{base}/promote-{stage}.fits?k=8&size=50000"
+    if stage == "promote":
+        hook = """
+        import os, signal, pathlib
+        real = pathlib.Path.replace
+        def replace(self, target):
+            if not str(target).endswith(".json"):
+                os.kill(os.getpid(), signal.SIGKILL)
+            return real(self, target)
+        pathlib.Path.replace = replace
+        """
+    else:
+        hook = """
+        import os, signal
+        store.write_sidecar = lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL)
+        """
+    proc = _client(
+        textwrap.dedent(hook) + f"\nremote.resolve_local_path({url!r})\n", cache
+    )
+    proc.communicate(timeout=60)
+    assert proc.returncode == -signal.SIGKILL
+    dest = remote.cache_path_for_url(url)
+    if stage == "promote":
+        assert not dest.exists()
+        assert store.partial_path(dest).stat().st_size == len(fault.fits_bytes(50000))
+    else:
+        assert dest.exists() and not store.sidecar_path(dest).exists()
+    before = len(_hits(log, f"/promote-{stage}.fits"))
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == fault.fits_bytes(50000)
+    after = _hits(log, f"/promote-{stage}.fits")
+    if stage == "sidecar":
+        assert len(after) == before  # the promoted entry is whole: served
+    else:
+        # The complete partial's resume offset is past the end (416), so the
+        # transfer restarts cleanly.
+        assert after[-2]["range"] == f"bytes={len(fault.fits_bytes(50000))}-"
+        assert after[-1]["range"] is None
+    _assert_clean(cache)
+
+
+def test_cache_disk_full_raises_cache_full_and_leaves_nothing(server, cache):
+    base, _log = server
+    url = f"{base}/big.fits?k=9&size=400000"
+    code = """
+    import resource, signal
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, 100_000))
+    from torchfits.cache import CacheFullError
+    try:
+        remote.resolve_local_path({url!r})
+    except CacheFullError as exc:
+        print("CacheFullError", exc.errno)
+    """.format(url=url)
+    proc = _client(code, cache)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err.decode()[-800:]
+    assert out.decode().startswith("CacheFullError"), out
+    assert not remote.cache_path_for_url(url).exists()
+    _assert_clean(cache)
+    assert issubclass(CacheFullError, OSError)
+
+
+# ------------------------------------------------------------------ MinIO
+
+MINIO_USER = "torchfitsadmin"
+MINIO_PASSWORD = "torchfits-secret-pw"
+
+
+def _minio_binary() -> str | None:
+    exe = os.environ.get("MINIO_BINARY") or shutil.which("minio")
+    if exe:
+        return exe
+    pixi = shutil.which("pixi") or str(Path.home() / ".pixi" / "bin" / "pixi")
+    if not Path(pixi).exists():
+        return None
+    try:
+        out = subprocess.run(
+            [pixi, "exec", "-s", "minio-server", "which", "minio"],
+            capture_output=True,
+            timeout=300,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    path = out.stdout.decode().strip().splitlines()[-1:] or [""]
+    return path[0] if path[0] and Path(path[0]).exists() else None
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _sigv4_put_bucket(endpoint: str, bucket: str) -> None:
+    """Create a bucket with a hand-signed request (no AWS SDK needed)."""
+    host = urlsplit(endpoint).netloc
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    day = now.strftime("%Y%m%d")
+    region = "us-east-1"
+    empty = hashlib.sha256(b"").hexdigest()
+    signed = "host;x-amz-content-sha256;x-amz-date"
+    canonical = (
+        f"PUT\n/{bucket}\n\nhost:{host}\nx-amz-content-sha256:{empty}\n"
+        f"x-amz-date:{amz_date}\n\n{signed}\n{empty}"
+    )
+    scope = f"{day}/{region}/s3/aws4_request"
+    to_sign = (
+        f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+        f"{hashlib.sha256(canonical.encode()).hexdigest()}"
+    )
+    key = ("AWS4" + MINIO_PASSWORD).encode()
+    for part in (day, region, "s3", "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    request = urllib.request.Request(
+        f"{endpoint}/{bucket}",
+        method="PUT",
+        headers={
+            "x-amz-date": amz_date,
+            "x-amz-content-sha256": empty,
+            "Authorization": (
+                f"AWS4-HMAC-SHA256 Credential={MINIO_USER}/{scope}, "
+                f"SignedHeaders={signed}, Signature={signature}"
+            ),
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener.open(request, timeout=10).close()
+
+
+@pytest.fixture(scope="module")
+def minio(tmp_path_factory):
+    pytest.importorskip("obstore")
+    exe = _minio_binary()
+    if exe is None:
+        pytest.skip("minio server not available")
+    data = tmp_path_factory.mktemp("minio-data")
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            exe,
+            "server",
+            "--quiet",
+            "--address",
+            f"127.0.0.1:{port}",
+            "--console-address",
+            f"127.0.0.1:{_free_port()}",
+            str(data),
+        ],
+        env={
+            **os.environ,
+            "MINIO_ROOT_USER": MINIO_USER,
+            "MINIO_ROOT_PASSWORD": MINIO_PASSWORD,
+        },
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    endpoint = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            _sigv4_put_bucket(endpoint, "torchfits")
+            break
+        except OSError:
+            if proc.poll() is not None or time.monotonic() > deadline:
+                proc.kill()
+                pytest.skip("minio server did not start")
+            time.sleep(0.2)
+    yield endpoint
+    proc.kill()
+    proc.wait()
+
+
+@pytest.fixture
+def s3(minio, cache, monkeypatch):
+    for name, value in {
+        "AWS_ENDPOINT_URL": minio,
+        "AWS_ACCESS_KEY_ID": MINIO_USER,
+        "AWS_SECRET_ACCESS_KEY": MINIO_PASSWORD,
+        "AWS_REGION": "us-east-1",
+        "AWS_ALLOW_HTTP": "true",
+    }.items():
+        monkeypatch.setenv(name, value)
+    for name in ("AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_SKIP_SIGNATURE"):
+        monkeypatch.delenv(name, raising=False)
+    import obstore
+
+    from torchfits._sources.objstore import _store_for
+
+    def put(key: str, body: bytes) -> str:
+        obstore.put(_store_for("s3", "torchfits"), key, body)
+        return f"s3://torchfits/{key}"
+
+    return put
+
+
+def test_s3_objects_reach_datasets_and_stage(s3, cache, monkeypatch):
+    import torchfits
+    from torchfits._sources import objstore
+
+    monkeypatch.setattr(objstore, "PARALLEL_MIN_BYTES", 64 * 1024)
+    monkeypatch.setattr(objstore, "PART_BYTES", 40 * 1024)
+    big = fault.fits_bytes(300_000)
+    url = s3("deep/big.fits", big)
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == big
+    meta = store.read_sidecar(local)
+    assert meta["uri"] == url and meta["version"]["size"] == len(big)
+    small = {f"tiles/t{i}.fits": fault.fits_bytes(3000 + i) for i in range(12)}
+    urls = [s3(k, v) for k, v in small.items()]
+    staged = torchfits.stage(urls, workers=6)
+    for (key, body), u in zip(small.items(), urls):
+        assert Path(staged[u]).read_bytes() == body
+    _assert_clean(cache)
+
+
+def test_s3_partial_download_resumes_against_the_same_etag(s3, cache):
+    import json as _json
+
+    from torchfits._sources import ObjectStoreSource
+
+    body = fault.fits_bytes(100_000)
+    url = s3("resume.fits", body)
+    source = ObjectStoreSource(url)
+    version = source.stat()
+    dest = remote.cache_path_for_url(url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = store.partial_path(dest)
+    tmp.write_bytes(body[:30_000])
+    Path(str(tmp) + ".meta").write_text(_json.dumps({"etag": version.tag}))
+    seen: list[int] = []
+    source.download(tmp, progress=seen.append)
+    assert tmp.read_bytes() == body and seen[0] == 30_000
+
+
+def test_s3_object_replaced_mid_fetch_restarts_on_the_new_version(
+    s3, cache, monkeypatch
+):
+    from torchfits._sources import objstore
+
+    monkeypatch.setattr(objstore, "PARALLEL_MIN_BYTES", 64 * 1024)
+    monkeypatch.setattr(objstore, "PART_BYTES", 32 * 1024)
+    monkeypatch.setattr(objstore, "STREAMS", 2)
+    old, new = fault.fits_bytes(200_000), fault.fits_bytes(210_000)
+    url = s3("moving.fits", old)
+    import obstore
+
+    calls = {"n": 0}
+    real_get = obstore.get
+
+    def get(store_, key, options=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            obstore.put(store_, key, new)  # replaced between parts
+        return real_get(store_, key, options=options)
+
+    monkeypatch.setattr(obstore, "get", get)
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == new
+    assert calls["n"] > 2  # the stale parts were refused and refetched
+    _assert_clean(cache)
+
+
+def test_s3_bad_or_expired_credentials_are_a_typed_error(s3, cache, monkeypatch):
+    url = s3("private.fits", fault.fits_bytes(1000))
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "expired-or-wrong-secret-0000")
+    with pytest.raises(PermissionError) as info:
+        remote.resolve_local_path(url)
+    text = str(info.value) + "".join(getattr(info.value, "__notes__", []))
+    assert "expired-or-wrong-secret-0000" not in text
+    assert MINIO_PASSWORD not in text
+    assert not remote.cache_path_for_url(url).exists()
+    _assert_clean(cache)
+
+
+def test_s3_missing_object_is_file_not_found(s3, cache):
+    with pytest.raises(FileNotFoundError, match="s3://torchfits/nope.fits"):
+        remote.resolve_local_path("s3://torchfits/nope.fits")
+    _assert_clean(cache)
+
+
+def test_manifest_of_a_mixed_stage_carries_no_secrets(s3, server, cache, tmp_path):
+    import torchfits
+
+    base, _log = server
+    secret_url = (
+        f"{base}/signed.fits?k=10&X-Amz-Signature=supersecretsig&"
+        "X-Amz-Credential=AKIAFAKEKEY"
+    )
+    urls = [s3("m/a.fits", fault.fits_bytes(1000)), secret_url]
+    manifest = tmp_path / "manifest.json"
+    torchfits.stage(urls, manifest=manifest)
+    text = manifest.read_text()
+    assert "supersecretsig" not in text and "AKIAFAKEKEY" not in text
+    assert MINIO_PASSWORD not in text
+    doc = json.loads(text)
+    assert {e["source"] for e in doc["entries"]} >= {"s3://torchfits/m/a.fits"}
+    for path in cache.rglob("*"):
+        assert "supersecretsig" not in path.name
+        if path.is_file() and path.name.endswith(".json"):
+            assert "supersecretsig" not in path.read_text()
