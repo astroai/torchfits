@@ -680,7 +680,7 @@ failed system flush. The disk driver writes through `fwrite()`, so a full disk
 or a file-size limit usually surfaces only at the flush, whose result was
 ignored: closing the file reported success with its last blocks never written.
 
-Six more make CFITSIO safe to call from several threads at once, which the
+Seven more make CFITSIO safe to call from several threads at once, which the
 tile-parallel paths and multi-threaded data loaders do (none is upstream yet;
 each patch header says so):
 
@@ -697,6 +697,9 @@ each patch header says so):
   global, a data race on every locked call;
 - `file-close-lock`: the disk driver released a handle-table slot outside the
   lock that concurrent opens scan the table under;
+- `mem-close-lock`: the same for the memory driver (memory, `mem://` and
+  gzip files), whose gzip-writing close also read the slot's file pointer
+  after releasing the slot;
 - `thread-safe-lazy-init`: the "initialised" flag, the stream driver number
   and the decimal-point cache, computed on first use and read without the
   lock, are published with release/acquire atomics.

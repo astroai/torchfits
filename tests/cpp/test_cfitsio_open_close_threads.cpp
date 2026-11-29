@@ -13,6 +13,11 @@
 // dither table used to be published before it was filled
 // (cfitsio-4.7.0-randoms-publish): here every thread's first read is of a
 // dithered image, released at once, so the table is first used concurrently.
+// The memory driver's memTable had the same close-side race as handleTable,
+// and mem_close_comp() read the slot's fileptr after releasing the slot
+// (cfitsio-4.7.0-mem-close-lock): every round also creates and reads back a
+// memory file in a caller buffer, a "mem://" file and a gzip file, which
+// close through mem_close_keep(), mem_close_free() and mem_close_comp().
 //
 // Without a sanitizer it is a correctness check: every read equals the
 // pixels the first thread got (and the integer image its source), and every
@@ -22,8 +27,9 @@
 //       tests/cpp/test_cfitsio_open_close_threads.cpp <cfitsio objects built with
 //       -fsanitize=thread -D_REENTRANT> -lbz2 -lz -lcurl -lpthread
 //
-// it reports no race (it reported both races above before the patches).
+// it reports no race (it reported the races above before the patches).
 // The runner (run_all.sh) builds it against the vendored CFITSIO archive.
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -197,6 +203,50 @@ int main(int argc, char** argv) {
                 if (st || round != r || back != source) fail("reopen " + own, st);
                 fits_delete_file(f, &st);  // closes and removes it
                 if (st) fail("delete " + own, st);
+
+                // Memory files: one in a caller buffer (closes through
+                // mem_close_keep), "mem://" (mem_close_free), a gzip file
+                // written (mem_close_comp) and read back (mem_close_free).
+                {
+                    size_t memsize = 2880;
+                    void* mem = std::malloc(memsize);
+                    fitsfile* m = nullptr;
+                    st = 0;
+                    fits_create_memfile(&m, &mem, &memsize, 2880, std::realloc, &st);
+                    fits_create_img(m, SHORT_IMG, 2, naxes, &st);
+                    std::vector<short> img(source);
+                    fits_write_img(m, TSHORT, 1, kNx * kNy, img.data(), &st);
+                    fits_close_file(m, &st);
+                    m = nullptr;
+                    fits_open_memfile(&m, "membuf", READONLY, &mem, &memsize, 0, nullptr, &st);
+                    std::vector<short> mback(kNx * kNy);
+                    fits_read_img(m, TSHORT, 1, kNx * kNy, nullptr, mback.data(), &anynul, &st);
+                    fits_close_file(m, &st);
+                    std::free(mem);
+                    if (st || mback != source) fail("memory file", st);
+
+                    m = nullptr;
+                    st = 0;
+                    fits_create_file(&m, "mem://", &st);
+                    fits_create_img(m, SHORT_IMG, 2, naxes, &st);
+                    fits_close_file(m, &st);
+                    if (st) fail("mem:// file", st);
+
+                    const std::string gz = own + ".gz";
+                    m = nullptr;
+                    st = 0;
+                    fits_create_file(&m, ("!" + gz).c_str(), &st);
+                    fits_create_img(m, SHORT_IMG, 2, naxes, &st);
+                    fits_write_img(m, TSHORT, 1, kNx * kNy, img.data(), &st);
+                    fits_close_file(m, &st);
+                    m = nullptr;
+                    fits_open_file(&m, gz.c_str(), READONLY, &st);
+                    std::fill(mback.begin(), mback.end(), 0);
+                    fits_read_img(m, TSHORT, 1, kNx * kNy, nullptr, mback.data(), &anynul, &st);
+                    fits_close_file(m, &st);
+                    if (st || mback != source) fail("gzip file " + gz, st);
+                    std::remove(gz.c_str());
+                }
 
                 // A failed open leaves an error message on the shared stack.
                 fitsfile* missing = nullptr;
