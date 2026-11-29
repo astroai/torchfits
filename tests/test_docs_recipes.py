@@ -42,6 +42,7 @@ DOCS = ROOT / "docs"
 PAGES = [
     "migrate-astropy.md",
     "migrate-fitsio.md",
+    "performance.md",
 ]
 
 COMPARATORS = ("astropy", "fitsio")

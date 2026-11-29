@@ -35,6 +35,7 @@ nav = [
     "cli.md",
     "cli-recipes.md",
     "python-workflows.md",
+    "performance.md",
     "examples.md",
     "examples-transforms.md",
     "examples-ml.md",
