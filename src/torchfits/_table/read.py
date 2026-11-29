@@ -120,6 +120,15 @@ def _localize_remote_scan(
     return found.path, found.index, found
 
 
+def _localize_compressed_table(path: Any, hdu: Any, **request: Any) -> tuple[Any, Any]:
+    """``(path, hdu)`` of a decoded copy of a tile-compressed (``ZTABLE``)
+    table HDU, holding the row tiles and columns the read needs; anything
+    else is unchanged (see :mod:`._table.ztable`)."""
+    from . import ztable
+
+    return ztable.localize(path, hdu, **request)
+
+
 _COMPLEX_ERR = (
     "complex table columns (TFORM 'C'/'M') are not supported by the Arrow "
     "table APIs (pyarrow has no complex type); use torchfits.table.read_torch() "
@@ -289,6 +298,11 @@ def scan(
         # The shape_cells branch re-enters scan() on the local copy.
         lazy=not shape_cells,
     )
+    local, hdu = _localize_compressed_table(
+        path, hdu, columns=columns, row_slice=row_slice, where=where
+    )
+    if local is not path:
+        path, windows = local, None
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     header, columns = _read_prelude(path, hdu, columns, where)
@@ -375,6 +389,9 @@ def read(
     encoding = DecodeSpec(encoding, decode_errors)
     pa = _require_pyarrow()
     path, hdu = _localize_remote_table(
+        path, hdu, columns=columns, row_slice=row_slice, rows=rows, where=where
+    )
+    path, hdu = _localize_compressed_table(
         path, hdu, columns=columns, row_slice=row_slice, rows=rows, where=where
     )
     if isinstance(hdu, str):
@@ -513,6 +530,14 @@ def read_torch(
         start_row=start_row,
         num_rows=num_rows,
     )
+    path, hdu = _localize_compressed_table(
+        path,
+        hdu,
+        columns=columns,
+        where=where,
+        start_row=start_row,
+        num_rows=num_rows,
+    )
     if not (isinstance(hdu, int) and columns is None):
         _header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
     import torchfits
@@ -574,6 +599,11 @@ def scan_torch(
         where=where,
         batch_size=batch_size,
     )
+    local, hdu = _localize_compressed_table(
+        path, hdu, columns=columns, row_slice=row_slice, where=where
+    )
+    if local is not path:
+        path, windows = local, None
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     # Torch dict scans serve complex columns, so only the projection is
@@ -624,6 +654,13 @@ def reader(
 ) -> Any:
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
+    path = coerce_fits_path(path)
+    # A compressed table is decoded here, so the empty-result fallback below
+    # types its schema from the uncompressed header.
+    if not (isinstance(path, str) and "://" in path):  # URLs: scan() decodes
+        path, hdu = _localize_compressed_table(
+            path, hdu, columns=columns, row_slice=row_slice, where=where
+        )
     if isinstance(hdu, str):
         # Resolve now: the empty-result fallback must type the schema from
         # the requested HDU, not from HDU 1 (r5a-15).

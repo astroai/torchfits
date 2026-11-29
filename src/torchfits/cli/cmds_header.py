@@ -202,6 +202,25 @@ def _format_card_line(card: Any) -> str:
     return body
 
 
+def _stored_header(
+    path: str, index: int, hdu_obj: Any, *, inherit: bool = False
+) -> Any:
+    """The header as stored in the file.
+
+    An HDUList describes a tile-compressed table (ZTABLE) by the header of
+    the table it holds; this command shows the stored cards (ZTABLE, ZFORMn,
+    ZCTYPn, ...), as it does for compressed images.
+    """
+    if not hasattr(hdu_obj, "header"):
+        return torchfits.read_header(path, index, inherit=inherit)
+    if type(hdu_obj).__name__ == "TableHDURef":
+        from torchfits._table import ztable
+
+        if ztable.ztable_info(path, index) is not None:
+            return torchfits.read_header(path, index, inherit=inherit)
+    return hdu_obj.header
+
+
 def _print_headers_text(
     paths: list[str],
     hdu: str | None,
@@ -211,11 +230,7 @@ def _print_headers_text(
 ) -> None:
     first_block = True
     for path, index, hdu_obj in iter_file_hdu_pairs(paths, hdu, inherit=inherit):
-        header = (
-            hdu_obj.header
-            if hasattr(hdu_obj, "header")
-            else torchfits.read_header(path, index, inherit=inherit)
-        )
+        header = _stored_header(path, index, hdu_obj, inherit=inherit)
         cards = list(header.cards)
         if keywords:
             cards = [
@@ -245,9 +260,7 @@ def run(args: argparse.Namespace) -> int:
 
     pairs: list[tuple[str, int, Any]] = []
     for path, index, hdu in iter_file_hdu_pairs(paths, args.hdu, inherit=args.inherit):
-        header = (
-            hdu.header if hasattr(hdu, "header") else torchfits.read_header(path, index)
-        )
+        header = _stored_header(path, index, hdu, inherit=args.inherit)
         pairs.append((path, index, header))
 
     columns = (

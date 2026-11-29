@@ -114,8 +114,8 @@ A downstream consumer that closes the pipe early (`torchfits info many.fits | he
 | [`convert`](#convert) | Export tables to Parquet, CSV, TSV, Arrow, or render 1–7 band RGB PNGs |
 | [`copy`](#copy) | Byte-identical copy of a FITS file (CompImage tiles stay compressed) |
 | [`arith`](#arith) | Perform scalar or image-to-image arithmetic (+, -, *, /) |
-| [`compress`](#compress) | Tile-compress images using Rice, Gzip, or Hcompress algorithms |
-| [`decompress`](#decompress) | Uncompress tile-compressed FITS files to standard FITS |
+| [`compress`](#compress) | Tile-compress images using Rice, Gzip, or Hcompress algorithms (and binary tables with `--table`) |
+| [`decompress`](#decompress) | Uncompress tile-compressed FITS files (images and tables) to standard FITS |
 | [`transform`](#transform) | Apply astronomical stretch and normalization transforms |
 | [`setkey`](#setkey) | Insert, update, rename, or delete header keywords |
 | [`probe`](#probe) | Peek at local or remote HTTP(S) / VOSpace FITS headers without downloading |
@@ -434,7 +434,7 @@ its blank pixels, so its results are floating point.)
 
 ### `compress`
 
-Tile-compresses image HDUs using CFITSIO's compression architecture. Preserves non-image HDUs and table extensions.
+Tile-compresses image HDUs using CFITSIO's compression architecture. Preserves non-image HDUs and table extensions; with `--table` / `--table-only` it also tile-compresses binary tables, like `fpack -table` / `fpack -tableonly` (see [Tile-compressed tables](api-tables.md#tile-compressed-tables)). A table that is already tile-compressed stays compressed.
 
 The default `GZIP_1` codec is lossless for integer and floating-point images.
 Also available: `RICE_1`, `GZIP_2`, `HCOMPRESS_1`, and `PLIO_1`; `BZIP2_1` is
@@ -458,6 +458,9 @@ without writing the output.
 | `--quantize-method` | `subtractive_dither_1` | `subtractive_dither_1`, `subtractive_dither_2` (also keeps exact zeros; not with `HCOMPRESS_1`) or `no_dither` (default level `16`). |
 | `--dither-seed N` | picked from the clock | Dither seed `1..10000`; fixes the quantization so repeated runs write identical files. |
 | `--int-to-float` | off | Compress integer images as quantized floats, like `fpack -i2f` (lossy; default level `4` even with `GZIP_1`). Physical values (`BSCALE`/`BZERO` applied, `BLANK` pixels as NaN) are stored, so `decompress` writes them as `BITPIX = -32`. Not with `PLIO_1` or `-q 0`. |
+| `--table` | off | Also tile-compress every binary table with rows (lossless; fpack's per-column codecs: `RICE_1` for 32-bit integers, `GZIP_2` for other numbers, `GZIP_1` for the rest). Not with `--split hdu`. |
+| `--table-only` | off | Tile-compress binary tables only; every other HDU is copied byte for byte (images stay as they are). Does not load PyTorch. |
+| `--table-rows N` | about 10 MB of rows | Rows per table tile, with `--table` / `--table-only` |
 
 ```bash
 # Compress losslessly with default GZIP_1
@@ -482,6 +485,10 @@ torchfits compress science.fits science.fits.fz --algorithm GZIP_2 -q 0
 # fpack -i2f: quantize an integer (e.g. raw counts) image for higher compression
 torchfits compress raw.fits raw.fits.fz --algorithm RICE_1 --int-to-float -q 4
 
+# fpack -table / -tableonly: compress catalogs too, or only them
+torchfits compress --table survey.fits survey.fits.fz
+torchfits compress --table-only catalog.fits catalog.fits.fz --table-rows 100000
+
 # Split MEF file into individual compressed HDU files
 torchfits compress mef.fits --split hdu --out-dir /tmp/compressed_hdus
 
@@ -500,6 +507,11 @@ while `--tile` is in FITS order. Runnable side by side:
 ### `decompress`
 
 Expands tile-compressed `.fits.fz` files back into standard uncompressed FITS files.
+Tile-compressed tables (`ZTABLE`, from `fpack -table` or `compress --table`)
+are restored byte for byte as `funpack` restores them (header and data; a
+`.gz` input too) and every other HDU is copied unchanged; compressed images
+are then expanded as below. A file whose only compressed HDUs are tables is
+processed without loading PyTorch.
 
 A FITS primary HDU cannot hold a compressed image, so `compress` moves a
 primary image into HDU 1 behind an empty primary and marks it with `ZSIMPLE = T`

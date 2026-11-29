@@ -501,6 +501,7 @@ set(SOURCES
     table_reader_mmap.cpp
     table_reader_read.cpp
     table_reader_vla.cpp
+    ztable.cpp
 )
 
 # A dlopen'd Python extension is an MH_BUNDLE, and dyld does not expand
@@ -646,6 +647,8 @@ set_target_properties(_C PROPERTIES
 # CFITSIO comes from the core (see the comment above the core target). Link the
 # core first so fits_* resolves against it.
 target_link_libraries(_C PRIVATE torchfits_core)
+# ztable.cpp (tiled table compression) runs zlib itself, per tile, on the pool.
+target_link_libraries(_C PRIVATE ZLIB::ZLIB)
 # The core's headers (core/fits_core.h, core/metadata_api.h) are included by the
 # extension's own sources, so its include root has to be visible here too.
 target_include_directories(_C PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

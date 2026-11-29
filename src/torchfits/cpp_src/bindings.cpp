@@ -8,6 +8,7 @@ namespace nb = nanobind;
 
 void bind_fits(nb::module_& m);
 void bind_table(nb::module_& m);
+void bind_ztable(nb::module_& m);
 
 // The extension includes and links no libtorch: tensors leave it as DLPack
 // capsules adopted by torch's Python API (native_py.h). Importing it therefore
@@ -29,4 +30,5 @@ NB_MODULE(_C, m) {
     m.attr("__core_build_id__") = TORCHFITS_CORE_BUILD_ID;
     bind_fits(m);
     bind_table(m);
+    bind_ztable(m);
 }

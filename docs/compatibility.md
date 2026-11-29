@@ -76,6 +76,11 @@ except for a `where=` predicate that compares a string column.
 
 **Tables**
 
+- A tile-compressed table (`ZTABLE`, written by `fpack -table`) reads as the
+  table it stores on every path; 1.3 returned its raw tile columns (one row
+  per tile, byte-array cells). Table mutations refuse such a table, and
+  `table.write` / `table.writer` / `torchfits compress --table` write one; see
+  [Tile-compressed tables](api-tables.md#tile-compressed-tables).
 - A column whose `TTYPE` repeats an earlier column's name is named `COL<n>` on
   every path (1.3 dropped it from `read`/`scan` results while `schema()`
   listed it); see [Column names](api-tables.md#column-names).

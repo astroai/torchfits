@@ -79,6 +79,24 @@ class TableHDURef:
                 self._header = torchfits.read_header(
                     self._source_path, int(self._source_hdu)
                 )
+                from .._table import ztable
+
+                if ztable.is_ztable_header(self._header):
+                    # The table a tile-compressed HDU stores (see HDUList).
+                    from .. import _core_api as core
+                    from .card import _reassemble_longstr_cards
+                    from ..header_parser import fast_parse_header_cards
+
+                    text = core.read_header_string(
+                        self._source_path, int(self._source_hdu)
+                    )
+                    self._header = Header(
+                        _reassemble_longstr_cards(
+                            fast_parse_header_cards(
+                                ztable.uncompressed_header_text(text)
+                            )
+                        )
+                    )
             else:
                 self._header = Header()
         return self._header

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,7 @@ from torchfits._io_engine._tile_compression import (
     resolve_tile_dims,
 )
 from torchfits._io_engine.paths import cfitsio_base_path, has_bz2_support
+from torchfits._table import ztable
 
 from .common import (
     EXIT_OK,
@@ -133,6 +136,30 @@ def add_compress_parser(
             "(lossy; output images become BITPIX=-32; default level 4)"
         ),
     )
+    tables = parser.add_mutually_exclusive_group()
+    tables.add_argument(
+        "--table",
+        action="store_true",
+        help=(
+            "also tile-compress binary tables (lossless, like fpack -table; "
+            "per-column codecs as fpack picks them)"
+        ),
+    )
+    tables.add_argument(
+        "--table-only",
+        action="store_true",
+        help=(
+            "tile-compress binary tables only and copy every other HDU "
+            "unchanged (like fpack -tableonly)"
+        ),
+    )
+    parser.add_argument(
+        "--table-rows",
+        type=int,
+        default=None,
+        metavar="N",
+        help="rows per table tile (default: about 10 MB of rows, as fpack)",
+    )
     parser.set_defaults(func=run_compress)
 
 
@@ -143,7 +170,7 @@ def add_decompress_parser(
         "decompress",
         help="write uncompressed FITS",
         description=(
-            "Expand tile-compressed image HDUs. "
+            "Expand tile-compressed image and table HDUs. "
             "-j = PyTorch intra-op threads; -J = parallel file workers. "
             "Use --split hdu --out-dir for one file per image HDU."
         ),
@@ -226,23 +253,85 @@ def _parse_tile(text: str | None) -> tuple[int, ...] | None:
 
 
 def _compress_file(
-    input_path: str, output_path: str, *, algorithm: str, options: dict[str, Any]
+    input_path: str,
+    output_path: str,
+    *,
+    algorithm: str,
+    options: dict[str, Any],
+    tables: dict[str, Any] | None = None,
 ) -> None:
     # Write and post-edit a temp file; publish only once it is complete.
+    tables = tables or {}
+    mode = tables.get("mode")
     with staged_output(output_path) as temp_path:
-        _compress_to(input_path, temp_path, algorithm=algorithm, options=options)
+        stage = temp_path + ".stage.fits"
+        plain = temp_path + ".plain.fits"
+        try:
+            if mode == "table-only":
+                source = _plain_fits(input_path, plain)
+                ztable.compress_file(source, temp_path, tile_rows=tables.get("rows"))
+                return
+            # Tables that were tile-compressed stay compressed (fpack copies
+            # them); --table compresses every binary table.
+            keep = _compressed_table_indices(input_path)
+            if mode != "table" and not keep:
+                _compress_to(
+                    input_path, temp_path, algorithm=algorithm, options=options
+                )
+                return
+            moved = _compress_to(
+                input_path, stage, algorithm=algorithm, options=options
+            )
+            hdus = None if mode == "table" else {i + int(moved) for i in keep}
+            ztable.compress_file(
+                stage, temp_path, hdus=hdus, tile_rows=tables.get("rows")
+            )
+        finally:
+            for leftover in (stage, plain):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+
+
+def _compressed_table_indices(path: str) -> list[int]:
+    """HDU indices of the tile-compressed tables (ZTABLE) in ``path``."""
+    from torchfits import _core_api as core
+
+    return [
+        index
+        for index in range(1, int(core.read_num_hdus(path)))
+        if ztable.ztable_info(path, index) is not None
+    ]
+
+
+def _plain_fits(path: str, scratch: str) -> str:
+    """``path``, or its gzip/bzip2-unwrapped copy at ``scratch``."""
+    with open(cfitsio_base_path(path), "rb") as handle:
+        magic = handle.read(3)
+    if magic[:2] == b"\x1f\x8b":
+        import gzip as codec
+    elif magic == b"BZh":
+        import bz2 as codec  # type: ignore[no-redef]
+    else:
+        return cfitsio_base_path(path)
+    with codec.open(cfitsio_base_path(path), "rb") as src, open(scratch, "wb") as dst:
+        shutil.copyfileobj(src, dst, 8 << 20)
+    return scratch
 
 
 def _compress_to(
     input_path: str, output_path: str, *, algorithm: str, options: dict[str, Any]
-) -> None:
+) -> bool:
+    """Compress the images of ``input_path``; True when the primary image
+    moved to HDU 1 (every later HDU then sits one index further)."""
     with torchfits.open(input_path) as hdul:
         primary_image = len(hdul) > 0 and _naxis_has_data(hdul[0].header)
         torchfits.write(
             output_path, hdul, overwrite=True, compress=algorithm, **options
         )
     if not primary_image:
-        return
+        return False
     # A FITS primary cannot be compressed: the image moves to HDU 1 behind an
     # empty primary. Record that with ZSIMPLE (as fpack / CFITSIO do) so
     # decompress can put it back as the primary.
@@ -257,12 +346,35 @@ def _compress_to(
             output_path, 1, {"ZSIMPLE": (True, "file does conform to FITS standard")}
         )
         _refresh_checksums(output_path, 1)
+    return moved
 
 
 def _decompress_file(input_path: str, output_path: str) -> None:
     # Write and post-edit a temp file; publish only once it is complete.
     with staged_output(output_path) as temp_path:
-        _decompress_to(input_path, temp_path)
+        if not _compressed_table_indices(input_path):
+            _decompress_to(input_path, temp_path)
+            return
+        # Compressed tables expand byte for byte as funpack restores them;
+        # compressed images (if any) then expand as before.
+        stage = temp_path + ".stage.fits"
+        plain = temp_path + ".plain.fits"
+        try:
+            ztable.decompress_file(_plain_fits(input_path, plain), stage)
+            with torchfits.open(stage) as hdul:
+                images = any(
+                    is_compressed_image_header(hdul[i].header) for i in range(len(hdul))
+                )
+            if images:
+                _decompress_to(stage, temp_path)
+            else:
+                os.replace(stage, temp_path)
+        finally:
+            for leftover in (stage, plain):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
 
 
 def _decompress_to(input_path: str, output_path: str) -> None:
@@ -300,10 +412,17 @@ def _rewrite_file(
     *,
     compress: bool | str,
     options: dict[str, Any],
+    tables: dict[str, Any] | None = None,
 ) -> None:
     try:
         if isinstance(compress, str):
-            _compress_file(input_path, output_path, algorithm=compress, options=options)
+            _compress_file(
+                input_path,
+                output_path,
+                algorithm=compress,
+                options=options,
+                tables=tables,
+            )
         else:
             _decompress_file(input_path, output_path)
     except UsageError:
@@ -500,11 +619,14 @@ def _run_rewrite(
     *,
     compress: bool | str,
     options: dict[str, Any] | None = None,
+    tables: dict[str, Any] | None = None,
 ) -> int:
     options = options or {}
     split = getattr(args, "split", "file")
     if split == "file" and args.hdu is not None:
         raise UsageError("--hdu applies only with --split hdu")
+    if split == "hdu" and tables and tables.get("mode"):
+        raise UsageError("--table/--table-only do not apply with --split hdu")
     if split == "hdu":
         if isinstance(compress, str):
             _validate_compression_inputs(
@@ -519,16 +641,55 @@ def _run_rewrite(
             [pair[0] for pair in pairs], compress, None, options
         )
     file_jobs = resolve_file_jobs(int(args.file_jobs), len(pairs))
-    configure_torch_jobs(int(args.jobs))
+    tensors = _needs_tensors([pair[0] for pair in pairs], compress, tables)
+    if tensors:
+        configure_torch_jobs(int(args.jobs))
+    else:
+        _configure_native_jobs(int(args.jobs))
     run_file_jobs(
         pairs,
         lambda pair: _rewrite_file(
-            pair[0], pair[1], compress=compress, options=options
+            pair[0], pair[1], compress=compress, options=options, tables=tables
         ),
         file_jobs,
-        torch_runtime=True,
+        torch_runtime=tensors,
     )
     return EXIT_OK
+
+
+def _needs_tensors(
+    inputs: list[str], compress: bool | str, tables: dict[str, Any] | None
+) -> bool:
+    """Whether the rewrite touches images (PyTorch) or only tables.
+
+    Table compression and expansion run natively without PyTorch, so
+    ``compress --table-only`` and ``decompress`` of files whose only
+    compressed HDUs are tables skip its ~1 s import.
+    """
+    if isinstance(compress, str):
+        return not (tables and tables.get("mode") == "table-only")
+    from torchfits import _core_api as core
+
+    for path in inputs:
+        try:
+            listing = core.read_hdu_listing(path, int(core.read_num_hdus(path)))
+        except Exception:  # noqa: BLE001 - the rewrite reports the error
+            return True
+        cards = [ztable._cards(text) for _kind, text in listing]
+        if not any(ztable.is_ztable_cards(c) for c in cards):
+            return True  # the image/generic path
+        if any(ztable._logical_value(c, "ZIMAGE") for c in cards):
+            return True
+    return False
+
+
+def _configure_native_jobs(jobs: int) -> None:
+    """``-j`` for the native pool only (no PyTorch import)."""
+    if jobs < 0:
+        raise UsageError("--jobs must be >= 0 (0 = CPU count)")
+    from torchfits import _core
+
+    _core.set_thread_limit(max(1, os.cpu_count() or 1) if jobs == 0 else jobs)
 
 
 def run_compress(args: argparse.Namespace) -> int:
@@ -551,7 +712,17 @@ def run_compress(args: argparse.Namespace) -> int:
         compression_options(algo, **options)
     except (TypeError, ValueError) as exc:
         raise UsageError(_cli_option_names(str(exc))) from None
-    return _run_rewrite(args, compress=algo, options=options)
+    tables: dict[str, Any] = {"mode": None, "rows": None}
+    if getattr(args, "table", False):
+        tables["mode"] = "table"
+    elif getattr(args, "table_only", False):
+        tables["mode"] = "table-only"
+    rows = getattr(args, "table_rows", None)
+    if rows is not None:
+        if rows < 1:
+            raise UsageError(f"invalid --table-rows {rows}: must be positive")
+        tables["rows"] = rows
+    return _run_rewrite(args, compress=algo, options=options, tables=tables)
 
 
 def run_decompress(args: argparse.Namespace) -> int:

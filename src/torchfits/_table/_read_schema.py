@@ -559,6 +559,9 @@ def schema(
 
     from ._cell_shape import header_cell_shapes, shape_arrow_schema
 
+    from . import ztable
+
+    path, hdu = ztable.localize(path, hdu, row_ranges=[])
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     shapes = header_cell_shapes(torchfits.read_header(path, hdu), set(result.names))
@@ -584,6 +587,11 @@ def _schema_unshaped(
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
     encoding = DecodeSpec(encoding, decode_errors)
+    from . import ztable
+
+    # A tile-compressed table: its uncompressed header (and, for the
+    # data-based fallback below, its first row tile) from a decoded copy.
+    path, hdu = ztable.localize(path, hdu, columns=columns, row_ranges=[(0, 1)])
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
 
