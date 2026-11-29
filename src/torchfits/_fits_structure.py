@@ -12,7 +12,8 @@ from __future__ import annotations
 import bz2
 import gzip
 import os
-from typing import IO
+from dataclasses import dataclass
+from typing import IO, Iterator
 
 FITS_BLOCK = 2880
 FITS_CARD = 80
@@ -76,25 +77,52 @@ def skip_bytes(handle: ByteStream, n: int, size: int | None) -> int:
     return got
 
 
-def walk_fits_hdus(handle: ByteStream, size: int | None) -> int:
-    """Check that *handle* covers every HDU its headers declare.
+@dataclass(frozen=True)
+class HduExtent:
+    """Where one HDU sits in a byte stream (see :func:`iter_fits_hdus`).
+
+    ``cards`` maps each keyword to the raw bytes after its ``= `` indicator
+    (value and comment, first occurrence only). ``data_size`` is the
+    unpadded data-unit size, heap included (``hdu_data_size``).
+    """
+
+    index: int
+    header_start: int
+    data_start: int
+    data_size: int
+    cards: dict[str, bytes]
+
+    @property
+    def end(self) -> int:
+        """Offset just past the data unit's 2880-byte padding."""
+        return self.data_start + self.data_size + (-self.data_size % FITS_BLOCK)
+
+
+def iter_fits_hdus(
+    handle: ByteStream, size: int | None, *, check_data: bool = True
+) -> Iterator[HduExtent]:
+    """Yield each HDU's :class:`HduExtent` while walking *handle*.
 
     Header blocks are read up to each ``END`` card and each data unit is
-    sized from the header; a body that ends inside a header or a data unit
-    raises :class:`FitsStructureError`. A missing final 2880-byte pad is
-    tolerated (CFITSIO reads such files), and bytes after the last HDU that
-    do not start an ``XTENSION`` header are ignored as trailing junk.
-    *size* is the byte length for seekable files, ``None`` for streams.
-    Returns the number of HDUs walked.
+    sized from the header. A body that ends inside a header raises
+    :class:`FitsStructureError`; so does one that ends inside a data unit,
+    unless ``check_data=False`` (a caller that has not fetched the data
+    yet). A missing final 2880-byte pad is tolerated (CFITSIO reads such
+    files), and bytes after the last HDU that do not start an ``XTENSION``
+    header are ignored as trailing junk. *size* is the byte length for
+    seekable files, ``None`` for streams.
     """
     index = 0
+    offset = 0
     while True:
+        header_start = offset
         block = handle.read(FITS_BLOCK)
+        offset += len(block)
         if index == 0:
             if not block.startswith(b"SIMPLE  ="):
                 raise FitsStructureError("no primary header")
         elif not block or not b"XTENSION=".startswith(block[:9]):
-            return index
+            return
         cards: dict[str, bytes] = {}
         found_end = False
         while not found_end:
@@ -111,18 +139,44 @@ def walk_fits_hdus(handle: ByteStream, size: int | None) -> int:
             if len(block) < FITS_BLOCK:
                 raise FitsStructureError(f"HDU {index}: header ends before END card")
             block = handle.read(FITS_BLOCK)
+            offset += len(block)
         if len(block) < FITS_BLOCK:
             # CFITSIO refuses a header whose last 2880-byte record is short,
             # even when the END card itself arrived.
             raise FitsStructureError(f"HDU {index}: header record truncated")
         data_size = hdu_data_size(cards, index == 0)
-        got = skip_bytes(handle, data_size, size)
-        if got < data_size:
-            raise FitsStructureError(
-                f"HDU {index}: data truncated ({got} of {data_size} bytes)"
-            )
-        skip_bytes(handle, -data_size % FITS_BLOCK, size)
+        extent = HduExtent(index, header_start, offset, data_size, cards)
+        if check_data or size is None:
+            got = skip_bytes(handle, data_size, size)
+            if got < data_size:
+                raise FitsStructureError(
+                    f"HDU {index}: data truncated ({got} of {data_size} bytes)"
+                )
+            offset += got
+            offset += skip_bytes(handle, -data_size % FITS_BLOCK, size)
+        else:
+            # Seek only: the data unit itself is never read.
+            offset = min(extent.end, size)
+            handle.seek(offset)
+        yield extent
         index += 1
+
+
+def walk_fits_hdus(handle: ByteStream, size: int | None) -> int:
+    """Check that *handle* covers every HDU its headers declare.
+
+    Header blocks are read up to each ``END`` card and each data unit is
+    sized from the header; a body that ends inside a header or a data unit
+    raises :class:`FitsStructureError`. A missing final 2880-byte pad is
+    tolerated (CFITSIO reads such files), and bytes after the last HDU that
+    do not start an ``XTENSION`` header are ignored as trailing junk.
+    *size* is the byte length for seekable files, ``None`` for streams.
+    Returns the number of HDUs walked.
+    """
+    count = 0
+    for _extent in iter_fits_hdus(handle, size):
+        count += 1
+    return count
 
 
 def check_plain_fits_extent(path: str | os.PathLike[str]) -> bool:
