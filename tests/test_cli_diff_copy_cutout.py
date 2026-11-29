@@ -147,3 +147,26 @@ def test_cutout_box_extends_past_image_clamps(tmp_path):
     result = _run_cli("cutout", str(src), "-o", str(out), "--box", "0,0,10,10")
     assert result.returncode == 0, result.stdout + result.stderr
     assert torch.equal(torchfits.read_tensor(str(out)), data)
+
+
+def test_cutout_section_opens_the_section_once(tmp_path, monkeypatch):
+    """CFITSIO extracts an image section on every open; the cutout read the
+    header and the pixels through two opens, extracting it twice."""
+    from torchfits.cli.main import main
+
+    src = tmp_path / "img.fits"
+    data = np.arange(30 * 40, dtype=np.int16).reshape(30, 40)
+    torchfits.write(str(src), data, header={"CRPIX1": 10.0, "CRPIX2": 5.0})
+
+    def no_header_read(*args, **kwargs):
+        raise AssertionError("separate read_header of the section")
+
+    monkeypatch.setattr(torchfits, "read_header", no_header_read)
+    out = tmp_path / "cut.fits"
+    assert main(["cutout", f"{src}[3:20,5:25]", str(out)]) == 0
+    monkeypatch.undo()
+    np.testing.assert_array_equal(
+        torchfits.read_tensor(str(out), hdu=0).numpy(), data[4:25, 2:20]
+    )
+    header = torchfits.read_header(str(out), 0)
+    assert header["CRPIX1"] == 8.0 and header["CRPIX2"] == 1.0
