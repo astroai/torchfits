@@ -93,7 +93,7 @@ torchfits.table.read(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `path` | `str` | *(required)* | FITS file path |
+| `path` | `str` | *(required)* | FITS file path or HTTP(S) URL (read partially, see below) |
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Columns to read (`None` = all) |
 | `row_slice` | `slice` or `tuple[int,int]` or `None` | `None` | Row range |
@@ -139,6 +139,27 @@ df = torchfits.table.read(
     where="MAG_G < 20 AND DEC > 0",
 )
 print(df.num_rows, df.column_names)
+```
+
+**Remote tables.** For an `http(s)://` URL, `table.read`, `table.scan`,
+`table.read_torch`, `table.scan_torch` and `torchfits.read(url, hdu=...)`
+fetch the headers, then only the requested row window (`row_slice`, `rows`,
+`start_row`/`num_rows`) of the requested columns: whole rows when the rows
+are narrow, each column's bytes alone when a narrow projection meets wide
+rows. `where=` adds its columns to what is fetched (over the window, or the
+whole table without one) and filters locally, and variable-length columns
+fetch the heap cells of the selected rows only. Results are identical to a
+read of the downloaded file; see
+[Remote files](api-core-io.md#remote-files) for the cache, the opt-out and
+what falls back to a full download.
+
+```python
+rows = torchfits.table.read(
+    "https://archive.example.org/dr3/catalog.fits",
+    columns=["RA", "DEC", "MAG_G"],
+    row_slice=(1_000_000, 1_010_000),
+    where="MAG_G < 20",
+)
 ```
 
 ---

@@ -519,18 +519,14 @@ def test_previously_poisoned_cache_entry_is_refetched(tmp_path):
 def test_cached_copy_read_failure_names_the_url(tmp_path, monkeypatch):
     """A broken cached copy reports the URL it came from, not just a hash path."""
     import torchfits
-    from torchfits._io_engine import subset
 
     cached = tmp_path / "cached.fits"
     cached.write_bytes(b"SIMPLE  =" + b" " * 2871)  # FITS magic, broken header
     url = "https://example.test/broken.fits"
 
-    def no_range(*args, **kwargs):
-        raise subset.HttpRangeNotSatisfied("no ranges")
-
-    monkeypatch.setattr(subset, "read_subset_http", no_range)
+    # The server cannot serve ranges: the cutout reads a downloaded copy.
     monkeypatch.setattr(
-        "torchfits._io_engine.http_subset.locate_uncompressed_2d", no_range
+        "torchfits._io_engine.remote_partial.localize_headers", lambda url: None
     )
     monkeypatch.setattr(remote, "resolve_local_path", lambda p, **kw: str(cached))
     monkeypatch.setattr(
@@ -548,19 +544,15 @@ def test_python_fetched_https_works_without_libcurl(tmp_path, monkeypatch):
     import torch
 
     import torchfits
-    from torchfits._io_engine import paths, subset
+    from torchfits._io_engine import paths
 
     cached = tmp_path / "cached.fits"
     torchfits.write(str(cached), torch.arange(16.0).reshape(4, 4), overwrite=True)
     url = "https://example.test/image.fits"
 
-    def no_range(*args, **kwargs):
-        raise subset.HttpRangeNotSatisfied("no ranges")
-
     monkeypatch.setattr(paths, "has_curl_support", lambda: False)
-    monkeypatch.setattr(subset, "read_subset_http", no_range)
     monkeypatch.setattr(
-        "torchfits._io_engine.http_subset.locate_uncompressed_2d", no_range
+        "torchfits._io_engine.remote_partial.localize_headers", lambda url: None
     )
     monkeypatch.setattr(remote, "resolve_local_path", lambda p, **kw: str(cached))
     monkeypatch.setattr(

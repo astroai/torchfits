@@ -189,6 +189,9 @@ def read(
     plan_key: Any = None
     if (
         type(path) is str
+        # A URL is read through its partial local copy (or CFITSIO's
+        # network driver): there is no local file generation to replay on.
+        and "://" not in path
         and device == "cpu"
         and (mode == "auto" or mode == "image")
         and (mmap is True or mmap is False or mmap == "auto")

@@ -1,0 +1,1034 @@
+"""Partial remote reads: fetch only the bytes a read needs (RC-5 / PF-3).
+
+A read of an ``http(s)://`` URL is turned into a read of a *sparse local
+copy* (:mod:`.range_cache`): this module plans which byte ranges the local
+reader will touch, makes sure they are cached, and hands back the local path.
+Everything after that -- CFITSIO, the native table reader, scaling, null
+handling, ``where=`` evaluation -- is the ordinary local read, so results are
+identical to a read of the fully downloaded file.
+
+What is fetched:
+
+* every HDU header (walked by ranges with read-ahead; :func:`hdu_index`);
+* image cutouts (``read_subset``): only the image rows -- or row segments,
+  when rows are wide -- that the window covers, in every plane of a cube;
+* tile-compressed image cutouts: the binary-table rows of the tiles the
+  window intersects, then the heap bytes their descriptors point to;
+* whole-HDU reads (``read``): that HDU's data unit only;
+* tables: the row window (or the listed rows), narrowed to the projected
+  columns' bytes when rows are wide, plus the heap spans of the selected
+  variable-length cells; ``where=`` adds its columns to the projection.
+
+Anything the planner does not understand (gzip-compressed files, servers
+without Range support, filesystems without sparse files) makes the hook
+return ``None`` and the caller takes its full-download path, unchanged.
+``TORCHFITS_HTTP_PARTIAL=0`` forces that path for every read.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+from dataclasses import dataclass
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Optional,
+    Sequence,
+    TypeVar,
+    cast,
+)
+
+from torchfits._fits_structure import FitsStructureError, HduExtent, iter_fits_hdus
+from torchfits.http_util import HttpBlockedError, HttpRangeNotSatisfied
+
+from .range_cache import (
+    DEFAULT_GAP_BYTES,
+    PartialUnsupported,
+    Range,
+    RangeEntry,
+    coalesce,
+    default_range_cache,
+)
+from .range_fetch import HttpRangeSource, RangeSourceChanged
+
+_log = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+FITS_BLOCK = 2880
+# Header walk read-ahead: one miss fetches this much, so a run of small HDUs
+# costs one round trip instead of one per header.
+HEADER_READAHEAD = 64 * 1024
+
+
+def partial_enabled() -> bool:
+    """False when ``TORCHFITS_HTTP_PARTIAL=0`` forces full downloads.
+
+    Also false where the sparse cache cannot work (no ``os.pread`` /
+    ``os.pwrite``, i.e. Windows).
+    """
+    if not hasattr(os, "pwrite"):
+        return False
+    return os.environ.get("TORCHFITS_HTTP_PARTIAL", "").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def is_partial_url(path: Any) -> bool:
+    """True for an ``http(s)://`` URL that partial reads may serve."""
+    if not isinstance(path, str):
+        return False
+    lowered = path.lower()
+    if not lowered.startswith(("http://", "https://")):
+        return False
+    # CFITSIO extended syntax (``url[1][1:10,1:10]``) is CFITSIO's to parse.
+    return not path.rstrip().endswith("]")
+
+
+# ---------------------------------------------------------------------------
+# header cards
+# ---------------------------------------------------------------------------
+
+
+def card_text(raw: bytes | None) -> str | None:
+    """Value of a raw card tail (bytes after ``= ``): string or bare token."""
+    if raw is None:
+        return None
+    text = raw.decode("latin-1").lstrip()
+    if text.startswith("'"):
+        out: list[str] = []
+        i = 1
+        while i < len(text):
+            ch = text[i]
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                break
+            out.append(ch)
+            i += 1
+        return "".join(out).rstrip()
+    return text.split("/", 1)[0].strip()
+
+
+def card_int(cards: dict[str, bytes], key: str, default: int | None = None) -> int:
+    value = card_text(cards.get(key))
+    if value is None or value == "":
+        if default is None:
+            raise PartialUnsupported(f"header lacks {key}")
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        try:
+            as_float = float(value.replace("D", "E"))
+        except ValueError:
+            raise PartialUnsupported(f"{key}={value!r} is not an integer") from None
+        if not as_float.is_integer():
+            raise PartialUnsupported(f"{key}={value!r} is not an integer") from None
+        return int(as_float)
+
+
+@dataclass(frozen=True)
+class Hdu:
+    """One HDU of a remote file: where it is and the cards planning needs."""
+
+    extent: HduExtent
+
+    @property
+    def index(self) -> int:
+        return self.extent.index
+
+    @property
+    def cards(self) -> dict[str, bytes]:
+        return self.extent.cards
+
+    @property
+    def data_start(self) -> int:
+        return self.extent.data_start
+
+    @property
+    def data_end(self) -> int:
+        return self.extent.data_start + self.extent.data_size
+
+    @property
+    def xtension(self) -> str:
+        if self.index == 0:
+            return "PRIMARY"
+        return (card_text(self.cards.get("XTENSION")) or "").strip().upper()
+
+    @property
+    def is_compressed_image(self) -> bool:
+        return self.xtension == "BINTABLE" and (
+            (card_text(self.cards.get("ZIMAGE")) or "").upper() == "T"
+        )
+
+    @property
+    def is_table(self) -> bool:
+        return self.xtension in ("BINTABLE", "TABLE") and not self.is_compressed_image
+
+    def int(self, key: str, default: int | None = None) -> int:
+        return card_int(self.cards, key, default)
+
+    def text(self, key: str) -> str | None:
+        return card_text(self.cards.get(key))
+
+
+# ---------------------------------------------------------------------------
+# entries and the HDU index
+# ---------------------------------------------------------------------------
+
+_index_lock = threading.Lock()
+_index_memo: dict[tuple[str, str], _Walk] = {}
+
+
+def open_entry(url: str, *, stream: bool = False) -> RangeEntry:
+    """The range-cache entry of *url*, opened and version-checked.
+
+    ``stream=True`` keeps the opening request's body open for a read that
+    will want the file from its start (see :meth:`RangeEntry.open`).
+    """
+    entry = default_range_cache().entry(HttpRangeSource(url))
+    entry.open(stream=stream)
+    return entry
+
+
+def _reads_from_front(hdu: Any) -> bool:
+    """True when a whole-HDU read of *hdu* likely starts right after HDU 0's
+    header: the primary HDU, or HDU 1 (a table behind an empty primary)."""
+    if hdu is None or (isinstance(hdu, str) and hdu.strip().lower() == "auto"):
+        return True
+    return isinstance(hdu, int) and not isinstance(hdu, bool) and hdu in (0, 1)
+
+
+@dataclass
+class _Walk:
+    """The HDUs walked so far for one remote file version."""
+
+    hdus: list[Hdu]
+    complete: bool = False
+
+
+def hdu_index(
+    entry: RangeEntry, upto: int | None = None, *, want_data: bool = False
+) -> list[Hdu]:
+    """HDUs of the remote file, walked by Range requests (headers only).
+
+    With *upto*, the walk stops once HDU *upto* is known (or the file ends):
+    reaching HDU *k* costs the headers of HDUs 0..k, not of the whole file.
+    Without it every HDU is walked. The result is a prefix of the HDU list
+    when the walk stopped early.
+
+    ``want_data=True`` (the caller will read HDU *upto* whole) sizes the
+    request for its header like the extension before it, so that in a run of
+    equal extensions -- the usual MEF -- the data arrives with the header
+    instead of one round trip later.
+    """
+    assert entry.stat is not None
+    key = (entry.digest, entry.stat.version)
+    with entry._lock:
+        with _index_lock:
+            walk = _index_memo.get(key)
+        if walk is None:
+            walk = _Walk([])
+        else:
+            # The memo outlives the cached bytes (eviction, another cache
+            # directory): make sure every known header is still there -- a
+            # no-op when it is, concurrent ranged GETs instead of a walk
+            # when not.
+            spans = [(h.extent.header_start, h.data_start) for h in walk.hdus]
+            if want_data and upto is not None and upto < len(walk.hdus):
+                target_hdu = walk.hdus[upto]
+                spans.append((target_hdu.data_start, target_hdu.data_end))
+            entry.ensure(spans, gap=0)
+        target = upto if upto is not None else -1
+        if not walk.complete and (upto is None or target >= len(walk.hdus)):
+            if walk.hdus:
+                last = walk.hdus[-1].extent
+                start = (last.index + 1, min(last.end, entry.size))
+            else:
+                start = (0, 0)
+            reader = entry.reader(readahead=HEADER_READAHEAD)
+            reader.seek(start[1])
+            try:
+                complete = True
+                for extent in iter_fits_hdus(
+                    cast(Any, reader), entry.size, check_data=False, start=start
+                ):
+                    walk.hdus.append(Hdu(extent))
+                    if upto is not None and extent.index >= upto:
+                        complete = False
+                        break
+                    if want_data and upto is not None and extent.index == upto - 1:
+                        reader.set_readahead(
+                            _final_hop_readahead(walk.hdus, entry.size)
+                        )
+            except FitsStructureError as exc:
+                raise PartialUnsupported(f"not a plain FITS file: {exc}") from exc
+            walk.complete = complete
+        with _index_lock:
+            if len(_index_memo) > 256:
+                _index_memo.clear()
+            _index_memo[key] = walk
+        return walk.hdus
+
+
+# Cap on the speculative read-ahead of the final header hop.
+FINAL_HOP_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _final_hop_readahead(hdus: list[Hdu], size: int) -> int:
+    """Read-ahead for the header of the HDU after ``hdus[-1]`` when its data
+    is wanted too: the size of that previous extension (header + data), if it
+    is an extension; the plain header read-ahead otherwise."""
+    last = hdus[-1].extent
+    if last.index == 0:
+        return HEADER_READAHEAD
+    span = last.end - last.header_start
+    return max(HEADER_READAHEAD, min(span, FINAL_HOP_MAX_BYTES, size))
+
+
+# ---------------------------------------------------------------------------
+# TFORM layout
+# ---------------------------------------------------------------------------
+
+_TFORM = re.compile(r"^\s*(\d*)\s*([LXBIJKAEDCMPQ])(.*)$")
+_ELEM_BYTES = {
+    "L": 1,
+    "B": 1,
+    "A": 1,
+    "I": 2,
+    "J": 4,
+    "E": 4,
+    "K": 8,
+    "D": 8,
+    "C": 8,
+    "M": 16,
+    "P": 8,
+    "Q": 16,
+}
+
+
+@dataclass(frozen=True)
+class Column:
+    index: int  # 1-based TTYPE/TFORM number
+    name: str
+    offset: int  # byte offset in the row
+    width: int  # bytes in the row
+    vla: str | None  # "P"/"Q" for variable-length arrays
+    heap_code: str | None  # element type of the heap array
+
+
+def _field_bytes(repeat: int, code: str) -> int:
+    if code == "X":
+        return (repeat + 7) // 8
+    return repeat * _ELEM_BYTES[code]
+
+
+def binary_columns(hdu: Hdu) -> list[Column]:
+    """Byte layout of a BINTABLE row (raises PartialUnsupported if odd)."""
+    nfields = hdu.int("TFIELDS", 0)
+    columns: list[Column] = []
+    offset = 0
+    for i in range(1, nfields + 1):
+        tform = hdu.text(f"TFORM{i}") or ""
+        match = _TFORM.match(tform.upper())
+        if match is None:
+            raise PartialUnsupported(f"unparsed TFORM{i}={tform!r}")
+        repeat = int(match.group(1)) if match.group(1) else 1
+        code = match.group(2)
+        vla = heap_code = None
+        if code in ("P", "Q"):
+            vla = code
+            rest = match.group(3).lstrip()
+            heap_code = rest[:1] if rest[:1] in _ELEM_BYTES or rest[:1] == "X" else None
+            if heap_code is None or heap_code in ("P", "Q"):
+                raise PartialUnsupported(f"unparsed VLA TFORM{i}={tform!r}")
+        width = _field_bytes(repeat, code)
+        name = (hdu.text(f"TTYPE{i}") or "").strip()
+        columns.append(Column(i, name, offset, width, vla, heap_code))
+        offset += width
+    if offset != hdu.int("NAXIS1"):
+        raise PartialUnsupported(
+            f"TFORM widths ({offset}) disagree with NAXIS1 ({hdu.int('NAXIS1')})"
+        )
+    return columns
+
+
+def _heap_bytes(code: str, nelem: int) -> int:
+    if code == "X":
+        return (nelem + 7) // 8
+    return nelem * _ELEM_BYTES[code]
+
+
+def heap_spans(
+    entry: RangeEntry,
+    hdu: Hdu,
+    columns: Sequence[Column],
+    row_ranges: Sequence[Range],
+) -> list[Range]:
+    """Absolute heap ranges of the VLA cells of *columns* in *row_ranges*.
+
+    The row bytes (descriptors) must already be cached. Rows are 0-based
+    half-open ``[first, stop)`` spans.
+    """
+    import numpy as np
+
+    vla = [c for c in columns if c.vla is not None]
+    if not vla:
+        return []
+    rowbytes = hdu.int("NAXIS1")
+    nrows = hdu.int("NAXIS2")
+    heap_base = hdu.data_start + hdu.int("THEAP", rowbytes * nrows)
+    starts: list[Any] = []
+    stops: list[Any] = []
+    step = max(1, (64 << 20) // max(1, rowbytes))
+    chunks = [
+        (a, min(stop, a + step))
+        for first, stop in row_ranges
+        for a in range(first, stop, step)
+    ]
+    for first, stop in chunks:
+        raw = entry.read(hdu.data_start + first * rowbytes, (stop - first) * rowbytes)
+        rows = np.frombuffer(raw, dtype=np.uint8).reshape(stop - first, rowbytes)
+        for col in vla:
+            assert col.heap_code is not None
+            if col.vla == "P":
+                cell = np.ascontiguousarray(rows[:, col.offset : col.offset + 8])
+                desc = cell.view(">i4").astype(np.int64)
+            else:
+                cell = np.ascontiguousarray(rows[:, col.offset : col.offset + 16])
+                desc = cell.view(">i8").astype(np.int64)
+            nelem = desc[:, 0]
+            off = desc[:, 1]
+            if col.heap_code == "X":
+                nbytes = (nelem + 7) // 8
+            else:
+                nbytes = nelem * _ELEM_BYTES[col.heap_code]
+            keep = nbytes > 0
+            if not bool(keep.any()):
+                continue
+            begin = heap_base + off[keep]
+            starts.append(begin)
+            stops.append(begin + nbytes[keep])
+    if not starts:
+        return []
+    begin = np.concatenate(starts)
+    end = np.concatenate(stops)
+    if bool((begin < hdu.data_start).any()) or bool((end > entry.size).any()):
+        raise PartialUnsupported("VLA descriptor points outside the file")
+    return _coalesce_arrays(begin, end, DEFAULT_GAP_BYTES)
+
+
+def _coalesce_arrays(begin: Any, end: Any, gap: int) -> list[Range]:
+    """:func:`coalesce` for numpy arrays of starts and stops (many spans)."""
+    import numpy as np
+
+    order = np.argsort(begin, kind="stable")
+    begin = begin[order]
+    end = end[order]
+    reach = np.maximum.accumulate(end)
+    breaks = np.nonzero(begin[1:] > reach[:-1] + gap)[0] + 1
+    first = np.concatenate(([0], breaks))
+    last = np.concatenate((breaks - 1, [len(begin) - 1]))
+    return [(int(begin[a]), int(reach[b])) for a, b in zip(first, last)]
+
+
+# ---------------------------------------------------------------------------
+# planners
+# ---------------------------------------------------------------------------
+
+
+def _image_axes(hdu: Hdu) -> list[int]:
+    naxis = hdu.int("NAXIS", 0)
+    return [hdu.int(f"NAXIS{i}") for i in range(1, naxis + 1)]
+
+
+def plan_image_subset(hdu: Hdu, x1: int, y1: int, x2: int, y2: int) -> list[Range]:
+    """Row (segment) ranges of an uncompressed image window, every plane."""
+    axes = _image_axes(hdu)
+    if len(axes) < 2:
+        return []
+    elem = abs(hdu.int("BITPIX")) // 8
+    n1, n2 = axes[0], axes[1]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(n1, x2), min(n2, y2)
+    if x2 <= x1 or y2 <= y1:
+        return []
+    planes = 1
+    for n in axes[2:]:
+        planes *= n
+    row = n1 * elem
+    base = hdu.data_start
+    out: list[Range] = []
+    if (n1 - (x2 - x1)) * elem <= DEFAULT_GAP_BYTES:
+        for p in range(planes):
+            plane = base + p * n2 * row
+            out.append((plane + y1 * row, plane + y2 * row))
+    else:
+        seg = (x2 - x1) * elem
+        for p in range(planes):
+            plane = base + p * n2 * row + x1 * elem
+            for y in range(y1, y2):
+                start = plane + y * row
+                out.append((start, start + seg))
+    return out
+
+
+def _tile_rows(hdu: Hdu, x1: int, y1: int, x2: int, y2: int) -> list[int]:
+    """0-based table rows of the compressed tiles a window intersects."""
+    zaxes = [hdu.int(f"ZNAXIS{i}") for i in range(1, hdu.int("ZNAXIS") + 1)]
+    if len(zaxes) < 2:
+        return list(range(hdu.int("NAXIS2")))
+    tiles = [
+        hdu.int(f"ZTILE{i}", zaxes[0] if i == 1 else 1)
+        for i in range(1, len(zaxes) + 1)
+    ]
+    if any(t <= 0 for t in tiles):
+        raise PartialUnsupported(f"invalid ZTILE {tiles}")
+    counts = [(n + t - 1) // t for n, t in zip(zaxes, tiles)]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(zaxes[0], x2), min(zaxes[1], y2)
+    if x2 <= x1 or y2 <= y1:
+        return []
+    spans = [
+        range(x1 // tiles[0], (x2 - 1) // tiles[0] + 1),
+        range(y1 // tiles[1], (y2 - 1) // tiles[1] + 1),
+        *(range(c) for c in counts[2:]),
+    ]
+    strides = [1]
+    for c in counts[:-1]:
+        strides.append(strides[-1] * c)
+    rows = [0]
+    for axis, span in enumerate(spans):
+        rows = [r + t * strides[axis] for r in rows for t in span]
+    rows.sort()
+    if rows and rows[-1] >= hdu.int("NAXIS2"):
+        raise PartialUnsupported("tile grid larger than the compressed table")
+    return rows
+
+
+def _rows_to_ranges(rows: Iterable[int]) -> list[Range]:
+    out: list[Range] = []
+    for r in rows:
+        if out and out[-1][1] == r:
+            out[-1] = (out[-1][0], r + 1)
+        else:
+            out.append((r, r + 1))
+    return out
+
+
+def _table_row_bytes(
+    hdu: Hdu, columns: Sequence[Column] | None, row_ranges: Sequence[Range]
+) -> list[Range]:
+    """Byte ranges of *row_ranges*, narrowed to *columns* when rows are wide."""
+    rowbytes = hdu.int("NAXIS1")
+    base = hdu.data_start
+    whole = [(base + a * rowbytes, base + b * rowbytes) for a, b in row_ranges]
+    if not columns:
+        return whole
+    fields = coalesce((c.offset, c.offset + c.width) for c in columns)
+    selected = sum(e - s for s, e in fields)
+    nrows = sum(b - a for a, b in row_ranges)
+    if rowbytes - selected <= DEFAULT_GAP_BYTES or nrows * len(fields) > 1_000_000:
+        return whole
+    out: list[Range] = []
+    for a, b in row_ranges:
+        for r in range(a, b):
+            row = base + r * rowbytes
+            out.extend((row + s, row + e) for s, e in fields)
+    return out
+
+
+def _select_columns(
+    all_columns: Sequence[Column], names: Optional[Sequence[str]]
+) -> list[Column] | None:
+    """Columns named in *names* (case-insensitive); ``None`` = all."""
+    if not names:
+        return None
+    wanted = {str(n).strip().upper() for n in names}
+    picked = [c for c in all_columns if c.name.strip().upper() in wanted]
+    if len({c.name.strip().upper() for c in picked}) < len(wanted):
+        return None  # an unknown name: the reader raises; fetch everything
+    return picked
+
+
+def where_columns(where: Optional[str]) -> list[str] | None:
+    """Columns a ``where=`` predicate reads; ``None`` if it cannot be parsed."""
+    if where is None:
+        return []
+    try:
+        from torchfits._where import _parse_where_expression, _where_columns_from_ast
+
+        return list(_where_columns_from_ast(_parse_where_expression(where)))
+    except Exception:  # noqa: BLE001 - the reader reports the real error
+        return None
+
+
+# ---------------------------------------------------------------------------
+# the hooks
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Localized:
+    """A remote file served from its sparse local copy."""
+
+    url: str
+    entry: RangeEntry
+    version: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.version and self.entry.stat is not None:
+            self.version = self.entry.stat.version
+
+    @property
+    def hdus(self) -> list[Hdu]:
+        """Every HDU (walks the whole file's headers once)."""
+        self._check_version()
+        return hdu_index(self.entry)
+
+    def get(self, index: int, *, want_data: bool = False) -> Hdu:
+        """HDU *index*, walking only as far as it; IndexError past the end.
+
+        ``want_data``: the caller reads that HDU whole (see hdu_index).
+        """
+        self._check_version()
+        hdus = hdu_index(self.entry, upto=index, want_data=want_data)
+        if index >= len(hdus):
+            raise IndexError(index)
+        return hdus[index]
+
+    @property
+    def path(self) -> str:
+        assert self.entry.data_path is not None
+        return str(self.entry.data_path)
+
+    def resolve(self, hdu: Any, *, want_data: bool = False) -> int:
+        """Index of *hdu* (int or EXTNAME) with torchfits' own lookup rules."""
+        from .._errors import HDUNotFoundError
+
+        if isinstance(hdu, bool):
+            raise PartialUnsupported("bool HDU")
+        if isinstance(hdu, int):
+            if hdu >= 0:
+                try:
+                    self.get(hdu, want_data=want_data)
+                    return hdu
+                except IndexError:
+                    pass
+            raise HDUNotFoundError.for_request(self.url, hdu, len(self.hdus))
+        if isinstance(hdu, str):
+            import torchfits._C as cpp
+
+            self.hdus  # a name may be on any HDU: every header must be cached
+            try:
+                return int(cpp.resolve_hdu_name_cached(self.path, hdu))
+            except Exception as exc:  # noqa: BLE001 - re-raised typed
+                raise HDUNotFoundError.for_request(
+                    self.url, hdu, len(self.hdus)
+                ) from exc
+        raise PartialUnsupported(f"HDU selector {hdu!r}")
+
+    def _check_version(self) -> None:
+        stat = self.entry.stat
+        if stat is None or stat.version != self.version:
+            # The entry moved to another version (a change seen by another
+            # reader of the same URL): what was planned is for the old one.
+            raise RangeSourceChanged(f"{self.url}: remote file changed")
+
+    def ensure(self, ranges: Iterable[Range], *, defer: bool = False) -> None:
+        self._check_version()
+        self.entry.ensure(ranges, defer=defer)
+
+
+def _run(
+    url: str, plan: Callable[[Localized], _T], *, stream: bool = False
+) -> _T | None:
+    """Open *url*'s entry, walk its headers and run *plan*; ``None`` = fall back.
+
+    A remote change detected mid-read drops the entry and starts over once.
+    """
+    for attempt in (0, 1):
+        entry: RangeEntry | None = None
+        try:
+            entry = open_entry(url, stream=stream)
+            local = Localized(url, entry)
+            local.get(0)  # a plain FITS file at all? (gzip etc. fall back)
+            return plan(local)
+        except RangeSourceChanged:
+            if attempt == 0:
+                continue
+            raise
+        except (PartialUnsupported, HttpRangeNotSatisfied) as exc:
+            _log.debug("partial read of %s not possible: %s", url, exc)
+            return None
+        except HttpBlockedError:
+            raise
+        finally:
+            if entry is not None:
+                entry.close_stream()
+    return None  # pragma: no cover
+
+
+def localize_headers(url: str) -> Localized | None:
+    """Cache every header of *url* (metadata reads); ``None`` = fall back."""
+    return _run(url, lambda local: local)
+
+
+def localize_subset(
+    url: str, hdu: Any, x1: int, y1: int, x2: int, y2: int
+) -> tuple[Localized, int] | None:
+    """Headers plus the bytes an image window needs (``read_subset``)."""
+
+    def plan(local: Localized) -> tuple[Localized, int]:
+        index = local.resolve(hdu)
+        ensure_subset(local, index, x1, y1, x2, y2)
+        return local, index
+
+    return _run(url, plan)
+
+
+def ensure_subset(
+    local: Localized, index: int, x1: int, y1: int, x2: int, y2: int
+) -> None:
+    """Fetch what a window of HDU *index* needs into *local*'s cache."""
+    h = local.get(index)
+    if h.is_compressed_image:
+        rows = _tile_rows(h, x1, y1, x2, y2)
+        row_ranges = _rows_to_ranges(rows)
+        local.ensure(_table_row_bytes(h, None, row_ranges))
+        columns = binary_columns(h)
+        local.ensure(heap_spans(local.entry, h, columns, row_ranges))
+    elif h.xtension in ("PRIMARY", "IMAGE"):
+        local.ensure(plan_image_subset(h, x1, y1, x2, y2))
+    # Anything else: headers suffice for the reader to raise its own error.
+
+
+def ensure_table_rows(
+    local: Localized,
+    index: int,
+    *,
+    columns: Optional[Sequence[str]],
+    row_ranges: Optional[Sequence[Range]],
+    where: Optional[str] = None,
+    defer: bool = False,
+) -> None:
+    """Fetch a table's row window(s) for the projected columns (+ heap).
+
+    ``defer=True`` (a background prefetch) fetches the row bytes into memory
+    only (see ``RangeEntry.commit_staged``); heap cells, which need the row
+    descriptors on disk, are left to the read itself.
+    """
+    h = local.get(index)
+    if not h.is_table:
+        # An image (or compressed image) read through a table entry point:
+        # the reader raises its own error; or it is an image read() with
+        # row options, which needs the whole unit.
+        local.ensure([(h.data_start, h.data_end)])
+        return
+    nrows = h.int("NAXIS2", 0)
+    if row_ranges is None:
+        row_ranges = [(0, nrows)]
+    row_ranges = [(max(0, a), min(nrows, b)) for a, b in row_ranges if b > a]
+    row_ranges = [r for r in row_ranges if r[1] > r[0]]
+    if h.xtension == "TABLE":
+        local.ensure(_table_row_bytes(h, None, row_ranges), defer=defer)
+        return
+    all_columns = binary_columns(h)
+    names: list[str] | None = None
+    if columns:
+        extra = where_columns(where)
+        if extra is not None:
+            names = [*columns, *extra]
+    selected = _select_columns(all_columns, names)
+    local.ensure(_table_row_bytes(h, selected, row_ranges), defer=defer)
+    if defer:
+        return
+    vla_cols = [c for c in (selected or all_columns) if c.vla is not None]
+    if vla_cols:
+        local.ensure(heap_spans(local.entry, h, vla_cols, row_ranges))
+
+
+def localize_table(
+    url: str,
+    hdu: Any,
+    *,
+    columns: Optional[Sequence[str]] = None,
+    row_ranges: Optional[Sequence[Range]] = None,
+    where: Optional[str] = None,
+) -> tuple[Localized, int] | None:
+    """Headers plus a table read's bytes (``table.read`` / ``scan`` / ``read``)."""
+
+    def plan(local: Localized) -> tuple[Localized, int]:
+        index = local.resolve(hdu)
+        ensure_table_rows(
+            local, index, columns=columns, row_ranges=row_ranges, where=where
+        )
+        return local, index
+
+    return _run(url, plan, stream=row_ranges is None and _reads_from_front(hdu))
+
+
+def row_ranges_for(
+    *,
+    start_row: int = 1,
+    num_rows: int = -1,
+    rows: Optional[Sequence[int]] = None,
+) -> list[Range] | None:
+    """0-based half-open row spans from torchfits' row arguments.
+
+    ``start_row`` is 1-based and ``num_rows=-1`` means "to the end" (``None``
+    is returned for the whole table); ``rows`` are 0-based indices.
+    """
+    if rows is not None:
+        try:
+            picked = sorted({int(r) for r in rows})
+        except (TypeError, ValueError):
+            return None
+        if any(r < 0 for r in picked):
+            return None
+        return _rows_to_ranges(picked)
+    first = max(0, int(start_row) - 1)
+    if num_rows is None or int(num_rows) < 0:
+        if first == 0:
+            return None
+        return [(first, 1 << 62)]
+    return [(first, first + int(num_rows))]
+
+
+def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
+    """``(path, hdu)`` for a header-only read of a possibly remote *path*.
+
+    An ``http(s)://`` URL becomes its sparse local copy with every header
+    cached (no data bytes), and an EXTNAME becomes its index; errors for an
+    HDU the file does not have name the URL. Anything else -- local paths,
+    partial reads disabled or impossible -- comes back unchanged.
+    """
+    if not (partial_enabled() and is_partial_url(path)):
+        return path, hdu
+    from .paths import guard_fits_path
+
+    # Same contract as read(): https needs a libcurl build here, because a
+    # file partial reads cannot serve falls back to CFITSIO's driver.
+    guard_fits_path(path)
+    local = localize_headers(path)
+    if local is None:
+        return path, hdu
+    if isinstance(hdu, int) and not isinstance(hdu, bool):
+        if hdu >= 0:
+            local.resolve(hdu)  # walks HDUs 0..hdu only
+    elif isinstance(hdu, str) and hdu.strip().lower() != "auto":
+        hdu = local.resolve(hdu)
+    else:
+        # The HDU count, or autodetection: every header.
+        local.hdus
+    return local.path, hdu
+
+
+def localize_read(
+    path: str,
+    hdu: Any,
+    *,
+    columns: Optional[Sequence[str]] = None,
+    start_row: int = 1,
+    num_rows: int = -1,
+    mode: str = "auto",
+    autodetect_hdu: Callable[[str], int] | None = None,
+) -> tuple[str, Any]:
+    """``(path, hdu)`` for ``torchfits.read`` of a possibly remote *path*.
+
+    Fetches the headers plus, per requested HDU, its whole data unit -- or,
+    for a table, the requested row window and columns -- and returns the
+    sparse local copy. Unchanged when partial reads are off or impossible.
+    """
+    if not (partial_enabled() and is_partial_url(path)):
+        return path, hdu
+    whole = start_row == 1 and (num_rows is None or num_rows < 0)
+
+    def plan(local: Localized) -> tuple[str, Any]:
+        target = hdu
+        if target is None or (
+            isinstance(target, str) and target.strip().lower() == "auto"
+        ):
+            if autodetect_hdu is None:
+                raise PartialUnsupported("HDU autodetection unavailable")
+            local.hdus  # autodetection may look at every header
+            target = int(autodetect_hdu(local.path))
+        if isinstance(target, (list, tuple)):
+            for item in target:
+                h = local.get(local.resolve(item))
+                local.ensure([(h.data_start, h.data_end)])
+            return local.path, target
+        index = local.resolve(target, want_data=whole)
+        h = local.get(index)
+        if h.is_table and mode != "image":
+            ensure_table_rows(
+                local,
+                index,
+                columns=columns,
+                row_ranges=row_ranges_for(start_row=start_row, num_rows=num_rows),
+            )
+        else:
+            local.ensure([(h.data_start, h.data_end)])
+        return local.path, index
+
+    found = _run(path, plan, stream=whole and _reads_from_front(hdu))
+    return (path, hdu) if found is None else found
+
+
+# Rows a lazy remote scan fetches per window: whole batches, about this many
+# bytes of rows (a larger window amortizes the request latency).
+SCAN_WINDOW_BYTES = 8 * 1024 * 1024
+
+
+_FILL_RACE_RETRIES = 3
+
+
+def is_fill_race(exc: BaseException) -> bool:
+    """True for a native read refused because its file changed under it.
+
+    On a range-cache file that only means more ranges were filled in.
+    """
+    return "replaced on disk" in str(exc)
+
+
+def _batch_rows(batch: Any) -> int:
+    rows = getattr(batch, "num_rows", None)
+    if rows is not None:
+        return int(rows)
+    for value in batch.values():
+        return len(value)
+    return 0
+
+
+@dataclass
+class RemoteScan:
+    """A remote table scan that fetches its rows window by window."""
+
+    local: Localized
+    index: int
+    columns: Optional[Sequence[str]]
+    first: int  # 0-based first row
+    stop: int  # 0-based end row (exclusive)
+    window: int  # rows per window (a multiple of the batch size)
+
+    @property
+    def path(self) -> str:
+        return self.local.path
+
+    def _ensure(self, a: int, b: int) -> None:
+        # Publish what the prefetch fetched while the previous window's
+        # native reader was open, then fetch whatever is still missing.
+        self.local.entry.commit_staged()
+        ensure_table_rows(
+            self.local, self.index, columns=self.columns, row_ranges=[(a, b)]
+        )
+
+    def iterate(
+        self, run: Callable[[Any], Iterable[_T]], row_slice: Any
+    ) -> Iterator[_T]:
+        """Yield ``run((a, b))`` over each window, prefetching the next one.
+
+        Windows are whole multiples of the batch size starting at the scan's
+        first row, so the batches are exactly those of a local scan.
+        """
+        windows = [
+            (a, min(self.stop, a + self.window))
+            for a in range(self.first, self.stop, self.window)
+        ]
+        return self._iterate(run, row_slice, windows)
+
+    def _iterate(
+        self,
+        run: Callable[[Any], Iterable[_T]],
+        row_slice: Any,
+        windows: list[Range],
+    ) -> Iterator[_T]:
+        if not windows:
+            yield from run(row_slice)
+            return
+        ahead: threading.Thread | None = None
+        for i, (a, b) in enumerate(windows):
+            if i + 1 < len(windows):
+                nxt = windows[i + 1]
+                ahead = threading.Thread(
+                    target=self._prefetch,
+                    args=nxt,
+                    name="torchfits-scan-prefetch",
+                    daemon=True,
+                )
+                ahead.start()
+            # Fetched by the previous window's prefetch (waits for it while it
+            # runs); an error there is raised here, by the read's own fetch.
+            self._ensure(a, b)
+            pos = a
+            for attempt in range(_FILL_RACE_RETRIES + 1):
+                try:
+                    for batch in run((pos, b)):
+                        yield batch
+                        pos += _batch_rows(batch)
+                    break
+                except RuntimeError as exc:
+                    # Another reader of this URL (thread or process) filled
+                    # other ranges of the cache file under the scan's open
+                    # handle, which then reports the file as replaced. The
+                    # bytes this scan reads never change: resume where it was
+                    # (batches stay aligned to the batch size).
+                    if attempt == _FILL_RACE_RETRIES or not is_fill_race(exc):
+                        raise
+        if ahead is not None:
+            ahead.join()
+
+    def _prefetch(self, a: int, b: int) -> None:
+        try:
+            # In memory only: writing the data file now would change its
+            # mtime under the native reader of the window being consumed.
+            ensure_table_rows(
+                self.local,
+                self.index,
+                columns=self.columns,
+                row_ranges=[(a, b)],
+                defer=True,
+            )
+        except Exception:  # noqa: BLE001 - the consumer's own fetch reports it
+            _log.debug("prefetch of rows [%d, %d) failed", a, b, exc_info=True)
+
+
+def remote_scan(
+    url: str,
+    hdu: Any,
+    *,
+    columns: Optional[Sequence[str]],
+    row_slice: Any,
+    batch_size: int,
+) -> RemoteScan | None:
+    """A :class:`RemoteScan` of a table HDU of *url*; ``None`` = fall back."""
+    if not (partial_enabled() and is_partial_url(url)):
+        return None
+    from torchfits._table.utils import _normalize_row_slice
+
+    start_row, num_rows = _normalize_row_slice(row_slice)
+
+    def plan(local: Localized) -> RemoteScan:
+        index = local.resolve(hdu)
+        h = local.get(index)
+        if not h.is_table:
+            # Not a table: the reader raises its own error from the headers.
+            return RemoteScan(local, index, columns, 0, 0, 1)
+        nrows = h.int("NAXIS2", 0)
+        first = min(nrows, max(0, start_row - 1))
+        stop = nrows if num_rows < 0 else min(nrows, first + num_rows)
+        rowbytes = max(1, h.int("NAXIS1", 1))
+        per_window = max(1, SCAN_WINDOW_BYTES // (rowbytes * max(1, batch_size)))
+        return RemoteScan(local, index, columns, first, stop, per_window * batch_size)
+
+    return _run(url, plan)

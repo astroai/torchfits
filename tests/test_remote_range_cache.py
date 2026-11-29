@@ -1,0 +1,228 @@
+"""Byte-range cache for partial remote reads (RC-5 / PF-3).
+
+Covers the interval arithmetic, the sparse on-disk entry (fetch only what is
+missing, coalescing, concurrency, keep-alive), version invalidation and the
+byte budget, against an out-of-process loopback server with Range support.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+import _range_http_server as range_server
+from torchfits import http_util
+from torchfits._io_engine import range_cache, range_fetch
+from torchfits._io_engine.range_cache import RangeCache, coalesce, subtract
+from torchfits._io_engine.range_fetch import HttpRangeSource, RangeSourceChanged
+from torchfits.http_util import HttpRangeNotSatisfied
+
+
+def test_coalesce_merges_overlaps_and_small_gaps() -> None:
+    assert coalesce([(10, 20), (0, 5), (5, 8), (19, 30)]) == [(0, 8), (10, 30)]
+    assert coalesce([(0, 5), (7, 9)], gap=2) == [(0, 9)]
+    assert coalesce([(0, 5), (8, 9)], gap=2) == [(0, 5), (8, 9)]
+    assert coalesce([(3, 3), (5, 4)]) == []
+
+
+def test_subtract_leaves_only_uncached_parts() -> None:
+    have = [(10, 20), (30, 40)]
+    assert subtract([(0, 50)], have) == [(0, 10), (20, 30), (40, 50)]
+    assert subtract([(12, 18)], have) == []
+    assert subtract([(15, 35)], have) == [(20, 30)]
+    assert subtract([(0, 5), (45, 50)], have) == [(0, 5), (45, 50)]
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    root = tmp_path / "www"
+    root.mkdir()
+    proc, port, log = range_server.start(root, tmp_path)
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "rcache"))
+    range_fetch.close_connection_pools()
+    try:
+        yield root, f"http://127.0.0.1:{port}", log
+    finally:
+        range_fetch.close_connection_pools()
+        proc.kill()
+        proc.wait()
+
+
+def _blob(n: int, seed: int = 0) -> bytes:
+    return bytes((i * 7 + seed) % 251 for i in range(n))
+
+
+def _entry(cache: RangeCache, url: str) -> range_cache.RangeEntry:
+    entry = cache.entry(HttpRangeSource(url))
+    entry.open()
+    return entry
+
+
+def test_entry_fetches_only_missing_bytes_into_a_sparse_file(server, tmp_path):
+    root, base, log = server
+    blob = _blob(3_000_000)
+    (root / "a.bin").write_bytes(blob)
+    cache = RangeCache(tmp_path / "c1", budget=1 << 30)
+    entry = _entry(cache, f"{base}/a.bin")
+    assert entry.size == len(blob)
+    # A sparse file of the full size, holding nothing yet.
+    assert entry.data_path is not None
+    assert entry.data_path.stat().st_size == len(blob)
+
+    # Opening fetched the leading bytes (where the headers are).
+    assert entry.ranges == [(0, range_cache.OPEN_HEAD_BYTES)]
+    fetched = entry.ensure([(100, 200), (1_000_000, 1_000_050)], gap=0)
+    assert fetched == 50
+    assert entry.read(100, 100) == blob[100:200]
+    assert entry.read(1_000_000, 50) == blob[1_000_000:1_000_050]
+    before = len(range_server.read_log(log))
+    # Already cached: no request at all.
+    assert entry.ensure([(120, 180)], gap=0) == 0
+    assert len(range_server.read_log(log)) == before
+    # Overlapping request: only the uncached tail is fetched.
+    assert entry.ensure([(1_000_020, 1_000_090)], gap=0) == 40
+    hits = range_server.read_log(log)
+    assert hits[-1][4] == "bytes=1000050-1000089"
+
+
+def test_small_gaps_are_coalesced_into_one_request(server, tmp_path):
+    root, base, log = server
+    (root / "b.bin").write_bytes(_blob(100_000))
+    cache = RangeCache(tmp_path / "c2", budget=1 << 30)
+    entry = _entry(cache, f"{base}/b.bin")
+    before = len(range_server.read_log(log))
+    entry.ensure([(70000 + 100 * i, 70050 + 100 * i) for i in range(50)], gap=1024)
+    hits = range_server.read_log(log)[before:]
+    assert [h[4] for h in hits] == ["bytes=70000-74949"]
+
+
+def test_large_spans_fetch_concurrently_on_keep_alive_connections(
+    server, tmp_path, monkeypatch
+):
+    root, base, log = server
+    blob = _blob(6 * 1024 * 1024 + 123)
+    (root / "c.bin").write_bytes(blob)
+    monkeypatch.setattr(range_cache, "CHUNK_BYTES", 256 * 1024)
+    cache = RangeCache(tmp_path / "c3", budget=1 << 30)
+    entry = _entry(cache, f"{base}/c.bin")
+    before = len(range_server.read_log(log))
+    head = range_cache.OPEN_HEAD_BYTES
+    assert entry.ensure([(0, len(blob))]) == len(blob) - head
+    hits = range_server.read_log(log)[before:]
+    assert len(hits) == -(-(len(blob) - head) // (256 * 1024))
+    assert all(status == 206 for _p, status, *_ in hits)
+    # Pooled keep-alive: far fewer TCP connections than requests.
+    ports = {h[3] for h in hits}
+    assert len(ports) <= range_cache.range_fetch_workers()
+    assert entry.read(0, len(blob)) == blob
+
+
+def test_changed_remote_is_detected_and_never_mixed(server, tmp_path):
+    root, base, _log = server
+    (root / "d.bin").write_bytes(_blob(200_000, seed=1))
+    cache = RangeCache(tmp_path / "c4", budget=1 << 30)
+    entry = _entry(cache, f"{base}/d.bin")
+    entry.ensure([(0, 1000)])
+    assert entry.read(0, 1000) == _blob(200_000, seed=1)[:1000]
+    old_data = entry.data_path
+    new = _blob(200_000, seed=2)
+    (root / "d.bin").write_bytes(new)
+    # If-Range on the next fetch answers 200: the entry is dropped.
+    with pytest.raises(RangeSourceChanged):
+        entry.ensure([(100_000, 101_000)])
+    assert old_data is not None and not old_data.exists()
+    entry.open()
+    entry.ensure([(0, 1000)])
+    assert entry.read(0, 1000) == new[:1000]
+
+
+def test_ttl_revalidates_a_cached_entry(server, tmp_path, monkeypatch):
+    root, base, log = server
+    (root / "e.bin").write_bytes(_blob(20_000, seed=3))
+    cache = RangeCache(tmp_path / "c5", budget=1 << 30)
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE_TTL", "3600")
+    entry = _entry(cache, f"{base}/e.bin")
+    entry.ensure([(0, 100)])
+    before = len(range_server.read_log(log))
+    # Fresh: a reopen in a new cache object (another process) asks nothing.
+    again = _entry(RangeCache(tmp_path / "c5", budget=1 << 30), f"{base}/e.bin")
+    assert len(range_server.read_log(log)) == before
+    assert again.read(0, 100) == _blob(20_000, seed=3)[:100]
+    # TTL 0: every open revalidates, and a change empties the entry.
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE_TTL", "0")
+    (root / "e.bin").write_bytes(_blob(30_000, seed=4))
+    third = _entry(RangeCache(tmp_path / "c5", budget=1 << 30), f"{base}/e.bin")
+    assert third.size == 30_000
+    assert third.ranges == []
+    assert third.read(0, 100) == _blob(30_000, seed=4)[:100]
+
+
+def test_server_without_range_support_is_reported(server, tmp_path):
+    root, base, _log = server
+    (root / "f.bin").write_bytes(_blob(10_000))
+    cache = RangeCache(tmp_path / "c6", budget=1 << 30)
+    with pytest.raises(HttpRangeNotSatisfied):
+        _entry(cache, f"{base}/norange/f.bin")
+
+
+def test_budget_evicts_least_recently_used_entries(server, tmp_path, monkeypatch):
+    root, base, _log = server
+    for name in ("g1", "g2", "g3"):
+        (root / name).write_bytes(_blob(400_000))
+    monkeypatch.setattr(range_cache, "EVICT_GRACE_S", 0.0)
+    cache = RangeCache(tmp_path / "c7", budget=700_000)
+    first = _entry(cache, f"{base}/g1")
+    first.ensure([(0, 400_000)])
+    old = time.time() - 100
+    os.utime(first.index_path, (old, old))
+    second = _entry(cache, f"{base}/g2")
+    second.ensure([(0, 400_000)])
+    # g1 (least recently used) went; the entry in use stays.
+    assert first.data_path is None or not Path(first.data_path).exists()
+    assert second.data_path is not None and second.data_path.exists()
+    assert not first.index_path.exists()
+
+
+def test_new_bytes_bump_the_data_file_mtime(server, tmp_path):
+    root, base, _log = server
+    (root / "h.bin").write_bytes(_blob(10_000))
+    cache = RangeCache(tmp_path / "c8", budget=1 << 30)
+    seen: list[str] = []
+    cache.on_new_bytes = seen.append
+    (root / "h2.bin").write_bytes(_blob(100_000))
+    entry = _entry(cache, f"{base}/h2.bin")
+    assert entry.data_path is not None
+    first = entry.data_path.stat().st_mtime_ns
+    entry.ensure([(80_000, 80_010)])
+    assert entry.data_path.stat().st_mtime_ns > first
+    assert seen[-1] == str(entry.data_path)
+
+
+def test_index_does_not_store_the_url(server, tmp_path):
+    root, base, _log = server
+    (root / "s.bin").write_bytes(_blob(1000))
+    cache = RangeCache(tmp_path / "c9", budget=1 << 30)
+    entry = _entry(cache, f"{base}/s.bin?signature=SECRET")
+    text = entry.index_path.read_text()
+    assert "SECRET" not in text and "s.bin" not in text
+    assert "SECRET" not in str(entry.data_path)
+
+
+def test_entry_survives_its_cache_directory_being_wiped(server, tmp_path):
+    import shutil
+
+    root, base, _log = server
+    blob = _blob(300_000, seed=9)
+    (root / "w.bin").write_bytes(blob)
+    cache = RangeCache(tmp_path / "c10", budget=1 << 30)
+    entry = _entry(cache, f"{base}/w.bin")
+    entry.ensure([(100_000, 100_100)])
+    shutil.rmtree(tmp_path / "c10")
+    entry.open()
+    entry.ensure([(200_000, 200_100)])
+    assert entry.read(200_000, 100) == blob[200_000:200_100]
+    assert entry.data_path is not None and entry.data_path.exists()

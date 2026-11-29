@@ -258,6 +258,21 @@ def _read_unified(
     if force_image and (columns is not None or start_row != 1 or num_rows != -1):
         raise ValueError("mode='image' does not support table row/column options")
 
+    if path[:8].lower().startswith(("http://", "https://")):
+        # Partial remote read: only the headers and the requested HDU's
+        # bytes (or table rows) are fetched; the read below is local.
+        from .remote_partial import localize_read
+
+        path, hdu = localize_read(
+            path,
+            hdu,
+            columns=columns,
+            start_row=start_row,
+            num_rows=num_rows,
+            mode=mode,
+            autodetect_hdu=autodetect_hdu,
+        )
+
     # --- resolve HDU ---
     if hdu is None or (isinstance(hdu, str) and hdu.strip().lower() == "auto"):
         hdu = autodetect_hdu(path)

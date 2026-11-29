@@ -111,6 +111,23 @@ except for a `where=` predicate that compares a string column.
   `header=` is dropped from a float image, with a `UserWarning` (FITS allows
   it only on integer images; fitsverify rejected the file).
 
+**Remote files**
+
+- `read()`, `read_tensor()`, `read_hdus()`, the header readers
+  (`read_header`, `read_shape`, ...) and the table readers fetch an
+  `http(s)://` URL by HTTP Range requests in Python instead of handing it to
+  CFITSIO's network driver, and fetch only the bytes the call needs (see
+  [Remote files](api-core-io.md#remote-files)); results are unchanged. A
+  failure names the URL and the HTTP status (`OSError`) rather than
+  CFITSIO's error stack, and a redirect is followed the way remote downloads
+  follow it: every hop re-checked by the SSRF guard, credentials dropped when
+  it leaves the origin (CFITSIO refuses cross-host redirects). Set
+  `TORCHFITS_HTTP_PARTIAL=0` for the 1.3 behaviour. `torchfits.open()` on a
+  URL is unchanged.
+- `open_subset_reader()` on a URL reports the HDU index it resolved in
+  `.hdu` (1.3 returned `-1` for an EXTNAME), and refuses a table HDU with
+  `ValueError` as before.
+
 **Datasets and transforms**
 
 - `FitsTableDataset` rows of a variable-length column are 1-D tensors, as

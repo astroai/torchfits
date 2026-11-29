@@ -37,6 +37,21 @@ from .paths import (
 _log = logging.getLogger(__name__)
 
 
+def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
+    """Serve a header-only read of an http(s) URL from ranged header fetches.
+
+    See :func:`remote_partial.localize_metadata`; local paths return at once
+    without importing the remote machinery.
+    """
+    if not (
+        isinstance(path, str) and path[:8].lower().startswith(("http://", "https://"))
+    ):
+        return path, hdu
+    from .remote_partial import localize_metadata as _localize
+
+    return _localize(path, hdu)
+
+
 def read_header_fast(file_handle: Any, hdu_index: int, fast_header: bool = True) -> Any:
     """Read header using fast bulk parsing or fallback to slow method."""
     import torchfits._C as cpp
@@ -366,6 +381,7 @@ def read_nrows(path: str, hdu: Union[int, str, None] = 1) -> int:
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     return call_with_lookup(path, hdu_index, _core_api.read_nrows, path, hdu_index)
 
@@ -384,6 +400,7 @@ def read_keys(
     if not keys:
         raise ValueError("keys must be a non-empty sequence of keyword names")
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     key_list = [str(k) for k in keys]
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     return call_with_lookup(
@@ -401,6 +418,7 @@ def read_shape(
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     return call_with_lookup(path, hdu_index, _core_api.read_shape, path, hdu_index)
 
@@ -410,6 +428,7 @@ def read_hdu_type(path: str, hdu: Union[int, str, None] = 0) -> str:
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     return call_with_lookup(path, hdu_index, _core_api.read_hdu_type, path, hdu_index)
 
@@ -419,6 +438,7 @@ def read_num_hdus(path: str) -> int:
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, _ = localize_metadata(path)
     guard_fits_path(path)
     return call_with_lookup(path, None, _core_api.read_num_hdus, path)
 
@@ -428,6 +448,7 @@ def read_colnames(path: str, hdu: Union[int, str, None] = 1) -> list[str]:
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     return call_with_lookup(path, hdu_index, _core_api.read_colnames, path, hdu_index)
 
@@ -437,6 +458,7 @@ def read_extname(path: str, hdu: Union[int, str, None] = 0) -> str | None:
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     # missing_ok: an HDU without EXTNAME is the common case (most primaries),
     # so it must not go through an exception and the lookup re-check.
@@ -451,6 +473,7 @@ def read_table_info(path: str, hdu: Union[int, str, None] = 1) -> dict[str, Any]
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     info = call_with_lookup(path, hdu_index, _core_api.read_table_info, path, hdu_index)
     info["nrows"] = int(info["nrows"])
@@ -469,6 +492,7 @@ def get_header(
     from .. import _core_api
 
     path = coerce_fits_path(path)
+    path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     sig = path_signature(path)
     cache_key = (path, hdu_index)

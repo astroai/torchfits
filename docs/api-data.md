@@ -61,8 +61,10 @@ should branch on dict vs tensor if they need mask-aware wiring — see
     with `TORCHFITS_REMOTE_CACHE` / `TORCHFITS_SAMPLE_CACHE`, or pass
     `cache_dir=` on a remote-capable dataset (image / tensor / cube /
     spectrum). HTTP auth: `TORCHFITS_HTTP_AUTHORIZATION` or
-    `TORCHFITS_HTTP_TOKEN`. Uncompressed 2D HTTP cutouts use Range GETs when
-    possible; compressed and vos paths cache the full file first. An HTTP
+    `TORCHFITS_HTTP_TOKEN`. Direct reads of an HTTP(S) URL (`read_subset`,
+    `read`, `table.read`, ...) fetch only the byte ranges they need into
+    `ranges/` (see [Remote files](api-core-io.md#remote-files)); vos paths
+    cache the full file first. An HTTP
     body that does not start like a FITS file (or a gzip/bzip2/compress/zip
     wrapper) raises `OSError` naming the URL and is never cached. So does a
     body that ends before the last HDU its headers declare (a dropped

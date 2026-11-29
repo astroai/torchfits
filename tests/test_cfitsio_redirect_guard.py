@@ -16,6 +16,14 @@ from torchfits import http_util
 import _loopback_http_server as fixture_server
 
 
+@pytest.fixture(autouse=True)
+def _cfitsio_network_driver(monkeypatch):
+    # These tests pin CFITSIO's own network driver, which http(s) reads use
+    # when partial (ranged) reads are off; the partial path has its own tests
+    # (tests/test_remote_partial.py).
+    monkeypatch.setenv("TORCHFITS_HTTP_PARTIAL", "0")
+
+
 @pytest.fixture()
 def loopback(tmp_path, monkeypatch):
     proc, port, log = fixture_server.start(tmp_path)
