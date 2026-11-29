@@ -61,7 +61,7 @@ Shared flags (availability varies by subcommand):
 | `--stdin` | `--stdin` | Read input file paths from standard input (stdin is also read implicitly when no paths are given and stdin is not a terminal) | `False` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `setkey` |
 | `-j` | `--jobs` | CPU threads for PyTorch ops (`torch.set_num_threads`) and for torchfits' tile compression/decompression | `0` (all CPU cores) | `stats`, `arith`, `compress`, `decompress`, `transform` |
 | `-J` | `--file-jobs` | Parallel worker thread pool across multiple files | `0` (all CPU cores if $\ge 2$ files, else 1) | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
-| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable) | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
+| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable) | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey`, `cache stage` |
 
 ### Parallelism & Multi-Core Execution
 
@@ -836,7 +836,7 @@ act on every managed tier (`--tier local` or `--tier shared` picks one).
 |---|---|
 | `ls [PATTERN...] [--layout L] [--json]` | List entries: tier, layout (`raw`, `fits`, `blocks`), size, last use, pin flag, source URI |
 | `du [--json]` | Bytes, entries, pinned bytes, decoded-entry bytes and budget per tier, and which node-local tier was detected |
-| `stage SOURCE... [--to DIR] [-j/--workers N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT] [-q/--quiet]` | Fetch URLs and copy filesystem paths in parallel (`-j`: transfers at a time, default 32; `-q`: no progress); prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
+| `stage SOURCE... [--to DIR] [-j/--workers N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT] [--progress]` | Fetch URLs and copy filesystem paths in parallel (`-j`: transfers at a time, default 32; `--progress`: one `[k/N] fetched SIZE SOURCE` line, `cached` for a hit, on stderr per source); prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
 | `derive LAYOUT [PATTERN...] [--pin]` | Derive the [decoded layout](api-remote.md#decoded-cache-layouts) `fits` or `blocks` from each cached raw entry; prints `SOURCE<TAB>DECODED-PATH`; current entries are reused; exit code 4 when any fails |
 | `verify [PATTERN...] [--layout L] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM` (`blocks` entries: every block's CRC-32); exit code 4 when any fails |
 | `prune [PATTERN...] [--layout L] [--max-bytes SIZE] [--older-than AGE] [--all] [-n/--dry-run]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. `--layout` alone removes every unpinned entry of that layout (`raw` drops downloads whose decoded entries stay usable). Stale partial transfers and orphan sidecars are always cleaned |

@@ -545,7 +545,7 @@ def test_cli_derive_ls_verify_prune(shared, tmp_path, capsys):
         p = tmp_path / f"s{i}.fits"
         _case("rice_float32_nan", p)
         srcs.append(str(p))
-    assert _cli("cache", "stage", "-q", *srcs) == 0
+    assert _cli("cache", "stage", *srcs) == 0
     capsys.readouterr()
     assert _cli("cache", "derive", "blocks") == 0
     lines = capsys.readouterr().out.strip().splitlines()
@@ -567,7 +567,7 @@ def test_cli_derive_ls_verify_prune(shared, tmp_path, capsys):
     assert du["tiers"][0]["decoded_bytes"] == sum(b.stat().st_size for b in blocks)
     assert _cli("cache", "prune", "--layout", "blocks") == 0
     assert not list(shared.glob("*.tfblocks")) and len(list(shared.glob("*.fits"))) == 2
-    assert _cli("cache", "stage", "-q", "--decode", "fits", srcs[0]) == 0
+    assert _cli("cache", "stage", "--decode", "fits", srcs[0]) == 0
     assert capsys.readouterr().out.strip().endswith(".decoded.fits")
 
 

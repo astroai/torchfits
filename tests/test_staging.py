@@ -226,6 +226,20 @@ def test_cli_cache_stage(tmp_path, caches, capsys):
     assert len(json.loads(manifest.read_text())["entries"]) == 2
 
 
+def test_cli_cache_stage_progress_is_opt_in(tmp_path, caches, capsys):
+    """Like every other multi-file command, ``cache stage`` is silent on
+    stderr unless ``--progress`` is given (it printed progress by default)."""
+    from torchfits.cli.main import main
+
+    sources = [str(p) for p in _write_images(tmp_path / "p", 2)]
+    assert main(["cache", "stage", *sources, "--to", str(tmp_path / "a")]) == 0
+    assert capsys.readouterr().err == ""
+    argv = ["cache", "stage", *sources, "--to", str(tmp_path / "b"), "--progress"]
+    assert main(argv) == 0
+    err = capsys.readouterr().err.splitlines()
+    assert [line.split()[0] for line in err] == ["[1/2]", "[2/2]"]
+
+
 def test_stage_a_directory_stages_every_file_under_it(tmp_path, caches):
     project = tmp_path / "project"
     sources = _write_images(project, 2) + _write_images(project / "sub", 1)

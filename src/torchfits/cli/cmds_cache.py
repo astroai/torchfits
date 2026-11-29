@@ -95,7 +95,12 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
         default=None,
         help="also derive this decoded layout from each staged file",
     )
-    stage.add_argument("-q", "--quiet", action="store_true", help="no progress")
+    stage.add_argument(
+        "--progress",
+        action="store_true",
+        help="print '[k/N] fetched|cached SIZE SOURCE' to stderr as each source "
+        "finishes",
+    )
     stage.set_defaults(func=run_stage)
 
     derive = sub.add_parser(
@@ -278,7 +283,7 @@ def run_stage(args: argparse.Namespace) -> int:
         raise UsageError("--workers must be >= 1")
 
     def report(event: Any) -> None:
-        if args.quiet:
+        if not args.progress:
             return
         state = "fetched" if event.fetched else "cached"
         print(
