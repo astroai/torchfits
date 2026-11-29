@@ -756,3 +756,50 @@ def test_vospace_urls_are_read_through_the_remote_cache(cache, tmp_path, monkeyp
     cut = torchfits.read_subset(url, 0, 10, 20, 30, 40)
     np.testing.assert_array_equal(np.asarray(cut), image[20:40, 10:30])
     assert len(copies) == 1
+
+
+def test_warm_epochs_trust_verified_entries_and_survive_their_removal(
+    server, cache, monkeypatch
+):
+    """Warm epochs resolve verified entries without a stat per item (only the
+    directory, once a second); an entry removed by another process in that
+    window is fetched again by the dataset instead of failing (item 4)."""
+    import numpy as np
+
+    from torchfits.data import FitsImageDataset
+
+    base, log = server
+    urls = [f"{base}/warm{i}.fits?k=60&size={3000 + i}" for i in range(4)]
+    ds = FitsImageDataset(urls, hdu=0, return_label=False)
+    first = [ds[i] for i in range(4)]
+    hits = len(fault.hits(log))
+    entry = Path(remote.cache_path_for_url(urls[2]))
+
+    stats: list[str] = []
+    real_stat = os.stat
+
+    def counting_stat(path, *args, **kwargs):
+        stats.append(os.fspath(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_DIR_RECHECK_S", 3600.0)
+    remote.resolve_local_path(urls[2])  # warm the directory signature
+    monkeypatch.setattr(os, "stat", counting_stat)
+    again = [ds[i] for i in range(4)]
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert not any(p.endswith(entry.name) for p in stats), stats
+    for a, b in zip(first, again):
+        assert torch_equal(a, b)
+    assert len(fault.hits(log)) == hits  # nothing fetched
+
+    entry.unlink()  # "evicted by another process" inside the trust window
+    got = ds[2]
+    assert torch_equal(got, first[2])
+    assert len(fault.hits(log)) == hits + 1
+    assert np.asarray(got).shape[-1] == 3002
+
+
+def torch_equal(a, b) -> bool:
+    import torch
+
+    return bool(torch.equal(a, b))

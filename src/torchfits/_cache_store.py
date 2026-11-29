@@ -720,17 +720,66 @@ _verified: dict[str, tuple[int, int]] = {}
 _verified_lock = threading.Lock()
 
 
-def is_verified(dest: Path) -> bool:
+# Entries are only ever created, replaced (rename) or removed -- never
+# rewritten in place -- so while a tier directory's own (inode, mtime) is
+# unchanged, no entry in it changed either. Warm epochs check that once per
+# directory and second instead of stat-ing every file.
+_DIR_RECHECK_S = 1.0
+_dir_sigs: dict[str, tuple[tuple[int, int] | None, float]] = {}
+# Entry -> the directory signature under which it was last found unchanged.
+_quiet_since: dict[str, tuple[int, int]] = {}
+
+
+def _dir_sig(directory: str) -> tuple[int, int] | None:
+    """``(st_ino, st_mtime_ns)`` of *directory*, re-read at most once a second."""
+    now = time.monotonic()
+    hit = _dir_sigs.get(directory)
+    if hit is not None and now - hit[1] < _DIR_RECHECK_S:
+        return hit[0]
+    try:
+        st = os.stat(directory)
+        sig: tuple[int, int] | None = (st.st_ino, st.st_mtime_ns)
+    except OSError:
+        sig = None
+    if len(_dir_sigs) > 1024:
+        _dir_sigs.clear()
+    _dir_sigs[directory] = (sig, now)
+    return sig
+
+
+def is_verified(dest: Path | str) -> bool:
     """*dest* was proven complete by this process and is unchanged since
-    (same size and mtime): one ``stat``, no read."""
-    stamp = _verified.get(str(dest))
+    (same size and mtime), with no read: a ``stat`` of the file, or none
+    while its directory has not changed (see :func:`_dir_sig`; a removal in
+    the last second can go unnoticed, so readers must expect
+    ``FileNotFoundError`` and resolve again)."""
+    key = os.fspath(dest)
+    stamp = _verified.get(key)
     if stamp is None:
         return False
+    sig = _dir_sig(os.path.dirname(key))
+    if sig is not None and _quiet_since.get(key) == sig:
+        return True
     try:
-        st = os.stat(dest)
+        st = os.stat(key)
     except OSError:
         return False
-    return stamp == (st.st_size, st.st_mtime_ns)
+    if stamp != (st.st_size, st.st_mtime_ns):
+        return False
+    if sig is not None:
+        if len(_quiet_since) > 65536:
+            _quiet_since.clear()
+        _quiet_since[key] = sig
+    return True
+
+
+def forget_verified(dest: Path | str) -> None:
+    """Drop *dest* from this process's verified entries (it vanished)."""
+    key = os.fspath(dest)
+    with _verified_lock:
+        _verified.pop(key, None)
+        _quiet_since.pop(key, None)
+    _dir_sigs.pop(os.path.dirname(key), None)
 
 
 def entry_is_complete(dest: Path) -> bool:
@@ -931,6 +980,7 @@ def remove_entry(entry: Path) -> bool:
         sidecar_path(entry).unlink(missing_ok=True)
         with _verified_lock:
             _verified.pop(str(entry), None)
+            _quiet_since.pop(str(entry), None)
         return True
     except OSError:
         return False
@@ -1465,6 +1515,7 @@ def remove_entry_locked(entry: Path) -> None:
     sidecar_path(entry).unlink(missing_ok=True)
     with _verified_lock:
         _verified.pop(str(entry), None)
+        _quiet_since.pop(str(entry), None)
 
 
 def find_cached(key: str) -> Path | None:
