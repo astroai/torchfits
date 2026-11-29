@@ -536,7 +536,12 @@ with torchfits.table.writer("out.fits", extname="CAT", checksum=True) as w:
   widens every `P` column of the table to `Q` in place (one pass over the
   rows and the heap written so far), so a stream is not limited to a 2 GiB
   heap. `append_rows`, `insert_rows` and `update_rows` widen an existing
-  table the same way.
+  table too, but not in place: the edit is made on a temp copy next to the
+  file, widened there, and published atomically (`TORCHFITS_FSYNC=1` syncs
+  it first), so a crash or a full disk mid-widening leaves the original
+  table as it was. That call costs a copy of the file and the free space for
+  it, and the file is replaced by a new one (hard links to it keep the old
+  contents); edits that need no widening stay in place.
 - Streams always create a new file (`overwrite=` as for `write()`); appending
   a table HDU to an existing file is not supported -- use
   `torchfits.insert_hdu` -- and `quantize=` is not available.

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import os
+import shutil
+from typing import Any, Callable, Optional
 
 from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
@@ -262,6 +264,41 @@ def _restamp_checksums(path: str, hdu: int, header_map: dict[str, Any]) -> None:
         write_checksums(path, hdu=hdu)
 
 
+def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
+    """Run a native row mutator (``write(target, widen_in_place)``) on ``path``.
+
+    The mutators edit the file in place, except when the payload needs the
+    table's 32-bit ``P`` heap descriptors widened to ``Q`` (the heap would
+    pass 2 GiB): that rewrites every row and shifts the whole heap, so a
+    crash in the middle would lose the existing rows. The mutator then
+    returns False without touching the file, and the edit is redone on a
+    temp copy -- widened and written there -- that is published atomically
+    (``_atomic_replace_target``, ``TORCHFITS_FSYNC`` honoured): ``path``
+    holds the old table or the new one, never a half-widened one.
+    """
+    if write(path, False):
+        return
+    from .._io_engine._file_ops import (
+        _atomic_replace_target,
+        _invalidate_written_target,
+    )
+    from .._io_engine._hdu_splice import open_fits_bytes
+
+    target = os.path.realpath(path)
+    with _atomic_replace_target(path, target=target) as temp_path:
+        with open(target, "rb") as probe:
+            gzipped = probe.read(2) == b"\x1f\x8b"
+        if gzipped:
+            # Edited as plain FITS; the publish gzips it again.
+            with open_fits_bytes(target) as src, open(temp_path, "xb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        else:
+            shutil.copyfile(target, temp_path)
+        if not write(temp_path, True):  # pragma: no cover - widen_in_place=True
+            raise RuntimeError("table row write refused on its temp copy")
+    _invalidate_written_target(path, target)
+
+
 def append_rows(
     path: str,
     rows: dict[str, Any],
@@ -292,7 +329,12 @@ def append_rows(
         return
 
     _mutation_cache_barrier(path)
-    cpp.append_fits_table_rows(path, target_hdu, normalized)
+    _commit_rows(
+        path,
+        lambda target, widen: cpp.append_fits_table_rows(
+            target, target_hdu, normalized, widen
+        ),
+    )
     _mutation_cache_barrier(path)
     _restamp_checksums(path, target_hdu, header_map)
 
@@ -339,7 +381,12 @@ def insert_rows(
 
     start_row = row + 1
     _mutation_cache_barrier(path)
-    cpp.insert_fits_table_rows(path, target_hdu, normalized, start_row)
+    _commit_rows(
+        path,
+        lambda target, widen: cpp.insert_fits_table_rows(
+            target, target_hdu, normalized, start_row, widen
+        ),
+    )
     _mutation_cache_barrier(path)
     _restamp_checksums(path, target_hdu, header_map)
 
@@ -527,7 +574,12 @@ def _write_row_update(
                 ):
                     raise
 
-    cpp.update_fits_table_rows(path, target_hdu, normalized, start_row, num_rows)
+    _commit_rows(
+        path,
+        lambda target, widen: cpp.update_fits_table_rows(
+            target, target_hdu, normalized, start_row, num_rows, widen
+        ),
+    )
     _mutation_cache_barrier(path)
     _restamp_checksums(path, target_hdu, header_map)
 

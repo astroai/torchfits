@@ -100,7 +100,8 @@ except for a `where=` predicate that compares a string column.
 - Variable-length columns past a 2 GiB heap are written with 64-bit `Q`
   descriptors (1.3 stopped with a CFITSIO overflow error), and a `P` table
   that grows past it through `append_rows` / `insert_rows` / `update_rows` or
-  a streamed batch is widened to `Q` in place; every FITS 4.0 reader
+  a streamed batch is widened to `Q` (the row edits on a copy published
+  atomically, the stream in its temp file); every FITS 4.0 reader
   (astropy, fitsio, CFITSIO) reads `Q`. A `TFORMn` card in `header=` that
   would change a column's layout is no longer written over it.
 - `read_torch` row tensors of a variable-length column are views of one

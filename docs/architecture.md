@@ -566,7 +566,15 @@ Variable-length columns get 64-bit `Q` descriptors when the heap passes
 front; the row writers (stream batches, appends) widen an existing `P` table
 before the write that would overflow it, the way `fits_insert_col` makes
 room (`ffiblk` + `ffshft` of the heap, rows rewritten back to front with
-16-byte descriptors, `TFORMn` / `NAXIS1` updated, header re-parsed).
+16-byte descriptors, `TFORMn` / `NAXIS1` updated, header re-parsed). That
+rewrite is not crash-safe, so it only runs on a file nothing else depends on
+yet: the stream writer's temp file, or, for `append_rows` / `insert_rows` /
+`update_rows`, a temp copy. The native mutators return `False` without
+touching the file when the payload needs widening (`widen_in_place=False`);
+`_table/mutation.py` (`_commit_rows`) then copies the file, repeats the call
+on the copy with widening allowed and publishes it with
+`_atomic_replace_target`. `TORCHFITS_TEST_VLA_WIDEN_AT=<bytes>` lowers the
+2^31 - 1 threshold, a test hook that makes small tables take this path.
 
 ### Header I/O
 
@@ -758,6 +766,7 @@ during benchmarking.
 |---|---|---|
 | `TORCHFITS_DEBUG_SCALE` | `0` | Log which BSCALE/BZERO branch an image read took, at `DEBUG` level on the `torchfits.io` logger |
 | `TORCHFITS_COLD_NOMMAP` | `0` | Force non-mmap image reads |
+| `TORCHFITS_TEST_VLA_WIDEN_AT` | unset (2^31 - 1) | Test hook: a heap size in bytes below the `P` descriptor limit at which the row writers already widen `P` columns to `Q`, so small tables exercise the widening path |
 | `TORCHFITS_EXAMPLE_FAST` | unset | `examples/` runner + sample-data helper: skip network downloads and fail fast, and bound the `example_megacam_cr_denoise.py` training run. `examples/test_examples.py` sets it for every example under CI and unconditionally for the denoise example; that runner also refuses to start under `PYTHONOPTIMIZE` |
 
 ### Build / docs / bench-only

@@ -918,11 +918,16 @@ void bind_table(nb::module_& m) {
        nb::arg("schema") = nb::none(), nb::arg("table_type") = "binary",
        nb::arg("cards") = nb::none(), nb::arg("checksum") = false);
 
-    m.def("append_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict) {
+    // append/insert/update: False (file untouched) when the payload needs the
+    // table's 'P' descriptors widened to 'Q' and widen_in_place is False; the
+    // Python mutators then redo the call on a temp copy and publish it.
+    m.def("append_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
+                                       bool widen_in_place) {
         // The payload is converted with the GIL; the IO runs without it.
         InvalidateAround invalidate_around(filename);
-        append_rows(filename.c_str(), hdu_num, tensor_dict);
-    });
+        return append_rows(filename.c_str(), hdu_num, tensor_dict, widen_in_place);
+    }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("tensor_dict"),
+       nb::arg("widen_in_place") = true);
 
     // Incremental writer behind torchfits.table.writer(): one open handle per
     // stream, so a batch costs its column writes rather than an open/close.
@@ -986,16 +991,19 @@ void bind_table(nb::module_& m) {
         .def_prop_ro("closed", &TableStreamWriter::closed);
 
     m.def("insert_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
-                                       long start_row) {
+                                       long start_row, bool widen_in_place) {
         InvalidateAround invalidate_around(filename);
-        insert_rows(filename.c_str(), hdu_num, tensor_dict, start_row);
-    });
+        return insert_rows(filename.c_str(), hdu_num, tensor_dict, start_row, widen_in_place);
+    }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("tensor_dict"), nb::arg("start_row"),
+       nb::arg("widen_in_place") = true);
 
     m.def("update_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
-                                       long start_row, long num_rows) {
+                                       long start_row, long num_rows, bool widen_in_place) {
         InvalidateAround invalidate_around(filename);
-        update_rows(filename.c_str(), hdu_num, tensor_dict, start_row, num_rows);
-    });
+        return update_rows(filename.c_str(), hdu_num, tensor_dict, start_row, num_rows,
+                           widen_in_place);
+    }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("tensor_dict"), nb::arg("start_row"),
+       nb::arg("num_rows"), nb::arg("widen_in_place") = true);
 
     m.def("update_fits_table_rows_mmap", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
                                             long start_row, long num_rows) {

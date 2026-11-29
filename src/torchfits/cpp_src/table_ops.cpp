@@ -923,16 +923,27 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
     return plan;
 }
 
-// Before `plan` is committed: widen the HDU's 'P' descriptors to 'Q' when
-// its variable-length writes could carry the heap (or a row's element count)
-// past what a 'P' descriptor holds. Counts every row as appended to the heap
-// (CFITSIO may reuse a rewritten row's space, so this can widen early, never
-// late).
-void ensure_vla_descriptor_capacity(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
-                                    int* status) {
-    if (*status > 0 || fptr == nullptr || fptr->Fptr == nullptr) return;
+// Heap size (bytes) past which a 'P' table is widened to 'Q'. The FITS limit
+// unless TORCHFITS_TEST_VLA_WIDEN_AT names a smaller one: a test hook that
+// makes small tables take the widening path (widening early is always valid,
+// 'Q' only costs 8 bytes per descriptor). Read per call, which is only for
+// planned writes that touch a 'P' column.
+unsigned long long vla_widen_threshold() {
+    const unsigned long long limit = torchfits::table_pack::kMaxPDescriptorValue;
+    const int64_t hook = torchfits::internal::env_nonnegative_int(
+        "TORCHFITS_TEST_VLA_WIDEN_AT", static_cast<int64_t>(limit));
+    return std::min(limit, static_cast<unsigned long long>(hook));
+}
+
+// Whether committing `plan` would carry the HDU's heap (or a row's element
+// count) past what a 'P' descriptor holds, so its 'P' columns must be
+// widened to 'Q' first. Counts every row as appended to the heap (CFITSIO
+// may reuse a rewritten row's space, so this can widen early, never late).
+bool vla_descriptor_widening_needed(fitsfile* fptr, const std::vector<PlannedColumn>& plan) {
+    if (fptr == nullptr || fptr->Fptr == nullptr) return false;
     FITSfile* f = fptr->Fptr;
-    if (f->hdutype != BINARY_TBL || f->tableptr == nullptr) return;
+    if (f->hdutype != BINARY_TBL || f->tableptr == nullptr) return false;
+    const unsigned long long limit = vla_widen_threshold();
     unsigned long long added = 0;
     bool need_q = false;
     bool writes_p = false;
@@ -947,16 +958,28 @@ void ensure_vla_descriptor_capacity(fitsfile* fptr, const std::vector<PlannedCol
                 std::max<long>(0, w.nelements));
             if (desc == 'P') {
                 writes_p = true;
-                if (n > torchfits::table_pack::kMaxPDescriptorValue) need_q = true;
+                if (n > limit) need_q = true;
             }
             added += torchfits::table_pack::vla_heap_bytes(
                 torchfits::table_pack::vla_element_code(tc.tform), n);
         }
     }
-    if (!writes_p) return;
+    if (!writes_p) return false;
     const unsigned long long heap =
         static_cast<unsigned long long>(std::max<LONGLONG>(0, f->heapsize)) + added;
-    if (need_q || heap > torchfits::table_pack::kMaxPDescriptorValue) {
+    return need_q || heap > limit;
+}
+
+// Before `plan` is committed: widen the HDU's 'P' descriptors to 'Q' when
+// its variable-length writes need it (vla_descriptor_widening_needed). The
+// widening rewrites every row and shifts the heap in place, so it is only
+// safe on a file nobody else depends on mid-write: the stream writer's temp
+// file, or the temp copy the row mutators publish atomically (see
+// append_rows).
+void ensure_vla_descriptor_capacity(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
+                                    int* status) {
+    if (*status > 0) return;
+    if (vla_descriptor_widening_needed(fptr, plan)) {
         promote_vla_descriptors_to_q(fptr, status);
     }
 }
@@ -1090,10 +1113,25 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
 
 // forward decl: used by insert_rows below
 void populate_rows(fitsfile* fptr, nb::dict tensor_dict, long start_row, long num_rows);
-void update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row, long num_rows);
 void delete_rows(const char* filename, int hdu_num, long start_row, long num_rows);
 
-void append_rows(const char* filename, int hdu_num, nb::dict tensor_dict) {
+// The row mutators below (append/insert/update) edit the file in place. When
+// the payload would need the table's 'P' descriptors widened to 'Q', that
+// rewrite of every row and of the heap is not crash-safe in place, so with
+// `widen_in_place` false they close the file untouched and return false; the
+// caller (torchfits._table.mutation) then runs the same call on a temp copy
+// with `widen_in_place` true and publishes it atomically. True: done.
+namespace {
+bool refuse_in_place_widening(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
+                              bool widen_in_place) {
+    if (widen_in_place || !vla_descriptor_widening_needed(fptr, plan)) return false;
+    close_file_ignore_status(fptr);
+    return true;
+}
+}  // namespace
+
+bool append_rows(const char* filename, int hdu_num, nb::dict tensor_dict,
+                 bool widen_in_place) {
     // Python -> native conversion (the plan) runs with the GIL; the file IO
     // (open, row insert, column writes, close) runs without it. The plan
     // resolves and validates every column before a row is inserted, so a
@@ -1124,6 +1162,7 @@ void append_rows(const char* filename, int hdu_num, nb::dict tensor_dict) {
     }
 
     nb::gil_scoped_release release;
+    if (refuse_in_place_widening(fptr, plan, widen_in_place)) return false;
     int status = 0;
     fits_insert_rows(fptr, start_row - 1, num_rows, &status);
     if (status != 0) {
@@ -1140,12 +1179,14 @@ void append_rows(const char* filename, int hdu_num, nb::dict tensor_dict) {
     if (status != 0) {
         throw std::runtime_error("Failed to close FITS file after appending rows (data may be incomplete)");
     }
+    return true;
 }
 
-void insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row) {
+bool insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row,
+                 bool widen_in_place) {
     long num_rows = infer_num_rows_from_payload(tensor_dict);
     if (num_rows <= 0) {
-        return;
+        return true;
     }
 
     torchfits::check_fits_filename_security(filename ? filename : "");
@@ -1177,6 +1218,7 @@ void insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
     }
 
     nb::gil_scoped_release release;
+    if (refuse_in_place_widening(fptr, plan, widen_in_place)) return false;
     int status = 0;
     fits_insert_rows(fptr, start_row - 1, num_rows, &status);
     if (status != 0) {
@@ -1204,6 +1246,7 @@ void insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
         }
         throw;
     }
+    return true;
 }
 
 void delete_rows(const char* filename, int hdu_num, long start_row, long num_rows) {
@@ -1263,9 +1306,10 @@ void populate_rows(fitsfile* fptr, nb::dict tensor_dict, long start_row, long nu
     commit_planned_rows(fptr, plan, "update", false);
 }
 
-void update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row, long num_rows) {
+bool update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row,
+                 long num_rows, bool widen_in_place) {
     if (num_rows <= 0) {
-        return;
+        return true;
     }
 
     torchfits::check_fits_filename_security(filename ? filename : "");
@@ -1284,6 +1328,7 @@ void update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
     }
 
     nb::gil_scoped_release release;
+    if (refuse_in_place_widening(fptr, plan, widen_in_place)) return false;
     try {
         commit_planned_rows(fptr, plan, "update", false);
     } catch (...) {
@@ -1297,6 +1342,7 @@ void update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
     if (status != 0) {
         throw std::runtime_error("Failed to update rows in FITS table");
     }
+    return true;
 }
 
 void update_rows_mmap(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row, long num_rows) {

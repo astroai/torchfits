@@ -307,8 +307,9 @@ def test_vla_heap_past_2_gib_writes_q_descriptors(tmp_path):
 
 
 def test_vla_stream_and_append_widen_p_descriptors_past_2_gib(tmp_path):
-    if _free_bytes(tmp_path) < 4 * 2**30:
-        pytest.skip("needs ~4 GB free disk")
+    # The append widens a temp copy of the 2 GB table: ~4.3 GB at its peak.
+    if _free_bytes(tmp_path) < 5 * 2**30:
+        pytest.skip("needs ~5 GB free disk")
     base = np.arange(_HEAP_ROW, dtype=np.int32)
 
     # Stream: the first batches lay the table out with 'P' descriptors; the
@@ -330,7 +331,9 @@ def test_vla_stream_and_append_widen_p_descriptors_past_2_gib(tmp_path):
     T.write(path, {"ID": np.arange(15, dtype=np.int32), "V": head}, overwrite=True)
     assert _tform(path, 2).startswith("PJ")
     tail = _heap_rows(2, base, 500)
+    inode = os.stat(path).st_ino
     T.append_rows(path, {"ID": np.array([15, 16], dtype=np.int32), "V": tail}, hdu=1)
+    assert os.stat(path).st_ino != inode  # widened on a copy, published atomically
     assert _tform(path, 2).startswith("QJ")
     _check_heap_tail(path, head + tail)
     torchfits.write_checksums(path, 1)
@@ -429,7 +432,10 @@ def test_p_descriptor_heap_between_2_and_4_gib(tmp_path):
             (
                 header,
                 nbytes + pcount,
-                {0: np.array([4, offset], ">u4").tobytes(), 8 + offset: values.tobytes()},
+                {
+                    0: np.array([4, offset], ">u4").tobytes(),
+                    8 + offset: values.tobytes(),
+                },
             ),
         ],
     )

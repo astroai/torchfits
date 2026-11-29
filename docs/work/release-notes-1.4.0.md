@@ -222,7 +222,8 @@ without loading them, and compress images with fpack's controls.
   variable-length column to 64-bit `Q` heap descriptors when its heap passes
   2^31 - 1 bytes: `table.write`, the streaming `table.writer()`,
   `append_rows` / `insert_rows` / `update_rows` (which widen an existing `P`
-  table in place) and `insert_column` / `replace_column`. 1.3 stopped with a
+  table on a temp copy published atomically, so a crash mid-widening keeps
+  the original) and `insert_column` / `replace_column`. 1.3 stopped with a
   CFITSIO overflow error. A `schema=` `1QJ` format asks for `Q` up front.
 
 - **Faster variable-length columns.** The heap is read in a few large reads
