@@ -143,9 +143,38 @@ def _write_boundary_header(header: Any) -> Header:
     here (the replay step writes them faithfully). Rewrites re-add the source
     TFORM spelling per column via _preserved_table_tform_cards.
     """
-    return _filter_header_cards(
+    kept = _filter_header_cards(
         header, _WRITE_BOUNDARY_DROP_KEYS, _WRITE_BOUNDARY_DROP_PREFIXES
     )
+    for key in {str(card.key) for card in kept.cards}:
+        _check_keyword_name(key)
+    return kept
+
+
+_COMMENTARY_KEYS = frozenset({"HISTORY", "COMMENT", "CONTINUE"})
+
+
+def _check_keyword_name(key: str) -> None:
+    """Refuse a ``header=`` keyword CFITSIO would rewrite (``BAD=K`` -> ``BADK``).
+
+    The same rule as ``update_header`` / ``torchfits setkey``, except that a
+    short name with a ``.`` is accepted (it is written as a ``HIERARCH``
+    card, and ``read_header`` returns such cards under their bare name).
+    """
+    from ._header_edit import normalize_keyword
+
+    bare = key.strip()
+    if bare.upper() in _COMMENTARY_KEYS:
+        return
+    if not bare:
+        raise ValueError("a header keyword is empty")
+    try:
+        normalize_keyword(bare)
+    except ValueError:
+        if "." in bare and len(bare) <= 8 and " " not in bare:
+            normalize_keyword(f"HIERARCH {bare}")
+            return
+        raise
 
 
 def _prepared_tform_code(value: Any) -> Optional[str]:

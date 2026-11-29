@@ -54,12 +54,23 @@ def test_known_schemes_and_local_paths_are_not_refused(tmp_path):
 
 @pytest.mark.parametrize("key,char", [("BAD=K", "="), ("A*B", "*"), ("X/Y", "/")])
 def test_invalid_keyword_is_refused_not_rewritten(tmp_path, key, char):
+    # Same rule (and message) as update_header / torchfits setkey.
     path = tmp_path / "k.fits"
     with pytest.raises(ValueError) as info:
         torchfits.write(str(path), torch.ones(2, 2), header={key: 1})
-    assert f"invalid FITS keyword '{key}'" in str(info.value)
-    assert f"character '{char}'" in str(info.value)
+    assert f"keyword '{key}' is not a valid FITS keyword" in str(info.value)
     assert not path.exists()
+
+
+def test_native_writer_refuses_instead_of_dropping(tmp_path):
+    # The native key sanitizer is the backstop for any path that skips the
+    # Python check: it raises instead of dropping the character.
+    import torchfits._C as cpp
+
+    with pytest.raises(ValueError, match="invalid FITS keyword 'BAD=K'"):
+        cpp.write_fits_file(
+            str(tmp_path / "n.fits"), [{"header": {"BAD=K": 1}}], True, False
+        )
 
 
 def test_empty_keyword_is_refused(tmp_path):
