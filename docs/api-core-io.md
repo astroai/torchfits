@@ -246,9 +246,27 @@ vis = uv.data  # (GCOUNT, NAXISn, ..., NAXIS2), e.g. complex/stokes/freq axes
 `.to_tensor()`), and `torchfits info` prints `type=RANDOM_GROUPS` with the
 group count and parameter names. Image-only calls (`read_tensor()`,
 `read_subset()`) refuse the HDU and name `read()`. Row and column options do
-not apply. Writing random groups is not supported: store the parameters as a
-binary table and the data as an image, or write UVFITS with another tool.
-Remote (`http(s)://`) and `.gz`/`.bz2` files are read like local ones.
+not apply. Remote (`http(s)://`) and `.gz`/`.bz2` files are read like local
+ones.
+
+`write(path, groups)` writes a `RandomGroups` as a random-groups primary
+HDU (`GROUPS = T`, `NAXIS1 = 0`, `PCOUNT`, `GCOUNT`, `PTYPEn`), and
+`write(path, hdul)` / `hdul.write(path)` an `HDUList` opened from a UVFITS
+file, its extensions included. `BITPIX` follows the dtype of `data`
+(`uint8`, `int16`, `int32`, `int64`, `float32`, `float64`; anything else
+raises `TypeError`) and the parameters are stored in the same type, after
+inverting the header's `PSCALn` / `PZEROn`, so a file read and written back
+keeps its stored parameter values. `data` is written as given: `BSCALE`,
+`BZERO` and `BLANK` are dropped (a read applied them). The other header
+cards, `header=` and `checksum=True` work as for images; `compress=` raises
+`ValueError`.
+
+```python
+from torchfits.hdu import RandomGroups
+
+groups = RandomGroups(vis, uvw, ("UU---SIN", "VV---SIN", "WW---SIN"))
+torchfits.write("synth.uvfits", groups, header={"TELESCOP": "VLA"})
+```
 
 ### Remote files (HTTP/HTTPS, object stores, VOSpace) {#remote-files}
 

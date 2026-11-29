@@ -269,6 +269,12 @@ def _write_new_file(
     overwrite = False
     import torchfits._C as cpp
 
+    from .groups_write import is_random_groups_payload, write_random_groups
+
+    if is_random_groups_payload(data):
+        write_random_groups(path, data, header, checksum=checksum, compress=compress)
+        return
+
     data = _normalize_table_input(data)
 
     if compress:

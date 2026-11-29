@@ -142,7 +142,7 @@ class RandomGroups:
     data: "Tensor"
     par_array: "Tensor"
     parnames: tuple[str, ...]
-    header: Header = field(repr=False)
+    header: Header = field(default_factory=Header, repr=False)
 
     def __len__(self) -> int:
         return int(self.data.shape[0])

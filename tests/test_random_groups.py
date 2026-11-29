@@ -204,3 +204,117 @@ def test_truncated_groups_data_raises(tmp_path):
     path.write_bytes(blob[: 2880 + 100])
     with pytest.raises(Exception, match="truncated|expected"):
         torchfits.read(str(path), hdu=0)
+
+
+# -- writing ---------------------------------------------------------------
+
+
+def _verify_strict(path) -> None:
+    """torchfits' fitsverify-equivalent checks, and fitsverify when installed."""
+    import shutil
+
+    subprocess.run(
+        [sys.executable, "-m", "torchfits.cli", "verify", "--strict", str(path)],
+        check=True,
+        capture_output=True,
+    )
+    fitsverify = shutil.which("fitsverify")
+    if fitsverify:
+        out = subprocess.run(
+            [fitsverify, "-q", str(path)], capture_output=True, text=True
+        ).stdout
+        assert "verification OK" in out, out
+
+
+def _data_unit(raw: bytes) -> bytes:
+    end = raw.index(b"END" + b" " * 77)
+    start = (end // 2880 + 1) * 2880
+    return raw[start:]
+
+
+def test_write_round_trips_a_read_uvfits(uvfits, tmp_path):
+    uv = torchfits.read(uvfits, hdu=0)
+    out = tmp_path / "copy.uvfits"
+    torchfits.write(str(out), uv, checksum=True)
+    back = torchfits.read(str(out), hdu=0)
+    assert isinstance(back, RandomGroups)
+    assert back.parnames == uv.parnames
+    assert torch.equal(back.data, uv.data)
+    assert torch.equal(back.par_array, uv.par_array)  # PSCAL/PZERO inverted
+    assert back.header["OBJECT"] == "SYNTH"
+    assert back.header["PSCAL1"] == 2.0 and back.header["PZERO3"] == 2450000.5
+    # The stored groups are the source's bytes.
+    source = _data_unit(open(uvfits, "rb").read())
+    assert (
+        _data_unit(out.read_bytes())[: UV_DATA.size * 4] == source[: UV_DATA.size * 4]
+    )
+    assert torchfits.verify_checksums(str(out))["ok"]
+    _verify_strict(out)
+
+
+def test_write_an_opened_uvfits_with_its_extensions(uvfits, tmp_path):
+    out = tmp_path / "copy.uvfits"
+    with torchfits.open(uvfits) as hdul:
+        hdul.write(str(out))
+    assert torchfits.read_num_hdus(str(out)) == 2
+    np.testing.assert_array_equal(torchfits.read(str(out), hdu=0).data.numpy(), UV_DATA)
+    assert torchfits.read(str(out), hdu=1).tolist() == [[0, 1, 2], [3, 4, 5]]
+    _verify_strict(out)
+
+
+def test_write_new_integer_groups_with_a_header(tmp_path):
+    groups = RandomGroups(
+        torch.arange(30, dtype=torch.int16).reshape(5, 3, 2),
+        torch.arange(10, dtype=torch.float64).reshape(5, 2),
+        ("UU", "VV"),
+    )
+    out = tmp_path / "new.fits"
+    torchfits.write(str(out), groups, header={"TELESCOP": "VLA"})
+    header = torchfits.read_header(str(out), 0)
+    assert header["GROUPS"] is True and header["NAXIS1"] == 0
+    assert (header["PCOUNT"], header["GCOUNT"]) == (2, 5)
+    assert (header["NAXIS2"], header["NAXIS3"]) == (2, 3)
+    assert header["TELESCOP"] == "VLA"
+    back = torchfits.read(str(out))
+    assert back.data.dtype == torch.int16 and torch.equal(back.data, groups.data)
+    assert back.par_array.tolist() == groups.par_array.to(torch.int16).tolist()
+    _verify_strict(out)
+
+
+def test_write_scaled_groups_writes_the_physical_values(tmp_path):
+    params = RNG.integers(-100, 100, (5, 2)).astype(np.int16)
+    data = RNG.integers(-1000, 1000, (5, 3, 2)).astype(np.int16)
+    data[0, 0, 0] = -32768
+    src = tmp_path / "int16.fits"
+    src.write_bytes(
+        groups_file(
+            params, data, ["A", "B"], BSCALE=0.5, BZERO=10.0, BLANK=-32768, PZERO2=7
+        )
+    )
+    got = torchfits.read(str(src))
+    out = tmp_path / "out.fits"
+    torchfits.write(str(out), got)
+    back = torchfits.read(str(out))
+    # BSCALE/BZERO were applied on read: the float values are written as-is.
+    assert back.data.dtype == torch.float32
+    assert "BSCALE" not in back.header and "BLANK" not in back.header
+    np.testing.assert_array_equal(back.data.numpy(), got.data.numpy())  # NaN too
+    np.testing.assert_array_equal(back.par_array.numpy(), got.par_array.numpy())
+    _verify_strict(out)
+
+
+def test_write_refusals(uvfits, tmp_path):
+    uv = torchfits.read(uvfits, hdu=0)
+    with pytest.raises(ValueError, match="cannot be tile-compressed"):
+        torchfits.write(str(tmp_path / "c.fits"), uv, compress=True)
+    with pytest.raises(TypeError, match="dtype bool"):
+        torchfits.write(
+            str(tmp_path / "b.fits"),
+            RandomGroups(torch.ones(2, 3, dtype=torch.bool), torch.zeros(2, 1), ("A",)),
+        )
+    with pytest.raises(ValueError, match="parnames names 2"):
+        torchfits.write(
+            str(tmp_path / "p.fits"),
+            RandomGroups(torch.ones(2, 3), torch.zeros(2, 1), ("A", "B")),
+        )
+    assert not any(tmp_path.glob("[cbp].fits"))

@@ -449,6 +449,10 @@ lists every FITS structure and convention with the tests that cover it.
   ```python
   events = torchfits.table.read("events.fits", time_columns=True)
   ```
+- **Random groups write.** `torchfits.write(path, groups)` writes a
+  `RandomGroups` (or a UVFITS `HDUList` opened with `torchfits.open`, its
+  extensions included) as a `GROUPS = T` primary that reads back
+  identically in torchfits and astropy and passes fitsverify.
 - **Grouping tables.** `torchfits.table.group_members(path)` lists the
   members of a `GROUPING` table (the HEASARC convention), each resolved to
   the `(path, hdu)` that `torchfits.read` takes.

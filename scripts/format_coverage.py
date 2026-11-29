@@ -115,12 +115,14 @@ FEATURES: tuple[Feature, ...] = (
     ),
     Feature(
         "Random groups (`GROUPS = T`, UVFITS)",
-        "Supported (read)",
-        "`read(path, hdu=0)` returns `RandomGroups`; `open()`, `read_shape()`, `read_hdu_type()` and `torchfits info` describe it. Writing is not supported. See [Random groups](api-core-io.md#random-groups)",
+        "Supported",
+        "`read(path, hdu=0)` returns `RandomGroups`; `open()`, `read_shape()`, `read_hdu_type()` and `torchfits info` describe it; `write()` writes a `RandomGroups` (or an opened UVFITS `HDUList`) that passes fitsverify. See [Random groups](api-core-io.md#random-groups)",
         (
             "tests/test_random_groups.py::test_read_returns_random_groups",
             "tests/test_random_groups.py::test_scaled_integer_groups_and_blank",
             "tests/test_random_groups.py::test_open_lists_a_groups_hdu",
+            "tests/test_random_groups.py::test_write_round_trips_a_read_uvfits",
+            "tests/test_random_groups.py::test_write_an_opened_uvfits_with_its_extensions",
         ),
     ),
     # -- tables -------------------------------------------------------------
