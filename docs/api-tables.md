@@ -100,6 +100,7 @@ torchfits.table.read(
     *,
     decode_errors="strict",
     shape_cells=False,
+    time_columns=None,
 )
 ```
 
@@ -121,6 +122,7 @@ torchfits.table.read(
 | `apply_fits_nulls` | `bool` | `True` | Honor `TNULL` as nulls |
 | `backend` | `str` | `"auto"` | `"auto"`, `"cpp"`, or `"torch"` |
 | `shape_cells` | `bool` | `False` | Read a column with a multi-axis `TDIMn` as N-D cells; see [N-D cells](#n-d-cells-tdim) |
+| `time_columns` | `True`, `str`, `list[str]` or `None` | `None` | Read FITS time columns as Arrow timestamps; see [Time columns](#time-columns) |
 
 **Returns:** `pyarrow.Table`
 
@@ -257,6 +259,54 @@ For many unfiltered column reads on one file, use
 
 ---
 
+### Time columns
+
+`time_columns=True` (or a column name, or a list of them) reads FITS time
+columns ([FITS 4.0 section 9](https://fits.gsfc.nasa.gov/fits_standard.html))
+as Arrow `timestamp("ns")` columns. It interprets the header's time keywords
+only (no WCS); the default `None` leaves every column as stored.
+`table.scan`, and `table.to_pandas` / `table.to_polars` / `table.read_polars`
+of a path, take the same argument.
+
+- `True` converts the columns named `TIME`, `MJD` or `JD`, and those whose
+  `TCTYPn` is `TIME` or a time scale. A list names the columns; an unknown
+  name raises `UnknownColumnError`, a non-numeric column `TypeError`.
+- A column named `MJD` (or `JD`) holds absolute Modified (or plain) Julian
+  Dates in days. Any other time column is an offset from the reference
+  time: `MJDREFI` + `MJDREFF`, else `MJDREF`, else `JDREFI` + `JDREFF`, else
+  `JDREF`, else `DATEREF`, else MJD 0, plus `TIMEZERO`, in the unit of the
+  column's `TUNITn`, else `TIMEUNIT`, else seconds (`s`, `min`, `h`, `d`,
+  `a` = 365.25 d, `cy`).
+- The time scale is the column's `TCTYPn` when it names one, else
+  `TIMESYS` (default `UTC`). Arrow timestamps carry no time scale, so:
+  `UTC` (and `GMT`) becomes a `tz="UTC"` timestamp, and offsets from a UTC
+  reference count leap seconds as elapsed SI seconds, as astropy does (an
+  instant inside a leap second reads as the next second, as in POSIX time;
+  UTC before 1972 raises `ValueError`). `TT`, `TAI`, `TDB`, `TCG`, `TCB`
+  and `GPS` (and `TDT`, `ET`, `IAT`) become timezone-naive timestamps that
+  read the calendar of that scale: a `TT` timestamp is not a UTC one.
+  `UT1`, `LOCAL` and other scales raise `ValueError`.
+- Each converted field keeps its scale in the Arrow field metadata
+  (`fits_timesys`, plus `fits_time_kind`, `fits_time_reference`,
+  `fits_timeunit` and `TREFPOS` / `TREFDIR` / `PLEPHEM` when present);
+  `to_pandas` puts the scales in `DataFrame.attrs["fits_time_scales"]`.
+- Nulls and NaN read as null. A time outside 1677-2262 (the nanosecond
+  range) raises `ValueError`.
+
+```python
+events = torchfits.table.read("events.fits", time_columns=True)
+events.schema.field("TIME").metadata[b"fits_timesys"]  # b'TT'
+df = torchfits.table.to_pandas("events.fits", time_columns=["TIME"])
+df.attrs["fits_time_scales"]  # {'TIME': 'TT'}
+```
+
+For columns read as tensors, pass the header to the root converters:
+`torchfits.to_arrow(cols, time_columns=True, header=hdr)` (also
+`to_pandas` / `to_polars`), with `cols, hdr =
+torchfits.table.read_torch(path, return_header=True)`.
+
+---
+
 ### N-D cells (TDIM)
 
 A vector column with a `TDIMn` card holds an N-D array per row. `TDIM` lists
@@ -351,10 +401,11 @@ torchfits.table.scan(
     *,
     decode_errors="strict",
     shape_cells=False,
+    time_columns=None,
 )
 ```
 
-**Yields:** `pyarrow.RecordBatch`
+**Yields:** `pyarrow.RecordBatch` (`time_columns=` as in [`table.read()`](#time-columns))
 
 ```python
 for batch in torchfits.table.scan("survey.fits", hdu=1, batch_size=50_000):
@@ -1046,6 +1097,9 @@ arrow_table = torchfits.to_arrow(table_dict, decode_bytes=False)
 pandas_df = torchfits.to_pandas(table_dict, decode_bytes=False)
 # Decode uint8 string columns, replacing bytes ASCII cannot decode:
 arrow_table = torchfits.to_arrow(table_dict, decode_bytes=True, decode_errors="replace")
+# FITS time columns as timestamps (needs the table header):
+cols, hdr = torchfits.table.read_torch("events.fits", return_header=True)
+arrow_table = torchfits.to_arrow(cols, time_columns=True, header=hdr)
 ```
 
 ---

@@ -24,6 +24,8 @@ def to_pandas(
     vla_policy: str = "object",
     *,
     decode_errors: str = "strict",
+    time_columns: Any = None,
+    header: Any = None,
 ) -> "pd.DataFrame":
     """
     Convert a dictionary of PyTorch tensors to a Pandas DataFrame.
@@ -60,8 +62,12 @@ def to_pandas(
         strip=strip,
         vla_policy=arrow_vla,
         decode_errors=decode_errors,
+        time_columns=time_columns,
+        header=header,
     )
-    return arrow_table.to_pandas()
+    from ._table.interop import _pandas_with_time_scales
+
+    return _pandas_with_time_scales(arrow_table, {})
 
 
 def to_polars(
@@ -73,6 +79,8 @@ def to_polars(
     *,
     rechunk: bool = False,
     decode_errors: str = "strict",
+    time_columns: Any = None,
+    header: Any = None,
 ) -> "pl.DataFrame":
     """
     Convert a dictionary of PyTorch tensors to a Polars DataFrame (via PyArrow).
@@ -100,6 +108,8 @@ def to_polars(
                 strip=strip,
                 vla_policy=vla_policy,
                 decode_errors=decode_errors,
+                time_columns=time_columns,
+                header=header,
             ),
             rechunk=rechunk,
         ),
@@ -154,6 +164,8 @@ def to_arrow(
     vla_policy: str = "list",
     *,
     decode_errors: str = "strict",
+    time_columns: Any = None,
+    header: Any = None,
 ) -> "pa.Table":
     """
     Convert a dictionary of PyTorch tensors to a PyArrow Table.
@@ -167,6 +179,10 @@ def to_arrow(
         decode_errors: How ``decode_bytes=True`` handles a byte the encoding
             cannot decode: ``"strict"`` (raise ``UnicodeDecodeError`` naming
             the column and row), ``"replace"`` or ``"ignore"``.
+        time_columns: ``True`` or column names: convert FITS time columns to
+            Arrow timestamps from the time keywords of ``header`` (the table
+            HDU's header, required with it); see ``torchfits.table.read``.
+        header: The table HDU's header, for ``time_columns=``.
 
     Returns:
         pa.Table: A PyArrow Table containing the data.
@@ -186,6 +202,14 @@ def to_arrow(
     # Validated up front too (and an unknown encoding refused), like the
     # table readers' decode_errors=.
     encoding = DecodeSpec(encoding, decode_errors)
+    from ._table.time_columns import check_spec
+
+    convert_times = check_spec(time_columns)
+    if convert_times and header is None:
+        raise TypeError(
+            "time_columns= needs header=, the table HDU's header (for example "
+            "read_torch(path, return_header=True))"
+        )
 
     arrays = []
     names = []
@@ -215,4 +239,9 @@ def to_arrow(
         else:
             arrays.append(pa.array(value))
 
-    return pa.Table.from_arrays(arrays, names=names)
+    table = pa.Table.from_arrays(arrays, names=names)
+    if convert_times:
+        from ._table.time_columns import convert_time_columns
+
+        table = convert_time_columns(table, header, time_columns)
+    return table

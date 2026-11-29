@@ -412,6 +412,18 @@ without loading them, and compress images with fpack's controls.
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
 
+- **FITS time columns as timestamps.** `time_columns=True` (or column
+  names) on `table.read`, `table.scan`, `table.to_pandas` /
+  `to_polars` / `read_polars` and the root `to_arrow` / `to_pandas` /
+  `to_polars` reads `TIME` / `MJD` / `JD` columns as Arrow timestamps from
+  `TIMESYS`, `MJDREF[I/F]`, `TIMEUNIT`, `TIMEZERO` and `TUNITn` (FITS 4.0
+  section 9; matches astropy's time arithmetic to the nanosecond). `UTC` is
+  a `tz="UTC"` timestamp with leap seconds counted; `TT`, `TAI`, `TDB`, ...
+  are naive timestamps whose scale stays in the field metadata.
+
+  ```python
+  events = torchfits.table.read("events.fits", time_columns=True)
+  ```
 - **Fewer requests for remote cutouts of wide images.** A cutout reads
   each plane's rows as one range while fewer than 256 KiB separate two row
   segments: a 64-row cutout of a 20000-pixel-wide `float32` image over

@@ -23,6 +23,7 @@ _TABLE_IO_KEYS = {
     "apply_fits_nulls",
     "backend",
     "shape_cells",
+    "time_columns",
 }
 
 

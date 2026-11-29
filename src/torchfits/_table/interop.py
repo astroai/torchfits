@@ -403,6 +403,18 @@ def _stream_ipc(dest: Any, data: Any, ipc: Any, write_options: Any) -> None:
             writer.close()
 
 
+def _pandas_with_time_scales(table: Any, pandas_kwargs: dict[str, Any]) -> Any:
+    """``table.to_pandas()``; converted time columns' scales (which pandas
+    drops with the Arrow field metadata) go to ``DataFrame.attrs``."""
+    from .time_columns import time_scales
+
+    frame = table.to_pandas(**pandas_kwargs)
+    scales = time_scales(table)
+    if scales:
+        frame.attrs["fits_time_scales"] = scales
+    return frame
+
+
 def to_pandas(
     data: str | Any | Iterable[Any],
     stream: bool = False,
@@ -427,10 +439,10 @@ def to_pandas(
         io_kwargs, pandas_kwargs = _split_io_kwargs(kwargs)
         if stream:
             return (
-                pa.Table.from_batches([batch]).to_pandas(**pandas_kwargs)
+                _pandas_with_time_scales(pa.Table.from_batches([batch]), pandas_kwargs)
                 for batch in scan(path, **io_kwargs)
             )
-        return read(path, **io_kwargs).to_pandas(**pandas_kwargs)
+        return _pandas_with_time_scales(read(path, **io_kwargs), pandas_kwargs)
 
     # Batch/table inputs must not receive I/O kwargs (hdu, columns, ...);
     # forward only the pandas-valid remainder.

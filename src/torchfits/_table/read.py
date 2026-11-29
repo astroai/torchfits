@@ -267,6 +267,19 @@ def _read_prelude(
     return header, columns
 
 
+def _wants_time_columns(spec: Any) -> bool:
+    from .time_columns import check_spec
+
+    return check_spec(spec)
+
+
+def _time_header(path: Any, hdu: Any) -> Any:
+    """The table header whose time keywords ``time_columns=`` interprets."""
+    import torchfits
+
+    return torchfits.read_header(path, hdu)
+
+
 def scan(
     path: str,
     hdu: int | str = 1,
@@ -284,10 +297,33 @@ def scan(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
+    time_columns: Any = None,
 ) -> Iterator[Any]:
     # Eager guard: a generator body would defer this until first next().
     path = coerce_fits_path(path)
     guard_fits_path(path)
+    if _wants_time_columns(time_columns):
+        header = _time_header(path, hdu)
+        batches = scan(
+            path,
+            hdu=hdu,
+            columns=columns,
+            row_slice=row_slice,
+            where=where,
+            batch_size=batch_size,
+            mmap=mmap,
+            decode_bytes=decode_bytes,
+            encoding=encoding,
+            strip=strip,
+            include_fits_metadata=include_fits_metadata,
+            apply_fits_nulls=apply_fits_nulls,
+            backend=backend,
+            decode_errors=decode_errors,
+            shape_cells=shape_cells,
+        )
+        from .time_columns import convert_time_columns
+
+        return (convert_time_columns(b, header, time_columns) for b in batches)
     _validate_scan_request(row_slice=row_slice, batch_size=batch_size, backend=backend)
     encoding = DecodeSpec(encoding, decode_errors)
     path, hdu, windows = _localize_remote_scan(
@@ -384,9 +420,33 @@ def read(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
+    time_columns: Any = None,
 ) -> Any:
     path = coerce_fits_path(path)
     guard_fits_path(path)
+    if _wants_time_columns(time_columns):
+        from .time_columns import convert_time_columns
+
+        header = _time_header(path, hdu)
+        table = read(
+            path,
+            hdu=hdu,
+            columns=columns,
+            row_slice=row_slice,
+            rows=rows,
+            where=where,
+            batch_size=batch_size,
+            mmap=mmap,
+            decode_bytes=decode_bytes,
+            encoding=encoding,
+            strip=strip,
+            include_fits_metadata=include_fits_metadata,
+            apply_fits_nulls=apply_fits_nulls,
+            backend=backend,
+            decode_errors=decode_errors,
+            shape_cells=shape_cells,
+        )
+        return convert_time_columns(table, header, time_columns)
     backend = validate_table_backend(backend)
     encoding = DecodeSpec(encoding, decode_errors)
     pa = _require_pyarrow()
