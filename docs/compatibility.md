@@ -226,8 +226,13 @@ except for a `where=` predicate that compares a string column.
   `DATAMIN` / `DATAMAX`; `arith` and `transform` drop `BUNIT` when the unit
   changes, and `arith` refuses to add or subtract images with different
   `BUNIT` (exit `2`).
-- `verify` reports a truncated uncompressed file as an I/O error (exit `3`),
-  even when it carries no checksum keywords.
+- `verify` reports a truncated file as an I/O error (exit `3`), even when it
+  carries no checksum keywords; gzip and bzip2 files are decompressed for this
+  check and `http(s)://` URLs are downloaded once to a temporary file (1.3
+  passed a truncated `.gz` file on the HDUs CFITSIO could still read).
+  `verify --strict` adds fitsverify-style standard checks.
+- `copy` refuses an INPUT with a CFITSIO `[...]` filter (exit `2`; 1.3 copied
+  the whole file); `copy -e` extracts HDUs.
 - `table` previews are strict JSON: complex values are `{"re", "im"}` objects
   and undecodable bytes become U+FFFD.
 

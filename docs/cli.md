@@ -91,8 +91,8 @@ iterators and deep learning training pipelines), use the in-process Python API
 | `0` | Success | Command completed successfully |
 | `1` | Difference found | `torchfits diff` found header, pixel, or table-data discrepancies |
 | `2` | Usage error | Missing arguments, invalid flags, or unknown syntax; an `-e`/`--hdu` (or `--bands`) index the file does not have, in every subcommand |
-| `3` | I/O error | File not found, permission denied, or invalid FITS structure (a truncated file is reported as such, not as a bare CFITSIO status) |
-| `4` | Checksum verification failure | `torchfits verify` detected invalid `DATASUM` or `CHECKSUM` |
+| `3` | I/O error | File not found, permission denied, download failed, or invalid FITS structure (a truncated file, or a `.gz` / `.bz2` stream that ends early, is reported as such, not as a bare CFITSIO status) |
+| `4` | Verification failure | `torchfits verify` detected an invalid `DATASUM` or `CHECKSUM`, or (with `--strict`) a FITS standard error; also `torchfits cache verify` / `cache derive` failures |
 | `5` | Internal error | Unexpected exception; traceback printed to stderr |
 | `130` | Interrupted | `KeyboardInterrupt` / Ctrl-C |
 
@@ -106,7 +106,7 @@ A downstream consumer that closes the pipe early (`torchfits info many.fits | he
 |---|---|
 | [`info`](#info) | Summary of HDUs (extension index, name, type, dimensions, data type) |
 | [`header`](#header) | Display header cards, filter keywords, or build multi-file summary tables |
-| [`verify`](#verify) | Validate `DATASUM` and `CHECKSUM` integrity across HDUs |
+| [`verify`](#verify) | Validate file structure and `DATASUM` / `CHECKSUM` integrity across HDUs; `--strict` adds fitsverify-style standard checks |
 | [`diff`](#diff) | Compare header keywords, image pixels, and table data between two FITS files |
 | [`stats`](#stats) | Compute image statistics (min, max, mean, standard deviation, median) |
 | [`table`](#table) | Inspect binary/ASCII table schemas and preview rows |
@@ -168,7 +168,12 @@ torchfits header science.fits -e 1 --inherit
 
 ### `verify`
 
-Validates FITS `DATASUM` and `CHECKSUM` keywords using CFITSIO's fast verification engine. It is deliberately self-contained: a structure checker such as `fitsverify` is never invoked. Cross-checking the two verdicts lives in [torchfits-harness](https://github.com/astroai/torchfits-harness).
+Validates FITS `DATASUM` and `CHECKSUM` keywords using CFITSIO's fast
+verification engine, after checking that the file holds every HDU its headers
+declare; `--strict` adds the FITS-standard checks `fitsverify` makes on headers
+and file structure. It is deliberately self-contained: `fitsverify` is never
+invoked. Cross-checking the two verdicts lives in
+[torchfits-harness](https://github.com/astroai/torchfits-harness).
 
 ```bash
 # Verify checksums for all HDUs
@@ -176,20 +181,64 @@ torchfits verify science.fits
 
 # Batch verify multiple files in parallel
 torchfits verify *.fits -J 0 -f jsonl
+
+# fitsverify-style standard checks as well (gzip, bzip2 and http(s) too)
+torchfits verify --strict science.fits.gz
+torchfits verify --strict https://example.edu/survey/image.fits
 ```
 
-Output statuses:
+Output statuses (one line per HDU: `FILE:HDU NAME STATUS data=D hdu=H`, where
+`D` / `H` are CFITSIO's data / header checksum states: `1` correct, `0` absent,
+`-1` wrong):
 
 - `OK`: Checksums are present and valid.
-- `OK (no checksum keywords)`: File has no checksum keywords (returns exit code 0).
-- `FAIL`: Checksum does not match data (returns exit code 4).
+- `OK (no checksum keywords)`: The HDU has no checksum keywords (exit code 0).
+- `FAIL`: A checksum does not match the data (exit code 4).
+- `INVALID` (`--strict` only): the checksums are fine or absent but the HDU
+  breaks the FITS standard (exit code 4).
 
-Before checking checksums, `verify` makes sure a local, uncompressed file is as
-long as its headers say: every header and every data unit must be present (a
-missing final 2880-byte pad is tolerated, as CFITSIO tolerates it). A truncated
-file is an I/O error (exit code 3) naming the HDU that is cut short, even when
-it carries no checksum keywords or `--hdu` selects a different HDU. Compressed
-(`.gz`, `.bz2`, ...) files are not decompressed for this size check.
+**Structure.** Before the checksums, `verify` walks the file header by header:
+every header and every data unit must be present (a missing final 2880-byte
+pad is tolerated, as CFITSIO tolerates it). This covers plain files, gzip
+(`.gz`) and bzip2 (`.bz2`) files, which are decompressed on the fly, and
+`http://` / `https://` URLs, which are downloaded once to a temporary file
+(removed afterwards; the SSRF guard and redirect checks of [`probe`](#probe)
+apply) so the walk and the checksums read the same bytes. A truncated file, or
+a compressed stream that ends early or is corrupt, is an I/O error (exit code
+3) naming the HDU that is cut short, even when it carries no checksum keywords
+or `--hdu` selects a different HDU. Other remote schemes (`ftp://`, VOSpace)
+and other compressions (`.Z`, zip) are read by CFITSIO without this walk.
+
+**`--strict`** reports, per HDU, what `fitsverify` reports as errors and
+warnings about headers and file structure:
+
+| Severity | Condition |
+|---|---|
+| error | A mandatory keyword (`SIMPLE`/`XTENSION`, `BITPIX`, `NAXIS`, `NAXISn`, `PCOUNT`, `GCOUNT`, `TFIELDS`) is missing, out of order, duplicated, not in fixed format, of the wrong type or has an illegal value (`GCOUNT`/`PCOUNT` of an `IMAGE` or `TABLE` extension, `BITPIX`/`NAXIS` of a table, `NAXISn` beyond `NAXIS`) |
+| error | A card has a character outside ASCII 32-126, an illegal keyword name, a value that does not parse (string without closing quote, malformed number or complex), or a comment not separated by `/` |
+| error | A reserved keyword has the wrong value type (`BSCALE`, `BZERO`, `BLANK`, `EXTNAME`, `EXTVER`, `TFORMn`, `TTYPEn`, `TSCALn`, `TNULLn`, `DATE`, ...); `XTENSION`, `TFORMn`, `TDISPn` or `TDIMn` has leading spaces |
+| error | A keyword in the wrong HDU: `XTENSION` in the primary; `SIMPLE`, `EXTEND` or `BLOCKED` in an extension; table keywords in an image; `BSCALE`, `BZERO`, `BUNIT`, `BLANK`, `DATAMIN`, `DATAMAX` in a table; `TDIMn`/`THEAP` in an ASCII table; `TBCOLn` in a binary table; `THEAP` with `PCOUNT = 0`; `BLANK` in a floating-point image |
+| error | Table columns: a missing or invalid `TFORMn` (or `TBCOLn`), a column keyword whose index exceeds `TFIELDS`, `TFORMn` widths that do not add up to `NAXIS1`, an ASCII column that does not fit in `NAXIS1`, `TNULLn` on a floating-point column, `TSCALn`/`TZEROn` on a character, logical or bit column, a `TDIMn` larger than the column |
+| error | Fill bytes: an `END` card not blank in columns 9-80, header fill after `END` not all blanks, data fill not all zeros (blanks for ASCII tables), a missing final 2880-byte pad, bytes after the last HDU |
+| warning | `SIMPLE = F`; deprecated `BLOCKED` / `EPOCH`; `BSCALE` or `TSCALn` = 0; a duplicated keyword; a missing `TTYPEn` or one with characters other than letters, digits and `_`; a `rAw` `TFORMn` whose `r` is not a multiple of `w`; two HDUs with the same `EXTNAME`, `EXTVER` and `EXTLEVEL` (compared case-insensitively, as HDU lookup by name is); a non-standard `XTENSION` |
+
+An error makes the HDU `INVALID` and the command exit `4`; warnings are listed
+but do not change the exit code (`fitsverify` counts both in its exit status).
+Findings about the bytes after the last HDU belong to the last HDU, so `-e`
+reports them only when it selects that HDU. In text output each finding is an
+indented `  error: ...` / `  warning: ...` line under its HDU; with
+`-f json` / `jsonl` each record gains an `issues` list of
+`{"severity", "message"}` objects and its `ok` is false when there is an
+error. A file CFITSIO cannot open at all is still an I/O error (exit `3`); with
+`--strict` the message also lists the standard violations that explain it
+(for example a mandatory keyword out of order).
+
+The strict checks read only the headers and the fill bytes of a plain file (no
+data unit is read), so they cost about as much as the default walk. Not
+covered: `fitsverify`'s data-content checks (ASCII-table cell syntax, logical
+and bit cell values, variable-length array descriptors), the WCS keyword
+checks, and `HIERARCH` keyword syntax. A checksum mismatch, which `fitsverify`
+reports as a warning, is a `FAIL` (exit `4`) here.
 
 ---
 
@@ -764,7 +813,7 @@ torchfits cache prune --layout raw
 |---|---|---|
 | `info` | [`fitsinfo`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitsinfo) (Astropy) | Overview of HDU extensions, dimensions, and data types |
 | `header` | [`fitsheader`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitsheader) (Astropy), [`dfits` / `fitsort`](https://www.eso.org/sci/software/eclipse/eug/eug/node13.html) (ESO Eclipse) | Dump header cards; filter by keyword; multi-file summary tables |
-| `verify` | [`fitscheck`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitscheck) (Astropy), [`fitsverify`](https://heasarc.gsfc.nasa.gov/docs/software/ftools/fitsverify/) (NASA HEASARC) | Check `DATASUM` and `CHECKSUM` keyword integrity |
+| `verify` | [`fitscheck`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitscheck) (Astropy), [`fitsverify`](https://heasarc.gsfc.nasa.gov/docs/software/ftools/fitsverify/) (NASA HEASARC) | Check file structure and `DATASUM` / `CHECKSUM` integrity; `--strict` for fitsverify's header and structure checks |
 | `diff` | [`fitsdiff`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitsdiff) (Astropy) | Compare headers, image pixels, and table data between two FITS files |
 | `stats` | [`imstat`](https://iraf.net/irafdocs/imstat.php) (IRAF), [`aststatistics`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-aststatistics.html) (Gnuastro) | Compute min, max, mean, standard deviation, and median pixel values |
 | `table` | [`asttable`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-asttable.html) (Gnuastro), `tablist` (NASA HEASARC FTOOLS) | Preview binary/ASCII table schema and row values |

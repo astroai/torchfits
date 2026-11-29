@@ -328,6 +328,12 @@ without loading them, and compress images with fpack's controls.
   new file (`imcopy 'mef.fits[3]'`), `torchfits setkey --checksum`
   (`fitscheck --write`), and `torchfits diff --ignore-keyword`,
   `--ignore-comment`, `--rtol` / `--atol` (fitsdiff `-k`, `-c`, `-r`, `-a`).
+  `torchfits verify` checks the structure of gzip, bzip2 and `http(s)://`
+  files too, and `verify --strict` adds fitsverify's header and structure
+  checks (mandatory keywords and their order, fixed-format and typed values,
+  keyword placement, table column consistency, fill bytes, bytes after the
+  last HDU), with the same verdict as fitsverify on the harness corpus and on
+  every deliberately broken fixture.
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
@@ -374,7 +380,8 @@ Runnable examples for each feature:
 - CLI: atomic outputs; `convert --to fits` keeps the stored table layout and
   cards; exact, saturating 64-bit `arith` (a NaN into an integer image is exit
   2); `BUNIT` / `DATAMIN` / `DATAMAX` dropped or checked when stale; `verify`
-  exits 3 on a truncated file; strict-JSON `table` previews; `copy` refuses
+  exits 3 on a truncated file (now also a truncated `.gz` / `.bz2` file or
+  URL, which 1.3 passed); strict-JSON `table` previews; `copy` refuses
   an INPUT with a CFITSIO `[...]` filter (exit 2) instead of silently copying
   the whole file.
 

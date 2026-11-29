@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import bz2
 import gzip
-import os
 from dataclasses import dataclass
 from typing import IO, Iterator
 
@@ -185,20 +184,3 @@ def walk_fits_hdus(handle: ByteStream, size: int | None) -> int:
     for _extent in iter_fits_hdus(handle, size):
         count += 1
     return count
-
-
-def check_plain_fits_extent(path: str | os.PathLike[str]) -> bool:
-    """Walk a local, uncompressed FITS file; raise if it is truncated.
-
-    Returns ``True`` when the file was walked and covers every HDU its
-    headers declare, ``False`` when it is not a plain FITS file (gzip,
-    bzip2, ... or anything without a ``SIMPLE`` card), which this cheap
-    seek-only check does not decompress. Raises :class:`FitsStructureError`
-    for a plain FITS file that ends inside a header or a data unit.
-    """
-    with open(path, "rb") as handle:
-        if not handle.read(9).startswith(b"SIMPLE  ="):
-            return False
-        handle.seek(0)
-        walk_fits_hdus(handle, os.fstat(handle.fileno()).st_size)
-    return True
