@@ -1037,6 +1037,51 @@ def test_remote_scan_survives_concurrent_fills_of_the_same_file(
     _same_table(pa.Table.from_batches(got), pa.Table.from_batches(want))
 
 
+def test_remote_scan_never_reads_a_window_its_prefetch_only_staged(
+    server, catalog, monkeypatch
+):
+    # The prefetch of window i runs on its own thread and may stage (in
+    # memory) window i's bytes right after the consumer's commit_staged()
+    # and before its ensure(); that ensure must still write them to the
+    # sparse file the native reader opens, or the window reads as holes
+    # (zeros) -- silently. Injected here deterministically, every window.
+    import pyarrow as pa
+    import torchfits.table as T
+    from torchfits._io_engine import remote_partial
+
+    base, _log = server
+    url = f"{base}/catalog.fits"
+    monkeypatch.setattr(remote_partial, "SCAN_WINDOW_BYTES", 1)
+    real_prefetch = remote_partial.RemoteScan._prefetch
+    real_ensure = remote_partial.ensure_table_rows
+    pending: dict[tuple[int, int], remote_partial.RemoteScan] = {}
+    raced: list[tuple[int, int]] = []
+
+    def record_prefetch(self, a: int, b: int) -> None:
+        pending[(a, b)] = self
+
+    def ensure_after_late_prefetch(local, index, **kwargs):
+        rows = kwargs.get("row_ranges")
+        if not kwargs.get("defer") and rows is not None and len(rows) == 1:
+            scan = pending.pop(tuple(rows[0]), None)
+            if scan is not None:
+                real_prefetch(scan, *rows[0])  # lands after commit_staged()
+                raced.append(tuple(rows[0]))
+        return real_ensure(local, index, **kwargs)
+
+    monkeypatch.setattr(remote_partial.RemoteScan, "_prefetch", record_prefetch)
+    monkeypatch.setattr(remote_partial, "ensure_table_rows", ensure_after_late_prefetch)
+    kwargs = {
+        "columns": ["INT", "NAME", "VJ", "QD"],
+        "row_slice": (0, 2000),
+        "batch_size": 500,
+    }
+    got = list(T.scan(url, hdu=1, **kwargs))
+    assert raced  # the race was injected
+    want = list(T.scan(str(catalog), hdu=1, **kwargs))
+    _same_table(pa.Table.from_batches(got), pa.Table.from_batches(want))
+
+
 def test_remote_scan_resumes_a_window_after_a_fill_race(server, catalog):
     from torchfits._io_engine import remote_partial
 

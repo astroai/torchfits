@@ -333,6 +333,10 @@ class RangeEntry:
             # buffered readers of the data file must reopen, exactly as for
             # this entry's own fetches.
             self.generation += 1
+        if data_path != self.data_path:
+            # Another version's file: bytes staged for the old one must
+            # never be committed into it.
+            self._staged = []
         self.stat = stat
         self.data_path = data_path
         self.ranges = ranges
@@ -388,6 +392,7 @@ class RangeEntry:
         self.stat = stat
         self.data_path = path
         self.ranges = []
+        self._staged = []  # fetched for the old version
         self._validated_at = time.monotonic()
         self.generation += 1
 
@@ -526,16 +531,26 @@ class RangeEntry:
             have = coalesce([*have, *((o, o + len(b)) for o, b in self._staged)])
         return subtract(wanted, have)
 
-    def commit_staged(self) -> None:
+    def commit_staged(self, within: Iterable[Range] | None = None) -> None:
         """Write the bytes a deferred :meth:`ensure` fetched into the file.
 
         Writing changes the data file's mtime/ctime, which native readers
         holding it open treat as a replaced file; deferring lets a background
         prefetch run while such a reader is active and publish its bytes only
-        once the reader is done.
+        once the reader is done. ``within``: only the staged pieces that
+        overlap these ranges (the rest stay staged).
         """
         with self._lock:
-            staged, self._staged = self._staged, []
+            if within is None:
+                staged, self._staged = self._staged, []
+            else:
+                spans = list(within)
+                staged, keep = [], []
+                for piece in self._staged:
+                    lo, hi = piece[0], piece[0] + len(piece[1])
+                    hit = any(s < hi and lo < e for s, e in spans)
+                    (staged if hit else keep).append(piece)
+                self._staged = keep
             if not staged or self.stat is None or self.data_path is None:
                 return
             fd = self._open_fd()
@@ -564,6 +579,12 @@ class RangeEntry:
             assert self.stat is not None and self.data_path is not None
             _count(ensure_calls=1)
             wanted = list(ranges)
+            if not defer and self._staged:
+                # missing() counts staged bytes as cached, but the caller
+                # reads the data file next: a background prefetch may have
+                # staged these ranges after the caller's commit_staged().
+                # Write them now, or they read back as holes (zeros).
+                self.commit_staged(within=wanted)
             if not self.missing(wanted):
                 # Ranges only grow within a version: nothing to fetch, and no
                 # index read either (the warm path).

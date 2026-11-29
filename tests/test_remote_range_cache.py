@@ -226,3 +226,64 @@ def test_entry_survives_its_cache_directory_being_wiped(server, tmp_path):
     entry.ensure([(200_000, 200_100)])
     assert entry.read(200_000, 100) == blob[200_000:200_100]
     assert entry.data_path is not None and entry.data_path.exists()
+
+
+def _on_disk(entry: range_cache.RangeEntry, offset: int, n: int) -> bytes:
+    assert entry.data_path is not None
+    with open(entry.data_path, "rb") as fh:
+        fh.seek(offset)
+        return fh.read(n)
+
+
+def test_a_read_ensure_writes_bytes_a_deferred_ensure_staged(server, tmp_path):
+    # A background prefetch (defer=True) keeps its bytes in memory; a read's
+    # own ensure of the same range must leave them in the data file, which
+    # native readers open by name -- not report them present and leave a
+    # hole that reads back as zeros.
+    root, base, log = server
+    blob = _blob(400_000, seed=4)
+    (root / "st.bin").write_bytes(blob)
+    cache = RangeCache(tmp_path / "c11", budget=1 << 30)
+    entry = _entry(cache, f"{base}/st.bin")
+    entry.ensure([(200_000, 210_000)], gap=0, defer=True)
+    assert _on_disk(entry, 200_000, 10_000) == bytes(10_000)
+    since = len(range_server.read_log(log))
+    assert entry.ensure([(200_000, 205_000)], gap=0) == 0  # no refetch
+    assert len(range_server.read_log(log)) == since
+    assert _on_disk(entry, 200_000, 10_000) == blob[200_000:210_000]
+    assert entry.missing([(200_000, 210_000)]) == []
+    assert (200_000, 210_000) in entry.ranges
+
+    # A staged range the read does not want stays staged (no write, no
+    # mtime change under the native readers of other ranges).
+    entry.ensure([(300_000, 301_000)], gap=0, defer=True)
+    mtime = entry.data_path.stat().st_mtime_ns
+    entry.ensure([(200_000, 201_000)], gap=0)
+    assert entry.data_path.stat().st_mtime_ns == mtime
+    assert _on_disk(entry, 300_000, 1000) == bytes(1000)
+    # RangeEntry.read goes through the same ensure.
+    assert entry.read(300_000, 1000) == blob[300_000:301_000]
+    assert _on_disk(entry, 300_000, 1000) == blob[300_000:301_000]
+
+
+def test_staged_bytes_of_an_old_version_are_never_committed(
+    server, tmp_path, monkeypatch
+):
+    root, base, _log = server
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE_TTL", "0")
+    old = _blob(200_000, seed=5)
+    (root / "sv.bin").write_bytes(old)
+    cache = RangeCache(tmp_path / "c12", budget=1 << 30)
+    entry = _entry(cache, f"{base}/sv.bin")
+    entry.ensure([(100_000, 101_000)], gap=0, defer=True)
+    new = _blob(200_000, seed=6)
+    (root / "sv.bin").write_bytes(new)
+    os.utime(root / "sv.bin", (time.time() + 5, time.time() + 5))
+    # Another reader of the URL learns the new version (fresh entry object,
+    # same cache directory): this entry adopts it on its next open.
+    other = RangeCache(tmp_path / "c12", budget=1 << 30)
+    _entry(other, f"{base}/sv.bin")
+    entry.open()
+    entry.commit_staged()
+    assert (100_000, 101_000) not in entry.ranges
+    assert entry.read(100_000, 1000) == new[100_000:101_000]
