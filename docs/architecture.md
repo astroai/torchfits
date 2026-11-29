@@ -51,7 +51,7 @@ tensor boundary; it now links no libtorch, and the first tensor result imports
 | `Header`, `Card`, `HDUList` metadata (`open`, `hdul[i].header`) | no | header cards are plain Python |
 | `verify_checksums`, `write_checksums` | no | byte arithmetic |
 | `insert_hdu` / `replace_hdu` | yes | the new HDU goes through the tensor/table writers |
-| `delete_hdu`, header writes (CLI `setkey`) | no | file structure |
+| `delete_hdu`, header writes (`update_header`, CLI `setkey`) | no | file structure |
 | `table.read` → Arrow, `table.schema`, `table.scan` | no | Arrow destination, no Python tensor needed |
 
 The Arrow path crosses the extension without creating a Python tensor at all:

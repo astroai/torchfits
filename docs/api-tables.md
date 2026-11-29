@@ -1019,6 +1019,22 @@ is clipped with a `RuntimeWarning`.
 
 ## Interop
 
+### Convert to Parquet, CSV or Arrow
+
+One call converts a FITS table: `write_parquet`, `write_csv` and `write_ipc`
+take the FITS path as their data argument and forward `hdu=`, `columns=` and
+`where=` to the read (the same path as `torchfits convert`). `stream=True`
+converts batch by batch for a table larger than memory.
+
+```python
+torchfits.table.write_parquet("catalog.parquet", "catalog.fits")
+torchfits.table.write_csv(
+    "bright.csv", "catalog.fits", columns=["RA", "MAG"], where="MAG < 20"
+)
+```
+
+See [Additional Utilities](#additional-utilities) for the arguments.
+
 ### Astropy
 
 Direct reading, conversion, and writing for `astropy.table.Table`. Astropy is not a torchfits dependency; install it before calling these:

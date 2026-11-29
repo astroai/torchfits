@@ -100,6 +100,10 @@ FITSHeaderScale(bscale=0.5)({"flux": counts, "state": "physical"})
 # the header-scaling transform.
 ```
 
+| Exception | Raised when | Also a |
+|---|---|---|
+| `torchfits.transforms.DataStateError` | a transform is given a payload whose declared `state` is not one it accepts | `ValueError`, `TorchFitsError` |
+
 Bare tensors carry no declared state and are never rejected, so existing
 pipelines keep working. `calibration_state(header, raw_scale=True)` returns the
 state a reader actually produced, and `Payload(flux=..., ivar=..., mask=...,

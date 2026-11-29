@@ -56,17 +56,19 @@ working:
 |---|---|---|
 | `FileNotFoundError` | a local path does not exist, or a write's directory does not | `OSError`, `RuntimeError` |
 | `PermissionError` | a write's directory is not writable | `OSError`, `RuntimeError` |
-| `torchfits.HDUNotFoundError` | an EXTNAME or index the file does not have | `KeyError`, `IndexError`, `ValueError`, `RuntimeError` |
-| `torchfits.HDUTypeError` | an image HDU given to a table call (`read_nrows`, `read_colnames`, `read_table_info`, `table.*`, `read(mode="table")`) or a table HDU given to an image call (`read_shape`, `read(mode="image")`) | `TypeError`, `RuntimeError` |
-| `torchfits.KeywordNotFoundError` | `read_keys` or `header[key]` asks for a keyword the HDU does not carry | `KeyError`, `RuntimeError` |
-| `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError` |
+| `torchfits.HDUNotFoundError` | an EXTNAME or index the file does not have | `KeyError`, `IndexError`, `ValueError`, `RuntimeError`, `TorchFitsError` |
+| `torchfits.HDUTypeError` | an image HDU given to a table call (`read_nrows`, `read_colnames`, `read_table_info`, `table.*`, `read(mode="table")`) or a table HDU given to an image call (`read_shape`, `read(mode="image")`) | `TypeError`, `RuntimeError`, `TorchFitsError` |
+| `torchfits.KeywordNotFoundError` | `read_keys`, `header[key]` or `update_header(delete=/rename=)` names a keyword the HDU does not carry | `KeyError`, `RuntimeError`, `TorchFitsError` |
+| `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
-| `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError` |
-| `ValueError` (also `OSError`, `RuntimeError`) | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones | `TorchFitsError` |
-| `torchfits.QuantizeError` | an invalid `quantize=` specification, or a column `quantize=` cannot apply to | `ValueError` |
-| `torchfits.TransientFetchError` | a remote read still failing after its retries (dropped connection, `429`, `5xx`); `retry_after` holds a server-requested delay | `OSError` |
-| `torchfits.SourceAuthError` | a remote source rejected the credentials (missing or expired) | `PermissionError` |
-| `torchfits.HttpBlockedError` | a URL or redirect that targets a blocked (internal) host | `OSError` |
+| `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError`, `TorchFitsError` |
+| `UnsupportedURLSchemeError` | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones. Not exported: catch `ValueError` | `ValueError`, `OSError`, `RuntimeError`, `TorchFitsError` |
+| `torchfits.TorchFitsError` | the base of every exception on this page; catches any error torchfits raises on purpose | `Exception` |
+| `torchfits.QuantizeError` | an invalid `quantize=` specification, or a column `quantize=` cannot apply to | `ValueError`, `TorchFitsError` |
+| `torchfits.TransientFetchError` | a remote read still failing after its retries (dropped connection, `429`, `5xx`); `retry_after` holds a server-requested delay | `OSError`, `TorchFitsError` |
+| `torchfits.SourceAuthError` | a remote source rejected the credentials (missing or expired) | `PermissionError`, `TorchFitsError` |
+| `torchfits.HttpBlockedError` | a URL or redirect that targets a blocked (internal) host | `OSError`, `TorchFitsError` |
+| `torchfits.cache.OfflineError`, `CacheFullError`, `IntegrityError` and the transfer errors | remote sources and the cache; see [Errors of remote reads](api-remote.md#errors-of-remote-reads) | `OSError`, `TorchFitsError` |
 
 Every exception above, the cache errors in `torchfits.cache`
 (`OfflineError`, `CacheFullError`, `IntegrityError`) and
@@ -555,8 +557,10 @@ torchfits `open` surface yet.
 
 !!! warning "The open model is read-oriented"
     `TensorHDU.data` is a read-oriented `DataView`; `HDUList` has no
-    `flush()` method or in-place write protocol. To create a modified file,
-    construct the desired HDUs and call `hdul.write(output_path, overwrite=...)`.
+    `flush()` method or in-place write protocol (`mode="update"` is refused).
+    Edit header keywords in place with [`update_header()`](#update_header);
+    to create a modified file, construct the desired HDUs and call
+    `hdul.write(output_path, overwrite=...)`.
 
 A `TensorHDU` built with a header and no data writes a header-only HDU
 (`NAXIS = 0`), for example a primary that carries only metadata. A header
@@ -1184,6 +1188,66 @@ unchanged:
 - `insert_hdu(..., index=0)` when the primary holds random groups;
 - `delete_hdu(..., compress=...)` — a delete writes no HDU, so there is
   nothing to compress.
+
+---
+
+## `update_header()`
+
+Edit one HDU's header keywords in place: the Python form of
+[`torchfits setkey`](cli.md#setkey), on the same code path.
+
+```python
+torchfits.update_header(path, updates=None, *, hdu=0, delete=(), rename=None,
+                        history=(), comment=(), checksum="keep")
+```
+
+```python
+torchfits.update_header("science.fits", {"OBJECT": "NGC 1234"})
+torchfits.update_header(
+    "mef.fits",
+    {"EXPTIME": (30.0, "[s] exposure time"), "ESO DET CHIP NAME": "CCD-44"},
+    hdu="SCI",
+    delete=["OLDKEY"],
+    rename={"FILTNAME": "FILTER"},
+    history="flat-fielded with flat_r.fits",
+)
+```
+
+- `updates` maps keyword to value (`str`, `int`, `float`, `bool`, `complex`,
+  `None` for an undefined value, or a NumPy scalar), or to
+  `(value, comment)`. A bare value keeps the card's existing comment. A
+  string over 68 characters becomes a `CONTINUE` chain (with `LONGSTRN`
+  declared once); a keyword longer than 8 characters or containing spaces
+  is written as an upper-cased `HIERARCH` card.
+- `delete` removes keywords, `rename` maps `OLD` to `NEW` (value and
+  comment kept), and `history` / `comment` append `HISTORY` / `COMMENT`
+  lines (one string or a list). The edits run in that order: delete,
+  rename, set, history, comment.
+- `hdu` is an index or an EXTNAME (case-insensitive, as in `read()`).
+- `checksum="keep"` (default) recomputes `CHECKSUM`/`DATASUM` on an HDU that
+  carried them, so `verify_checksums` keeps passing; `checksum="write"`
+  also adds them where absent.
+
+The whole request is checked before any byte is written, so a refused call
+leaves the file unchanged:
+
+| Request | Raises |
+|---|---|
+| a structural keyword (`SIMPLE`, `XTENSION`, `BITPIX`, `NAXIS`/`NAXISn`, `EXTEND`, `PCOUNT`, `GCOUNT`, `TFIELDS`, `TFORMn`, `TBCOLn`, `THEAP`, `END`), or a tile-compression card (`ZCMPTYPE`, `ZBITPIX`, `ZTILEn`, ...) on a compressed HDU | `ValueError` naming the file, HDU and keyword |
+| deleting or renaming a keyword the HDU does not carry | `KeywordNotFoundError` (attributes `keywords`, `path`, `hdu`) |
+| renaming onto a keyword that exists; deleting or renaming `CHECKSUM`/`DATASUM` | `ValueError` |
+| `HISTORY`/`COMMENT` in `updates` (use `history=` / `comment=`), a keyword CFITSIO would rewrite (`BAD=K`), a non-finite float, non-ASCII text | `ValueError` |
+| a value of another type (a list, bytes, ...) | `TypeError` |
+| an HDU the file does not have | `HDUNotFoundError` |
+| a whole-file compressed file (`.gz`, `.bz2`, `.Z`, `.zip`), a remote URL, or a path with a CFITSIO `[...]` filter | `ValueError`: decompress or download the file first |
+
+When the new cards fit in the header's blank padding only header bytes
+change: the file keeps its inode and size. Otherwise the file is rewritten
+to a copy with one more header block that replaces it atomically, so an
+interrupted call never leaves a half-shifted file. Reads made after the
+call (`read_header`, `read_keys`, `read`, `open`) see the new cards.
+`torchfits.open(path, mode="update")` is not supported: `HDUList` is
+read-oriented, and `update_header` is the in-place header edit.
 
 ---
 
