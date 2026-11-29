@@ -62,6 +62,26 @@ working:
 | `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError` |
 | `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
 | `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError` |
+| `torchfits.QuantizeError` | an invalid `quantize=` specification, or a column `quantize=` cannot apply to | `ValueError` |
+| `torchfits.TransientFetchError` | a remote read still failing after its retries (dropped connection, `429`, `5xx`); `retry_after` holds a server-requested delay | `OSError` |
+| `torchfits.SourceAuthError` | a remote source rejected the credentials (missing or expired) | `PermissionError` |
+| `torchfits.HttpBlockedError` | a URL or redirect that targets a blocked (internal) host | `OSError` |
+
+Every exception above, the cache errors in `torchfits.cache`
+(`OfflineError`, `CacheFullError`, `IntegrityError`) and
+`torchfits.transforms.DataStateError` also subclass
+`torchfits.TorchFitsError`, so one clause catches any error torchfits raises
+on purpose while the built-in bases keep older `except` clauses working.
+The exceptions pickle, so they cross `DataLoader` worker processes intact.
+
+```python
+import torchfits
+
+try:
+    data = torchfits.read("https://example.org/survey/tile.fits")
+except torchfits.TorchFitsError as exc:
+    print(f"torchfits could not read the tile: {exc}")
+```
 
 ```python
 import torchfits

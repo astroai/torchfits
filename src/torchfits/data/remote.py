@@ -13,6 +13,7 @@ the per-process prefetch bookkeeping and the dataset-facing entry points.
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import logging
 import os
 import queue
@@ -113,7 +114,7 @@ def _note_fetched_size(path: Path) -> None:
 _log = logging.getLogger(__name__)
 
 
-class PrefetchCancelled(OSError):
+class PrefetchCancelled(OSError, TorchFitsError):
     """A prefetch whose :class:`PrefetchScope` was retired before it finished."""
 
 

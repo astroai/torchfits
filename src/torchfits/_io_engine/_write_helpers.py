@@ -22,6 +22,8 @@ from ..hdu import Header
 from ._file_ops import (
     _invalidate_path_caches,
 )
+from .._errors import QuantizeError as QuantizeError
+from .._errors import TorchFitsError
 from .quantize import (
     parse_image_quantize_spec,
     parse_table_quantize_spec,
@@ -32,13 +34,9 @@ from .quantize import (
 _log = logging.getLogger(__name__)
 
 
-class UInt64WriteError(ValueError):
+class UInt64WriteError(ValueError, TorchFitsError):
     """Kept for compatibility; uint64 is now written with the FITS 4.0
     BZERO/TZERO = 2**63 convention and this is no longer raised."""
-
-
-class QuantizeError(ValueError):
-    """Invalid quantize= specification or misuse."""
 
 
 # HISTORY/COMMENT carry no value and legitimately repeat; they must be written

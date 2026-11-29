@@ -19,6 +19,7 @@ tensor runtime.
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import bz2
 import gzip
 import os
@@ -80,7 +81,7 @@ def open_fits_stream(
         yield stream, os.fstat(stream.fileno()).st_size
 
 
-class NotFitsBytes(ValueError):
+class NotFitsBytes(ValueError, TorchFitsError):
     """Not a plain, gzip or bzip2 FITS file (left to CFITSIO)."""
 
 

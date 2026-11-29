@@ -20,6 +20,7 @@ This module makes the assumption explicit:
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 from dataclasses import dataclass, field, replace as _dc_replace
 from enum import Enum
 from typing import Any, Mapping
@@ -81,7 +82,7 @@ refuse it instead of silently redoing the work.
 """
 
 
-class DataStateError(ValueError):
+class DataStateError(ValueError, TorchFitsError):
     """A transform was handed a payload in an incompatible processing state."""
 
 

@@ -9,6 +9,7 @@ metadata commands stay free of the tensor runtime.
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import bz2
 import gzip
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ BINARY_TABLE_XTENSIONS = frozenset({"BINTABLE", "A3DTABLE", "3DTABLE"})
 ByteStream = IO[bytes] | gzip.GzipFile | bz2.BZ2File
 
 
-class FitsStructureError(ValueError):
+class FitsStructureError(ValueError, TorchFitsError):
     """A body that does not hold every HDU its own headers declare."""
 
 

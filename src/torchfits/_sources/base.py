@@ -12,6 +12,7 @@ Everything here is torch-free and standard-library only.
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import email.utils
 import errno
 import http.client
@@ -29,19 +30,19 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 
-class OfflineError(OSError):
+class OfflineError(OSError, TorchFitsError):
     """``TORCHFITS_OFFLINE`` is set and the source is not in the cache."""
 
 
-class CacheFullError(OSError):
+class CacheFullError(OSError, TorchFitsError):
     """The cache disk is full even after evicting unpinned entries."""
 
 
-class IntegrityError(OSError):
+class IntegrityError(OSError, TorchFitsError):
     """A fetched payload failed its checksum (``DATASUM``) or size check."""
 
 
-class TransientFetchError(OSError):
+class TransientFetchError(OSError, TorchFitsError):
     """A fetch failure worth retrying (dropped connection, 5xx, throttling).
 
     ``retry_after`` carries a server-requested delay in seconds, if any.
@@ -52,7 +53,7 @@ class TransientFetchError(OSError):
         self.retry_after = retry_after
 
 
-class SourceAuthError(PermissionError):
+class SourceAuthError(PermissionError, TorchFitsError):
     """The source rejected the request's credentials (missing or expired)."""
 
 

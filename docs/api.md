@@ -174,7 +174,10 @@ The root `torchfits.__all__` (public surface; see `__all__`):
   documented in [Table Reference](api-tables.md)), `HDUTypeError` (an image
   HDU given to a table call, or the reverse), `KeywordNotFoundError` (a header
   keyword the HDU does not carry), `FITSFormatError` (not a FITS file) and its
-  subclass `TruncatedFITSError` (a file shorter than its headers declare); see
+  subclass `TruncatedFITSError` (a file shorter than its headers declare),
+  `QuantizeError` (an invalid `quantize=`), the remote errors
+  `TransientFetchError`, `SourceAuthError` and `HttpBlockedError`, and
+  `TorchFitsError`, the common base of all of them; see
   [Errors](api-core-io.md#errors)
 - **Progress:** `Progress`, the event a `progress=` callback receives; see
   [Progress and cancellation](api-core-io.md#progress-and-cancellation)

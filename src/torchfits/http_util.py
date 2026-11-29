@@ -20,6 +20,7 @@ treats an ``@`` inside the authority as a credentials separator
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import errno
 import http.client
 import ipaddress
@@ -37,11 +38,11 @@ import warnings
 from typing import Any, Callable, Mapping
 
 
-class HttpBlockedError(OSError):
+class HttpBlockedError(OSError, TorchFitsError):
     """Raised when a URL or redirect targets a blocked (internal) host."""
 
 
-class HttpRangeNotSatisfied(OSError):
+class HttpRangeNotSatisfied(OSError, TorchFitsError):
     """Raised when the server does not return a usable byte Range body."""
 
 

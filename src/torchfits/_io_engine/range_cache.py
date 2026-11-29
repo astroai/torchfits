@@ -41,6 +41,7 @@ The transport is any :class:`range_fetch.RangeSource`.
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import functools
 import hashlib
 import json
@@ -97,7 +98,7 @@ EVICT_GRACE_S = 30.0
 _INDEX_VERSION = 1  # bump when the index layout changes
 
 
-class PartialUnsupported(RuntimeError):
+class PartialUnsupported(RuntimeError, TorchFitsError):
     """This object cannot be read partially here; use a full download."""
 
 

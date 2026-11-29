@@ -412,6 +412,13 @@ without loading them, and compress images with fpack's controls.
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
 
+- **One base class for torchfits errors.** `torchfits.TorchFitsError` is a
+  base of every exception torchfits raises on purpose (`HDUNotFoundError`,
+  `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and
+  remote errors, ...), so `except torchfits.TorchFitsError` catches them all;
+  each keeps its built-in bases. `QuantizeError`, `TransientFetchError`,
+  `SourceAuthError` and `HttpBlockedError` are exported at the root.
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,

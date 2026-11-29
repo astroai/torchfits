@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import contextlib
 import json
 import math
@@ -39,7 +40,7 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 
-class CliError(Exception):
+class CliError(TorchFitsError):
     """Base CLI error with a stable exit code."""
 
     exit_code = EXIT_USAGE

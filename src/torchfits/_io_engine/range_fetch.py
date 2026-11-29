@@ -21,6 +21,7 @@ the same three members.
 
 from __future__ import annotations
 
+from torchfits._errors import TorchFitsError
 import errno
 import http.client
 import logging
@@ -99,7 +100,7 @@ class SourceStat:
         return True
 
 
-class RangeSourceChanged(OSError):
+class RangeSourceChanged(OSError, TorchFitsError):
     """The remote object changed while (or since) it was being read."""
 
 

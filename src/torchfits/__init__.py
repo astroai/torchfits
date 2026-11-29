@@ -111,6 +111,11 @@ _ROOT_OBJECTS: dict[str, tuple[str, str]] = {
     "HDUTypeError": ("torchfits._errors", "HDUTypeError"),
     "FITSFormatError": ("torchfits._errors", "FITSFormatError"),
     "TruncatedFITSError": ("torchfits._errors", "TruncatedFITSError"),
+    "TorchFitsError": ("torchfits._errors", "TorchFitsError"),
+    "QuantizeError": ("torchfits._errors", "QuantizeError"),
+    "TransientFetchError": ("torchfits._sources.base", "TransientFetchError"),
+    "SourceAuthError": ("torchfits._sources.base", "SourceAuthError"),
+    "HttpBlockedError": ("torchfits.http_util", "HttpBlockedError"),
     "Progress": ("torchfits._progress", "Progress"),
 }
 
@@ -147,6 +152,11 @@ __all__ = tuple(
         "HDUTypeError",
         "FITSFormatError",
         "TruncatedFITSError",
+        "TorchFitsError",
+        "QuantizeError",
+        "TransientFetchError",
+        "SourceAuthError",
+        "HttpBlockedError",
         "Progress",
         "read_batch",
         "read_batch_info",
@@ -270,6 +280,11 @@ if TYPE_CHECKING:
     from ._errors import HDUTypeError as HDUTypeError
     from ._errors import KeywordNotFoundError as KeywordNotFoundError
     from ._errors import TruncatedFITSError as TruncatedFITSError
+    from ._errors import TorchFitsError as TorchFitsError
+    from ._errors import QuantizeError as QuantizeError
+    from ._sources.base import TransientFetchError as TransientFetchError
+    from ._sources.base import SourceAuthError as SourceAuthError
+    from .http_util import HttpBlockedError as HttpBlockedError
     from ._progress import Progress as Progress
     from .cache import clear_all_caches as clear_all_caches
     from .io import clear_file_cache as clear_file_cache

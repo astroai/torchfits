@@ -11,7 +11,19 @@ import os
 from typing import Any, Iterable, TypeVar
 
 
-class HDUNotFoundError(KeyError, IndexError, ValueError, RuntimeError):
+class TorchFitsError(Exception):
+    """Base class of every exception torchfits raises on purpose.
+
+    ``except torchfits.TorchFitsError`` catches any torchfits error, local or
+    remote. Each subclass also keeps the built-in type earlier releases
+    raised (``KeyError``, ``ValueError``, ``OSError``, ...), so existing
+    ``except`` clauses keep working. Errors from Python itself, PyTorch or
+    the operating system (a ``MemoryError``, an ``OSError`` from a full disk)
+    are not wrapped.
+    """
+
+
+class HDUNotFoundError(KeyError, IndexError, ValueError, RuntimeError, TorchFitsError):
     """The requested HDU does not exist in the file.
 
     Raised for an EXTNAME (or HDUNAME) that no HDU carries and for an integer
@@ -63,7 +75,7 @@ class HDUNotFoundError(KeyError, IndexError, ValueError, RuntimeError):
         return cls(message, hdu=hdu, path=where, n_hdus=n_hdus)
 
 
-class FITSFileNotFoundError(FileNotFoundError, RuntimeError):
+class FITSFileNotFoundError(FileNotFoundError, RuntimeError, TorchFitsError):
     """A local FITS path that does not exist.
 
     A ``FileNotFoundError`` (so an ``OSError``) that is also a
@@ -73,7 +85,7 @@ class FITSFileNotFoundError(FileNotFoundError, RuntimeError):
     """
 
 
-class FITSPermissionError(PermissionError, RuntimeError):
+class FITSPermissionError(PermissionError, RuntimeError, TorchFitsError):
     """A write refused because the target directory is not writable.
 
     A ``PermissionError`` that is also a ``RuntimeError``, the type the
@@ -81,7 +93,7 @@ class FITSPermissionError(PermissionError, RuntimeError):
     """
 
 
-class UnknownColumnError(KeyError, ValueError):
+class UnknownColumnError(KeyError, ValueError, TorchFitsError):
     """A column name the table does not have.
 
     Raised by the table readers (``columns=``, ``where=``), the file mutation
@@ -131,7 +143,7 @@ class UnknownColumnError(KeyError, ValueError):
         return error
 
 
-class ColumnExistsError(KeyError, ValueError):
+class ColumnExistsError(KeyError, ValueError, TorchFitsError):
     """A new column name the table already has.
 
     Raised by ``torchfits.table.insert_column`` and
@@ -174,7 +186,7 @@ class ColumnExistsError(KeyError, ValueError):
         return error
 
 
-class KeywordNotFoundError(KeyError, RuntimeError):
+class KeywordNotFoundError(KeyError, RuntimeError, TorchFitsError):
     """A header keyword that the HDU does not carry.
 
     Raised by :func:`torchfits.read_keys` (which earlier releases reported as
@@ -219,7 +231,7 @@ class KeywordNotFoundError(KeyError, RuntimeError):
         return error
 
 
-class HDUTypeError(TypeError, RuntimeError):
+class HDUTypeError(TypeError, RuntimeError, TorchFitsError):
     """The HDU exists but is the wrong kind for the call.
 
     For example a table reader pointed at an image HDU, ``read_shape`` on a
@@ -262,7 +274,7 @@ class HDUTypeError(TypeError, RuntimeError):
 _FormatT = TypeVar("_FormatT", bound="FITSFormatError")
 
 
-class FITSFormatError(OSError, RuntimeError):
+class FITSFormatError(OSError, RuntimeError, TorchFitsError):
     """The file is not a readable FITS file.
 
     Raised when a local file is empty, does not start with a ``SIMPLE`` card,
@@ -295,6 +307,10 @@ class TruncatedFITSError(FITSFormatError):
     """
 
     hdu: Any = None
+
+
+class QuantizeError(ValueError, TorchFitsError):
+    """An invalid ``quantize=`` specification, or ``quantize=`` misuse."""
 
 
 _HDU_KIND_TEXT = {
@@ -363,6 +379,8 @@ __all__ = [
     "HDUNotFoundError",
     "HDUTypeError",
     "KeywordNotFoundError",
+    "QuantizeError",
+    "TorchFitsError",
     "TruncatedFITSError",
     "UnknownColumnError",
 ]
