@@ -72,6 +72,11 @@ def write(
             "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
             "use compress='BZIP2_1' for tile compression inside the file."
         )
+    from ._cell_shape import fill_table_cell_nulls
+
+    # Nulls in vector / N-D Arrow cells: NaN or a TNULL sentinel, so the
+    # column keeps its fixed TFORM instead of turning variable-length.
+    data, schema = fill_table_cell_nulls(data, schema)
     data = _normalize_table_input(data)
     if not isinstance(data, dict) or not data:
         raise ValueError(

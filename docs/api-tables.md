@@ -492,9 +492,28 @@ torchfits.table.write(
 ```
 
 An Arrow table or batch converts its columns as follows: a fixed-size list of
-numbers or booleans with no nulls (how the readers return a vector column)
-is written as a fixed-width vector column (`TFORM rX`); float nulls are
-written as NaN and string nulls as blanks.
+numbers or booleans (how the readers return a vector column) is written as a
+fixed-width vector column (`TFORM rX`, with `TDIM` when nested); float nulls
+are written as NaN and string nulls as blanks.
+
+**Nulls in vector and N-D cells** keep that fixed layout (`table.write`):
+
+| Column | Null element | Null cell (the whole list) |
+|---|---|---|
+| float | NaN | every element NaN |
+| integer | `TNULLn` sentinel | every element the sentinel |
+
+The integer sentinel is the `tnull` your `schema=` gives (a value of the
+column's dtype, as for scalar columns; one that the data also holds raises
+`ValueError`), else the dtype's minimum (signed) or maximum (unsigned), or
+the first value the column never holds; it is written as `TNULLn`. FITS
+nulls are per element, so a null cell reads back as a cell of nulls
+(`[None, None, None]`, or NaN for floats), not as a null cell; integer
+elements read back as nulls with `apply_fits_nulls=True` and as the stored
+sentinel from `read_torch`. An integer column that uses every value of its
+dtype, and a boolean column with nulls, cannot store them this way: the
+former is written as a variable-length float column, the latter raises
+`ValueError`.
 
 A list of 1-D arrays (or an Arrow list column) is written as a
 variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are

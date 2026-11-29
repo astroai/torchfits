@@ -60,7 +60,9 @@ without loading them, and compress images with fpack's controls.
   nested Arrow lists, Polars `Array`). String arrays too: an `(N, d1, ...)`
   array of strings is written as `nA` with `TDIM = '(w,...)'` and reads back
   as nested lists of strings (or a `(N, ..., w)` `uint8` tensor), and the
-  `TDIM` survives an Arrow round trip.
+  `TDIM` survives an Arrow round trip. Nulls inside vector and N-D Arrow
+  cells no longer turn the column variable-length: `table.write` stores
+  them as NaN (floats) or a `TNULL` sentinel (integers) in the fixed `TFORM`.
 - **Typed column errors.** `torchfits.UnknownColumnError` and
   `torchfits.ColumnExistsError` (both `KeyError` and `ValueError`).
 - **Faster buffered reads.** `mmap=False` column projections read the table

@@ -576,3 +576,136 @@ def _split_metadata_strings(value: Any, tdim: str) -> Any:
     padded = np.char.ljust(arr.astype(f"{kind}{total}"), total)
     cells = padded.view(f"{kind}{width}").reshape(len(arr), *shape)
     return np.char.rstrip(cells).astype(f"{kind}{width}")
+
+
+# -- nulls in vector / N-D cells (FN-9) -------------------------------------------
+
+
+def _free_sentinel(values: Any, dtype: Any) -> Optional[int]:
+    """An integer of *dtype* that *values* never holds (TNULL candidate)."""
+    import numpy as np
+
+    info = np.iinfo(dtype)
+    present = np.unique(values) if values.size else values
+    for candidate in (info.min, info.max) if info.min < 0 else (info.max, info.min):
+        if not np.isin(candidate, present):
+            return int(candidate)
+    if present.size >= int(info.max) - int(info.min) + 1:
+        return None  # every value is used
+    # The smallest value above the minimum that is not present.
+    expected = np.arange(int(info.min), int(info.min) + present.size + 1)
+    missing = np.setdiff1d(expected, present, assume_unique=True)
+    return int(missing[0]) if missing.size else None
+
+
+def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
+    """A fixed-size-list (any depth) numeric column with nulls, made null-free.
+
+    Float elements -- and every element of a null cell -- become NaN; integer
+    ones become a ``TNULL`` sentinel: *tnull* when given (the same logical
+    value ``schema={'tnull': ...}`` takes), else a value of the column's dtype
+    that it never holds. Returns ``(column, sentinel)`` with ``sentinel``
+    ``None`` for floats; returns ``(column, None)`` unchanged for any other
+    column, a column without nulls, or an integer column whose dtype has no
+    free value.
+    """
+    import numpy as np
+    import pyarrow.compute as pc
+
+    typ = column.type
+    if not pa.types.is_fixed_size_list(typ):
+        return column, None
+    shape: list[int] = []
+    inner = typ
+    while pa.types.is_fixed_size_list(inner):
+        shape.append(int(inner.list_size))
+        inner = inner.value_type
+    is_float = pa.types.is_floating(inner)
+    if not (is_float or pa.types.is_integer(inner)):
+        return column, None
+    arr = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    size = math.prod(shape)
+    # Flatten through every level, keeping the slots of null cells (whose
+    # values are unspecified) so the layout stays fixed.
+    cell_null = np.zeros(len(arr) * size, dtype=bool)
+    values = arr
+    span = size
+    for _ in shape:
+        nulls = values.is_null().to_numpy(zero_copy_only=False)
+        if nulls.any():
+            cell_null |= np.repeat(nulls, span)
+        span //= int(values.type.list_size)
+        values = values.values.slice(
+            values.offset * values.type.list_size,
+            len(values) * values.type.list_size,
+        )
+    element_null = values.is_null().to_numpy(zero_copy_only=False)
+    missing = cell_null | element_null
+    if not missing.any():
+        return column, None
+    if is_float:
+        filled = pc.if_else(pa.array(missing), pa.scalar(np.nan, type=inner), values)
+        sentinel = None
+    else:
+        dtype = np.dtype(inner.to_pandas_dtype())
+        present = values.filter(pa.array(~missing)).to_numpy(zero_copy_only=False)
+        if tnull is not None:
+            sentinel = int(tnull)
+            if sentinel in set(np.unique(present).tolist()):
+                raise ValueError(
+                    f"TNULL {sentinel} is also a value of the column; pass a "
+                    "tnull= the data never holds"
+                )
+        else:
+            sentinel = _free_sentinel(present.astype(dtype), dtype)
+            if sentinel is None:
+                return column, None
+        filled = pc.if_else(pa.array(missing), pa.scalar(sentinel, type=inner), values)
+    out = filled
+    for dim in reversed(shape):
+        out = pa.FixedSizeListArray.from_arrays(out, int(dim))
+    return out, sentinel
+
+
+def fill_table_cell_nulls(
+    data: Any, schema: Optional[dict[str, Any]]
+) -> tuple[Any, Any]:
+    """:func:`fill_cell_nulls` over an Arrow table / batch about to be written.
+
+    Integer columns get their ``tnull`` in the returned *schema* (a ``tnull``
+    the caller gave is kept and used); every other input is returned as is.
+    """
+    try:
+        import pyarrow as pa
+    except ImportError:
+        return data, schema
+    if not isinstance(data, (pa.Table, pa.RecordBatch)):
+        return data, schema
+    new_schema = schema
+    for i, field in enumerate(data.schema):
+        column = data.column(i)
+        if not pa.types.is_fixed_size_list(field.type) or not _has_nulls(pa, column):
+            continue
+        meta = (schema or {}).get(field.name) or {}
+        given = meta.get("tnull", meta.get("null"))
+        filled, sentinel = fill_cell_nulls(pa, column, given)
+        if filled is column:
+            continue
+        if isinstance(data, pa.Table):
+            data = data.set_column(i, field, pa.chunked_array([filled]))
+        else:
+            data = data.set_column(i, field, filled)
+        if sentinel is not None and given is None:
+            new_schema = {k: dict(v) for k, v in (new_schema or {}).items()}
+            new_schema.setdefault(field.name, {})["tnull"] = sentinel
+    return data, new_schema
+
+
+def _has_nulls(pa: Any, column: Any) -> bool:
+    arr = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    while True:
+        if arr.null_count:
+            return True
+        if not pa.types.is_fixed_size_list(arr.type):
+            return False
+        arr = arr.flatten()
