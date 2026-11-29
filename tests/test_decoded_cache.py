@@ -624,3 +624,62 @@ def test_blocks_to_cuda_through_the_prefetcher(shared, tmp_path):  # pragma: no 
         files, hdu=1, cache_layout="blocks", device="cuda", return_label=False
     )
     assert direct[0].is_cuda and _same(direct[0].cpu(), ref[0])
+
+
+def _rewrite_index(entry: Path, mutate) -> None:
+    """Edit a blocks entry's JSON index in place, re-sealing its checksum."""
+    import zlib
+
+    head = _decoded._HEAD
+    with open(entry, "r+b") as fh:
+        fields = list(head.unpack(fh.read(head.size)))
+        magic, version, index_len, total, crc, spare, index_offset = fields
+        fh.seek(index_offset)
+        doc = json.loads(fh.read(index_len))
+        mutate(doc["hdus"][0])
+        raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        assert index_offset + len(raw) <= total
+        fh.seek(index_offset)
+        fh.write(raw + b"\0" * max(0, index_len - len(raw)))
+        fh.seek(0)
+        fh.write(
+            head.pack(
+                magic, version, len(raw), total, zlib.crc32(raw), spare, index_offset
+            )
+        )
+    _decoded._index_memo.clear()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda e: e.update(shape=[10**6, 10**6]), id="huge-shape"),
+        pytest.param(lambda e: e.update(shape=[-4, 1]), id="negative-dim"),
+        pytest.param(lambda e: e.update(shape=[2] * 100), id="too-many-dims"),
+        pytest.param(lambda e: e.update(nbytes=e["nbytes"] * 2), id="nbytes-mismatch"),
+        pytest.param(lambda e: e.update(offset=10**12), id="offset-past-end"),
+        pytest.param(lambda e: e.update(offset=0), id="offset-in-header"),
+        pytest.param(lambda e: e.update(dtype="Tensor"), id="bad-dtype"),
+    ],
+)
+@pytest.mark.parametrize("pin_memory", [False, True])
+def test_inconsistent_blocks_index_is_refused_before_allocating(
+    shared, tmp_path, monkeypatch, mutate, pin_memory
+):
+    """The index is untrusted data: shape, nbytes, offset and dtype are
+    cross-checked against each other and the file size before an array is
+    allocated (pin_memory) or mapped from it."""
+    src = tmp_path / "a.fits"
+    torchfits.write(str(src), torch.ones(16, 16))
+    entry = _derive(src, "blocks")
+    _rewrite_index(entry, mutate)
+    allocated = []
+    real_empty = torch.empty
+    monkeypatch.setattr(
+        torch, "empty", lambda *a, **k: allocated.append(a) or real_empty(*a, **k)
+    )
+    with pytest.raises(IntegrityError, match="blocks entry for HDU 0"):
+        _decoded.read_blocks(entry, 0, pin_memory=pin_memory, verify=False)
+    assert allocated == []
+    with pytest.raises(IntegrityError, match="blocks entry for HDU 0"):
+        _decoded.read_blocks_into(entry, 0, torch.empty(16, 16))
