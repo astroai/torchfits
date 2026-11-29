@@ -672,6 +672,51 @@ def test_header_sizes_the_file_cannot_hold_are_refused(tmp_path):
         torchfits.table.read_torch(bad, 1)
 
 
+def test_p_descriptors_past_2_gib_are_unsigned(tmp_path, monkeypatch):
+    # A 'P' heap between 2 and 4 GiB is valid (CFITSIO writes the 32-bit
+    # descriptors unsigned and the table readers read them so); the codec
+    # read them signed and refused the table as "negative array descriptor".
+    off = 3 << 30
+    be = lambda v, dt: np.array(v, dtype=dt).tobytes()  # noqa: E731
+    rows = b"".join(
+        be([5, off if i % 2 else 0], ">u4") + be(i, ">i4") for i in range(4)
+    )
+    cards = [
+        ztable._str_card("XTENSION", "BINTABLE"),
+        ztable._int_card("BITPIX", 8),
+        ztable._int_card("NAXIS", 2),
+        ztable._int_card("NAXIS1", 12),
+        ztable._int_card("NAXIS2", 4),
+        ztable._int_card("PCOUNT", off + 5),
+        ztable._int_card("GCOUNT", 1),
+        ztable._int_card("TFIELDS", 2),
+        ztable._str_card("TTYPE1", "v"),
+        ztable._str_card("TFORM1", "1PB(5)"),
+        ztable._str_card("TTYPE2", "k"),
+        ztable._str_card("TFORM2", "J"),
+    ]
+    plain = str(tmp_path / "bigheap.fits")
+    with open(plain, "wb") as f:  # sparse: only the arrays are written
+        f.write(ztable._PRIMARY + ztable.header_block(cards))
+        start = f.tell()
+        f.write(rows + b"hello")
+        f.seek(start + len(rows) + off)
+        f.write(b"world")
+        end = start + len(rows) + off + 5
+        f.truncate(end + (-end % 2880))
+    if os.stat(plain).st_blocks * 512 > (1 << 30):
+        pytest.skip("no sparse files on this filesystem")
+    packed = str(tmp_path / "bigheap_z.fits")
+    ztable.compress_file(plain, packed)
+    # A mostly-hole heap is far beyond any codec ratio: lift that check to
+    # exercise the decoder.
+    monkeypatch.setattr(ztable, "_check_plausible", lambda *a, **k: None)
+    torchfits.table.clear_cache()
+    got = torchfits.table.read_torch(packed, 1)["v"]
+    assert [bytes(t.tolist()) for t in got] == [b"hello", b"world"] * 2
+    torchfits.table.clear_cache()
+
+
 def test_a_copy_just_handed_out_survives_the_entry_budget(pair, monkeypatch):
     # Another thread's read sits between localize() and its open: evicting
     # (unlinking) the copy it was just given made that read fail with

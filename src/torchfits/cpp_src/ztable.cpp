@@ -117,10 +117,12 @@ void store_be64(uint8_t* p, uint64_t v) {
     }
 }
 
-// Signed value of a big-endian descriptor field (P: 32-bit, Q: 64-bit).
-int64_t load_be_signed(const uint8_t* p, int nbytes) {
+// Value of a big-endian descriptor field. 'P' fields (32-bit) are unsigned,
+// as CFITSIO writes them and the table readers read them (a heap between 2
+// and 4 GiB); 'Q' fields (64-bit) are signed, so a negative one is refused.
+int64_t load_descriptor(const uint8_t* p, int nbytes) {
     const uint64_t v = load_be(p, nbytes);
-    if (nbytes == 4) return static_cast<int32_t>(static_cast<uint32_t>(v));
+    if (nbytes == 4) return static_cast<int64_t>(static_cast<uint32_t>(v));
     return static_cast<int64_t>(v);
 }
 
@@ -587,12 +589,12 @@ void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_
     const uint8_t* pairs = cm.data() + fixed;
     HeapRun run(out);
     for (int64_t r = 0; r < trows; ++r) {
-        const int64_t clen = load_be_signed(pairs + 16 * r, 8);
-        const int64_t coff = load_be_signed(pairs + 16 * r + 8, 8);
+        const int64_t clen = load_descriptor(pairs + 16 * r, 8);
+        const int64_t coff = load_descriptor(pairs + 16 * r + 8, 8);
         if (clen == 0) continue;
         const uint8_t* d = cm.data() + r * col.row_bytes;
-        const int64_t vlen = load_be_signed(d, dw);
-        const int64_t voff = load_be_signed(d + dw, dw);
+        const int64_t vlen = load_descriptor(d, dw);
+        const int64_t voff = load_descriptor(d + dw, dw);
         const std::string rw = "row " + std::to_string(first_row + r + 1) + " of column " + std::to_string(col.index + 1);
         if (clen < 0 || coff < 0 || vlen < 0 || voff < 0) corrupt("negative array descriptor in " + rw);
         if (coff > L.c_heap_size || clen > L.c_heap_size - coff) corrupt("compressed array of " + rw + " lies outside the heap");
@@ -690,7 +692,7 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
             if (col.repeat == 0) continue;
             const uint8_t* d = ctable.data() + t * L.c_naxis1 + L.c_desc_offset[c];
             const int w = L.c_desc_width[c] / 2;
-            Block b{load_be_signed(d, w), load_be_signed(d + w, w)};
+            Block b{load_descriptor(d, w), load_descriptor(d + w, w)};
             if (b.len <= 0 || b.off < 0 || b.off > L.c_heap_size || b.len > L.c_heap_size - b.off)
                 corrupt("tile " + std::to_string(t + 1) + " of column " + std::to_string(c + 1) +
                         " has an invalid heap descriptor");
@@ -907,8 +909,8 @@ EncodeResult encode_impl(const std::string& src_path, int hdu, const std::string
                 const int dw = static_cast<int>(col.width) / 2;
                 for (int64_t r = 0; r < tr; ++r) {
                     const uint8_t* d = rows.data() + (fr - r0 + r) * naxis1 + col.row_offset;
-                    const int64_t vlen = load_be_signed(d, dw);
-                    const int64_t voff = load_be_signed(d + dw, dw);
+                    const int64_t vlen = load_descriptor(d, dw);
+                    const int64_t voff = load_descriptor(d + dw, dw);
                     if (vlen < 0 || voff < 0) corrupt("negative array descriptor");
                     const int64_t vb = checked_mul(vlen, col.vla_elem_bytes, "array size");
                     if (voff > heap_size || vb > heap_size - voff) corrupt("array descriptor outside the heap");

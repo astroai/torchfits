@@ -334,7 +334,9 @@ Runnable examples for each feature:
   `torchfits header` keeps showing its stored cards. A compressed table whose
   header claims more decoded bytes than its file (or a tile more than its
   compressed bytes) can expand to is refused as corrupt before anything is
-  allocated.
+  allocated. Their `P` descriptors are read unsigned, like every other table
+  read, so a table whose `P` heap is between 2 and 4 GiB compresses and
+  expands (it was refused as "negative array descriptor").
 - `torchfits compress` writes `ZSIMPLE` just before `ZBITPIX`, where CFITSIO
   puts it: funpack can now expand a file whose primary image was compressed
   (it refused torchfits output with "1st key not SIMPLE or XTENSION").
