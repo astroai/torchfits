@@ -576,6 +576,7 @@ Variables a typical caller sets to point caching at a different disk location.
 | `TORCHFITS_CACHE_MAX_BYTES` | unset (no limit) | Size budget for each managed cache tier (`500G`, `2T`, or bytes); least recently used unpinned entries are evicted after each fetch |
 | `TORCHFITS_OFFLINE` | unset | `1` serves remote files from the cache only: a miss raises `torchfits.cache.OfflineError` and nothing is fetched |
 | `TORCHFITS_CACHE_VERIFY` | `1` | `0` skips the `DATASUM` check of fetched FITS files (the completeness walk always runs) |
+| `TORCHFITS_ALLOW_PRIVATE_HOSTS` | unset | Test and benchmark opt-in: `1` lets the SSRF guard pass loopback, private and link-local addresses (a local fixture server or MinIO). Read on every request, warned about once, never on by default; do not set it in production |
 | `TORCHFITS_FETCH_RETRIES` | `3` | Retries after a transient fetch failure (dropped connection, timeout, 429, 5xx), with exponential backoff and jitter; a server `Retry-After` is honoured |
 | `TORCHFITS_FSYNC` | unset | `1` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)) |
 

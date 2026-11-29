@@ -542,3 +542,35 @@ def test_filesystem_source_entry_layout(tmp_path):
     assert fetched
     assert path.name == store.entry_name("file://" + str(src))
     assert open_source(str(src)).cache_key == "file://" + str(src)
+
+
+# ---------------------------------------------------------------- guard opt-in
+
+
+def test_private_hosts_need_the_explicit_opt_in(monkeypatch):
+    import torchfits.http_util as hu
+
+    monkeypatch.delenv("TORCHFITS_ALLOW_PRIVATE_HOSTS", raising=False)
+    with pytest.raises(hu.HttpBlockedError):
+        hu._resolve_public_addrs("http://127.0.0.1:9/x.fits")
+    monkeypatch.setenv("TORCHFITS_ALLOW_PRIVATE_HOSTS", "1")
+    monkeypatch.setattr(hu, "_private_hosts_warned", False)
+    with pytest.warns(RuntimeWarning, match="TORCHFITS_ALLOW_PRIVATE_HOSTS"):
+        assert hu._resolve_public_addrs("http://127.0.0.1:9/x.fits") == ("127.0.0.1",)
+    with pytest.raises(hu.HttpBlockedError):
+        hu._resolve_public_addrs("http://0.0.0.0:9/x.fits")  # still blocked
+    monkeypatch.setenv("TORCHFITS_ALLOW_PRIVATE_HOSTS", "0")
+    with pytest.raises(hu.HttpBlockedError):
+        hu._resolve_public_addrs("http://127.0.0.1:9/x.fits")
+
+
+def test_remote_counters_reach_get_cache_stats(shared):
+    from torchfits.cache import get_cache_stats
+
+    store.reset_stats()
+    with _serve({"a.fits": _fits_bytes(1000)}):
+        remote.resolve_local_path("https://example.test/a.fits")
+        remote.resolve_local_path("https://example.test/a.fits")
+    stats = get_cache_stats()
+    assert stats["remote_fetches"] == 1 and stats["remote_hits"] == 1
+    assert stats["remote_bytes_fetched"] == len(_fits_bytes(1000))

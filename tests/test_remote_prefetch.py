@@ -172,3 +172,39 @@ def test_retired_scope_never_creates_its_directory(tmp_path, monkeypatch):
     _join_background()
     assert not stage.exists()
     assert opened == []
+
+
+def test_dataset_prefetches_a_window_of_files_concurrently(
+    tmp_path, monkeypatch, fits_payload
+):
+    """Reading item 0 starts transfers for the next PREFETCH_AHEAD files at
+    once instead of one at a time."""
+    from torchfits.data import FitsImageDataset
+
+    urls = [f"https://example.test/w{i}.fits" for i in range(12)]
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    class Resp(_SlowResp):
+        def read(self, n=-1):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(0.05)
+                return super().read(n)
+            finally:
+                with lock:
+                    active -= 1
+
+    monkeypatch.setattr(
+        _http_source, "http_open", lambda u, **kw: Resp(fits_payload, 0.0)
+    )
+    ds = FitsImageDataset(urls, cache_dir=tmp_path / "c")
+    ds[0]
+    _join_background()
+    assert peak >= 4
+    cached = {p.name for p in (tmp_path / "c").glob("*.fits")}
+    assert len(cached) == 1 + remote.PREFETCH_AHEAD

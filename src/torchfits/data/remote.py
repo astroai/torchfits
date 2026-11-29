@@ -73,6 +73,13 @@ _prefetch_threads: dict[_StateKey, threading.Thread] = {}
 _prefetch_errors: dict[_StateKey, BaseException] = {}
 _prefetch_scopes: dict[_StateKey, "PrefetchScope"] = {}
 _download_locks: dict[_StateKey, threading.Lock] = {}
+#: Remote files a dataset prefetches ahead of the one it is reading (map-style
+#: and streaming image/spectrum datasets; staged cutouts keep 2, since they
+#: hold the staged copies on scratch).
+PREFETCH_AHEAD = 8
+#: Background transfers running at once per process (the rest queue).
+PREFETCH_CONCURRENCY = 16
+_prefetch_slots = threading.BoundedSemaphore(PREFETCH_CONCURRENCY)
 _log = logging.getLogger(__name__)
 
 
@@ -316,6 +323,7 @@ def resolve_local_path(
             dest.unlink(missing_ok=True)
         else:
             _store.touch(dest)
+            _store.count("remote_hits")
             _cleanup_state(key)
             return str(dest)
     # Prefetch threads are keyed by (cache_key, dest) so vos:/vault: aliases
@@ -375,7 +383,8 @@ def prefetch_urls(
             ) -> None:
                 me = threading.current_thread()
                 try:
-                    _download_once(ck, u, d, scope=scope)
+                    with _prefetch_slots:
+                        _download_once(ck, u, d, scope=scope)
                     with _prefetch_lock:
                         if _prefetch_threads.get(k) is me:
                             _prefetch_errors.pop(k, None)

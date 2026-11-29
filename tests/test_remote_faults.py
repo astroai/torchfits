@@ -35,9 +35,12 @@ from torchfits._sources import base as source_base
 from torchfits.cache import CacheFullError
 from torchfits.data import remote
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32" or remote._fcntl is None, reason="POSIX processes"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        sys.platform == "win32" or remote._fcntl is None, reason="POSIX processes"
+    ),
+    pytest.mark.filterwarnings("ignore:TORCHFITS_ALLOW_PRIVATE_HOSTS:RuntimeWarning"),
+]
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 
@@ -53,12 +56,11 @@ def server(tmp_path_factory):
 
 @pytest.fixture
 def cache(tmp_path, monkeypatch) -> Path:
-    import torchfits.http_util as hu
-
     root = tmp_path / "cache"
     monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(root))
     monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
-    monkeypatch.setattr(hu, "_is_blocked_ip", lambda ip: False)
+    # The documented test-only opt-in, not a patched guard.
+    monkeypatch.setenv("TORCHFITS_ALLOW_PRIVATE_HOSTS", "1")
     monkeypatch.setattr(source_base, "sleep", lambda s: None)
     return root
 
@@ -80,8 +82,6 @@ def _client(code: str, cache_root: Path, extra_env: dict | None = None):
         """
         import sys
         sys.path.insert(0, {src!r})
-        import torchfits.http_util as hu
-        hu._is_blocked_ip = lambda ip: False
         from torchfits import _cache_store as store
         from torchfits.data import remote
         """

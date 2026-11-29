@@ -169,6 +169,42 @@ def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     )
 
 
+_private_hosts_warned = False
+
+
+def _private_host_allowed(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """``TORCHFITS_ALLOW_PRIVATE_HOSTS=1``: a test/benchmark-only opt-in.
+
+    Lets loopback, private and link-local addresses through the guard (local
+    fixture servers, a MinIO on 127.0.0.1); multicast and unspecified
+    addresses stay blocked. Read on every call, never on by default, and
+    announced with a warning the first time it lets an address through.
+    """
+    flag = os.environ.get("TORCHFITS_ALLOW_PRIVATE_HOSTS", "").strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return False
+    if ip_obj.is_multicast or ip_obj.is_unspecified:
+        return False
+    global _private_hosts_warned
+    if not _private_hosts_warned:
+        _private_hosts_warned = True
+        warnings.warn(
+            "TORCHFITS_ALLOW_PRIVATE_HOSTS is set: the SSRF guard lets "
+            "loopback and private addresses through. Use it only for tests "
+            "and benchmarks against local servers.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        import logging
+
+        logging.getLogger("torchfits.http").warning(
+            "TORCHFITS_ALLOW_PRIVATE_HOSTS is set: private hosts are allowed"
+        )
+    return True
+
+
 def _numeric_ipv4_ambiguity(hostname: str) -> str | None:
     """Reason to refuse a numeric-looking host that is not canonical IPv4.
 
@@ -227,7 +263,7 @@ def _resolve_public_addrs(url: str) -> tuple[str, ...]:
             ip_obj = ipaddress.ip_address(ip)
         except ValueError:
             raise blocked from None
-        if _is_blocked_ip(ip_obj):
+        if _is_blocked_ip(ip_obj) and not _private_host_allowed(ip_obj):
             raise blocked
         if ip not in addrs:
             addrs.append(ip)

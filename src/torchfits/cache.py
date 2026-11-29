@@ -127,13 +127,23 @@ def set_cache_policy(
 
 
 def get_cache_stats() -> Dict[str, Any]:
-    """Return in-process I/O cache statistics."""
+    """Return in-process cache statistics.
+
+    The I/O engine's counters, plus this process's remote-cache counters:
+    ``remote_hits``, ``remote_fetches``, ``remote_bytes_fetched``,
+    ``remote_fetch_seconds``, ``remote_retries``, ``remote_errors`` and
+    ``remote_evictions``.
+    """
+    from ._cache_store import stats as remote_stats
+
     try:
         from ._io_engine.caches import get_cache_performance
 
-        return get_cache_performance()
+        out = dict(get_cache_performance())
     except (ImportError, AttributeError):
-        return {}
+        out = {}
+    out.update(remote_stats())
+    return out
 
 
 def clear_cache(*, disk: bool = False) -> None:
@@ -145,6 +155,9 @@ def clear_cache(*, disk: bool = False) -> None:
         from ._io_engine.caches import clear_file_cache
 
         clear_file_cache()
+        from ._cache_store import reset_stats
+
+        reset_stats()
     except Exception as exc:
         # Best effort: a failed in-process clear must not stop the disk clear.
         warnings.warn(

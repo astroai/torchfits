@@ -178,6 +178,14 @@ local tier).
   dataset, `stage()`, `torchfits.read()` of a URL, `torchfits probe` -- raises
   `torchfits.cache.OfflineError` instead of touching the network.
 
+## Observability
+
+`torchfits.cache.get_cache_stats()` adds this process's remote-cache
+counters to the I/O statistics: `remote_hits`, `remote_fetches`,
+`remote_bytes_fetched`, `remote_fetch_seconds`, `remote_retries`,
+`remote_errors` and `remote_evictions`. Retries and evictions are also logged
+at `WARNING`/`INFO` on the `torchfits.cache` logger.
+
 ## Integrity and failures
 
 A transfer writes `<entry>.partial` (host-qualified on the shared tier) under
@@ -239,6 +247,9 @@ changes while it is being copied.
 - **HTTP** keeps the SSRF guard: every hop (redirects included) must resolve
   to public addresses and is dialled at exactly those addresses;
   credential headers are dropped on a cross-origin redirect.
+- **Local test servers.** `TORCHFITS_ALLOW_PRIVATE_HOSTS=1` lets the guard
+  pass loopback and private addresses for tests and benchmarks against a
+  local server; it warns when used and must not be set in production.
 - **Secrets stay out of cache paths, sidecars, manifests, logs and error
   messages.** Cache keys drop URL user-info and signature/token query
   parameters (`X-Amz-*`, `X-Goog-*`, Azure SAS `sig` and its companions,

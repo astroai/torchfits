@@ -246,6 +246,37 @@ def tier_of(path: Path) -> Tier | None:
 
 
 # --------------------------------------------------------------------------
+# Counters (merged into torchfits.cache.get_cache_stats()).
+
+_stats: dict[str, float] = {
+    "remote_hits": 0,
+    "remote_fetches": 0,
+    "remote_bytes_fetched": 0,
+    "remote_fetch_seconds": 0.0,
+    "remote_retries": 0,
+    "remote_errors": 0,
+    "remote_evictions": 0,
+}
+_stats_lock = threading.Lock()
+
+
+def count(name: str, amount: float = 1) -> None:
+    with _stats_lock:
+        _stats[name] = _stats.get(name, 0) + amount
+
+
+def stats() -> dict[str, float]:
+    with _stats_lock:
+        return dict(_stats)
+
+
+def reset_stats() -> None:
+    with _stats_lock:
+        for name in _stats:
+            _stats[name] = 0
+
+
+# --------------------------------------------------------------------------
 # Names.
 
 
@@ -719,6 +750,7 @@ def evict(
         if info.pinned or (keep is not None and info.path == keep):
             continue
         if remove_entry(info.path):
+            count("remote_evictions")
             usage -= info.size
             freed += info.size
             removed.append(info.path)
@@ -865,6 +897,7 @@ def fetch_with_retries(
     budget = _base.fetch_retries() if retries is None else retries
     attempt = 0
     evicted = False
+    started = time.perf_counter()
     while True:
         try:
             if attempt_fn is not None:
@@ -873,6 +906,12 @@ def fetch_with_retries(
                 result = fetch_once(
                     source, dest, check=check, make_dir=make_dir, progress=progress
                 )
+            count("remote_fetches")
+            count("remote_fetch_seconds", time.perf_counter() - started)
+            try:
+                count("remote_bytes_fetched", result.stat().st_size)
+            except OSError:
+                pass
             enforce_budget(result)
             return result
         except Exception as exc:
@@ -898,7 +937,9 @@ def fetch_with_retries(
                     "working set, or set TORCHFITS_CACHE_MAX_BYTES",
                 ) from None
             if not is_transient(exc) or attempt >= budget:
+                count("remote_errors")
                 raise
+            count("remote_retries")
             delay = _base.backoff_delay(attempt, _base.retry_after_of(exc))
             attempt += 1
             _log.warning(
@@ -1035,6 +1076,7 @@ def ensure(
     dest = entry_path(source.cache_key, root)
     if not refresh and dest.is_file() and entry_is_complete_for(source, dest):
         touch(dest)
+        count("remote_hits")
         return dest, False
     with entry_lock(dest, make_dir):
         if dest.is_file():
