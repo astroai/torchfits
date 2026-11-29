@@ -223,6 +223,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Stream variable-length string columns without crashing
 - cfitsio: Refuse compressed images with no tiles along an axis
 - compress: Refuse HCOMPRESS tile shapes that leave a short last tile
+- remote: Read URL lists partially and open object-store URLs
+- cache: Send one request for a prefetch that fails permanently
+- write: Refuse PLIO_1 float images with ValueError
 ### Performance
 - native: Release the GIL while deleting table rows
 - cli: Stream convert --columns/--where for non-FITS output
@@ -295,6 +298,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Read only the needed tiles' VLA heap ranges of a ZTABLE
 - remote: Coalesce the rows of a wide-image cutout into one request
 - cli: Run pixel-moving commands without importing torch
+- write: Prune collected HDUList entries from the open-file registry
+- write: Skip path resolution in cache invalidation when nothing is open
+- cli: Open an image section once in torchfits cutout
+- cli: Keep the HTTP stack out of CLI startup and local commands
 ### Added
 - Compress integer images as quantized floats (fpack -i2f)
 - compress: Explicit float quantization and dither controls
@@ -352,6 +359,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Update_header edits header keywords in place
 - table: Accept row_slice= in table.read_torch
 - errors: Add torchfits.TorchFitsError as a common exception base
+- cli: Add --ignore-hdus and --ignore-fields to torchfits diff
 
 ## [1.3.3] — 2026-11-20
 
