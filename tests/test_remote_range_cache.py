@@ -79,14 +79,15 @@ def test_entry_fetches_only_missing_bytes_into_a_sparse_file(server, tmp_path):
     assert fetched == 50
     assert entry.read(100, 100) == blob[100:200]
     assert entry.read(1_000_000, 50) == blob[1_000_000:1_000_050]
-    before = len(range_server.read_log(log))
+    before = len(range_server.settled_log(log))
     # Already cached: no request at all.
     assert entry.ensure([(120, 180)], gap=0) == 0
-    assert len(range_server.read_log(log)) == before
+    assert len(range_server.settled_log(log)) == before
     # Overlapping request: only the uncached tail is fetched.
+    before = len(range_server.wait_log(log, before))
     assert entry.ensure([(1_000_020, 1_000_090)], gap=0) == 40
-    hits = range_server.read_log(log)
-    assert hits[-1][4] == "bytes=1000050-1000089"
+    hits = range_server.wait_log(log, before + 1)[before:]
+    assert [h[4] for h in hits] == ["bytes=1000050-1000089"]
 
 
 def test_small_gaps_are_coalesced_into_one_request(server, tmp_path):
@@ -94,9 +95,9 @@ def test_small_gaps_are_coalesced_into_one_request(server, tmp_path):
     (root / "b.bin").write_bytes(_blob(100_000))
     cache = RangeCache(tmp_path / "c2", budget=1 << 30)
     entry = _entry(cache, f"{base}/b.bin")
-    before = len(range_server.read_log(log))
+    before = len(range_server.settled_log(log))
     entry.ensure([(70000 + 100 * i, 70050 + 100 * i) for i in range(50)], gap=1024)
-    hits = range_server.read_log(log)[before:]
+    hits = range_server.wait_log(log, before + 1)[before:]
     assert [h[4] for h in hits] == ["bytes=70000-74949"]
 
 
@@ -109,11 +110,12 @@ def test_large_spans_fetch_concurrently_on_keep_alive_connections(
     monkeypatch.setattr(range_cache, "CHUNK_BYTES", 256 * 1024)
     cache = RangeCache(tmp_path / "c3", budget=1 << 30)
     entry = _entry(cache, f"{base}/c.bin")
-    before = len(range_server.read_log(log))
+    before = len(range_server.settled_log(log))
     head = range_cache.OPEN_HEAD_BYTES
     assert entry.ensure([(0, len(blob))]) == len(blob) - head
-    hits = range_server.read_log(log)[before:]
-    assert len(hits) == -(-(len(blob) - head) // (256 * 1024))
+    want = -(-(len(blob) - head) // (256 * 1024))
+    hits = range_server.wait_log(log, before + want)[before:]
+    assert len(hits) == want
     assert all(status == 206 for _p, status, *_ in hits)
     # Pooled keep-alive: far fewer TCP connections than requests.
     ports = {h[3] for h in hits}
@@ -147,10 +149,10 @@ def test_ttl_revalidates_a_cached_entry(server, tmp_path, monkeypatch):
     monkeypatch.setenv("TORCHFITS_RANGE_CACHE_TTL", "3600")
     entry = _entry(cache, f"{base}/e.bin")
     entry.ensure([(0, 100)])
-    before = len(range_server.read_log(log))
+    before = len(range_server.settled_log(log))
     # Fresh: a reopen in a new cache object (another process) asks nothing.
     again = _entry(RangeCache(tmp_path / "c5", budget=1 << 30), f"{base}/e.bin")
-    assert len(range_server.read_log(log)) == before
+    assert len(range_server.settled_log(log)) == before
     assert again.read(0, 100) == _blob(20_000, seed=3)[:100]
     # TTL 0: every open revalidates, and a change empties the entry.
     monkeypatch.setenv("TORCHFITS_RANGE_CACHE_TTL", "0")
@@ -247,9 +249,9 @@ def test_a_read_ensure_writes_bytes_a_deferred_ensure_staged(server, tmp_path):
     entry = _entry(cache, f"{base}/st.bin")
     entry.ensure([(200_000, 210_000)], gap=0, defer=True)
     assert _on_disk(entry, 200_000, 10_000) == bytes(10_000)
-    since = len(range_server.read_log(log))
+    since = len(range_server.settled_log(log))
     assert entry.ensure([(200_000, 205_000)], gap=0) == 0  # no refetch
-    assert len(range_server.read_log(log)) == since
+    assert len(range_server.settled_log(log)) == since
     assert _on_disk(entry, 200_000, 10_000) == blob[200_000:210_000]
     assert entry.missing([(200_000, 210_000)]) == []
     assert (200_000, 210_000) in entry.ranges
@@ -490,13 +492,13 @@ def test_offline_mode_refuses_pooled_range_requests(server, tmp_path, monkeypatc
     entry = _entry(cache, f"{base}/o.bin")
     entry.ensure([(100_000, 100_100)], gap=0)
     monkeypatch.setenv("TORCHFITS_OFFLINE", "1")
-    before = len(range_server.read_log(log))
+    before = len(range_server.settled_log(log))
     with pytest.raises(OfflineError):
         entry.ensure([(2_000_000, 2_000_100)], gap=0)
     monkeypatch.setattr(range_cache, "range_cache_ttl", lambda: 0.0)
     again = _entry(RangeCache(tmp_path / "off", budget=1 << 30), f"{base}/o.bin")
     assert again.read(100_000, 100) == blob[100_000:100_100]
-    assert len(range_server.read_log(log)) == before
+    assert len(range_server.settled_log(log)) == before
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")

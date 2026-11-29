@@ -225,6 +225,37 @@ def read_log(log_path: Path) -> list[tuple[str, int, int, int, str]]:
     return out
 
 
+def wait_log(
+    log_path: Path, count: int, *, timeout: float = 10.0
+) -> list[tuple[str, int, int, int, str]]:
+    """The log once it holds at least *count* requests.
+
+    The server writes a request's line after sending the response, so a
+    client can see its answer before the line lands: tests that count or
+    inspect requests wait for them here instead of reading at once.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        hits = read_log(log_path)
+        if len(hits) >= count or time.monotonic() > deadline:
+            return hits
+        time.sleep(0.01)
+
+
+def settled_log(
+    log_path: Path, *, quiet: float = 0.05
+) -> list[tuple[str, int, int, int, str]]:
+    """The log once no line arrived for *quiet* seconds (see :func:`wait_log`):
+    a baseline before asserting that something sends no request."""
+    hits = read_log(log_path)
+    while True:
+        time.sleep(quiet)
+        again = read_log(log_path)
+        if len(again) == len(hits):
+            return again
+        hits = again
+
+
 def main() -> None:
     root, port_file, log_path = sys.argv[1:4]
     _Handler.root = root
