@@ -1022,7 +1022,7 @@ torch or NumPy dtype (or its name): `uint8`, `int8`, `int16`, `uint16`,
 [`write()`](#write) (`quantize=` and `int_to_float=` are not available: they
 need the whole image).
 
-**Returns:** an `ImageWriter` with `write(block, at=None)`, `close()`,
+**Returns:** an `ImageWriter` with `write(block, start=None)`, `close()`,
 `abort()`, `rows_written`, `tile_rows`, `shape`, `dtype` and `closed`; it is a
 context manager (`close()` on a clean exit, `abort()` on an exception).
 
@@ -1037,7 +1037,7 @@ with torchfits.image.writer("mosaic.fits", (ny, nx), torch.float32) as w:
 
 # Boxes anywhere, in any order (uncompressed images only)
 with torchfits.image.writer("tiles.fits", (4096, 4096), "int16") as w:
-    w.write(torch.ones(512, 512, dtype=torch.int16), at=(1024, 2048))
+    w.write(torch.ones(512, 512, dtype=torch.int16), start=(1024, 2048))
 
 # Tile-compressed: bands of whole tile rows, in order
 with torchfits.image.writer(
@@ -1047,10 +1047,10 @@ with torchfits.image.writer(
         w.write(torch.zeros(512, nx))
 ```
 
-- **Sections.** `write(block)` with `at=None` continues after the rows
+- **Sections.** `write(block)` with `start=None` continues after the rows
   written so far: `block` holds whole rows along the first axis
   (`block.shape[1:] == shape[1:]`), or is one plane of a cube
-  (`block.shape == shape[1:]`). `at=(z, y, x)` (one start index per axis,
+  (`block.shape == shape[1:]`). `start=(z, y, x)` (one start index per axis,
   tensor order) places a box of any shape; a block with fewer axes than the
   image gets leading axes of length 1. Blocks are cast to `dtype` when that is
   safe (`int16` into `int32`, `bool` into any integer) or a float narrowing

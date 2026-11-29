@@ -605,7 +605,7 @@ The full list, with what to change, is in
   (`.<name>.<16 hex>.tmp.fits`) are removed by the next write into that
   directory once they are a day old.
 - `write_subset` on a file whose image data unit is truncated raises
-  `OSError` before writing anything; `image.writer(...).write(at=...)` and
+  `OSError` before writing anything; `image.writer(...).write(start=...)` and
   `write_subset(start=...)` refuse `bool` indices with `TypeError` (`True`
   was taken as index 1).
 

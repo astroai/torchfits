@@ -128,18 +128,18 @@ def test_boxes_in_any_order(tmp_path):
     img = _ints(torch.uint16, (5, 40, 33))
     out = tmp_path / "boxes.fits"
     with torchfits.image.writer(out, img.shape, np.uint16) as w:
-        w.write(img[2:5, 10:40, 3:33], at=(2, 10, 3))
-        w.write(img[0:2], at=(0, 0, 0))
-        w.write(img[2:5, 0:10], at=(2, 0, 0))
-        w.write(img[2:5, 10:40, 0:3].numpy(), at=(2, 10, 0))
-        assert w.rows_written == 0  # at= never moves the sequential cursor
+        w.write(img[2:5, 10:40, 3:33], start=(2, 10, 3))
+        w.write(img[0:2], start=(0, 0, 0))
+        w.write(img[2:5, 0:10], start=(2, 0, 0))
+        w.write(img[2:5, 10:40, 0:3].numpy(), start=(2, 10, 0))
+        assert w.rows_written == 0  # start= never moves the sequential cursor
     assert torch.equal(torchfits.read(str(out)), img)
 
 
 def test_unwritten_pixels_read_as_zero_and_lower_rank_block(tmp_path):
     out = tmp_path / "sparse.fits"
     with torchfits.image.writer(out, (4, 8, 8), "int32") as w:
-        w.write(torch.full((3, 3), 7, dtype=torch.int32), at=(1, 2, 2))
+        w.write(torch.full((3, 3), 7, dtype=torch.int32), start=(1, 2, 2))
     back = torchfits.read(str(out))
     want = torch.zeros(4, 8, 8, dtype=torch.int32)
     want[1, 2:5, 2:5] = 7
@@ -171,7 +171,7 @@ def test_bool_section_starts_are_refused(tmp_path):
     out = tmp_path / "b.fits"
     with torchfits.image.writer(out, (4, 4), "int16") as w:
         with pytest.raises(TypeError, match="not bools"):
-            w.write(torch.ones(1, 1, dtype=torch.int16), at=(True, 0))
+            w.write(torch.ones(1, 1, dtype=torch.int16), start=(True, 0))
     assert not out.exists()  # the failed write abandoned the image
     path = tmp_path / "s.fits"
     torchfits.write(str(path), torch.zeros(4, 4, dtype=torch.int16))
@@ -201,8 +201,8 @@ def test_checksum_and_header_cards(tmp_path):
     with torchfits.image.writer(
         out, img.shape, torch.float32, header={"OBJECT": "X"}, checksum=True
     ) as w:
-        w.write(img[32:], at=(32, 0))
-        w.write(img[:32], at=(0, 0))
+        w.write(img[32:], start=(32, 0))
+        w.write(img[:32], start=(0, 0))
     assert torchfits.verify_checksums(str(out))["status"] == "ok"
     ref = tmp_path / "ref.fits"
     torchfits.write(ref, img, header={"OBJECT": "X"}, checksum=True)
@@ -244,7 +244,7 @@ def test_bad_section_abandons_the_stream(tmp_path):
     out = tmp_path / "bad.fits"
     w = torchfits.image.writer(out, (4, 4), torch.float32)
     with pytest.raises(ValueError, match="does not fit"):
-        w.write(torch.ones(2, 2), at=(3, 3))
+        w.write(torch.ones(2, 2), start=(3, 3))
     assert w.closed
     assert list(tmp_path.iterdir()) == []
 
@@ -368,15 +368,15 @@ def test_compressed_band_rules(tmp_path):
 
     w = torchfits.image.writer(out, (40, 16), torch.int16, compress="RICE_1")
     with pytest.raises(ValueError, match="in order"):
-        w.write(torch.zeros(8, 16, dtype=torch.int16), at=(8, 0))
+        w.write(torch.zeros(8, 16, dtype=torch.int16), start=(8, 0))
     w = torchfits.image.writer(out, (40, 16), torch.int16, compress="RICE_1")
     with pytest.raises(ValueError, match="whole rows"):
-        w.write(torch.zeros(8, 8, dtype=torch.int16), at=(0, 0))
+        w.write(torch.zeros(8, 8, dtype=torch.int16), start=(0, 0))
 
     w = torchfits.image.writer(
         out, (40, 16), torch.int16, compress="RICE_1", tile_shape=(16, 16)
     )
-    w.write(torch.ones(32, 16, dtype=torch.int16), at=(0, 0))
+    w.write(torch.ones(32, 16, dtype=torch.int16), start=(0, 0))
     w.write(torch.ones(8, 16, dtype=torch.int16))  # the short last band
     w.close()
     assert torch.equal(
@@ -419,7 +419,7 @@ def test_multi_gb_cube_writes_in_bounded_memory(tmp_path):
     try:
         with torchfits.image.writer(out, shape, torch.float32) as w:
             for z in (0, 13, 31):  # three 128 MiB planes, the rest stays sparse
-                w.write(plane, at=(z, 0, 0))
+                w.write(plane, start=(z, 0, 0))
         _, peak = tracemalloc.get_traced_memory()
         rss_growth = (_rss_kib() - rss0) * 1024
     finally:
@@ -451,3 +451,13 @@ def test_multi_gb_cube_writes_in_bounded_memory(tmp_path):
 def _hdu_layout_header(head: bytes) -> tuple[int, int, int]:
     """(header start, data start, data bytes) of the first HDU of ``head``."""
     return _hdu_layout(head[: head.index(b"END     ") // 2880 * 2880 + 2880])[0]
+
+
+def test_section_start_is_named_like_write_subset():
+    """``ImageWriter.write`` and ``write_subset`` name the box origin alike."""
+    import inspect
+
+    writer_params = inspect.signature(torchfits.image.ImageWriter.write).parameters
+    subset_params = inspect.signature(torchfits.write_subset).parameters
+    assert "start" in writer_params and "start" in subset_params
+    assert "at" not in writer_params

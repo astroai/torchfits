@@ -343,23 +343,23 @@ class ImageWriter:
     def closed(self) -> bool:
         return self._closed
 
-    def write(self, block: Any, at: Optional[Sequence[int]] = None) -> None:
+    def write(self, block: Any, start: Optional[Sequence[int]] = None) -> None:
         """Write one section of the image.
 
-        ``block`` is a tensor or array. With ``at=None`` it continues the image
+        ``block`` is a tensor or array. With ``start=None`` it continues the image
         after the rows written so far: ``block`` holds whole rows along the
         first axis (``block.shape[1:] == shape[1:]``), or is one plane of a
-        cube (``block.shape == shape[1:]``). ``at=(z, y, x)`` (tensor axis
+        cube (``block.shape == shape[1:]``). ``start=(z, y, x)`` (tensor axis
         order, one start index per axis) places a box anywhere in an
         uncompressed image, in any order; a compressed image only takes the
-        next band, so ``at`` must then be ``(rows_written, 0, ...)``.
+        next band, so ``start`` must then be ``(rows_written, 0, ...)``.
 
         A block that cannot be written raises and abandons the whole image.
         """
         with self._lock:
             self._check_open()
             try:
-                self._write(block, at)
+                self._write(block, start)
             except BaseException:
                 self._abort_locked()
                 raise
@@ -561,18 +561,18 @@ class ImageWriter:
             start = (self._next_row,) + (0,) * (ndim - 1)
         else:
             if isinstance(at, (str, bytes)) or not isinstance(at, Sequence):
-                raise TypeError("at must be a sequence of ints (one per image axis)")
+                raise TypeError("start must be a sequence of ints (one per image axis)")
             if any(isinstance(v, bool) for v in at):
-                raise TypeError("at must hold ints, not bools (True means index 1)")
+                raise TypeError("start must hold ints, not bools (True means index 1)")
             try:
                 start = tuple(operator.index(v) for v in at)
             except TypeError:
                 raise TypeError(
-                    "at must be a sequence of ints (one per image axis)"
+                    "start must be a sequence of ints (one per image axis)"
                 ) from None
             if len(start) != ndim:
                 raise ValueError(
-                    f"at has {len(start)} entries but the image has {ndim} axes"
+                    f"start has {len(start)} entries but the image has {ndim} axes"
                 )
             if len(shape) > ndim:
                 raise ValueError(

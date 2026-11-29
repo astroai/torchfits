@@ -114,7 +114,7 @@ with torchfits.image.writer(
         w.write(torch.randn(512, nx))
 ```
 
-Uncompressed images also take boxes in any order (`w.write(block, at=(y, x))`);
+Uncompressed images also take boxes in any order (`w.write(block, start=(y, x))`);
 see [`image.writer()`](api-core-io.md#imagewriter) for the rules.
 
 ---
