@@ -434,6 +434,9 @@ Runnable examples for each feature:
 - Streamed `quantize=` (`table.writer`): a first batch whose column holds a
   single value warns (`UserWarning`; every later value would be stored as
   it), and one with no finite value raises `QuantizeError` naming the column.
+- `write_subset` on a file whose image data unit is truncated raises
+  `OSError` before writing anything (it extended the file, or, with
+  checksums, failed half-way through the update).
 - `image.writer(...).write(at=...)` and `write_subset(start=...)` refuse
   `bool` indices with `TypeError` (`True` was taken as index 1).
 

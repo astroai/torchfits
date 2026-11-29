@@ -150,6 +150,19 @@ def test_out_of_range_and_bad_values_change_nothing(tmp_path):
     assert torchfits.read(str(path))[1, 1].item() == 3
 
 
+@pytest.mark.parametrize("checksum", [False, True])
+def test_truncated_file_is_refused_before_any_write(tmp_path, checksum):
+    path = tmp_path / "cut.fits"
+    torchfits.write(path, torch.zeros(100, 100, dtype=torch.int16), checksum=checksum)
+    size = path.stat().st_size
+    with open(path, "r+b") as f:  # cut the data unit short
+        f.truncate(size - 2880 * 4)
+    before = path.read_bytes()
+    with pytest.raises(OSError, match="truncated"):
+        torchfits.write_subset(path, torch.ones(100, 100, dtype=torch.int16), (0, 0))
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
 def test_float_values_one_past_a_64bit_range_are_refused(tmp_path, dtype):
     # float(2**63 - 1) == 2**63: the bound must not let 2**63 wrap to -2**63.
