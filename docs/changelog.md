@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - roadmap: Ship the whole plan in 1.4.0; 1.4.x patches are fixes and CFITSIO only
 - work: Recommend obstore, both cache layouts and a loader-overhead target
 - work: Keep the 1.4.0 release-notes draft with the plan
+- io: Note the faster write paths in the 1.4.0 draft and architecture
+- transforms: Batch/axis convention, missing-data table, accuracy
+- data: Make the fits_collate_fn signature snippet valid Python
+- work: Release-notes entries for small reads and the loader benchmark
 ### Fixed
 - io: Keep the failing path's own error in read_batch(strict=True)
 - hdu: Slice numpy and tuple columns in TableHDU.iter_rows/head/filter
@@ -115,6 +119,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Stream identity-scaled TNULL columns through the buffered reader
 - native: Pin TableReader raw reads to one descriptor opened at construction
 - io: Keep Inf and -0.0 in lossless tiles of ZBLANK float images
+- io: Key cached reads by the version of the file they were read from
+- native: Tie cached image metadata to the descriptor's file version
+- write: Keep header cards from contradicting int8, float and ASCII data
+- transforms: Sample a sparse group's valid pixels, not NaN
+- data: Resolve a file edited in place to a remote URL
+- data: Make the lazily gathered table batch a real sequence
+- io: Never swap a directory or special file in an atomic publish
+- transforms: Trace under torch.compile without graph breaks
+- transforms: No host-to-device copies of constants per call
+- transforms: Header transforms honour masks on bare tensors, no read-back
+- transforms: Keep float16/bfloat16 results in the input dtype
 ### Performance
 - native: Release the GIL while deleting table rows
 - cli: Stream convert --columns/--where for non-FITS output
@@ -143,6 +158,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Stop rebuilding full column metadata in per-read schema passes
 - native: Read the HDU-offset file version at close, not on every open
 - native: Remember path resolution for the metadata validation window
+- io: Store unsigned columns and compressed images by a sign-bit flip
+- table: Row-pack stream batches and appends that write every column
+- table: Row-packed table writes, numpy strings as bytes, cards and checksums in one handle
+- io: Drop the mkstemp round trip and the second realpath per write
+- native: Write image data big-endian in 1 MiB chunks, cards and checksums in one handle
+- transforms: Mask_from_nan in two elementwise passes
+- io: Publish overwrites by swapping names, not renaming over
+- data: Skip per-item remote checks when every dataset file is local
+- transforms: Fewer full-frame passes in SigmaClip and validity masks
+- io: Plan repeated use_cache=False image reads too
+- transforms: Sampled, sync-free robust statistics and vectorised mesh
+- data: Gather FitsTableDataset batches per column in __getitems__
+- data: Read an item's flux and companion HDUs in one call
+- io: Plan repeated EXTNAME and multi-HDU image reads too
+- io: Replay a resolved plan for repeated small image reads
+- data: Test the vos prefix before scanning the path for whitespace
 ### Added
 - Compress integer images as quantized floats (fpack -i2f)
 - compress: Explicit float quantization and dither controls
@@ -155,6 +186,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Raise UnknownColumnError for an unknown column name
 - io: Tile-compression options on write_tensor/insert_hdu/replace_hdu
 - table: Raise ColumnExistsError for a column name already in use
+- io: Opt-in durable publishes and reclaim crashed writers' temp files
+- transforms: Rgb() takes (B, C, H, W) batches
+- examples: "GPU never idle" training-loop benchmark
+- data: Device prefetch, padded and bucketed batches, seeded make_loader
 
 ## [1.3.3] — 2026-11-20
 
