@@ -441,6 +441,81 @@ def test_cfitsio_readonly_handle_blocks_readwrite_open(tmp_path: Path) -> None:
     assert "all checks passed" in result.stdout
 
 
+def _run_core_probe(name: str, tmp_path: Path) -> subprocess.CompletedProcess:
+    """Build tests/cpp/<name>.cpp against the built core and run it in tmp_path."""
+    repo_root = Path(__file__).resolve().parents[1]
+    artifacts = _core_build_artifacts(repo_root)
+    if artifacts is None:
+        pytest.skip("no build tree with libtorchfits_core; run `pixi run dev` first")
+    library, _cfitsio = artifacts
+    executable = tmp_path / name
+    # The shared core carries the whole CFITSIO archive (see the probe above).
+    _compile_probe(
+        [
+            "-std=c++17",
+            "-O2",
+            "-I",
+            str(repo_root / "src" / "torchfits" / "cpp_src"),
+            "-I",
+            str(repo_root / "extern" / "cfitsio"),
+            str(repo_root / "tests" / "cpp" / f"{name}.cpp"),
+            str(library),
+            "-lpthread",
+            "-o",
+            str(executable),
+        ]
+    )
+    workdir = tmp_path / "files"
+    workdir.mkdir()
+    env = dict(os.environ)
+    env["DYLD_LIBRARY_PATH"] = f"{library.parent}:{env.get('DYLD_LIBRARY_PATH', '')}"
+    env["LD_LIBRARY_PATH"] = f"{library.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+    return subprocess.run(
+        [str(executable), str(workdir)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=env,
+    )
+
+
+def test_hcompress_tiles_are_byte_identical_in_parallel(tmp_path: Path) -> None:
+    """HCOMPRESS tiles coded concurrently equal the serial bytes and pixels.
+
+    The vendored HCOMPRESS coder keeps its bit-stream state per call
+    (``extern/patches/cfitsio-4.7.0-h{,de}compress-reentrant``), so the
+    tile-parallel paths run its tiles concurrently instead of one at a time
+    under the CFITSIO lock. The probe covers what Python cannot set: lossy
+    scales (relative and absolute) and decode-time smoothing, on int16,
+    int32 (64-bit coder) and dithered float32. Measured: linked against a
+    CFITSIO whose coder still shares its statics without the lock, it fails.
+    """
+    result = _run_core_probe("test_hcompress_parallel", tmp_path)
+    assert result.returncode == 0, (
+        f"parallel HCOMPRESS differs from serial:\n{result.stdout}\n{result.stderr}"
+    )
+    assert "all checks passed" in result.stdout
+
+
+def test_cfitsio_survives_concurrent_first_opens(tmp_path: Path) -> None:
+    """Eight threads start CFITSIO together, then open/create/close in a loop.
+
+    Their first calls are dithered reads released at once, so CFITSIO's
+    first-use state (initialisation flag, dither table, decimal-point cache)
+    is set up concurrently; then every thread opens, reads, writes, reopens,
+    deletes and fails to open files. This build checks that every read agrees
+    across threads and every file reads back; built with -fsanitize=thread
+    (the probe's header) it is the race harness for the vendored CFITSIO
+    locking patches.
+    """
+    result = _run_core_probe("test_cfitsio_open_close_threads", tmp_path)
+    assert result.returncode == 0, (
+        f"concurrent CFITSIO opens failed:\n{result.stdout}\n{result.stderr}"
+    )
+    assert "all checks passed" in result.stdout
+
+
 def test_read_then_write_survives_a_cached_table_reader(tmp_path: Path) -> None:
     """Read-then-mutate on the public API must work, and must say why if it cannot.
 

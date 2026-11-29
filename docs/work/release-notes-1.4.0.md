@@ -107,7 +107,13 @@ without loading them, and compress images with fpack's controls.
   fitsio 1007 ms). Pixels are identical and compressed files byte-identical
   to a one-thread run for a fixed `dither_seed`. `torchfits compress -j N`
   now sets the thread count; `TORCHFITS_NUM_THREADS` caps it everywhere.
-  HCOMPRESS gains little (CFITSIO's coder holds a global lock).
+  HCOMPRESS tiles are coded concurrently too: the vendored CFITSIO's
+  HCOMPRESS coder no longer runs under its global lock, so a 4096x4096
+  `int16` HCOMPRESS read takes 120 ms (was 360 ms with the lock; fitsio
+  915 ms) and a write 90 ms (was 255 ms; fitsio 860 ms), with identical
+  bytes. The vendored CFITSIO also gets fixes for the data races
+  ThreadSanitizer found in its own locking, open/close and first-use
+  initialisation, which threads opening files at the same time could hit.
 - **Correctness.** A sweep of silent-wrong-result and partial-output bugs:
   NaN pixels survive quantized compression, repeated `TTYPE` names no longer
   drop columns, every CLI output is written atomically, 64-bit `arith` is
