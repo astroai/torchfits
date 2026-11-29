@@ -42,6 +42,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -49,6 +50,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
+
+from torchfits._sources.base import O_CLOEXEC, O_NOFOLLOW, check_cache_dir
 
 from .range_fetch import RangeSource, RangeSourceChanged, SourceStat
 
@@ -285,7 +288,7 @@ def _flock(path: Path) -> Iterator[None]:
     if _fcntl is None:
         yield
         return
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
     try:
         _fcntl.flock(fd, _fcntl.LOCK_EX)
         yield
@@ -346,6 +349,13 @@ class RangeEntry:
             return None
         if raw.get("key_sha256") != self.key_sha256:
             return None
+        data = raw.get("data")
+        # Only a data file of this entry, in this directory: the index of a
+        # shared cache directory must not steer writes or unlinks elsewhere.
+        if not isinstance(data, str) or not re.fullmatch(
+            rf"{self.digest}-[0-9a-f]{{12}}(?:-[0-9a-f]{{16}})?\.fits", data
+        ):
+            return None
         return raw
 
     def _write_index(
@@ -363,9 +373,15 @@ class RangeEntry:
             "validated": time.time(),
         }
         tmp = self.index_path.with_name(
-            f"{self.index_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            f"{self.index_path.name}.{secrets.token_hex(8)}.tmp"
         )
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600
+        )
+        try:
+            os.write(fd, json.dumps(payload).encode("utf-8"))
+        finally:
+            os.close(fd)
         os.replace(tmp, self.index_path)
 
     def _adopt(self, raw: dict[str, Any]) -> None:
@@ -409,7 +425,9 @@ class RangeEntry:
         return f"{self.digest}-{_version_tag(stat)}-{secrets.token_hex(8)}.fits"
 
     def _create_data_file(self, path: Path, size: int) -> None:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(
+            path, os.O_RDWR | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600
+        )
         try:
             if os.fstat(fd).st_size != size:
                 os.ftruncate(fd, size)
@@ -440,7 +458,7 @@ class RangeEntry:
         if self._fd is not None and self._fd_path == self.data_path:
             return self._fd
         self._close_fd()
-        fd = os.open(self.data_path, os.O_RDWR)
+        fd = os.open(self.data_path, os.O_RDWR | O_NOFOLLOW | O_CLOEXEC)
         st = os.fstat(fd)
         self._fd = fd
         self._fd_path = self.data_path
@@ -535,6 +553,7 @@ class RangeEntry:
                 self._touch()
                 return
             self._cache.root.mkdir(parents=True, exist_ok=True)
+            check_cache_dir(self._cache.root)
             with _flock(self.lock_path):
                 raw = self._load_index()
                 if raw is not None:

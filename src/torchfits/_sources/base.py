@@ -381,6 +381,40 @@ def env_snapshot(names: tuple[str, ...]) -> tuple[Any, ...]:
     return tuple(data.get(key) for key in keys)
 
 
+#: Flags for files torchfits creates or rewrites inside a cache directory,
+#: which may be shared with other users: never follow a planted symlink, and
+#: never leak the descriptor into an exec'd child.
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+_checked_dirs: set[str] = set()
+
+
+def check_cache_dir(path: str | os.PathLike[str]) -> None:
+    """Warn (once per directory) when a cache directory is group- or
+    world-writable and not owned by this user: anyone who can write there
+    can plant entries, indexes or links that torchfits would trust."""
+    key = os.fspath(path)
+    if key in _checked_dirs or not hasattr(os, "getuid"):
+        return
+    _checked_dirs.add(key)
+    try:
+        st = os.stat(key)
+    except OSError:
+        return
+    if st.st_uid != os.getuid() and st.st_mode & 0o022:
+        import warnings
+
+        warnings.warn(
+            f"torchfits cache directory {key} is writable by other users and "
+            "not owned by you: its entries could be tampered with. Use a "
+            "private cache directory (TORCHFITS_CACHE_DIR / "
+            "TORCHFITS_REMOTE_CACHE / TORCHFITS_RANGE_CACHE).",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 def durable() -> bool:
     """``TORCHFITS_FSYNC=1``: ``fsync`` a fetched file before it is published.
 

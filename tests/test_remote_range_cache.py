@@ -352,3 +352,68 @@ def test_eviction_during_a_fetch_never_poisons_the_shared_index(
     ec.ensure([(1_000_000, 1_000_100)], gap=0)
     assert ec.data_path is not None
     assert _bytes_at(ec.data_path, 1_000_000, 100) == blob[1_000_000:1_000_100]
+
+
+def test_a_planted_index_cannot_steer_writes_outside_the_cache(server, tmp_path):
+    """The index of a shared cache directory names the data file; one that
+    names anything but this entry's own file is ignored (review M2)."""
+    import hashlib
+    import json
+
+    root, base, _log = server
+    (root / "t.bin").write_bytes(b"X" * 200_000)
+    url = f"{base}/t.bin"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious")
+    key = hashlib.sha256(url.encode()).hexdigest()
+    for planted in ("../victim.txt", f"{key[:32]}-000000000000.fits/../../victim.txt"):
+        (shared / f"{key[:32]}.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "key_sha256": key,
+                    "size": 1,
+                    "etag": None,
+                    "last_modified": None,
+                    "data": planted,
+                    "ranges": [[0, 1]],
+                    "validated": time.time(),
+                }
+            )
+        )
+        cache = RangeCache(shared, budget=1 << 30)
+        entry = _entry(cache, url)
+        entry.ensure([(100_000, 100_010)], gap=0)
+        assert victim.read_text() == "precious"
+        assert entry.data_path is not None and entry.data_path.parent == shared
+        assert entry.read(100_000, 10) == b"X" * 10
+
+
+def test_cache_writes_never_follow_a_planted_symlink(tmp_path):
+    from torchfits import _cache_store as store
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious")
+    entry = tmp_path / "cache" / ("0" * 32 + ".fits")
+    entry.parent.mkdir()
+    entry.write_bytes(b"x")
+    store.sidecar_path(entry).symlink_to(victim)
+    store.write_sidecar(entry, {"uri": "x"}, fresh=True)
+    assert victim.read_text() == "precious"
+    assert store.read_sidecar(entry) == {"uri": "x"}
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "getuid") or os.getuid() != 0, reason="needs chown (root)"
+)
+def test_a_cache_directory_writable_by_others_is_warned_about(tmp_path):
+    from torchfits._sources import base
+
+    shared = tmp_path / "shared-cache"
+    shared.mkdir()
+    os.chown(shared, 65534, 65534)
+    shared.chmod(0o777)
+    with pytest.warns(RuntimeWarning, match="writable by other users"):
+        base.check_cache_dir(shared)

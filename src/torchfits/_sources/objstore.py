@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 from .base import (
+    O_CLOEXEC,
+    O_NOFOLLOW,
     SECRET_ENV_VARS,
     CancelCheck,
     FetchResult,
@@ -402,7 +404,7 @@ class ObjectStoreSource(Source):
             # Resume state only where a retry would otherwise refetch parts;
             # a one-request object simply restarts.
             meta_path.write_text(json.dumps({"etag": etag}))
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT, 0o644)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
         try:
             os.ftruncate(fd, start)
             if progress is not None and start:

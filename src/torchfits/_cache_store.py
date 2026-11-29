@@ -43,6 +43,7 @@ import io
 import json
 import logging
 import os
+import secrets
 import socket
 import threading
 import time
@@ -386,6 +387,7 @@ def is_entry_name(name: str) -> bool:
 # --------------------------------------------------------------------------
 # Locks.
 
+_LOCK_FLAGS = os.O_CREAT | os.O_RDWR | _base.O_NOFOLLOW | _base.O_CLOEXEC
 _thread_locks: dict[str, threading.Lock] = {}
 _thread_locks_guard = threading.Lock()
 
@@ -426,7 +428,7 @@ def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock
         if _fcntl is None:
             return HeldLock(lock, None)
         _ensure_dir(entry.parent, make_dir)
-        fd = os.open(lock_path(entry), os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(lock_path(entry), _LOCK_FLAGS, 0o644)
         try:
             _fcntl.flock(fd, _fcntl.LOCK_EX)
         except BaseException:
@@ -473,7 +475,7 @@ def _try_entry_lock(entry: Path) -> int | None:
     if _fcntl is None:
         return -1
     try:
-        fd = os.open(lock_path(entry), os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(lock_path(entry), _LOCK_FLAGS, 0o644)
     except OSError:
         return None
     try:
@@ -509,6 +511,7 @@ def _ensure_dir(directory: Path, make_dir: MakeDir | None) -> None:
     if key in _known_dirs and os.path.isdir(key):
         return
     _mkdir(directory)
+    _base.check_cache_dir(directory)
     if len(_known_dirs) > 4096:
         _known_dirs.clear()
     _known_dirs.add(key)
@@ -774,15 +777,32 @@ def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> 
     before it existed -- saving a rename per fetched file.
     """
     target = str(sidecar_path(entry))
-    tmp = target if fresh else f"{target}.{os.getpid()}.{threading.get_ident():x}"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    body = json.dumps(data, sort_keys=True).encode()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _base.O_NOFOLLOW | _base.O_CLOEXEC
+    if fresh:
+        # In place only when nothing is there yet: never truncate (or follow)
+        # a file planted at the sidecar's name in a shared directory.
         try:
-            os.write(fd, json.dumps(data, sort_keys=True).encode())
+            fd = os.open(target, flags, 0o644)
+        except FileExistsError:
+            fresh = False
+        except OSError as exc:
+            _log.debug("could not write cache sidecar for %s: %s", entry, exc)
+            return
+        else:
+            try:
+                os.write(fd, body)
+            finally:
+                os.close(fd)
+            return
+    tmp = f"{target}.{secrets.token_hex(8)}.tmp"
+    try:
+        fd = os.open(tmp, flags, 0o644)
+        try:
+            os.write(fd, body)
         finally:
             os.close(fd)
-        if not fresh:
-            os.replace(tmp, target)
+        os.replace(tmp, target)
     except OSError as exc:
         # The sidecar is bookkeeping: an entry without one is still valid.
         _log.debug("could not write cache sidecar for %s: %s", entry, exc)
@@ -1080,7 +1100,11 @@ def fetch_once(
 
 
 def _write_file(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _base.O_NOFOLLOW | _base.O_CLOEXEC,
+        0o644,
+    )
     try:
         view = memoryview(data)
         while view:
