@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
+from torchfits._errors import UnsupportedURLSchemeError
 from torchfits.http_util import guard_cfitsio_remote_path, is_cfitsio_network_url
 
 __all__ = [
@@ -34,6 +36,80 @@ _REMOTE_READ_PREFIXES = (
     "vos:",
     "vault:",
 )
+
+
+# Every ``scheme://`` a read or write accepts: torchfits' own remote sources
+# (above) and the drivers the vendored CFITSIO registers (``cfileio.c``). Any
+# other scheme used to reach CFITSIO and fail with "could not find driver".
+_URL_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]+)://")
+_SUPPORTED_URL_SCHEMES_SHOWN = (
+    "http, https, s3, gs, az, abfs, abfss, vos, file, ftp, ftps, root, mem"
+)
+_KNOWN_URL_SCHEMES = frozenset(
+    {
+        # torchfits remote sources
+        "http",
+        "https",
+        "s3",
+        "s3a",
+        "gs",
+        "az",
+        "azure",
+        "abfs",
+        "abfss",
+        "vos",
+        "vault",
+        # CFITSIO drivers
+        "file",
+        "mem",
+        "memkeep",
+        "stdin",
+        "stdinfile",
+        "stdout",
+        "irafmem",
+        "rawfile",
+        "compress",
+        "compressmem",
+        "compressfile",
+        "compressoutfile",
+        "root",
+        "httpfile",
+        "httpmem",
+        "httpcompress",
+        "httpsfile",
+        "httpsmem",
+        "httpscompress",
+        "ftp",
+        "ftpfile",
+        "ftpmem",
+        "ftpcompress",
+        "ftps",
+        "ftpsfile",
+        "ftpsmem",
+        "ftpscompress",
+        "shmem",
+        "gsiftp",
+        "stream",
+    }
+)
+
+
+def reject_unknown_url_scheme(
+    path: Any,
+    known: frozenset[str] = _KNOWN_URL_SCHEMES,
+    shown: str = _SUPPORTED_URL_SCHEMES_SHOWN,
+) -> None:
+    """Refuse a ``scheme://`` no torchfits route or CFITSIO driver handles."""
+    if not isinstance(path, str):
+        return
+    match = _URL_SCHEME.match(path.lstrip().lstrip("!").lstrip())
+    if match is None or match.group(1).lower() in known:
+        return
+    raise UnsupportedURLSchemeError(
+        f"{path}: unsupported URL scheme {match.group(1)!r}; torchfits reads "
+        f"{shown} URLs and local paths. Download the file first, or check "
+        "the URL's spelling"
+    )
 
 
 def is_remote_read_url(path: Any) -> bool:
@@ -128,6 +204,7 @@ def guard_fits_path(path: str, *, cfitsio_opens: bool = True) -> str:
     hostname after this check (residual TOCTOU / DNS rebinding); Python-side
     fetches pin instead — see ``http_util.guard_cfitsio_remote_path``.
     """
+    reject_unknown_url_scheme(path)
     guard_cfitsio_remote_path(path)
     if cfitsio_opens:
         require_curl_support(path)

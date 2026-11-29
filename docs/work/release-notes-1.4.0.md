@@ -462,6 +462,14 @@ Runnable examples for each feature:
   `flock` (Lustre `noflock`, NFSv3 without `lockd`) the cache logs one
   warning and works without cross-process locks instead of failing.
 
+- A URL with a scheme torchfits cannot read (`sftp://`, a misspelled
+  scheme) raises a `ValueError` (also `OSError` / `RuntimeError`) naming the
+  scheme and the supported ones, instead of CFITSIO's "could not find
+  driver"; `stage()` no longer looks it up as a relative path. A header
+  keyword with a character FITS does not allow (`BAD=K`, `A*B`) or an empty
+  one raises `ValueError` naming it (1.3 wrote `BADK`). Big-endian numpy
+  images and table columns are written (1.3 raised a "byte order"
+  `ValueError` or `std::bad_cast`).
 - `TensorHDU(header=...)` without data writes a header-only (`NAXIS = 0`)
   HDU, in an `HDUList` or in a list passed to `write()` (it failed with "No
   file handle available"); a list passed to `write()` may now hold

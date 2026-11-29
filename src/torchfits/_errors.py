@@ -309,6 +309,19 @@ class TruncatedFITSError(FITSFormatError):
     hdu: Any = None
 
 
+class UnsupportedURLSchemeError(ValueError, OSError, RuntimeError, TorchFitsError):
+    """A ``scheme://`` path that no torchfits source or CFITSIO driver reads.
+
+    The message names the scheme and the supported ones. It subclasses
+    ``ValueError`` and, as the CFITSIO open failure it replaces did,
+    ``OSError`` and ``RuntimeError``.
+    """
+
+    def __str__(self) -> str:
+        # OSError.__str__ formats (errno, strerror) pairs; this is a sentence.
+        return str(self.args[0]) if self.args else ""
+
+
 class QuantizeError(ValueError, TorchFitsError):
     """An invalid ``quantize=`` specification, or ``quantize=`` misuse."""
 

@@ -599,15 +599,28 @@ inline std::string sanitize_fits_key(const std::string& input) {
     }
 
     const bool allow_spaces = raw.size() > 8 || raw.find(' ') != std::string::npos;
+    if (raw.empty()) {
+        throw std::invalid_argument("FITS keyword '" + input + "' is empty");
+    }
     std::string output;
     output.reserve(raw.size());
-    for (unsigned char c : raw) {
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
         if (std::isalnum(c) || c == '_' || c == '-' || c == '.' ||
             (allow_spaces && c == ' ')) {
             output.push_back(
                 allow_spaces ? static_cast<char>(c)
                              : static_cast<char>(std::toupper(c)));
+            continue;
         }
+        // Dropping the character would write a different keyword ('BAD=K'
+        // became 'BADK') with no error.
+        throw std::invalid_argument(
+            "invalid FITS keyword '" + input + "': character '" +
+            std::string(1, static_cast<char>(c)) +
+            "' is not allowed; a keyword uses only letters, digits, '-', '_' "
+            "and '.' (a HIERARCH or longer-than-8 keyword may also contain "
+            "spaces)");
     }
     if (allow_spaces && !output.empty()) {
         // Uppercase alphanumeric runs but keep spaces (ESO-style keys).
@@ -617,7 +630,7 @@ inline std::string sanitize_fits_key(const std::string& input) {
             }
         }
     }
-    return output.empty() ? "UNKNOWN" : output;
+    return output;
 }
 
 } // namespace detail

@@ -745,6 +745,9 @@ def _coerce_table_column_array(
 
     if arr.dtype.kind not in {"b", "i", "u", "f"}:
         raise TypeError(f"Column '{name}' dtype {arr.dtype} is not supported")
+    if not arr.dtype.isnative:
+        # A big-endian (astropy) column: the native writer takes native order.
+        arr = arr.astype(arr.dtype.newbyteorder("="))
     return np.ascontiguousarray(arr)
 
 

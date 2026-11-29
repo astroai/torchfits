@@ -412,7 +412,20 @@ def _ndarray_to_tensor(arr: Any) -> Tensor:
         import numpy as np
 
         arr = np.ascontiguousarray(arr)
-    return torch.as_tensor(arr)
+    return torch.as_tensor(_native_byte_order(arr))
+
+
+def _native_byte_order(arr: Any) -> Any:
+    """*arr* in native byte order (one copy for a big-endian ``>f4`` array,
+    e.g. data read by astropy); native arrays are returned unchanged.
+
+    FITS stores big-endian, but CFITSIO swaps from native order itself, so
+    the payload must be native: torch refuses non-native arrays outright.
+    """
+    dtype: Any = getattr(arr, "dtype", None)
+    if getattr(dtype, "isnative", True):  # native numpy, a tensor, a list
+        return arr
+    return arr.astype(dtype.newbyteorder("="))
 
 
 # The numpy image dtypes the writers take: the ones torch.as_tensor accepts
@@ -440,9 +453,10 @@ _NUMPY_IMAGE_DTYPES = frozenset(
 def _ndarray_for_write(arr: Any) -> Any:
     """A numpy image as the native writer takes it, without importing torch.
 
-    Same acceptance as the former ``torch.as_tensor`` conversion: native byte
-    order and the dtypes in ``_NUMPY_IMAGE_DTYPES``; the payload is then made
-    C-contiguous by ``_host_tensor_for_fits_write``.
+    Same dtypes as the former ``torch.as_tensor`` conversion
+    (``_NUMPY_IMAGE_DTYPES``); a big-endian array is swapped to native order
+    and the payload is then made C-contiguous by
+    ``_host_tensor_for_fits_write``.
     """
     name = dtype_name(arr)
     if arr.dtype.kind == "O" or name not in _NUMPY_IMAGE_DTYPES:
@@ -452,12 +466,7 @@ def _ndarray_for_write(arr: Any) -> Any:
             "complex128, int64, int32, int16, int8, uint64, uint32, uint16, "
             "uint8, and bool."
         )
-    if not arr.dtype.isnative:
-        raise ValueError(
-            "given numpy array has byte order different from the native byte "
-            "order. Conversion between byte orders is currently not supported."
-        )
-    return arr
+    return _native_byte_order(arr)
 
 
 def _host_tensor_for_fits_write(tensor: Tensor) -> Tensor:
@@ -1608,6 +1617,7 @@ def _prepare_unsigned_table_data_for_write(
 
     for name, value in table_dict.items():
         col_name = str(name)
+        value = _native_byte_order(value)  # a big-endian (astropy) column
         width = _string_column_width(value)
         if width is not None:
             # The dtype width is the column's TFORM (inferring from the cells
@@ -1701,7 +1711,7 @@ def _normalize_cpp_table_data(
                 value = value.detach().cpu()
             out[name] = value
         elif isinstance(value, np.ndarray) or hasattr(value, "__array__"):
-            arr = np.asarray(value)
+            arr = _native_byte_order(np.asarray(value))
             if not arr.flags.writeable or not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr.copy())
             out[name] = _normalize_ndarray_column(arr, fixed_strings=fixed_strings)

@@ -54,6 +54,15 @@ def open_source(uri: str) -> Source:
         return VosSource(uri)
     if is_object_store_url(uri):
         return ObjectStoreSource(uri)
+    from torchfits._io_engine.paths import reject_unknown_url_scheme
+
+    # Anything else is a path: a misspelled or unsupported scheme would
+    # otherwise be looked up as a relative directory named "foo:".
+    reject_unknown_url_scheme(
+        uri,
+        frozenset({"file"}),
+        "http, https, s3, gs, az, abfs, abfss, vos, file",
+    )
     return FileSource(uri)
 
 

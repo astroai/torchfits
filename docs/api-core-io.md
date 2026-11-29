@@ -62,6 +62,7 @@ working:
 | `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError` |
 | `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
 | `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError` |
+| `ValueError` (also `OSError`, `RuntimeError`) | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones | `TorchFitsError` |
 | `torchfits.QuantizeError` | an invalid `quantize=` specification, or a column `quantize=` cannot apply to | `ValueError` |
 | `torchfits.TransientFetchError` | a remote read still failing after its retries (dropped connection, `429`, `5xx`); `retry_after` holds a server-requested delay | `OSError` |
 | `torchfits.SourceAuthError` | a remote source rejected the credentials (missing or expired) | `PermissionError` |
@@ -903,6 +904,18 @@ torchfits.write(
     rather than silently stripped. The same applies to table
     column names and string column values. Reading stays forgiving — stray
     bytes already on disk are dropped so the file still opens.
+
+!!! note "Keyword names"
+    A keyword uses letters, digits, `-`, `_` and `.`; lower case is written
+    upper case. A name longer than 8 characters, one with spaces, or one
+    spelled `HIERARCH ...` is written with the `HIERARCH` convention. Any
+    other character (`BAD=K`, `A*B`) or an empty name raises `ValueError`
+    naming the keyword instead of being dropped from it.
+
+!!! note "Byte order"
+    Big-endian numpy arrays and table columns (what astropy returns) are
+    written as their values: they are converted to native byte order (one
+    copy) before CFITSIO stores them big-endian.
 
 !!! note "Unsigned integers"
     `uint16`, `uint32` and `uint64` images and table columns are written with

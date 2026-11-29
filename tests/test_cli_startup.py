@@ -249,7 +249,6 @@ def test_numpy_export_is_scoped_to_the_thread(files: dict[str, str]) -> None:
 @pytest.mark.parametrize(
     ("array", "error"),
     [
-        (np.zeros((2, 2), dtype=">f4"), ValueError),
         (np.zeros((2, 2), dtype=object), TypeError),
         (np.zeros((2, 2), dtype=np.longdouble), TypeError),
     ],

@@ -64,6 +64,7 @@ from ._write_helpers import (
     _image_hdu_dict_for_fits_write,
     _is_header_only_image_hdu,
     _is_skippable_empty_primary,
+    _native_byte_order,
     _merge_fits_write_header,
     _normalize_cpp_table_data,
     _payload_replay_header,
@@ -212,7 +213,9 @@ def _image_pixels(hdu: Any) -> Any:
         with numpy_export():
             return hdu._read_native()
     if data is not None and hasattr(data, "dtype") and not is_tensor(data):
-        return data  # a numpy image (written as given; see _write_coerce)
+        # A numpy image, written as given (see _write_coerce) once in native
+        # byte order: the writer refuses a big-endian (astropy) array.
+        return _native_byte_order(data)
     return hdu.to_tensor("cpu")
 
 
