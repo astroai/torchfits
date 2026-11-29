@@ -46,7 +46,7 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Table colnames / info (skinny) | `read_colnames` / `read_table_info` | [Core I/O](api-core-io.md#skinny-colnames-table-info) |
 | Multi-HDU context manager | `open(path, mode="r")` | [Core I/O](api-core-io.md#open) |
 | Batch-read many files | `read_batch(file_paths, hdu=0)` | [Core I/O](api-core-io.md#read_batch) |
-| Inspect a batch before reading | `read_batch_info(file_paths, hdu=0)` | [Core I/O](api-core-io.md#read_batch_info) |
+| Inspect a batch before reading | `read_batch_info(file_paths)` | [Core I/O](api-core-io.md#read_batch_info) |
 | Write images, tables, or HDU lists | `write(path, data, overwrite=False)` | [Core I/O](api-core-io.md#write) |
 | Write an image larger than memory | `image.writer(path, shape, dtype)` | [Core I/O](api-core-io.md#imagewriter) |
 | Update a box of an image in place | `write_subset(path, data, start, hdu=0)` | [Core I/O](api-core-io.md#write_subset) |
@@ -73,6 +73,8 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Native Polars dataframe | `table.read_polars(path, hdu=1)` | [Tables](api-tables.md#polars) |
 | Streaming Polars batches | `table.scan_polars(path, hdu=1)` | [Tables](api-tables.md#polars) |
 | DuckDB SQL | `table.duckdb_query(path, sql, hdu=1)` | [Tables](api-tables.md#duckdb) |
+| FITS time columns as timestamps | `table.read(path, time_columns=True)` | [Tables](api-tables.md#time-columns) |
+| Members of a grouping table | `table.group_members(path)` | [Tables](api-tables.md#grouping-tables) |
 
 Destination-qualified spelling of `table.read` (same object): `table.read_arrow`.
 
@@ -113,6 +115,7 @@ and [Transforms](api-transforms.md). Runnable scripts are indexed in
 | 1D / multi-arm spectrum (iterable) | `FitsSpectrumIterableDataset(paths, hdu=0, layout="dict")` | [Data](api-data.md#fitsspectrumiterabledataset) |
 | Table map-style (fits in RAM, or `lazy=True` block cache) | `FitsTableDataset(path, hdu=1, lazy=False)` | [Data](api-data.md#fitstabledataset) |
 | Table streaming (large) | `FitsTableIterableDataset(path, hdu=1, batch_size=65536)` | [Data](api-data.md#fitstableiterabledataset) |
+| Multi-band samples (science, uncertainty, mask, DQ per band) | `FitsMultiBandDataset(samples, bands)` | [Data](api-data.md#fitsmultibanddataset) |
 | Cutout patches | `FitsCutoutDataset(cutouts)` | [Data](api-data.md#fitscutoutdataset) |
 | Survey mosaic staged cutouts | `FitsStagedCutoutIterableDataset(paths, cutouts_per_file=500)` | [Data](api-data.md#fitsstagedcutoutiterabledataset) |
 | DataLoader + cache defaults | `make_loader(dataset, batch_size=32)` | [Data](api-data.md#make_loader) |
