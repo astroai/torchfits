@@ -41,6 +41,7 @@ from ._table.read import (
     scanner,
     schema,
 )
+from ._table.grouping import GroupMember, group_members
 from ._table.write import write, writer
 from ._table_engine import TABLE_BACKENDS
 
@@ -99,10 +100,12 @@ __all__ = [
     "append_rows",
     "clear_cache",
     "FITSPolarsFrame",
+    "GroupMember",
     "dataset",
     "delete_rows",
     "drop_columns",
     "duckdb_query",
+    "group_members",
     "insert_column",
     "insert_rows",
     "read",

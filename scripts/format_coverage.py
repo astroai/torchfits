@@ -297,12 +297,16 @@ FEATURES: tuple[Feature, ...] = (
             "tests/test_table_time_columns.py::test_matches_astropy_fits_time_reader",
         ),
     ),
-    # -- not in 1.4.0 ---------------------------------------------------------
     Feature(
         "Grouping tables (`GROUPING` convention)",
-        "Not supported",
-        "A grouping table reads as an ordinary binary table; members are not resolved",
+        "Supported (read)",
+        "`table.group_members()` lists the members, each resolved to `(path, hdu)` by `EXTNAME`/`EXTVER` or `MEMBER_POSITION`; groups are not written or edited. See [Grouping tables](api-tables.md#grouping-tables)",
+        (
+            "tests/test_table_grouping.py::test_members_resolve_to_path_and_hdu",
+            "tests/test_table_grouping.py::test_hdu_argument_and_not_a_grouping_table",
+        ),
     ),
+    # -- not in 1.4.0 ---------------------------------------------------------
     Feature(
         "WCS, units, coordinate frames",
         "Out of scope",

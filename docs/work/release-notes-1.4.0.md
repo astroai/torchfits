@@ -449,6 +449,9 @@ lists every FITS structure and convention with the tests that cover it.
   ```python
   events = torchfits.table.read("events.fits", time_columns=True)
   ```
+- **Grouping tables.** `torchfits.table.group_members(path)` lists the
+  members of a `GROUPING` table (the HEASARC convention), each resolved to
+  the `(path, hdu)` that `torchfits.read` takes.
 - **Fewer requests for remote cutouts of wide images.** A cutout reads
   each plane's rows as one range while fewer than 256 KiB separate two row
   segments: a 64-row cutout of a 20000-pixel-wide `float32` image over

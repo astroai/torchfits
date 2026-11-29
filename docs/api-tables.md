@@ -1151,6 +1151,38 @@ schema = torchfits.table.schema("catalog.fits", hdu=1)
 
 ---
 
+## Grouping tables
+
+`table.group_members(path, hdu="GROUPING")` lists the members of a grouping
+table ([HEASARC grouping convention](https://fits.gsfc.nasa.gov/registry/grouping.html)),
+each resolved to the `(path, hdu)` that reads it. Read-only.
+
+```python
+torchfits.table.group_members(path, hdu="GROUPING")
+```
+
+**Returns:** `list[GroupMember]`, a named tuple per row:
+`(path, hdu, xtension, name, version, position, location, uri_type)`.
+
+- `path`: the member's file. A blank `MEMBER_LOCATION` is the grouping
+  table's own file; a relative location is resolved against its directory
+  (or its URL). A `MEMBER_URI_TYPE` other than `URL` raises `ValueError`.
+- `hdu`: the 0-based index of the HDU whose `EXTNAME` / `EXTVER` (and
+  `XTENSION`) match `MEMBER_NAME` / `MEMBER_VERSION` (and
+  `MEMBER_XTENSION`); else `MEMBER_POSITION - 1` (the convention counts the
+  primary HDU as 1); else the `EXTNAME`. A remote member file is not opened
+  for the lookup (it would be downloaded whole), so its position is used.
+- the other fields are the row as stored, `None` for a missing column or a
+  blank cell. A table with none of the `MEMBER_*` columns raises
+  `ValueError`.
+
+```python
+for member in torchfits.table.group_members("observation.fits"):
+    data = torchfits.read(member.path, hdu=member.hdu)
+```
+
+---
+
 ## Additional Utilities
 
 ```python

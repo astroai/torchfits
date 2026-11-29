@@ -259,6 +259,7 @@ against the live annotations, so it cannot drift.
 | `table.reader()` | `Any`: a `pyarrow.RecordBatchReader` |
 | `table.writer()` | `Any`: a `TableWriter` (context manager with `write()`, `close()`, `abort()`) |
 | `table.schema()` | `Any`: a `pyarrow.Schema` |
+| `table.group_members()` | `list[GroupMember]` |
 | `table.dataset()` | `Any`: a `pyarrow.dataset.Dataset` |
 | `table.scanner()` | `Any`: a `pyarrow.dataset.Scanner` |
 | `table.to_pandas()` | `Any`: a `pandas.DataFrame` |
