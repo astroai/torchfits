@@ -575,9 +575,29 @@ class TableWriter:
             schema = {str(k): dict(v or {}) for k, v in (self._schema or {}).items()}
             for name, opts in per_col.items():
                 values = torch.as_tensor(np.require(cols[name], requirements="W"))
+                if values.numel() and not bool(torch.isfinite(values).any()):
+                    raise QuantizeError(
+                        f"quantize=: column {name!r} has no finite value in the "
+                        "first batch, which fixes the column's scale for the "
+                        "whole stream; start the stream with a batch holding "
+                        "finite values, or leave the column out of quantize="
+                    )
                 packed = quantize_int16_robust(
                     values, lo_q=opts.lo_q, hi_q=opts.hi_q, keep_zero=opts.keep_zero
                 )
+                if packed.hi <= packed.lo:
+                    import warnings
+
+                    warnings.warn(
+                        f"quantize=: column {name!r} holds a single value "
+                        f"({packed.lo:g}) in the first batch, which fixes the "
+                        "column's scale for the whole stream: every later value "
+                        f"is stored as {packed.lo:g}. Start the stream with a "
+                        "representative batch, or leave the column out of "
+                        "quantize=",
+                        UserWarning,
+                        stacklevel=4,
+                    )
                 params[name] = (
                     packed.scale,
                     packed.zero,

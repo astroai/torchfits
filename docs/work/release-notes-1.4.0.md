@@ -429,6 +429,9 @@ Runnable examples for each feature:
   transfer fails, so a process killed mid-transfer fetches such a file again
   instead of resuming it.
 
+- Streamed `quantize=` (`table.writer`): a first batch whose column holds a
+  single value warns (`UserWarning`; every later value would be stored as
+  it), and one with no finite value raises `QuantizeError` naming the column.
 - `image.writer(...).write(at=...)` and `write_subset(start=...)` refuse
   `bool` indices with `TypeError` (`True` was taken as index 1).
 

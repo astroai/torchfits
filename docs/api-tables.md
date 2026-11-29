@@ -595,7 +595,11 @@ with torchfits.table.writer(
   `TSCAL`/`TZERO` as in `table.write()`: the first batch with rows gets
   exactly the robust range `table.write(quantize=)` would give it, and that
   scale is fixed for the stream -- later values outside the first batch's
-  range are clipped to it. Every quantized column declares `TNULL = -32767`
+  range are clipped to it. A first batch whose column holds a single value
+  (a constant, or all zeros under `keep_zero`) warns (`UserWarning`): every
+  later value of that column would be stored as that value. One with no
+  finite value at all raises `QuantizeError`, naming the column. Start the
+  stream with a representative batch. Every quantized column declares `TNULL = -32767`
   up front so NaN in any batch reads back as null. A selected column whose
   later batch is not floating-point raises `TypeError`; binary tables only.
 - **Append.** `append=True` adds the table as a new HDU after the last HDU of

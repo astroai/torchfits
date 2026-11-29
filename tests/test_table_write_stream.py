@@ -345,7 +345,7 @@ def test_quantize_stream_column_selection_and_errors(tmp_path) -> None:
             str(tmp_path / "n.fits"), iter([{"A": np.arange(3)}]), quantize=True
         )
     w = table.writer(str(tmp_path / "t.fits"), quantize="robust")
-    w.write({"A": np.ones(4)})
+    w.write({"A": np.linspace(0.0, 1.0, 4)})
     with pytest.raises(TypeError, match="floating-point"):
         w.write({"A": np.arange(4)})
     assert w.closed and not os.path.exists(tmp_path / "t.fits")
@@ -374,6 +374,17 @@ def test_integer_nulls_get_an_automatic_tnull(tmp_path, typ, values, want) -> No
     stored = int(hdr["TNULL1"]) + int(hdr.get("TZERO1", 0))
     assert stored == want
     assert table.read(path)["A"].to_pylist() == [*values, None, 9]
+
+
+def test_quantize_warns_on_a_degenerate_first_batch(tmp_path) -> None:
+    path = str(tmp_path / "q.fits")
+    with pytest.warns(UserWarning, match="'f' holds a single value"):
+        with table.writer(path, quantize=True) as w:
+            w.write({"f": np.full(8, 3.0)})
+            w.write({"f": np.linspace(-5.0, 5.0, 8)})
+    with pytest.raises(ValueError, match="'f' has no finite value"):
+        with table.writer(path, quantize=True, overwrite=True) as w:
+            w.write({"f": np.full(8, np.nan)})
 
 
 def test_automatic_tnull_collision_and_full_range(tmp_path) -> None:
