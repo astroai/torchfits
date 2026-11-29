@@ -138,7 +138,12 @@ def max_bytes() -> int | None:
 
 
 def offline() -> bool:
+    if _base.env_snapshot(_OFFLINE_ENV)[0] is None:
+        return False  # the common case, without decoding the environment
     return os.environ.get("TORCHFITS_OFFLINE", "").strip().lower() not in ("", *_OFF)
+
+
+_OFFLINE_ENV = ("TORCHFITS_OFFLINE",)
 
 
 def verify_datasum_enabled() -> bool:

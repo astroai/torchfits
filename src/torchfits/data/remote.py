@@ -166,7 +166,17 @@ def is_http_url(path: str) -> bool:
 
 def is_remote_url(path: str) -> bool:
     """HTTP(S), VOSpace or object-store URL (fetched into the cache)."""
-    return is_http_url(path) or is_vos_path(path) or is_object_store_url(path)
+    # Datasets ask for every item several times an epoch: memoized per string.
+    hit = _remote_memo.get(path)
+    if hit is None:
+        hit = is_http_url(path) or is_vos_path(path) or is_object_store_url(path)
+        if len(_remote_memo) > 65536:
+            _remote_memo.clear()
+        _remote_memo[path] = hit
+    return hit
+
+
+_remote_memo: dict[str, bool] = {}
 
 
 def remote_cache_dir() -> Path:
@@ -241,7 +251,7 @@ def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path]:
     """
     # An explicit cache_dir makes the answer independent of the environment.
     memo_key: tuple[object, ...] = (
-        (url, cache_dir)
+        (url, os.fspath(cache_dir))
         if cache_dir is not None
         else (url, None, env_snapshot(_CACHE_ENV), str(_store._CANFAR_ARC))
     )
