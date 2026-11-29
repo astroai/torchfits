@@ -575,7 +575,9 @@ A read decodes only the row tiles its `row_slice` / `rows` /
 `start_row`–`num_rows` window touches and the columns it projects (plus its
 `where=` columns), natively and on all cores, into an uncompressed temporary
 copy (a sparse file under the system temp directory, `TMPDIR`); later reads
-that need no more than a copy holds reuse it, so a scan decodes once. Copies
+that need no more than a copy holds reuse it, so a scan decodes once. A row
+window costs the whole tiles it touches: write with a smaller `tile_rows`
+when random row access matters more than the last few percent of ratio. Copies
 are dropped least recently used first and removed at exit. Mutations
 (`append_rows`, `insert_column`, ...) refuse a compressed table with
 `ValueError`: expand it with `torchfits decompress` first. Corrupt tiles
