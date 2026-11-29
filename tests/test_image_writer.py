@@ -146,6 +146,27 @@ def test_unwritten_pixels_read_as_zero_and_lower_rank_block(tmp_path):
     assert torch.equal(back, want)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "fill"),
+    [
+        (torch.int16, 0),
+        (torch.float32, 0),
+        (torch.int8, -128),
+        (torch.uint16, 2**15),
+        (torch.uint32, 2**31),
+    ],
+)
+def test_unwritten_pixels_hold_stored_zero(tmp_path, dtype, fill):
+    # Documented: a never-written pixel is stored 0, which int8 / unsigned
+    # images read as their BZERO offset.
+    out = tmp_path / "gap.fits"
+    with torchfits.image.writer(out, (2, 3), dtype) as w:
+        w.write(torch.ones(1, 3, dtype=dtype))
+    back = torchfits.read(str(out))
+    assert back[1].tolist() == [fill] * 3
+    assert back[0].tolist() == [1] * 3
+
+
 def test_block_casts(tmp_path):
     out = tmp_path / "cast.fits"
     with torchfits.image.writer(out, (2, 4), torch.float32) as w:

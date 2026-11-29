@@ -10,8 +10,9 @@ Uncompressed images are written as a primary HDU: the header is laid down by
 the same native writer ``torchfits.write`` uses (so cards, unsigned/int8
 ``BZERO`` conventions and checksum placeholders are identical), the data unit
 is pre-sized as a sparse file, and each section's big-endian bytes go to their
-place with ``pwrite`` -- in any order, any box. Pixels never written read as
-zero.
+place with ``pwrite`` -- in any order, any box. Pixels never written hold the
+stored value 0: zero in signed-integer and float images, the storage offset
+(-128, 2**15, 2**31, 2**63) in int8 / unsigned ones.
 
 Tile-compressed images (``compress=``) are written as an empty primary plus
 one compressed image extension, exactly as ``write(compress=...)`` lays them

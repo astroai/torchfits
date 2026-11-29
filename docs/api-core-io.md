@@ -890,7 +890,9 @@ with torchfits.image.writer(
   (unsigned and `int8` conventions included): the data unit is pre-sized as a
   sparse file and each section's big-endian bytes are written in place, so
   sections may come in any order and may overwrite each other. Pixels never
-  written read as zero.
+  written hold the stored value 0: they read as zero in signed-integer and
+  float images, but as the storage offset in `int8` / unsigned images
+  (`-128`, `32768`, `2**31`, `2**63`) -- write every pixel of those.
 - **Tile-compressed images** (`compress=`) are written as `write(compress=)`
   lays them out (an empty primary plus one compressed image extension).
   Sections must be bands of whole tile rows along the first axis
