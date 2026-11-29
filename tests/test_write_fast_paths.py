@@ -319,3 +319,27 @@ def test_stream_batches_and_appends_round_trip(tmp_path):
     # table.write stores the payload as given; append_rows takes physical values.
     assert back["x"].tolist() == [3.0, 3.5, 4.0, 4.5, 5.5, 7.0]
     assert back["k"].tolist() == [0, 1, 2, 3, 9, 8]
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.uint32])
+def test_unsigned_column_storage_has_no_widened_temporary(dtype):
+    """PF-12: uint16/uint32 columns become signed storage by a sign-bit flip
+    into one output buffer (the old path built an int32/int64 copy first)."""
+    import tracemalloc
+
+    from torchfits._io_engine._write_helpers import (
+        _unsigned_table_storage_for_fits_write,
+    )
+
+    info = np.iinfo(dtype)
+    values = np.linspace(0, info.max, 1_000_000).astype(dtype)
+    values[-1] = info.max
+    tracemalloc.start()
+    try:
+        raw, _, tzero = _unsigned_table_storage_for_fits_write(values)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1.5 * values.nbytes
+    assert raw.dtype == np.dtype(f"i{values.itemsize}")
+    assert np.array_equal(raw.astype(np.int64) + int(tzero), values.astype(np.int64))

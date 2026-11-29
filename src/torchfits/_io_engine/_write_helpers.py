@@ -562,9 +562,9 @@ def _unsigned_image_storage_for_fits_write(
         # Subtracting 2**63 modulo 2**64 is flipping the sign bit.
         raw: Tensor = tensor.view(torch.int64) ^ torch.iinfo(torch.int64).min
     elif tensor.dtype == torch.uint16:
-        raw = (tensor.to(torch.int32) - 32768).to(torch.int16)
+        raw = tensor.view(torch.int16) ^ -32768
     else:
-        raw = (tensor.to(torch.int64) - 2147483648).to(torch.int32)
+        raw = tensor.view(torch.int32) ^ -2147483648
     return raw, dict(cards)
 
 
@@ -1154,11 +1154,13 @@ def _unsigned_table_storage_for_fits_write(value: Any) -> tuple[Any, str, float]
         if value.dtype == torch.int8:
             raw = value.detach().contiguous().view(torch.uint8) ^ 0x80
             return raw, "B", -128.0
+        # value - 2**(bits-1) in signed storage is a sign-bit flip: one
+        # output buffer, no widened temporaries (PF-12).
         if value.dtype == torch.uint16:
-            raw = (value.detach().to(torch.int32) - 32768).to(torch.int16)
+            raw = value.detach().contiguous().view(torch.int16) ^ -32768
             return raw, "I", 32768.0
         if value.dtype == torch.uint32:
-            raw = (value.detach().to(torch.int64) - 2147483648).to(torch.int32)
+            raw = value.detach().contiguous().view(torch.int32) ^ -2147483648
             return raw, "J", 2147483648.0
         if value.dtype == torch.uint64:
             raw = (
@@ -1173,11 +1175,11 @@ def _unsigned_table_storage_for_fits_write(value: Any) -> tuple[Any, str, float]
             raw_u8 = np.ascontiguousarray(value).view(np.uint8) ^ np.uint8(0x80)
             return np.ascontiguousarray(raw_u8), "B", -128.0
         if value.dtype == np.uint16:
-            raw = (value.astype(np.int32, copy=False) - 32768).astype(np.int16)  # type: ignore[assignment]
-            return np.ascontiguousarray(raw), "I", 32768.0
+            raw_i2 = np.ascontiguousarray(value).view(np.int16) ^ np.int16(-32768)
+            return raw_i2, "I", 32768.0
         if value.dtype == np.uint32:
-            raw = (value.astype(np.int64, copy=False) - 2147483648).astype(np.int32)  # type: ignore[assignment]
-            return np.ascontiguousarray(raw), "J", 2147483648.0
+            raw_i4 = np.ascontiguousarray(value).view(np.int32) ^ np.int32(-2147483648)
+            return raw_i4, "J", 2147483648.0
         if value.dtype == np.uint64:
             raw_np = np.ascontiguousarray(value).view(np.int64) ^ np.iinfo(np.int64).min
             return np.ascontiguousarray(raw_np), "K", 9223372036854775808.0
