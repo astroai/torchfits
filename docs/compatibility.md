@@ -134,6 +134,9 @@ except for a `where=` predicate that compares a string column.
   every value by 128), as it already did not for unsigned images. `BLANK` in
   `header=` is dropped from a float image, with a `UserWarning` (FITS allows
   it only on integer images; fitsverify rejected the file).
+- `compress="PLIO_1"` on a floating-point image raises `ValueError` (still a
+  `RuntimeError`, so `except RuntimeError` keeps catching it) before anything
+  is written; `write()` no longer wraps it in "Failed to write FITS file".
 
 **Remote files**
 

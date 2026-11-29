@@ -10,7 +10,7 @@ import tempfile
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .._errors import HDUNotFoundError
+from .._errors import HDUNotFoundError, _CodecRefusedError
 from .._native_arrays import (
     LazyModule,
     dtype_name,
@@ -369,6 +369,15 @@ def _reject_64bit_integer_tile_compression(data: Any, algorithm: str, idx: int) 
         )
 
 
+def _reject_plio_float(idx: int) -> None:
+    """PLIO_1 stores integers only; refuse a float image like the other
+    codec/dtype refusals (``ValueError``, still a ``RuntimeError``)."""
+    raise _CodecRefusedError(
+        "PLIO_1 compression algorithm does not support floating-point image "
+        f"data (HDU {idx}); use RICE_1, GZIP_1 or another compress= codec"
+    )
+
+
 def _reject_small_default_hcompress_tile(data: Any, algorithm: str, idx: int) -> None:
     """HCOMPRESS_1 codes 2-D tiles of at least 4x4 pixels. The default tile
     (whole rows, 16 at a time) of an image narrower or shorter than that made
@@ -456,9 +465,7 @@ def _write_hdus_with_optional_compression(
         if algorithm and algorithm.upper() in {"P", "PLIO", "PLIO_1"}:
             d: Any = hdu_dict.get("data")
             if hasattr(d, "dtype") and is_floating(d):
-                raise RuntimeError(
-                    "PLIO_1 compression algorithm does not support floating-point image data"
-                )
+                _reject_plio_float(idx)
             scale = replay_header if replay_header is not None else {}
             if (
                 hasattr(d, "dtype")

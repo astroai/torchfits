@@ -214,14 +214,9 @@ def test_compressed_images_decode_consistently(tmp_path, seed):
     try:
         torchfits.write(path, data, compress=codec, overwrite=True, **kw)
     except (ValueError, TypeError):
-        return  # a documented refusal of this codec/dtype/parameter mix
-    except RuntimeError as exc:
-        # PLIO_1 refuses float images with a RuntimeError (pinned by
-        # tests/test_cli_release_blockers.py); anything else is a failure.
-        if codec == "PLIO_1" and np.dtype(dt).kind == "f":
-            assert "does not support floating-point" in str(exc)
-            return
-        raise
+        # A documented refusal of this codec/dtype/parameter mix (PLIO_1 on
+        # a float image included: a ValueError since 1.4.0).
+        return
     what = f"{dt}{shape} {codec} {kw}"
     try:
         got = _np(torchfits.read(str(path), hdu=1))

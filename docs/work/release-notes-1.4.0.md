@@ -493,6 +493,10 @@ The full list, with what to change, is in
   raises `TypeError` (was `RuntimeError`). `table.schema()` of an image HDU
   with pixels raises `HDUTypeError` instead of returning an empty schema.
   Messages changed wording; code that matched the old text needs updating.
+- `compress="PLIO_1"` on a floating-point image raises `ValueError` (still a
+  `RuntimeError`) before anything is written, like the other codec refusals,
+  from `write` and `image.writer`; `write` no longer wraps
+  it in "Failed to write FITS file".
 - `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged
   batch, naming the field and suggesting `pad=True`; it now collates
   `Payload` samples and payload dicts with `state` / `meta`.

@@ -43,12 +43,33 @@ def test_argument_type_errors_raise_type_error(tmp_path, data, kwargs):
 
 def test_other_failures_name_the_callers_path(tmp_path):
     path = str(tmp_path / "x.fits")
-    # PLIO_1 cannot hold floating-point pixels; the writer refuses them.
+    # A complex image has no FITS type; the failure names the caller's path.
     with pytest.raises(RuntimeError, match="Failed to write FITS file '" + path):
-        torchfits.write(path, torch.ones(2, 2), compress="PLIO_1")
+        torchfits.write(path, torch.ones(2, 2, dtype=torch.complex64))
     # 64-bit integer tile compression is refused as an argument error.
     with pytest.raises(ValueError, match="64-bit integer"):
         torchfits.write(path, torch.ones(2, 2, dtype=torch.int64), compress=True)
+
+
+def test_plio_float_refusal_is_a_value_error_like_other_codec_refusals(tmp_path):
+    # PLIO_1 on a float image raised a bare RuntimeError while the other
+    # codec/dtype refusals (64-bit integers, small HCOMPRESS tiles) raise
+    # ValueError. It is now a ValueError that is still a RuntimeError, so
+    # ``except RuntimeError`` written against earlier releases keeps working.
+    import numpy as np
+
+    path = tmp_path / "p.fits"
+    for data in (torch.ones(2, 2), np.ones((2, 2), np.float64)):
+        with pytest.raises(ValueError, match="PLIO_1.*floating-point") as info:
+            torchfits.write(path, data, compress="PLIO_1")
+        assert isinstance(info.value, RuntimeError)
+        assert isinstance(info.value, torchfits.TorchFitsError)
+    with pytest.raises(ValueError, match="PLIO_1.*floating-point") as info:
+        torchfits.image.writer(
+            tmp_path / "w.fits", (2, 2), torch.float32, compress="PLIO_1"
+        )
+    assert isinstance(info.value, RuntimeError)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_failed_column_write_stops_and_names_the_column(tmp_path):
