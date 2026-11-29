@@ -40,6 +40,18 @@ from ._mutation_coerce import (
 )
 
 
+def _resolve_mutable_table(
+    path: str, hdu: int | str
+) -> tuple[int, dict[str, Any], list[str], dict[str, str]]:
+    """:func:`_resolve_table_hdu_index_and_columns` for an in-place edit,
+    which a tile-compressed table (``ZTABLE``) refuses."""
+    from .ztable import reject_mutation
+
+    found = _resolve_table_hdu_index_and_columns(path, hdu)
+    reject_mutation(found[1], path, hdu, "table edit")
+    return found
+
+
 def _is_binary_table(header_map: dict[str, Any]) -> bool:
     return str(header_map.get("XTENSION", "")).strip().upper() != "TABLE"
 
@@ -63,9 +75,7 @@ def insert_column(
         raise ValueError("name must be a non-empty string")
     _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
-    target_hdu, header_map, columns, _tform_map = _resolve_table_hdu_index_and_columns(
-        path, hdu
-    )
+    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
     if name in columns:
         raise ColumnExistsError(f"Column '{name}' already exists")
 
@@ -153,9 +163,7 @@ def replace_column(
         raise ValueError("name must be a non-empty string")
     _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
-    target_hdu, header_map, columns, _tform_map = _resolve_table_hdu_index_and_columns(
-        path, hdu
-    )
+    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
     if name not in columns:
         raise UnknownColumnError(f"Column '{name}' not found")
 
@@ -273,9 +281,7 @@ def append_rows(
         raise ValueError("rows must be a non-empty dictionary")
     import torchfits._C as cpp
 
-    target_hdu, header_map, columns, tform_map = _resolve_table_hdu_index_and_columns(
-        path, hdu
-    )
+    target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
     normalized, expected_rows = _normalize_mutation_rows(
@@ -313,9 +319,7 @@ def insert_rows(
 
     import torchfits._C as cpp
 
-    target_hdu, header_map, columns, tform_map = _resolve_table_hdu_index_and_columns(
-        path, hdu
-    )
+    target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
     total_rows = _naxis2_row_count(header_map, path)
     if row > total_rows:
         raise ValueError(
@@ -368,9 +372,7 @@ def delete_rows(
 
     import torchfits._C as cpp
 
-    target_hdu, header_map, _columns, _tform_map = _resolve_table_hdu_index_and_columns(
-        path, hdu
-    )
+    target_hdu, header_map, _columns, _tform_map = _resolve_mutable_table(path, hdu)
     total_rows = _naxis2_row_count(header_map, path)
     if total_rows <= 0:
         return
@@ -404,9 +406,7 @@ def update_rows(
     if row_slice is None:
         raise ValueError("row_slice is required for update_rows")
 
-    target_hdu, header_map, columns, tform_map = _resolve_table_hdu_index_and_columns(
-        path, hdu
-    )
+    target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
     unknown = sorted({str(name) for name in rows} - set(columns))
     if unknown:
         raise UnknownColumnError(f"Unknown columns for table mutation: extra={unknown}")
@@ -552,9 +552,7 @@ def rename_columns(
     if len(set(normalized.values())) != len(normalized.values()):
         raise ValueError("rename_columns mapping has duplicate target names")
 
-    target_hdu, header_map, columns, _tform_map = _resolve_table_hdu_index_and_columns(
-        path, hdu
-    )
+    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
     existing = set(columns)
     missing = sorted(set(normalized) - existing)
     if missing:
@@ -589,8 +587,8 @@ def drop_columns(
     if len(set(normalized)) != len(normalized):
         raise ValueError("drop_columns received duplicate column names")
 
-    target_hdu, header_map, existing_columns, _tform_map = (
-        _resolve_table_hdu_index_and_columns(path, hdu)
+    target_hdu, header_map, existing_columns, _tform_map = _resolve_mutable_table(
+        path, hdu
     )
     missing = sorted(set(normalized) - set(existing_columns))
     if missing:

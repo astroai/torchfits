@@ -134,13 +134,21 @@ class HDUList:
             from torchfits.header_parser import fast_parse_header_cards
 
             num_hdus = int(core.read_num_hdus(path))
+            from torchfits._table.ztable import uncompressed_header_text
+
             hdu_infos = [
                 _HDUInfo(
                     index=i,
                     type=hdu_type,
                     # Parse the header string so keyword values keep their FITS
                     # types (NAXIS is an int, not "2"), matching read_header.
-                    header=fast_parse_header_cards(header_text),
+                    # A tile-compressed table (ZTABLE) is described by the
+                    # header of the table it stores, as funpack restores it.
+                    header=fast_parse_header_cards(
+                        uncompressed_header_text(header_text)
+                        if hdu_type == "BINARY_TABLE" and "ZTABLE  =" in header_text
+                        else header_text
+                    ),
                 )
                 for i, (hdu_type, header_text) in enumerate(
                     core.read_hdu_listing(path, num_hdus)

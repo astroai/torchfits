@@ -251,3 +251,13 @@ def read_fits_table_rows_mmap_from_reader_raw(reader: CapsuleType, column_names:
 def read_fits_table_filtered(filename: str, hdu_num: int, column_names: Sequence[str], filters: list[Any], start_row: int = 1, num_rows: int = -1) -> dict[str, torch.Tensor]: ...
 
 def read_fits_table_filtered_raw(filename: str, hdu_num: int, column_names: Sequence[str], filters: list[Any], start_row: int = 1, num_rows: int = -1) -> dict[str, Any]: ...
+
+def ztable_decode(src_path: str, hdu: int, out_path: str, out_data_offset: int, out_heap_offset: int, out_heap_size: int, columns: Sequence[int], tiles: Sequence[int]) -> None:
+    """
+    Expand row tiles of a tile-compressed table HDU (0-based) into the data unit of out_path.
+    """
+
+def ztable_encode(src_path: str, hdu: int, out_path: str, out_data_offset: int, codecs: Sequence[str], tile_rows: int) -> dict[str, Any]:
+    """
+    Tile-compress binary table HDU `hdu` (0-based) of src_path into out_path at out_data_offset.
+    """

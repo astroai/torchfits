@@ -278,6 +278,21 @@ def _read_unified(
         hdu = autodetect_hdu(path)
 
     hdu_type_hint = get_cached_hdu_type(path, hdu) if isinstance(hdu, int) else None
+    if (
+        not force_image
+        and isinstance(hdu, (int, str))
+        and hdu_type_hint in (None, "BINARY_TABLE")
+    ):
+        # A tile-compressed table (ZTABLE) reads from a decoded copy holding
+        # the requested rows and columns (torchfits._table.ztable).
+        from .._table import ztable
+
+        local, hdu = ztable.localize(
+            path, hdu, columns=columns, start_row=start_row, num_rows=num_rows
+        )
+        if local is not path:
+            path = local
+            hdu_type_hint = get_cached_hdu_type(path, hdu)
     # An explicit mode='image' wins over a cached table type.
     is_cached_table_hdu = force_table or (
         not force_image and hdu_type_hint in {"ASCII_TABLE", "BINARY_TABLE"}

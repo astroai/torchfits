@@ -29,6 +29,8 @@ def write(
     table_type: str = "binary",
     quantize: Any = None,
     checksum: bool = False,
+    compress: Any = False,
+    tile_rows: int | None = None,
 ) -> None:
     """Write a columnar dict, table/dataframe, or stream of batches as a FITS table.
 
@@ -44,12 +46,41 @@ def write(
     a ``QuantizeError`` is raised rather than silently writing unpacked.
     ``quantize`` is not supported for streams. ``checksum=True`` stamps
     DATASUM/CHECKSUM on every HDU of the new file.
+
+    ``compress=`` writes a tile-compressed table (``ZTABLE``, FITS 4.0
+    section 10.3, what ``fpack -table`` writes): ``True`` picks fpack's codec
+    per column, a codec name (``"GZIP_1"``, ``"GZIP_2"``, ``"RICE_1"``)
+    applies to every column that supports it, and a ``{column: codec}`` dict
+    sets columns one by one (the others keep the default). ``tile_rows`` is
+    the rows per tile (default: about 10 MB of rows, as fpack).
     """
     from .._io_engine._write_helpers import _normalize_table_input
     from .._io_engine.paths import guard_write_path
     from .write_stream import is_batch_stream, write_batches
 
     guard_write_path(path)
+    if compress is not None and compress is not False:
+        _check_table_compression(compress, tile_rows, table_type)
+        _write_compressed(
+            path,
+            overwrite,
+            compress,
+            tile_rows,
+            lambda plain: write(
+                plain,
+                data,
+                schema=schema,
+                header=header,
+                overwrite=True,
+                extname=extname,
+                table_type=table_type,
+                quantize=quantize,
+                checksum=checksum,
+            ),
+        )
+        return
+    if tile_rows is not None:
+        raise ValueError("tile_rows= applies only with compress=")
     if is_batch_stream(data):
         if quantize is not None:
             raise ValueError(
@@ -169,6 +200,8 @@ def writer(
     extname: str | None = None,
     table_type: str = "binary",
     checksum: bool = False,
+    compress: Any = False,
+    tile_rows: int | None = None,
 ) -> Any:
     """Open an incremental FITS table writer (the write-side ``reader()``).
 
@@ -177,9 +210,26 @@ def writer(
     manager. The table is built in a temp file next to ``path`` and published
     atomically on a clean close; an exception or ``abort()`` leaves ``path``
     untouched. The first batch with rows (or ``schema=``) fixes the layout.
+    ``compress=`` / ``tile_rows=`` tile-compress the table on close, as in
+    :func:`write`.
     """
     from .write_stream import TableWriter
 
+    if compress is not None and compress is not False:
+        _check_table_compression(compress, tile_rows, table_type)
+        return _CompressingTableWriter(
+            path,
+            overwrite=overwrite,
+            compress=compress,
+            tile_rows=tile_rows,
+            schema=schema,
+            header=header,
+            extname=extname,
+            checksum=checksum,
+            table_type=table_type,
+        )
+    if tile_rows is not None:
+        raise ValueError("tile_rows= applies only with compress=")
     return TableWriter(
         path,
         schema=schema,
@@ -189,6 +239,156 @@ def writer(
         checksum=checksum,
         table_type=table_type,
     )
+
+
+def _check_table_compression(compress: Any, tile_rows: Any, table_type: str) -> None:
+    from .ztable import CODECS
+
+    if str(table_type).lower().strip() == "ascii":
+        raise ValueError(
+            "compress= applies to binary tables only (table_type='binary')"
+        )
+    if isinstance(compress, str) and compress.strip().upper() not in (
+        *CODECS,
+        "GZIP",
+        "AUTO",
+    ):
+        raise ValueError(
+            f"unsupported table compression {compress!r}; choose from "
+            f"{', '.join(CODECS)} (or True for fpack's per-column defaults)"
+        )
+    if not isinstance(compress, (bool, str, dict)):
+        raise TypeError(
+            "compress= must be True, a codec name or a {column: codec} dict, "
+            f"got {type(compress).__name__}"
+        )
+    if tile_rows is not None and (
+        isinstance(tile_rows, bool) or not isinstance(tile_rows, int) or tile_rows < 1
+    ):
+        raise ValueError(f"tile_rows must be a positive integer, got {tile_rows!r}")
+
+
+def _plain_temp_path(path: str) -> str:
+    """An unused temp file name next to ``path`` (the uncompressed stage)."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, plain = tempfile.mkstemp(
+        prefix=".torchfits-plain-", suffix=".fits", dir=directory
+    )
+    os.close(fd)
+    os.unlink(plain)
+    return plain
+
+
+def _publish_compressed(
+    plain: str, path: str, overwrite: bool, compress: Any, tile_rows: Any
+) -> None:
+    from .._io_engine._file_ops import _invalidate_written_target, atomic_write_target
+    from . import ztable
+
+    with atomic_write_target(path, overwrite) as out:
+        ztable.compress_file(plain, out, compress=compress, tile_rows=tile_rows)
+    _invalidate_path_caches(out)
+    _invalidate_written_target(path)
+
+
+def _write_compressed(
+    path: str, overwrite: bool, compress: Any, tile_rows: Any, write_plain: Any
+) -> None:
+    """Write the table uncompressed to a temp file, then tile-compress it."""
+    path = os.fspath(path)
+    if not overwrite and os.path.exists(path):
+        raise FileExistsError(
+            f"File '{path}' already exists. Use overwrite=True to overwrite."
+        )
+    plain = _plain_temp_path(path)
+    try:
+        write_plain(plain)
+        _publish_compressed(plain, path, overwrite, compress, tile_rows)
+    finally:
+        _invalidate_path_caches(plain)
+        try:
+            os.unlink(plain)
+        except OSError:
+            pass
+
+
+class _CompressingTableWriter:
+    """A :class:`TableWriter` whose table is tile-compressed on ``close()``."""
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        overwrite: bool,
+        compress: Any,
+        tile_rows: Any,
+        **kwargs: Any,
+    ) -> None:
+        from .write_stream import TableWriter
+
+        path = os.fspath(path)
+        if not overwrite and os.path.exists(path):
+            raise FileExistsError(
+                f"File '{path}' already exists. Use overwrite=True to overwrite."
+            )
+        self._path = path
+        self._overwrite = overwrite
+        self._compress = compress
+        self._tile_rows = tile_rows
+        self._plain = _plain_temp_path(path)
+        self._inner = TableWriter(self._plain, overwrite=True, **kwargs)
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    @property
+    def num_rows(self) -> int:
+        return int(self._inner.num_rows)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner.closed)
+
+    def write(self, batch: Any) -> None:
+        self._inner.write(batch)
+
+    def close(self) -> None:
+        if self._inner.closed:
+            return
+        try:
+            self._inner.close()
+            _publish_compressed(
+                self._plain,
+                self._path,
+                self._overwrite,
+                self._compress,
+                self._tile_rows,
+            )
+        finally:
+            self._cleanup()
+
+    def abort(self) -> None:
+        try:
+            self._inner.abort()
+        finally:
+            self._cleanup()
+
+    def _cleanup(self) -> None:
+        _invalidate_path_caches(self._plain)
+        try:
+            os.unlink(self._plain)
+        except OSError:
+            pass
+
+    def __enter__(self) -> "_CompressingTableWriter":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self.abort()
+        else:
+            self.close()
 
 
 def _header_cards_to_mapping(header_cards: Any) -> dict[str, Any]:
