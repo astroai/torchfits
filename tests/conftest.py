@@ -23,10 +23,29 @@ from torchfits.cache import CACHE_ENV_SENTINELS  # noqa: E402
 # into its expected profile by setenv'ing the relevant sentinel. Tests that explicitly
 # opt in (e.g. monkeypatch.setenv SLURM_JOB_ID for hpc tests, AWS_EXECUTION_ENV for cloud
 # tests) still work because monkeypatch.setenv runs AFTER the fixture's delenv pass.
+# Cache-tier and fetch-policy knobs: a developer shell (or a Slurm job, or a
+# CANFAR session) must not change where tests' downloads land or whether they
+# may fetch at all. Tests that exercise them opt in with monkeypatch.
+_CACHE_POLICY_ENV = (
+    "SLURM_TMPDIR",
+    "TORCHFITS_LOCAL_CACHE",
+    "TORCHFITS_OFFLINE",
+    "TORCHFITS_CACHE_MAX_BYTES",
+    "TORCHFITS_CACHE_VERIFY",
+    "TORCHFITS_FETCH_RETRIES",
+)
+
+
 @pytest.fixture(autouse=True)
-def _clear_env_profile(monkeypatch):
-    for var in CACHE_ENV_SENTINELS:
+def _clear_env_profile(monkeypatch, tmp_path_factory):
+    for var in CACHE_ENV_SENTINELS + _CACHE_POLICY_ENV:
         monkeypatch.delenv(var, raising=False)
+    from torchfits import _cache_store
+
+    # No CANFAR /scratch auto-detection on hosts that happen to have /arc.
+    monkeypatch.setattr(
+        _cache_store, "_CANFAR_ARC", tmp_path_factory.getbasetemp() / "no-arc"
+    )
     yield
 
 

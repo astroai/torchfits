@@ -1,50 +1,68 @@
-"""HTTP(S) / vos download cache for Dataset / make_loader prefetch.
+"""Remote download cache for Dataset / make_loader prefetch.
 
-Local paths pass through. Remote URLs are fetched into
-``{TORCHFITS_CACHE_DIR}/remote/`` (or ``TORCHFITS_REMOTE_CACHE``) so DataLoader
-workers read from disk. Optional background prefetch overlaps the next GET
-with the current train step.
+Local paths pass through. Remote URLs -- HTTP(S), VOSpace (``vos:`` /
+``vault:``) and object stores (``s3://``, ``gs://``, ``az://``, with
+``torchfits[cloud]``) -- are fetched into the torchfits disk cache so
+DataLoader workers read from disk. Optional background prefetch overlaps the
+next transfer with the current train step.
 
-vos / vault short forms materialize via the optional ``vos`` client.
+The byte sources live in ``torchfits._sources`` and the cache layout, locks,
+validation, tiers and budget in ``torchfits._cache_store``; this module keeps
+the per-process prefetch bookkeeping and the dataset-facing entry points.
 """
 
 from __future__ import annotations
 
-import bz2
-import gzip
-import hashlib
-import importlib
-import json
 import logging
-import threading
 import os
 import tempfile
-import urllib.error
+import threading
 import warnings
-import zipfile
-import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
 
-try:
-    import fcntl as _fcntl
-except ImportError:  # e.g. Windows: isolation comes from unique temp names
-    _fcntl = None  # type: ignore[assignment]
+from torchfits import _cache_store as _store
 
-from torchfits.http_util import (
-    HttpBlockedError,
-    _parse_http_content_range,
-    http_open,
-    http_timeout,
+# Re-exported for callers and tests of the pre-store layout.
+from torchfits._cache_store import (  # noqa: F401
+    FITS_PAYLOAD_MAGIC as _FITS_PAYLOAD_MAGIC,
+    entry_is_complete as _cached_copy_is_complete,
+    looks_like_fits_payload as _looks_like_fits_payload,
+    verify_fits_payload as _verify_fits_payload,
 )
+from torchfits._sources import (
+    HttpSource,
+    VosSource,
+    canonical_cache_key,
+    is_object_store_url,
+    open_source,
+    redact_uri,
+)
+from torchfits._sources.http import (  # noqa: F401
+    _read_resume_validators as _read_resume_validators,
+)
+from torchfits.cache import remote_cache_root
 from torchfits.vos_uri import is_vos_path as is_vos_path
 from torchfits.vos_uri import normalize_vos_uri as normalize_vos_uri
 
-from torchfits.cache import remote_cache_root
-from torchfits._fits_structure import FitsStructureError as _FitsStructureError
-from torchfits._fits_structure import walk_fits_hdus as _walk_fits_hdus
-
+__all__ = [
+    "PrefetchCancelled",
+    "PrefetchScope",
+    "cache_path_for_url",
+    "cleanup_downloaded_file",
+    "ephemeral_scratch_dir",
+    "is_http_url",
+    "is_remote_url",
+    "is_vos_path",
+    "normalize_vos_uri",
+    "prefetch_urls",
+    "remote_cache_dir",
+    "resolve_local_path",
+    "retire_prefetches",
+]
+# ``None`` where the platform has no flock (Windows).
+_fcntl = getattr(_store, "_fcntl")
 _REMOTE_PREFIXES = ("http://", "https://")
 # Prefetch/download bookkeeping is keyed by (cache key, destination path):
 # the same URL staged into two cache directories is two independent
@@ -55,6 +73,13 @@ _prefetch_threads: dict[_StateKey, threading.Thread] = {}
 _prefetch_errors: dict[_StateKey, BaseException] = {}
 _prefetch_scopes: dict[_StateKey, "PrefetchScope"] = {}
 _download_locks: dict[_StateKey, threading.Lock] = {}
+#: Remote files a dataset prefetches ahead of the one it is reading (map-style
+#: and streaming image/spectrum datasets; staged cutouts keep 2, since they
+#: hold the staged copies on scratch).
+PREFETCH_AHEAD = 16
+#: Background transfers running at once per process (the rest queue).
+PREFETCH_CONCURRENCY = 32
+_prefetch_slots = threading.BoundedSemaphore(PREFETCH_CONCURRENCY)
 _log = logging.getLogger(__name__)
 
 
@@ -110,7 +135,8 @@ def is_http_url(path: str) -> bool:
 
 
 def is_remote_url(path: str) -> bool:
-    return is_http_url(path) or is_vos_path(path)
+    """HTTP(S), VOSpace or object-store URL (fetched into the cache)."""
+    return is_http_url(path) or is_vos_path(path) or is_object_store_url(path)
 
 
 def remote_cache_dir() -> Path:
@@ -142,358 +168,133 @@ def cleanup_downloaded_file(path: str | Path) -> bool:
     return False
 
 
+def _cache_key(url: str) -> str:
+    """Canonical, secret-free cache identity of a remote *url*.
+
+    vos short and long forms share one entry; signed-URL signatures and URL
+    credentials are not part of the identity (a re-signed URL hits).
+    """
+    if is_vos_path(url):
+        return normalize_vos_uri(url)
+    if is_object_store_url(url):
+        return open_source(url).cache_key
+    return canonical_cache_key(url)
+
+
+def _default_cache_dir() -> Path:
+    """Where default (no ``cache_dir``) resolves land: the fastest tier."""
+    return _store.tiers()[0].root
+
+
 def cache_path_for_url(url: str, *, cache_dir: Path | None = None) -> Path:
-    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
-    suffix = Path(url.split("?", 1)[0]).suffix or ".fits"
-    if len(suffix) > 16:
-        suffix = ".fits"
-    return (cache_dir or remote_cache_dir()) / f"{digest}{suffix}"
+    return _placement(url, cache_dir)[1]
+
+
+_CACHE_ENV = (
+    "TORCHFITS_REMOTE_CACHE",
+    "TORCHFITS_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "TORCHFITS_LOCAL_CACHE",
+    "SLURM_TMPDIR",
+    "TMPDIR",
+    "HOME",
+)
+_placements: dict[tuple[object, ...], tuple[str, Path]] = {}
+
+
+def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path]:
+    """``(cache key, entry path)`` of *url*, memoized per cache configuration.
+
+    Datasets resolve every item (and its look-ahead window) through here on
+    every epoch; the URL parsing, hashing and tier probing behind the answer
+    only change with the URL, ``cache_dir`` and the cache environment.
+    """
+    memo_key = (
+        url,
+        cache_dir,
+        tuple(os.environ.get(name) for name in _CACHE_ENV),
+        str(_store._CANFAR_ARC),
+    )
+    hit = _placements.get(memo_key)
+    if hit is not None:
+        return hit
+    key = _cache_key(url)
+    out = (key, _store.entry_path(key, cache_dir or _default_cache_dir()))
+    if len(_placements) > 65536:
+        _placements.clear()
+    _placements[memo_key] = out
+    return out
 
 
 @contextmanager
 def _cross_process_download_lock(
     dest: Path, scope: PrefetchScope | None = None
 ) -> Iterator[None]:
-    """Serialize download-on-demand for *dest* across processes via ``flock``.
-
-    Only one writer at a time may touch a destination's ``.partial`` file;
-    every other process either finds the finished file after acquiring the
-    lock or joins the in-flight transfer. On platforms without ``fcntl``
-    (e.g. Windows) this is a no-op and writer isolation comes from unique
-    per-attempt temp names instead.
-    """
-    if _fcntl is None:
+    """Serialize download-on-demand for *dest* across processes via ``flock``."""
+    with _store.entry_lock(dest, lambda d: _make_dir(d, scope)):
         yield
-        return
-    _make_dir(dest.parent, scope)
-    lock_path = dest.parent / f".{dest.name}.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        _fcntl.flock(fd, _fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
 
 
 def _partial_path_for(dest: Path) -> Path:
-    """In-flight download file for *dest*.
-
-    Shared canonical name under the cross-process lock so later processes
-    can resume an interrupted transfer; unique per-attempt names where no
-    lock primitive exists.
-    """
-    if _fcntl is not None:
-        return dest.with_suffix(dest.suffix + ".partial")
-    token = f"{os.getpid()}.{threading.get_ident():x}"
-    return dest.with_suffix(dest.suffix + f".{token}.partial")
+    return _store.partial_path(dest)
 
 
-def _read_resume_validators(meta_path: Path) -> dict[str, str]:
-    try:
-        data = json.loads(meta_path.read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-# Leading bytes of a body CFITSIO can open: a FITS primary header, or a
-# whole-file compression wrapper it decompresses (gzip, bzip2, Unix compress,
-# pack, pkzip).
-_FITS_PAYLOAD_MAGIC = (
-    b"SIMPLE  =",
-    b"\x1f\x8b",
-    b"BZh",
-    b"\x1f\x9d",
-    b"\x1f\x1e",
-    b"PK\x03\x04",
-)
-
-
-def _looks_like_fits_payload(path: Path) -> bool:
-    try:
-        with open(path, "rb") as handle:
-            head = handle.read(9)
-    except OSError:
-        return False
-    return any(head.startswith(magic) for magic in _FITS_PAYLOAD_MAGIC)
-
-
-def _verify_fits_payload(path: Path, *, framed: bool) -> None:
-    """Raise :class:`_FitsStructureError` unless *path* is a complete payload.
-
-    A plain FITS body is always walked (a header-only scan with seeks). A
-    compressed body is decompressed and walked only when the transfer had
-    no length framing (*framed* false): a gzip/bzip2/pkzip stream that ends
-    early fails its end-of-stream / CRC check; Unix ``compress`` and
-    ``pack`` carry no such check and are refused as unverifiable.
-    """
-    with open(path, "rb") as handle:
-        head = handle.read(9)
-        if head.startswith(b"SIMPLE  ="):
-            handle.seek(0)
-            _walk_fits_hdus(handle, os.fstat(handle.fileno()).st_size)
-            return
-    if framed:
-        return
-    try:
-        if head.startswith(b"\x1f\x8b") or head.startswith(b"BZh"):
-            opener = gzip.open if head.startswith(b"\x1f\x8b") else bz2.open
-            with opener(path, "rb") as stream:
-                _walk_fits_hdus(stream, None)
-                while stream.read(1 << 20):
-                    pass
-            return
-        if head.startswith(b"PK\x03\x04"):
-            with zipfile.ZipFile(path) as archive:
-                members = archive.infolist()
-                if not members:
-                    raise _FitsStructureError("empty zip archive")
-                with archive.open(members[0]) as stream:
-                    _walk_fits_hdus(stream, None)
-                    while stream.read(1 << 20):
-                        pass
-            return
-    except (EOFError, OSError, zlib.error, zipfile.BadZipFile) as exc:
-        raise _FitsStructureError(
-            f"compressed stream is incomplete or corrupt ({exc})"
-        ) from exc
-    raise _FitsStructureError(
-        "compression format carries no integrity check, so a body without "
-        "Content-Length cannot be verified"
-    )
-
-
-# Cached files already checked by _cached_copy_is_complete, keyed by path
-# with the (size, mtime_ns) they had then, so the header walk runs once.
-_verified_cache_files: dict[str, tuple[int, int]] = {}
-
-
-def _cached_copy_is_complete(dest: Path) -> bool:
-    """Cheap re-check of an existing cache entry (plain FITS header walk).
-
-    Compressed entries are only checked for their magic: decompressing on
-    every resolve would cost a full read of the file.
-    """
-    try:
-        stat = dest.stat()
-    except OSError:
-        return False
-    stamp = (stat.st_size, stat.st_mtime_ns)
-    key = str(dest)
-    with _prefetch_lock:
-        if _verified_cache_files.get(key) == stamp:
-            return True
-    if not _looks_like_fits_payload(dest):
-        return False
-    try:
-        _verify_fits_payload(dest, framed=True)
-    except _FitsStructureError as exc:
-        _log.warning("cached copy %s is incomplete: %s", dest, exc)
-        return False
-    except OSError:
-        return False
-    with _prefetch_lock:
-        _verified_cache_files[key] = stamp
-    return True
+def _check_for(scope: PrefetchScope | None):  # type: ignore[no-untyped-def]
+    return None if scope is None else scope.check
 
 
 def _download_http(url: str, dest: Path, *, scope: PrefetchScope | None = None) -> Path:
+    """One HTTP(S) transfer into *dest* (no retry): download, validate, promote."""
     _make_dir(dest.parent, scope)
-    tmp = _partial_path_for(dest)
-    meta_path = Path(str(tmp) + ".meta")
-    validators = _read_resume_validators(meta_path) if meta_path.is_file() else {}
-
-    existing = tmp.stat().st_size if tmp.is_file() else 0
-    headers: dict[str, str] = {}
-    if existing > 0:
-        if not (validators.get("etag") or validators.get("last_modified")):
-            # A leftover partial without a validator cannot be checked
-            # against the current remote content: restart cleanly rather
-            # than risk gluing old bytes onto new ones.
-            tmp.unlink(missing_ok=True)
-            existing = 0
-        else:
-            headers["Range"] = f"bytes={existing}-"
-            headers["If-Range"] = validators.get("etag") or validators["last_modified"]
-    try:
-        with http_open(
-            url, headers=headers or None, timeout=http_timeout()
-        ) as response:
-            status = getattr(response, "status", None) or response.getcode()
-            content_range = _parse_http_content_range(
-                response.headers.get("Content-Range")
-            )
-            # Server ignored Range → restart from scratch.
-            append = (
-                status == 206
-                and existing > 0
-                and content_range is not None
-                and content_range[0] == existing
-            )
-            if status == 206 and content_range is None:
-                raise OSError(f"{url}: invalid or missing Content-Range")
-            if status == 206 and existing > 0 and not append:
-                raise OSError(
-                    f"{url}: resumed response starts at "
-                    f"{None if content_range is None else content_range[0]}, "
-                    f"expected {existing}"
-                )
-            if not append:
-                existing = 0
-            mode = "ab" if append else "wb"
-            content_length = response.headers.get("Content-Length")
-            try:
-                expected = int(content_length) if content_length else None
-            except ValueError:
-                # Malformed/duplicated length: same trust level as an absent
-                # one (connection-close framing, warned below).
-                expected = None
-            wrote = 0
-            if not append:
-                # Capture validators so a later interrupted attempt can resume
-                # safely (If-Range makes the server reject stale partials).
-                etag = response.headers.get("ETag")
-                last_modified = response.headers.get("Last-Modified")
-                if etag or last_modified:
-                    meta_path.write_text(
-                        json.dumps({"etag": etag, "last_modified": last_modified})
-                    )
-                else:
-                    meta_path.unlink(missing_ok=True)
-            with open(tmp, mode) as handle:
-                while True:
-                    if scope is not None:
-                        scope.check()
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    wrote += len(chunk)
-                handle.flush()
-                os.fsync(handle.fileno())
-            transfer_encoding = (
-                response.headers.get("Transfer-Encoding") or ""
-            ).lower()
-            # Connection-close framing (no usable Content-Length, not
-            # chunked): a clean EOF is indistinguishable from a connection
-            # dropped mid-body, so completeness is checked from the payload
-            # itself before promotion below.
-            framed = expected is not None or "chunked" in transfer_encoding
-            if expected is not None and wrote != expected:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise OSError(
-                    f"{url}: short download ({wrote} bytes, expected {expected})"
-                )
-            if not append and wrote == 0:
-                # A zero-byte body cannot be distinguished from a connection
-                # dropped before the first chunk; never promote it to the
-                # permanent cache (a cached empty file would be trusted
-                # forever). Mirrors the _download_vos empty-copy check.
-                tmp.unlink(missing_ok=True)
-                meta_path.unlink(missing_ok=True)
-                raise OSError(f"{url}: empty download")
-            if status == 206 and content_range is not None:
-                range_start, range_end, total = content_range
-                range_size = range_end - range_start + 1
-                final_size = existing + wrote
-                if (
-                    wrote != range_size
-                    or total is None
-                    or range_end + 1 != total
-                    or final_size != total
-                ):
-                    raise OSError(
-                        f"{url}: incomplete Range download "
-                        f"({final_size} bytes, total={total})"
-                    )
-        if not _looks_like_fits_payload(tmp):
-            # A 200 error page (CDN outage, login wall, quota notice) is not a
-            # FITS file; caching it would be trusted forever.
-            tmp.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-            raise OSError(
-                f"{url}: response is not a FITS file (no 'SIMPLE  =' header "
-                "or gzip/bzip2 signature); not cached"
-            )
-        try:
-            _verify_fits_payload(tmp, framed=framed)
-        except _FitsStructureError as exc:
-            # A truncated body promoted here would be trusted forever and
-            # fail every later read (CFITSIO status 108) without the server
-            # ever being asked again.
-            tmp.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-            raise OSError(
-                f"{url}: incomplete FITS download ({exc}); not cached"
-                + ("" if framed else " (server sent no usable Content-Length)")
-            ) from exc
-        if scope is not None:
-            scope.check()
-        tmp.replace(dest)
-        try:
-            meta_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return dest
-    except HttpBlockedError:
-        raise
-    except urllib.error.HTTPError as exc:
-        if exc.code == 416 and "Range" in headers:
-            # Resume offset at/behind EOF (interrupted after the last byte,
-            # or the remote changed size): the partial is dead. Drop it and
-            # fetch cleanly instead of retrying the same doomed Range.
-            tmp.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-            return _download_http(url, dest, scope=scope)
-        raise
-    finally:
-        if _fcntl is None:
-            # Token-named temporaries are unique per attempt and cannot be
-            # resumed: never leave them behind on failure (on success they
-            # were already promoted/removed, so this is a no-op).
-            tmp.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
+    return _store.fetch_once(
+        HttpSource(url),
+        dest,
+        check=_check_for(scope),
+        make_dir=lambda d: _make_dir(d, scope),
+    )
 
 
 def _download_vos(path: str, dest: Path, *, scope: PrefetchScope | None = None) -> Path:
-    try:
-        vos = importlib.import_module("vos")
-    except ImportError as exc:
-        raise ImportError(
-            "vos/vault paths require the optional 'vos' package (pip/pixi install vos)"
-        ) from exc
+    """One VOSpace copy into *dest* (no retry)."""
+    source = VosSource(path)
+    from torchfits._sources.vos import _vos_module
+
+    _vos_module()  # fail on a missing client before creating directories
     _make_dir(dest.parent, scope)
-    tmp = _partial_path_for(dest)
-    try:
-        if tmp.exists():
-            tmp.unlink()
-        uri = normalize_vos_uri(path)
-        client = vos.Client()
-        client.copy(uri, str(tmp))
-        if not tmp.is_file() or tmp.stat().st_size == 0:
-            raise OSError(f"{path}: vos copy produced empty file")
-        if scope is not None:
-            scope.check()
-        tmp.replace(dest)
-        return dest
-    finally:
-        if _fcntl is None:
-            # Token-named temporaries are unique per attempt and cannot be
-            # resumed: never leave them behind on failure.
-            tmp.unlink(missing_ok=True)
+    return _store.fetch_once(
+        source,
+        dest,
+        check=_check_for(scope),
+        make_dir=lambda d: _make_dir(d, scope),
+    )
 
 
 def _download(url: str, dest: Path, *, scope: PrefetchScope | None = None) -> Path:
-    if is_vos_path(url):
-        return _download_vos(url, dest, scope=scope)
-    return _download_http(url, dest, scope=scope)
+    """Fill *dest* with *url*: retries, tiers, budget (caller holds the lock)."""
+    source = open_source(url)
+
+    # One attempt per transport, through the module-level functions (so a
+    # caller can substitute the transfer); retries and tiers wrap them.
+    def attempt(target: Path) -> Path:
+        if isinstance(source, HttpSource):
+            return _download_http(url, target, scope=scope)
+        if isinstance(source, VosSource):
+            return _download_vos(url, target, scope=scope)
+        _make_dir(target.parent, scope)
+        return _store.fetch_once(
+            source,
+            target,
+            check=_check_for(scope),
+            make_dir=lambda d: _make_dir(d, scope),
+        )
+
+    return _store.fill(
+        source,
+        dest,
+        check=_check_for(scope),
+        make_dir=lambda d: _make_dir(d, scope),
+        attempt_fn=attempt,
+    )
 
 
 def _download_once(
@@ -533,25 +334,31 @@ def resolve_local_path(
     cache_dir: Path | None = None,
     download: bool = True,
 ) -> str:
-    """Return a local filesystem path for *path* (download HTTP(S)/vos if needed)."""
+    """Return a local filesystem path for *path* (fetch remote URLs if needed).
+
+    With ``TORCHFITS_OFFLINE=1`` a cached copy is served and a miss raises
+    :class:`torchfits.cache.OfflineError` instead of fetching.
+    """
     if not is_remote_url(path):
         return path
-    # Cache key: normalized vos URI so short and long forms share one file.
-    cache_key = normalize_vos_uri(path) if is_vos_path(path) else path
-    dest = cache_path_for_url(cache_key, cache_dir=cache_dir)
+    # Cache key: normalized vos URI so short and long forms share one file;
+    # signed-URL signatures are not part of it.
+    cache_key, dest = _placement(path, cache_dir)
     key = _state_key(cache_key, dest)
     if dest.is_file():
-        if is_http_url(path) and not _cached_copy_is_complete(dest):
+        if not _store.entry_is_complete_for(open_source(path), dest):
             # Poisoned by an earlier release that cached any 200 body, or a
             # truncated connection-close body: drop it and fetch again
             # instead of failing on it forever.
             _log.warning(
                 "discarding non-FITS or incomplete cached copy of %s at %s",
-                path,
+                redact_uri(path),
                 dest,
             )
             dest.unlink(missing_ok=True)
         else:
+            _store.touch(dest)
+            _store.count("remote_hits")
             _cleanup_state(key)
             return str(dest)
     # Prefetch threads are keyed by (cache_key, dest) so vos:/vault: aliases
@@ -586,13 +393,14 @@ def prefetch_urls(
     With *scope*, the transfers can later be cancelled together by
     :func:`retire_prefetches` (their results and errors are then dropped).
     """
+    if _store.offline():
+        return  # serve-from-cache only: misses surface at resolve time
     for url in urls:
         if not is_remote_url(url):
             continue
         if scope is not None and scope.cancelled:
             return
-        cache_key = normalize_vos_uri(url) if is_vos_path(url) else url
-        dest = cache_path_for_url(cache_key, cache_dir=cache_dir)
+        cache_key, dest = _placement(url, cache_dir)
         if dest.is_file():
             continue
         key = _state_key(cache_key, dest)
@@ -609,7 +417,8 @@ def prefetch_urls(
             ) -> None:
                 me = threading.current_thread()
                 try:
-                    _download_once(ck, u, d, scope=scope)
+                    with _prefetch_slots:
+                        _download_once(ck, u, d, scope=scope)
                     with _prefetch_lock:
                         if _prefetch_threads.get(k) is me:
                             _prefetch_errors.pop(k, None)
@@ -618,16 +427,18 @@ def prefetch_urls(
                         # Retired by its owner: nobody will consume this
                         # transfer, and its error (often the removed
                         # staging directory) must not poison the next one.
-                        _log.debug("retired prefetch for %s ended: %s", u, exc)
+                        _log.debug(
+                            "retired prefetch for %s ended: %s", redact_uri(u), exc
+                        )
                         return
                     # NOTE: best-effort prefetch; resolve_local_path re-raises
                     # the stored error instead of retrying opaquely.
                     with _prefetch_lock:
                         if _prefetch_threads.get(k) is me:
                             _prefetch_errors[k] = exc
-                    _log.error("prefetch failed for %s: %s", u, exc)
+                    _log.error("prefetch failed for %s: %s", redact_uri(u), exc)
                     warnings.warn(
-                        f"prefetch failed for {u}: {exc}",
+                        f"prefetch failed for {redact_uri(u)}: {exc}",
                         RuntimeWarning,
                         stacklevel=2,
                     )

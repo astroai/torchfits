@@ -18,6 +18,8 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict
 
+from ._sources.base import CacheFullError, IntegrityError, OfflineError
+
 CACHE_ENV_SENTINELS: tuple[str, ...] = (
     "SLURM_JOB_ID",
     "PBS_JOBID",
@@ -61,14 +63,87 @@ def sample_cache_root() -> Path:
     return cache_root() / "samples"
 
 
+class _Unset:
+    def __repr__(self) -> str:
+        return "unchanged"
+
+
+_UNSET: Any = _Unset()
+
+
+def set_cache_policy(
+    *,
+    max_bytes: int | str | None = _UNSET,
+    local_dir: str | os.PathLike[str] | bool | None = _UNSET,
+    offline: bool | None = _UNSET,
+    verify: bool | None = _UNSET,
+) -> None:
+    """Set the remote-cache policy for this process and the workers it starts.
+
+    Each argument sets the environment variable of the same meaning (so
+    DataLoader workers and subprocesses inherit it); an omitted argument is
+    left unchanged and ``None`` restores the default.
+
+    max_bytes
+        ``TORCHFITS_CACHE_MAX_BYTES``: budget per managed cache tier, as bytes
+        or a size string (``"500G"``, ``"2T"``). Least recently used unpinned
+        entries are evicted after each fetch.
+    local_dir
+        ``TORCHFITS_LOCAL_CACHE``: node-local fast tier directory; ``False``
+        disables the tier, ``None`` restores auto-detection
+        (``$SLURM_TMPDIR``, per-job ``$TMPDIR``, CANFAR ``/scratch``).
+    offline
+        ``TORCHFITS_OFFLINE``: serve cached files only, never fetch.
+    verify
+        ``TORCHFITS_CACHE_VERIFY``: ``False`` skips the ``DATASUM`` check of
+        fetched files (the completeness check always runs).
+    """
+    if max_bytes is not _UNSET:
+        if max_bytes is None:
+            os.environ.pop("TORCHFITS_CACHE_MAX_BYTES", None)
+        else:
+            from ._cache_store import parse_size
+
+            os.environ["TORCHFITS_CACHE_MAX_BYTES"] = str(parse_size(max_bytes))
+    if local_dir is not _UNSET:
+        if local_dir is None:
+            os.environ.pop("TORCHFITS_LOCAL_CACHE", None)
+        elif local_dir is False:
+            os.environ["TORCHFITS_LOCAL_CACHE"] = "off"
+        elif local_dir is True:
+            raise ValueError("local_dir=True is ambiguous: pass a directory or None")
+        else:
+            os.environ["TORCHFITS_LOCAL_CACHE"] = os.fspath(local_dir)
+    for name, value in (
+        ("TORCHFITS_OFFLINE", offline),
+        ("TORCHFITS_CACHE_VERIFY", verify),
+    ):
+        if value is _UNSET:
+            continue
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = "1" if value else "0"
+
+
 def get_cache_stats() -> Dict[str, Any]:
-    """Return in-process I/O cache statistics."""
+    """Return in-process cache statistics.
+
+    The I/O engine's counters, plus this process's remote-cache counters:
+    ``remote_hits``, ``remote_fetches``, ``remote_bytes_fetched``,
+    ``remote_fetch_seconds``, ``remote_retries``, ``remote_errors`` and
+    ``remote_evictions``.
+    """
+    from ._cache_store import stats as remote_stats
+
     try:
         from ._io_engine.caches import get_cache_performance
 
-        return get_cache_performance()
+        out = dict(get_cache_performance())
     except (ImportError, AttributeError):
-        return {}
+        out = {}
+    out.update(remote_stats())
+    return out
 
 
 def clear_cache(*, disk: bool = False) -> None:
@@ -80,6 +155,9 @@ def clear_cache(*, disk: bool = False) -> None:
         from ._io_engine.caches import clear_file_cache
 
         clear_file_cache()
+        from ._cache_store import reset_stats
+
+        reset_stats()
     except Exception as exc:
         # Best effort: a failed in-process clear must not stop the disk clear.
         warnings.warn(
@@ -97,6 +175,17 @@ def clear_cache(*, disk: bool = False) -> None:
         remote = remote_cache_root()
         if not _is_within(remote, root):
             _remove_remote_downloads(remote)
+        # The node-local tier: its auto-detected directory is torchfits' own;
+        # an explicit TORCHFITS_LOCAL_CACHE may be shared, so only torchfits'
+        # entry files are removed from it.
+        from ._cache_store import local_tier_root
+
+        local, why = local_tier_root()
+        if local is not None and not _is_within(local, root):
+            if why != "TORCHFITS_LOCAL_CACHE" and local.name == "torchfits-cache":
+                _remove_tree(local)
+            else:
+                _remove_remote_downloads(local)
 
 
 def clear_all_caches() -> None:
@@ -138,7 +227,11 @@ def _remove_remote_downloads(directory: Path) -> None:
 
 
 __all__ = [
+    "CacheFullError",
+    "IntegrityError",
+    "OfflineError",
     "clear_all_caches",
     "clear_cache",
+    "set_cache_policy",
     "get_cache_stats",
 ]

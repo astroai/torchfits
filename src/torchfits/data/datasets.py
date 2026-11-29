@@ -18,6 +18,7 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from .remote import (
+    PREFETCH_AHEAD,
     cleanup_downloaded_file,
     ephemeral_scratch_dir,
     is_remote_url,
@@ -346,7 +347,9 @@ def _item_read_path(dataset: Any, idx: int) -> str:
         if cached[2]:
             return path  # type: ignore[no-any-return]
     return _local_read_path(
-        path, prefetch_ahead=files[idx + 1 : idx + 3], cache_dir=dataset.cache_dir
+        path,
+        prefetch_ahead=files[idx + 1 : idx + 1 + PREFETCH_AHEAD],
+        cache_dir=dataset.cache_dir,
     )
 
 
@@ -1131,7 +1134,7 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
         for i, idx in enumerate(indices):
             ahead = [
                 sharded_files[indices[j]]
-                for j in range(i + 1, min(i + 3, len(indices)))
+                for j in range(i + 1, min(i + 1 + PREFETCH_AHEAD, len(indices)))
             ]
             path = _local_read_path(
                 sharded_files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
@@ -1541,7 +1544,7 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
         for i, idx in enumerate(indices):
             ahead = [
                 sharded_files[indices[j]]
-                for j in range(i + 1, min(i + 3, len(indices)))
+                for j in range(i + 1, min(i + 1 + PREFETCH_AHEAD, len(indices)))
             ]
             path = _local_read_path(
                 sharded_files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir

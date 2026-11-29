@@ -11,6 +11,7 @@ from typing import Callable
 from torchfits import __version__
 
 from .cmds_arith import add_parser as add_arith
+from .cmds_cache import add_parser as add_cache
 from .cmds_compress import add_compress_parser as add_compress
 from .cmds_compress import add_decompress_parser as add_decompress
 from .cmds_convert import add_parser as add_convert
@@ -42,6 +43,7 @@ _SUBCOMMANDS: tuple[tuple[str, Callable[..., None], str], ...] = (
     ("decompress", add_decompress, "decompress (--out-dir / --split hdu)"),
     ("transform", add_transform, "apply transforms"),
     ("probe", add_probe, "probe files or URLs"),
+    ("cache", add_cache, "inspect and manage the remote-file cache"),
     ("setkey", add_setkey, "set header keyword"),
 )
 

@@ -77,7 +77,7 @@ should branch on dict vs tensor if they need mask-aware wiring — see
 
 | Cache | What it stores | How to clear / size |
 |---|---|---|
-| Disk | Remote downloads, example samples | `TORCHFITS_*_CACHE` env / `cache_dir=` |
+| Disk | Remote downloads (HTTP(S), VOSpace, `s3://`, `gs://`, `az://`), example samples | `TORCHFITS_*_CACHE` env / `cache_dir=`; budget, node-local tier and offline mode in [Remote sources and caching](api-remote.md) |
 | I/O metadata | In-process LRUs | `cache.clear_cache()`, `clear_file_cache(...)` |
 | Everything (incl. disk) | Same + the configured cache root (only torchfits download files in a remote override elsewhere) | `clear_all_caches()` / `cache.clear_cache(disk=True)` |
 
@@ -628,6 +628,7 @@ loader = make_loader(
     num_workers=4,
     shuffle=True,  # default for map-style; False for iterable
     seed=0,  # reproducible shuffle and worker seeds
+    stage=False,  # True: fetch the whole working set before the first epoch
     device="cuda",  # batches arrive on the GPU, copied one step ahead
     device_transform=None,  # e.g. a batched torchfits.transforms pipeline
 )
@@ -656,6 +657,7 @@ Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
 | `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
 | `bucket_by` | sequence, `callable` or `None` | `None` | Keyword-only. One key per index (or `index -> key`); each batch holds one key only (see [`ShapeBucketBatchSampler`](#shapebucketbatchsampler)); map-style only |
 | `seed` | `int` or `None` | `None` | Keyword-only. Seeds the shuffle order and, through it, each worker's `torch` / `random` / NumPy seeds |
+| `stage` | `bool` or path | `False` | Keyword-only. Stage the dataset's `files` before the first epoch with [`torchfits.stage()`](api-remote.md#stage) (pinned) and point the dataset at the local copies: `True` stages remote URLs into the cache (or the dataset's `cache_dir`) and copies filesystem paths when a node-local tier is detected; a directory stages every file into it |
 | `**loader_kwargs` | | | Passed to `DataLoader` (`collate_fn` defaults to `fits_collate_fn`) |
 
 **Returns:** `torch.utils.data.DataLoader`, or a `DevicePrefetcher` wrapping

@@ -1,0 +1,266 @@
+"""Filesystem source: local disks and shared filesystems (internal, RC-2).
+
+``$PROJECT`` / Lustre / GPFS / CephFS / CANFAR ``/arc`` paths are staged to
+node-local storage with large copies: ``copy_file_range`` (in-kernel, and
+server-side on filesystems that support it) where available, else
+``sendfile``, else ``pread``/``pwrite`` with large aligned buffers; files of
+:data:`PARALLEL_MIN_BYTES` or more are copied as several concurrent streams at
+disjoint offsets. The version is ``(st_dev, st_ino, st_size, st_mtime_ns)``,
+re-checked after the copy so a file rewritten underneath is never cached.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import shutil
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from .base import (
+    CancelCheck,
+    durable,
+    FetchResult,
+    Progress,
+    Source,
+    SourceVersion,
+    TransientFetchError,
+)
+
+#: Copy unit for each stream (a multiple of every common stripe/page size).
+CHUNK_BYTES = 64 * 1024 * 1024
+#: Files at least this large are copied as several concurrent streams.
+PARALLEL_MIN_BYTES = 256 * 1024 * 1024
+#: Concurrent copy streams for one large file.
+STREAMS = 4
+
+_BUFFER = 8 * 1024 * 1024
+_FALLBACK_ERRNOS = frozenset(
+    {errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EBADF}
+)
+
+
+def _strip_file_scheme(uri: str) -> str:
+    if uri.lower().startswith("file://"):
+        return uri[len("file://") :]
+    return uri
+
+
+def _version_of(st: os.stat_result) -> SourceVersion:
+    return SourceVersion(
+        st.st_size, f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+    )
+
+
+class FileSource(Source):
+    """A local or shared-filesystem path (``/path`` or ``file:///path``)."""
+
+    def __init__(self, uri: str) -> None:
+        super().__init__(uri)
+        self.path = os.path.abspath(os.path.expanduser(_strip_file_scheme(uri)))
+
+    @property
+    def cache_key(self) -> str:
+        return "file://" + self.path
+
+    @property
+    def display(self) -> str:
+        return self.path
+
+    def stat(self) -> SourceVersion:
+        return _version_of(os.stat(self.path))
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            out = bytearray()
+            while len(out) < length:
+                chunk = os.pread(fd, length - len(out), offset + len(out))
+                if not chunk:
+                    break
+                out += chunk
+            return bytes(out)
+        finally:
+            os.close(fd)
+
+    def download(
+        self,
+        tmp: Path,
+        *,
+        check: CancelCheck | None = None,
+        progress: Progress | None = None,
+    ) -> FetchResult:
+        meta_path = Path(str(tmp) + ".meta")
+        src = os.open(self.path, os.O_RDONLY)
+        try:
+            before = os.fstat(src)
+            version = _version_of(before)
+            size = before.st_size
+            start = 0
+            if tmp.is_file() and _resume_matches(meta_path, version):
+                start = min(tmp.stat().st_size, size)
+                # Resume on a chunk boundary: the tail of the partial may be
+                # a half-written buffer from the interrupted copy.
+                start -= start % CHUNK_BYTES
+            if size >= CHUNK_BYTES:  # smaller copies restart, never resume
+                meta_path.write_text(json.dumps(version.to_json()))
+            flags = os.O_WRONLY | os.O_CREAT
+            dst = os.open(tmp, flags, 0o644)
+            try:
+                os.ftruncate(dst, start)
+                if progress is not None and start:
+                    progress(start)
+                remaining = size - start
+                if remaining >= PARALLEL_MIN_BYTES and STREAMS > 1:
+                    try:
+                        _copy_parallel(src, dst, start, size, check, progress)
+                    except BaseException:
+                        # Out-of-order streams leave holes: not resumable.
+                        tmp.unlink(missing_ok=True)
+                        meta_path.unlink(missing_ok=True)
+                        raise
+                else:
+                    _copy_span(src, dst, start, remaining, check, progress)
+                if durable():
+                    os.fsync(dst)
+            finally:
+                os.close(dst)
+            after = os.stat(self.path)
+        finally:
+            os.close(src)
+        if _version_of(after) != version:
+            tmp.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+            raise TransientFetchError(f"{self.path}: file changed while being copied")
+        if tmp.stat().st_size != size:
+            raise TransientFetchError(
+                f"{self.path}: short copy ({tmp.stat().st_size} of {size} bytes)"
+            )
+        return FetchResult(framed=True, version=version)
+
+
+def _resume_matches(meta_path: Path, version: SourceVersion) -> bool:
+    try:
+        stored = SourceVersion.from_json(json.loads(meta_path.read_text()))
+    except (OSError, ValueError):
+        return False
+    return stored == version
+
+
+def _copy_parallel(
+    src: int,
+    dst: int,
+    start: int,
+    size: int,
+    check: CancelCheck | None,
+    progress: Progress | None,
+) -> None:
+    os.ftruncate(dst, size)
+    spans = [
+        (off, min(CHUNK_BYTES, size - off)) for off in range(start, size, CHUNK_BYTES)
+    ]
+    pool = ThreadPoolExecutor(STREAMS, thread_name_prefix="torchfits-copy")
+    try:
+        futures = [
+            pool.submit(_copy_span, src, dst, off, n, check, progress, None, False)
+            for off, n in spans
+        ]
+        for future in futures:
+            future.result()
+    finally:
+        # A failed stream cancels the ones not started yet.
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _copy_span(
+    src: int,
+    dst: int,
+    offset: int,
+    count: int,
+    check: CancelCheck | None,
+    progress: Progress | None,
+    dst_offset: int | None = None,
+    allow_sendfile: bool = True,
+) -> None:
+    """Copy ``count`` bytes at ``offset`` (to ``dst_offset``, default same).
+
+    ``sendfile`` writes at the destination's file position, so concurrent
+    streams sharing one descriptor pass ``allow_sendfile=False``.
+    """
+    out = offset if dst_offset is None else dst_offset
+    done = 0
+    buffer: memoryview | None = None
+    can_sendfile = allow_sendfile and sys.platform.startswith("linux")
+    method = "copy_file_range" if hasattr(os, "copy_file_range") else "sendfile"
+    if method == "sendfile" and not can_sendfile:
+        method = "pread"
+    while done < count:
+        if check is not None:
+            check()
+        step = min(CHUNK_BYTES, count - done)
+        moved = 0
+        if method == "copy_file_range":
+            try:
+                moved = os.copy_file_range(src, dst, step, offset + done, out + done)
+            except OSError as exc:
+                if exc.errno not in _FALLBACK_ERRNOS:
+                    raise
+                method = "sendfile" if can_sendfile else "pread"
+                continue
+        elif method == "sendfile":
+            try:
+                os.lseek(dst, out + done, os.SEEK_SET)
+                moved = os.sendfile(dst, src, offset + done, step)
+            except OSError as exc:
+                if exc.errno not in _FALLBACK_ERRNOS:
+                    raise
+                method = "pread"
+                continue
+        else:
+            if buffer is None:
+                # One reused buffer per stream: a fresh 8 MiB bytes object per
+                # read costs an allocation and page faults every time.
+                buffer = memoryview(bytearray(_BUFFER))
+            want = min(step, _BUFFER)
+            if hasattr(os, "preadv"):
+                moved = os.preadv(src, [buffer[:want]], offset + done)
+            else:  # pragma: no cover - macOS < 11
+                data = os.pread(src, want, offset + done)
+                moved = len(data)
+                buffer[:moved] = data
+            written = 0
+            while written < moved:
+                written += os.pwrite(dst, buffer[written:moved], out + done + written)
+        if moved == 0:
+            break  # source shorter than expected: caught by the size check
+        done += moved
+        if progress is not None:
+            progress(moved)
+
+
+def copy_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    """Fast whole-file copy used between cache tiers (no resume, no checks)."""
+    sfd = os.open(src, os.O_RDONLY)
+    try:
+        size = os.fstat(sfd).st_size
+        dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            if size >= PARALLEL_MIN_BYTES and STREAMS > 1:
+                _copy_parallel(sfd, dfd, 0, size, None, None)
+            elif hasattr(os, "copy_file_range") or sys.platform.startswith("linux"):
+                _copy_span(sfd, dfd, 0, size, None, None)
+            else:
+                os.close(dfd)
+                dfd = -1
+                shutil.copyfile(src, dst)
+            if dfd >= 0 and durable():
+                os.fsync(dfd)
+        finally:
+            if dfd >= 0:
+                os.close(dfd)
+    finally:
+        os.close(sfd)

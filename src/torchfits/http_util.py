@@ -63,6 +63,19 @@ def _parse_http_content_range(value: str | None) -> tuple[int, int, int | None] 
     return start, end, total
 
 
+def _shown(url: object) -> str:
+    """*url* with credentials and signatures redacted, for messages."""
+    from torchfits._sources.base import redact_uri  # lazy: it imports us
+
+    return redact_uri(str(url))
+
+
+def _scrub(exc: BaseException) -> str:
+    from torchfits._sources.base import scrub_secrets
+
+    return scrub_secrets(str(exc))
+
+
 def _warn_unusable_timeout(raw: str, default: float, problem: str) -> None:
     """Name the variable, the bad value and the fallback, in one line.
 
@@ -169,6 +182,42 @@ def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     )
 
 
+_private_hosts_warned = False
+
+
+def _private_host_allowed(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """``TORCHFITS_ALLOW_PRIVATE_HOSTS=1``: a test/benchmark-only opt-in.
+
+    Lets loopback, private and link-local addresses through the guard (local
+    fixture servers, a MinIO on 127.0.0.1); multicast and unspecified
+    addresses stay blocked. Read on every call, never on by default, and
+    announced with a warning the first time it lets an address through.
+    """
+    flag = os.environ.get("TORCHFITS_ALLOW_PRIVATE_HOSTS", "").strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return False
+    if ip_obj.is_multicast or ip_obj.is_unspecified:
+        return False
+    global _private_hosts_warned
+    if not _private_hosts_warned:
+        _private_hosts_warned = True
+        warnings.warn(
+            "TORCHFITS_ALLOW_PRIVATE_HOSTS is set: the SSRF guard lets "
+            "loopback and private addresses through. Use it only for tests "
+            "and benchmarks against local servers.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        import logging
+
+        logging.getLogger("torchfits.http").warning(
+            "TORCHFITS_ALLOW_PRIVATE_HOSTS is set: private hosts are allowed"
+        )
+    return True
+
+
 def _numeric_ipv4_ambiguity(hostname: str) -> str | None:
     """Reason to refuse a numeric-looking host that is not canonical IPv4.
 
@@ -205,7 +254,7 @@ def _resolve_public_addrs(url: str) -> tuple[str, ...]:
     :class:`HttpBlockedError` saying the host could not be resolved.
     """
     blocked = HttpBlockedError(
-        f"{url}: access to internal or private networks is blocked for security reasons"
+        f"{_shown(url)}: access to internal or private networks is blocked for security reasons"
     )
     try:
         hostname = urllib.parse.urlparse(url).hostname
@@ -215,11 +264,15 @@ def _resolve_public_addrs(url: str) -> tuple[str, ...]:
         raise blocked
     ambiguity = _numeric_ipv4_ambiguity(hostname)
     if ambiguity is not None:
-        raise HttpBlockedError(f"{url}: {ambiguity}; blocked for security reasons")
+        raise HttpBlockedError(
+            f"{_shown(url)}: {ambiguity}; blocked for security reasons"
+        )
     try:
         infos = socket.getaddrinfo(hostname, None)
     except (OSError, ValueError) as exc:  # gaierror; IDNA UnicodeError
-        raise HttpBlockedError(f"{url}: could not resolve host {hostname!r}") from exc
+        raise HttpBlockedError(
+            f"{_shown(url)}: could not resolve host {hostname!r}"
+        ) from exc
     addrs: list[str] = []
     for info in infos:
         ip = str(info[4][0]).split("%", 1)[0]
@@ -227,7 +280,7 @@ def _resolve_public_addrs(url: str) -> tuple[str, ...]:
             ip_obj = ipaddress.ip_address(ip)
         except ValueError:
             raise blocked from None
-        if _is_blocked_ip(ip_obj):
+        if _is_blocked_ip(ip_obj) and not _private_host_allowed(ip_obj):
             raise blocked
         if ip not in addrs:
             addrs.append(ip)
@@ -441,7 +494,7 @@ class ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
             if isinstance(exc.__cause__, OSError):  # DNS failure, not a block
                 raise HttpBlockedError(f"redirect target {exc}") from exc.__cause__
             raise HttpBlockedError(
-                f"{newurl}: redirect to internal or private networks is blocked "
+                f"{_shown(newurl)}: redirect to internal or private networks is blocked "
                 "for security reasons"
             ) from None
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -456,11 +509,32 @@ class ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+_ssl_contexts: dict[tuple[str, str], Any] = {}
+
+
+def _default_ssl_context() -> Any:
+    """One verified TLS context per CA configuration, shared by every opener.
+
+    ``HTTPSHandler()`` without a context builds a fresh default context per
+    opener, which re-reads the system CA store (~4 ms with the GIL held): a
+    quarter of the time of fetching a small file. Contexts are safe to share
+    between connections and threads.
+    """
+    import ssl
+
+    key = (os.environ.get("SSL_CERT_FILE", ""), os.environ.get("SSL_CERT_DIR", ""))
+    ctx = _ssl_contexts.get(key)
+    if ctx is None:
+        ctx = ssl.create_default_context()
+        _ssl_contexts[key] = ctx
+    return ctx
+
+
 def build_http_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         ValidatingRedirectHandler(),
         _PinnedHTTPHandler(),
-        _PinnedHTTPSHandler(),
+        _PinnedHTTPSHandler(context=_default_ssl_context()),
         _PinnedFTPHandler(),
     )
 
@@ -506,17 +580,32 @@ def guard_cfitsio_remote_path(path: str) -> None:
     lowered = candidate.lower()
     if not any(lowered.startswith(scheme) for scheme in _CFITSIO_NETWORK_SCHEMES):
         return
+    _refuse_when_offline(candidate)
     # CFITSIO splits user:password@host on its own and has historically taken
     # the host after an '@' in the path or query, so the host validated below
     # need not be the one it dials. URL credentials are not supported here
     # (use the auth environment variables), so any '@' is refused.
     if "@" in candidate.split("://", 1)[1]:
         raise HttpBlockedError(
-            f"{path}: '@' is not allowed in remote FITS URLs (credentials in the "
+            f"{_shown(path)}: '@' is not allowed in remote FITS URLs (credentials in the "
             "URL are unsupported); blocked for security reasons"
         )
     # Hostname checks ignore a trailing CFITSIO ``[...]`` section.
     _resolve_public_addrs(candidate)
+
+
+def _refuse_when_offline(url: str) -> None:
+    """``TORCHFITS_OFFLINE=1``: no network request leaves torchfits."""
+    flag = os.environ.get("TORCHFITS_OFFLINE", "").strip().lower()
+    if flag in ("", "0", "off", "no", "false", "none", "disable", "disabled"):
+        return
+    # Lazy: torchfits._sources imports this module.
+    from torchfits._sources.base import OfflineError, redact_uri
+
+    raise OfflineError(
+        errno.ENETUNREACH,
+        f"{redact_uri(url)}: network access is disabled (TORCHFITS_OFFLINE is set)",
+    )
 
 
 def http_request(
@@ -525,6 +614,7 @@ def http_request(
     headers: Mapping[str, str] | None = None,
     method: str | None = None,
 ) -> urllib.request.Request:
+    _refuse_when_offline(url)
     addrs = _resolve_public_addrs(url)
     merged = dict(auth_headers())
     if headers:
@@ -583,14 +673,14 @@ def http_read_range(
                     or len(data) > parsed[1] - parsed[0] + 1
                 ):
                     raise HttpRangeNotSatisfied(
-                        f"{url}: invalid Content-Range {content_range!r} "
+                        f"{_shown(url)}: invalid Content-Range {content_range!r} "
                         f"for requested start={start}"
                     )
                 return data
             if status == 200 and start == 0:
                 return data
             raise HttpRangeNotSatisfied(
-                f"{url}: Range not satisfied (HTTP {status}, start={start})"
+                f"{_shown(url)}: Range not satisfied (HTTP {status}, start={start})"
             )
     except HttpBlockedError:
         raise
@@ -599,9 +689,9 @@ def http_read_range(
     except urllib.error.HTTPError as exc:
         if exc.code == 416:
             raise HttpRangeNotSatisfied(
-                f"{url}: Range not satisfied (HTTP 416, start={start})"
+                f"{_shown(url)}: Range not satisfied (HTTP 416, start={start})"
             ) from exc
-        raise OSError(f"{url}: HTTP {exc.code}") from exc
+        raise OSError(f"{_shown(url)}: HTTP {exc.code}") from exc
     except Exception as exc:
         # Translation boundary: remote reads report every failure as OSError.
-        raise OSError(f"{url}: {exc}") from exc
+        raise OSError(f"{_shown(url)}: {_scrub(exc)}") from exc

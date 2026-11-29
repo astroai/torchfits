@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from collections.abc import MutableSequence
+from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
 import torch
@@ -1119,6 +1121,40 @@ class FitsCutoutDataset(Dataset[Any]):
 # ---------------------------------------------------------------------------
 
 
+def _stage_working_set(dataset: Any, where: bool | str | os.PathLike[str]) -> None:
+    """``make_loader(stage=...)``: stage ``dataset.files`` and rewrite them."""
+    from torchfits import _cache_store
+    from torchfits.staging import stage as stage_files
+
+    from .remote import is_remote_url
+
+    files = getattr(dataset, "files", None)
+    if not isinstance(files, list) or not files:
+        raise TypeError(
+            f"make_loader(stage=...) needs a dataset with a non-empty `files` "
+            f"list; {type(dataset).__name__} has none"
+        )
+    if where is True:
+        to = getattr(dataset, "cache_dir", None)
+        copy_local = to is None and _cache_store.local_tier_root()[0] is not None
+    elif where:
+        to = Path(os.fspath(where))
+        copy_local = True
+    else:
+        return
+    wanted = [
+        f
+        for f in files
+        if isinstance(f, str)
+        and (is_remote_url(f) or (copy_local and os.path.isfile(f)))
+    ]
+    if not wanted:
+        return
+    staged = stage_files(wanted, to=to, pin=True)
+    local = staged.mapping
+    dataset.files = [local.get(f, f) if isinstance(f, str) else f for f in files]
+
+
 def make_loader(
     dataset: Dataset[Any] | IterableDataset[Any],
     batch_size: int | None = 32,
@@ -1136,6 +1172,7 @@ def make_loader(
     pad_value: float = 0.0,
     bucket_by: Sequence[Any] | Callable[[int], Any] | None = None,
     seed: int | None = None,
+    stage: bool | str | os.PathLike[str] = False,
     **loader_kwargs: Any,
 ) -> DataLoader[Any] | DevicePrefetcher:
     """Create a DataLoader with sensible defaults.
@@ -1182,6 +1219,13 @@ def make_loader(
     seed : int or None
         Seed the shuffle order (and, through it, each worker's ``torch`` /
         ``random`` / NumPy seeds) so a run replays exactly.
+    stage : bool or path
+        Stage the dataset's whole working set (its ``files``) before the
+        first epoch with :func:`torchfits.stage`, pinned, then point the
+        dataset at the local copies. ``True`` stages remote URLs into the
+        cache (the dataset's ``cache_dir`` when set) and, when a node-local
+        tier is detected, copies filesystem paths there too; a directory
+        stages every file into it. Off by default.
     **loader_kwargs :
         Passed through to :class:`torch.utils.data.DataLoader`.
 
@@ -1204,6 +1248,8 @@ def make_loader(
     collate_fn = loader_kwargs.pop("collate_fn", default_collate)
     if device_transform is not None and device is None:
         raise ValueError("device_transform= needs device= (the batch's device)")
+    if stage is not False:
+        _stage_working_set(dataset, stage)
 
     is_iterable = isinstance(dataset, IterableDataset)
     if shuffle is None:
