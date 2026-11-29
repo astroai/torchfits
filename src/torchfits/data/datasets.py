@@ -341,6 +341,31 @@ def _read_image(
     return tensor
 
 
+def _read_images(
+    path: str,
+    hdus: Sequence[HduRef],
+    *,
+    device: str,
+    mmap: bool | str,
+) -> list[torch.Tensor]:
+    """IMAGE tensors of several HDUs of one file, read with one call.
+
+    A multi-HDU read opens the file once, and repeated reads of the same HDU
+    list replay one native multi-HDU read (see ``torchfits.read``).
+    """
+    if len(hdus) == 1:
+        return [_read_image(path, hdus[0], device=device, mmap=mmap)]
+    from torchfits import read
+
+    tensors = read(path, hdu=list(hdus), mode="image", device=device, mmap=mmap)
+    for hdu, tensor in zip(hdus, tensors):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"expected IMAGE tensor from hdu={hdu!r}, got {type(tensor)}"
+            )
+    return list(tensors)
+
+
 def _stack_flux(tensors: list[torch.Tensor]) -> torch.Tensor:
     if len(tensors) == 1:
         return tensors[0]
@@ -350,28 +375,6 @@ def _stack_flux(tensors: list[torch.Tensor]) -> torch.Tensor:
             f"multi-HDU flux channels require identical shapes; got {sorted(shapes)}"
         )
     return torch.stack(tensors, dim=0)
-
-
-def _read_flux_stack(
-    path: str,
-    hdus: list[HduRef],
-    *,
-    device: str,
-    mmap: bool | str,
-) -> torch.Tensor:
-    return _stack_flux([_read_image(path, h, device=device, mmap=mmap) for h in hdus])
-
-
-def _optional_companion(
-    path: str,
-    hdus: list[HduRef] | None,
-    *,
-    device: str,
-    mmap: bool | str,
-) -> torch.Tensor | None:
-    if hdus is None:
-        return None
-    return _read_flux_stack(path, hdus, device=device, mmap=mmap)
 
 
 def _pack_payload(
@@ -719,11 +722,15 @@ def _load_image_payload(
     mask_is_dq: bool = False,
     bad_bits: Any = None,
 ) -> torch.Tensor | dict[str, torch.Tensor]:
-    flux = _read_flux_stack(path, hdus, device=device, mmap=mmap)
+    tensors = _read_images(
+        path, [*hdus, *(ivar_hdus or ()), *(mask_hdus or ())], device=device, mmap=mmap
+    )
+    n_flux, n_ivar = len(hdus), len(ivar_hdus or ())
+    flux = _stack_flux(tensors[:n_flux])
     if add_channel_dim and flux.ndim == 2:
         flux = flux.unsqueeze(0)
-    ivar = _optional_companion(path, ivar_hdus, device=device, mmap=mmap)
-    mask = _optional_companion(path, mask_hdus, device=device, mmap=mmap)
+    ivar = None if ivar_hdus is None else _stack_flux(tensors[n_flux : n_flux + n_ivar])
+    mask = None if mask_hdus is None else _stack_flux(tensors[n_flux + n_ivar :])
     if ivar is not None:
         _check_companion_shape(flux, ivar, "ivar", ivar_hdus or [])
     if mask is not None:
@@ -1348,44 +1355,27 @@ class FitsSpectrumDataset(Dataset[Any]):
         return out
 
     def _read_image_arms(self, path: str) -> list[dict[str, torch.Tensor]]:
-        arms: list[dict[str, torch.Tensor]] = []
+        # Every HDU of every arm (flux and companions) in one multi-HDU read.
+        wanted: list[tuple[int, str, HduRef]] = []
         for i, hdu in enumerate(self.hdus):
-            flux = self._to_1d(
-                _read_image(path, hdu, device=self.device, mmap=self.mmap)
-            )
-            arm: dict[str, torch.Tensor] = {"flux": flux}
+            wanted.append((i, "flux", hdu))
             if self.ivar_hdus is not None:
-                arm["ivar"] = self._to_1d(
-                    _read_image(
-                        path,
-                        _pick_hdu(self.ivar_hdus, i),
-                        device=self.device,
-                        mmap=self.mmap,
-                    )
-                )
+                wanted.append((i, "ivar", _pick_hdu(self.ivar_hdus, i)))
             if self.mask_hdus is not None:
-                arm["mask"] = _as_validity_mask(
-                    self._to_1d(
-                        _read_image(
-                            path,
-                            _pick_hdu(self.mask_hdus, i),
-                            device=self.device,
-                            mmap=self.mmap,
-                        )
-                    ),
-                    is_dq=self.mask_is_dq,
-                    bad_bits=self.bad_bits,
-                )
+                wanted.append((i, "mask", _pick_hdu(self.mask_hdus, i)))
             if self.wavelength_hdus is not None:
-                arm["wavelength"] = self._to_1d(
-                    _read_image(
-                        path,
-                        _pick_hdu(self.wavelength_hdus, i),
-                        device=self.device,
-                        mmap=self.mmap,
-                    )
+                wanted.append((i, "wavelength", _pick_hdu(self.wavelength_hdus, i)))
+        tensors = _read_images(
+            path, [h for _, _, h in wanted], device=self.device, mmap=self.mmap
+        )
+        arms: list[dict[str, torch.Tensor]] = [{} for _ in self.hdus]
+        for (i, field, _), tensor in zip(wanted, tensors):
+            value = self._to_1d(tensor)
+            if field == "mask":
+                value = _as_validity_mask(
+                    value, is_dq=self.mask_is_dq, bad_bits=self.bad_bits
                 )
-            arms.append(arm)
+            arms[i][field] = value
         return arms
 
     def _layout_arms(self, arms: list[dict[str, torch.Tensor]]) -> Any:
