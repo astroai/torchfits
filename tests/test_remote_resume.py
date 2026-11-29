@@ -389,10 +389,11 @@ def test_failed_download_leaves_no_temporaries_without_fcntl(tmp_path, monkeypat
     assert not dest.exists()
 
 
-def test_failed_download_keeps_resume_state_with_fcntl(tmp_path):
+def test_failed_download_keeps_resume_state_with_fcntl(tmp_path, monkeypatch):
     """Canonical (fcntl) partials survive a failed transfer for later resume."""
     if remote._fcntl is None:  # pragma: no cover - non-POSIX
         pytest.skip("resume state requires the canonical fcntl partial name")
+    monkeypatch.setattr("torchfits._sources.http.RESUME_MIN_BYTES", 4096)
     cache = tmp_path / "cache"
     cache.mkdir()
     url = "https://example.test/resume-later.fits"
@@ -413,6 +414,44 @@ def test_failed_download_keeps_resume_state_with_fcntl(tmp_path):
         {"etag": '"v1"', "last_modified": None}
     )
     assert not dest.exists()
+
+
+def test_small_download_records_resume_state_only_when_it_fails(tmp_path):
+    """Below RESUME_MIN_BYTES no ``.meta`` is written while the body streams
+    (a file created and removed per small object); a body that then fails
+    still leaves its validators so the retry resumes with If-Range."""
+    from torchfits._sources import http as http_source
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    url = "https://example.test/small-lazy.fits"
+    dest = remote.cache_path_for_url(url, cache_dir=cache)
+    meta = Path(str(remote._partial_path_for(dest)) + ".meta")
+    body = _fits_image_bytes()
+    assert len(body) < http_source.RESUME_MIN_BYTES
+    seen: list[bool] = []
+
+    class Watching(_FakeResp):
+        def read(self, n: int = -1) -> bytes:
+            seen.append(meta.exists())
+            return super().read(n)
+
+    ok = Watching(200, {"Content-Length": str(len(body)), "ETag": '"v1"'}, body)
+    with mock.patch("torchfits._sources.http.http_open", return_value=ok):
+        assert remote._download_http(url, dest) == dest
+    assert seen and not any(seen)
+    assert dest.read_bytes() == body and not meta.exists()
+
+    dest2 = remote.cache_path_for_url(url + "?v=2", cache_dir=cache)
+    meta2 = Path(str(remote._partial_path_for(dest2)) + ".meta")
+    short = _FakeResp(
+        200, {"Content-Length": str(len(body)), "ETag": '"v2"'}, body[:1000]
+    )
+    with mock.patch("torchfits._sources.http.http_open", return_value=short):
+        with pytest.raises(OSError, match="short download"):
+            remote._download_http(url + "?v=2", dest2)
+    assert remote._partial_path_for(dest2).stat().st_size == 1000
+    assert json.loads(meta2.read_text())["etag"] == '"v2"'
 
 
 class _CopyState:

@@ -104,6 +104,12 @@ class FetchResult:
 
     framed: bool
     version: SourceVersion | None = None
+    #: The whole body, when the source kept a small one in memory: the cache
+    #: validates it from here instead of reading the file back.
+    payload: bytes | None = None
+    #: ``False`` when the transfer left no ``<tmp>.meta`` resume state to
+    #: remove on promotion.
+    resume_state: bool = True
 
 
 CancelCheck = Callable[[], None]
@@ -156,6 +162,21 @@ class Source(ABC):
         Raises :class:`OSError` (often :class:`TransientFetchError`) on failure;
         *tmp* may be left behind for a later resume.
         """
+
+    def fetch_small(self, limit: int) -> FetchResult | None:
+        """The whole object in memory (``payload``) if it is at most *limit*.
+
+        Lets a batch fetch many small objects concurrently before taking any
+        entry lock; the cache then promotes each body under its lock. Returns
+        ``None`` when the object is larger or the source cannot tell without
+        a transfer; the source may then keep the response it opened for the
+        next :meth:`download`, which continues it instead of asking again
+        (:meth:`release` drops it). Raises like :meth:`download`.
+        """
+        return None
+
+    def release(self) -> None:
+        """Drop a response :meth:`fetch_small` kept for :meth:`download`."""
 
 
 # --------------------------------------------------------------------------
@@ -338,6 +359,26 @@ def scrub_secrets(text: str) -> str:
             if name == "TORCHFITS_HTTP_AUTHORIZATION" and " " in value:
                 out = out.replace(value.split(" ", 1)[1], "***")
     return out
+
+
+_ENV_KEYS: dict[tuple[str, ...], tuple[Any, ...]] = {}
+
+
+def env_snapshot(names: tuple[str, ...]) -> tuple[Any, ...]:
+    """The values of the environment variables *names*, as a memo key.
+
+    Hot paths (every cached file) key memos on a handful of variables;
+    ``os.environ.get`` re-encodes each name and decodes each value, so on
+    POSIX the raw mapping behind ``os.environ`` is read instead (same
+    contents: every ``os.environ`` update writes through to it).
+    """
+    data = getattr(os.environ, "_data", None)
+    if os.name != "posix" or not isinstance(data, dict):
+        return tuple(os.environ.get(name) for name in names)
+    keys = _ENV_KEYS.get(names)
+    if keys is None:
+        keys = _ENV_KEYS[names] = tuple(os.fsencode(name) for name in names)
+    return tuple(data.get(key) for key in keys)
 
 
 def durable() -> bool:

@@ -21,11 +21,11 @@ from torchfits.http_util import (
     HttpBlockedError,
     _parse_http_content_range,
     build_http_opener,
-    http_open,
     http_read_range,
     http_request,
     http_timeout,
 )
+from torchfits.http_util import http_open_keepalive as http_open
 
 from .base import (
     CancelCheck,
@@ -39,6 +39,12 @@ from .base import (
 )
 
 _CHUNK = 1024 * 1024
+#: Bodies at least this long (or of unknown length) record their resume
+#: validators in ``<tmp>.meta`` before the first byte, so even a killed
+#: process can resume; a shorter one records them only when it fails.
+RESUME_MIN_BYTES = 1024 * 1024
+# Bodies up to this size are handed to the cache in memory for validation.
+_PAYLOAD_MAX = 1024 * 1024
 
 
 def _read_resume_validators(meta_path: Path) -> dict[str, str]:
@@ -59,6 +65,48 @@ class HttpSource(Source):
     """``http://`` / ``https://`` URL."""
 
     require_fits_magic = True
+    # A response fetch_small opened for a body too large to keep in memory.
+    _primed: Any = None
+
+    def fetch_small(self, limit: int) -> FetchResult | None:
+        try:
+            response = http_open(self.uri, timeout=http_timeout())
+        except HttpBlockedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise _http_error(self.display, exc) from None
+        status = getattr(response, "status", None) or response.getcode()
+        raw = response.headers.get("Content-Length")
+        expected = int(raw) if raw and raw.isdigit() else None
+        if status != 200 or expected is None or expected > limit:
+            # Large, unframed or unusual: the regular download continues
+            # this response under the entry lock.
+            self.release()
+            self._primed = response
+            return None
+        with response:
+            body = response.read(expected) if expected else b""
+        if len(body) != expected:
+            raise TransientFetchError(
+                f"{self.display}: short download ({len(body)} bytes, "
+                f"expected {expected})"
+            )
+        if not body:
+            raise OSError(f"{self.display}: empty download")
+        return FetchResult(
+            framed=True,
+            version=_version_from_headers(response.headers, expected),
+            payload=body,
+            resume_state=False,
+        )
+
+    def release(self) -> None:
+        primed, self._primed = self._primed, None
+        if primed is not None:
+            try:
+                primed.close()
+            except Exception:
+                pass
 
     def stat(self) -> SourceVersion:
         try:
@@ -93,9 +141,12 @@ class HttpSource(Source):
         url = self.uri
         shown = self.display
         meta_path = Path(str(tmp) + ".meta")
-        validators = _read_resume_validators(meta_path) if meta_path.is_file() else {}
-
-        existing = tmp.stat().st_size if tmp.is_file() else 0
+        try:
+            existing = os.stat(tmp).st_size
+            leftover = True
+        except FileNotFoundError:
+            existing, leftover = 0, False
+        validators = _read_resume_validators(meta_path) if existing > 0 else {}
         headers: dict[str, str] = {}
         if existing > 0:
             if not (validators.get("etag") or validators.get("last_modified")):
@@ -109,12 +160,19 @@ class HttpSource(Source):
                 headers["If-Range"] = (
                     validators.get("etag") or validators["last_modified"]
                 )
+        primed, self._primed = self._primed, None
+        if primed is not None and headers:
+            # A partial to resume: the primed whole-body response is unused.
+            primed.close()
+            primed = None
         try:
-            with http_open(
-                url, headers=headers or None, timeout=http_timeout()
+            with (
+                primed
+                if primed is not None
+                else http_open(url, headers=headers or None, timeout=http_timeout())
             ) as response:
                 return self._consume(
-                    response, tmp, meta_path, existing, check, progress, shown
+                    response, tmp, meta_path, existing, check, progress, shown, leftover
                 )
         except HttpBlockedError:
             raise
@@ -137,6 +195,7 @@ class HttpSource(Source):
         check: CancelCheck | None,
         progress: Progress | None,
         shown: str,
+        leftover: bool = True,
     ) -> FetchResult:
         status = getattr(response, "status", None) or response.getcode()
         content_range = _parse_http_content_range(response.headers.get("Content-Range"))
@@ -168,40 +227,70 @@ class HttpSource(Source):
         wrote = 0
         etag = response.headers.get("ETag")
         last_modified = response.headers.get("Last-Modified")
+        validators = json.dumps({"etag": etag, "last_modified": last_modified})
+        resumable = append
         if not append:
             # Capture validators so a later interrupted attempt can resume
-            # safely (If-Range makes the server reject stale partials).
-            if etag or last_modified:
-                meta_path.write_text(
-                    json.dumps({"etag": etag, "last_modified": last_modified})
-                )
-            else:
+            # safely (If-Range makes the server reject stale partials). A
+            # small body records them only if it fails (below): writing and
+            # removing a file per small object is a large share of its cost,
+            # and a killed process merely refetches it.
+            if (etag or last_modified) and (
+                expected is None or expected >= RESUME_MIN_BYTES
+            ):
+                meta_path.write_text(validators)
+                resumable = True
+            elif leftover:
+                # Only a leftover partial can have left resume state behind.
                 meta_path.unlink(missing_ok=True)
         else:
             stored = _read_resume_validators(meta_path)
             etag = etag or stored.get("etag")
             last_modified = last_modified or stored.get("last_modified")
-        with open(tmp, mode) as handle:
-            while True:
-                if check is not None:
-                    check()
-                chunk = response.read(_CHUNK)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                wrote += len(chunk)
-                if progress is not None:
-                    progress(len(chunk))
-            handle.flush()
-            if durable():
-                os.fsync(handle.fileno())
+
+        def keep_for_resume() -> bool:
+            if not resumable and (etag or last_modified) and wrote > 0:
+                try:
+                    meta_path.write_text(validators)
+                except OSError:
+                    return False
+                return True
+            return resumable
+
+        # A small body is also kept in memory for validation (FetchResult.
+        # payload), so the cache does not read the file back.
+        kept: list[bytes] | None = [] if not append else None
+        try:
+            with open(tmp, mode) as handle:
+                while True:
+                    if check is not None:
+                        check()
+                    chunk = response.read(_CHUNK)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    wrote += len(chunk)
+                    if kept is not None:
+                        if wrote <= _PAYLOAD_MAX:
+                            kept.append(chunk)
+                        else:
+                            kept = None
+                    if progress is not None:
+                        progress(len(chunk))
+                handle.flush()
+                if durable():
+                    os.fsync(handle.fileno())
+        except BaseException:
+            resumable = keep_for_resume()
+            raise
         transfer_encoding = (response.headers.get("Transfer-Encoding") or "").lower()
         # Connection-close framing (no usable Content-Length, not chunked): a
         # clean EOF is indistinguishable from a connection dropped mid-body,
         # so the cache layer checks completeness from the payload itself.
         framed = expected is not None or "chunked" in transfer_encoding
         if expected is not None and wrote != expected:
-            if not (etag or last_modified):
+            resumable = keep_for_resume()
+            if not resumable:
                 # Nothing to resume against: never keep the fragment.
                 tmp.unlink(missing_ok=True)
             # A body cut short of its Content-Length is a dropped connection:
@@ -237,6 +326,8 @@ class HttpSource(Source):
         return FetchResult(
             framed=framed,
             version=SourceVersion(size, etag or last_modified or None),
+            payload=None if kept is None else b"".join(kept),
+            resume_state=resumable or leftover,
         )
 
 

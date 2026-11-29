@@ -209,19 +209,21 @@ def test_kill_9_mid_transfer_leaves_a_resumable_partial(server, cache):
     _assert_clean(cache)
 
 
-@pytest.mark.parametrize("stage", ["promote", "sidecar"])
+@pytest.mark.parametrize("stage", ["promote", "promote-large", "sidecar"])
 def test_kill_9_around_promotion_never_leaves_a_corrupt_entry(server, cache, stage):
     base, log = server
-    url = f"{base}/promote-{stage}.fits?k=8&size=50000"
-    if stage == "promote":
+    # "promote-large" is past RESUME_MIN_BYTES: its validators are on disk.
+    size = 1_200_000 if stage == "promote-large" else 50000
+    url = f"{base}/promote-{stage}.fits?k=8&size={size}"
+    if stage.startswith("promote"):
         hook = """
-        import os, signal, pathlib
-        real = pathlib.Path.replace
-        def replace(self, target):
+        import os, signal
+        real = os.replace
+        def replace(source, target):
             if not str(target).endswith(".json"):
                 os.kill(os.getpid(), signal.SIGKILL)
-            return real(self, target)
-        pathlib.Path.replace = replace
+            return real(source, target)
+        os.replace = replace
         """
     else:
         hook = """
@@ -234,21 +236,27 @@ def test_kill_9_around_promotion_never_leaves_a_corrupt_entry(server, cache, sta
     proc.communicate(timeout=60)
     assert proc.returncode == -signal.SIGKILL
     dest = remote.cache_path_for_url(url)
-    if stage == "promote":
+    if stage.startswith("promote"):
         assert not dest.exists()
-        assert store.partial_path(dest).stat().st_size == len(fault.fits_bytes(50000))
+        assert store.partial_path(dest).stat().st_size == len(fault.fits_bytes(size))
     else:
         assert dest.exists() and not store.sidecar_path(dest).exists()
     before = len(_hits(log, f"/promote-{stage}.fits"))
     local = Path(remote.resolve_local_path(url))
-    assert local.read_bytes() == fault.fits_bytes(50000)
+    assert local.read_bytes() == fault.fits_bytes(size)
     after = _hits(log, f"/promote-{stage}.fits")
     if stage == "sidecar":
         assert len(after) == before  # the promoted entry is whole: served
-    else:
+    elif stage == "promote-large":
         # The complete partial's resume offset is past the end (416), so the
         # transfer restarts cleanly.
-        assert after[-2]["range"] == f"bytes={len(fault.fits_bytes(50000))}-"
+        assert after[-2]["range"] == f"bytes={len(fault.fits_bytes(size))}-"
+        assert after[-1]["range"] is None
+    else:
+        # A small body records no resume validators before it fails, so the
+        # killed process's partial cannot be trusted: it is discarded and the
+        # transfer restarts cleanly (one plain GET).
+        assert len(after) == before + 1
         assert after[-1]["range"] is None
     _assert_clean(cache)
 

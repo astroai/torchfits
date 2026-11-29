@@ -35,6 +35,8 @@ CHUNK_BYTES = 64 * 1024 * 1024
 PARALLEL_MIN_BYTES = 256 * 1024 * 1024
 #: Concurrent copy streams for one large file.
 STREAMS = 4
+#: Files up to this size are copied through memory in one read and write.
+SMALL_BYTES = 1024 * 1024
 
 _BUFFER = 8 * 1024 * 1024
 _FALLBACK_ERRNOS = frozenset(
@@ -100,6 +102,8 @@ class FileSource(Source):
             before = os.fstat(src)
             version = _version_of(before)
             size = before.st_size
+            if size <= SMALL_BYTES:
+                return self._copy_small(src, tmp, version, size, progress)
             start = 0
             if tmp.is_file() and _resume_matches(meta_path, version):
                 start = min(tmp.stat().st_size, size)
@@ -141,6 +145,40 @@ class FileSource(Source):
                 f"{self.path}: short copy ({tmp.stat().st_size} of {size} bytes)"
             )
         return FetchResult(framed=True, version=version)
+
+    def _copy_small(
+        self,
+        src: int,
+        tmp: Path,
+        version: SourceVersion,
+        size: int,
+        progress: Progress | None,
+    ) -> FetchResult:
+        """A small file in one read and one write, handed back in memory so
+        the cache validates it without reading the copy back."""
+        data = os.pread(src, size + 1, 0)
+        while len(data) < size + 1:
+            more = os.pread(src, size + 1 - len(data), len(data))
+            if not more:
+                break
+            data += more
+        dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(dst, view) :]
+            if durable():
+                os.fsync(dst)
+        finally:
+            os.close(dst)
+        if progress is not None:
+            progress(len(data))
+        if len(data) != size or _version_of(os.stat(self.path)) != version:
+            tmp.unlink(missing_ok=True)
+            raise TransientFetchError(f"{self.path}: file changed while being copied")
+        return FetchResult(
+            framed=True, version=version, payload=data, resume_state=False
+        )
 
 
 def _resume_matches(meta_path: Path, version: SourceVersion) -> bool:

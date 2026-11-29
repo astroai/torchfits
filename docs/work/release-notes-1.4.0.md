@@ -150,7 +150,15 @@ without loading them, and compress images with fpack's controls.
   (`TORCHFITS_CACHE_MAX_BYTES`), offline mode (`TORCHFITS_OFFLINE=1`), retries
   with backoff that resume partial transfers, `DATASUM` verification, and a
   `torchfits cache` command (`ls`, `du`, `stage`, `verify`, `prune`, `pin`,
-  `unpin`).
+  `unpin`). Small files are fast too: HTTP(S) downloads reuse pinned
+  keep-alive connections, and a file of 1 MiB or less is fetched into memory
+  on a transfer thread and promoted by one thread, so the per-file
+  bookkeeping no longer contends across dozens of workers. Over a 20 ms /
+  100 MB/s link, staging 128 small files takes 0.11-0.15 s from HTTP and
+  0.13 s from S3 (fsspec: 0.14 s; s5cmd: 0.15 s; 1.4.0 development builds:
+  0.4 s), and a cold DataLoader epoch over them 0.15 s (fsspec staging plus
+  fitsio: 0.15 s), with the look-ahead widening to 64 files once the files
+  are small.
 
   ```python
   import torchfits
@@ -302,7 +310,12 @@ Runnable examples for each feature:
   `torchfits.cache.IntegrityError` (`TORCHFITS_CACHE_VERIFY=0` to skip); a
   presigned URL's cache entry no longer depends on its signature; in a Slurm
   job (or CANFAR session) remote files are also copied to node-local storage
-  (`TORCHFITS_LOCAL_CACHE=off` to keep 1.3's single cache).
+  (`TORCHFITS_LOCAL_CACHE=off` to keep 1.3's single cache). Datasets now
+  prefetch up to 64 files ahead (16 until the files turn out to be 1 MiB or
+  less) with at most 64 transfers per process (before: 16 and 32), and an
+  HTTP(S) body under 1 MiB records its resume validators only if the
+  transfer fails, so a process killed mid-transfer fetches such a file again
+  instead of resuming it.
 
 The full list, with what to change, is in
 [Compatibility → Upgrading from 1.3](https://astroai.github.io/torchfits/compatibility/#upgrading-from-13).

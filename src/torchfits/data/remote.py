@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import tempfile
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Any, Iterable, Iterator
 
 from torchfits import _cache_store as _store
 
@@ -33,12 +35,14 @@ from torchfits._cache_store import (  # noqa: F401
 )
 from torchfits._sources import (
     HttpSource,
+    Source,
     VosSource,
     canonical_cache_key,
     is_object_store_url,
     open_source,
     redact_uri,
 )
+from torchfits._sources.base import env_snapshot
 from torchfits._sources.http import (  # noqa: F401
     _read_resume_validators as _read_resume_validators,
 )
@@ -77,9 +81,35 @@ _download_locks: dict[_StateKey, threading.Lock] = {}
 #: and streaming image/spectrum datasets; staged cutouts keep 2, since they
 #: hold the staged copies on scratch).
 PREFETCH_AHEAD = 16
+#: The look-ahead once recent fetches were small objects (at most
+#: SMALL_OBJECT_BYTES): those are latency-bound, so many must be in flight.
+PREFETCH_AHEAD_SMALL = 64
+#: Objects up to this size are prefetched into memory and promoted by one
+#: committer thread per process; larger ones stream to disk in their thread.
+SMALL_OBJECT_BYTES = 1024 * 1024
 #: Background transfers running at once per process (the rest queue).
-PREFETCH_CONCURRENCY = 32
+PREFETCH_CONCURRENCY = 64
 _prefetch_slots = threading.BoundedSemaphore(PREFETCH_CONCURRENCY)
+# Consecutive prefetches that were small objects (reset by a large one).
+_small_streak = 0
+
+
+def prefetch_window() -> int:
+    """How many files a dataset prefetches ahead of the one it reads."""
+    return PREFETCH_AHEAD_SMALL if _small_streak >= 2 else PREFETCH_AHEAD
+
+
+def _note_fetched_size(path: Path) -> None:
+    """Feed :func:`prefetch_window` from a fetch that did not go through a
+    prefetch (the first item of an epoch is fetched on demand)."""
+    global _small_streak
+    try:
+        small = path.stat().st_size <= SMALL_OBJECT_BYTES
+    except OSError:
+        return
+    _small_streak = _small_streak + 1 if small else 0
+
+
 _log = logging.getLogger(__name__)
 
 
@@ -136,7 +166,17 @@ def is_http_url(path: str) -> bool:
 
 def is_remote_url(path: str) -> bool:
     """HTTP(S), VOSpace or object-store URL (fetched into the cache)."""
-    return is_http_url(path) or is_vos_path(path) or is_object_store_url(path)
+    # Datasets ask for every item several times an epoch: memoized per string.
+    hit = _remote_memo.get(path)
+    if hit is None:
+        hit = is_http_url(path) or is_vos_path(path) or is_object_store_url(path)
+        if len(_remote_memo) > 65536:
+            _remote_memo.clear()
+        _remote_memo[path] = hit
+    return hit
+
+
+_remote_memo: dict[str, bool] = {}
 
 
 def remote_cache_dir() -> Path:
@@ -209,11 +249,11 @@ def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path]:
     every epoch; the URL parsing, hashing and tier probing behind the answer
     only change with the URL, ``cache_dir`` and the cache environment.
     """
-    memo_key = (
-        url,
-        cache_dir,
-        tuple(os.environ.get(name) for name in _CACHE_ENV),
-        str(_store._CANFAR_ARC),
+    # An explicit cache_dir makes the answer independent of the environment.
+    memo_key: tuple[object, ...] = (
+        (url, os.fspath(cache_dir))
+        if cache_dir is not None
+        else (url, None, env_snapshot(_CACHE_ENV), str(_store._CANFAR_ARC))
     )
     hit = _placements.get(memo_key)
     if hit is not None:
@@ -269,13 +309,36 @@ def _download_vos(path: str, dest: Path, *, scope: PrefetchScope | None = None) 
     )
 
 
-def _download(url: str, dest: Path, *, scope: PrefetchScope | None = None) -> Path:
-    """Fill *dest* with *url*: retries, tiers, budget (caller holds the lock)."""
-    source = open_source(url)
+def _download(
+    url: str,
+    dest: Path,
+    *,
+    scope: PrefetchScope | None = None,
+    source: Source | None = None,
+) -> Path:
+    """Fill *dest* with *url*: retries, tiers, budget (caller holds the lock).
+
+    *source* is the URL's already-opened source when a prefetch found the
+    object too large to keep in memory: its first attempt continues the
+    response it holds.
+    """
+    primed = source is not None
+    if source is None:
+        source = open_source(url)
 
     # One attempt per transport, through the module-level functions (so a
     # caller can substitute the transfer); retries and tiers wrap them.
     def attempt(target: Path) -> Path:
+        nonlocal primed
+        if primed:
+            primed = False
+            _make_dir(target.parent, scope)
+            return _store.fetch_once(
+                source,
+                target,
+                check=_check_for(scope),
+                make_dir=lambda d: _make_dir(d, scope),
+            )
         if isinstance(source, HttpSource):
             return _download_http(url, target, scope=scope)
         if isinstance(source, VosSource):
@@ -298,7 +361,12 @@ def _download(url: str, dest: Path, *, scope: PrefetchScope | None = None) -> Pa
 
 
 def _download_once(
-    cache_key: str, url: str, dest: Path, *, scope: PrefetchScope | None = None
+    cache_key: str,
+    url: str,
+    dest: Path,
+    *,
+    scope: PrefetchScope | None = None,
+    source: Source | None = None,
 ) -> Path:
     # Thread lock covers Dataset/prefetch threads; the flock serializes
     # DataLoader worker *processes* sharing one cache directory.
@@ -311,7 +379,7 @@ def _download_once(
             scope.check()
         if dest.is_file():
             return dest
-        return _download(url, dest, scope=scope)
+        return _download(url, dest, scope=scope, source=source)
 
 
 def _cleanup_state(key: _StateKey) -> None:
@@ -345,6 +413,14 @@ def resolve_local_path(
     # signed-URL signatures are not part of it.
     cache_key, dest = _placement(path, cache_dir)
     key = _state_key(cache_key, dest)
+    if _store.is_verified(dest):
+        # Warm epochs: an entry this process already proved complete and
+        # that has not changed since (one stat).
+        _store.touch(dest)
+        _store.count("remote_hits")
+        if key in _prefetch_threads or key in _prefetch_errors:
+            _cleanup_state(key)
+        return str(dest)
     if dest.is_file():
         if not _store.entry_is_complete_for(open_source(path), dest):
             # Poisoned by an earlier release that cached any 200 body, or a
@@ -377,9 +453,10 @@ def resolve_local_path(
         raise prefetch_error
     if not download:
         return str(dest)
-    result = str(_download_once(cache_key, path, dest))
+    fetched = _download_once(cache_key, path, dest)
+    _note_fetched_size(fetched)
     _cleanup_state(key)
-    return result
+    return str(fetched)
 
 
 def prefetch_urls(
@@ -409,16 +486,22 @@ def prefetch_urls(
             if existing is not None and existing.is_alive():
                 continue
 
+            holder: list[Any] = []
+
             def _job(
                 u: str = url,
                 d: Path = dest,
                 ck: str = cache_key,
                 k: _StateKey = key,
+                holder: list[Any] = holder,
             ) -> None:
-                me = threading.current_thread()
+                me = holder[0]
                 try:
                     with _prefetch_slots:
-                        _download_once(ck, u, d, scope=scope)
+                        if scope is None:
+                            _prefetch_one(ck, u, d)
+                        else:
+                            _download_once(ck, u, d, scope=scope)
                     with _prefetch_lock:
                         if _prefetch_threads.get(k) is me:
                             _prefetch_errors.pop(k, None)
@@ -443,17 +526,149 @@ def prefetch_urls(
                         stacklevel=2,
                     )
 
-            thread = threading.Thread(
-                target=_job, name="torchfits-prefetch", daemon=True
-            )
-            _prefetch_threads[key] = thread
+            handle: Any
+            if scope is None:
+                # Unscoped prefetches share one pool: starting a thread per
+                # file costs more than a small transfer once the
+                # interpreter is busy.
+                handle = _PrefetchHandle()
+            else:
+                handle = threading.Thread(
+                    target=_job, name="torchfits-prefetch", daemon=True
+                )
+            holder.append(handle)
+            _prefetch_threads[key] = handle
             _prefetch_errors.pop(key, None)
             if scope is not None:
                 _prefetch_scopes[key] = scope
                 scope._keys.add(key)
+                handle.start()
             else:
                 _prefetch_scopes.pop(key, None)
-            thread.start()
+                _prefetch_pool().submit(handle.run, _job)
+
+
+class _PrefetchHandle:
+    """A prefetch running on the shared pool, with a thread's ``join`` and
+    ``is_alive`` (callers wait on prefetches without caring where they run)."""
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+
+    def run(self, job: Any) -> None:
+        try:
+            job()
+        finally:
+            self._done.set()
+
+    def is_alive(self) -> bool:
+        return not self._done.is_set()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._done.wait(timeout)
+
+
+_pool: ThreadPoolExecutor | None = None
+_pool_pid = -1
+
+
+def _prefetch_pool() -> ThreadPoolExecutor:
+    """The process's prefetch pool (a forked worker builds its own)."""
+    global _pool, _pool_pid
+    with _commit_guard:
+        if _pool is None or _pool_pid != os.getpid():
+            _pool = ThreadPoolExecutor(
+                PREFETCH_CONCURRENCY, thread_name_prefix="torchfits-prefetch-pool"
+            )
+            _pool_pid = os.getpid()
+        return _pool
+
+
+def _prefetch_one(cache_key: str, url: str, dest: Path) -> None:
+    """One unscoped prefetch: a small object is fetched into memory under its
+    entry lock here and promoted by the committer thread; anything else (a
+    large object, a failure, a source without :meth:`Source.fetch_small`)
+    takes the regular transfer, continuing the response already opened."""
+    global _small_streak
+    source = open_source(url)
+    small = [True]
+
+    def regular() -> Path:
+        primed = getattr(source, "_primed", None) is not None
+        small[0] = False
+        return _download(url, dest, source=source if primed else None)
+
+    try:
+        got = _store.fetch_small_locked(
+            source, dest, limit=SMALL_OBJECT_BYTES, fallback=regular
+        )
+    finally:
+        source.release()
+    if got.held is None:
+        if got.fetched:
+            _small_streak = _small_streak + 1 if small[0] else 0
+        return
+    _small_streak += 1
+    try:
+        _commit_queued(source, dest, got)
+    except Exception:
+        # Promotion failed (and released the lock): the regular path
+        # fetches again, with retries, and reports a lasting failure.
+        _download_once(cache_key, url, dest)
+
+
+_commit_queue: "queue.SimpleQueue[Any] | None" = None
+_commit_pid = -1
+_commit_guard = threading.Lock()
+
+
+def _reset_commit_guard_in_child() -> None:
+    # A forked DataLoader worker must not inherit the guard mid-acquire; its
+    # pool and committer are rebuilt on first use (they are keyed by pid).
+    global _commit_guard
+    _commit_guard = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_commit_guard_in_child)
+
+
+def _commit_queued(source: Source, dest: Path, pending: Any) -> None:
+    """Promote a prefetched body on the committer thread and wait for it.
+
+    One thread doing the filesystem bookkeeping of every small prefetch
+    (lock, partial, validation, rename, sidecar) avoids dozens of prefetch
+    threads contending for the interpreter and the cache directory.
+    """
+    global _commit_queue, _commit_pid
+    with _commit_guard:
+        if _commit_queue is None or _commit_pid != os.getpid():
+            _commit_queue = queue.SimpleQueue()
+            _commit_pid = os.getpid()
+            threading.Thread(
+                target=_committer,
+                args=(_commit_queue,),
+                name="torchfits-commit",
+                daemon=True,
+            ).start()
+        jobs = _commit_queue
+    done = threading.Event()
+    box: list[BaseException] = []
+    jobs.put((source, dest, pending, done, box))
+    done.wait()
+    if box:
+        raise box[0]
+
+
+def _committer(jobs: "queue.SimpleQueue[Any]") -> None:
+    while True:
+        source, dest, pending, done, box = jobs.get()
+        try:
+            _store.promote_small(source, dest, pending)
+        except BaseException as exc:  # handed back to the waiting prefetch
+            box.append(exc)
+        finally:
+            done.set()
 
 
 def retire_prefetches(scope: PrefetchScope) -> list[threading.Thread]:

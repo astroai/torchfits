@@ -18,12 +18,12 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from .remote import (
-    PREFETCH_AHEAD,
     cleanup_downloaded_file,
     ephemeral_scratch_dir,
     is_remote_url,
     PrefetchScope,
     prefetch_urls,
+    prefetch_window,
     resolve_local_path,
     retire_prefetches,
 )
@@ -346,9 +346,18 @@ def _item_read_path(dataset: Any, idx: int) -> str:
             dataset.__dict__["_all_local_files"] = cached
         if cached[2]:
             return path  # type: ignore[no-any-return]
+    # Sequential reads (the common DataLoader order) only add the files that
+    # entered the look-ahead window since the previous item, instead of
+    # re-checking the whole window on every item.
+    end = idx + 1 + prefetch_window()
+    start = idx + 1
+    mark = dataset.__dict__.get("_prefetch_mark")
+    if mark is not None and mark[0] is files and mark[1] == idx - 1:
+        start = max(start, min(mark[2], end))
+    dataset.__dict__["_prefetch_mark"] = (files, idx, max(start, end))
     return _local_read_path(
         path,
-        prefetch_ahead=files[idx + 1 : idx + 1 + PREFETCH_AHEAD],
+        prefetch_ahead=files[start:end],
         cache_dir=dataset.cache_dir,
     )
 
@@ -1243,11 +1252,11 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
             else None
         )
 
+        mark = 0  # look-ahead positions already handed to prefetch
         for i, idx in enumerate(indices):
-            ahead = [
-                sharded_files[indices[j]]
-                for j in range(i + 1, min(i + 1 + PREFETCH_AHEAD, len(indices)))
-            ]
+            end = min(i + 1 + prefetch_window(), len(indices))
+            ahead = [sharded_files[indices[j]] for j in range(max(i + 1, mark), end)]
+            mark = max(mark, end)
             item = sharded_files[idx]
 
             def local(_item: str = item, _ahead: list[str] = ahead) -> str:
@@ -1665,11 +1674,11 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
             else None
         )
 
+        mark = 0  # look-ahead positions already handed to prefetch
         for i, idx in enumerate(indices):
-            ahead = [
-                sharded_files[indices[j]]
-                for j in range(i + 1, min(i + 1 + PREFETCH_AHEAD, len(indices)))
-            ]
+            end = min(i + 1 + prefetch_window(), len(indices))
+            ahead = [sharded_files[indices[j]] for j in range(max(i + 1, mark), end)]
+            mark = max(mark, end)
             path = _local_read_path(
                 sharded_files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
             )

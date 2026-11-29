@@ -23,9 +23,6 @@ from __future__ import annotations
 
 import http.client
 import logging
-import os
-import queue
-import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -33,24 +30,22 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from torchfits import http_util as _http
 from torchfits.http_util import (
     HttpBlockedError,
     HttpRangeNotSatisfied,
     ValidatingRedirectHandler,
     _parse_http_content_range,
-    _PinnedHTTPConnection,
-    _PinnedHTTPSConnection,
+    _pool_for,
+    _quickack,
+    _uses_proxy,
     auth_headers,
     build_http_opener,
     http_request,
     http_timeout,
 )
+from torchfits.http_util import close_connection_pools as close_connection_pools
 
 _log = logging.getLogger(__name__)
-
-# Idle keep-alive connections kept per (scheme, host, port).
-_POOL_IDLE_MAX = 16
 
 
 @dataclass(frozen=True)
@@ -108,117 +103,6 @@ class RangeSource(Protocol):
     def read_range(
         self, start: int, end: int, *, expect: SourceStat | None = None
     ) -> tuple[bytes, SourceStat]: ...
-
-
-def _origin(url: str) -> tuple[str, str, int]:
-    parts = urllib.parse.urlsplit(url)
-    scheme = parts.scheme.lower()
-    port = parts.port or (443 if scheme == "https" else 80)
-    return scheme, (parts.hostname or "").lower(), port
-
-
-def _uses_proxy(url: str) -> bool:
-    """True when urllib would route *url* through an HTTP proxy."""
-    parts = urllib.parse.urlsplit(url)
-    proxies = urllib.request.getproxies()
-    if parts.scheme.lower() not in proxies:
-        return False
-    return not urllib.request.proxy_bypass(parts.hostname or "")
-
-
-class _ConnectionPool:
-    """Idle HTTP/1.1 keep-alive connections for one origin.
-
-    Connections dial only the addresses the SSRF guard pinned for the origin.
-    The pool is per process: a forked worker starts with an empty one rather
-    than sharing its parent's sockets.
-    """
-
-    def __init__(self, scheme: str, host: str, port: int, addrs: tuple[str, ...]):
-        self.scheme = scheme
-        self.host = host
-        self.port = port
-        self.addrs = addrs
-        self._idle: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue()
-
-    def get(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
-        try:
-            idle = self._idle.get_nowait()
-            idle.timeout = timeout
-            if idle.sock is not None:
-                idle.sock.settimeout(timeout)
-            return idle, True
-        except queue.Empty:
-            pass
-        conn: http.client.HTTPConnection
-        if self.scheme == "https":
-            conn = _PinnedHTTPSConnection(
-                self.host, self.addrs, port=self.port, timeout=timeout
-            )
-        else:
-            conn = _PinnedHTTPConnection(
-                self.host, self.addrs, port=self.port, timeout=timeout
-            )
-        return conn, False
-
-    def put(self, conn: http.client.HTTPConnection) -> None:
-        if self._idle.qsize() >= _POOL_IDLE_MAX:
-            conn.close()
-            return
-        self._idle.put(conn)
-
-    def close(self) -> None:
-        while True:
-            try:
-                self._idle.get_nowait().close()
-            except queue.Empty:
-                return
-
-
-_pools_lock = threading.Lock()
-_pools: dict[tuple[int, str, str, int], _ConnectionPool] = {}
-
-
-def _pool_for(url: str) -> _ConnectionPool:
-    scheme, host, port = _origin(url)
-    key = (os.getpid(), scheme, host, port)
-    with _pools_lock:
-        pool = _pools.get(key)
-        if pool is None:
-            # Resolve (and SSRF-validate) once per origin and process.
-            pool = _ConnectionPool(scheme, host, port, _http._resolve_public_addrs(url))
-            _pools[key] = pool
-        return pool
-
-
-def close_connection_pools() -> None:
-    """Close every idle keep-alive connection (tests, fork hygiene)."""
-    with _pools_lock:
-        pools = list(_pools.values())
-        _pools.clear()
-    for pool in pools:
-        pool.close()
-
-
-_TCP_QUICKACK = getattr(socket, "TCP_QUICKACK", None)
-
-
-def _quickack(conn: http.client.HTTPConnection) -> None:
-    """Ask Linux to ACK the response at once on a reused connection.
-
-    A keep-alive connection leaves TCP's quick-ACK start-up mode, and a
-    server that writes the status line and the body separately (Nagle on
-    its side) then waits for the client's delayed ACK -- 40 ms per ranged
-    GET, more than a WAN round trip. The flag is not sticky, so it is set
-    before every response.
-    """
-    sock = conn.sock
-    if _TCP_QUICKACK is None or sock is None:
-        return
-    try:
-        sock.setsockopt(socket.IPPROTO_TCP, _TCP_QUICKACK, 1)
-    except OSError:
-        pass
 
 
 def _stat_from_headers(headers: Any, total: int | None) -> SourceStat | None:
