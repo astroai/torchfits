@@ -412,6 +412,9 @@ without loading them, and compress images with fpack's controls.
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
 
+- **`row_slice=` on every table read.** `table.read_torch` takes the same
+  0-based `row_slice=` as `table.read`, `table.scan` and the table datasets
+  (`start_row` / `num_rows` keep working and select the same rows).
 - **One base class for torchfits errors.** `torchfits.TorchFitsError` is a
   base of every exception torchfits raises on purpose (`HDUNotFoundError`,
   `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and

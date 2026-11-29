@@ -193,6 +193,7 @@ torchfits.table.read_torch(
     return_header=False,
     where=None,
     *,
+    row_slice=None,
     shape_cells=False,
 )
 ```
@@ -202,7 +203,8 @@ torchfits.table.read_torch(
 | `path` | `str` | *(required)* | FITS file path |
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Columns to return (`None` = all) |
-| `start_row` | `int` | `1` | 1-based first row |
+| `row_slice` | `slice`, `(start, stop)` or `None` | `None` | 0-based row window, the same argument `table.read`, `table.scan` and the table datasets take; a window past the last row is empty |
+| `start_row` | `int` | `1` | 1-based first row (older spelling: `row_slice=(a, b)` is `start_row=a + 1, num_rows=b - a`; pass one form or the other) |
 | `num_rows` | `int` | `-1` | Row count (`-1` = through end; `0` returns every column empty, with its usual dtype, as a 0-row table does) |
 | `device` | `str` | `"cpu"` | `"cpu"`, `"cuda"`, `"mps"` |
 | `mmap` | `bool` or `str` | `"auto"` | `True` / `False` / `"auto"` (`"auto"` → mmap on) |

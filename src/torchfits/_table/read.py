@@ -502,12 +502,19 @@ def read_torch(
     return_header: bool = False,
     where: str | None = None,
     *,
+    row_slice: Optional[slice | tuple[int, int]] = None,
     shape_cells: bool = False,
 ) -> Any:
     """Read a FITS table as dataframe columns mapped to ``torch.Tensor`` values.
 
     Prefer this ``table.read_torch`` entry point for new code. For Arrow
     dataframes use :func:`read` / :func:`read_arrow`.
+
+    ``row_slice`` selects rows as in :func:`read` and :func:`scan`: a
+    0-based ``slice(start, stop)`` or ``(start, stop)`` pair. The older
+    ``start_row`` (1-based) / ``num_rows`` pair selects the same rows
+    (``row_slice=(a, b)`` is ``start_row=a + 1, num_rows=b - a``); pass one
+    form or the other.
 
     ``hdu`` is an index or EXTNAME (not ``None`` / ``\"auto\"``). Optional
     ``where`` accepts only simple numeric predicates (compare / ``BETWEEN`` /
@@ -522,6 +529,14 @@ def read_torch(
     tensor of shape ``(nrows, *cell)``: ``TDIM = '(a,b)'`` gives
     ``(nrows, b, a)``.
     """
+    if row_slice is not None:
+        if start_row != 1 or num_rows != -1:
+            raise ValueError(
+                "read_torch() takes row_slice= or start_row=/num_rows=, not both"
+            )
+        from .utils import _normalize_row_slice
+
+        start_row, num_rows = _normalize_row_slice(row_slice)
     path = coerce_fits_path(path)
     guard_fits_path(path)
     path, hdu = _localize_remote_table(
@@ -543,6 +558,12 @@ def read_torch(
     if not (isinstance(hdu, int) and columns is None):
         _header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
     import torchfits
+
+    if row_slice is not None and start_row > 1:
+        # A window that starts past the last row is empty, as in read() and
+        # scan(); the engine's 1-based reader refuses it.
+        if start_row > torchfits.read_nrows(path, hdu):
+            start_row, num_rows = 1, 0
 
     # Lazy import: table_api path must not pull hdu during _table.read import.
     from .._io_engine.table_api import read_table as _engine_read_table
