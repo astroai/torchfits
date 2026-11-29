@@ -764,6 +764,94 @@ torchfits.write_tensor("packed.fits", tensor, quantize="robust", overwrite=True)
 torchfits.write_tensor("checked.fits", tensor, checksum=True, overwrite=True)
 ```
 
+### `image.writer()`
+
+Write an image larger than memory -- a mosaic, a cube -- one section at a
+time: the image counterpart of [`table.writer()`](api-tables.md#tablewriter).
+
+```python
+torchfits.image.writer(
+    path,
+    shape,
+    dtype,
+    *,
+    header=None,
+    compress=False,
+    tile_shape=None,
+    quantize_level=None,
+    quantize_method=None,
+    dither_seed=None,
+    checksum=False,
+    overwrite=False,
+)
+```
+
+`shape` is in tensor axis order (`(ny, nx)`, `(nz, ny, nx)`); `dtype` is a
+torch or NumPy dtype (or its name): `uint8`, `int8`, `int16`, `uint16`,
+`int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`. `header=`,
+`checksum=`, `overwrite=` and the tile-compression keywords behave as in
+[`write()`](#write) (`quantize=` and `int_to_float=` are not available: they
+need the whole image).
+
+**Returns:** an `ImageWriter` with `write(block, at=None)`, `close()`,
+`abort()`, `rows_written`, `tile_rows`, `shape`, `dtype` and `closed`; it is a
+context manager (`close()` on a clean exit, `abort()` on an exception).
+
+```python
+import torch
+import torchfits
+
+ny, nx = 8192, 8192
+with torchfits.image.writer("mosaic.fits", (ny, nx), torch.float32) as w:
+    for y in range(0, ny, 512):
+        w.write(torch.zeros(512, nx))  # the next 512 rows
+
+# Boxes anywhere, in any order (uncompressed images only)
+with torchfits.image.writer("tiles.fits", (4096, 4096), "int16") as w:
+    w.write(torch.ones(512, 512, dtype=torch.int16), at=(1024, 2048))
+
+# Tile-compressed: bands of whole tile rows, in order
+with torchfits.image.writer(
+    "mosaic.fits.fz", (ny, nx), torch.float32, compress="RICE_1", tile_shape=(64, 64)
+) as w:
+    for y in range(0, ny, 512):
+        w.write(torch.zeros(512, nx))
+```
+
+- **Sections.** `write(block)` with `at=None` continues after the rows
+  written so far: `block` holds whole rows along the first axis
+  (`block.shape[1:] == shape[1:]`), or is one plane of a cube
+  (`block.shape == shape[1:]`). `at=(z, y, x)` (one start index per axis,
+  tensor order) places a box of any shape; a block with fewer axes than the
+  image gets leading axes of length 1. Blocks are cast to `dtype` when that is
+  safe (`int16` into `int32`, `bool` into any integer) or a float narrowing
+  (`float64` into `float32`); anything that could wrap or truncate raises
+  `TypeError`. A block that cannot be written raises and abandons the image.
+- **Uncompressed images** are written as the primary HDU, with exactly the
+  header and pixel storage [`write()`](#write) would give the whole array
+  (unsigned and `int8` conventions included): the data unit is pre-sized as a
+  sparse file and each section's big-endian bytes are written in place, so
+  sections may come in any order and may overwrite each other. Pixels never
+  written read as zero.
+- **Tile-compressed images** (`compress=`) are written as `write(compress=)`
+  lays them out (an empty primary plus one compressed image extension).
+  Sections must be bands of whole tile rows along the first axis
+  (`tile_rows` rows, the tile height; only the last band may be shorter),
+  written in order -- anything else raises `ValueError`. Each band's tiles
+  are encoded on the thread pool like a whole-image write; the compressed
+  data are byte-identical to `write()` of the whole array for a fixed
+  `dither_seed`. 1-3 dimensional images only; `close()` refuses an image
+  that is not complete.
+- **Bounded memory.** One block (plus its big-endian copy, or one band of
+  tiles) is in memory at a time. An 8192 x 8192 `float32` mosaic in 512-row
+  bands peaks ~50 MiB above the interpreter; `write()` of the array, ~530 MiB.
+- **Atomic.** The image goes to a temp file next to `path`, published only
+  when `close()` succeeds (`TORCHFITS_FSYNC=1` makes the publish durable, as
+  for `write()`). An exception, a failed `write()` or `abort()` leaves an
+  existing `path` byte-identical and no partial file behind.
+  `checksum=True` stamps `DATASUM`/`CHECKSUM` at `close()`, which reads the
+  data unit once.
+
 ---
 
 ## HDU Mutation

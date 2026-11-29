@@ -701,12 +701,16 @@ bool write_codec_supported(int compress_type) {
     }
 }
 
-// Tile geometry of a whole-image write, in CFITSIO's row (tile) order.
+// Tile geometry of a write, in CFITSIO's row (tile) order. `first` / `last`
+// are the image section the caller's array holds (1-based, inclusive): the
+// whole image, or a band of whole tile rows along the slowest axis.
 struct TileGrid {
     int ndim = 0;
     long naxis[kMaxCompressDim] = {1, 1, 1, 1, 1, 1};
     long tilesize[kMaxCompressDim] = {1, 1, 1, 1, 1, 1};
     long tiledim[kMaxCompressDim] = {1, 1, 1, 1, 1, 1};
+    long first[kMaxCompressDim] = {1, 1, 1, 1, 1, 1};
+    long last[kMaxCompressDim] = {1, 1, 1, 1, 1, 1};
     int64_t ntiles = 1;
 
     // 1-based row -> tile pixel bounds.
@@ -734,8 +738,8 @@ void prepare_and_encode(fitsfile* encoder_view, const TileGrid& grid, int64_t ro
     long thistilesize = 1;
     for (int i = 0; i < grid.ndim; ++i) {
         thistilesize *= tlpixel[i] - tfpixel[i] + 1;
-        fpixel[i] = 1;
-        lpixel[i] = grid.naxis[i];
+        fpixel[i] = grid.first[i];
+        lpixel[i] = grid.last[i];
     }
     std::memset(scratch, 0, static_cast<size_t>(pixlen) * static_cast<size_t>(thistilesize));
     imcomp_merge_overlap(scratch, pixlen, grid.ndim, tfpixel, tlpixel, nullptr,
@@ -752,7 +756,7 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
                         void* array, void* nulval, int* status) {
 #if CFITSIO_MAJOR == 4 && CFITSIO_MINOR == 7 && defined(TORCHFITS_CFITSIO_HAS_DISKFILE_FD)
     if (*status > 0 || fptr == nullptr || fptr->Fptr == nullptr || array == nullptr) return false;
-    if (first != 1 || !write_datatype_supported(datatype)) return false;
+    if (first < 1 || nelements < 1 || !write_datatype_supported(datatype)) return false;
     const int threads = core::available_threads();
     if (threads < 2) return false;
     if (nelements < g_min_pixels.load(std::memory_order_relaxed)) return false;
@@ -780,9 +784,31 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
         if (grid.naxis[i] <= 0 || grid.tilesize[i] <= 0) return false;
         grid.tiledim[i] = (grid.naxis[i] - 1) / grid.tilesize[i] + 1;
         grid.ntiles *= grid.tiledim[i];
+        grid.first[i] = 1;
+        grid.last[i] = grid.naxis[i];
         total *= grid.naxis[i];
     }
-    if (total != nelements || grid.ntiles < 3) return false;
+    // The whole image, or (a streamed write, torchfits.image.writer) a band
+    // of whole tile rows along the slowest axis, which is one contiguous run
+    // of tiles: [tile_begin, tile_end) in 0-based tile order. Nothing else
+    // maps to whole tiles; CFITSIO's serial path handles it.
+    const int slow = grid.ndim - 1;
+    const int64_t slab = total / grid.naxis[slow];  // pixels per slowest-axis index
+    const int64_t offset = first - 1;
+    if (offset + nelements > total || offset % slab != 0 || nelements % slab != 0) return false;
+    const long band_first = static_cast<long>(offset / slab);  // 0-based, inclusive
+    const long band_end = static_cast<long>((offset + nelements) / slab);  // exclusive
+    const long band_tile = grid.tilesize[slow];
+    if (band_first % band_tile != 0) return false;
+    if (band_end != grid.naxis[slow] && band_end % band_tile != 0) return false;
+    grid.first[slow] = band_first + 1;
+    grid.last[slow] = band_end;
+    const int64_t tiles_per_band = grid.ntiles / grid.tiledim[slow];
+    const int64_t tile_begin = static_cast<int64_t>(band_first / band_tile) * tiles_per_band;
+    const int64_t tile_end =
+        static_cast<int64_t>((band_end - 1) / band_tile + 1) * tiles_per_band;
+    const int64_t band_tiles = tile_end - tile_begin;
+    if (band_tiles < 3) return false;
 
     // Scratch sizing exactly as fits_write_compressed_img().
     int pixlen = 0;
@@ -819,11 +845,13 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
     if (nulval != nullptr) std::memcpy(nullbuf, nulval, datatype_bytes(datatype));
     void* nullval = nullbuf;
 
-    std::vector<EncodedTile> tiles(static_cast<size_t>(grid.ntiles));
+    // tiles[i] is tile row tile_begin + i + 1.
+    std::vector<EncodedTile> tiles(static_cast<size_t>(band_tiles));
 
-    // Tile 1 on the live handle: it may pick the dither seed (ZDITHER0) from
-    // the clock or from its own pixels, and record it in the header, exactly
-    // where the serial write does.
+    // The first tile on the live handle: tile 1 may pick the dither seed
+    // (ZDITHER0) from the clock or from its own pixels, and record it in the
+    // header, exactly where the serial write does. (A later band's first tile
+    // only reads the settled parameters, like every other tile.)
     {
         auto scratch = new_scratch();
         if (!scratch) {
@@ -831,9 +859,9 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
             *status = MEMORY_ALLOCATION;
             return true;
         }
-        prepare_and_encode(fptr, grid, 1, datatype, pixlen, scratch.get(), array, nullcheck,
-                           nullval, &tiles[0]);
-        store_tile(fptr, 1, tiles[0], status);
+        prepare_and_encode(fptr, grid, tile_begin + 1, datatype, pixlen, scratch.get(), array,
+                           nullcheck, nullval, &tiles[0]);
+        store_tile(fptr, static_cast<long>(tile_begin + 1), tiles[0], status);
         if (*status > 0) return true;
     }
 
@@ -844,7 +872,7 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
     fitsfile encoder_view{fptr->HDUposition, &snapshot};
 
     std::mutex store_mutex;
-    int64_t next_store = 1;  // index into `tiles` (row - 1); guarded by store_mutex
+    int64_t next_store = 1;  // index into `tiles`; guarded by store_mutex
     std::atomic<bool> failed{false};
     auto drain = [&](bool wait) {
         std::unique_lock<std::mutex> lock(store_mutex, std::defer_lock);
@@ -853,19 +881,19 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
         } else if (!lock.try_lock()) {
             return;  // another thread is storing; it will reach our tiles
         }
-        while (next_store < grid.ntiles &&
+        while (next_store < band_tiles &&
                tiles[static_cast<size_t>(next_store)].ready.load(std::memory_order_acquire)) {
-            store_tile(fptr, static_cast<long>(next_store + 1),
+            store_tile(fptr, static_cast<long>(tile_begin + next_store + 1),
                        tiles[static_cast<size_t>(next_store)], status);
             if (*status > 0) failed.store(true, std::memory_order_relaxed);
             ++next_store;
         }
     };
 
-    const int64_t remaining = grid.ntiles - 1;
+    const int64_t remaining = band_tiles - 1;
     const int64_t target_chunks = std::min<int64_t>(remaining, static_cast<int64_t>(threads) * 16);
     const int64_t grain = (remaining + target_chunks - 1) / target_chunks;
-    core::parallel_for(1, grid.ntiles, grain, [&](int64_t b, int64_t e) {
+    core::parallel_for(1, band_tiles, grain, [&](int64_t b, int64_t e) {
         auto scratch = new_scratch();
         for (int64_t i = b; i < e; ++i) {
             EncodedTile& tile = tiles[static_cast<size_t>(i)];
@@ -875,8 +903,8 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
                 ffpmsg("Out of memory (fits_write_compress_img)");
                 tile.status = MEMORY_ALLOCATION;
             } else {
-                prepare_and_encode(&encoder_view, grid, i + 1, datatype, pixlen, scratch.get(),
-                                   array, nullcheck, nullval, &tile);
+                prepare_and_encode(&encoder_view, grid, tile_begin + i + 1, datatype, pixlen,
+                                   scratch.get(), array, nullcheck, nullval, &tile);
             }
             tile.ready.store(true, std::memory_order_release);
         }

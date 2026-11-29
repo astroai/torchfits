@@ -26,6 +26,7 @@ __version__ = "1.3.3"
 
 _NAMESPACES: dict[str, str] = {
     "table": "torchfits.table",
+    "image": "torchfits.image",
     "cache": "torchfits.cache",
     "transforms": "torchfits.transforms",
     "data": "torchfits.data",

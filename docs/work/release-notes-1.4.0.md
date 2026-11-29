@@ -31,6 +31,25 @@ without loading them, and compress images with fpack's controls.
           w.write(batch)
   ```
 
+- **Streaming image writes.** `torchfits.image.writer()` writes a mosaic or
+  cube larger than memory section by section -- row bands, cube planes, or
+  boxes anywhere in any order for uncompressed images; bands of whole tile
+  rows for tile-compressed ones, encoded on all cores -- and publishes it
+  atomically on close, with `checksum=True` stamped then. The result matches
+  `write()` of the whole array (byte-identical uncompressed files and
+  compressed data for a fixed `dither_seed`). An 8192 x 8192 `float32`
+  mosaic in 512-row bands takes as long as `write()` of the array (0.12 s
+  uncompressed, 0.76 s RICE_1 on 4 cores) at ~50 MiB peak memory instead of
+  ~530 MiB.
+
+  ```python
+  with torchfits.image.writer(
+      "mosaic.fits.fz", (8192, 8192), torch.float32, compress="RICE_1"
+  ) as w:
+      for y in range(0, 8192, 512):
+          w.write(make_band(y))  # (512, 8192)
+  ```
+
 - **Native `where=` without PyTorch.** `table.read`, `table.scan`,
   `table.scan_torch(where=...)` (new) and the table datasets evaluate a
   conjunction of numeric comparisons natively, one row window at a time, and

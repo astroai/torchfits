@@ -63,7 +63,10 @@ TORCHFITS_CORE_API int read_image_pixels(fitsfile* fptr, int datatype, LONGLONG 
 
 // fits_write_img (nulval == nullptr) or fits_write_imgnull, with the tiles of
 // a whole-image write to a freshly created compressed HDU encoded
-// concurrently. Byte-identical to the serial call.
+// concurrently. Byte-identical to the serial call. A band of whole tile rows
+// along the slowest axis (`first` / `nelements` on tile-row boundaries, or
+// ending at the image end) whose tiles were never written -- the streamed
+// writes of torchfits.image.writer(), in order -- takes the same path.
 TORCHFITS_CORE_API int write_image_pixels(fitsfile* fptr, int datatype, LONGLONG first,
                                           LONGLONG nelements, void* array, void* nulval,
                                           int* status);

@@ -2155,6 +2155,17 @@ void bind_fits(nb::module_& m) {
         .def_prop_ro("height", &SubsetReader::height)
         .def_prop_ro("hdu", &SubsetReader::hdu);
 
+    nb::class_<ImageStreamWriter>(m, "ImageStreamWriter")
+        .def(nb::init<const std::string&, const std::vector<int64_t>&, const std::string&, int,
+                      nb::handle, nb::handle, int>(),
+             nb::arg("path"), nb::arg("shape"), nb::arg("storage"), nb::arg("compression_type"),
+             nb::arg("options").none(), nb::arg("header").none(), nb::arg("reserve_keys") = 0)
+        .def("write_rows", &ImageStreamWriter::write_rows, nb::arg("block"), nb::arg("first_row"))
+        .def("close", &ImageStreamWriter::close)
+        .def_prop_ro("rows_written", &ImageStreamWriter::rows_written)
+        .def_prop_ro("tile_rows", &ImageStreamWriter::tile_rows)
+        .def_prop_ro("closed", &ImageStreamWriter::closed);
+
     m.def("read_full", [](const std::string& filename, int hdu_num, bool use_mmap) {
         native::Tensor tensor;
         {
