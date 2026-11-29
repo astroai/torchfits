@@ -292,7 +292,7 @@ FEATURES: tuple[Feature, ...] = (
     Feature(
         "Time columns (`TIMESYS`, `MJDREF`, `TIMEUNIT`) as timestamps",
         "Supported (opt-in)",
-        "`time_columns=` on `table.read` / `scan` / `to_pandas` / `to_polars` and the root `to_arrow`: Arrow timestamps from the FITS 4.0 time keywords (metadata only, no WCS); UTC is `tz=\"UTC\"` with leap seconds counted, other uniform scales are naive with the scale in the field metadata; `UT1` and `LOCAL` are refused. See [Time columns](api-tables.md#time-columns)",
+        '`time_columns=` on `table.read` / `scan` / `to_pandas` / `to_polars` and the root `to_arrow`: Arrow timestamps from the FITS 4.0 time keywords (metadata only, no WCS); UTC is `tz="UTC"` with leap seconds counted, other uniform scales are naive with the scale in the field metadata; `UT1` and `LOCAL` are refused. See [Time columns](api-tables.md#time-columns)',
         (
             "tests/test_table_time_columns.py::test_relative_tt_times_use_the_split_reference_and_timezero",
             "tests/test_table_time_columns.py::test_utc_offsets_count_leap_seconds",
