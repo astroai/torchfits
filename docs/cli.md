@@ -304,7 +304,33 @@ torchfits convert catalog.fits -o catalog.csv -e 1 -c RA,DEC,MAG_G
 
 # Pushdown row filtering (STILTS-style SQL predicate)
 torchfits convert catalog.fits -o filtered.parquet -e 1 -w "MAG_G < 19.5 AND DEC > 0" -c RA,DEC,MAG_G
+
+# First 100 rows; rows 1000-1999 (0-based, half-open)
+torchfits convert catalog.fits head.fits --row-slice :100
+torchfits convert catalog.fits part.csv --row-slice 1000:2000
+
+# Append the rows of several tables into one (ftmerge / STILTS tcat)
+torchfits convert tile1.fits tile2.fits tile3.fits merged.fits -e 1
 ```
+
+`--row-slice START:STOP` exports the 0-based, half-open row range
+`[START, STOP)`; either end may be left out (`:100` is the first 100 rows,
+`500:` everything from row 500), and a `STOP` past the last row is clamped. It
+is the same range as `table.read(row_slice=...)` and is applied before
+`--where`, which then filters the rows inside the range. A bound that is not a
+non-negative integer, or a range that selects no rows (`STOP <= START`), is a
+usage error (exit `2`).
+
+Several INPUT tables (the `-e` HDU of each) are written as one table, their
+rows appended in the order given: every input must have the selected columns
+with the same Arrow types (and, for a FITS output, the same stored `TFORMn`,
+`TSCALn`/`TZEROn`, `TNULLn` and `TDIMn`), otherwise the command is a usage
+error (exit `2`) naming the file and column; project common columns with
+`--columns`. `--where` applies to every input. A FITS output takes its header
+(EXTNAME, column cards, other keywords) from the first input and streams the
+stored rows like a single-input convert; it does not accept variable-length
+(`P`/`Q`) columns from several inputs (convert to Parquet or Arrow instead).
+`--row-slice` takes a single input.
 
 `--to fits` (or a `.fits` OUTPUT) copies the table HDU in its stored form:
 column formats (`TFORMn`), `TSCALn`/`TZEROn`, `TNULLn` sentinels, `TDIMn`,

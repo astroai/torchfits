@@ -70,6 +70,16 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
         help="comma-separated column names to keep (table convert)",
     )
     parser.add_argument(
+        "--row-slice",
+        metavar="START:STOP",
+        default=None,
+        help=(
+            "0-based half-open row range to export, either end optional "
+            "(e.g. :100 for the first 100 rows; table convert; "
+            "applied before --where)"
+        ),
+    )
+    parser.add_argument(
         "--bands",
         help=(
             "comma-separated HDU indices for png "
@@ -149,6 +159,27 @@ def _parse_columns(raw: str | None) -> list[str] | None:
     if not cols:
         raise UsageError("--columns requires at least one column name")
     return cols
+
+
+def _parse_row_slice(raw: str | None) -> tuple[int, int | None] | None:
+    """``START:STOP`` (0-based, half-open, either end optional) -> bounds."""
+    if raw is None:
+        return None
+    start_s, sep, stop_s = raw.partition(":")
+    if not sep:
+        raise UsageError(
+            f"--row-slice must be START:STOP (e.g. :100 or 10:20), got {raw!r}"
+        )
+    try:
+        start = int(start_s) if start_s.strip() else 0
+        stop = int(stop_s) if stop_s.strip() else None
+    except ValueError as exc:
+        raise UsageError(f"--row-slice bounds must be integers, got {raw!r}") from exc
+    if start < 0 or (stop is not None and stop < 0):
+        raise UsageError(f"--row-slice bounds must be non-negative, got {raw!r}")
+    if stop is not None and stop <= start:
+        raise UsageError(f"--row-slice {raw} selects no rows (need START < STOP)")
+    return start, stop
 
 
 def _parse_hdu_list(raw: str, *, flag: str) -> list[int]:
@@ -267,12 +298,29 @@ def _where_row_indices(path: str, hdu: int, where: str) -> Any:
     return np.flatnonzero(np.asarray(flags.to_numpy(zero_copy_only=False), dtype=bool))
 
 
+def _row_bounds(
+    row_range: tuple[int, int | None] | None, nrows: int
+) -> tuple[int, int]:
+    """``--row-slice`` clamped to the table: ``[first, last)``."""
+    if row_range is None:
+        return 0, nrows
+    start, stop = row_range
+    last = nrows if stop is None else min(stop, nrows)
+    return min(start, last), last
+
+
 # Source bytes read per chunk by the streamed FITS -> FITS convert.
 _RAW_CHUNK_BYTES = 8 << 20
 
 
 def _convert_table_to_fits(
-    path: str, output: str, hdu: int, columns: list[str] | None, where: str | None
+    path: str,
+    output: str,
+    hdu: int,
+    columns: list[str] | None,
+    where: str | None,
+    row_range: tuple[int, int | None] | None = None,
+    more: list[tuple[str, int]] | None = None,
 ) -> None:
     """FITS table -> FITS table, keeping the column layout and metadata.
 
@@ -286,6 +334,10 @@ def _convert_table_to_fits(
     by the chunk size and every cell is byte-identical. A selection with a
     variable-length column (whose cells live in the heap) is rewritten from
     the materialized table instead.
+
+    ``more`` lists further ``(path, hdu)`` tables whose rows are appended
+    (``ftmerge`` / STILTS ``tcat``); their selected columns must be stored
+    exactly like the first table's, and they stream the same way.
     """
     from torchfits._table.write import _resolve_table_hdu_index_and_columns
 
@@ -299,14 +351,61 @@ def _convert_table_to_fits(
         if missing:
             raise UsageError(f"--columns: unknown column(s): {', '.join(missing)}")
         selected = list(dict.fromkeys(columns))
+    sources = [(path, target_hdu, header_map)]
+    for extra_path, extra_hdu in more or []:
+        extra_index, extra_map, _cols, _ = _resolve_table_hdu_index_and_columns(
+            extra_path, extra_hdu
+        )
+        _check_same_stored_columns(path, header_map, extra_path, extra_map, selected)
+        sources.append((extra_path, extra_index, extra_map))
     if _raw_copy_spans(header_map, selected) is None:
+        if len(sources) > 1:
+            raise UsageError(
+                "appending tables into a FITS output needs fixed-width columns; "
+                "the selection has variable-length (P/Q) columns: convert to "
+                "parquet or arrow instead"
+            )
         _convert_table_to_fits_materialized(
-            path, output, target_hdu, header_map, selected, where
+            path, output, target_hdu, header_map, selected, where, row_range
         )
         return
-    _convert_table_to_fits_streamed(
-        path, output, target_hdu, header_map, selected, where
-    )
+    _convert_table_to_fits_streamed(sources, output, selected, where, row_range)
+
+
+def _check_same_stored_columns(
+    first: str,
+    first_map: dict[str, Any],
+    path: str,
+    header_map: dict[str, Any],
+    selected: list[str],
+) -> None:
+    """Refuse appending a table whose selected columns are stored differently.
+
+    Rows are appended as stored bytes, so every selected column needs the same
+    TFORM, TSCAL/TZERO, TNULL and TDIM as in the first input.
+    """
+    from torchfits import fits_schema
+
+    names = set(fits_schema.table_column_names(header_map))
+    missing = [name for name in selected if name not in names]
+    if missing:
+        raise UsageError(f"{path}: no column(s) {', '.join(missing)} to append")
+    if _raw_copy_spans(header_map, selected) is None:
+        raise UsageError(
+            f"{path}: appending tables into a FITS output needs fixed-width "
+            "columns, not variable-length (P/Q) ones; convert to parquet or "
+            "arrow instead"
+        )
+    want = _stored_column_schema(first_map, selected)
+    got = _stored_column_schema(header_map, selected)
+    for name in selected:
+        a = {k: v for k, v in want[name].items() if k != "unit"}
+        b = {k: v for k, v in got[name].items() if k != "unit"}
+        if a != b:
+            raise UsageError(
+                f"{path}: column {name} is stored as {b}, but as {a} in {first}; "
+                "appended tables need identical column formats"
+            )
 
 
 def _raw_copy_spans(
@@ -384,16 +483,18 @@ def _chunk_where_mask(
 
 
 def _convert_table_to_fits_streamed(
-    path: str,
+    sources: list[tuple[str, int, dict[str, Any]]],
     output: str,
-    hdu: int,
-    header_map: dict[str, Any],
     selected: list[str],
     where: str | None,
+    row_range: tuple[int, int | None] | None = None,
 ) -> None:
-    import numpy as np
+    """Stream the stored rows of each ``(path, hdu, header)`` source in turn.
 
-    from torchfits._io_engine._hdu_splice import hdu_byte_spans, open_fits_bytes
+    The output header (EXTNAME, column cards, other keywords) comes from the
+    first source; every source's selected columns are laid out identically
+    (``_check_same_stored_columns``), so their rows append byte for byte.
+    """
     from torchfits._table.write import (
         _resolve_table_hdu_index_and_columns,
         _rewrite_table_header,
@@ -402,12 +503,10 @@ def _convert_table_to_fits_streamed(
     from torchfits._table.write_stream import TableWriter
     from torchfits._where import parse_where_expression, where_columns_from_ast
 
-    src_spans = _raw_copy_spans(header_map, selected) or {}
+    path, hdu, header_map = sources[0]
     schema = _stored_column_schema(header_map, selected)
     header = _rewrite_table_header(path, hdu, header_map, selected)
     ascii_table = str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
-    nrows = int(header_map.get("NAXIS2", 0) or 0)
-    width = int(header_map.get("NAXIS1", 0) or 0)
     ast = parse_where_expression(where) if where else None
     refs = sorted(set(where_columns_from_ast(ast))) if ast is not None else []
 
@@ -424,42 +523,79 @@ def _convert_table_to_fits_streamed(
         out_map = _resolve_table_hdu_index_and_columns(writer._temp, 1)[1]
         dst_spans = _table_column_spans(out_map) or {}
         out_width = int(out_map.get("NAXIS1", 0) or 0)
-        if any(src_spans[n][1] != dst_spans.get(n, (0, -1))[1] for n in selected):
-            raise IoError(f"{path}: cannot map the selected columns onto the output")
-        identity = out_width == width and all(
-            src_spans[n][0] == dst_spans[n][0] for n in selected
-        )
-        if nrows == 0 or width == 0:
-            return
-        chunk = max(1, _RAW_CHUNK_BYTES // width)
-        data_start = hdu_byte_spans(path)[hdu][1]
-        with open_fits_bytes(path) as fh:
-            fh.seek(data_start)
-            for start in range(0, nrows, chunk):
-                count = min(chunk, nrows - start)
-                raw = fh.read(count * width)
-                if len(raw) != count * width:
-                    raise IoError(f"{path}: table HDU {hdu} data is truncated")
-                rows = np.frombuffer(raw, dtype=np.uint8).reshape(count, width)
-                if ast is not None:
-                    rows = rows[
-                        _chunk_where_mask(
-                            path, hdu, start, start + count, where or "", ast, refs
-                        )
-                    ]
-                if not len(rows):
-                    continue
-                if identity:
-                    out = np.ascontiguousarray(rows)
-                else:
-                    out = np.full(
-                        (len(rows), out_width), 0x20 if ascii_table else 0, np.uint8
+        for src_path, src_hdu, src_map in sources:
+            _append_stored_rows(
+                writer,
+                src_path,
+                src_hdu,
+                src_map,
+                selected,
+                dst_spans,
+                out_width,
+                ascii_table,
+                (where, ast, refs),
+                row_range,
+            )
+
+
+def _append_stored_rows(
+    writer: Any,
+    path: str,
+    hdu: int,
+    header_map: dict[str, Any],
+    selected: list[str],
+    dst_spans: dict[str, tuple[int, int]],
+    out_width: int,
+    ascii_table: bool,
+    predicate: tuple[str | None, Any, list[str]],
+    row_range: tuple[int, int | None] | None,
+) -> None:
+    """Copy one source table's selected rows/columns into ``writer``."""
+    import numpy as np
+
+    from torchfits._io_engine._hdu_splice import hdu_byte_spans, open_fits_bytes
+
+    where, ast, refs = predicate
+    src_spans = _raw_copy_spans(header_map, selected) or {}
+    nrows = int(header_map.get("NAXIS2", 0) or 0)
+    width = int(header_map.get("NAXIS1", 0) or 0)
+    first, last = _row_bounds(row_range, nrows)
+    if any(src_spans[n][1] != dst_spans.get(n, (0, -1))[1] for n in selected):
+        raise IoError(f"{path}: cannot map the selected columns onto the output")
+    identity = out_width == width and all(
+        src_spans[n][0] == dst_spans[n][0] for n in selected
+    )
+    if first >= last or width == 0:
+        return
+    chunk = max(1, _RAW_CHUNK_BYTES // width)
+    data_start = hdu_byte_spans(path)[hdu][1]
+    with open_fits_bytes(path) as fh:
+        fh.seek(data_start + first * width)
+        for start in range(first, last, chunk):
+            count = min(chunk, last - start)
+            raw = fh.read(count * width)
+            if len(raw) != count * width:
+                raise IoError(f"{path}: table HDU {hdu} data is truncated")
+            rows = np.frombuffer(raw, dtype=np.uint8).reshape(count, width)
+            if ast is not None:
+                rows = rows[
+                    _chunk_where_mask(
+                        path, hdu, start, start + count, where or "", ast, refs
                     )
-                    for name in selected:
-                        s_off, nbytes = src_spans[name]
-                        d_off = dst_spans[name][0]
-                        out[:, d_off : d_off + nbytes] = rows[:, s_off : s_off + nbytes]
-                writer._write_raw_rows(out)
+                ]
+            if not len(rows):
+                continue
+            if identity:
+                out = np.ascontiguousarray(rows)
+            else:
+                out = np.full(
+                    (len(rows), out_width), 0x20 if ascii_table else 0, np.uint8
+                )
+                for name in selected:
+                    s_off, nbytes = src_spans[name]
+                    d_off = dst_spans[name][0]
+                    out[:, d_off : d_off + nbytes] = rows[:, s_off : s_off + nbytes]
+            writer._write_raw_rows(out)
 
 
 def _convert_table_to_fits_materialized(
@@ -469,6 +605,7 @@ def _convert_table_to_fits_materialized(
     header_map: dict[str, Any],
     selected: list[str],
     where: str | None,
+    row_range: tuple[int, int | None] | None = None,
 ) -> None:
     """Whole-table rewrite for selections the byte copy cannot stream."""
     import numpy as np
@@ -489,6 +626,12 @@ def _convert_table_to_fits_materialized(
         except (KeyError, ValueError) as exc:
             detail = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
             raise UsageError(f"--where: {detail}") from exc
+    if row_range is not None:
+        first, last = _row_bounds(row_range, int(header_map.get("NAXIS2", 0) or 0))
+        if rows is None:
+            rows = np.arange(first, last)
+        else:
+            rows = rows[(rows >= first) & (rows < last)]
 
     data = _read_table_for_rewrite(path, target_hdu, selected)
     stored = _scaled_columns_as_stored(path, target_hdu, header_map)
@@ -524,9 +667,6 @@ def _convert_table_to_fits_materialized(
 def _convert_table(args: argparse.Namespace, fmt: str) -> int:
     from torchfits import table as tf_table
 
-    if len(args.inputs) != 1:
-        raise UsageError("table convert accepts one input FITS file")
-    path = args.inputs[0]
     for flag, given in (
         ("--bands", args.bands is not None),
         ("--recipe", args.recipe is not None),
@@ -542,36 +682,50 @@ def _convert_table(args: argparse.Namespace, fmt: str) -> int:
     hdu = 1 if args.hdu is None else args.hdu
     columns = _parse_columns(args.columns)
     where = args.where
+    row_range = _parse_row_slice(args.row_slice)
+    if row_range is not None and len(args.inputs) > 1:
+        raise UsageError("--row-slice applies to a single input table")
     # A tile-compressed table (ZTABLE) converts from its decoded copy, which
     # holds the same table at the same HDU index.
     from torchfits._table import ztable
 
-    path, hdu = ztable.localize(path, hdu)
-    if columns or where:
-        # A bad --columns / --where is a usage error (exit 2), raised before
-        # the output is touched; an unreadable file or HDU stays exit 3.
-        _validate_selection(path, hdu, columns, where)
+    tables = [ztable.localize(src, hdu) for src in args.inputs]
+    for src, src_hdu in tables:
+        if columns or where:
+            # A bad --columns / --where is a usage error (exit 2), raised
+            # before the output is touched; an unreadable file or HDU stays
+            # exit 3.
+            _validate_selection(src, src_hdu, columns, where)
+    path, hdu = tables[0]
     if fmt == "fits":
-        _convert_table_to_fits(path, args.output, hdu, columns, where)
+        _convert_table_to_fits(
+            path, args.output, hdu, columns, where, row_range, tables[1:]
+        )
         return EXIT_OK
     if fmt in ("csv", "tsv"):
         _refuse_vector_columns_for_csv(path, hdu, columns, fmt)
     selection: dict[str, Any] = {"hdu": hdu, "columns": columns, "where": where}
+    if row_range is not None:
+        selection["row_slice"] = slice(*row_range)
+    source: Any = path
+    if len(tables) > 1:
+        source = _concatenated_batches(tables, columns, where)
+        selection = {}
     try:
         # Streamed batch by batch: --columns/--where never materialize the
         # whole table.
         if fmt == "parquet":
-            tf_table.write_parquet(args.output, path, stream=True, **selection)
+            tf_table.write_parquet(args.output, source, stream=True, **selection)
         elif fmt == "csv":
             tf_table.write_csv(
-                args.output, path, stream=True, delimiter=",", **selection
+                args.output, source, stream=True, delimiter=",", **selection
             )
         elif fmt == "tsv":
             tf_table.write_csv(
-                args.output, path, stream=True, delimiter="\t", **selection
+                args.output, source, stream=True, delimiter="\t", **selection
             )
         elif fmt == "arrow":
-            tf_table.write_ipc(args.output, path, stream=True, **selection)
+            tf_table.write_ipc(args.output, source, stream=True, **selection)
         else:
             raise UsageError(f"unsupported table format: {fmt}")
     except ValueError as exc:
@@ -581,6 +735,40 @@ def _convert_table(args: argparse.Namespace, fmt: str) -> int:
         # could reveal; the atomic writers left the output untouched.
         raise UsageError(f"--where: {exc}") from exc
     return EXIT_OK
+
+
+def _concatenated_batches(
+    tables: list[tuple[str, int]], columns: list[str] | None, where: str | None
+) -> Any:
+    """One Arrow stream over the rows of every input table, in order.
+
+    The inputs must share column names and Arrow types (after ``--columns``);
+    a mismatch is a usage error naming the file, raised before any output.
+    """
+    import pyarrow as pa
+
+    from torchfits import table as tf_table
+
+    def plain(schema: Any) -> list[tuple[str, str]]:
+        return [(field.name, str(field.type)) for field in schema]
+
+    first_path, first_hdu = tables[0]
+    schema = tf_table.schema(first_path, hdu=first_hdu, columns=columns)
+    for src, src_hdu in tables[1:]:
+        other = tf_table.schema(src, hdu=src_hdu, columns=columns)
+        if plain(other) != plain(schema):
+            raise UsageError(
+                f"{src}: columns {plain(other)} do not match {first_path}: "
+                f"{plain(schema)}; select common columns with --columns"
+            )
+
+    def batches() -> Any:
+        for src, src_hdu in tables:
+            stream = tf_table.reader(src, hdu=src_hdu, columns=columns, where=where)
+            for batch in stream:
+                yield pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+
+    return pa.RecordBatchReader.from_batches(schema, batches())
 
 
 def _refuse_vector_columns_for_csv(
@@ -703,8 +891,10 @@ def _convert_png(args: argparse.Namespace) -> int:
     if args.hdu is not None:
         raise UsageError("--hdu applies only to table convert; use --bands for png")
     recipe = "auto" if args.recipe is None else args.recipe
-    if args.where or args.columns:
-        raise UsageError("--where / --columns apply only to table convert")
+    if args.where or args.columns or args.row_slice is not None:
+        raise UsageError(
+            "--where / --columns / --row-slice apply only to table convert"
+        )
     if recipe == "lupton":
         for flag, given in (
             ("--zeropoints", args.zeropoints is not None),

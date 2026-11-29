@@ -318,6 +318,13 @@ without loading them, and compress images with fpack's controls.
   torchfits.table.write("cat.fits.fz", columns, compress=True)
   torchfits.table.read("cat.fits.fz", columns=["RA", "DEC"], row_slice=(0, 1000))
   ```
+- **CLI parity with CFITSIO, ftools, fitsverify and STILTS.**
+  [CLI recipes](https://astroai.github.io/torchfits/cli-recipes/) map each
+  common fpack/funpack, imcopy, fitscopy, fitsverify, ftools, astropy
+  script and STILTS task to its torchfits command. New:
+  `torchfits convert --row-slice START:STOP` (fitscopy `[#row ...]`, STILTS
+  `head`/`rowrange`) and several input tables appended into one output
+  (`ftmerge`, STILTS `tcat`).
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
