@@ -427,7 +427,7 @@ def test_s3_objects_reach_datasets_and_stage(s3, cache, monkeypatch):
     urls = [s3(k, v) for k, v in small.items()]
     staged = torchfits.stage(urls, workers=6)
     for (key, body), u in zip(small.items(), urls):
-        assert Path(staged[u]).read_bytes() == body
+        assert Path(staged.mapping[u]).read_bytes() == body
     _assert_clean(cache)
 
 

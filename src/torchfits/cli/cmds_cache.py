@@ -221,14 +221,13 @@ def run_stage(args: argparse.Namespace) -> int:
     sources = expand_at_list_paths(list(args.sources))
     if args.workers < 1:
         raise UsageError("--workers must be >= 1")
-    total = len(dict.fromkeys(sources))
 
     def report(event: Any) -> None:
         if args.quiet:
             return
         state = "fetched" if event.fetched else "cached"
         print(
-            f"[{event.done}/{total}] {state} {_human(event.bytes_done)} {event.source}",
+            f"[{event.done}/{event.total}] {state} {_human(event.bytes_done)} {event.source}",
             file=sys.stderr,
         )
 
@@ -241,7 +240,7 @@ def run_stage(args: argparse.Namespace) -> int:
         manifest=args.manifest,
         progress=report,
     )
-    for source, path in result.items():
+    for source, path in result.mapping.items():
         print(f"{source}\t{path}")
     return EXIT_OK
 

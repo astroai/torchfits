@@ -37,7 +37,7 @@ loader = make_loader(ds, batch_size=64, num_workers=8, stage=True)
 
 # The same, explicitly: 16 transfers at a time, pinned against eviction.
 staged = torchfits.stage(urls, workers=16, pin=True, manifest="staged.json")
-local_paths = staged.paths
+local_paths = list(staged)  # staged.mapping[url] for one source
 ```
 
 From the shell: `torchfits cache stage @files.txt -j 16 --pin` (see
@@ -62,15 +62,16 @@ torchfits.stage(
 )
 ```
 
-Fetches remote URLs and copies filesystem paths to local storage in
-parallel, and returns a `StageResult`: a mapping from each source (in the
-order given, duplicates once) to its local path. Every transfer is the
+Fetches remote URLs and copies filesystem paths (a directory stands for
+every file under it) to local storage in parallel, and returns a
+`StageResult`: the list of local paths, in source order with duplicates
+once. Every transfer is the
 cache's own: one fetch per node under a file lock, retried on transient
 failures, proven complete and `DATASUM`-checked before it becomes visible.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `sources` | `str`, path, or iterable of them | *(required)* | URLs (`http(s)://`, `vos:`, `vault:`, `s3://`, `gs://`, `az://`) or filesystem paths |
+| `sources` | `str`, path, or iterable of them | *(required)* | URLs (`http(s)://`, `vos:`, `vault:`, `s3://`, `gs://`, `az://`) or filesystem paths; a directory stages every file under it |
 | `to` | `str`, path or `None` | `None` | Staging directory. `None` uses the cache: the node-local tier when one is detected, else the shared cache, so datasets over the same URLs hit the staged copies. With a directory, pass it as the dataset's `cache_dir` too, or use the returned paths |
 | `workers` | `int` | `8` | Concurrent transfers; large files are also split into parallel streams |
 | `pin` | `bool` | `False` | Pin the entries: the cache budget never evicts them |
@@ -80,8 +81,9 @@ failures, proven complete and `DATASUM`-checked before it becomes visible.
 | `cleanup` | `bool` | `False` | Remove the files this call fetched when the result's `with` block exits, or at interpreter exit otherwise (job-scoped staging). Entries that were already cached are never removed |
 | `decode` | `bool` | `False` | Reserved for decoded cache layouts; anything but `False` raises `NotImplementedError` |
 
-**Returns:** `StageResult` -- `result[source]` is the local path; `paths`
-lists them in order; `fetched` lists the sources this call transferred,
+**Returns:** `StageResult`, a `list` of local paths in source order;
+`result.mapping[source]` is one source's local path; `fetched` lists the
+sources this call transferred,
 `bytes_fetched` their size, `seconds` the wall time, `manifest` the manifest
 path. `cleanup()` removes what this call fetched.
 
@@ -100,7 +102,7 @@ def report(p):
 
 
 with torchfits.stage(urls, to="/tmp/job", cleanup=True, progress=report) as staged:
-    train(staged.paths)
+    train(staged)
 # files fetched by this call are gone here
 ```
 

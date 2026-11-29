@@ -73,9 +73,10 @@ def test_stage_filesystem_paths_into_a_directory(tmp_path, caches):
         manifest=True,
         progress=events.append,
     )
-    assert list(result) == [str(p) for p in sources]
+    assert list(result.mapping) == [str(p) for p in sources]
+    assert list(result) == [result.mapping[str(p)] for p in sources]
     for src in sources:
-        local = Path(result[str(src)])
+        local = Path(result.mapping[str(src)])
         assert local.parent == out and local.read_bytes() == src.read_bytes()
     assert sorted(e.done for e in events) == [1, 2, 3]
     assert all(e.fetched and e.total == 3 for e in events)
@@ -95,7 +96,7 @@ def test_stage_revalidates_filesystem_sources(tmp_path, caches):
     torchfits.write(str(src), torch.zeros(4, 4), overwrite=True)
     second = torchfits.stage(str(src), to=out)
     assert second.fetched == [str(src)]
-    assert Path(second[str(src)]).read_bytes() == src.read_bytes()
+    assert Path(second.mapping[str(src)]).read_bytes() == src.read_bytes()
     assert first.paths == second.paths
 
 
@@ -111,7 +112,7 @@ def test_stage_urls_into_the_cache_then_datasets_hit_it(tmp_path, caches):
     manifest = (tmp_path / "m.json").read_text()
     assert "topsecret" not in manifest and "AKIAFAKE" not in manifest
     for url in urls:
-        entry = Path(result[url])
+        entry = Path(result.mapping[url])
         assert entry.parent == caches
         assert store.read_sidecar(entry)["pinned"] is True
     with mock.patch("torchfits._sources.http.http_open") as fetch:
@@ -129,7 +130,7 @@ def test_stage_reports_every_failure_after_finishing_the_rest(tmp_path, caches):
         torchfits.stage([str(missing), str(good)], to=out, workers=1)
     assert str(missing) in info.value.failures  # type: ignore[attr-defined]
     staged = info.value.stage_result  # type: ignore[attr-defined]
-    assert Path(staged[str(good)]).read_bytes() == good.read_bytes()
+    assert Path(staged.mapping[str(good)]).read_bytes() == good.read_bytes()
 
 
 def test_stage_cleanup_removes_only_what_it_fetched(tmp_path, caches):
@@ -140,7 +141,7 @@ def test_stage_cleanup_removes_only_what_it_fetched(tmp_path, caches):
         assert staged.fetched == [str(sources[1])]
         assert all(Path(p).exists() for p in staged.paths)
     assert Path(kept.paths[0]).exists()
-    assert not Path(staged[str(sources[1])]).exists()
+    assert not Path(staged.mapping[str(sources[1])]).exists()
 
 
 def test_stage_decode_is_reserved():
@@ -222,3 +223,13 @@ def test_cli_cache_stage(tmp_path, caches, capsys):
     assert [line.split("\t")[0] for line in lines] == [str(p) for p in sources]
     assert all(Path(line.split("\t")[1]).parent == out for line in lines)
     assert len(json.loads(manifest.read_text())["entries"]) == 2
+
+
+def test_stage_a_directory_stages_every_file_under_it(tmp_path, caches):
+    project = tmp_path / "project"
+    sources = _write_images(project, 2) + _write_images(project / "sub", 1)
+    staged = torchfits.stage(str(project), to=tmp_path / "nvme")
+    assert sorted(staged.mapping) == sorted(str(p) for p in sources)
+    assert isinstance(staged, list) and len(staged) == 3
+    for src in sources:
+        assert Path(staged.mapping[str(src)]).read_bytes() == src.read_bytes()

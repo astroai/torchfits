@@ -18,9 +18,9 @@ import json
 import os
 import threading
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,37 +46,41 @@ class StageProgress:
     error: BaseException | None = None
 
 
-@dataclass
-class StageResult(Mapping[str, str]):
-    """Local paths of a :func:`stage` call: a mapping ``source -> local path``.
+class StageResult(list[str]):
+    """Local paths of a :func:`stage` call, in source order (a ``list``).
 
-    Iterating yields the sources in the order given; ``paths`` lists the local
-    paths in that order. Use it as a context manager (or call
-    :meth:`cleanup`) to remove what this call fetched when
-    ``stage(..., cleanup=True)``.
+    ``mapping`` maps each staged source to its local path; ``fetched`` lists
+    the sources this call transferred, ``bytes_fetched`` their size,
+    ``seconds`` the wall time and ``manifest`` the manifest path. Use it as a
+    context manager (or call :meth:`cleanup`) to remove what this call
+    fetched when ``stage(..., cleanup=True)``.
     """
 
-    mapping: dict[str, str]
-    root: str
-    fetched: list[str] = field(default_factory=list)
-    bytes_fetched: int = 0
-    seconds: float = 0.0
-    manifest: str | None = None
-    _cleanup: bool = False
-    _created: list[str] = field(default_factory=list, repr=False)
-
-    def __getitem__(self, source: str) -> str:
-        return self.mapping[source]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self.mapping)
-
-    def __len__(self) -> int:
-        return len(self.mapping)
+    def __init__(
+        self,
+        mapping: dict[str, str],
+        *,
+        root: str,
+        fetched: list[str],
+        bytes_fetched: int,
+        seconds: float,
+        manifest: str | None,
+        cleanup: bool,
+        created: list[str],
+    ) -> None:
+        super().__init__(mapping.values())
+        self.mapping = mapping
+        self.root = root
+        self.fetched = fetched
+        self.bytes_fetched = bytes_fetched
+        self.seconds = seconds
+        self.manifest = manifest
+        self._cleanup = cleanup
+        self._created = created
 
     @property
     def paths(self) -> list[str]:
-        return list(self.mapping.values())
+        return list(self)
 
     def cleanup(self) -> None:
         """Remove the files this call fetched (cache hits are left alone)."""
@@ -92,6 +96,25 @@ class StageResult(Mapping[str, str]):
     def __exit__(self, *exc: Any) -> None:
         if self._cleanup:
             self.cleanup()
+
+
+def _expand_directories(items: list[str]) -> list[str]:
+    """A filesystem directory stands for every regular file under it."""
+    from torchfits._sources import is_fetchable_url
+
+    out: list[str] = []
+    for item in items:
+        if not is_fetchable_url(item):
+            path = Path(item.removeprefix("file://")).expanduser()
+            if path.is_dir():
+                out.extend(
+                    str(p)
+                    for p in sorted(path.rglob("*"))
+                    if p.is_file() and not p.is_symlink()
+                )
+                continue
+        out.append(item)
+    return out
 
 
 def _local_rank() -> int:
@@ -132,14 +155,15 @@ def stage(
     cleanup: bool = False,
     decode: bool | str = False,
 ) -> StageResult:
-    """Fetch or copy *sources* to local storage; return ``source -> local path``.
+    """Fetch or copy *sources* to local storage; return their local paths.
 
     Parameters
     ----------
     sources
         URLs (``http(s)://``, ``vos:``/``vault:``, ``s3://``, ``gs://``,
         ``az://``) or filesystem paths (``$PROJECT``, Lustre, GPFS, CephFS,
-        CANFAR ``/arc``); one or an iterable. Duplicates are staged once.
+        CANFAR ``/arc``); one or an iterable. A directory stands for every
+        file under it. Duplicates are staged once.
     to
         Directory to stage into. ``None`` uses the torchfits cache: the
         node-local tier when one is detected, else the shared cache. Remote
@@ -188,7 +212,7 @@ def stage(
         items = [os.fspath(sources)]
     else:
         items = [os.fspath(s) for s in sources]
-    unique = list(dict.fromkeys(items))
+    unique = list(dict.fromkeys(_expand_directories(items)))
     root = Path(to).expanduser() if to is not None else None
     if root is not None:
         root.mkdir(parents=True, exist_ok=True)
@@ -281,14 +305,14 @@ def stage(
         )
 
     result = StageResult(
-        mapping={item: results[item] for item in unique if item in results},
+        {item: results[item] for item in unique if item in results},
         root=str(target_root),
         fetched=fetched_sources,
         bytes_fetched=counters["bytes"],
         seconds=time.perf_counter() - started,
         manifest=manifest_path,
-        _cleanup=cleanup,
-        _created=created,
+        cleanup=cleanup,
+        created=created,
     )
     if cleanup and created:
         atexit.register(result.cleanup)

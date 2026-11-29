@@ -91,7 +91,7 @@ def test_errors_and_logs_carry_no_secrets(server, env, caplog, status):
 def test_successful_signed_fetch_leaves_no_secret_on_disk(server, env, tmp_path):
     url = _signed(server, "ok.fits", "k=sec-ok&")
     staged = torchfits.stage([url], manifest=tmp_path / "m.json", pin=True)
-    assert Path(staged[url]).read_bytes() == fault.fits_bytes(20000)
+    assert Path(staged.mapping[url]).read_bytes() == fault.fits_bytes(20000)
     _scan_tree(env)
     _assert_no_secret((tmp_path / "m.json").read_text())
 

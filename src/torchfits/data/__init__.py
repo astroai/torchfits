@@ -1151,7 +1151,8 @@ def _stage_working_set(dataset: Any, where: bool | str | os.PathLike[str]) -> No
     if not wanted:
         return
     staged = stage_files(wanted, to=to, pin=True)
-    dataset.files = [staged.get(f, f) if isinstance(f, str) else f for f in files]
+    local = staged.mapping
+    dataset.files = [local.get(f, f) if isinstance(f, str) else f for f in files]
 
 
 def make_loader(
