@@ -268,6 +268,13 @@ Runnable examples for each feature:
   not after the 1 s metadata validation window, and the read cache never
   serves a result read from a file version the path no longer names.
 - `append_rows` / `insert_rows` fill an omitted float column with NaN (was 0).
+- A write that fails when CFITSIO flushes its buffers (full disk, file-size
+  limit) now raises; 1.3 reported success with the file's last blocks never
+  written (vendored CFITSIO patch `flush-write-error`).
+- Variable-length reads: `P` descriptors are read unsigned, as CFITSIO
+  writes them, so a `P` heap between 2 and 4 GiB reads; descriptors that
+  share heap cells may decode to at most the heap's size (or 256 MiB), past
+  which the read raises "Invalid VLA geometry" instead of allocating.
 - Quantized float compression keeps NaN pixels (1.3 wrote garbage values).
 - `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged
   batch, naming the field and suggesting `pad=True`; it now collates
