@@ -163,6 +163,50 @@ def path_signature(path: str) -> Any:
     return (int(st.st_size), int(mtime_ns), int(st.st_ino))
 
 
+def path_version(path: str) -> Any:
+    """Return the exact on-disk version *path* reads, for the data cache.
+
+    ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` -- the format the
+    native ``handle_file_version`` reports for an open handle, so a cached read
+    is served only while the path still names the very file version its bytes
+    were read from. ctime moves on every write, so an in-place rewrite that
+    keeps the size and mtime is still a new version. A network URL gets a
+    fresh object (never equal); a missing file is ``None``.
+    """
+    target = _stat_target(path)
+    if target is None:
+        return object()
+    try:
+        st = os.stat(target)
+    except (OSError, ValueError):  # ValueError: embedded NUL in the path
+        return None
+    return (
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+    )
+
+
+def handle_version(cpp_module: Any, handle: Any, fallback: Any) -> Any:
+    """The version of the file an open native handle reads, else *fallback*.
+
+    Taken from the handle's own descriptor, so it names the bytes the handle
+    returns even when the path was rewritten or replaced around the open.
+    *fallback* (a :func:`path_version` taken before the open) is used when the
+    handle has no version to report.
+    """
+    getter = getattr(cpp_module, "handle_file_version", None)
+    if getter is None:
+        return fallback
+    try:
+        version = getter(handle)
+    except (RuntimeError, TypeError, ValueError):
+        return fallback
+    return tuple(version) if isinstance(version, tuple) else fallback
+
+
 def get_cached_handle(path: str) -> tuple[Any, bool]:
     """Open a fresh, privately-owned CFITSIO handle for this call.
 
@@ -359,10 +403,13 @@ def _check_read_cache_locked(
                     cached_data, cached_header = cached_entry
                     cached_sig = None
 
-                cur_sig = path_signature(path)
-                # Same rule as signature_cached_get (stored != current), and
-                # worse here: this cache hands back the *bytes* of a file that
-                # is no longer on disk.
+                # Entries carry the version of the file their bytes were read
+                # from (the read handle's descriptor, see read_fallback), so
+                # compare with the exact version the path names now. Same rule
+                # as signature_cached_get (stored != current), and worse here:
+                # this cache hands back the *bytes* of a file that is no
+                # longer on disk.
+                cur_sig = path_version(path)
                 stale_cache_entry = cached_sig != cur_sig
                 if stale_cache_entry:
                     invalidate_path(path)

@@ -1,6 +1,6 @@
 """Cached read metadata and cached reads belong to the file version they came from.
 
-Defects let a read pair one file's metadata with another file's bytes:
+Two defects let a read pair one file's metadata with another file's bytes:
 
 * the native image readers (``read_full_nocache`` above all) trusted the
   shared per-path image metadata (BITPIX/NAXIS, compression, BSCALE/BZERO) for
@@ -10,6 +10,10 @@ Defects let a read pair one file's metadata with another file's bytes:
   old shape and dtype filled with the new file's bytes. Those caches (and the
   EXTNAME index cache) are now used and published only by a handle whose
   descriptor reads exactly the version they describe;
+* the Python data cache stored a result read through a stale EXTNAME index
+  under the rewritten file's stat signature and served it for good. Cached
+  reads are now keyed on the version of the file the read handle opened, and
+  the EXTNAME is resolved on that same handle.
 
 Each scenario runs in a subprocess with a long validation window, so "inside
 the window" does not depend on how fast the machine is.
@@ -93,3 +97,161 @@ def test_same_size_inplace_rewrite_inside_window_is_read_as_new_file(
         repr(mmap),
     )
     assert "OK" in out
+
+
+def test_extname_swap_inside_window_is_not_cached_under_new_version(tmp_path) -> None:
+    script = """
+    p, scratch = sys.argv[1], sys.argv[2]
+    def mef(names):
+        return blob(scratch, [torch.zeros(1)] + [
+            {"data": torch.full((4, 4), i + 1, dtype=torch.int16), "header": {"EXTNAME": n}}
+            for i, n in enumerate(names)])
+    b1, b2 = mef(["FLUX", "IVAR"]), mef(["IVAR", "FLUX"])
+    assert len(b1) == len(b2)
+    with open(p, "wb") as fh:
+        fh.write(b1)
+    rh = lambda: int(torchfits.read(p, hdu="FLUX", return_header=True)[0][0, 0])
+    plain = lambda: int(torchfits.read(p, hdu="FLUX")[0, 0])
+    lst = lambda: [int(t[0, 0]) for t in torchfits.read(p, hdu=["FLUX", "IVAR"], mmap=False)]
+    for _ in range(3):
+        assert rh() == 1 and plain() == 1 and lst() == [1, 2]
+    rewrite_in_place(p, b2)
+    # Inside the native validation window: every route reads the new file.
+    assert rh() == 2, rh()
+    assert plain() == 2, plain()
+    assert lst() == [2, 1], lst()
+    assert int(torchfits.read(p, hdu="FLUX", use_cache=False)[0, 0]) == 2
+    # Once the native metadata has moved on (the window ended), the Python
+    # data cache must not keep serving what the in-window read stored.
+    torchfits._C.clear_shared_read_meta_cache()
+    assert rh() == 2, rh()
+    assert plain() == 2, plain()
+    print("OK")
+    """
+    out = _run(script, str(tmp_path / "f.fits"), str(tmp_path / "scratch.fits"))
+    assert "OK" in out
+
+
+def test_hard_link_setkey_on_other_name_is_seen(tmp_path) -> None:
+    script = """
+    from torchfits.cli.main import main as cli
+    a, b = sys.argv[1], sys.argv[2]
+    torchfits.write(a, [torch.zeros(1)] + [
+        {"data": torch.full((2, 2), v, dtype=torch.int16), "header": {"EXTNAME": n}}
+        for v, n in ((1, "FLUX"), (2, "IVAR"))], overwrite=True)
+    os.link(a, b)
+    rh = lambda: int(torchfits.read(b, hdu="FLUX", return_header=True)[0][0, 0])
+    plain = lambda: int(torchfits.read(b, hdu="FLUX")[0, 0])
+    for _ in range(3):
+        assert rh() == 1 and plain() == 1
+    time.sleep(0.05)
+    # Rename the EXTNAMEs in place through the *other* name: nothing
+    # invalidates the metadata cached for b.
+    assert cli(["setkey", a, "--hdu", "1", "-k", "EXTNAME", "--value", "OLD"]) == 0
+    assert cli(["setkey", a, "--hdu", "2", "-k", "EXTNAME", "--value", "FLUX"]) == 0
+    assert os.stat(a).st_ino == os.stat(b).st_ino
+    assert rh() == 2, rh()
+    assert plain() == 2, plain()
+    torchfits._C.clear_shared_read_meta_cache()
+    assert rh() == 2, rh()
+    print("OK")
+    """
+    out = _run(script, str(tmp_path / "a.fits"), str(tmp_path / "b.fits"))
+    assert "OK" in out
+
+
+_RACE = """
+import os, sys, threading, time
+import torch, torchfits
+import torchfits.io as tio
+
+p = sys.argv[1]
+A = {"X": torch.full((10, 10), 1, dtype=torch.int16),
+     "Y": torch.full((3, 3), 11, dtype=torch.int16)}
+B = {"X": torch.full((5, 20), 2.5, dtype=torch.float32),
+     "Y": torch.full((4, 4), 22.5, dtype=torch.float64)}
+ORDER = {"A": ("X", "Y"), "B": ("Y", "X")}  # B also swaps the EXTNAME order
+
+def write(which):
+    v = A if which == "A" else B
+    torchfits.write(p, [torch.zeros(1)] + [
+        {"data": v[n], "header": {"EXTNAME": n}} for n in ORDER[which]], overwrite=True)
+
+BY_INDEX = {1: [A["X"], B["Y"]], 2: [A["Y"], B["X"]]}
+BY_NAME = {"X": [A["X"], B["X"]], "Y": [A["Y"], B["Y"]]}
+
+def ok(t, cands):
+    return any(t.dtype == c.dtype and t.shape == c.shape and torch.equal(t, c)
+               for c in cands)
+
+KINDS = {
+    "int nocache": (lambda: [torchfits.read(p, hdu=2, use_cache=False)], [2]),
+    "int default": (lambda: [torchfits.read(p, hdu=1)], [1]),
+    "int mmap": (lambda: [torchfits.read(p, hdu=1, mmap=True, use_cache=False)], [1]),
+    "list mmap": (lambda: torchfits.read(p, hdu=[1, 2], mmap=True), [1, 2]),
+    "list nommap": (lambda: torchfits.read(p, hdu=[1, 2], mmap=False), [1, 2]),
+    "name default": (lambda: [torchfits.read(p, hdu="X")], ["X"]),
+    "name nocache": (lambda: [torchfits.read(p, hdu="Y", use_cache=False)], ["Y"]),
+    "names list": (lambda: torchfits.read(p, hdu=["X", "Y"], mmap=False), ["X", "Y"]),
+    "name header": (lambda: [torchfits.read(p, hdu="X", return_header=True)[0]], ["X"]),
+}
+
+class NoPlans(dict):
+    def __setitem__(self, key, value):
+        pass
+
+torn, reads, samples = 0, 0, []
+plans = tio._small_read_plans
+phases = [(k, True) for k in KINDS] + [(k, False) for k in
+                                         ("int nocache", "name nocache", "names list")]
+budget = float(sys.argv[2]) / len(phases)
+write("A")
+for kind, with_plans in phases:
+    tio._small_read_plans = plans if with_plans else NoPlans()
+    fn, keys = KINDS[kind]
+    stop = threading.Event()
+
+    def writer():
+        i = 0
+        while not stop.is_set():
+            write("B" if i % 2 == 0 else "A")
+            i += 1
+
+    def reader():
+        global torn, reads
+        while not stop.is_set():
+            try:
+                got = fn()
+            except Exception:
+                continue  # a read that fails loudly is not a torn read
+            reads += 1
+            for t, key in zip(got, keys):
+                cands = BY_INDEX[key] if isinstance(key, int) else BY_NAME[key]
+                if not ok(t, cands):
+                    torn += 1
+                    if len(samples) < 5:
+                        samples.append((kind, with_plans, key, str(t.dtype), tuple(t.shape)))
+
+    threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader)
+                                                     for _ in range(2)]
+    for t in threads:
+        t.start()
+    time.sleep(budget)
+    stop.set()
+    for t in threads:
+        t.join()
+tio._small_read_plans = plans
+print("reads", reads, "torn", torn, samples)
+assert reads > 0
+sys.exit(1 if torn else 0)
+"""
+
+
+def test_writer_reader_race_has_no_torn_reads(tmp_path) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", _RACE, str(tmp_path / "race.fits"), "3"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
