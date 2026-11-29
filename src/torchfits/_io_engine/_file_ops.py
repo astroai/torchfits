@@ -66,11 +66,35 @@ def _atomic_replace_target(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
         yield temp_path
         publish = _publishable_temp(temp_path, target) if gzip_gz else temp_path
         os.chmod(publish, original_mode)
-        os.replace(publish, target)
+        _publish_over(publish, target)
     finally:
         for leftover in {temp_path, publish}:
             if os.path.exists(leftover):
                 os.unlink(leftover)
+
+
+def _publish_over(publish: str, target: str) -> None:
+    """Atomically put ``publish`` in place of the existing ``target``.
+
+    On Linux the two names are swapped (``renameat2(RENAME_EXCHANGE)``) and
+    the old file, now under the temp name, is unlinked; elsewhere, or where
+    the filesystem refuses the swap, ``os.replace``. Readers see the old or
+    the new file under ``target``, never neither and never a partial one,
+    either way. The swap exists because ext4 (``auto_da_alloc``) and btrfs
+    start writeback of the new file on a rename *over* an existing one --
+    about 1 ms per MB, so an overwrite cost 2-3x a fresh write. That flush is
+    a filesystem heuristic, not a guarantee: torchfits does not ``fsync``
+    (neither does a fresh write, published with ``os.link``), so a write is
+    atomic for readers and failures, not durable against a power loss until
+    the OS flushes it. Call ``os.fsync`` on the file if you need that.
+    """
+    import torchfits._C as cpp
+
+    if cpp.exchange_paths(publish, target) == 0:
+        # ``publish`` now names the old file.
+        os.unlink(publish)
+        return
+    os.replace(publish, target)
 
 
 def _sibling_temp_path(target: str) -> str:

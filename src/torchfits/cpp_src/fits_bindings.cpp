@@ -20,6 +20,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -1926,6 +1929,29 @@ void bind_fits(nb::module_& m) {
         }
         return tensor_to_python(tensor);
     }, nb::arg("file"), nb::arg("hdu_num"), nb::arg("use_mmap") = true);
+
+    // Atomically swap two existing directory entries (Linux renameat2
+    // RENAME_EXCHANGE). The atomic publish of an overwrite uses it instead of
+    // rename(): ext4 (auto_da_alloc) and btrfs start synchronous writeback of
+    // the new file when rename() replaces an existing one -- milliseconds per
+    // megabyte, and not a durability guarantee torchfits ever made. Returns 0
+    // on success, else the errno (ENOSYS where unsupported) so the caller can
+    // fall back to os.replace.
+    m.def("exchange_paths", [](const std::string& a, const std::string& b) -> int {
+#if defined(__linux__) && defined(SYS_renameat2)
+        nb::gil_scoped_release release;
+        constexpr unsigned int kRenameExchange = 1U << 1;  // RENAME_EXCHANGE
+        if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(),
+                      kRenameExchange) == 0) {
+            return 0;
+        }
+        return errno != 0 ? errno : EINVAL;
+#else
+        (void)a;
+        (void)b;
+        return ENOSYS;
+#endif
+    }, nb::arg("a"), nb::arg("b"));
 
     m.def("write_fits_file", [](const std::string& path, nb::list hdus, bool overwrite) {
         std::string final_path = path;
