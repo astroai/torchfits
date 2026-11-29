@@ -182,8 +182,14 @@ def _read_unified(
     debug_scale: bool,
     read_exc_types: tuple[type[BaseException], ...],
     logger: Any,
+    plan_sink: dict[str, Any] | None = None,
 ) -> Any:
-    """Unified root FITS read dispatcher implementation (see read_unified)."""
+    """Unified root FITS read dispatcher implementation (see read_unified).
+
+    *plan_sink*, when given, receives ``{"mmap": effective_mmap}`` if the read
+    was served by the plain CPU image fast path, so the caller can replay the
+    same native call for repeated reads of the file (see ``io.read``).
+    """
     # --- parse options ---
     opts = _parse_read_options(options, kwargs)
     device = str(device)
@@ -341,6 +347,7 @@ def _read_unified(
             read_exc_types=read_exc_types,
             debug_scale=debug_scale,
             logger=logger,
+            plan_sink=plan_sink,
         )
         if not fallback:
             return result
@@ -640,6 +647,7 @@ def _read_cpu_fast_path(
     read_exc_types: tuple[type[BaseException], ...],
     debug_scale: bool,
     logger: Any,
+    plan_sink: dict[str, Any] | None = None,
 ) -> tuple[Tensor | None, bool]:
     """Try the CPU image fast path; return (data, fallback_required)."""
     # One-shot full-image read: thin CFITSIO → Tensor (matches fitsio+from_numpy).
@@ -651,6 +659,8 @@ def _read_cpu_fast_path(
             data = cpp_module.read_full_nocache(path, hdu, effective_mmap)
         else:
             data = cpp_module.read_full(path, hdu, effective_mmap)
+            if plan_sink is not None:
+                plan_sink["mmap"] = bool(effective_mmap)
 
         if fp16:
             data = data.to(torch.float16)

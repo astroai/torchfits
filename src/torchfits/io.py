@@ -24,6 +24,10 @@ if TYPE_CHECKING:
 # imported inside the functions that need them.  ``import torchfits.io`` is
 # therefore cheap even though most of its calls are not.
 from ._io_engine.caches import (
+    SMALL_READ_PLANS_MAX as _SMALL_READ_PLANS_MAX,
+    cache_lock as _cache_lock,
+    cache_stats as _cache_stats,
+    small_read_plans as _small_read_plans,
     cache_subsystem_policy as _cache_subsystem_policy_impl,
     clear_cache_subsystem as _clear_cache_subsystem_impl,
     check_read_cache as _check_read_cache_impl,
@@ -178,10 +182,54 @@ def read(
     :func:`torchfits.table.read` or :func:`torchfits.table.read_polars`.
     For explicit image tensors, prefer :func:`read_tensor`.
     """
+    # PF-4 small-call fast path: a plain CPU read of an integer HDU replays the
+    # native call a previous identical read resolved, while the file's native
+    # metadata generation is unchanged. Option parsing, path guards, HDU-type
+    # dispatch and the mmap policy were all settled by that first read.
+    plan_key: Any = None
+    if (
+        type(path) is str
+        and type(hdu) is int
+        and device == "cpu"
+        and (mode == "auto" or mode == "image")
+        and (mmap is True or mmap is False or mmap == "auto")
+        and not return_header
+        and not fp16
+        and not bf16
+        and not raw_scale
+        and scale_on_device is True
+        and use_cache is None
+        and columns is None
+        and start_row == 1
+        and num_rows == -1
+        and cache_capacity == 10
+        and fast_header is True
+        and hdu >= 0
+    ):
+        plan_key = (path, hdu, mmap, mode)
+        native: Any = cpp
+        if type(native) is _LazyNativeModule:
+            native = sys.modules.get("torchfits._C") or _import_native_module()
+        plan = _small_read_plans.get(plan_key)
+        if plan is not None:
+            try:
+                if native.shared_meta_generation(path) == plan[0]:
+                    data = native.read_full(path, hdu, plan[1])
+                    _count_plain_read()
+                    return data
+            except _READ_EXC_TYPES:
+                pass  # the full dispatcher below raises the typed error
+            _small_read_plans.pop(plan_key, None)
+        try:
+            generation = native.shared_meta_generation(path)
+        except _READ_EXC_TYPES:
+            plan_key = None
+
     from ._io_engine._read_pipeline import read_unified as _read_unified_impl
     from ._io_engine.image import batch_to_device as _batch_to_device_impl
 
-    return _read_unified_impl(
+    plan_sink: dict[str, Any] | None = {} if plan_key is not None else None
+    result = _read_unified_impl(
         cpp_module=_cpp_module(),
         path=path,
         hdu=hdu,
@@ -210,7 +258,20 @@ def read(
         debug_scale=_DEBUG_SCALE,
         read_exc_types=_READ_EXC_TYPES,
         logger=_log,
+        plan_sink=plan_sink,
     )
+    if plan_sink:
+        if len(_small_read_plans) >= _SMALL_READ_PLANS_MAX:
+            _small_read_plans.clear()
+        _small_read_plans[plan_key] = (generation, plan_sink["mmap"])
+    return result
+
+
+def _count_plain_read() -> None:
+    # The same counters the dispatcher's CPU image fast path keeps.
+    with _cache_lock:
+        _cache_stats["total_requests"] += 1
+        _cache_stats["misses"] += 1
 
 
 def read_tensor(

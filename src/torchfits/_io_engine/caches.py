@@ -38,6 +38,14 @@ cold_nommap_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
 auto_mmap_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
 auto_hdu_cache: OrderedDict[Any, Any] = OrderedDict()
 _HEADER_CARDS_CACHE_MAX = 128
+# Resolved plans for repeated plain image reads (PF-4):
+# (path, hdu, mmap, mode) -> (native metadata generation, effective mmap).
+# A plan is only served while the native shared-metadata generation it was
+# recorded under is still current, so a rewrite (or any invalidation) of the
+# file retires it without a Python-side stat. Plain dict: single get/set/pop
+# operations are atomic, and a lost race only costs one slow-path read.
+small_read_plans: dict[tuple[str, int, Any, str], tuple[int, bool]] = {}
+SMALL_READ_PLANS_MAX = 4096
 
 # Registry of open HDUList file handles, keyed by real path.
 # NOTE: a list is sufficient while concurrent opens per path stay small;
@@ -559,6 +567,11 @@ def invalidate_path_caches(path: str) -> None:
     gz_index.invalidate(path)
 
 
+def _drop_small_read_plans(same_file: Any) -> None:
+    for key in [k for k in list(small_read_plans) if same_file(k[0])]:
+        small_read_plans.pop(key, None)
+
+
 def _invalidate_path_caches_locked(path: str) -> None:
     """Remove all Python cache entries for *path*; caller holds cache_lock."""
 
@@ -593,6 +606,7 @@ def _invalidate_path_caches_locked(path: str) -> None:
         cold_nommap_cache.pop(key, None)
     for key in [key for key in auto_mmap_cache.keys() if _same_file(key[0])]:
         auto_mmap_cache.pop(key, None)
+    _drop_small_read_plans(_same_file)
 
     for key in [
         k for k in auto_hdu_cache.keys() if not isinstance(k, tuple) and _same_file(k)
@@ -648,6 +662,7 @@ def clear_python_caches(
             header_cards_cache.clear()
             cold_nommap_cache.clear()
             auto_mmap_cache.clear()
+            small_read_plans.clear()
             from . import gz_index
 
             gz_index.invalidate(None)

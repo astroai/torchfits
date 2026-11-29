@@ -2403,4 +2403,19 @@ void bind_fits(nb::module_& m) {
         nb::arg("hdu_num"));
 
     m.def("clear_shared_read_meta_cache", &clear_shared_read_meta_cache);
+
+    // Identity of the metadata generation the native readers currently trust
+    // for *filename*. It changes whenever the shared metadata is invalidated
+    // (a torchfits write, clear_shared_read_meta_cache) or its stat check sees
+    // the file change, so Python-side read plans keyed on it never outlive the
+    // file state they were built from. A URL gets a fresh value every call.
+    m.def("shared_meta_generation", [](const std::string& filename) {
+        uint64_t generation = 0;
+        {
+            nb::gil_scoped_release release;
+            generation = d::get_shared_meta_for_path(filename)->uid.load(
+                std::memory_order_relaxed);
+        }
+        return generation;
+    }, nb::arg("filename"));
 }
