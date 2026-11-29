@@ -343,3 +343,125 @@ def test_unsigned_column_storage_has_no_widened_temporary(dtype):
     assert peak < 1.5 * values.nbytes
     assert raw.dtype == np.dtype(f"i{values.itemsize}")
     assert np.array_equal(raw.astype(np.int64) + int(tzero), values.astype(np.int64))
+
+
+# --- publishing over something that is not a regular file -------------------
+# The exchange swaps any two names: over a directory it used to hide the
+# directory under the temp name, leave the file at its path, then fail.
+
+
+def _dir_target(tmp_path):
+    target = tmp_path / "out.parquet"
+    target.mkdir()
+    (target / "part-0.parquet").write_bytes(b"keep")
+    os.chmod(target, 0o755)
+    return target
+
+
+def _assert_dir_untouched(tmp_path, target):
+    assert target.is_dir()
+    assert (target / "part-0.parquet").read_bytes() == b"keep"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [target.name]
+
+
+def test_atomic_writer_refuses_directory_target(tmp_path):
+    target = _dir_target(tmp_path)
+    with pytest.raises(IsADirectoryError):
+        with _file_ops.atomic_write_target(str(target), True, gzip_gz=False) as tmp:
+            with open(tmp, "wb") as fh:
+                fh.write(b"payload")
+    _assert_dir_untouched(tmp_path, target)
+
+
+def test_write_parquet_refuses_directory_target(tmp_path):
+    pytest.importorskip("pyarrow")
+    from torchfits import table
+
+    target = _dir_target(tmp_path)
+    with pytest.raises(IsADirectoryError):
+        table.write_parquet(str(target), {"a": [1, 2, 3]})
+    _assert_dir_untouched(tmp_path, target)
+
+
+def test_atomic_writer_refuses_symlink_to_directory(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(IsADirectoryError):
+        with _file_ops.atomic_write_target(str(link), True, gzip_gz=False) as tmp:
+            with open(tmp, "wb") as fh:
+                fh.write(b"payload")
+    assert link.is_symlink() and real.is_dir()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["link", "real"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs")
+def test_atomic_writer_refuses_fifo_target(tmp_path):
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError, match="not a regular file"):
+        with _file_ops.atomic_write_target(str(fifo), True, gzip_gz=False) as tmp:
+            with open(tmp, "wb") as fh:
+                fh.write(b"payload")
+    assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["pipe"]
+
+
+@pytest.mark.parametrize("kind", ["dir", "fifo"])
+def test_publish_over_never_swaps_in_non_regular_target(tmp_path, kind):
+    """The publish step itself (a target that changed kind after the writer
+    checked it) leaves the non-regular target in place."""
+    if kind == "fifo" and not hasattr(os, "mkfifo"):
+        pytest.skip("no FIFOs")
+    target = tmp_path / "target"
+    if kind == "dir":
+        target.mkdir()
+    else:
+        os.mkfifo(target)
+    publish = tmp_path / ".target.tmp.fits"
+    publish.write_bytes(b"payload")
+    with pytest.raises(OSError):
+        _file_ops._publish_over(str(publish), str(target))
+    assert target.is_dir() if kind == "dir" else stat.S_ISFIFO(os.lstat(target).st_mode)
+    assert publish.read_bytes() == b"payload"
+
+
+@linux_only
+def test_publish_over_swaps_back_when_target_changed_kind(tmp_path, monkeypatch):
+    """A directory that replaced the target between the check and the
+    exchange is swapped back and the publish refused."""
+    target = tmp_path / "target"
+    target.write_bytes(b"old")
+    publish = tmp_path / ".target.tmp.fits"
+    publish.write_bytes(b"payload")
+    real_exchange = C.exchange_paths
+
+    raced = []
+
+    def racing_exchange(a, b):
+        if not raced:
+            raced.append(b)
+            os.unlink(b)
+            os.mkdir(b)
+        return real_exchange(a, b)
+
+    monkeypatch.setattr(C, "exchange_paths", racing_exchange)
+    with pytest.raises(IsADirectoryError):
+        _file_ops._publish_over(str(publish), str(target))
+    assert target.is_dir()
+    assert publish.read_bytes() == b"payload"
+
+
+def test_cli_output_directory_is_left_alone(tmp_path):
+    from torchfits.cli.main import main
+
+    src = tmp_path / "in.fits"
+    torchfits.write(str(src), torch.zeros(4, 4), overwrite=True)
+    out = tmp_path / "outdir"
+    out.mkdir()
+    (out / "keep").write_bytes(b"keep")
+    rc = main(["compress", str(src), "-o", str(out)])
+    assert rc != 0
+    assert out.is_dir() and (out / "keep").read_bytes() == b"keep"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.fits", "outdir"]

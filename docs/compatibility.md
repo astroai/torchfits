@@ -141,7 +141,8 @@ except for a `where=` predicate that compares a string column.
 - Every output (FITS, Parquet, CSV, TSV, Arrow, PNG, `copy`, `setkey -o`) is
   written to a temporary file and renamed into place: a failure leaves an
   existing OUTPUT untouched. An OUTPUT that is a hard link to an INPUT is
-  refused (exit `2`).
+  refused (exit `2`); one that is a directory, FIFO, socket or device is
+  refused (exit `3`) and left as it is.
 - `convert --to fits` keeps the table HDU in its stored form (`TFORM`,
   `TSCAL`/`TZERO`, `TNULL`, `TDIM`, `TUNIT`, `EXTNAME` and other cards) and
   streams it; 1.3 renamed the HDU and dropped those cards.

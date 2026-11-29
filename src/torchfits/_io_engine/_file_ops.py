@@ -8,6 +8,7 @@ imports torch) so metadata-only edits such as ``delete_hdu`` never load torch.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import stat
 from collections.abc import Iterator
@@ -60,7 +61,9 @@ def _atomic_replace_target(
     under the path and keep serving them after the rename.
     """
     target = os.path.realpath(path) if target is None else target
-    original_mode = stat.S_IMODE(os.stat(target).st_mode)
+    target_stat = os.stat(target)
+    _require_regular_target(target_stat.st_mode, path)
+    original_mode = stat.S_IMODE(target_stat.st_mode)
     temp_path = _sibling_temp_path(target)
     publish = temp_path
     try:
@@ -91,11 +94,42 @@ def _publish_over(publish: str, target: str) -> None:
     """
     import torchfits._C as cpp
 
-    if cpp.exchange_paths(publish, target) == 0:
-        # ``publish`` now names the old file.
-        os.unlink(publish)
-        return
+    try:
+        target_mode: Optional[int] = os.lstat(target).st_mode
+    except FileNotFoundError:
+        target_mode = None
+    # Only a regular file is swapped: the exchange swaps *any* two names, so
+    # a directory (or FIFO, device, symlink) at ``target`` would end up under
+    # the hidden temp name with the payload at its path. Anything else takes
+    # ``os.replace``, which refuses a directory without changing anything.
+    if target_mode is not None and stat.S_ISREG(target_mode):
+        if cpp.exchange_paths(publish, target) == 0:
+            # ``publish`` now names the old file -- unless ``target`` was
+            # replaced by something else after the lstat above: swap back.
+            old_mode = os.lstat(publish).st_mode
+            if not stat.S_ISREG(old_mode):
+                cpp.exchange_paths(publish, target)
+                _require_regular_target(old_mode, target)
+            os.unlink(publish)
+            return
+    elif target_mode is not None:
+        _require_regular_target(target_mode, target)
     os.replace(publish, target)
+
+
+def _require_regular_target(mode: int, path: str) -> None:
+    """Refuse to publish over anything but a regular file (or a symlink to
+    one, whose ``mode`` is the resolved file's): a directory, FIFO, socket or
+    device at ``path`` is left as it is."""
+    if stat.S_ISREG(mode):
+        return
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+    raise OSError(
+        errno.EINVAL,
+        "not a regular file (FIFO, socket, device or symlink); refusing to replace it",
+        path,
+    )
 
 
 def _sibling_temp_path(target: str) -> str:

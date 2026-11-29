@@ -145,6 +145,12 @@ Runnable examples for each feature:
   2); `BUNIT` / `DATAMIN` / `DATAMAX` dropped or checked when stale; `verify`
   exits 3 on a truncated file; strict-JSON `table` previews.
 
+- Writers refuse to publish over a directory (`IsADirectoryError`) or a
+  FIFO, socket or device (`OSError`) at the output path and leave it as it
+  was; this covers `table.write_parquet` / `write_csv` / `write_ipc`,
+  `write_rgb_image` and every CLI `-o`, which before swapped the file in and
+  hid a directory under a temp name.
+
 - Transforms: robust statistics of images above 131,072 pixels are sampled
   by default (`exact=True` restores full-frame values); `float16` /
   `bfloat16` input keeps its dtype through every transform; `FITSHeaderScale`
