@@ -178,6 +178,21 @@ without loading them, and compress images with fpack's controls.
   x = pipeline(batch.to("cuda", non_blocking=True))  # (B, C, H, W)
   ```
 
+- **Astronomy-aware augmentation.** `RandomFlip`, `RandomRot90`,
+  `RandomDihedral`, `RandomCrop`, `RandomCutout`, flux-conserving `Rebin`
+  and `IvarNoise` (noise drawn from the payload's own inverse variance) run on
+  a whole `(B, C, H, W)` batch with one draw per sample and no host
+  synchronisation, are seedable (`generator=`), and move `ivar`, `mask` and a
+  `dq` bitfield with the flux: `Rebin` sums the flux, adds the variances and
+  ORs the flags; `RandomCutout` marks what it blanks as masked.
+
+  ```python
+  from torchfits.transforms import Compose, IvarNoise, RandomCrop, RandomDihedral
+
+  augment = Compose([RandomCrop(64), RandomDihedral(), IvarNoise(0.5)])
+  batch = augment({"flux": flux, "ivar": ivar, "mask": mask})
+  ```
+
 - **Remote sources, staging and a managed cache.** Datasets and the new
   `torchfits.stage()` read from `s3://`, `gs://` and `az://` object stores
   (S3-compatible endpoints such as MinIO, Ceph and CANFAR/Arbutus included;

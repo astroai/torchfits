@@ -297,6 +297,9 @@ same tensor passes.
 | Normalizers (`ZScale`, `Robust`, `MinMax`, `GlobalScalar`, `InterquantileScale`, `SigmaNormalize`, `BackgroundSubtract`, `MeshBackgroundSubtract`) | Yes (the affine coefficients are cached on the instance during `forward`, and carried by a `Payload` output) |
 | `PercentileClipNormalize` | Approximate only — forward clips to `[lower, upper]`, so clipped pixels cannot be recovered exactly |
 | `SigmaClip`, `AsymmetricSigmaClip`, `TNullToNan` | No — lossy / many-to-one |
+| `RandomFlip`, `RandomRot90`, `RandomDihedral` | Yes — undo the last draw (a `Payload` carries its own) |
+| `Rebin` | A flux-conserving upsampling: `Rebin()(Rebin().inverse(y)) == y` |
+| `RandomCrop`, `RandomCutout`, `IvarNoise` | No |
 | Any transform you instantiate but never call `forward()` on | Raises `RuntimeError` (there are no cached limits yet) |
 
 !!! note "Integer inputs are promoted, never truncated"
@@ -312,7 +315,7 @@ inside `Compose` and on `Payload` input); the once-per-instance `ivar`
 warning is only issued outside a compiled region.
 
 The implementation lives under `torchfits.transforms` as a small package
-(`stretch`, `normalize`, `fits_meta`, `clip`, `rgb`) re-exported from
+(`stretch`, `normalize`, `fits_meta`, `clip`, `augment`, `rgb`) re-exported from
 `torchfits.transforms`.
 
 ---
@@ -654,6 +657,139 @@ $$\text{output} = \text{scale} \cdot x + \text{offset} \qquad
 |---|---|---|
 | `scale` | `1.0` | Multiplicative factor; must be non-zero |
 | `offset` | `0.0` | Additive factor (does not change `ivar`) |
+
+---
+
+## Augmentation
+
+Random, seedable augmentations that keep the companions in step with the
+flux. Each draws once per sample of a `(B, C, H, W)` batch (a 2-D or 3-D
+input is one sample) and shares the draw across its bands; the whole batch
+moves in one gather, on CPU, CUDA or MPS, with no per-sample loop and no
+host synchronisation. Pixels are pixels: a flip mirrors the array and knows
+nothing about the WCS.
+
+```python
+import torch
+
+from torchfits.transforms import (
+    Compose,
+    IvarNoise,
+    RandomCrop,
+    RandomCutout,
+    RandomDihedral,
+    Rebin,
+)
+
+augment = Compose(
+    [
+        RandomCrop(64),  # one window per sample, all bands
+        RandomDihedral(),  # one of the 8 flips/quarter turns
+        IvarNoise(0.5),  # noise drawn from the payload's own ivar
+        RandomCutout(8, fill=0.0),  # blanked, and mask=False there
+    ]
+)
+sky = torch.randn(16, 3, 96, 96)
+batch = {
+    "flux": sky,
+    "ivar": torch.full_like(sky, 4.0),
+    "mask": torch.ones_like(sky, dtype=torch.bool),
+}
+out = augment(batch)  # flux, ivar and mask cropped/turned/cut together
+binned = Rebin(2)(out)  # (16, 3, 32, 32): block sums, ivar and mask follow
+```
+
+**Companions.** The flux, `ivar` and `mask` of a dict payload or `Payload`
+move together, and so does a dict payload's integer `dq` bitfield; name any
+other per-pixel key (a target image for image-to-image training) with
+`extra_keys=`. A companion must have the flux's `(H, W)` and leading batch
+dims. Keys that are not per-pixel (`wavelength`, `meta`) are carried through.
+
+**Masks.** Augmentations compute no statistic, so they **move** masked
+pixels with their mask instead of blanking them to `NaN`; only `Rebin`, which
+merges pixels, marks a merged block invalid. The geometric ones (`RandomFlip`,
+`RandomRot90`, `RandomDihedral`, `RandomCrop`, `Rebin`) refuse a `mask=`
+argument — `Compose` hands the same mask to every step, and it would no
+longer line up — so carry the mask in the payload.
+
+**Seeding.** `generator=` takes a `torch.Generator` or an `int` seed and gives
+a reproducible stream (it advances call by call). `None` (the default) uses
+torch's global RNG on the data's device, which `torch.manual_seed` fixes and
+a DataLoader seeds differently in every worker. A seeded generator is copied
+into each worker as is, so every worker would draw the *same* stream: leave
+`generator=None` when transforms run in workers, or seed per worker in
+`worker_init_fn`. A generator on another device than the data draws there and
+copies the few parameters over; for `IvarNoise` (a full-size draw) create it
+on the data's device.
+
+### `RandomFlip(p=0.5, axes=("x", "y"), *, generator=None, extra_keys=())`
+
+Mirror each sample along `x` (the last axis, `NAXIS1`) and/or `y`, each
+listed axis independently with probability `p`. Any `(H, W)`.
+
+### `RandomRot90(*, generator=None, extra_keys=())`
+
+Turn each sample by 0, 90, 180 or 270 degrees, uniformly at random (the
+`numpy.rot90` sense). Needs square images (`H == W`); crop first.
+
+### `RandomDihedral(*, generator=None, extra_keys=())`
+
+One of the 8 symmetries of the square — the 4 turns, with or without a flip
+— uniformly at random: the standard augmentation for survey cutouts, whose
+sky has no preferred orientation. Needs `H == W`.
+
+The three are invertible: `inverse()` undoes the last draw (and a `Payload`
+output records its own draw, like the normalizers' statistics), which turns a
+model's prediction back into the original frame for test-time augmentation.
+
+### `RandomCrop(size, *, generator=None, extra_keys=())`
+
+A random `size` (`int` or `(h, w)`) window inside each sample. A `size`
+larger than the image raises. Not invertible.
+
+### `RandomCutout(size, *, count=1, p=1.0, fill=nan, generator=None)`
+
+Blank `count` random `size` rectangles per sample (with probability `p`):
+flux becomes `fill`, `ivar` becomes `0` and `mask` becomes `False`. A dict
+payload or `Payload` without a mask gets one, so a finite `fill` (`0.0` for a
+model input) still records which pixels are missing; a bare tensor carries
+only the fill. `dq` is left as is. Integer flux is promoted to float when
+`fill` is not an integer. Not invertible.
+
+### `Rebin(factor=2, *, reduce="sum", partial="invalid", extra_keys=())`
+
+Flux-conserving block rebinning by an integer `factor` (or `(fy, fx)`); `H`
+and `W` must be multiples of it.
+
+| Field | Result per block of `n = fy × fx` pixels |
+|---|---|
+| flux | sum (`reduce="sum"`: total flux conserved) or mean (`reduce="mean"`: surface brightness conserved) |
+| `ivar` | variances add: `1 / Σ(1/ivar)` for the sum, `n² / Σ(1/ivar)` for the mean; a pixel with `ivar <= 0` gives `0` |
+| `mask` | valid when every pixel is valid |
+| `dq` | bitwise OR of the block's flags |
+| `extra_keys` | summed or averaged like the flux, without masks |
+
+A block holding an invalid pixel (`mask` `False`, non-finite flux) is invalid
+— `NaN` flux, `ivar` `0`, `mask` `False` — with `partial="invalid"`.
+`partial="rescale"` estimates it from its valid pixels instead,
+`Σ_valid × n / n_valid` with the variance scaled the same way, and only an
+all-invalid block is invalid. Integer flux is summed in float (never
+truncated, never overflowing).
+
+`inverse()` spreads each pixel back over its block (`value / n` for the sum,
+the value for the mean, `ivar` scaled so independent sub-pixels add back up
+to the block's variance): `Rebin()(Rebin().inverse(y))` returns `y`, `ivar`
+included. The sub-block structure the forward pass summed away is not
+recovered.
+
+### `IvarNoise(scale=1.0, *, propagate_ivar=True, generator=None)`
+
+Add `scale × N(0, 1) / sqrt(ivar)` to every pixel: `scale=1` doubles the
+variance (data about half as deep), a small `scale` is a gentle jitter.
+Pixels without information (`ivar <= 0` or non-finite), non-finite flux and
+`mask` `False` (the payload's or the `mask=` argument) get no noise. With
+`propagate_ivar=True` the output `ivar` is `ivar / (1 + scale²)`, the inverse
+variance of the noisier data. Needs an `ivar` companion. Not invertible.
 
 ---
 
@@ -1001,11 +1137,18 @@ from torchfits.transforms import (
     GlobalScalarNorm,
     InterquantileScale,
     InterquantileNormalize,
+    IvarNoise,
     LogStretch,
     MeshBackgroundSubtract,
     MinMaxNormalize,
     Payload,
     PercentileClipNormalize,
+    RandomCrop,
+    RandomCutout,
+    RandomDihedral,
+    RandomFlip,
+    RandomRot90,
+    Rebin,
     RobustNormalize,
     SigmaClip,
     SigmaNormalize,
