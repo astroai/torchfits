@@ -301,6 +301,8 @@ _stats: dict[str, float] = {
     "remote_retries": 0,
     "remote_errors": 0,
     "remote_evictions": 0,
+    "decoded_hits": 0,
+    "decoded_derivations": 0,
 }
 _stats_lock = threading.Lock()
 
@@ -445,6 +447,20 @@ def entry_lock(entry: Path, make_dir: MakeDir | None = None) -> Iterator[None]:
         yield
     finally:
         held.release()
+
+
+def _reset_thread_locks_in_child() -> None:
+    # A forked child (a DataLoader worker) inherits these locks in whatever
+    # state the parent's threads held them, e.g. mid-prefetch: a held one
+    # would block the child forever. The child has no such threads; start
+    # with fresh locks (the cross-process flock still serialises writers).
+    global _thread_locks_guard
+    _thread_locks_guard = threading.Lock()
+    _thread_locks.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_thread_locks_in_child)
 
 
 def _try_entry_lock(entry: Path) -> int | None:

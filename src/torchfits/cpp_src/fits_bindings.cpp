@@ -889,8 +889,11 @@ bool same_tform_layout(std::string a, std::string b, bool is_ascii) {
         fits_binary_tform(a.data(), &code_a, &rep_a, &width_a, &st_a);
         fits_binary_tform(b.data(), &code_b, &rep_b, &width_b, &st_b);
     }
+    // 'PJ' and 'QJ' parse alike but differ in descriptor width (8 vs 16
+    // bytes): a header card must not relabel the descriptors written.
     return st_a == 0 && st_b == 0 && code_a == code_b && rep_a == rep_b &&
-           width_a == width_b;
+           width_a == width_b &&
+           table_pack::vla_descriptor(a) == table_pack::vla_descriptor(b);
 }
 
 }  // namespace
@@ -1027,6 +1030,24 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
                        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
         if (is_structural_header_key(key_upper)) {
             continue;
+        }
+        if (const long n = table_key_index(key_upper, "TFORM");
+            n > 0 && nb::isinstance<nb::str>(value)) {
+            // A replayed TFORMn may respell the column's format, never
+            // relabel its layout: a source '1PJ(7)' card over a column the
+            // writer laid out as '1QJ' (FN-2) would halve its descriptors.
+            int hdutype = 0, st = 0;
+            fits_get_hdu_type(fptr, &hdutype, &st);
+            char keyname[FLEN_KEYWORD];
+            char current[FLEN_VALUE] = {0};
+            fits_make_keyn("TFORM", static_cast<int>(n), keyname, &st);
+            fits_read_key(fptr, TSTRING, keyname, current, nullptr, &st);
+            if (st == 0 && (hdutype == BINARY_TBL || hdutype == ASCII_TBL) &&
+                !same_tform_layout(nb::cast<std::string>(value), current,
+                                   hdutype == ASCII_TBL)) {
+                continue;
+            }
+            fits_clear_errmsg();
         }
 
         int key_status = 0;
@@ -1719,6 +1740,31 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
     }
     if (columns.empty()) {
         throw std::runtime_error("write_table_hdu requires at least one column");
+    }
+
+    // 64-bit heap descriptors (FN-2). A 'P' descriptor stores the element
+    // count and heap offset in 32 bits, so CFITSIO refuses (NUM_OVERFLOW) a
+    // heap past 2^31 - 1 bytes. The whole heap is known here: when it, or a
+    // row's element count, does not fit, every variable-length column is
+    // written with 'Q' descriptors (rows are written column after column, so
+    // any column's offsets can pass the limit). A schema 'Q' is kept as is.
+    if (!is_ascii) {
+        unsigned long long heap_bytes = 0;
+        bool need_q = false;
+        for (const auto& col : columns) {
+            if (!col.is_vla) continue;
+            const char code = table_pack::vla_element_code(col.tform);
+            for (const auto& arr : col.vla_rows) {
+                const unsigned long long n = static_cast<unsigned long long>(arr.size());
+                if (n > table_pack::kMaxPDescriptorValue) need_q = true;
+                heap_bytes += table_pack::vla_heap_bytes(code, n);
+            }
+        }
+        if (need_q || heap_bytes > table_pack::kMaxPDescriptorValue) {
+            for (auto& col : columns) {
+                if (col.is_vla) col.tform = table_pack::tform_with_q_descriptor(col.tform);
+            }
+        }
     }
 
     // The card loop below runs *after* the data, so anything it rejects arrived

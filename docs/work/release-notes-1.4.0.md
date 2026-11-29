@@ -107,7 +107,13 @@ without loading them, and compress images with fpack's controls.
   fitsio 1007 ms). Pixels are identical and compressed files byte-identical
   to a one-thread run for a fixed `dither_seed`. `torchfits compress -j N`
   now sets the thread count; `TORCHFITS_NUM_THREADS` caps it everywhere.
-  HCOMPRESS gains little (CFITSIO's coder holds a global lock).
+  HCOMPRESS tiles are coded concurrently too: the vendored CFITSIO's
+  HCOMPRESS coder no longer runs under its global lock, so a 4096x4096
+  `int16` HCOMPRESS read takes 120 ms (was 360 ms with the lock; fitsio
+  915 ms) and a write 90 ms (was 255 ms; fitsio 860 ms), with identical
+  bytes. The vendored CFITSIO also gets fixes for the data races
+  ThreadSanitizer found in its own locking, open/close and first-use
+  initialisation, which threads opening files at the same time could hit.
 - **Correctness.** A sweep of silent-wrong-result and partial-output bugs:
   NaN pixels survive quantized compression, repeated `TTYPE` names no longer
   drop columns, every CLI output is written atomically, 64-bit `arith` is
@@ -158,6 +164,26 @@ without loading them, and compress images with fpack's controls.
   )
   ```
 
+- **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
+  byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on the
+  image, tensor and cube datasets, derived on first use) keeps a decoded copy
+  of each file in the cache as native-endian, page-aligned arrays with a
+  checksum per block, and a read maps its pages with no copy; with
+  `make_loader(..., device="cuda")` a batch goes from the page cache into
+  pinned memory and on to the GPU. `decode="fits"` keeps an uncompressed FITS
+  copy any tool reads instead. Decoded entries follow the source's version,
+  count in the cache budget and serve offline without the raw download;
+  `torchfits cache derive`, `stage --decode` and `--layout` on `ls`,
+  `verify` and `prune` manage them. On a CPU, an epoch over 48
+  RICE-compressed 1024 x 1024 images takes 55 ms instead of 303 ms (the speed
+  of an in-memory list of tensors).
+
+  ```python
+  urls = [f"s3://survey/cutouts/{i:06d}.fits.fz" for i in range(100_000)]
+  torchfits.stage(urls, decode="blocks", pin=True)
+  ds = FitsImageDataset(urls, hdu=1, cache_layout="blocks")
+  ```
+
 - **Partial remote reads.** Reading an `http(s)://` URL fetches only the
   bytes the call needs, by concurrent HTTP Range requests over keep-alive
   connections: the headers up to the HDU read, then that HDU's data, the rows a cutout covers
@@ -184,12 +210,41 @@ without loading them, and compress images with fpack's controls.
   rows = torchfits.table.read(f"{base}/catalog.fits", row_slice=(10**6, 10**6 + 10**4))
   ```
 
+- **Variable-length heaps past 2 GiB.** Table writers switch a
+  variable-length column to 64-bit `Q` heap descriptors when its heap passes
+  2^31 - 1 bytes: `table.write`, the streaming `table.writer()`,
+  `append_rows` / `insert_rows` / `update_rows` (which widen an existing `P`
+  table in place) and `insert_column` / `replace_column`. 1.3 stopped with a
+  CFITSIO overflow error. A `schema=` `1QJ` format asks for `Q` up front.
+
+- **Faster variable-length columns.** The heap is read in a few large reads
+  and split into rows natively, instead of one CFITSIO call per row; Arrow
+  reads build their list arrays from the flat values, `read_torch` row
+  tensors are views of one buffer, and `device=` moves a column's values in
+  one transfer. Reading a 1e5-row table with a `PJ` column: `table.read`
+  ~55 -> ~3 ms, `read_torch` ~145 -> ~63 ms (fitsio ~113 ms, astropy
+  ~550 ms).
+
+- **Native `read_torch(where=)`.** A conjunction of integer and float
+  comparisons now runs in the native scan, one row window at a time,
+  gathering only the matching rows, with the same rows and dtypes as the
+  torch evaluator (TNULL, unsigned and signed-byte columns, float literals
+  on integer columns); scaled, logical and VLA columns keep the torch
+  evaluator. The scan itself runs in parallel blocks. On a 10M-row,
+  300 MB table: a 0.1 % selection of every column 117 -> 26 ms (peak
+  +78 -> +2 MB over the result), of one column 59 -> 19 ms, a 50 % selection
+  of every column 406 -> 287 ms. VLA output columns are split into row
+  tensors only for the matching rows.
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,
 `example_tdim_cells.py`, `example_decode_errors.py`.
 
 ### Behaviour changes
+
+- `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
+  contiguous heaps is now the only VLA read path, for every heap layout.
 
 - **Breaking: string columns decode strictly.** A byte the encoding cannot
   decode raises `UnicodeDecodeError` naming the column, on every read path

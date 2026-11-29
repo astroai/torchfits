@@ -171,6 +171,31 @@ def _move_row_list(
     return out
 
 
+def vla_rows_to_device(
+    values: Tensor,
+    offsets: Any,
+    device: str | torch.device,
+    *,
+    non_blocking: bool = False,
+) -> list[Tensor]:
+    """Row views on *device* of a VLA column given as flat values + offsets.
+
+    The values move in one transfer and are split on the device, so a
+    column of many short rows costs one copy instead of one per row (or a
+    host-side concatenation of the rows first). Row ``i`` is
+    ``values[offsets[i] - offsets[0]:offsets[i + 1] - offsets[0]]``.
+    """
+    import numpy as np
+    import torch
+
+    bounds = np.asarray(offsets, dtype=np.int64)
+    if bounds.size <= 1:
+        return []
+    flat = values[: int(bounds[-1] - bounds[0])]
+    flat = to_device(flat, device, non_blocking=non_blocking)
+    return list(torch.split(flat, np.diff(bounds).tolist()))
+
+
 def move_table_columns(
     data: dict[str, Any],
     device: str | torch.device,

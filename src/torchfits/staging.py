@@ -66,9 +66,10 @@ class StageResult(list[str]):
 
     ``mapping`` maps each staged source to its local path; ``fetched`` lists
     the sources this call transferred, ``bytes_fetched`` their size,
-    ``seconds`` the wall time and ``manifest`` the manifest path. Use it as a
-    context manager (or call :meth:`cleanup`) to remove what this call
-    fetched when ``stage(..., cleanup=True)``.
+    ``seconds`` the wall time and ``manifest`` the manifest path. With
+    ``stage(decode=...)``, ``decoded`` maps each source to its decoded cache
+    entry. Use it as a context manager (or call :meth:`cleanup`) to remove
+    what this call fetched or derived when ``stage(..., cleanup=True)``.
     """
 
     def __init__(
@@ -82,8 +83,10 @@ class StageResult(list[str]):
         manifest: str | None,
         cleanup: bool,
         created: list[str],
+        decoded: dict[str, str] | None = None,
     ) -> None:
         super().__init__(mapping.values())
+        self.decoded = decoded or {}
         self.mapping = mapping
         self.root = root
         self.fetched = fetched
@@ -210,7 +213,13 @@ def stage(
         exits, or at interpreter exit (the end of a batch job) otherwise.
         Cache hits that were already present are never removed.
     decode
-        Reserved for decoded cache layouts; only ``False`` is supported.
+        Also derive a decoded cache entry from each staged file, so warm reads
+        do no decompression or byte swapping: ``"fits"`` (an uncompressed
+        FITS copy any tool reads) or ``"blocks"`` (native-endian,
+        page-aligned arrays for datasets built with
+        ``cache_layout="blocks"``). ``False`` (default) stages raw files only.
+        Decoded entries sit beside the raw ones, are pinned with them, and
+        are listed in ``result.decoded``.
 
     Raises
     ------
@@ -219,11 +228,11 @@ def stage(
         failure, with a note counting the others and ``failures`` mapping each
         failed source to its exception. Successful transfers stay cached.
     """
-    if decode:
-        raise NotImplementedError(
-            "stage(decode=...) is reserved for decoded cache layouts, which "
-            "this release does not provide; stage raw files with decode=False"
-        )
+    from torchfits._decoded import check_layout
+
+    if decode is True:
+        raise ValueError("decode must be 'fits', 'blocks' or False; got True")
+    layout = check_layout(decode)
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
     from torchfits import _cache_store as store
@@ -245,6 +254,7 @@ def stage(
     records: dict[str, dict[str, Any]] = {}
     fetched_sources: list[str] = []
     created: list[str] = []
+    decoded: dict[str, str] = {}
     counters = {"done": 0, "bytes": 0}
     started = time.perf_counter()
 
@@ -257,6 +267,8 @@ def stage(
     ) -> None:
         shown = redact_uri(item)
         record: dict[str, Any] = {}
+        derived_path: Path | None = None
+        derived = False
         if error is None:
             assert path is not None
             try:
@@ -276,6 +288,14 @@ def stage(
                     "fetched": fetched,
                     "pinned": bool(meta.get("pinned")),
                 }
+                if layout is not None:
+                    from torchfits import _decoded
+
+                    derived_path, derived = _decoded.ensure_derived(
+                        _decoded.origin_of(str(path)), layout, pin=pin
+                    )
+                    record["decoded"] = str(derived_path)
+                    record["layout"] = layout
             except Exception as exc:  # collected; raised after all transfers
                 error = exc
         with lock:
@@ -289,6 +309,10 @@ def stage(
                 if fetched:
                     fetched_sources.append(item)
                     created.append(str(path))
+                if derived_path is not None:
+                    decoded[item] = str(derived_path)
+                    if derived:
+                        created.append(str(derived_path))
             event = StageProgress(
                 done=counters["done"],
                 total=len(unique),
@@ -453,6 +477,7 @@ def stage(
         manifest=manifest_path,
         cleanup=cleanup,
         created=created,
+        decoded={item: decoded[item] for item in unique if item in decoded},
     )
     if cleanup and created:
         atexit.register(result.cleanup)

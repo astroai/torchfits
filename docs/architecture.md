@@ -186,6 +186,21 @@ Uses `fits_read_col` per column. Handles VLA, BIT, complex and ASCII-table
 columns with type-specific dispatch, and every column when
 `TORCHFITS_TABLE_BUFFERED=0`.
 
+### Variable-length (VLA) columns
+
+`read_vla_column_flat` reads a row window's descriptors from the row bytes
+(`fits_read_tblbytes`, a chunk of rows at a time), validates every cell
+against the heap extent, then reads the heap in coalesced runs (rows whose
+cells lie within 64 KiB of each other, up to 16 MiB per read; a larger cell
+is read in place) with `ffmbyt` + `ffgbyt`, the same call on local, gzip,
+memory and remote handles. Each run splits into rows by their own
+descriptors (any order, shared or overlapping cells) with a vectorised byte
+swap. The column comes out as flat values + int64 offsets: Arrow builds its
+`ListArray` from them without copying, `read_torch` gets row views from one
+`split` of the values (one storage, no per-row export), and a non-CPU
+`device=` moves the values once and splits them on the device. 'P' and 'Q'
+descriptors decode alike.
+
 ### mmap table path
 
 Opens raw fd, mmaps the file, uses `fits_get_hduaddrll` for the data offset,
@@ -196,9 +211,17 @@ Activated when `mmap=True` and the table layout permits it.
 ### Filtered read (`where=`)
 
 - **`table.read_torch(..., where=)`:** simple compare / `BETWEEN` / `AND` only.
-  Reads projected columns and applies a torch mask one row window (about
-  64 MB of rows) at a time, keeping only matching rows. Unsupported
-  expressions raise `ValueError`.
+  Evaluated one row window (about 64 MB of rows) at a time, keeping only
+  matching rows. With mmap on, `_read_where_native` sends each window to the
+  native mmap-filtered scan (`read_fits_table_filtered`) when
+  `_native_where_filters` (with TNULL exclusion) accepts the predicate and the
+  outputs, plus one rule of the torch dialect: an integer literal on a float
+  column is pushed down only when the column type holds it exactly (torch
+  rounds it once, the scan through float64). Otherwise -- `mmap=False`,
+  compressed or remote files, scaled/logical/VLA columns -- each window is
+  read and masked in torch; VLA outputs are read as flat values + offsets and
+  only the matching rows are split out. Unsupported expressions raise
+  `ValueError`.
 - **`table.read` / `table.scan` / `table.scan_torch` (`where=`):** full
   dialect. When `choose_where_read_plan` selects pushdown (readable header, no
   VLA in the projection, and `backend="cpp"` or `backend="auto"` with
@@ -385,6 +408,26 @@ the per-file filesystem work of many small files runs on one thread instead
 of contending across dozens. See
 [Remote sources and caching](api-remote.md).
 
+Decoded cache entries (`torchfits._decoded`) are derived from a raw entry or
+a local file and live beside it as ordinary cache entries (lock, sidecar,
+atomic promotion, budget, LRU), keyed by the source's cache key and stamped
+with the version they were derived from. The `fits` layout is written at the
+byte level: untouched HDUs are copied, each tile-compressed image is read
+once with `raw_scale=True` (the native parallel tile decoder) and written
+back big-endian under a header translated from the compressed one. The
+`blocks` layout writes, per image HDU, the tensor `read()` returns as a
+page-aligned native-endian array with a CRC-32 per row band and a JSON index
+at the end; readers `mmap` it copy-on-write (`torch.frombuffer`, zero copy)
+or `pread` it into pinned memory, so the hot path is page cache → (pinned)
+host tensor → device with no decode, scaling or byte swap. This file layout
+is what a 1.5 GPU-direct (`cuFile`) reader will consume: arrays are
+contiguous at 4 KiB (2 MiB for large ones) offsets with their shapes and
+checksums in the index. A dataset resolves an item's entry once per process
+and re-checks it on later reads with two `stat` calls (the entry and the file
+it was derived from). Workers forked from a process with prefetch threads
+start with fresh in-process entry locks (`os.register_at_fork`); the
+cross-process `flock` still makes one process per node derive an entry.
+
 HTTP(S), vos/vault and object-store paths on Dataset classes download into
 the remote cache (`TORCHFITS_CACHE_DIR` / `TORCHFITS_REMOTE_CACHE`, or
 `cache_dir=` on the Dataset). Remote-capable datasets materialize URLs in the configured cache on
@@ -477,9 +520,11 @@ from a pool thread stay on the calling thread, exactly as before.
 `_core.set_tile_parallel_min_pixels()` and `_core.tile_parallel_stats()`
 exist for tests and benchmarks. On a 4-core host, full reads and large cutouts
 of RICE / GZIP / PLIO images run 2.5-3.5x faster and compressed writes
-2-3.5x; HCOMPRESS gains little (1.1-1.4x reads), because CFITSIO's HCOMPRESS
-bit coder keeps its state in statics and holds the global CFITSIO lock while
-it runs. In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
+2-3.5x. HCOMPRESS used to gain little (1.1-1.4x reads), because CFITSIO's
+HCOMPRESS bit coder kept its state in statics under the global CFITSIO lock;
+with that state per call (see "Vendored CFITSIO patches") a 4096x4096 `int16`
+HCOMPRESS read takes 120 ms (was 360 ms with the lock) and a write 90 ms (was
+255 ms). In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
 small number) so workers do not each fan out over every core.
 
 ### Handle / metadata thread safety
@@ -515,6 +560,13 @@ contention on hot image metadata.
 `fits_read_col`, `fits_read_tblbytes`,
 `fits_create_tbl`, `fits_write_col` (VLA, bit and converted columns),
 `fits_write_tblbytes` (fixed-width columns, row-packed in ~1 MiB chunks)
+
+Variable-length columns get 64-bit `Q` descriptors when the heap passes
+2^31 - 1 bytes: `write_table_hdu` knows the whole heap and picks `Q` up
+front; the row writers (stream batches, appends) widen an existing `P` table
+before the write that would overflow it, the way `fits_insert_col` makes
+room (`ffiblk` + `ffshft` of the heap, rows rewritten back to front with
+16-byte descriptors, `TFORMn` / `NAXIS1` updated, header re-parsed).
 
 ### Header I/O
 
@@ -615,6 +667,33 @@ instead of crashing the process; `tests/test_cfitsio_backports.py` holds the
 crafted inputs. The vendor stamp covers the patches, so a tree vendored
 before one was added is re-vendored (git checkout) or refused by the build.
 
+Six more make CFITSIO safe to call from several threads at once, which the
+tile-parallel paths and multi-threaded data loaders do (none is upstream yet;
+each patch header says so):
+
+- `hcompress-reentrant`, `hdecompress-reentrant`: the `HCOMPRESS_1` encoder
+  and decoder kept their bit-stream state in file-scope statics and held the
+  global CFITSIO lock for a whole tile; the state is now per call and the
+  lock is gone, so HCOMPRESS tiles are coded concurrently. Output bytes and
+  pixels are unchanged (a differential check of the two coders over 17k
+  random tiles, all scales, smoothing on and off, found no difference);
+- `randoms-publish`: the dither random-number table was published before it
+  was filled, so a thread starting to (de)quantize while another initialised
+  it could use zeros;
+- `pthread-status`: the `FFLOCK` macro stored every lock result in a shared
+  global, a data race on every locked call;
+- `file-close-lock`: the disk driver released a handle-table slot outside the
+  lock that concurrent opens scan the table under;
+- `thread-safe-lazy-init`: the "initialised" flag, the stream driver number
+  and the decimal-point cache, computed on first use and read without the
+  lock, are published with release/acquire atomics.
+
+`tests/cpp/test_cfitsio_open_close_threads.cpp` (concurrent first opens,
+opens, creates and closes) and `tests/cpp/test_tile_parallel_threads.cpp`
+are the ThreadSanitizer harnesses for these: built with CFITSIO compiled
+with `-fsanitize=thread`, they reported 956 and 376 races before the patches
+and none after.
+
 ---
 
 ## Environment variables
@@ -664,7 +743,6 @@ profiling or working around a specific bottleneck.
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` (64 MiB) | Process-wide budget for the HDU header offsets read-only handles learn (8 bytes per HDU, one table per path); a table that does not fit is not recorded. `0` disables the cache, so reaching HDU *n* always walks the *n*-1 headers before it |
 | `TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS` | `3000` | A file version's HDU offsets are recorded only once its ctime and mtime are this old, so a later same-size rewrite always changes its ctime even on filesystems with coarse timestamps (FAT: 2 s). Lowering it is only safe on filesystems with fine-grained timestamps |
 | `TORCHFITS_NUM_THREADS` | hardware concurrency (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
-| `TORCHFITS_VLA_HEAP_PREAD` | `0` (off) | Contiguous-heap single-`pread` fast path for VLA table columns; off by default until THEAP/offset edge cases are fully proven vs CFITSIO |
 
 ### Debug / bench-only
 

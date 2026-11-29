@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import errno
 import json
+import multiprocessing as mp
 import os
+import threading
 import time
 import urllib.error
 from pathlib import Path
@@ -574,3 +576,34 @@ def test_remote_counters_reach_get_cache_stats(shared):
     stats = get_cache_stats()
     assert stats["remote_fetches"] == 1 and stats["remote_hits"] == 1
     assert stats["remote_bytes_fetched"] == len(_fits_bytes(1000))
+
+
+def _lock_in_forked_child(entry: str, out) -> None:
+    with store.entry_lock(Path(entry)):
+        out.put("locked")
+
+
+def test_forked_child_does_not_inherit_a_held_entry_lock(shared):
+    entry = shared / ("0" * 32 + ".fits")
+    shared.mkdir(parents=True, exist_ok=True)
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with store.entry_lock(entry):
+            held.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    held.wait(5)
+    ctx = mp.get_context("fork")
+    out = ctx.Queue()
+    child = ctx.Process(target=_lock_in_forked_child, args=(str(entry), out))
+    child.start()
+    time.sleep(0.3)
+    release.set()  # the parent's writer finishes; the child must get the lock
+    thread.join(5)
+    child.join(30)
+    if child.exitcode is None:
+        child.kill()
+    assert child.exitcode == 0 and out.get(timeout=5) == "locked"

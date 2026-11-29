@@ -1,9 +1,10 @@
 # `tests/cpp` — standalone C++ self-checks
 
-Eight small programs that exercise C++ behaviour the Python suite cannot reach
+Ten small programs that exercise C++ behaviour the Python suite cannot reach
 directly: SIMD byte-swaps, the `parallel_for` pool (nesting and fork safety),
-CFITSIO's open-mode conflict contract, `FitsReader`'s thread safety, and the
-shared read cache's descriptor handling.
+CFITSIO's open-mode conflict contract, `FitsReader`'s thread safety, the
+shared read cache's descriptor handling, tile-parallel compression (HCOMPRESS
+parameters the Python API does not expose) and CFITSIO's own thread safety.
 
 Each is a plain `main()` that **counts** its failures and returns non-zero,
 deliberately framework-free so it can be compiled and run against a header or a
@@ -42,7 +43,7 @@ the pytest drivers read it (`CXX="c++ -pipe"` works).
 `test_parallel_for_nesting` guards *is* a deadlock, so a regression makes that
 check hang rather than fail.
 
-## Five of them also run under pytest
+## Seven of them also run under pytest
 
 - `test_bracket_detection.cpp` — `tests/test_native_tree.py::test_native_cfitsio_bracket_detector_probe_runs`
   compiles and runs it, and asserts on its "all checks passed" line.
@@ -57,8 +58,12 @@ check hang rather than fail.
   links it against the built core library and runs it on a synthetic MEF.
 - `test_open_for_write_conflict.cpp` — `tests/test_core_library.py::test_cfitsio_readonly_handle_blocks_readwrite_open`
   links it against the built core library and runs it.
+- `test_hcompress_parallel.cpp` — `tests/test_core_library.py::test_hcompress_tiles_are_byte_identical_in_parallel`
+  links it against the built core library and runs it.
+- `test_cfitsio_open_close_threads.cpp` — `tests/test_core_library.py::test_cfitsio_survives_concurrent_first_opens`
+  links it against the built core library and runs it.
 
-The two `test_core_library.py` drivers need the `build/` tree that `pixi run dev`
+The four `test_core_library.py` drivers need the `build/` tree that `pixi run dev`
 writes, and skip with that reason when it is absent (a plain `pip install`
 links CFITSIO statically into the extension and keeps no build tree).
 
@@ -87,6 +92,8 @@ Throughput and upstream-parity checks live in
 | `test_open_for_write_conflict.cpp` | the CFITSIO contract `open_fits_for_write` relies on: a held READONLY handle makes a READWRITE open return `FILE_NOT_OPENED` (104) | yes |
 | `test_fitsreader_threads.cpp` | one `FitsReader` shared by 4 threads — CFITSIO keeps one mutable current-HDU cursor per handle, so unlocked queries could interleave into another HDU's answer. The full shape vector is compared, not just its first axis. | yes (≥ 2 usable HDUs) |
 | `test_tile_parallel_threads.cpp` | six threads reading and writing tile-compressed images through `core/tile_parallel` (PF-1/PF-2) at once: every read equals the source pixels and every write the serial bytes. The sanitizer harness for that code (its header gives the `-fsanitize=thread` build); the same behaviour runs under pytest as `tests/test_tile_parallel.py::test_concurrent_compressed_reads_and_writes`. | no (writes its own files) |
+| `test_hcompress_parallel.cpp` | `HCOMPRESS_1` through `core/tile_parallel` at one thread and on the pool, for the scale (0, 2.5 relative, -8 absolute) and smooth parameters the Python API does not expose, on `int16`, `int32` (the 64-bit coder) and dithered `float32`: identical file bytes, identical full and cutout pixels (smoothing runs on read), lossless images unchanged, and the lossy parameters demonstrably applied. Linked against a CFITSIO whose HCOMPRESS coder still shares its statics (lock removed), it fails. | no (writes its own files) |
+| `test_cfitsio_open_close_threads.cpp` | eight threads whose first CFITSIO calls -- dithered reads, so the dither table is first filled concurrently -- start together, then open, read, create, reopen, delete and fail to open files in a loop. The ThreadSanitizer harness for CFITSIO's process-wide state (its header gives the build): before `extern/patches/cfitsio-4.7.0-pthread-status`, `-file-close-lock`, `-randoms-publish` and `-thread-safe-lazy-init` it reported ~950 races, after them none. Without a sanitizer it checks that every read agrees across threads and every file reads back. | no (writes its own files, in a forked child) |
 | `test_raw_fd_retry.cpp` | that `get_shared_raw_fd` does not memoise a *failed* open: `chmod` the file unreadable (which leaves inode, size and mtime — the identity the invalidation watches — untouched), then make it readable again and require a live descriptor on the next call. Skips as root, where `chmod` cannot make `open` fail. | yes |
 
 `test_parallel_for_nesting`, `test_fork_after_pool`, `test_fitsreader_threads`

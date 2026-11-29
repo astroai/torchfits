@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, NamedTuple, Optional, Union
 
 import torch
 
@@ -98,6 +98,10 @@ def _thin_read_table_torch(
 
     col_names = list(columns) if columns is not None else []
     use_mmap = _resolve_mmap(mmap)
+    if str(device) != "cpu":
+        return _thin_read_table_to_device(
+            path, int(hdu), col_names, int(start_row), int(num_rows), device, use_mmap
+        )
     try:
         data = cpp.read_fits_table_rows(
             path, int(hdu), col_names, int(start_row), int(num_rows), bool(use_mmap)
@@ -121,6 +125,52 @@ def _thin_read_table_torch(
     result: dict[str, Any] = _squeeze_scalar_columns(
         _move_table_dict(dict(data), device)
     )
+    return result
+
+
+def _thin_read_table_to_device(
+    path: str,
+    hdu: int,
+    col_names: list[str],
+    start_row: int,
+    num_rows: int,
+    device: str | torch.device,
+    use_mmap: bool,
+) -> dict[str, Any]:
+    """:func:`_thin_read_table_torch` for a non-CPU *device*.
+
+    The same reader, with each VLA column kept as flat values + offsets
+    (the NumPy binding's transport) so its values move to the device in one
+    transfer and split into row views there; fixed columns move as tensors.
+    """
+    import numpy as np
+
+    import torchfits._C as cpp
+
+    from .device import to_device, vla_rows_to_device
+
+    try:
+        data = cpp.read_fits_table_rows_numpy(
+            path, hdu, col_names, start_row, num_rows, use_mmap
+        )
+    except (RuntimeError, OSError, ValueError):
+        if not use_mmap:
+            raise
+        data = cpp.read_fits_table_rows_numpy(
+            path, hdu, col_names, start_row, num_rows, False
+        )
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        if isinstance(value, tuple):
+            values, offsets = value
+            out[key] = vla_rows_to_device(torch.from_numpy(values), offsets, device)
+        elif isinstance(value, np.ndarray):
+            out[key] = to_device(torch.from_numpy(value), device)
+        elif isinstance(value, list):
+            out[key] = move_table_columns({key: value}, device)[key]
+        else:
+            out[key] = value
+    result: dict[str, Any] = _squeeze_scalar_columns(out)
     return result
 
 
@@ -207,6 +257,9 @@ def _filter_where_rows(
     keep_idx: list[int] | None = None
     if any(isinstance(data.get(k), list) for k in keep_cols):
         keep_idx = mask.nonzero().flatten().tolist()
+    keep_rows: Any = None
+    if any(isinstance(data.get(k), _FlatVLA) for k in keep_cols):
+        keep_rows = mask.nonzero().flatten().numpy()
     for k, v in data.items():
         if k not in keep_cols:
             continue
@@ -220,6 +273,8 @@ def _filter_where_rows(
         elif isinstance(v, list):
             assert keep_idx is not None
             filtered[k] = [v[i] for i in keep_idx]
+        elif isinstance(v, _FlatVLA):
+            filtered[k] = _flat_vla_take(v, keep_rows)
         else:
             filtered[k] = v
     return filtered
@@ -272,6 +327,141 @@ def _read_where_windowed(
     reader, same predicate evaluation), so the result is identical; None hands
     the request to that path, which owns the fallbacks and error messages.
     """
+    bounds = _where_window_rows(header, start_row, num_rows)
+    if bounds is None:
+        return None
+    first, last, window = bounds
+    order, flat_vla = _flat_vla_outputs(header, read_cols, predicates)
+    parts: dict[str, list[Any]] = {}
+    row = first
+    while row <= last:
+        size = min(window, last - row + 1)
+        try:
+            if flat_vla:
+                chunk = _read_window_flat_vla(
+                    path, hdu, order, flat_vla, row, size, mmap
+                )
+            else:
+                chunk = _thin_read_table_torch(
+                    path,
+                    hdu=hdu,
+                    columns=read_cols or None,
+                    start_row=row,
+                    num_rows=size,
+                    device="cpu",
+                    mmap=mmap,
+                )
+        except (RuntimeError, OSError, ValueError, TypeError, MemoryError):
+            return None
+        kept = _filter_where_rows(chunk, predicates, tnull_map, columns)
+        del chunk
+        for name, value in kept.items():
+            parts.setdefault(name, []).append(value)
+        del kept
+        row += size
+    return {name: _concat_row_parts(values) for name, values in parts.items()}
+
+
+class _FlatVLA(NamedTuple):
+    """A window's VLA column as flat values + int64 row offsets."""
+
+    values: torch.Tensor
+    offsets: Any  # numpy int64, len(rows) + 1, starting at 0
+
+
+def _flat_vla_take(column: _FlatVLA, keep: Any) -> list[torch.Tensor]:
+    """Row views of the kept rows (``keep``: row indices) of *column*.
+
+    Only the kept cells are gathered and only kept rows become tensors, so
+    a selective filter on a VLA table no longer builds one tensor per row of
+    every window.
+    """
+    import numpy as np
+
+    starts = column.offsets[:-1][keep]
+    lengths = column.offsets[1:][keep] - starts
+    if lengths.size == 0:
+        return []
+    bounds = np.zeros(lengths.size + 1, dtype=np.int64)
+    np.cumsum(lengths, out=bounds[1:])
+    index = np.repeat(starts - bounds[:-1], lengths) + np.arange(
+        int(bounds[-1]), dtype=np.int64
+    )
+    flat = column.values[torch.from_numpy(index)]
+    return list(torch.split(flat, lengths.tolist()))
+
+
+def _flat_vla_outputs(
+    header: Any, read_cols: Optional[list[str]], predicates: Any
+) -> tuple[list[str], list[str]]:
+    """``(read order, VLA output columns read flat)`` for a windowed where=.
+
+    A VLA column the predicate does not reference is read as flat values +
+    offsets and only its matching rows are split out; a predicate on a VLA
+    column keeps the row-list read (and its error).
+    """
+    from torchfits import fits_schema
+
+    try:
+        all_cols = list(fits_schema.iter_table_columns(header))
+    except (TypeError, ValueError, KeyError):
+        return [], []
+    vla = {col.name for col in all_cols if col.tform_info.vla}
+    if not vla:
+        return [], []
+    order = list(read_cols) if read_cols else [col.name for col in all_cols]
+    if len(set(order)) != len(order):
+        return [], []
+    used = {col for col, _op, _lit in predicates}
+    flat = [name for name in order if name in vla and name not in used]
+    return order, flat
+
+
+def _read_window_flat_vla(
+    path: str,
+    hdu: int,
+    order: list[str],
+    flat_vla: list[str],
+    start_row: int,
+    num_rows: int,
+    mmap: Union[bool, str],
+) -> dict[str, Any]:
+    """One where= window: fixed columns as tensors, *flat_vla* as _FlatVLA."""
+    import torchfits._C as cpp
+
+    fixed = [name for name in order if name not in flat_vla]
+    fixed_data = (
+        _thin_read_table_torch(
+            path,
+            hdu=hdu,
+            columns=fixed,
+            start_row=start_row,
+            num_rows=num_rows,
+            device="cpu",
+            mmap=mmap,
+        )
+        if fixed
+        else {}
+    )
+    raw = cpp.read_fits_table_rows_numpy(
+        path, hdu, flat_vla, start_row, num_rows, False
+    )
+    out: dict[str, Any] = {}
+    for name in order:
+        if name in flat_vla:
+            values, offsets = raw[name]
+            out[name] = _FlatVLA(torch.from_numpy(values), offsets)
+        else:
+            out[name] = fixed_data[name]
+    return out
+
+
+def _where_window_rows(header: Any, start_row: int, num_rows: int) -> Any:
+    """``(first, last, window)`` rows of a where= read, or None.
+
+    ``first``/``last`` are the 1-based rows the request covers; ``window``
+    is how many rows one step reads (about 64 MB of rows).
+    """
     try:
         total = int(header.get("NAXIS2", 0))
         row_bytes = int(header.get("NAXIS1", 0))
@@ -283,29 +473,135 @@ def _read_where_windowed(
         return None
     window = _WHERE_WINDOW_BYTES // max(row_bytes, 1)
     window = max(_WHERE_WINDOW_MIN_ROWS, min(_WHERE_WINDOW_MAX_ROWS, window))
+    return first, last, window
+
+
+def _native_torch_where_filters(
+    header: Any, where: str, out_cols: list[str]
+) -> Optional[list[tuple[str, str, Any]]]:
+    """The native scan's filters for read_torch(where=), or None.
+
+    :func:`_native_where_filters` defines what the native scan evaluates
+    exactly like the Arrow dialect; the torch evaluator agrees with it
+    there, TNULL cells included (never a match). One more case differs: an
+    integer literal on a float column is rounded once to the column type by
+    torch, but through float64 by the native scan, so only literals the
+    column type holds exactly are pushed down.
+    """
+    from torchfits import fits_schema
+    from torchfits._table._read_where import _native_where_filters
+
+    if len(set(out_cols)) != len(out_cols):
+        return None
+    filters = _native_where_filters(header, where, out_cols, apply_fits_nulls=True)
+    if filters is None:
+        return None
+    codes = {
+        col.name: col.tform_info.code for col in fits_schema.iter_table_columns(header)
+    }
+    for name, _op, literal in filters:
+        exact = {"E": 2**24, "D": 2**53}.get(codes.get(name) or "")
+        if exact is not None and isinstance(literal, int) and abs(literal) > exact:
+            return None
+    return filters
+
+
+class _WherePlan(NamedTuple):
+    """What read_torch(where=) derives from one file version's header."""
+
+    version: Any
+    header: Any
+    tnull_map: dict[str, Any]
+    native_cols: list[str]
+    native_filters: Optional[list[tuple[str, str, Any]]]
+
+
+# Plans of recent read_torch(where=) calls, keyed by request and validated
+# against the file version (size, mtime, ctime, inode): a repeated small
+# filtered read (a training loop's catalog cut) skips the header parse and
+# the planner, which cost more than the scan itself.
+_WHERE_PLANS: dict[Any, _WherePlan] = {}
+_WHERE_PLANS_MAX = 64
+
+
+def _where_plan(
+    path: str, hdu: int, columns: Optional[list[str]], where: str
+) -> _WherePlan:
+    import torchfits
+    from torchfits.fits_schema import column_null_sentinel_map
+    from torchfits._table._read_where import _native_where_output_columns
+
+    from .caches import path_version
+
+    key = (path, hdu, where, tuple(columns) if columns is not None else None)
+    version = path_version(path)
+    plan = _WHERE_PLANS.get(key)
+    if plan is not None and version is not None and plan.version == version:
+        return plan
+    header = torchfits.read_header(path, hdu=hdu)
+    out_cols = _native_where_output_columns(header, columns)
+    plan = _WherePlan(
+        version=version,
+        header=header,
+        tnull_map=column_null_sentinel_map(header),
+        native_cols=out_cols,
+        native_filters=(
+            _native_torch_where_filters(header, where, out_cols) if out_cols else None
+        ),
+    )
+    if version is not None:
+        if len(_WHERE_PLANS) >= _WHERE_PLANS_MAX:
+            _WHERE_PLANS.pop(next(iter(_WHERE_PLANS)), None)
+        _WHERE_PLANS[key] = plan
+    return plan
+
+
+def _read_where_native(
+    path: str,
+    *,
+    hdu: int,
+    plan: _WherePlan,
+    start_row: int,
+    num_rows: int,
+) -> dict[str, Any] | None:
+    """read_torch(where=) through the native windowed scan, or None.
+
+    Each window is scanned natively (the predicate on the raw cells, only
+    the matching rows gathered), so peak memory is the result plus one
+    window's matches. None when the request is not eligible
+    (:func:`_native_torch_where_filters`) or the native reader refuses it
+    (compressed or remote file); the caller then runs the torch evaluator,
+    which returns the same rows.
+    """
+    import torchfits._C as cpp
+    from torchfits._table._read_where import _native_read_failed
+
+    out_cols = plan.native_cols
+    filters = plan.native_filters
+    if not out_cols or filters is None:
+        return None
+    bounds = _where_window_rows(plan.header, start_row, num_rows)
+    if bounds is None:
+        return None
+    first, last, window = bounds
     parts: dict[str, list[Any]] = {}
     row = first
     while row <= last:
         size = min(window, last - row + 1)
         try:
-            chunk = _thin_read_table_torch(
-                path,
-                hdu=hdu,
-                columns=read_cols or None,
-                start_row=row,
-                num_rows=size,
-                device="cpu",
-                mmap=mmap,
+            chunk = cpp.read_fits_table_filtered(
+                path, hdu, out_cols, filters, row, size
             )
-        except (RuntimeError, OSError, ValueError, TypeError, MemoryError):
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+            _native_read_failed(exc)
             return None
-        kept = _filter_where_rows(chunk, predicates, tnull_map, columns)
-        del chunk
-        for name, value in kept.items():
+        for name, value in chunk.items():
             parts.setdefault(name, []).append(value)
-        del kept
+        del chunk
         row += size
-    return {name: _concat_row_parts(values) for name, values in parts.items()}
+    data = {name: _concat_row_parts(parts[name]) for name in out_cols if name in parts}
+    result: dict[str, Any] = _squeeze_scalar_columns(data)
+    return result
 
 
 def read_table(
@@ -377,22 +673,35 @@ def read_table(
         window_requested = start_row > 1 or num_rows != -1
 
         import torchfits
-        from torchfits.fits_schema import column_null_sentinel_map
 
-        header = torchfits.read_header(path, hdu=hdu)
-        tnull_map = column_null_sentinel_map(header)
-        data = _read_where_windowed(
-            path,
-            hdu=hdu,
-            columns=columns,
-            read_cols=read_cols,
-            predicates=predicates,
-            tnull_map=tnull_map,
-            header=header,
-            start_row=start_row,
-            num_rows=num_rows,
-            mmap=mmap,
-        )
+        plan = _where_plan(path, hdu, columns, str(where))
+        tnull_map = plan.tnull_map
+        # The caller owns a returned header: never hand out the cached one.
+        header = torchfits.read_header(path, hdu=hdu) if return_header else plan.header
+        data = None
+        if _resolve_mmap(mmap):
+            # Native windowed scan where it evaluates the predicate exactly
+            # as the torch evaluator below (which honours mmap=False).
+            data = _read_where_native(
+                path,
+                hdu=hdu,
+                plan=plan,
+                start_row=start_row,
+                num_rows=num_rows,
+            )
+        if data is None:
+            data = _read_where_windowed(
+                path,
+                hdu=hdu,
+                columns=columns,
+                read_cols=read_cols,
+                predicates=predicates,
+                tnull_map=tnull_map,
+                header=header,
+                start_row=start_row,
+                num_rows=num_rows,
+                mmap=mmap,
+            )
         if data is not None:
             data = _move_table_dict(data, device)
             if return_header:

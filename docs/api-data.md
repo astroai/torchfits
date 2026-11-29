@@ -114,6 +114,7 @@ ds = FitsTensorDataset(
     mmap=True,
     add_channel_dim=False,  # Tensor default: leave rank alone
     cache_dir=None,  # optional remote materialization dir
+    cache_layout=None,  # or "blocks" / "fits": read a decoded cache entry
 )
 loader = make_loader(ds, batch_size=32, num_workers=4)
 ```
@@ -133,6 +134,7 @@ loader = make_loader(ds, batch_size=32, num_workers=4)
 | `mask_is_dq` | `bool` | `False` | Decode `mask_hdu` as a FITS `DQ` bitfield via `mask_from_dq` |
 | `bad_bits` | `int` or `sequence` or `None` | `None` | Fatal DQ bit positions; default treats any non-zero value as invalid |
 | `return_label` | `bool` or `None` | `None` | Keyword-only. `None`/`True`: items are `(payload, label)`; `False`: the payload alone (cannot be combined with `labels` / `label_key`) |
+| `cache_layout` | `"blocks"`, `"fits"` or `None` | `None` | Keyword-only. Read each file through a [decoded cache entry](api-remote.md#decoded-cache-layouts), derived on first use, so warm epochs do no tile decompression: `"blocks"` maps native-endian arrays (no decode, scaling or byte swap), `"fits"` reads an uncompressed FITS copy. Items are identical to plain reads |
 
 **Returns per item:** `(payload, label)` where payload is a `Tensor` or
 `{"flux", "ivar"?, "mask"?}` and `label` is a `torch.long` scalar. Without
@@ -190,7 +192,7 @@ cubes = FitsCubeDataset("cubes/*.fits", hdu=0, slice_index=None)
 | `add_channel_dim` | `bool` | `True` (Image) / `False` (Cube) | Prepend channel dim for rank-2 payloads |
 | `slice_index` | `int` or `None` | `None` (`Cube` only) | Index the leading (spectral) axis after read; must be `>= 0` |
 | `spectral_slice` | `(int, int)` or `None` | `None` (`Cube` only) | Half-open spectral/channel window on the leading axis; mutually exclusive with `slice_index` |
-| `ivar_hdu` / `mask_hdu` / `label_key` / `labels` / `transform` / `device` / `mmap` / `cache_dir` | — | see `FitsTensorDataset` | Passed through unchanged |
+| `ivar_hdu` / `mask_hdu` / `label_key` / `labels` / `transform` / `device` / `mmap` / `cache_dir` / `cache_layout` | — | see `FitsTensorDataset` | Passed through unchanged |
 
 !!! info "Empty selections are refused, not tolerated"
     Every dataset in `torchfits.data` rejects a selection with nothing in it —
@@ -357,6 +359,7 @@ ds = FitsTensorIterableDataset(
 | `mask_is_dq` / `bad_bits` | `bool` / `int` or sequence or `None` | `False` / `None` | Keyword-only. Decode `mask_hdu` as a FITS `DQ` bitfield, as in `FitsTensorDataset` |
 | `label_key` | `str` or `None` | `None` | Keyword-only. Header keyword of the first flux HDU holding each file's integer label |
 | `labels` | `list[int]`, `Tensor` or `None` | `None` | Keyword-only. Explicit per-file labels (overrides `label_key`); length must match the files |
+| `cache_layout` | `"blocks"`, `"fits"` or `None` | `None` | Keyword-only. Read through a [decoded cache entry](api-remote.md#decoded-cache-layouts), as in `FitsTensorDataset` |
 
 **Returns per item:** payload (`Tensor` or flux/ivar/mask dict) alone. With
 `labels=` or `label_key=` the item becomes `(payload, label)`, `label` a
@@ -659,7 +662,7 @@ Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
 | `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
 | `bucket_by` | sequence, `callable` or `None` | `None` | Keyword-only. One key per index (or `index -> key`); each batch holds one key only (see [`ShapeBucketBatchSampler`](#shapebucketbatchsampler)); map-style only |
 | `seed` | `int` or `None` | `None` | Keyword-only. Seeds the shuffle order and, through it, each worker's `torch` / `random` / NumPy seeds |
-| `stage` | `bool` or path | `False` | Keyword-only. Stage the dataset's `files` before the first epoch with [`torchfits.stage()`](api-remote.md#stage) (pinned) and point the dataset at the local copies: `True` stages remote URLs into the cache (or the dataset's `cache_dir`) and copies filesystem paths when a node-local tier is detected; a directory stages every file into it |
+| `stage` | `bool` or path | `False` | Keyword-only. Stage the dataset's `files` before the first epoch with [`torchfits.stage()`](api-remote.md#stage) (pinned) and point the dataset at the local copies: `True` stages remote URLs into the cache (or the dataset's `cache_dir`) and copies filesystem paths when a node-local tier is detected; a directory stages every file into it. For a dataset with `cache_layout=`, each file's decoded entry is derived (pinned) here too |
 | `**loader_kwargs` | | | Passed to `DataLoader` (`collate_fn` defaults to `fits_collate_fn`) |
 
 **Returns:** `torch.utils.data.DataLoader`, or a `DevicePrefetcher` wrapping
@@ -672,6 +675,10 @@ one when `device` is set.
     with a CUDA event (no host synchronisation). Apply the normalisation on
     the GPU with `device_transform=` instead of the dataset's per-sample
     `transform=`: one batched kernel launch per step instead of one per sample.
+    With `num_workers=0` the batch is stacked straight into pinned memory
+    (`fits_collate_fn(pin_memory=True)`), so a dataset built with
+    `cache_layout="blocks"` goes page cache → pinned batch → GPU with one host
+    copy and no decompression or byte swap.
 
 ### Variable-shape batches
 
@@ -715,7 +722,7 @@ batch raises `ValueError` naming the field and the shapes. Non-tensor
 columns (strings, VLA lists) raise `ValueError` too.
 
 ```python
-batch = fits_collate_fn(samples, pad=False, pad_value=0.0)
+batch = fits_collate_fn(samples, pad=False, pad_value=0.0, pin_memory=False)
 ```
 
 | Parameter | Type | Default | Description |
@@ -723,6 +730,7 @@ batch = fits_collate_fn(samples, pad=False, pad_value=0.0)
 | `batch` | `list` | *(required)* | Samples from a torchfits dataset (passed positionally) |
 | `pad` | `bool` | `False` | Keyword-only. Pad samples of the same rank to the batch maximum (at the end of each axis) |
 | `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
+| `pin_memory` | `bool` | `False` | Keyword-only. Stack same-shape tensors straight into pinned (page-locked) host memory when CUDA is available; `make_loader` sets it when it pins batches without workers |
 
 With `pad=True` the batch says which entries are real, and its structure does
 not depend on whether a given batch needed padding:

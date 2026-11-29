@@ -217,9 +217,17 @@ string columns stay `(N, width)` uint8 matrices.
 `where=` on `read_torch` accepts only **simple** predicates: comparisons
 (`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those. Expressions
 with `OR`, `IN`, `IS NULL`, or `NOT` raise `ValueError` — use
-`table.read(..., where=...)` for the full dialect. The needed columns are
-read and masked one row window (about 64 MB) at a time and only matching rows
-are kept, so memory follows the result, not the table. When combined with a
+`table.read(..., where=...)` for the full dialect. The predicate is evaluated
+one row window (about 64 MB of rows) at a time and only matching rows are
+kept, so memory follows the result, not the table. With `mmap=True` (or
+`"auto"`) on an uncompressed local binary table, a conjunction of integer and
+float comparisons runs in the native scan, which gathers only the matching
+rows of each window; logical or scaled (`TSCAL`/`TZERO`) predicate or output
+columns, variable-length outputs, NaN/infinite literals and integer literals
+a float column cannot hold exactly use the torch evaluator instead. Both
+select the same rows (a `TNULL` cell never matches) and return the same
+dtypes. Variable-length output columns are split into row tensors only for
+the matching rows. When combined with a
 row window (`start_row` / `num_rows`), the window selects file rows first and
 the predicate filters inside it — identical to `table.read(row_slice=..., where=...)`.
 
@@ -465,6 +473,14 @@ numbers or booleans with no nulls (how the readers return a vector column)
 is written as a fixed-width vector column (`TFORM rX`); float nulls are
 written as NaN and string nulls as blanks.
 
+A list of 1-D arrays (or an Arrow list column) is written as a
+variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are
+32-bit `P` unless the heap would pass 2^31 - 1 bytes (or one cell 2^31 - 1
+elements): then every variable-length column of the table is written with
+64-bit `Q` descriptors (`1QX`). `schema={"V": {"format": "1QJ"}}` asks for
+`Q` up front; a `P` in `schema=` is widened when the heap needs it, and a
+`TFORMn` card in `header=` never relabels the descriptors.
+
 ---
 
 ## `table.writer()`
@@ -515,6 +531,12 @@ with torchfits.table.writer("out.fits", extname="CAT", checksum=True) as w:
 - **Empty streams.** A stream with no rows writes a zero-row table when a
   schema is known (a `RecordBatchReader`'s, or a zero-row batch); with no
   batches at all `close()` raises `ValueError` and nothing is written.
+- **Large heaps.** A variable-length column starts with 32-bit `P`
+  descriptors; the batch that would carry the heap past 2^31 - 1 bytes first
+  widens every `P` column of the table to `Q` in place (one pass over the
+  rows and the heap written so far), so a stream is not limited to a 2 GiB
+  heap. `append_rows`, `insert_rows` and `update_rows` widen an existing
+  table the same way.
 - Streams always create a new file (`overwrite=` as for `write()`); appending
   a table HDU to an existing file is not supported -- use
   `torchfits.insert_hdu` -- and `quantize=` is not available.

@@ -112,6 +112,8 @@ CASES=(
   "test_raw_fd_retry|yes||@FIXTURE"
   "test_fitsreader_threads|yes||@FIXTURE"
   "test_tile_parallel_threads|yes||"
+  "test_hcompress_parallel|yes||"
+  "test_cfitsio_open_close_threads|yes||"
 )
 
 # --- run one check under a timeout -----------------------------------------
