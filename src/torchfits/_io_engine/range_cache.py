@@ -41,6 +41,7 @@ The transport is any :class:`range_fetch.RangeSource`.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -957,8 +958,8 @@ class RangeEntry:
                         while pos < job[1]:
                             stop = min(job[1], pos + CHUNK_BYTES)
                             data, _st = _with_retries(
-                                lambda a=pos, b=stop: source.read_range(
-                                    a, b, expect=stat
+                                functools.partial(
+                                    source.read_range, pos, stop, expect=stat
                                 ),
                                 source,
                             )
