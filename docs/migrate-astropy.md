@@ -9,7 +9,8 @@ one session and they work as shown.
 For timings of each task against astropy on the same machine, see the
 [torchfits-harness scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md);
 this page quotes no numbers. Coming from fitsio instead? See
-[Coming from fitsio](migrate-fitsio.md).
+[Coming from fitsio](migrate-fitsio.md). The [Cookbook](cookbook.md) runs
+the same tasks as one tour.
 
 ## Sample files
 

@@ -140,6 +140,7 @@ Benchmarks, parity, and migration notes are in [Evaluation](evaluation.md).
     - [Python Workflows](python-workflows.md) — Best practices for images, tables, and datasets.
     - [CLI Guide](cli.md) — Complete 15-command shell reference.
     - [CLI Recipes](cli-recipes.md) — Practical, copy-pasteable shell workflows.
+    - [Cookbook](cookbook.md) — The common FITS tasks, each as a runnable recipe.
     - [Performance Guide](performance.md) — Which call for which access pattern, with the evidence.
     - [Transforms Gallery](examples-transforms.md) — Astronomical stretch and normalization gallery.
 

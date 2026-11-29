@@ -43,6 +43,7 @@ PAGES = [
     "migrate-astropy.md",
     "migrate-fitsio.md",
     "performance.md",
+    "cookbook.md",
 ]
 
 COMPARATORS = ("astropy", "fitsio")
