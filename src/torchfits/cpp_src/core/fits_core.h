@@ -24,6 +24,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include <sys/stat.h>
+#include <sys/types.h>
+
 #include <fitsio.h>
 
 #include "core/core_export.h"
@@ -87,6 +90,26 @@ struct TORCHFITS_CORE_API RawFdHolder {
 
 struct HduOffsetTable;
 
+// One version of one on-disk file: (st_dev, st_ino, size, mtime, ctime). Every
+// write, truncate, rename or link change moves ctime, so two equal versions
+// name the same bytes, to the resolution of the filesystem's timestamps (see
+// "Learned HDU offsets" in fits_core.cpp).
+struct FileVersion {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = 0;
+    int64_t mtime_ns = 0;
+    int64_t ctime_ns = 0;
+
+    bool operator==(const FileVersion& o) const {
+        return dev == o.dev && ino == o.ino && size == o.size && mtime_ns == o.mtime_ns &&
+               ctime_ns == o.ctime_ns;
+    }
+    bool operator!=(const FileVersion& o) const { return !(*this == o); }
+};
+
+TORCHFITS_CORE_API FileVersion file_version_of(const struct stat& st);
+
 struct TORCHFITS_CORE_API SharedReadMeta {
     // Rotated whenever out-of-band file changes are detected, so caches keyed
     // by uid (e.g. the per-thread HDU metadata cache in read_full_cached)
@@ -113,10 +136,17 @@ struct TORCHFITS_CORE_API SharedReadMeta {
     // every path-level read of HDU n O(n) and a loop over a many-HDU file
     // O(n^2). Immutable once published.
     std::shared_ptr<const HduOffsetTable> hdu_offsets;
+    // The file version every cache above describes. Set by the validation
+    // stat and by sync_meta_to_version(); any change clears the caches and
+    // rotates uid. A reader that opened a handle may use (or publish) a cache
+    // entry only while its descriptor's version equals this one under the
+    // same uid -- the validation window alone is not enough, because the
+    // handle may have opened a file the window has not noticed yet.
     bool has_stat = false;
-    off_t size = 0;
-    int64_t mtime_ns = 0;
-    ino_t inode = 0;
+    FileVersion version;
+    // What `version` stats: the canonical base file of the registry key
+    // (empty for an unregistered URL entry).
+    std::string stat_base;
     int64_t last_stat_check_ns = 0;
     std::shared_ptr<RawFdHolder> raw_fd;
     std::shared_mutex mutex;
@@ -151,6 +181,24 @@ TORCHFITS_CORE_API void remember_hdu_offsets(fitsfile* fptr, const std::string& 
 // error-message stack so the cause (404, no libcurl, bad URL, ...) reaches the
 // caller instead of being discarded; call it before closing a failed handle.
 TORCHFITS_CORE_API std::string open_failure_message(const std::string& path, int status);
+// The version of the file an open handle reads: fstat() of its descriptor
+// with the vendored CFITSIO (exact), else a stat() of the file `path` names
+// (an environment CFITSIO, or a handle with no descriptor such as an
+// in-memory .gz). False when neither is a regular file.
+TORCHFITS_CORE_API bool handle_file_version(fitsfile* fptr, const std::string& path,
+                                            FileVersion* out);
+// The descriptor a handle reads through (vendored CFITSIO, disk driver), or
+// -1. It belongs to CFITSIO: callers may fstat(), pread() and mmap() it, never
+// read(), seek or close it.
+TORCHFITS_CORE_API int handle_file_descriptor(fitsfile* fptr);
+// Make `meta` describe `opened`, the version a just-opened handle reads. True,
+// with the generation (uid) under which meta's caches describe that version
+// in *uid, when it already does or when the path still names that version
+// (the caches are then cleared and the uid rotated, as a validation would).
+// False when the handle read some other version (a racing replace): it must
+// then neither use nor publish meta's caches.
+TORCHFITS_CORE_API bool sync_meta_to_version(const std::shared_ptr<SharedReadMeta>& meta,
+                                             const FileVersion& opened, uint64_t* uid);
 TORCHFITS_CORE_API std::shared_ptr<RawFdHolder> get_shared_raw_fd(
     const std::shared_ptr<SharedReadMeta>& meta, const std::string& filename);
 TORCHFITS_CORE_API bool read_region_via_fd(int fd, off_t offset, void* dst_void, size_t nbytes);

@@ -250,6 +250,24 @@ def read(
                         data = native.read_full_nocache(path, index, plan[2])
                     else:
                         data = native.read_full(path, index, plan[2])
+                    if (
+                        type(hdu) is not int
+                        and (
+                            type(hdu) is str
+                            or (
+                                isinstance(hdu, (list, tuple))
+                                and any(type(h) is str for h in hdu)
+                            )
+                        )
+                        and native.last_read_generation() != generation
+                    ):
+                        # An EXTNAME was resolved under `generation`, and the
+                        # native read cannot vouch that the bytes it returned
+                        # come from the file version that generation describes
+                        # (the file changed around the read): the index may
+                        # name another HDU now. An integer index needs no such
+                        # check -- the read itself is consistent.
+                        raise RuntimeError("file changed under a planned read")
                     _count_plain_read()
                     return data
                 except _READ_EXC_TYPES:

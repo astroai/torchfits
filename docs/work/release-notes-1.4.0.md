@@ -137,6 +137,11 @@ Runnable examples for each feature:
   `decode_errors="ignore"` for the old result (`"replace"` keeps U+FFFD).
 - A repeated `TTYPE` column is named `COL<n>` on every read path.
 - `num_rows` raises on a malformed `NAXIS2` instead of returning 0.
+- A read never pairs one file version's cached shape, dtype, scaling or
+  `EXTNAME` index with another version's bytes: a file rewritten in place (or
+  replaced, or changed through a hard link) is read as the new file at once,
+  not after the 1 s metadata validation window, and the read cache never
+  serves a result read from a file version the path no longer names.
 - `append_rows` / `insert_rows` fill an omitted float column with NaN (was 0).
 - Quantized float compression keeps NaN pixels (1.3 wrote garbage values).
 - `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged

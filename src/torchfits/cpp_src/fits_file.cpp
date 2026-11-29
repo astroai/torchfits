@@ -121,12 +121,16 @@ FITSFile::~FITSFile() {
 }
 
 void FITSFile::capture_open_identity() {
-    struct stat st {};
-    if (::stat(filename_.c_str(), &st) != 0) return;
-    open_identity_valid_ = true;
-    open_inode_ = st.st_ino;
-    open_size_ = st.st_size;
-    open_mtime_ns_ = internal::mtime_ns_from_stat(st);
+    // The descriptor CFITSIO reads through, not a stat() of the path: a
+    // replace between the open and a path stat left the handle reading the
+    // old file while it claimed the new file's identity, so it used (and
+    // published) the replacement's metadata against its own bytes.
+    open_identity_valid_ = detail::handle_file_version(fptr_, filename_, &open_version_);
+    // A file that changed inside the validation window: bring the shared
+    // caches over to the version this handle reads if the path names it.
+    if (open_identity_valid_ && shared_meta_) {
+        detail::sync_meta_to_version(shared_meta_, open_version_, nullptr);
+    }
 }
 
 // A FITSFile may outlive the file it opened -- open_subset_reader and a reused
@@ -141,8 +145,14 @@ void FITSFile::capture_open_identity() {
 // and stops it corrupting everyone else's.
 bool FITSFile::owns_current_generation_locked() const {
     return shared_meta_ && open_identity_valid_ && shared_meta_->has_stat &&
-           shared_meta_->inode == open_inode_ && shared_meta_->size == open_size_ &&
-           shared_meta_->mtime_ns == open_mtime_ns_;
+           shared_meta_->version == open_version_;
+}
+
+uint64_t FITSFile::consistent_generation() const {
+    if (!shared_meta_) return 0;
+    std::shared_lock<std::shared_mutex> lock(shared_meta_->mutex);
+    return owns_current_generation_locked() ? shared_meta_->uid.load(std::memory_order_relaxed)
+                                            : 0;
 }
 
 bool FITSFile::shares_current_file() const {
@@ -160,8 +170,7 @@ bool FITSFile::path_names_open_file() const {
 
 bool FITSFile::names_open_file(const struct stat& st) const {
     if (mode_ != 0 || !open_identity_valid_) return true;
-    return st.st_ino == open_inode_ && st.st_size == open_size_ &&
-           internal::mtime_ns_from_stat(st) == open_mtime_ns_;
+    return detail::file_version_of(st) == open_version_;
 }
 
 void FITSFile::publish_image_info(
@@ -384,10 +393,18 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
     meta.bzero = scale_info.bzero;
     meta.compressed = is_compressed_image_cached(hdu_num);
 
-    // Hold the refcounted fd for the duration of the canonical read so an
-    // invalidation cannot close it underneath pread/mmap.
+    // Raw pread/mmap go through this read-only handle's own descriptor when
+    // it has one: that is the file the geometry above came from, whatever has
+    // happened to the path since. (A write handle may hold blocks CFITSIO has
+    // not flushed; it reads through CFITSIO.)
     std::shared_ptr<detail::RawFdHolder> fd_holder;
-    if (!meta.compressed && shared_meta_) {
+    int fd = -1;
+    if (mode_ == 0 && !meta.compressed && !has_cfitsio_extended_filename_syntax(filename_)) {
+        fd = detail::handle_file_descriptor(fptr_);
+    }
+    if (fd < 0 && !meta.compressed && shared_meta_) {
+        // Hold the refcounted fd for the duration of the canonical read so an
+        // invalidation cannot close it underneath pread/mmap.
         fd_holder = detail::get_shared_raw_fd(shared_meta_, filename_);
         // The shared fd follows the path, so after an out-of-band replace it
         // is the new file. A handle still pinned to the old file must read
@@ -396,9 +413,62 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
         if (!shares_current_file()) {
             fd_holder.reset();
         }
+        fd = fd_holder ? fd_holder->fd : -1;
     }
-    const int fd = fd_holder ? fd_holder->fd : -1;
     return detail::read_tensor_canonical(fptr_, filename_, meta, use_mmap, fd, /*use_chunking=*/false);
+}
+
+namespace {
+
+std::string normalize_hdu_name_key(const std::string& s) {
+    size_t i = 0;
+    size_t j = s.size();
+    while (i < j && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    while (j > i && std::isspace(static_cast<unsigned char>(s[j - 1]))) --j;
+    std::string out = s.substr(i, j - i);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return out;
+}
+
+}  // namespace
+
+int FITSFile::resolve_hdu_name(const std::string& name) {
+    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    if (!fptr_) throw std::runtime_error("FITSFile is closed");
+    if (name.empty()) throw std::runtime_error("HDU name cannot be empty");
+    // Same key and same answer as resolve_hdu_name_cached(path, name); an
+    // extended-syntax name never uses the cache there either.
+    const std::string key = normalize_hdu_name_key(name);
+    uint64_t generation = 0;
+    if (shared_meta_ && mode_ == 0 && !has_cfitsio_extended_filename_syntax(filename_)) {
+        std::shared_lock<std::shared_mutex> meta_lock(shared_meta_->mutex);
+        if (owns_current_generation_locked()) {
+            auto it = shared_meta_->hdu_name_cache.find(key);
+            if (it != shared_meta_->hdu_name_cache.end()) return it->second;
+            generation = shared_meta_->uid.load(std::memory_order_relaxed);
+        }
+    }
+    int status = 0;
+    fits_movnam_hdu(fptr_, ANY_HDU, const_cast<char*>(name.c_str()), 0, &status);
+    if (status != 0) {
+        char err_text[FLEN_STATUS];
+        fits_get_errstatus(status, err_text);
+        throw std::runtime_error(
+            "Could not resolve HDU name '" + name + "': " + std::string(err_text));
+    }
+    int current = 0;
+    fits_get_hdu_num(fptr_, &current);
+    current_hdu_ = current;
+    const int resolved = std::max(0, current - 1);
+    if (generation != 0) {
+        std::unique_lock<std::shared_mutex> meta_lock(shared_meta_->mutex);
+        if (owns_current_generation_locked() &&
+            shared_meta_->uid.load(std::memory_order_relaxed) == generation) {
+            shared_meta_->hdu_name_cache[key] = resolved;
+        }
+    }
+    return resolved;
 }
 
 native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {

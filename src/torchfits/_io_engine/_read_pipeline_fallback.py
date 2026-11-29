@@ -21,8 +21,10 @@ from ._read_pipeline import (
 )
 from .caches import (
     get_cached_handle,
+    handle_version,
     UNSET_SIGNATURE,
     path_signature,
+    path_version,
     set_cached_hdu_type,
     store_cached_read,
 )
@@ -83,19 +85,32 @@ def read_fallback(
         raise ValueError("num_rows must be >= 0, or -1 for all rows")
     validate_device(device)
 
-    # File identity *before* reading: everything cached below is keyed on
-    # it, so a rewrite landing mid-read invalidates rather than gets pinned.
+    # File identity *before* reading: the HDU-type hints cached below are
+    # keyed on it, so a rewrite landing mid-read invalidates rather than gets
+    # pinned.
     signature = path_signature(path)
+    version_before = path_version(path)
     try:
         file_handle, cached_handle = get_cached_handle(path)
         try:
+            # The data cache is keyed on the version of the file this handle
+            # actually reads (its descriptor), not on a stat taken around it:
+            # a result read from a rewritten file must never be stored under
+            # the rewrite's identity unless it came from the rewrite.
+            cache_version = handle_version(cpp_module, file_handle, version_before)
             if isinstance(hdu, str):
                 hdu_num = None
                 try:
-                    hdu_num = int(cpp_module.resolve_hdu_name_cached(path, hdu))
-                except (RuntimeError, TypeError, ValueError) as exc:
+                    # Resolve the EXTNAME on the handle that reads the data,
+                    # so the index belongs to the same file (a path-level
+                    # answer may describe the file before an in-place
+                    # rewrite inside the native validation window).
+                    hdu_num = int(
+                        cpp_module.resolve_hdu_name_on_handle(file_handle, hdu)
+                    )
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                     _log.debug(
-                        "resolve_hdu_name_cached(%r, %r) failed: %s",
+                        "resolve_hdu_name_on_handle(%r, %r) failed: %s",
                         path,
                         hdu,
                         exc,
@@ -166,6 +181,7 @@ def read_fallback(
                         read_header=read_header,
                         raw_scale=raw_scale,
                         signature=signature,
+                        cache_version=cache_version,
                     )
                 except (RuntimeError, TypeError):
                     if force_image:
@@ -202,6 +218,7 @@ def read_fallback(
                     header=header,
                     read_header=read_header,
                     signature=signature,
+                    cache_version=cache_version,
                 )
             except (RuntimeError, TypeError, ValueError) as exc:
                 raise RuntimeError(f"Failed to read table extension: {exc}") from exc
@@ -242,10 +259,13 @@ def read_fallback_image(
     read_header: Callable[[Any, int, bool], Any],
     raw_scale: bool = False,
     signature: Any = UNSET_SIGNATURE,
+    cache_version: Any = UNSET_SIGNATURE,
 ) -> Any:
     """Read an image HDU in the generic fallback path."""
     if signature is UNSET_SIGNATURE:
         signature = path_signature(path)
+    if cache_version is UNSET_SIGNATURE:
+        cache_version = path_version(path)
     effective_mmap = resolve_image_mmap(path, hdu_num, mmap, cache_capacity)
     header = None
     header_data = None
@@ -284,7 +304,7 @@ def read_fallback_image(
             header = Header(header_data)
 
     if use_cache and cache_key is not None:
-        store_cached_read(cache_key, (host_data, header, signature), cache_capacity)
+        store_cached_read(cache_key, (host_data, header, cache_version), cache_capacity)
 
     if isinstance(hdu_num, int):
         set_cached_hdu_type(path, hdu_num, "IMAGE", signature)
@@ -311,10 +331,13 @@ def read_fallback_table(
     header: Any,
     read_header: Callable[[Any, int, bool], Any],
     signature: Any = UNSET_SIGNATURE,
+    cache_version: Any = UNSET_SIGNATURE,
 ) -> Any:
     """Read a table HDU in the generic fallback path."""
     if signature is UNSET_SIGNATURE:
         signature = path_signature(path)
+    if cache_version is UNSET_SIGNATURE:
+        cache_version = path_version(path)
     if (return_header or isinstance(hdu_num, str)) and header_data is None:
         header_data = read_header(file_handle, hdu_num, fast_header)
         header = Header(header_data)
@@ -427,7 +450,7 @@ def read_fallback_table(
     if use_cache and cache_key is not None:
         store_cached_read(
             cache_key,
-            (table_data, header, signature),
+            (table_data, header, cache_version),
             cache_capacity,
         )
 

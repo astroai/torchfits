@@ -453,6 +453,7 @@ std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& file
             meta->uid.store(g_shared_meta_uid.fetch_add(1, std::memory_order_relaxed),
                             std::memory_order_relaxed);
             meta->lru_pos = order.insert(order.end(), key);
+            meta->stat_base = base;
             g_shared_meta.emplace(key, meta);
             while (g_shared_meta.size() > kMaxSharedMetaEntries) {
                 g_shared_meta.erase(order.front());
@@ -495,14 +496,14 @@ std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& file
         return meta;
     }
     {
-        int64_t cur_mtime_ns = torchfits::internal::mtime_ns_from_stat(st);
-        if (!meta->has_stat || meta->size != st.st_size ||
-            meta->mtime_ns != cur_mtime_ns || meta->inode != st.st_ino) {
+        // The whole version, ctime included: an in-place rewrite that keeps
+        // the size and puts the mtime back (cp -p, rsync -t, touch -d) still
+        // moves ctime.
+        const FileVersion now = file_version_of(st);
+        if (!meta->has_stat || meta->version != now) {
             reset_cached_metadata(meta);
             meta->has_stat = true;
-            meta->size = st.st_size;
-            meta->mtime_ns = cur_mtime_ns;
-            meta->inode = st.st_ino;
+            meta->version = now;
         }
     }
     return meta;
@@ -663,42 +664,33 @@ bool timestamps_trustworthy(int fd, const std::string& path) {
 
 }  // namespace
 
-struct FileVersion {
-    dev_t dev = 0;
-    ino_t ino = 0;
-    off_t size = 0;
-    int64_t mtime_ns = 0;
-    int64_t ctime_ns = 0;
-
-    static FileVersion of(const struct stat& st) {
-        FileVersion v;
-        v.dev = st.st_dev;
-        v.ino = st.st_ino;
-        v.size = st.st_size;
-        v.mtime_ns = torchfits::internal::mtime_ns_from_stat(st);
+FileVersion file_version_of(const struct stat& st) {
+    FileVersion v;
+    v.dev = st.st_dev;
+    v.ino = st.st_ino;
+    v.size = st.st_size;
+    v.mtime_ns = torchfits::internal::mtime_ns_from_stat(st);
 #if defined(__APPLE__)
-        v.ctime_ns = static_cast<int64_t>(st.st_ctimespec.tv_sec) * 1000000000LL +
-                     static_cast<int64_t>(st.st_ctimespec.tv_nsec);
+    v.ctime_ns = static_cast<int64_t>(st.st_ctimespec.tv_sec) * 1000000000LL +
+                 static_cast<int64_t>(st.st_ctimespec.tv_nsec);
 #else
-        v.ctime_ns = static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000LL +
-                     static_cast<int64_t>(st.st_ctim.tv_nsec);
+    v.ctime_ns = static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000LL +
+                 static_cast<int64_t>(st.st_ctim.tv_nsec);
 #endif
-        return v;
-    }
+    return v;
+}
 
-    bool operator==(const FileVersion& o) const {
-        return dev == o.dev && ino == o.ino && size == o.size && mtime_ns == o.mtime_ns &&
-               ctime_ns == o.ctime_ns;
-    }
+namespace {
 
-    // See the age rule above. A timestamp in the future (clock skew) is not
-    // old enough either.
-    bool settled() const {
-        int64_t now_ns = 0;
-        if (!trusted_wall_clock_now(&now_ns)) return false;
-        return now_ns - ctime_ns >= kHduOffsetMinAgeNs && now_ns - mtime_ns >= kHduOffsetMinAgeNs;
-    }
-};
+// See the age rule above. A timestamp in the future (clock skew) is not old
+// enough either.
+bool version_settled(const FileVersion& v) {
+    int64_t now_ns = 0;
+    if (!trusted_wall_clock_now(&now_ns)) return false;
+    return now_ns - v.ctime_ns >= kHduOffsetMinAgeNs && now_ns - v.mtime_ns >= kHduOffsetMinAgeNs;
+}
+
+}  // namespace
 
 // headstart[0 .. maxhdu + 1] of one file version. Charged against
 // kHduOffsetCacheMaxBytes for as long as it lives.
@@ -848,7 +840,7 @@ bool descriptor_version(fitsfile* fptr, FileVersion* out) {
     const int fd = fits_get_diskfile_fd(fptr);
     struct stat st {};
     if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    *out = FileVersion::of(st);
+    *out = file_version_of(st);
     return true;
 #else
     (void)fptr;
@@ -857,6 +849,61 @@ bool descriptor_version(fitsfile* fptr, FileVersion* out) {
 #endif
 }
 
+}  // namespace
+
+int handle_file_descriptor(fitsfile* fptr) {
+#if defined(TORCHFITS_CFITSIO_HAS_DISKFILE_FD)
+    return fits_get_diskfile_fd(fptr);
+#else
+    (void)fptr;
+    return -1;
+#endif
+}
+
+bool handle_file_version(fitsfile* fptr, const std::string& path, FileVersion* out) {
+    if (fptr == nullptr || out == nullptr) return false;
+    if (handle_file_descriptor(fptr) >= 0) return descriptor_version(fptr, out);
+    // No descriptor: the file the name reads from, as it is now. A local name
+    // only; a URL has no version.
+    const std::string stat_path = cfitsio_stat_path(path);
+    if (stat_path.empty()) return false;
+    struct stat st {};
+    if (::stat(stat_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    *out = file_version_of(st);
+    return true;
+}
+
+bool sync_meta_to_version(const std::shared_ptr<SharedReadMeta>& meta, const FileVersion& opened,
+                          uint64_t* uid) {
+    if (!meta) return false;
+    {
+        std::shared_lock<std::shared_mutex> lock(meta->mutex);
+        if (meta->has_stat && meta->version == opened) {
+            if (uid != nullptr) *uid = meta->uid.load(std::memory_order_relaxed);
+            return true;
+        }
+    }
+    // The handle opened another version than the one the caches describe:
+    // the file changed inside the validation window (or under a writer that
+    // has not invalidated yet), or the handle lost a race with a replace.
+    // Re-validate now; only a path that names exactly the opened version may
+    // take it over.
+    if (meta->stat_base.empty()) return false;
+    struct stat st {};
+    if (::stat(meta->stat_base.c_str(), &st) != 0 || file_version_of(st) != opened) return false;
+    std::unique_lock<std::shared_mutex> lock(meta->mutex);
+    if (!(meta->has_stat && meta->version == opened)) {
+        reset_cached_metadata(meta);
+        meta->has_stat = true;
+        meta->version = opened;
+        meta->last_stat_check_ns = torchfits::internal::monotonic_now_ns();
+    }
+    if (uid != nullptr) *uid = meta->uid.load(std::memory_order_relaxed);
+    return true;
+}
+
+namespace {
+
 // The version a just-opened handle reads (see the protocol above). `before`
 // is the pre-open stat of the path when there is no descriptor accessor.
 bool opened_version(fitsfile* fptr, const std::string& path, const struct stat* before,
@@ -864,8 +911,8 @@ bool opened_version(fitsfile* fptr, const std::string& path, const struct stat* 
     if (kVersionFromDescriptor) return descriptor_version(fptr, out);
     struct stat after {};
     if (before == nullptr || ::stat(path.c_str(), &after) != 0) return false;
-    const FileVersion version = FileVersion::of(after);
-    if (!(version == FileVersion::of(*before))) return false;
+    const FileVersion version = file_version_of(after);
+    if (!(version == file_version_of(*before))) return false;
     *out = version;
     return true;
 }
@@ -920,7 +967,7 @@ void after_cacheable_open(fitsfile* fptr, const std::string& path, const struct 
     opened.version = version;
     opened.version_known = true;
     if (table && table->version == version) seed_hdu_offsets(fptr, *table);
-    if (version.settled()) track_open_handle(fptr, &opened);
+    if (version_settled(version)) track_open_handle(fptr, &opened);
 }
 
 }  // namespace
@@ -1015,7 +1062,7 @@ void remember_hdu_offsets(fitsfile* fptr, const std::string& path) noexcept {
 #endif
         // ...and the path still names it (a replacement has another inode).
         struct stat now {};
-        if (::stat(path.c_str(), &now) != 0 || !(FileVersion::of(now) == opened.version)) return;
+        if (::stat(path.c_str(), &now) != 0 || !(file_version_of(now) == opened.version)) return;
         auto table = make_offset_table(opened.version, file->headstart, count);
         if (!table) return;
         std::unique_lock<std::shared_mutex> lock(meta->mutex);
@@ -1184,10 +1231,7 @@ std::shared_ptr<RawFdHolder> get_shared_raw_fd(
         // Callers fall back to their own CFITSIO handle when this returns null.
         if (meta->raw_fd->fd != -1 && meta->has_stat) {
             struct stat st {};
-            if (fstat(meta->raw_fd->fd, &st) != 0 ||
-                st.st_ino != meta->inode ||
-                static_cast<off_t>(st.st_size) != meta->size ||
-                torchfits::internal::mtime_ns_from_stat(st) != meta->mtime_ns) {
+            if (fstat(meta->raw_fd->fd, &st) != 0 || file_version_of(st) != meta->version) {
                 return nullptr;
             }
         }

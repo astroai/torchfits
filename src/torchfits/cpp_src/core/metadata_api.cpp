@@ -62,14 +62,22 @@ std::string read_tstring_card(fitsfile* fptr, const char* keyname) {
 
 // Open for reading, run `body`, always close. Path-level metadata must not leak
 // a fitsfile* even when the query throws (a bad EXTNAME, a non-table HDU).
+// The file version a with_open() handle read, for publishing what it learned.
+struct OpenedVersion {
+    bool known = false;
+    d::FileVersion version;
+};
+
 template <typename F>
-auto with_open(const std::string& path, F&& body) -> decltype(body(std::declval<fitsfile*>())) {
+auto with_open(const std::string& path, F&& body, OpenedVersion* opened = nullptr)
+    -> decltype(body(std::declval<fitsfile*>())) {
     check_fits_filename_security(path);
     fitsfile* fptr = nullptr;
     const int status = d::open_fits_readonly(&fptr, path);
     if (status != 0 || fptr == nullptr) {
         throw std::runtime_error(d::open_failure_message(path, status));
     }
+    if (opened != nullptr) opened->known = d::handle_file_version(fptr, path, &opened->version);
     struct Guard {
         fitsfile* fptr;
         const std::string& path;
@@ -168,15 +176,18 @@ std::string read_string_value(fitsfile* fptr, const std::string& key, const std:
 }
 
 // The path-level probes below answer from SharedReadMeta, then open the file
-// and publish what they found. An out-of-band replace can land while the file
-// is open: the validator clears the caches and rotates meta->uid, and a store
-// after that would pin the old file's answer under the new generation for good.
-// Read the generation before opening and publish only if it is still current
-// (the same rule FITSFile::owns_current_generation_locked applies).
+// and publish what they found. Publish only into caches that describe the
+// version the handle read (sync_meta_to_version), under the generation that
+// says so: an out-of-band replace can land while the file is open, and inside
+// the validation window the handle may also have opened a newer file than the
+// one the caches describe -- either way a store would pin one file's answer
+// under another file's generation.
 template <typename F>
-void publish_if_current(const std::shared_ptr<d::SharedReadMeta>& meta, uint64_t generation,
-                        F&& store) {
-    if (!meta) return;
+void publish_if_current(const std::shared_ptr<d::SharedReadMeta>& meta,
+                        const OpenedVersion& opened, F&& store) {
+    if (!meta || !opened.known) return;
+    uint64_t generation = 0;
+    if (!d::sync_meta_to_version(meta, opened.version, &generation)) return;
     std::unique_lock<std::shared_mutex> lock(meta->mutex);
     if (meta->uid.load(std::memory_order_relaxed) != generation) return;
     store(*meta);
@@ -468,11 +479,10 @@ std::string header_text_path(const std::string& path, int hdu) {
 int num_hdus_path(const std::string& path) {
     check_fits_filename_security(path);
     auto meta = d::get_shared_meta_for_path(path);
-    uint64_t generation = 0;
+    OpenedVersion opened;
     if (meta) {
         std::shared_lock<std::shared_mutex> lock(meta->mutex);
         if (meta->num_hdus >= 0) return meta->num_hdus;
-        generation = meta->uid.load(std::memory_order_relaxed);
     }
     const int num_hdus = with_open(path, [](fitsfile* fptr) {
         // checked_num_hdus() seeks to `start_hdu + num_hdus - 1` to find the
@@ -481,28 +491,27 @@ int num_hdus_path(const std::string& path) {
         // on it. Passing the filter's start_hdu here instead would seek past
         // the last HDU and silently skip the truncation check.
         return checked_num_hdus(fptr, 1);
-    });
-    publish_if_current(meta, generation, [&](d::SharedReadMeta& m) { m.num_hdus = num_hdus; });
+    }, &opened);
+    publish_if_current(meta, opened, [&](d::SharedReadMeta& m) { m.num_hdus = num_hdus; });
     return num_hdus;
 }
 
 std::string hdu_type_path(const std::string& path, int hdu) {
     check_fits_filename_security(path);
     auto meta = d::get_shared_meta_for_path(path);
-    uint64_t generation = 0;
+    OpenedVersion opened;
     if (meta) {
         std::shared_lock<std::shared_mutex> lock(meta->mutex);
         auto it = meta->hdu_type_cache.find(hdu);
         if (it != meta->hdu_type_cache.end()) return it->second;
-        generation = meta->uid.load(std::memory_order_relaxed);
     }
     const std::string hdu_type = with_open(path, [hdu](fitsfile* fptr) {
         int status = 0;
         fits_movabs_hdu(fptr, absolute_hdu(fptr, hdu), nullptr, &status);
         if (status != 0) throw std::runtime_error("read_hdu_type: could not move to HDU");
         return hdu_type_name(fptr);
-    });
-    publish_if_current(meta, generation,
+    }, &opened);
+    publish_if_current(meta, opened,
                        [&](d::SharedReadMeta& m) { m.hdu_type_cache[hdu] = hdu_type; });
     return hdu_type;
 }
@@ -512,20 +521,19 @@ long long nrows_path(const std::string& path, int hdu) {
     // global-map entry.
     check_fits_filename_security(path);
     auto meta = d::get_shared_meta_for_path(path);
-    uint64_t generation = 0;
+    OpenedVersion opened;
     if (meta) {
         std::shared_lock<std::shared_mutex> lock(meta->mutex);
         auto it = meta->nrows_cache.find(hdu);
         if (it != meta->nrows_cache.end()) return it->second;
-        generation = meta->uid.load(std::memory_order_relaxed);
     }
     const long nrows = with_open(path, [hdu](fitsfile* fptr) {
         int status = 0;
         fits_movabs_hdu(fptr, absolute_hdu(fptr, hdu), nullptr, &status);
         if (status != 0) throw std::runtime_error("read_nrows: could not move to HDU");
         return table_nrows(fptr);
-    });
-    publish_if_current(meta, generation, [&](d::SharedReadMeta& m) {
+    }, &opened);
+    publish_if_current(meta, opened, [&](d::SharedReadMeta& m) {
         m.nrows_cache[hdu] = static_cast<long long>(nrows);
     });
     return static_cast<long long>(nrows);
@@ -534,20 +542,19 @@ long long nrows_path(const std::string& path, int hdu) {
 std::vector<std::string> colnames_path(const std::string& path, int hdu) {
     check_fits_filename_security(path);
     auto meta = d::get_shared_meta_for_path(path);
-    uint64_t generation = 0;
+    OpenedVersion opened;
     if (meta) {
         std::shared_lock<std::shared_mutex> lock(meta->mutex);
         auto it = meta->colnames_cache.find(hdu);
         if (it != meta->colnames_cache.end()) return it->second;
-        generation = meta->uid.load(std::memory_order_relaxed);
     }
     const std::vector<std::string> names = with_open(path, [hdu](fitsfile* fptr) {
         int status = 0;
         fits_movabs_hdu(fptr, absolute_hdu(fptr, hdu), nullptr, &status);
         if (status != 0) throw std::runtime_error("read_colnames: could not move to HDU");
         return table_colnames(fptr);
-    });
-    publish_if_current(meta, generation,
+    }, &opened);
+    publish_if_current(meta, opened,
                        [&](d::SharedReadMeta& m) { m.colnames_cache[hdu] = names; });
     return names;
 }
@@ -577,7 +584,7 @@ std::pair<int, std::vector<long>> image_shape_path(const std::string& path, int 
     // Warm SharedReadMeta: skip the CFITSIO open when image params were
     // already populated by a prior read / SubsetReader.
     auto meta = d::get_shared_meta_for_path(path);
-    uint64_t generation = 0;
+    OpenedVersion opened;
     if (meta) {
         std::shared_lock<std::shared_mutex> lock(meta->mutex);
         auto it = meta->image_info_cache.find(hdu);
@@ -594,9 +601,8 @@ std::pair<int, std::vector<long>> image_shape_path(const std::string& path, int 
             }
             return {bitpix, std::move(shape)};
         }
-        generation = meta->uid.load(std::memory_order_relaxed);
     }
-    return with_open(path, [hdu, &meta, generation](fitsfile* fptr) {
+    return with_open(path, [hdu, &meta, &opened](fitsfile* fptr) {
         int status = 0;
         fits_movabs_hdu(fptr, absolute_hdu(fptr, hdu), nullptr, &status);
         if (status != 0) throw std::runtime_error("read_shape: could not move to HDU");
@@ -606,7 +612,7 @@ std::pair<int, std::vector<long>> image_shape_path(const std::string& path, int 
         naxes_ll.fill(0);
         d::read_image_params_9d(fptr, &bitpix, &naxis, naxes_ll, &status);
         if (status != 0) throw std::runtime_error("Could not read image parameters");
-        publish_if_current(meta, generation, [&](d::SharedReadMeta& m) {
+        publish_if_current(meta, opened, [&](d::SharedReadMeta& m) {
             m.image_info_cache[hdu] = std::make_tuple(bitpix, naxis, naxes_ll);
         });
         std::vector<long> shape;
@@ -615,7 +621,7 @@ std::pair<int, std::vector<long>> image_shape_path(const std::string& path, int 
             shape.push_back(static_cast<long>(naxes_ll[static_cast<size_t>(i)]));
         }
         return std::make_pair(bitpix, std::move(shape));
-    });
+    }, &opened);
 }
 
 // ---------------------------------------------------------------------------
