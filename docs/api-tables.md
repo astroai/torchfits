@@ -265,8 +265,8 @@ For many unfiltered column reads on one file, use
 columns ([FITS 4.0 section 9](https://fits.gsfc.nasa.gov/fits_standard.html))
 as Arrow `timestamp("ns")` columns. It interprets the header's time keywords
 only (no WCS); the default `None` leaves every column as stored.
-`table.scan`, and `table.to_pandas` / `table.to_polars` / `table.read_polars`
-of a path, take the same argument.
+`table.scan`, `table.reader`, `table.schema`, and `table.to_pandas` /
+`table.to_polars` / `table.read_polars` of a path, take the same argument.
 
 - `True` converts the columns named `TIME`, `MJD` or `JD`, and those whose
   `TCTYPn` is `TIME` or a time scale. A list names the columns; an unknown
@@ -487,10 +487,12 @@ torchfits.table.reader(
     *,
     decode_errors="strict",
     shape_cells=False,
+    time_columns=None,
 )
 ```
 
-**Returns:** `pyarrow.RecordBatchReader`
+**Returns:** `pyarrow.RecordBatchReader` (`time_columns=` as in
+[`table.read()`](#time-columns))
 
 ---
 
@@ -1143,10 +1145,12 @@ torchfits.table.schema(
     *,
     decode_errors="strict",
     shape_cells=False,
+    time_columns=None,
 )
 ```
 
-**Returns:** `pyarrow.Schema`
+**Returns:** `pyarrow.Schema`; with `time_columns=`, the schema
+[`table.read(..., time_columns=)`](#time-columns) returns
 
 ```python
 schema = torchfits.table.schema("catalog.fits", hdu=1)

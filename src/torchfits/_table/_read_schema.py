@@ -598,7 +598,33 @@ def schema(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
+    time_columns: Any = None,
 ) -> Any:
+    from .time_columns import check_spec
+
+    if check_spec(time_columns):
+        # The schema table.read(..., time_columns=) returns: convert an
+        # empty table of the stored schema with the HDU's time keywords.
+        import torchfits
+
+        from .time_columns import convert_time_columns
+
+        stored = schema(
+            path,
+            hdu,
+            columns,
+            where,
+            decode_bytes,
+            encoding,
+            strip,
+            include_fits_metadata,
+            apply_fits_nulls,
+            backend,
+            decode_errors=decode_errors,
+            shape_cells=shape_cells,
+        )
+        header = torchfits.read_header(path, hdu)
+        return convert_time_columns(stored.empty_table(), header, time_columns).schema
     result = _schema_unshaped(
         path,
         hdu,

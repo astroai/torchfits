@@ -734,10 +734,12 @@ def reader(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
+    time_columns: Any = None,
 ) -> Any:
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
     path = coerce_fits_path(path)
+    time_header = _time_header(path, hdu) if _wants_time_columns(time_columns) else None
     # A compressed table is decoded here, so the empty-result fallback below
     # types its schema from the uncompressed header.
     if not (isinstance(path, str) and "://" in path):  # URLs: scan() decodes
@@ -766,6 +768,10 @@ def reader(
         decode_errors=decode_errors,
         shape_cells=shape_cells,
     )
+    if time_header is not None:
+        from .time_columns import convert_time_columns
+
+        batches = (convert_time_columns(b, time_header, time_columns) for b in batches)
     it = iter(batches)
     first = next(it, None)
     if first is None:
@@ -784,6 +790,12 @@ def reader(
             schema = shape_arrow_schema(
                 pa, schema, _cell_shapes(path, int(hdu), None, columns)
             )
+        if time_header is not None:
+            from .time_columns import convert_time_columns
+
+            schema = convert_time_columns(
+                schema.empty_table(), time_header, time_columns
+            ).schema
         return pa.RecordBatchReader.from_batches(schema, [])
     return pa.RecordBatchReader.from_batches(first.schema, itertools.chain([first], it))
 

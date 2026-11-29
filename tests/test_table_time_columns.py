@@ -161,6 +161,29 @@ def test_scan_pandas_and_polars_paths(tmp_path):
     assert polars_frame.schema["TIME"] == pl.Datetime("ns")
 
 
+def test_reader_and_schema_take_time_columns(tmp_path):
+    """``table.reader`` and ``table.schema`` take ``time_columns=`` like
+    ``table.read`` / ``table.scan``: same values, same schema, also when a
+    ``where=`` selects no row."""
+    path = _write(
+        tmp_path / "ev.fits",
+        {"TIME": torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64)},
+        FERMI,
+    )
+    want = torchfits.table.read(path, time_columns=True)
+    got = torchfits.table.reader(
+        path, time_columns=True, include_fits_metadata=False, batch_size=2
+    ).read_all()
+    assert got.equals(want, check_metadata=True)
+    empty = torchfits.table.reader(path, time_columns=True, where="TIME > 99")
+    assert empty.schema.field("TIME").type == pa.timestamp("ns")
+    assert empty.read_all().num_rows == 0
+    assert torchfits.table.schema(path, time_columns=True).equals(
+        want.schema, check_metadata=True
+    )
+    assert torchfits.table.schema(path).field("TIME").type == pa.float64()
+
+
 def test_root_converters_take_a_header(tmp_path):
     path = _write(
         tmp_path / "ev.fits",

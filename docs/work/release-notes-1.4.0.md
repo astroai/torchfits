@@ -439,7 +439,8 @@ lists every FITS structure and convention with the tests that cover it.
   flag, exit code and environment variable is documented and checked.
 
 - **FITS time columns as timestamps.** `time_columns=True` (or column
-  names) on `table.read`, `table.scan`, `table.to_pandas` /
+  names) on `table.read`, `table.scan`, `table.reader`, `table.schema`,
+  `table.to_pandas` /
   `to_polars` / `read_polars` and the root `to_arrow` / `to_pandas` /
   `to_polars` reads `TIME` / `MJD` / `JD` columns as Arrow timestamps from
   `TIMESYS`, `MJDREF[I/F]`, `TIMEUNIT`, `TIMEZERO` and `TUNITn` (FITS 4.0
