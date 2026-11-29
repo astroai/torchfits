@@ -277,6 +277,8 @@ class RangeEntry:
         self._validated_at = 0.0
         # An open-ended response positioned at an offset (see open()).
         self._stream: tuple[Any, int] | None = None
+        # Fetched but not yet written (ensure(defer=True)): (offset, bytes).
+        self._staged: list[tuple[int, bytes]] = []
         # When open() last found the entry current (monotonic seconds).
         self._checked_at = float("-inf")
         #: Bumped whenever new bytes land in the data file (readers holding
@@ -496,6 +498,7 @@ class RangeEntry:
         """Forget every cached byte of this object (it changed remotely)."""
         with self._lock, _flock(self.lock_path):
             self.close_stream()
+            self._staged = []
             if self.data_path is not None:
                 self.data_path.unlink(missing_ok=True)
             self.index_path.unlink(missing_ok=True)
@@ -518,13 +521,44 @@ class RangeEntry:
     def missing(self, ranges: Iterable[Range], gap: int = 0) -> list[Range]:
         size = self.size
         wanted = coalesce(((max(0, s), min(size, e)) for s, e in ranges), gap=gap)
-        return subtract(wanted, self.ranges)
+        have = self.ranges
+        if self._staged:
+            have = coalesce([*have, *((o, o + len(b)) for o, b in self._staged)])
+        return subtract(wanted, have)
 
-    def ensure(self, ranges: Iterable[Range], *, gap: int = DEFAULT_GAP_BYTES) -> int:
+    def commit_staged(self) -> None:
+        """Write the bytes a deferred :meth:`ensure` fetched into the file.
+
+        Writing changes the data file's mtime/ctime, which native readers
+        holding it open treat as a replaced file; deferring lets a background
+        prefetch run while such a reader is active and publish its bytes only
+        once the reader is done.
+        """
+        with self._lock:
+            staged, self._staged = self._staged, []
+            if not staged or self.stat is None or self.data_path is None:
+                return
+            fd = self._open_fd()
+            for offset, data in staged:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    written += os.pwrite(fd, view[written:], offset + written)
+            self._record([(o, o + len(b)) for o, b in staged])
+
+    def ensure(
+        self,
+        ranges: Iterable[Range],
+        *,
+        gap: int = DEFAULT_GAP_BYTES,
+        defer: bool = False,
+    ) -> int:
         """Fetch whatever part of *ranges* is not cached; return bytes fetched.
 
-        Raises :class:`RangeSourceChanged` (after dropping the entry) when
-        the remote object changed under the cached version.
+        ``defer=True`` keeps the fetched bytes in memory until
+        :meth:`commit_staged` (see there). Raises :class:`RangeSourceChanged`
+        (after dropping the entry) when the remote object changed under the
+        cached version.
         """
         with self._lock:
             assert self.stat is not None and self.data_path is not None
@@ -553,6 +587,8 @@ class RangeEntry:
             # The open-ended response of open(), if the first span it can
             # serve starts at (or just past) its position: read it there.
             stream_job: Range | None = None
+            if self._stream is not None and defer:
+                self.close_stream()
             if self._stream is not None:
                 at = self._stream[1]
                 for i, (start, end) in enumerate(missing):
@@ -575,6 +611,8 @@ class RangeEntry:
             stat = self.stat
             source = self.source
             stream = self._stream
+            staged: list[tuple[int, bytes]] = []
+            staged_lock = threading.Lock()
 
             def write(data: bytes | memoryview, at: int) -> None:
                 view = memoryview(data)
@@ -594,7 +632,11 @@ class RangeEntry:
                     _count(bytes_fetched=job[1] - job[0])
                     return job
                 data, _st = source.read_range(job[0], job[1], expect=stat)
-                write(data, job[0])
+                if defer:
+                    with staged_lock:
+                        staged.append((job[0], data))
+                else:
+                    write(data, job[0])
                 _count(requests=1, bytes_fetched=len(data))
                 return job
 
@@ -621,7 +663,9 @@ class RangeEntry:
             if isinstance(error, RangeSourceChanged):
                 self.invalidate()
                 raise error
-            if done:
+            if defer:
+                self._staged.extend(staged)
+            elif done:
                 self._record(done)
             if error is not None:
                 raise error

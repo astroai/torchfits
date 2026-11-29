@@ -992,3 +992,72 @@ def test_cold_primary_read_is_one_request(server, www):
         torchfits.read_subset(url, 0, 0, 0, 5, 5),
         torchfits.read_subset(str(path), 0, 0, 0, 5, 5),
     )
+
+
+def test_remote_scan_survives_concurrent_fills_of_the_same_file(
+    server, catalog, monkeypatch
+):
+    import threading
+
+    import pyarrow as pa
+    import torchfits.table as T
+    from torchfits._io_engine import remote_partial
+
+    base, _log = server
+    url = f"{base}/catalog.fits"
+    monkeypatch.setattr(remote_partial, "SCAN_WINDOW_BYTES", 1)
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def filler() -> None:
+        start = 20_000
+        while not stop.is_set() and start < 29_900:
+            try:
+                T.read(url, hdu=1, columns=["SHORT"], row_slice=(start, start + 50))
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+                return
+            start += 97
+
+    thread = threading.Thread(target=filler)
+    thread.start()
+    try:
+        kwargs = {
+            "columns": ["INT", "NAME"],
+            "row_slice": (0, 15_000),
+            "batch_size": 500,
+        }
+        got = list(T.scan(url, hdu=1, **kwargs))
+    finally:
+        stop.set()
+        thread.join()
+    assert not errors
+    want = list(T.scan(str(catalog), hdu=1, **kwargs))
+    assert len(got) == len(want)
+    _same_table(pa.Table.from_batches(got), pa.Table.from_batches(want))
+
+
+def test_remote_scan_resumes_a_window_after_a_fill_race(server, catalog):
+    from torchfits._io_engine import remote_partial
+
+    base, _log = server
+    scan = remote_partial.remote_scan(
+        f"{base}/catalog.fits", 1, columns=["INT"], row_slice=(0, 3000), batch_size=1000
+    )
+    assert scan is not None and scan.window >= 3000  # one window
+    calls: list[tuple[int, int]] = []
+
+    def run(rows: tuple[int, int]):
+        calls.append(rows)
+        a, b = rows
+        for start in range(a, b, 1000):
+            if len(calls) == 1 and start == 2000:
+                raise RuntimeError(
+                    "FITS file was replaced on disk after this handle was opened"
+                )
+            yield {"rows": list(range(start, min(b, start + 1000)))}
+
+    batches = list(scan.iterate(run, (0, 3000)))
+    assert [b["rows"][0] for b in batches] == [0, 1000, 2000]
+    # Resumed after the two batches already yielded, not from the start.
+    assert calls == [(0, 3000), (2000, 3000)]

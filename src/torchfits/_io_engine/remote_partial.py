@@ -645,9 +645,9 @@ class Localized:
             # reader of the same URL): what was planned is for the old one.
             raise RangeSourceChanged(f"{self.url}: remote file changed")
 
-    def ensure(self, ranges: Iterable[Range]) -> None:
+    def ensure(self, ranges: Iterable[Range], *, defer: bool = False) -> None:
         self._check_version()
-        self.entry.ensure(ranges)
+        self.entry.ensure(ranges, defer=defer)
 
 
 def _run(
@@ -720,8 +720,14 @@ def ensure_table_rows(
     columns: Optional[Sequence[str]],
     row_ranges: Optional[Sequence[Range]],
     where: Optional[str] = None,
+    defer: bool = False,
 ) -> None:
-    """Fetch a table's row window(s) for the projected columns (+ heap)."""
+    """Fetch a table's row window(s) for the projected columns (+ heap).
+
+    ``defer=True`` (a background prefetch) fetches the row bytes into memory
+    only (see ``RangeEntry.commit_staged``); heap cells, which need the row
+    descriptors on disk, are left to the read itself.
+    """
     h = local.get(index)
     if not h.is_table:
         # An image (or compressed image) read through a table entry point:
@@ -735,7 +741,7 @@ def ensure_table_rows(
     row_ranges = [(max(0, a), min(nrows, b)) for a, b in row_ranges if b > a]
     row_ranges = [r for r in row_ranges if r[1] > r[0]]
     if h.xtension == "TABLE":
-        local.ensure(_table_row_bytes(h, None, row_ranges))
+        local.ensure(_table_row_bytes(h, None, row_ranges), defer=defer)
         return
     all_columns = binary_columns(h)
     names: list[str] | None = None
@@ -744,7 +750,9 @@ def ensure_table_rows(
         if extra is not None:
             names = [*columns, *extra]
     selected = _select_columns(all_columns, names)
-    local.ensure(_table_row_bytes(h, selected, row_ranges))
+    local.ensure(_table_row_bytes(h, selected, row_ranges), defer=defer)
+    if defer:
+        return
     vla_cols = [c for c in (selected or all_columns) if c.vla is not None]
     if vla_cols:
         local.ensure(heap_spans(local.entry, h, vla_cols, row_ranges))
@@ -882,6 +890,26 @@ def localize_read(
 SCAN_WINDOW_BYTES = 8 * 1024 * 1024
 
 
+_FILL_RACE_RETRIES = 3
+
+
+def is_fill_race(exc: BaseException) -> bool:
+    """True for a native read refused because its file changed under it.
+
+    On a range-cache file that only means more ranges were filled in.
+    """
+    return "replaced on disk" in str(exc)
+
+
+def _batch_rows(batch: Any) -> int:
+    rows = getattr(batch, "num_rows", None)
+    if rows is not None:
+        return int(rows)
+    for value in batch.values():
+        return len(value)
+    return 0
+
+
 @dataclass
 class RemoteScan:
     """A remote table scan that fetches its rows window by window."""
@@ -898,6 +926,9 @@ class RemoteScan:
         return self.local.path
 
     def _ensure(self, a: int, b: int) -> None:
+        # Publish what the prefetch fetched while the previous window's
+        # native reader was open, then fetch whatever is still missing.
+        self.local.entry.commit_staged()
         ensure_table_rows(
             self.local, self.index, columns=self.columns, row_ranges=[(a, b)]
         )
@@ -939,13 +970,35 @@ class RemoteScan:
             # Fetched by the previous window's prefetch (waits for it while it
             # runs); an error there is raised here, by the read's own fetch.
             self._ensure(a, b)
-            yield from run((a, b))
+            pos = a
+            for attempt in range(_FILL_RACE_RETRIES + 1):
+                try:
+                    for batch in run((pos, b)):
+                        yield batch
+                        pos += _batch_rows(batch)
+                    break
+                except RuntimeError as exc:
+                    # Another reader of this URL (thread or process) filled
+                    # other ranges of the cache file under the scan's open
+                    # handle, which then reports the file as replaced. The
+                    # bytes this scan reads never change: resume where it was
+                    # (batches stay aligned to the batch size).
+                    if attempt == _FILL_RACE_RETRIES or not is_fill_race(exc):
+                        raise
         if ahead is not None:
             ahead.join()
 
     def _prefetch(self, a: int, b: int) -> None:
         try:
-            self._ensure(a, b)
+            # In memory only: writing the data file now would change its
+            # mtime under the native reader of the window being consumed.
+            ensure_table_rows(
+                self.local,
+                self.index,
+                columns=self.columns,
+                row_ranges=[(a, b)],
+                defer=True,
+            )
         except Exception:  # noqa: BLE001 - the consumer's own fetch reports it
             _log.debug("prefetch of rows [%d, %d) failed", a, b, exc_info=True)
 
