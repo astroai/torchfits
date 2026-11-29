@@ -73,7 +73,7 @@ failures, proven complete and `DATASUM`-checked before it becomes visible.
 |---|---|---|---|
 | `sources` | `str`, path, or iterable of them | *(required)* | URLs (`http(s)://`, `vos:`, `vault:`, `s3://`, `gs://`, `az://`) or filesystem paths; a directory stages every file under it |
 | `to` | `str`, path or `None` | `None` | Staging directory. `None` uses the cache: the node-local tier when one is detected, else the shared cache, so datasets over the same URLs hit the staged copies. With a directory, pass it as the dataset's `cache_dir` too, or use the returned paths |
-| `workers` | `int` | `32` | Concurrent remote transfers (small remote files are latency-bound); large objects are also split into parallel parts, at most 32 in flight per process. Filesystem copies run one at a time beside them (a large file as parallel in-kernel streams) |
+| `workers` | `int` | `32` | Concurrent remote transfers (small remote files are latency-bound); large objects are also split into parallel parts, at most 32 in flight per process. Filesystem copies of 4 MiB or more run up to four side by side, smaller ones one at a time (a very large file as parallel in-kernel streams) |
 | `pin` | `bool` | `False` | Pin the entries: the cache budget never evicts them |
 | `refresh` | `bool` | `False` | Revalidate cache hits against the source version (one metadata request each) and fetch changed sources again. Filesystem sources are always revalidated |
 | `manifest` | path, `True` or `None` | `None` | Write a JSON manifest (source with credentials redacted, local path, size, version, `DATASUM` result, fetched or cached, pinned); `True` writes `torchfits-manifest.json` in the staging directory |
@@ -244,8 +244,9 @@ A filesystem path given to `stage()` (or to a dataset staged with
 `make_loader(stage=...)`) is copied with `copy_file_range` (in-kernel, and
 server-side where the filesystem supports it), falling back to `sendfile` and
 then to large `pread`/`pwrite` buffers; files of 256 MiB or more are copied as
-four concurrent 64 MiB streams. The copy is rejected and retried if the file
-changes while it is being copied.
+four concurrent 64 MiB streams, files of 4 MiB or more up to four at a time,
+and files of 1 MiB or less in one read and one write. The copy is rejected
+and retried if the file changes while it is being copied.
 
 ## Security
 

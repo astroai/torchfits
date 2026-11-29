@@ -26,6 +26,18 @@ from typing import Any, Callable
 
 __all__ = ["StageProgress", "StageResult", "stage"]
 
+#: Filesystem files at least this large are copied side by side, up to
+#: LOCAL_STREAMS at a time; smaller ones one after another.
+LOCAL_PARALLEL_BYTES = 4 * 1024 * 1024
+LOCAL_STREAMS = 4
+
+
+def _file_size(item: str) -> int:
+    try:
+        return os.stat(Path(item.removeprefix("file://")).expanduser()).st_size
+    except OSError:
+        return 0
+
 
 @dataclass(frozen=True)
 class StageProgress:
@@ -172,8 +184,9 @@ def stage(
     workers
         Concurrent remote transfers (large objects are additionally split
         into parallel streams). Small remote files are latency-bound, so the
-        default keeps many requests in flight. Filesystem copies run one at a
-        time next to them (large files as parallel in-kernel streams).
+        default keeps many requests in flight. Filesystem copies of 4 MiB or
+        more run up to four side by side, the smaller ones one after another
+        (a very large file as parallel in-kernel streams).
     pin
         Pin the staged entries so the cache budget never evicts them.
     refresh
@@ -291,6 +304,25 @@ def stage(
     # in-kernel streams) -- alongside the remote pool.
     remote_items = [i for i in order if is_fetchable_url(i)]
     local_items = [i for i in order if not is_fetchable_url(i)]
+    # Large filesystem files are in-kernel copies that release the
+    # interpreter: a few run side by side; small ones stay on this thread.
+    large_local = [i for i in local_items if _file_size(i) >= LOCAL_PARALLEL_BYTES]
+    if len(large_local) > 1:
+        parallel = set(large_local)
+        local_items = [i for i in local_items if i not in parallel]
+    else:
+        large_local = []
+    local_pool = (
+        ThreadPoolExecutor(
+            min(LOCAL_STREAMS, workers, len(large_local)),
+            thread_name_prefix="torchfits-stage-copy",
+        )
+        if large_local
+        else None
+    )
+    local_futures = (
+        [local_pool.submit(one, item) for item in large_local] if local_pool else []
+    )
     pool_size = min(workers, len(remote_items))
     if pool_size <= 1:
         for item in remote_items + local_items:
@@ -304,6 +336,10 @@ def stage(
                 one(item)
             for future in futures:
                 future.result()
+    if local_pool is not None:
+        for future in local_futures:
+            future.result()
+        local_pool.shutdown()
 
     manifest_path: str | None = None
     if manifest:

@@ -262,3 +262,39 @@ def test_stage_reuses_keep_alive_connections_for_many_small_files(
     assert len({h[3] for h in hits}) == 1  # one client port: one connection
     # Small bodies leave no resume bookkeeping behind.
     assert not list((tmp_path / "out").glob("*.meta"))
+
+
+def test_stage_copies_large_filesystem_files_side_by_side(
+    tmp_path, caches, monkeypatch
+):
+    """Large shared-filesystem files are copied concurrently (in-kernel
+    copies release the interpreter), small ones on the calling thread."""
+    import threading
+
+    from torchfits import staging
+    from torchfits._sources import fs as fs_source
+
+    sources = []
+    for i in range(6):
+        p = tmp_path / "project" / f"big{i}.fits"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        torchfits.write(str(p), torch.full((32, 32), float(i)), overwrite=True)
+        sources.append(p)
+    (small,) = _write_images(tmp_path / "small", 1)
+    assert small.stat().st_size < sources[0].stat().st_size
+    monkeypatch.setattr(staging, "LOCAL_PARALLEL_BYTES", sources[0].stat().st_size)
+    seen: dict[str, str] = {}
+    real = fs_source.FileSource.download
+
+    def spy(self, tmp, **kwargs):
+        seen[self.path] = threading.current_thread().name
+        return real(self, tmp, **kwargs)
+
+    monkeypatch.setattr(fs_source.FileSource, "download", spy)
+    out = tmp_path / "nvme"
+    paths = [str(p) for p in sources] + [str(small)]
+    result = torchfits.stage(paths, to=out, workers=4)
+    for p in paths:
+        assert Path(result.mapping[p]).read_bytes() == Path(p).read_bytes()
+    assert all(seen[str(p)].startswith("torchfits-stage-copy") for p in sources)
+    assert seen[str(small)] == threading.main_thread().name

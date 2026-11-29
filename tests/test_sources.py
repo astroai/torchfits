@@ -176,6 +176,7 @@ def test_file_source_copy_falls_back_without_copy_file_range(tmp_path, monkeypat
 
 def test_file_source_resumes_a_matching_partial(tmp_path, monkeypatch):
     monkeypatch.setattr(fs_source, "CHUNK_BYTES", 2880)
+    monkeypatch.setattr(fs_source, "SMALL_BYTES", 0)  # the streaming copy
     payload = _fits_bytes(50_000)
     src_path = tmp_path / "src.fits"
     src_path.write_bytes(payload)
@@ -191,6 +192,7 @@ def test_file_source_resumes_a_matching_partial(tmp_path, monkeypatch):
 
 
 def test_file_changed_during_copy_is_not_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(fs_source, "SMALL_BYTES", 0)  # the streaming copy
     payload = _fits_bytes(10_000)
     src_path = tmp_path / "src.fits"
     src_path.write_bytes(payload)
@@ -203,6 +205,33 @@ def test_file_changed_during_copy_is_not_kept(tmp_path, monkeypatch):
 
     monkeypatch.setattr(fs_source, "_copy_span", copy_then_touch)
     tmp = tmp_path / "out.partial"
+    with pytest.raises(TransientFetchError, match="changed while being copied"):
+        FileSource(str(src_path)).download(tmp)
+    assert not tmp.exists()
+
+
+def test_small_file_is_copied_through_memory(tmp_path, monkeypatch):
+    """A small file is read and written once and handed back in memory; a
+    file rewritten during the copy is still never kept."""
+    payload = _fits_bytes(10_000)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(payload)
+    tmp = tmp_path / "out.partial"
+    result = FileSource(str(src_path)).download(tmp)
+    assert tmp.read_bytes() == payload and result.payload == payload
+    assert result.resume_state is False
+    real = fs_source._version_of
+    calls = []
+
+    def changing(st):
+        calls.append(st)
+        version = real(st)
+        if len(calls) > 1:
+            return fs_source.SourceVersion(version.size, "rewritten")
+        return version
+
+    monkeypatch.setattr(fs_source, "_version_of", changing)
+    tmp.unlink()
     with pytest.raises(TransientFetchError, match="changed while being copied"):
         FileSource(str(src_path)).download(tmp)
     assert not tmp.exists()
