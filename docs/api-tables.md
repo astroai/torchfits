@@ -696,6 +696,19 @@ would drop their bits). The output expands with `funpack` byte for byte to
 the uncompressed table, and with the default codecs and tiles it is as large
 as `fpack -table`'s.
 
+**Interoperability limits.**
+
+- `funpack` (CFITSIO up to at least 4.6) aborts with a double free on a
+  compressed table with a variable-length string column (`PA`), its own
+  `fpack -table` output included. torchfits writes and reads such tables
+  correctly; expand them with `torchfits decompress` rather than `funpack`.
+- A `THEAP` card of the source table is not kept in the compressed header (it
+  would describe the wrong heap). The decompressed table therefore lacks it --
+  harmless for the data, since `THEAP` then equals its default -- but a
+  `CHECKSUM` restored from `ZHECKSUM` no longer matches the restored header.
+  Run `torchfits.write_checksums()` on the
+  decompressed file if the source table carried both `THEAP` and `CHECKSUM`.
+
 ---
 
 ## Row filters (`where=`)
