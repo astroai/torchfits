@@ -8,16 +8,18 @@ _VAULT_ROOT = "vos://cadc.nrc.ca~vault/"
 def is_vos_path(path: str) -> bool:
     """True for a VOSpace/vault URI: ``vos://``, ``vos:`` or ``vault:`` followed
     by a non-empty path, with no embedded whitespace."""
-    if (
-        not isinstance(path, str)
-        or path != path.strip()
-        or any(c.isspace() for c in path)
-    ):
+    if not isinstance(path, str):
         return False
-    lowered = path.lower()
+    # Prefix first: every local path in a dataset's per-item hot loop answers
+    # here, without the per-character whitespace scan below.
+    lowered = path[:6].lower()
     for prefix in ("vos://", "vos:", "vault:"):
         if lowered.startswith(prefix):
-            return len(path) > len(prefix)
+            return (
+                len(path) > len(prefix)
+                and path == path.strip()
+                and len(path.split()) == 1
+            )
     return False
 
 
