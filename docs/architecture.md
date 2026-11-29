@@ -211,9 +211,17 @@ Activated when `mmap=True` and the table layout permits it.
 ### Filtered read (`where=`)
 
 - **`table.read_torch(..., where=)`:** simple compare / `BETWEEN` / `AND` only.
-  Reads projected columns and applies a torch mask one row window (about
-  64 MB of rows) at a time, keeping only matching rows. Unsupported
-  expressions raise `ValueError`.
+  Evaluated one row window (about 64 MB of rows) at a time, keeping only
+  matching rows. With mmap on, `_read_where_native` sends each window to the
+  native mmap-filtered scan (`read_fits_table_filtered`) when
+  `_native_where_filters` (with TNULL exclusion) accepts the predicate and the
+  outputs, plus one rule of the torch dialect: an integer literal on a float
+  column is pushed down only when the column type holds it exactly (torch
+  rounds it once, the scan through float64). Otherwise -- `mmap=False`,
+  compressed or remote files, scaled/logical/VLA columns -- each window is
+  read and masked in torch; VLA outputs are read as flat values + offsets and
+  only the matching rows are split out. Unsupported expressions raise
+  `ValueError`.
 - **`table.read` / `table.scan` / `table.scan_torch` (`where=`):** full
   dialect. When `choose_where_read_plan` selects pushdown (readable header, no
   VLA in the projection, and `backend="cpp"` or `backend="auto"` with

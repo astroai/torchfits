@@ -196,9 +196,17 @@ string columns stay `(N, width)` uint8 matrices.
 `where=` on `read_torch` accepts only **simple** predicates: comparisons
 (`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those. Expressions
 with `OR`, `IN`, `IS NULL`, or `NOT` raise `ValueError` — use
-`table.read(..., where=...)` for the full dialect. The needed columns are
-read and masked one row window (about 64 MB) at a time and only matching rows
-are kept, so memory follows the result, not the table. When combined with a
+`table.read(..., where=...)` for the full dialect. The predicate is evaluated
+one row window (about 64 MB of rows) at a time and only matching rows are
+kept, so memory follows the result, not the table. With `mmap=True` (or
+`"auto"`) on an uncompressed local binary table, a conjunction of integer and
+float comparisons runs in the native scan, which gathers only the matching
+rows of each window; logical or scaled (`TSCAL`/`TZERO`) predicate or output
+columns, variable-length outputs, NaN/infinite literals and integer literals
+a float column cannot hold exactly use the torch evaluator instead. Both
+select the same rows (a `TNULL` cell never matches) and return the same
+dtypes. Variable-length output columns are split into row tensors only for
+the matching rows. When combined with a
 row window (`start_row` / `num_rows`), the window selects file rows first and
 the predicate filters inside it — identical to `table.read(row_slice=..., where=...)`.
 

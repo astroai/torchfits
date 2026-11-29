@@ -147,6 +147,17 @@ without loading them, and compress images with fpack's controls.
   ~55 -> ~3 ms, `read_torch` ~145 -> ~63 ms (fitsio ~113 ms, astropy
   ~550 ms).
 
+- **Native `read_torch(where=)`.** A conjunction of integer and float
+  comparisons now runs in the native scan, one row window at a time,
+  gathering only the matching rows, with the same rows and dtypes as the
+  torch evaluator (TNULL, unsigned and signed-byte columns, float literals
+  on integer columns); scaled, logical and VLA columns keep the torch
+  evaluator. The scan itself runs in parallel blocks. On a 10M-row,
+  300 MB table: a 0.1 % selection of every column 117 -> 26 ms (peak
+  +78 -> +2 MB over the result), of one column 59 -> 19 ms, a 50 % selection
+  of every column 406 -> 287 ms. VLA output columns are split into row
+  tensors only for the matching rows.
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,

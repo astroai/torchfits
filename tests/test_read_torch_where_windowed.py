@@ -68,6 +68,9 @@ def _windowed(monkeypatch, rows: int = 5, **kwargs: Any) -> Any:
         m.setattr(table_api, "_WHERE_WINDOW_MIN_ROWS", rows)
         m.setattr(table_api, "_WHERE_WINDOW_MAX_ROWS", rows)
         m.setattr(table_api, "_thin_read_table_torch", spy)
+        # The torch evaluator itself (the native scan has its own parity
+        # tests in test_read_torch_where_native.py).
+        m.setattr(table_api, "_read_where_native", lambda *a, **k: None)
         out = torchfits.table.read_torch(**kwargs)
     # Every read is bounded by the window: nothing reads the table whole.
     assert reads and all(0 < n <= rows for n in reads), reads
@@ -160,6 +163,7 @@ def test_default_window_is_one_read_for_a_small_table(monkeypatch, mixed_table):
         return original(path, **kw)
 
     monkeypatch.setattr(table_api, "_thin_read_table_torch", spy)
+    monkeypatch.setattr(table_api, "_read_where_native", lambda *a, **k: None)
     out = torchfits.table.read_torch(mixed_table, 1, where="ID < 4")
     assert reads == [N]
     assert out["ID"].tolist() == [0, 1, 2, 3]
