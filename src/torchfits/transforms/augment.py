@@ -489,7 +489,8 @@ class RandomCutout(_RandomAugment):
     payload or ``Payload`` without a mask gets one, so a finite *fill* (``0``
     for a model input) still records which pixels are missing; a bare tensor
     carries the cutout as the *fill* value only. Each sample is cut with
-    probability *p*. ``dq`` and ``extra_keys`` are left untouched. Not
+    probability *p*; a *size* larger than the image cuts that whole axis.
+    ``dq`` and ``extra_keys`` are left untouched. Not
     invertible.
     """
 

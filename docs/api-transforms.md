@@ -749,7 +749,8 @@ larger than the image raises. Not invertible.
 
 ### `RandomCutout(size, *, count=1, p=1.0, fill=nan, generator=None)`
 
-Blank `count` random `size` rectangles per sample (with probability `p`):
+Blank `count` random `size` rectangles per sample (with probability `p`; a
+`size` larger than the image cuts that whole axis):
 flux becomes `fill`, `ivar` becomes `0` and `mask` becomes `False`. A dict
 payload or `Payload` without a mask gets one, so a finite `fill` (`0.0` for a
 model input) still records which pixels are missing; a bare tensor carries
