@@ -376,8 +376,13 @@ implementations for HTTP(S), VOSpace, object stores (`obstore`, optional) and
 filesystems. The cache store (`torchfits._cache_store`) owns the layout, the
 per-entry lock, completeness and `DATASUM` checks, atomic promotion, retries,
 the node-local and shared tiers, the size budget and offline mode;
-`data/remote.py` keeps the per-process prefetch threads on top of it, and
-`torchfits.stage()` drives it in parallel. See
+`data/remote.py` keeps the per-process prefetch pool on top of it, and
+`torchfits.stage()` drives it in parallel. Small objects (1 MiB or less)
+take a split path in both: a transfer thread fetches the body into memory
+under the entry lock (`Source.fetch_small`), and one thread -- the stage
+caller, or the prefetch committer -- validates, promotes and records it, so
+the per-file filesystem work of many small files runs on one thread instead
+of contending across dozens. See
 [Remote sources and caching](api-remote.md).
 
 HTTP(S), vos/vault and object-store paths on Dataset classes download into

@@ -26,6 +26,10 @@ from torchfits.data import remote
 @pytest.fixture(autouse=True)
 def _clean_prefetch_state():
     def reset() -> None:
+        with remote._prefetch_lock:
+            handles = list(remote._prefetch_threads.values())
+        for h in handles:
+            h.join(timeout=10)
         for t in threading.enumerate():
             if t.name in ("torchfits-prefetch", "torchfits-stage-reaper"):
                 t.join(timeout=10)
@@ -47,6 +51,12 @@ def fits_payload(tmp_path) -> bytes:
 
 
 def _join_background() -> None:
+    # Unscoped prefetches run on a shared pool: wait on their handles.
+    with remote._prefetch_lock:
+        handles = list(remote._prefetch_threads.values())
+    for h in handles:
+        h.join(timeout=10)
+        assert not h.is_alive()
     for t in threading.enumerate():
         if t.name in ("torchfits-prefetch", "torchfits-stage-reaper"):
             t.join(timeout=10)

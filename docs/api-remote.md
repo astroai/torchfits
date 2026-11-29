@@ -116,6 +116,13 @@ epoch and points the dataset at the local copies: remote URLs go to the cache
 node-local tier is detected. `stage="/path/to/nvme"` stages every file into
 that directory.
 
+Without staging, a dataset over remote URLs fetches each file on first
+access and prefetches the next ones in the background: 16 ahead, or 64 once
+the files turn out to be small (1 MiB or less, where the link's latency
+rather than its bandwidth sets the pace), at most 64 transfers per process.
+HTTP(S) files reuse keep-alive connections (no TCP/TLS handshake per file),
+each still dialled at the addresses the SSRF guard checked.
+
 ---
 
 ## Cache layout and tiers

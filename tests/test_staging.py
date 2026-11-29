@@ -330,6 +330,30 @@ def test_stage_batch_never_caches_a_corrupt_small_body(tmp_path, caches):
     assert not bad.exists()
 
 
+def test_prefetch_window_grows_for_small_objects(tmp_path, monkeypatch):
+    """Small (latency-bound) prefetches widen the dataset look-ahead; a large
+    object shrinks it back."""
+    monkeypatch.setattr(remote, "_small_streak", 0)
+    assert remote.prefetch_window() == remote.PREFETCH_AHEAD
+    sources = _write_images(tmp_path / "srv", 5)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        for p in sources:
+            remote._prefetch_one(
+                p.name,
+                f"https://example.test/{p.name}",
+                tmp_path / "c" / p.name,
+            )
+    assert remote.prefetch_window() == remote.PREFETCH_AHEAD_SMALL
+    monkeypatch.setattr(remote, "SMALL_OBJECT_BYTES", 10)
+    with _serve(blobs, hits):
+        remote._prefetch_one(
+            "x", f"https://example.test/{sources[0].name}", tmp_path / "c" / "x.fits"
+        )
+    assert remote.prefetch_window() == remote.PREFETCH_AHEAD
+
+
 def test_stage_copies_large_filesystem_files_side_by_side(
     tmp_path, caches, monkeypatch
 ):
@@ -364,3 +388,26 @@ def test_stage_copies_large_filesystem_files_side_by_side(
         assert Path(result.mapping[p]).read_bytes() == Path(p).read_bytes()
     assert all(seen[str(p)].startswith("torchfits-stage-copy") for p in sources)
     assert seen[str(small)] == threading.main_thread().name
+
+
+def test_warm_resolve_of_a_verified_entry_reads_nothing(tmp_path, caches):
+    """A dataset's warm epoch resolves an entry this process already proved
+    complete with one stat; a file changed since is checked again."""
+    (src,) = _write_images(tmp_path / "srv", 1)
+    url = f"https://example.test/{src.name}"
+    hits: list[str] = []
+    with _serve({src.name: src.read_bytes()}, hits):
+        local = remote.resolve_local_path(url)
+    with mock.patch.object(
+        store, "entry_is_complete_for", side_effect=AssertionError("re-read")
+    ):
+        assert remote.resolve_local_path(url) == local
+    st = Path(local).stat()
+    import os
+
+    os.utime(local, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    with mock.patch.object(
+        store, "entry_is_complete_for", return_value=True
+    ) as checked:
+        assert remote.resolve_local_path(url) == local
+    assert checked.call_count == 1
