@@ -148,7 +148,7 @@ def _sorted_clipped_median(
     n = int(x.shape[-1])
     if n == 0:
         return x.new_full((*x.shape[:-1], 1), float("nan"))
-    inf = torch.tensor(float("inf"), dtype=x.dtype, device=x.device)
+    inf = torch.full((), float("inf"), dtype=x.dtype, device=x.device)
     s = torch.sort(torch.where(keep, x, inf), dim=-1).values
     nan = torch.full((), float("nan"), dtype=x.dtype, device=x.device)
     half = torch.full((), 0.5, dtype=x.dtype, device=x.device)

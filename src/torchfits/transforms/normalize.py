@@ -427,7 +427,7 @@ class MinMaxNormalize(FITSTransform):
             vmax = torch.where(invalid, torch.zeros_like(vmax), vmax)
             # Data-relative epsilon to avoid float32 underflow on constant images.
             _eps = torch.maximum(
-                torch.tensor(1e-6, device=flux.device, dtype=vmin.dtype),
+                torch.full((), 1e-6, device=flux.device, dtype=vmin.dtype),
                 vmin.abs() * 1e-6,
             )
             span = torch.where(vmin == vmax, _eps, vmax - vmin)

@@ -21,7 +21,7 @@ from typing import Any, Final, Sequence
 
 import torch
 
-from .helpers import _quantile, estimate_background
+from .helpers import _finite, _quantile, estimate_background
 
 # Astropy's LuptonAsinhStretch softens extreme Q to keep asinh(frac*Q) tame:
 # near-zero Q (below float32 machine epsilon, 2**-23) is treated as zero and
@@ -262,12 +262,10 @@ def _equalize_bands(stack: torch.Tensor) -> torch.Tensor:
 def _mix_to_rgb(stack: torch.Tensor, weights: Any | None) -> torch.Tensor:
     """``(B, C, H, W)`` bands -> ``(B, H, W, 3)`` linear RGB."""
     channels = int(stack.shape[-3])
+    matrix: Any
     if weights is None:
-        matrix = torch.tensor(
-            _SCARLET_MAPS[channels],
-            dtype=stack.dtype,
-            device=stack.device,
-        )
+        # Python floats: no host-to-device copy of the default mix.
+        matrix = _SCARLET_MAPS[channels]
     else:
         matrix = torch.as_tensor(weights, dtype=stack.dtype, device=stack.device)
         if tuple(matrix.shape) != (3, channels):
@@ -279,9 +277,9 @@ def _mix_to_rgb(stack: torch.Tensor, weights: Any | None) -> torch.Tensor:
     # mixes bit-identically alone or inside a batch.
     rows = []
     for r in range(3):
-        acc = stack[:, 0] * matrix[r, 0]
+        acc = stack[:, 0] * matrix[r][0]
         for c in range(1, channels):
-            acc = acc + stack[:, c] * matrix[r, c]
+            acc = acc + stack[:, c] * matrix[r][c]
         rows.append(acc)
     return torch.stack(rows, dim=-1)
 
@@ -384,7 +382,7 @@ def rgb(
     # Keep NaN through stats / equalize so mosaic holes are not a fake sky
     # floor (zero-fill made HiPS footprints look filled and washed-out).
     # Out of place: never mutate a caller's tensor that came through as-is.
-    stack = torch.where(torch.isfinite(stack), stack, float("nan"))
+    stack = torch.where(_finite(stack), stack, float("nan"))
     n_band = int(stack.shape[-3])
     use_calibrated = bool(calibrated) or zeropoints is not None
     if zeropoints is not None:
@@ -393,12 +391,14 @@ def rgb(
             raise ValueError(
                 f"zeropoints length must equal number of bands ({n_band}), got {len(zps)}"
             )
-        scales = torch.tensor(
-            [10.0 ** (-0.4 * (zp - _RGB_NMGY_ZP)) for zp in zps],
-            dtype=stack.dtype,
-            device=stack.device,
+        # One Python-float scale per band (no host-to-device copy).
+        stack = torch.stack(
+            [
+                stack[:, c] * (10.0 ** (-0.4 * (zp - _RGB_NMGY_ZP)))
+                for c, zp in enumerate(zps)
+            ],
+            dim=1,
         )
-        stack = stack * scales.reshape(n_band, 1, 1)
 
     if not use_calibrated:
         stack = _equalize_bands(stack)

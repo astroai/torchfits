@@ -181,5 +181,5 @@ def apply_mask(
             if x.dtype.itemsize <= 2 or x.device.type == "mps"
             else torch.float64
         )
-    value = torch.tensor(fill, dtype=x.dtype, device=x.device)
+    value = torch.full((), fill, dtype=x.dtype, device=x.device)
     return torch.where(mask.to(torch.bool), x, value)

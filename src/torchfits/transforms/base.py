@@ -449,7 +449,7 @@ class FITSTransform:
         f = (
             factor
             if torch.is_tensor(factor)
-            else torch.as_tensor(factor, dtype=ivar.dtype, device=ivar.device)
+            else torch.full((), float(factor), dtype=ivar.dtype, device=ivar.device)
         )
         return f.to(device=ivar.device, dtype=ivar.dtype)
 

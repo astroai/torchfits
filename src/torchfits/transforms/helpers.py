@@ -115,12 +115,12 @@ def _mask_fill(x: torch.Tensor, mode: str) -> torch.Tensor:
     """Dtype-safe fill for masked positions in stats reductions."""
     if x.dtype.is_floating_point:
         value = {"amin": float("inf"), "amax": float("-inf"), "nan": float("nan")}[mode]
-        return torch.tensor(value, dtype=x.dtype, device=x.device)
+        return torch.full((), value, dtype=x.dtype, device=x.device)
     if mode == "nan":
         raise ValueError("NaN sentinel requires a floating dtype; upcast first")
     info = torch.iinfo(x.dtype)
-    return torch.tensor(
-        info.max if mode == "amin" else info.min, dtype=x.dtype, device=x.device
+    return torch.full(
+        (), info.max if mode == "amin" else info.min, dtype=x.dtype, device=x.device
     )
 
 
@@ -213,6 +213,27 @@ FAST_STATS_SAMPLES: int = 1 << 17
 
 _SAMPLE_SEED = 0x7F175  # fixed: the subsample is the same on every call
 _SAMPLE_CACHE: dict[tuple[int, int, str], torch.Tensor] = {}
+
+
+_CONST_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
+
+
+def _const_tensor(
+    values: tuple[float, ...], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """A small constant tensor, built once per device.
+
+    ``torch.tensor(list, device=cuda)`` copies from pageable host memory,
+    which waits for the device queue; constants are therefore cached.
+    """
+    key = (values, dtype, str(device))
+    out = _CONST_CACHE.get(key)
+    if out is None:
+        if len(_CONST_CACHE) >= 256:
+            _CONST_CACHE.clear()
+        out = torch.tensor(values, dtype=dtype).to(device)
+        _CONST_CACHE[key] = out
+    return out
 
 
 def _max_samples(exact: bool) -> int | None:
@@ -348,7 +369,7 @@ def _quantile(
     values, shape_out = _group_values(x, dim, mask, max_samples=max_samples)
     if isinstance(q, (int, float)):
         return _nanquantile_last(values, float(q)).reshape(shape_out)
-    qt = torch.tensor([float(v) for v in q], dtype=values.dtype, device=values.device)
+    qt = _const_tensor(tuple(float(v) for v in q), values.dtype, values.device)
     return _nanquantile_last(values, qt).reshape(len(qt), *shape_out)
 
 
@@ -852,7 +873,7 @@ def zscale_limits(
         )  # Use a data-relative epsilon to avoid float32 underflow for large values.
         # 1e-6 relative guarantees >1 ULP margin even at float32 extremes.
         _eps = torch.maximum(
-            torch.tensor(1e-6, device=x.device, dtype=z1.dtype), z1.abs() * 1e-6
+            torch.full((), 1e-6, device=x.device, dtype=z1.dtype), z1.abs() * 1e-6
         )
         z2 = torch.where(z1 == z2, z1 + _eps, z2)
     return z1, z2
@@ -933,7 +954,7 @@ def _zscale_iraf(
         vmin = torch.nan_to_num(z1, nan=0.0)
         vmax = torch.nan_to_num(z2, nan=0.0)
         eps = torch.maximum(
-            torch.tensor(1e-6, device=xf.device, dtype=xf.dtype),
+            torch.full((), 1e-6, device=xf.device, dtype=xf.dtype),
             vmin.abs() * 1e-6,
         )
         vmax = torch.where(vmax <= vmin, vmin + eps, vmax)

@@ -414,7 +414,7 @@ class TNullToNan(FITSTransform):
                 val = val.double()
             out[name] = torch.where(
                 null_mask,
-                torch.tensor(float("nan"), dtype=val.dtype, device=val.device),
+                torch.full((), float("nan"), dtype=val.dtype, device=val.device),
                 val,
             )
         return out
