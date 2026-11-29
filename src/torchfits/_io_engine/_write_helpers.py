@@ -115,13 +115,18 @@ def _filter_header_cards(
     """Card-faithful copy of *header* minus the matching cards (duplicates and
     card order preserved)."""
     source = header if isinstance(header, Header) else Header(header or {})
-    out = Header()
-    for card in source.cards:
-        key_u = str(card.key).upper()
-        if key_u in drop_keys or key_u.startswith(drop_prefixes):
-            continue
-        out.append(card)
-    return out
+    # One bulk Header build (PF-10: a 100k-card HISTORY block): appending
+    # card by card cost ~3 us per card.
+    return Header(
+        [
+            card
+            for card in source.cards
+            if not (
+                (key_u := str(card.key).upper()) in drop_keys
+                or key_u.startswith(drop_prefixes)
+            )
+        ]
+    )
 
 
 def _write_boundary_header(header: Any) -> Header:

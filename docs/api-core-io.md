@@ -909,6 +909,11 @@ result = torchfits.verify_checksums(path, hdu=0)
 # stays True only because there was nothing to verify.
 ```
 
+`write_checksums()` edits the file in place when the two cards fit in the
+header's blank padding (no other byte moves). When the header is full it
+writes a copy with one more header block and replaces the file atomically,
+so an interrupted call never leaves a half-shifted file.
+
 ---
 
 ## Cache Utilities

@@ -53,7 +53,24 @@ def write_checksums(path: str, hdu: Union[int, str] = 0) -> None:
     guard_fits_path(path)
     cpp = _cpp()
     index = _validate_hdu(hdu, str(path))
-    call_with_lookup(path, index, cpp.write_hdu_checksums, str(path), index)
+    # Two new cards when the HDU has no CHECKSUM/DATASUM yet: written in the
+    # header padding when they fit, else on a copy published atomically, so
+    # CFITSIO never shifts the rest of the file in place (FN-11).
+    from ._header_space import edit_header_safely
+    from .hdu_api import get_header, autodetect_hdu
+
+    try:
+        header = get_header(str(path), index, autodetect_hdu=autodetect_hdu)
+        need = sum(key not in header for key in ("CHECKSUM", "DATASUM"))
+    except (OSError, RuntimeError, ValueError, KeyError):
+        need = 0  # the checksum call below reports the real error
+    edit_header_safely(
+        str(path),
+        {index: need},
+        lambda target: call_with_lookup(
+            path, index, cpp.write_hdu_checksums, target, index
+        ),
+    )
     # The header just gained CHECKSUM/DATASUM; cached headers keyed on an
     # unchanged size/mtime (coarse filesystems) would keep serving the old one.
     invalidate_path_caches(str(path))

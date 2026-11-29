@@ -572,6 +572,11 @@ With `-o` / `--out-dir` the edit is validated against the input before the
 copy is made, so a rejected edit (missing keyword, structural keyword, …)
 leaves no output file behind.
 
+An in-place edit that fits in the header's blank padding rewrites only header
+bytes. One that needs another 2880-byte header block (a full header) is made
+on a copy that atomically replaces the file, never by shifting the data
+inside it; the replaced file has a new inode.
+
 !!! note "Card comments"
     `setkey` writes the value only; it cannot set a card's comment text. Use a
     full header edit (`torchfits header`, or `HDUList` / `Header` in Python)

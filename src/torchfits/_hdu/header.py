@@ -78,17 +78,32 @@ class Header(dict[str, Any]):
                 # goes through _set_mapping_for_card, so a header built here and
                 # one built with add_comment/add_history agree on what the
                 # mapping exposes.
+                # The loop inlines _append_card/_set_mapping_for_card (PF-10:
+                # headers with 100k HISTORY cards are built here).
+                card_list = self._cards
+                set_mapping = super().__setitem__
+                plain = (str, bool, int, float)
                 for card in cards:
                     if type(card) is tuple and len(card) == 3:
                         key, value, comment = card
                         parsed = Card(
-                            str(key),
-                            _normalize_header_value(value),
-                            "" if comment is None else str(comment),
+                            key if type(key) is str else str(key),
+                            value
+                            if type(value) in plain
+                            else _normalize_header_value(value),
+                            ""
+                            if comment is None
+                            else comment
+                            if type(comment) is str
+                            else str(comment),
                         )
                     else:
                         parsed = self._coerce_card(card)
-                    self._append_card(parsed, update_mapping=True, bump=False)
+                    card_list.append(parsed)
+                    # Commentary keys map to their latest line, value keys to
+                    # their first occurrence (see _set_mapping_for_card).
+                    if parsed.key in _COMMENTARY_KEYS or parsed.key not in self:
+                        set_mapping(parsed.key, parsed.value)
             else:
                 # Anything else (generator, bare string, scalar) used to fall
                 # through every branch and silently build an empty header.
@@ -369,7 +384,7 @@ class Header(dict[str, Any]):
 
     def _set_mapping_for_card(self, card: Card) -> None:
         if card.key in _COMMENTARY_KEYS:
-            super().__setitem__(card.key, card.value)
+            dict.__setitem__(self, card.key, card.value)
             return
         # Value keywords resolve to the FIRST occurrence, matching CFITSIO
         # (fits_read_keyword) and astropy. A name-keyed map that kept the last
@@ -377,7 +392,7 @@ class Header(dict[str, Any]):
         # file, which is how a duplicated keyword silently changed meaning
         # depending on which API you asked.
         if card.key not in self:
-            super().__setitem__(card.key, card.value)
+            dict.__setitem__(self, card.key, card.value)
 
     def _rebuild_mapping_for_key(self, key: str) -> None:
         remaining = [card for card in self._cards if card.key == key]

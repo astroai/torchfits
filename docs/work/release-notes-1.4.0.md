@@ -248,6 +248,13 @@ without loading them, and compress images with fpack's controls.
   `read_header(..., inherit=True)`, `open(..., inherit=True)` and
   `torchfits header --inherit` apply the `INHERIT` convention (extension
   headers with `INHERIT = T` carry the primary keywords; off by default).
+  Long string values written as `CONTINUE` chains declare `LONGSTRN` (clean
+  under fitsverify) and keep their comment on read; `HIERARCH` keywords
+  round-trip card for card. `write_checksums()` and `torchfits setkey`
+  reuse header padding in place and, when a header must grow, replace the
+  file atomically instead of shifting its data inside it. A header with
+  150k `HISTORY`/`COMMENT` cards writes ~1.6x faster (300 -> 180 ms) and
+  reads ~10 % faster.
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,

@@ -205,6 +205,11 @@ def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
     follows). Returns a rebuilt card list, or ``None`` when nothing needs
     joining.
     """
+    # Without a CONTINUE card every '&' marker is restored as it was: nothing
+    # to join (the common case; a cheap scan for 100k-card headers).
+    if not any(card[0] == "CONTINUE" for card in cards):
+        return None
+
     from ..header_parser import FastHeaderParser
 
     from .._hdu.card import _COMMENTARY_KEYS, _is_string_typed
@@ -254,6 +259,7 @@ def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
             continue
         comment_start = FastHeaderParser._find_comment_separator(field)
         segment = (field[:comment_start] if comment_start != -1 else field).strip()
+        seg_comment = field[comment_start + 1 :].strip() if comment_start != -1 else ""
         changed = True  # the CONTINUE card itself is consumed
         if not segment:
             continue
@@ -267,6 +273,10 @@ def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
             seg_value = seg_value[:-1]
         head = out[target]
         out[target] = head._replace(value=head.value + seg_value)
+        if seg_comment:
+            out[target] = out[target]._replace(
+                comment=f"{head.comment} {seg_comment}" if head.comment else seg_comment
+            )
         marker = target if has_marker else None
 
     restore_marker()

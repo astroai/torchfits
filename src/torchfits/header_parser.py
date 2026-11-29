@@ -543,6 +543,16 @@ def fast_parse_header_cards(
             last_value_index = -1
         if not card or card.isspace():
             continue
+        if card.startswith(("HISTORY ", "COMMENT ")) and card[8:9] != "=":
+            # Commentary fast path (PF-10: headers with 100k HISTORY lines):
+            # the same (keyword, text, "") _parse_card returns, without the
+            # value-card machinery. Such a card is never a CONTINUE target.
+            if pending_ampersand != -1:
+                pk, pv, pc = cards[pending_ampersand]
+                cards[pending_ampersand] = (pk, pv + "&", pc)
+                pending_ampersand = -1
+            cards.append((card[:7], card[8:].strip(), ""))
+            continue
         if len(card) < 80:
             card = card.ljust(80)
         kw, val, comment = FastHeaderParser._parse_card(card)
@@ -564,6 +574,10 @@ def fast_parse_header_cards(
                     # This segment continues the chain: its own marker is
                     # notation, not content.
                     seg_val = seg_val[:-1]
+                # A comment on a CONTINUE card belongs to the keyword (writers
+                # put a long value's comment on the last segment).
+                if comment:
+                    pc = f"{pc} {comment}" if pc else str(comment)
                 cards[last_value_index] = (pk, pv + seg_val, pc)
                 pending_ampersand = last_value_index if has_marker else -1
             else:
