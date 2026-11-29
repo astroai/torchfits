@@ -173,8 +173,20 @@ class Hdu:
         )
 
     @property
+    def is_compressed_table(self) -> bool:
+        return self.xtension == "BINTABLE" and (
+            (card_text(self.cards.get("ZTABLE")) or "").upper() == "T"
+        )
+
+    @property
     def is_table(self) -> bool:
-        return self.xtension in ("BINTABLE", "TABLE") and not self.is_compressed_image
+        # A tile-compressed table (ZTABLE) is read whole and decoded locally
+        # (torchfits._table.ztable): its rows are tiles, not table rows.
+        return (
+            self.xtension in ("BINTABLE", "TABLE")
+            and not self.is_compressed_image
+            and not self.is_compressed_table
+        )
 
     def int(self, key: str, default: int | None = None) -> int:
         return card_int(self.cards, key, default)
@@ -1027,6 +1039,10 @@ def remote_scan(
     def plan(local: Localized) -> RemoteScan:
         index = local.resolve(hdu)
         h = local.get(index)
+        if h.is_compressed_table:
+            # Fetched whole; the scan decodes it from the local copy.
+            local.ensure([(h.data_start, h.data_end)])
+            return RemoteScan(local, index, columns, 0, 0, 1)
         if not h.is_table:
             # Not a table: the reader raises its own error from the headers.
             return RemoteScan(local, index, columns, 0, 0, 1)

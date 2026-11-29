@@ -383,7 +383,22 @@ def read_nrows(path: str, hdu: Union[int, str, None] = 1) -> int:
     path = coerce_fits_path(path)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    return call_with_lookup(path, hdu_index, _core_api.read_nrows, path, hdu_index)
+    nrows = call_with_lookup(path, hdu_index, _core_api.read_nrows, path, hdu_index)
+    packed = _compressed_table_cards(path, hdu_index)
+    if packed is not None:
+        # A tile-compressed table: the rows of the table it stores.
+        from .._table.ztable import _int_value
+
+        return _int_value(packed, "ZNAXIS2")
+    return nrows
+
+
+def _compressed_table_cards(path: Any, hdu_index: Any) -> Any:
+    """Header cards of a tile-compressed table HDU (``ZTABLE``), else None."""
+    from .._table.ztable import ztable_info
+
+    found = ztable_info(path, hdu_index)
+    return None if found is None else found[1]
 
 
 def read_keys(
@@ -479,6 +494,16 @@ def read_table_info(path: str, hdu: Union[int, str, None] = 1) -> dict[str, Any]
     info["nrows"] = int(info["nrows"])
     info["colnames"] = [str(n) for n in info["colnames"]]
     info["tforms"] = [str(t) for t in info["tforms"]]
+    packed = _compressed_table_cards(path, hdu_index)
+    if packed is not None:
+        # A tile-compressed table: the geometry of the table it stores.
+        from .._table.ztable import _int_value, _string_value, _find
+
+        info["nrows"] = _int_value(packed, "ZNAXIS2")
+        info["tforms"] = [
+            _string_value(packed[_find(packed, f"ZFORM{i}")])
+            for i in range(1, len(info["tforms"]) + 1)
+        ]
     return info
 
 

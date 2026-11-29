@@ -542,6 +542,11 @@ def _convert_table(args: argparse.Namespace, fmt: str) -> int:
     hdu = 1 if args.hdu is None else args.hdu
     columns = _parse_columns(args.columns)
     where = args.where
+    # A tile-compressed table (ZTABLE) converts from its decoded copy, which
+    # holds the same table at the same HDU index.
+    from torchfits._table import ztable
+
+    path, hdu = ztable.localize(path, hdu)
     if columns or where:
         # A bad --columns / --where is a usage error (exit 2), raised before
         # the output is touched; an unreadable file or HDU stays exit 3.

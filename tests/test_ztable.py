@@ -632,3 +632,162 @@ def test_corrupt_compressed_tables_raise_typed_errors(tmp_path):
         outcomes = proc.stdout.strip().split(",")
         assert len(outcomes) == 40
         assert any(o != "ok" for o in outcomes)
+
+
+# --- CLI -----------------------------------------------------------------------
+
+
+def _cli(*argv):
+    from torchfits.cli.main import main
+
+    return main([str(a) for a in argv])
+
+
+@pytest.fixture()
+def mixed(tmp_path):
+    """Image primary, a table, an int16 image."""
+    rng = np.random.default_rng(2)
+    table_path = str(tmp_path / "tab.fits")
+    torchfits.table.write(
+        table_path,
+        {
+            "a": np.arange(3000, dtype=np.int32),
+            "b": rng.normal(size=3000),
+            "s": np.array([f"q{i}" for i in range(3000)]),
+            "v": [np.arange(i % 4, dtype=np.int16) for i in range(3000)],
+        },
+        extname="T",
+    )
+    with torchfits.open(table_path) as hdul:
+        table = hdul[1].materialize()
+    path = str(tmp_path / "mix.fits")
+    torchfits.write(
+        path,
+        torchfits.HDUList(
+            [
+                torchfits.TensorHDU(data=torch.arange(64 * 64.0).reshape(64, 64)),
+                table,
+                torchfits.TensorHDU(data=torch.ones(32, 32, dtype=torch.int16)),
+            ]
+        ),
+        overwrite=True,
+    )
+    return path
+
+
+def test_cli_compress_table_only_round_trips_byte_exactly(mixed, tmp_path, capsys):
+    packed = tmp_path / "packed.fits"
+    assert _cli("compress", "--table-only", "--table-rows", "500", mixed, packed) == 0
+    assert torchfits.read_header(str(packed), 1)["ZTABLE"] is True
+    assert torchfits.read_header(str(packed), 1)["ZTILELEN"] == 500
+    assert "ZIMAGE" not in torchfits.read_header(str(packed), 2)
+    capsys.readouterr()
+    assert _cli("info", "--json", packed) == 0
+    assert '"nrows": 3000' in capsys.readouterr().out
+    assert _cli("header", "-e", "1", packed) == 0
+    assert "ZTABLE  =" in capsys.readouterr().out
+    out = tmp_path / "out.fits"
+    assert _cli("decompress", packed, out) == 0
+    with open(mixed, "rb") as a, open(out, "rb") as b:
+        assert a.read() == b.read()
+    gz = tmp_path / "packed.fits.gz"
+    with open(packed, "rb") as src, gzip.open(gz, "wb") as dst:
+        dst.write(src.read())
+    out_gz = tmp_path / "out_gz.fits"
+    assert _cli("decompress", gz, out_gz) == 0
+    with open(mixed, "rb") as a, open(out_gz, "rb") as b:
+        assert a.read() == b.read()
+
+
+def test_cli_compress_table_with_images(mixed, tmp_path):
+    packed = tmp_path / "both.fits"
+    assert _cli("compress", "--table", mixed, packed) == 0
+    assert torchfits.read_header(str(packed), 1).get("ZIMAGE") is True
+    assert torchfits.read_header(str(packed), 2)["ZTABLE"] is True
+    assert torchfits.read_header(str(packed), 3).get("ZIMAGE") is True
+    out = tmp_path / "back.fits"
+    assert _cli("decompress", packed, out) == 0
+    assert _cli("diff", mixed, out) == 0
+    # Without --table, an already compressed table stays compressed.
+    again = tmp_path / "again.fits"
+    assert _cli("compress", packed, again) == 0
+    assert torchfits.read_header(str(again), 2)["ZTABLE"] is True
+    assert torchfits.table.read(str(again), "T").equals(
+        torchfits.table.read(mixed, "T")
+    )
+    with pytest.raises(SystemExit):
+        _cli("compress", "--table", "--table-only", mixed, tmp_path / "x.fits")
+
+
+def test_cli_table_and_convert_read_compressed(mixed, tmp_path, capsys):
+    packed = tmp_path / "packed.fits"
+    assert _cli("compress", "--table-only", "--table-rows", "64", mixed, packed) == 0
+    for args in (("-c", "a,s", "-w", "a > 2500"), ("-c", "v,b"), ()):
+        a, b = tmp_path / "a.fits", tmp_path / "b.fits"
+        assert _cli("convert", "-e", "1", *args, mixed, a) == 0
+        assert _cli("convert", "-e", "1", *args, packed, b) == 0
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            assert fa.read() == fb.read(), args
+    pq = tmp_path / "p.parquet"
+    assert _cli("convert", "-e", "1", "-c", "a,b", packed, pq) == 0
+    pa_parquet = pytest.importorskip("pyarrow.parquet")
+    assert pa_parquet.read_table(pq).equals(
+        torchfits.table.read(mixed, 1, columns=["a", "b"])
+    )
+    capsys.readouterr()
+    assert _cli("table", "-n", "2", packed) == 0
+    assert "nrows=3000" in capsys.readouterr().out
+
+
+# --- remote (partial HTTP reads) ---------------------------------------------
+
+
+def test_remote_compressed_table_reads_match(tmp_path, monkeypatch):
+    import _range_http_server as range_server
+    from torchfits import http_util
+    from torchfits._io_engine import range_fetch
+
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "rcache"))
+    monkeypatch.delenv("TORCHFITS_HTTP_PARTIAL", raising=False)
+    www = tmp_path / "www"
+    www.mkdir()
+    data = {
+        "a": np.arange(4000, dtype=np.int32),
+        "f": np.linspace(0, 1, 4000),
+        "v": [np.arange(i % 5, dtype=np.float32) for i in range(4000)],
+    }
+    plain = str(tmp_path / "plain.fits")
+    torchfits.table.write(plain, data, extname="CAT")
+    torchfits.table.write(
+        str(www / "z.fits"), data, extname="CAT", compress=True, tile_rows=300
+    )
+    (tmp_path / "srv").mkdir()
+    proc, port, _log = range_server.start(www, tmp_path / "srv")
+    range_fetch.close_connection_pools()
+    try:
+        url = f"http://127.0.0.1:{port}/z.fits"
+        assert torchfits.table.read(url, "CAT", row_slice=(250, 1250)).equals(
+            torchfits.table.read(plain, "CAT", row_slice=(250, 1250))
+        )
+        got = list(torchfits.table.scan(url, 1, columns=["a", "v"], batch_size=700))
+        want = list(torchfits.table.scan(plain, 1, columns=["a", "v"], batch_size=700))
+        assert len(got) == len(want) and all(x.equals(y) for x, y in zip(got, want))
+        _same_torch(
+            torchfits.table.read_torch(url, 1, start_row=10, num_rows=900),
+            torchfits.table.read_torch(plain, 1, start_row=10, num_rows=900),
+        )
+        assert torchfits.read_nrows(url, 1) == 4000
+    finally:
+        range_fetch.close_connection_pools()
+        proc.kill()
+        proc.wait()
+
+
+def test_metadata_helpers_report_the_stored_table(pair):
+    plain, packed = pair
+    assert torchfits.read_nrows(packed, 2) == N == torchfits.read_nrows(plain, 2)
+    assert torchfits.read_table_info(packed, "CAT") == torchfits.read_table_info(
+        plain, "CAT"
+    )
+    assert torchfits.read_colnames(packed, 2) == torchfits.read_colnames(plain, 2)
