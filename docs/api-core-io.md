@@ -516,6 +516,14 @@ torchfits.write(
 | `dither_seed` | `int` or `None` | `None` | Dither seed `1..10000`, recorded as `ZDITHER0`; fixing it makes repeated writes byte-identical. `None`: CFITSIO picks one from the clock. Keyword-only. |
 | `int_to_float` | `bool` | `False` | Compress integer images as quantized `float32`, like `fpack -i2f`: physical values (`BSCALE`/`BZERO` applied, `BLANK` pixels as NaN) are quantized at `quantize_level` (default `4.0`, even with `GZIP_1`), so the image is stored and read back as `float32` (`ZBITPIX = -32`, no `BSCALE`/`BZERO`/`BLANK`). Lossy. Float images are unaffected. Not with `PLIO_1` or `quantize_level=0`; requires `compress=`. Keyword-only. |
 
+!!! note "Atomic, not synced"
+    `write()` writes a hidden temp file beside `path` and publishes it in
+    one step (a rename, or on Linux a swap of the two names), so a failed
+    write leaves an existing `path` untouched and readers see the old file
+    or the new one, never a partial one. It does not `fsync`: like a plain
+    `open(path, "wb")`, the bytes reach the disk when the OS flushes them.
+    Call `os.fsync` on the file when it must survive a power loss.
+
 !!! note "`uint16` images and `PLIO_1`"
     CFITSIO stores a `uint16` image compressed with `PLIO_1` as unsigned
     tile values without the `BZERO = 32768` offset applied. torchfits,

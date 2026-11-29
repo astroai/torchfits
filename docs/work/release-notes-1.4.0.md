@@ -87,6 +87,16 @@ without loading them, and compress images with fpack's controls.
   training step fed by `make_loader(device=...)` against a perfect in-memory
   loader on four reference workloads (cutouts/ResNet-18, MEF tiles/U-Net,
   spectra/1-D CNN, catalog `where=`/MLP).
+- **Faster writes.** Uncompressed image and table writes no longer go
+  through CFITSIO's per-column, 28.8 kB-chunk path: images are written
+  big-endian in ~1 MiB chunks, fixed-width table columns row-packed, header
+  cards and `checksum=True` stamped in the same handle, and an overwrite
+  swaps the new file in instead of renaming over the old one (which made
+  ext4 flush it). Against 1.3.3 on Linux: a 1024x1024 `float32` overwrite
+  5.8 -> 1.3 ms (fitsio 3.0), with 50 header keys 10 -> 1.7 ms, with
+  `checksum=True` 7.8 -> 2.8 ms; a 1e6-row table of numbers 66-80 -> 6-8 ms
+  and with string and vector columns ~450 -> ~26 ms (fitsio ~230 and ~410).
+  Files are byte-identical to before.
 - **Correctness.** A sweep of silent-wrong-result and partial-output bugs:
   NaN pixels survive quantized compression, repeated `TTYPE` names no longer
   drop columns, every CLI output is written atomically, 64-bit `arith` is

@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -543,11 +544,121 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
     return tensor;
 }
 
+// CFITSIO's low-level byte writer (fitsio2.h, which this file does not
+// include for its macro namespace); ffmbyt is public in fitsio.h.
+extern "C" int ffpbyt(fitsfile* fptr, LONGLONG nbytes, void* buffer, int* status);
+
+namespace {
+
+constexpr int kCfitsioIgnoreEof = 1;  // IGNORE_EOF (fitsio2.h)
+
+// How write_image stores one tensor dtype.
+struct ImageWriteType {
+    int bitpix = FLOAT_IMG;
+    int datatype = TFLOAT;  // fits_write_img type (CFITSIO path only)
+    int elem_size = 4;      // bytes per stored value
+    bool raw = true;        // stored by write_image_data_be, not fits_write_img
+    bool flip_sign = false; // unsigned: stored as signed, offset by BZERO
+    const char* bzero = nullptr;  // the BZERO card an unsigned payload needs
+};
+
+ImageWriteType image_write_type(const nb::dlpack::dtype& dt) {
+    using C = nb::dlpack::dtype_code;
+    auto is = [&](C code, int bits) { return dt.code == (uint8_t)code && dt.bits == bits; };
+    if (is(C::UInt, 8)) return {BYTE_IMG, TBYTE, 1, true, false, nullptr};
+    // int8 keeps CFITSIO's SBYTE_IMG conversion (it writes BZERO = -128).
+    if (is(C::Int, 8)) return {SBYTE_IMG, TSBYTE, 1, false, false, nullptr};
+    if (is(C::Int, 16)) return {SHORT_IMG, TSHORT, 2, true, false, nullptr};
+    if (is(C::UInt, 16)) return {SHORT_IMG, TSHORT, 2, true, true, "32768"};
+    if (is(C::Int, 32)) return {LONG_IMG, TINT, 4, true, false, nullptr};
+    if (is(C::UInt, 32)) return {LONG_IMG, TINT, 4, true, true, "2147483648"};
+    if (is(C::Int, 64)) return {LONGLONG_IMG, TLONGLONG, 8, true, false, nullptr};
+    if (is(C::UInt, 64)) return {LONGLONG_IMG, TLONGLONG, 8, true, true, "9223372036854775808"};
+    if (is(C::Float, 32)) return {FLOAT_IMG, TFLOAT, 4, true, false, nullptr};
+    if (is(C::Float, 64)) return {DOUBLE_IMG, TDOUBLE, 8, true, false, nullptr};
+    throw std::runtime_error("Unsupported tensor dtype");
+}
+
+// An unsigned payload is stored offset by BZERO (FITS 4.0 §5.3); a caller
+// that did not put BSCALE/BZERO in the header gets them here, after its own
+// cards, so a header that has them keeps their place and spelling.
+void ensure_unsigned_offset_cards(fitsfile* fptr, const ImageWriteType& t, int* status) {
+    if (!t.flip_sign || *status > 0) return;
+    char value[FLEN_VALUE];
+    char comment[FLEN_COMMENT];
+    int probe = 0;
+    fits_read_keyword(fptr, "BZERO", value, comment, &probe);
+    if (probe == 0) return;
+    double one = 1.0;
+    fits_update_key(fptr, TDOUBLE, "BSCALE", &one, nullptr, status);
+    // The exact integer spelling, as the Python writer and FITS 4.0 give it.
+    char card[FLEN_CARD];
+    std::snprintf(card, sizeof(card), "BZERO   = %20s", t.bzero);
+    fits_update_card(fptr, "BZERO", card, status);
+}
+
+// Write `nelem` host-order values as the big-endian data unit of the current
+// image HDU, starting at its first byte. These are the CFITSIO primitives
+// fits_write_img ends in (ffmbyt + ffpbyt, which keep CFITSIO's file size,
+// buffers and fill bookkeeping), but fed record-aligned ~1 MiB chunks swapped
+// with SIMD instead of 28.8 kB chunks memcpy'd into a scratch buffer and
+// swapped by a scalar loop; 8-bit data goes straight from the caller's
+// buffer. BSCALE/BZERO never apply: the bytes are the stored values. Runs
+// without the GIL; the data unit must not have been written yet.
+void write_image_data_be(fitsfile* fptr, const void* data, LONGLONG nelem,
+                         const ImageWriteType& t, int* status) {
+    LONGLONG headstart = 0, datastart = 0, dataend = 0;
+    if (fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, status) > 0) return;
+    const LONGLONG total = nelem * t.elem_size;
+    if (total == 0) return;
+    if (ffmbyt(fptr, datastart, kCfitsioIgnoreEof, status) > 0) return;
+    const auto* src = static_cast<const uint8_t*>(data);
+    if (t.elem_size == 1 && !t.flip_sign) {
+        ffpbyt(fptr, total, const_cast<uint8_t*>(src), status);
+        return;
+    }
+    // 364 FITS records: every chunk starts on a record boundary, so ffpbyt
+    // writes all but its last record with one write() call.
+    constexpr LONGLONG kChunk = 2880LL * 364;
+    std::vector<uint8_t> chunk(static_cast<size_t>(std::min(total, kChunk)));
+    for (LONGLONG off = 0; off < total && *status <= 0; off += kChunk) {
+        const LONGLONG nbytes = std::min(kChunk, total - off);
+        const size_t n = static_cast<size_t>(nbytes / t.elem_size);
+        uint8_t* out = chunk.data();
+        switch (t.elem_size) {
+            case 1: std::memcpy(out, src + off, n); break;
+            case 2: internal::bswap16_copy(src + off, out, n); break;
+            case 4: internal::bswap32_copy(src + off, out, n); break;
+            default: internal::bswap64_copy(src + off, out, n); break;
+        }
+        if (t.flip_sign) {
+            // value - 2**(bits-1) == value ^ sign bit: the big-endian high byte.
+            for (size_t i = 0; i < n; ++i) out[i * static_cast<size_t>(t.elem_size)] ^= 0x80;
+        }
+        ffpbyt(fptr, nbytes, out, status);
+    }
+}
+
+void throw_image_status(const char* what, int status) {
+    char err_text[FLEN_STATUS];
+    fits_get_errstatus(status, err_text);
+    throw std::runtime_error(std::string(what) + ": status=" + std::to_string(status) +
+                             " msg=" + std::string(err_text));
+}
+
+}  // namespace
+
 bool FITSFile::write_image(nb::ndarray<> tensor) {
-    // Called with the GIL held (the binding, write_hdus). The dtype and shape
-    // are read here; creating the HDU, packing a strided view and writing the
-    // pixels touch no Python object -- `tensor` keeps the payload alive -- so
-    // they run without the GIL.
+    write_image_hdu(tensor, nb::handle(), nb::handle(), false);
+    return true;
+}
+
+void FITSFile::write_image_hdu(nb::ndarray<> tensor, nb::handle header_obj,
+                               nb::handle cards_obj, bool checksum) {
+    // Called with the GIL held (the binding, write_hdus). The dtype, shape and
+    // header cards are read with it; creating the HDU, packing a strided view
+    // and writing the pixels touch no Python object -- `tensor` keeps the
+    // payload alive -- so they run without the GIL.
     auto lock = lock_io_holding_gil();
     // Keeps the fitsfile alive even if Python code closes this handle while
     // the write runs (see require_open_for_write).
@@ -559,38 +670,55 @@ bool FITSFile::write_image(nb::ndarray<> tensor) {
     std::vector<long> naxes(naxis);
     for (int i = 0; i < naxis; ++i) naxes[i] = tensor.shape(i);
     std::reverse(naxes.begin(), naxes.end());
-    int bitpix = FLOAT_IMG;
-    int datatype = TFLOAT;
-    nb::dlpack::dtype dt = tensor.dtype();
-    if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) { bitpix = BYTE_IMG; datatype = TBYTE; }
-    else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 8) { bitpix = SBYTE_IMG; datatype = TSBYTE; }
-    else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 16) { bitpix = SHORT_IMG; datatype = TSHORT; }
-    else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 32) { bitpix = LONG_IMG; datatype = TINT; }
-    else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 64) { bitpix = LONGLONG_IMG; datatype = TLONGLONG; }
-    else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 32) { bitpix = FLOAT_IMG; datatype = TFLOAT; }
-    else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 64) { bitpix = DOUBLE_IMG; datatype = TDOUBLE; }
-    else throw std::runtime_error("Unsupported tensor dtype");
+    const ImageWriteType wt = image_write_type(tensor.dtype());
     long nelements = static_cast<long>(
         torchfits::detail::checked_nelements_product(naxes));
-    nb::gil_scoped_release release;
-    fits_create_img(fptr, bitpix, naxis, naxes.data(), &status);
-    if (status != 0) {
-        char err_text[31];
-        fits_get_errstatus(status, err_text);
-        throw std::runtime_error("Error creating image: status=" + std::to_string(status) +
-                                 " msg=" + std::string(err_text));
+    {
+        nb::gil_scoped_release release;
+        fits_create_img(fptr, wt.bitpix, naxis, naxes.data(), &status);
     }
-    std::vector<uint8_t> contig_buf;
-    void* data_ptr = torchfits::internal::ensure_c_contiguous_ndarray(
-        tensor, nelements, contig_buf);
-    fits_write_img(fptr, datatype, 1, nelements, data_ptr, &status);
-    if (status != 0) {
-        char err_text[31];
-        fits_get_errstatus(status, err_text);
-        throw std::runtime_error("Error writing image: status=" + std::to_string(status) +
-                                 " msg=" + std::string(err_text));
+    if (status != 0) throw_image_status("Error creating image", status);
+    auto write_data = [&]() {
+        nb::gil_scoped_release release;
+        std::vector<uint8_t> contig_buf;
+        void* data_ptr = torchfits::internal::ensure_c_contiguous_ndarray(
+            tensor, nelements, contig_buf);
+        if (wt.raw) {
+            // The checksum cards go into reserved space, so stamping them
+            // after the data never moves the data unit.
+            if (checksum) ffhdef(fptr, 2, &status);
+            write_image_data_be(fptr, data_ptr, nelements, wt, &status);
+        } else {
+            fits_write_img(fptr, wt.datatype, 1, nelements, data_ptr, &status);
+        }
+    };
+    if (!wt.raw) {
+        // fits_write_img applies BSCALE/BZERO from the header it parses at the
+        // first data write: write the pixels before the caller's cards.
+        write_data();
+        if (status != 0) throw_image_status("Error writing image", status);
     }
-    return true;
+    // Header cards before the raw data: the header then never outgrows its
+    // blocks after the data is down (which made CFITSIO shift the whole data
+    // unit), and the raw writer ignores BSCALE/BZERO anyway.
+    (void)require_open_for_write();
+    if (header_obj.is_valid() && !header_obj.is_none()) {
+        write_image_header_mapping(fptr, header_obj);
+    }
+    if (cards_obj.is_valid() && !cards_obj.is_none()) {
+        write_header_card_list(fptr, cards_obj);
+    }
+    ensure_unsigned_offset_cards(fptr, wt, &status);
+    if (status != 0) throw_image_status("Error writing image header", status);
+    if (wt.raw) {
+        write_data();
+        if (status != 0) throw_image_status("Error writing image", status);
+    }
+    if (checksum) {
+        nb::gil_scoped_release release;
+        ffpcks(fptr, &status);
+        if (status != 0) throw_image_status("Failed to write FITS checksums", status);
+    }
 }
 
 std::vector<std::tuple<std::string, std::string, std::string>> FITSFile::get_header(int hdu_num) {
@@ -734,12 +862,59 @@ std::string FITSFile::get_hdu_type(int hdu_num) {
     return core::hdu_type_name(fptr_);
 }
 
+namespace {
+
+// An HDU payload's attribute (objects) or key (dicts), or an invalid handle.
+nb::object hdu_field(nb::handle hdu_obj, const char* name) {
+    if (nb::hasattr(hdu_obj, name)) return hdu_obj.attr(name);
+    if (nb::isinstance<nb::dict>(hdu_obj)) {
+        nb::dict d = nb::cast<nb::dict>(hdu_obj);
+        if (d.contains(name)) return d[name];
+    }
+    return nb::object();
+}
+
+}  // namespace
+
+void write_image_header_mapping(fitsfile* fptr, nb::handle header_obj) {
+    nb::dict header = nb::cast<nb::dict>(header_obj);
+    for (auto item : header) {
+        std::string key = nb::cast<std::string>(item.first);
+        key = detail::sanitize_fits_key(key);
+        std::string key_upper = key;
+        std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (key_upper == "END" || key_upper == "SIMPLE" || key_upper == "XTENSION" ||
+            key_upper == "BITPIX" || key_upper == "NAXIS" || key_upper == "EXTEND" ||
+            key_upper == "PCOUNT" || key_upper == "GCOUNT" || key_upper == "TFIELDS" ||
+            key_upper == "THEAP" || key_upper.rfind("NAXIS", 0) == 0) continue;
+        int key_status = 0;
+        update_header_value(fptr, key, item.second, nullptr, &key_status);
+        if (key_status != 0) {
+            throw std::runtime_error("Failed to write FITS header keyword: " + key);
+        }
+    }
+}
+
 bool FITSFile::write_hdus(nb::list hdus, bool /*overwrite*/) {
+    return write_hdu_list(hdus, false);
+}
+
+bool FITSFile::write_hdu_list(nb::list hdus, bool checksum) {
     auto lock = lock_io_holding_gil();
     auto keep_open = require_open_for_write();
     fitsfile* fptr = keep_open.get();
     validate_hdu_list_headers(hdus);
-    int hdu_count = 0;
+    // `_cards` (optional, either payload form): the HDU's full card list,
+    // HISTORY/COMMENT included, written after the `header` mapping in this
+    // same handle -- what write_hdu_header_cards did in a second open.
+    auto stamp_checksum = [&]() {
+        if (!checksum) return;
+        nb::gil_scoped_release release;
+        int status = 0;
+        ffpcks(fptr, &status);
+        if (status != 0) throw std::runtime_error("Failed to write FITS checksums");
+    };
     for (auto handle : hdus) {
         // Python code run for the previous HDU (to_tensor(), header values,
         // a finalizer) may have closed this handle on this very thread.
@@ -755,10 +930,15 @@ bool FITSFile::write_hdus(nb::list hdus, bool /*overwrite*/) {
                 schema_obj = hdu_obj.attr("_schema");
                 if (schema_obj.is_none()) schema_obj = nb::none();
             }
+            nb::object cards_obj = hdu_field(hdu_obj, "_cards");
             (void)require_open_for_write();
             // Converts the columns with the GIL, writes them without it.
             write_table_hdu(fptr, data_dict, header_dict, schema_obj, false, true);
-            hdu_count++;
+            if (cards_obj.is_valid() && !cards_obj.is_none()) {
+                (void)require_open_for_write();
+                write_header_card_list(fptr, cards_obj);
+            }
+            stamp_checksum();
             continue;
         }
         nb::object data_obj;
@@ -773,43 +953,27 @@ bool FITSFile::write_hdus(nb::list hdus, bool /*overwrite*/) {
             nb::dict d = nb::cast<nb::dict>(hdu_obj);
             if (d.contains("data")) { data_obj = d["data"]; has_data = true; }
         }
+        nb::object header_obj = hdu_field(hdu_obj, "header");
+        nb::object cards_obj = hdu_field(hdu_obj, "_cards");
         if (has_data) {
             nb::ndarray<> tensor = nb::cast<nb::ndarray<>>(data_obj);
-            write_image(tensor);  // re-checks the handle itself
-        } else {
-            (void)require_open_for_write();
-            int status = 0;
-            long naxes[1] = {0};
-            fits_create_img(fptr, BYTE_IMG, 0, naxes, &status);
-            if (status != 0) throw std::runtime_error("Failed to create empty image HDU");
+            // Re-checks the handle itself; writes the header cards, the data
+            // and the checksum.
+            write_image_hdu(tensor, header_obj, cards_obj, checksum);
+            continue;
         }
-        nb::object header_obj;
-        if (nb::hasattr(hdu_obj, "header"))
-            header_obj = hdu_obj.attr("header");
-        else if (nb::isinstance<nb::dict>(hdu_obj)) {
-            nb::dict d = nb::cast<nb::dict>(hdu_obj);
-            if (d.contains("header")) header_obj = d["header"];
+        (void)require_open_for_write();
+        int status = 0;
+        long naxes[1] = {0};
+        fits_create_img(fptr, BYTE_IMG, 0, naxes, &status);
+        if (status != 0) throw std::runtime_error("Failed to create empty image HDU");
+        if (header_obj.is_valid() && !header_obj.is_none()) {
+            write_image_header_mapping(fptr, header_obj);
         }
-        if (header_obj.is_valid()) {
-            nb::dict header = nb::cast<nb::dict>(header_obj);
-            for (auto item : header) {
-                std::string key = nb::cast<std::string>(item.first);
-                key = detail::sanitize_fits_key(key);
-                std::string key_upper = key;
-                std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-                if (key_upper == "END" || key_upper == "SIMPLE" || key_upper == "XTENSION" ||
-                    key_upper == "BITPIX" || key_upper == "NAXIS" || key_upper == "EXTEND" ||
-                    key_upper == "PCOUNT" || key_upper == "GCOUNT" || key_upper == "TFIELDS" ||
-                    key_upper == "THEAP" || key_upper.rfind("NAXIS", 0) == 0) continue;
-                int key_status = 0;
-                update_header_value(fptr, key, item.second, nullptr, &key_status);
-                if (key_status != 0) {
-                    throw std::runtime_error("Failed to write FITS header keyword: " + key);
-                }
-            }
+        if (cards_obj.is_valid() && !cards_obj.is_none()) {
+            write_header_card_list(fptr, cards_obj);
         }
-        hdu_count++;
+        stamp_checksum();
     }
     (void)require_open_for_write();
     return true;

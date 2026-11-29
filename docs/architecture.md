@@ -416,13 +416,15 @@ contention on hot image metadata.
 `fits_get_img_paramll`, `fits_get_img_dim`, `fits_get_img_size`,
 `fits_get_img_type`, `fits_get_img_equivtype`,
 `fits_read_img`, `fits_read_pixll`, `fits_read_subset`,
-`fits_create_img`, `fits_write_img`
+`fits_create_img`, `fits_write_img` (int8 only), `ffmbyt` + `ffpbyt`
+(uncompressed image data, big-endian in ~1 MiB chunks)
 
 ### Table I/O
 
 `fits_get_num_rows`, `fits_get_num_cols`, `fits_get_coltype`,
 `fits_read_col`, `fits_read_tblbytes`,
-`fits_create_tbl`, `fits_write_col`
+`fits_create_tbl`, `fits_write_col` (VLA, bit and converted columns),
+`fits_write_tblbytes` (fixed-width columns, row-packed in ~1 MiB chunks)
 
 ### Header I/O
 

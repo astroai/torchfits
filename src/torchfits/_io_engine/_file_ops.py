@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
-import tempfile
 from collections.abc import Iterator
 from typing import Optional, Union
 
@@ -29,7 +28,9 @@ def _invalidate_path_caches(path: str) -> None:
 
 
 @contextlib.contextmanager
-def _atomic_replace_target(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
+def _atomic_replace_target(
+    path: str, *, gzip_gz: bool = True, target: Optional[str] = None
+) -> Iterator[str]:
     """Yield a temp path that is ``os.replace``d over ``path`` on clean exit.
 
     Every whole-file writer here reaches CFITSIO's ``fits_create_file("!path")``,
@@ -58,7 +59,7 @@ def _atomic_replace_target(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
     yet, and invalidating early lets a concurrent reader cache the old contents
     under the path and keep serving them after the rename.
     """
-    target = os.path.realpath(path)
+    target = os.path.realpath(path) if target is None else target
     original_mode = stat.S_IMODE(os.stat(target).st_mode)
     temp_path = _sibling_temp_path(target)
     publish = temp_path
@@ -66,11 +67,35 @@ def _atomic_replace_target(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
         yield temp_path
         publish = _publishable_temp(temp_path, target) if gzip_gz else temp_path
         os.chmod(publish, original_mode)
-        os.replace(publish, target)
+        _publish_over(publish, target)
     finally:
         for leftover in {temp_path, publish}:
             if os.path.exists(leftover):
                 os.unlink(leftover)
+
+
+def _publish_over(publish: str, target: str) -> None:
+    """Atomically put ``publish`` in place of the existing ``target``.
+
+    On Linux the two names are swapped (``renameat2(RENAME_EXCHANGE)``) and
+    the old file, now under the temp name, is unlinked; elsewhere, or where
+    the filesystem refuses the swap, ``os.replace``. Readers see the old or
+    the new file under ``target``, never neither and never a partial one,
+    either way. The swap exists because ext4 (``auto_da_alloc``) and btrfs
+    start writeback of the new file on a rename *over* an existing one --
+    about 1 ms per MB, so an overwrite cost 2-3x a fresh write. That flush is
+    a filesystem heuristic, not a guarantee: torchfits does not ``fsync``
+    (neither does a fresh write, published with ``os.link``), so a write is
+    atomic for readers and failures, not durable against a power loss until
+    the OS flushes it. Call ``os.fsync`` on the file if you need that.
+    """
+    import torchfits._C as cpp
+
+    if cpp.exchange_paths(publish, target) == 0:
+        # ``publish`` now names the old file.
+        os.unlink(publish)
+        return
+    os.replace(publish, target)
 
 
 def _sibling_temp_path(target: str) -> str:
@@ -83,12 +108,14 @@ def _sibling_temp_path(target: str) -> str:
     """
     target_dir = os.path.dirname(target) or "."
     stem = os.path.basename(target).replace(".gz", "-gz")
-    fd, temp_path = tempfile.mkstemp(
-        prefix=f".{stem}.", suffix=".tmp.fits", dir=target_dir
-    )
-    os.close(fd)
-    os.unlink(temp_path)
-    return temp_path
+    # A 64-bit random name that nothing has created yet (CFITSIO refuses to
+    # create over an existing file). mkstemp created the file only for it to
+    # be unlinked again, an inode allocation per write that cost more than
+    # writing a small image, and it showed the name to the directory first.
+    while True:
+        temp_path = os.path.join(target_dir, f".{stem}.{os.urandom(8).hex()}.tmp.fits")
+        if not os.path.lexists(temp_path):
+            return temp_path
 
 
 def _publishable_temp(temp_path: str, target: str) -> str:
@@ -109,7 +136,7 @@ def _publishable_temp(temp_path: str, target: str) -> str:
 
 @contextlib.contextmanager
 def _atomic_create_target(
-    path: str, *, replace: bool, gzip_gz: bool = True
+    path: str, *, replace: bool, gzip_gz: bool = True, target: Optional[str] = None
 ) -> Iterator[str]:
     """Yield a temp path published at ``path`` on clean exit, for a new file.
 
@@ -120,7 +147,7 @@ def _atomic_create_target(
     clobbered and raises ``FileExistsError`` instead. ``replace=True``
     (overwrite requested) publishes with ``os.replace``.
     """
-    target = os.path.realpath(path)
+    target = os.path.realpath(path) if target is None else target
     temp_path = _sibling_temp_path(target)
     publish = temp_path
     try:
@@ -152,7 +179,7 @@ def _atomic_create_target(
 
 @contextlib.contextmanager
 def atomic_write_target(
-    path: str, overwrite: bool, *, gzip_gz: bool = True
+    path: str, overwrite: bool, *, gzip_gz: bool = True, target: Optional[str] = None
 ) -> Iterator[str]:
     """Yield a temp path to write to, published at ``path`` only on clean exit.
 
@@ -166,28 +193,33 @@ def atomic_write_target(
     '.gz' target -- for non-FITS writers (Parquet, CSV, Arrow IPC, PNG) that
     must not be wrapped in gzip.
 
+    ``target`` is ``os.path.realpath(path)`` when the caller already has it
+    (it also needs it for ``_invalidate_written_target``).
+
     Callers must invalidate the path caches *after* the block, not inside it;
     ``_atomic_replace_target`` documents why, and ``_table/write.py`` and
     ``write_api.write()`` both follow it.
     """
     if overwrite and os.path.exists(path):
-        with _atomic_replace_target(path, gzip_gz=gzip_gz) as temp_path:
+        with _atomic_replace_target(path, gzip_gz=gzip_gz, target=target) as temp_path:
             yield temp_path
         return
 
-    with _atomic_create_target(path, replace=overwrite, gzip_gz=gzip_gz) as temp_path:
+    with _atomic_create_target(
+        path, replace=overwrite, gzip_gz=gzip_gz, target=target
+    ) as temp_path:
         yield temp_path
 
 
-def _invalidate_written_target(path: str) -> None:
+def _invalidate_written_target(path: str, target: Optional[str] = None) -> None:
     """Invalidate the caches a just-renamed temp file has made stale.
 
     ``path`` and its realpath are the two spellings a reader can hold a cached
     handle under, and they differ whenever the target is a symlink, so both are
     invalidated. Must be called *after* ``_atomic_replace_target``'s block
-    exits; see there for why.
+    exits; see there for why. ``target``: ``os.path.realpath(path)``, if known.
     """
-    target = os.path.realpath(path)
+    target = os.path.realpath(path) if target is None else target
     _invalidate_path_caches(path)
     if target != path:
         _invalidate_path_caches(target)

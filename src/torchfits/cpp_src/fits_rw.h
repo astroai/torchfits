@@ -85,6 +85,14 @@ void validate_hdu_list_headers(nb::list hdus);
 // other type; CFITSIO failures land in *status.
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
                          const char* comment, int* status);
+// Write a header card list (objects with key/value[/comment] attributes, or
+// (key, value[, comment]) tuples) to the current HDU, as write_hdu_header_cards
+// does: HISTORY/COMMENT are appended, other keys updated, structural keys
+// skipped. Needs the GIL; throws on any failure.
+void write_header_card_list(fitsfile* fptr, nb::handle cards);
+// Write an image HDU's header mapping (structural keys skipped), as the
+// uncompressed HDU-list writer does. Needs the GIL; throws on failure.
+void write_image_header_mapping(fitsfile* fptr, nb::handle header_obj);
 // release_gil: run the table creation and data writes without the GIL (the
 // caller must hold it on entry and own fptr exclusively; a FITSFile caller
 // holds its lock, see FITSFile::lock_io_holding_gil).

@@ -31,11 +31,10 @@ from ._write_helpers import (
     _cpp_header_mapping,
     _normalize_cpp_table_data,
     _normalize_table_input,
-    _payload_replay_header,
     _prepare_quantized_table_data_for_write,
     _prepare_unsigned_table_data_for_write,
     _write_boundary_header,
-    _write_header_cards_if_supported,
+    _replay_cards,
 )
 
 from ._hdu_edit import delete_hdu
@@ -144,7 +143,8 @@ def write(
     # then never creates or deletes anything at ``path`` (the old error path
     # removed whatever was there, including a file another writer created
     # after the existence check), and overwrite=False never clobbers it.
-    with atomic_write_target(path, overwrite) as temp_path:
+    target = os.path.realpath(path)
+    with atomic_write_target(path, overwrite, target=target) as temp_path:
         try:
             _write_new_file(
                 temp_path,
@@ -165,7 +165,7 @@ def write(
             # write (atomic_write_target has already removed the temp file).
             raise RuntimeError(f"Failed to write FITS file '{path}': {e}") from e
     # After the rename, never before: see atomic_write_target.
-    _invalidate_written_target(path)
+    _invalidate_written_target(path, target)
 
 
 def _write_dict_table(
@@ -174,6 +174,7 @@ def _write_dict_table(
     header: Optional[Header | Dict[str, Any]],
     quantize: Any,
     overwrite: bool,
+    checksum: bool = False,
 ) -> None:
     """Write a dict table through the native CFITSIO table writer."""
     import torchfits._C as cpp
@@ -190,8 +191,9 @@ def _write_dict_table(
             "(numeric/bool/complex, strings, or VLA lists). Unsupported object/structure "
             "columns should be converted before writing."
         )
-    data = _normalize_cpp_table_data(data)
+    data = _normalize_cpp_table_data(data, fixed_strings=True)
     header_obj = _write_boundary_header(header)
+    # The full card list and the checksums go in through the creating handle.
     cpp.write_fits_table(
         path,
         data,
@@ -199,8 +201,9 @@ def _write_dict_table(
         overwrite,
         table_schema,
         "binary",
+        _replay_cards(header_obj),
+        checksum,
     )
-    _write_header_cards_if_supported(path, 1, header_obj)
 
 
 def _write_new_file(
@@ -237,24 +240,19 @@ def _write_new_file(
 
     if isinstance(data, HDUList):
         _write_hdus_uncompressed(
-            path, hdulist_hdus_for_write(data, header, quantize), overwrite
+            path,
+            hdulist_hdus_for_write(data, header, quantize),
+            overwrite,
+            checksum=checksum,
         )
-        if checksum:
-            _write_all_checksums(path)
         return
 
     if isinstance(data, dict) and "data" not in data:
-        _write_dict_table(path, data, header, quantize, overwrite)
-        if checksum:
-            _write_all_checksums(path)
+        _write_dict_table(path, data, header, quantize, overwrite, checksum)
         return
 
-    hdus_to_write = image_hdu_dicts_for_write(data, header, quantize)
-    cpp.write_fits_file(path, hdus_to_write, overwrite)
-    for idx, item in enumerate(hdus_to_write):
-        _write_header_cards_if_supported(
-            path, idx, _payload_replay_header(item), invalidate=False
-        )
-    if checksum:
-        _write_all_checksums(path)
-    _invalidate_path_caches(path)
+    # One native call writes every HDU's cards, pixels and checksums. ``path``
+    # is a fresh temp name nothing has read, so there is no cache to drop.
+    cpp.write_fits_file(
+        path, image_hdu_dicts_for_write(data, header, quantize), overwrite, checksum
+    )

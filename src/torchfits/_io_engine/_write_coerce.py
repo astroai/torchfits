@@ -104,7 +104,7 @@ def compressed_hdus_for_write(data: Any, header: HeaderArg, quantize: Any) -> Li
 def image_hdu_dicts_for_write(
     data: Any, header: HeaderArg, quantize: Any
 ) -> List[Dict[str, Any]]:
-    """Native HDU dicts for an uncompressed image write.
+    """Native HDU dicts for an uncompressed image write (``write_fits_file``).
 
     ``data`` is a tensor, an ndarray, an image dict ``{"data", "header"}``
     or an iterable of those (or of objects with a tensor ``.data``); dict
@@ -115,13 +115,13 @@ def image_hdu_dicts_for_write(
     hdus_to_write: List[Dict[str, Any]] = []
     if isinstance(data, Tensor):
         hdus_to_write.append(
-            _image_hdu_dict_for_fits_write(data, header, quantize=quantize)
+            _image_hdu_dict_for_fits_write(data, header, quantize=quantize, native=True)
         )
 
     elif isinstance(data, np.ndarray):
         hdus_to_write.append(
             _image_hdu_dict_for_fits_write(
-                _ndarray_to_tensor(data), header, quantize=quantize
+                _ndarray_to_tensor(data), header, quantize=quantize, native=True
             )
         )
 
@@ -139,7 +139,9 @@ def image_hdu_dicts_for_write(
             else data.get("header")
         )
         hdus_to_write.append(
-            _image_hdu_dict_for_fits_write(payload, base, quantize=quantize)
+            _image_hdu_dict_for_fits_write(
+                payload, base, quantize=quantize, native=True
+            )
         )
 
     elif hasattr(data, "__iter__") and not isinstance(data, (str, Tensor)):
@@ -160,7 +162,7 @@ def image_hdu_dicts_for_write(
                             else item.get("header")
                         )
                         hdus_to_write.append(
-                            _image_hdu_dict_for_fits_write(payload, base)
+                            _image_hdu_dict_for_fits_write(payload, base, native=True)
                         )
                     else:
                         raise TypeError("HDU dictionary 'data' must be a torch.Tensor")
@@ -171,6 +173,7 @@ def image_hdu_dicts_for_write(
                     _image_hdu_dict_for_fits_write(
                         item,
                         _merged_write_header(None, overlay) if overlay else None,
+                        native=True,
                     )
                 )
             elif hasattr(item, "data") and isinstance(item.data, Tensor):
@@ -179,7 +182,9 @@ def image_hdu_dicts_for_write(
                     if overlay
                     else getattr(item, "header", None)
                 )
-                hdus_to_write.append(_image_hdu_dict_for_fits_write(item.data, base))
+                hdus_to_write.append(
+                    _image_hdu_dict_for_fits_write(item.data, base, native=True)
+                )
             else:
                 raise TypeError(f"Unsupported HDU item type: {type(item).__name__}")
     else:

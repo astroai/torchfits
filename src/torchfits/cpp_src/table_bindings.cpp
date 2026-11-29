@@ -881,12 +881,15 @@ void bind_table(nb::module_& m) {
     m.def("evict_cached_reader", &torchfits::evict_cached_reader, nb::arg("path"));
 
     m.def("write_fits_table", [](const std::string& filename, nb::dict tensor_dict, nb::dict header, bool overwrite,
-                                 nb::object schema, const std::string& table_type) {
+                                 nb::object schema, const std::string& table_type, nb::object cards,
+                                 bool checksum) {
         // Converts the payload with the GIL, writes the file without it.
         InvalidateAround invalidate_around(filename);
-        write_fits_table(filename.c_str(), tensor_dict, header, overwrite, schema, table_type);
+        write_fits_table(filename.c_str(), tensor_dict, header, overwrite, schema, table_type,
+                         cards, checksum);
     }, nb::arg("filename"), nb::arg("tensor_dict"), nb::arg("header"), nb::arg("overwrite"),
-       nb::arg("schema") = nb::none(), nb::arg("table_type") = "binary");
+       nb::arg("schema") = nb::none(), nb::arg("table_type") = "binary",
+       nb::arg("cards") = nb::none(), nb::arg("checksum") = false);
 
     m.def("append_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict) {
         // The payload is converted with the GIL; the IO runs without it.

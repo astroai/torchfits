@@ -1,0 +1,345 @@
+"""Regression tests for the write fast paths (plan PF-9 / PF-12).
+
+Each fast path must produce exactly the bytes and semantics of the path it
+replaces; these tests pin that, plus the mechanism (so a refactor that
+silently drops back to the slow path is caught).
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import stat
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+import torchfits
+import torchfits._C as C
+from torchfits._io_engine import _file_ops
+
+linux_only = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="renameat2 is Linux-only"
+)
+
+
+@linux_only
+def test_overwrite_publishes_with_exchange_not_rename(tmp_path, monkeypatch):
+    """An overwrite swaps the names instead of renaming over the target.
+
+    rename() over an existing file makes ext4/btrfs start writeback of the
+    new file (2-3x the cost of the write itself); the swap does not.
+    """
+    path = tmp_path / "img.fits"
+    torchfits.write(str(path), torch.zeros(4, 4), overwrite=True)
+    os.chmod(path, 0o640)
+    inode_before = os.stat(path).st_ino
+
+    def no_replace(*args, **kwargs):
+        raise AssertionError("os.replace used for an overwrite")
+
+    monkeypatch.setattr(_file_ops.os, "replace", no_replace)
+    torchfits.write(str(path), torch.ones(4, 4), overwrite=True)
+    monkeypatch.undo()
+
+    assert os.stat(path).st_ino != inode_before
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+    assert torch.equal(torchfits.read(str(path)), torch.ones(4, 4))
+    assert sorted(os.listdir(tmp_path)) == ["img.fits"], "old file left behind"
+
+
+def test_overwrite_falls_back_to_replace_without_exchange(tmp_path, monkeypatch):
+    path = tmp_path / "img.fits"
+    torchfits.write(str(path), torch.zeros(3), overwrite=True)
+    monkeypatch.setattr(C, "exchange_paths", lambda a, b: errno.ENOSYS)
+    torchfits.write(str(path), torch.full((3,), 7.0), overwrite=True)
+    assert torch.equal(torchfits.read(str(path)), torch.full((3,), 7.0))
+    assert sorted(os.listdir(tmp_path)) == ["img.fits"]
+
+
+@linux_only
+def test_exchange_paths_swaps_and_reports_errno(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"A")
+    b.write_bytes(b"B")
+    assert C.exchange_paths(str(a), str(b)) == 0
+    assert (a.read_bytes(), b.read_bytes()) == (b"B", b"A")
+    assert C.exchange_paths(str(a), str(tmp_path / "missing")) == errno.ENOENT
+    assert np.array_equal(np.frombuffer(a.read_bytes(), np.uint8), [ord("B")])
+
+
+_DTYPES = [
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.uint16,
+    torch.int32,
+    torch.uint32,
+    torch.int64,
+    torch.uint64,
+    torch.float32,
+    torch.float64,
+]
+
+
+def _ramp(n: int, dtype: torch.dtype) -> torch.Tensor:
+    info = torch.iinfo(dtype) if not dtype.is_floating_point else None
+    if info is None:
+        return torch.linspace(-1e6, 1e6, n, dtype=torch.float64).to(dtype)
+    # Cover both extremes (offset conventions flip the sign bit there).
+    values = np.linspace(0.0, 1.0, n) * (float(info.max) - float(info.min))
+    out = torch.from_numpy((values + float(info.min)).astype(np.float64)).to(dtype)
+    out[0], out[-1] = info.min, info.max
+    return out
+
+
+@pytest.mark.parametrize("dtype", _DTYPES, ids=str)
+def test_raw_image_writer_round_trips_across_chunks(tmp_path, dtype):
+    """The big-endian writer feeds CFITSIO ~1 MiB chunks: cross several,
+    end mid-record, and keep every value (including the unsigned extremes)."""
+    n = 300_007  # 2.4 MB of float64: three chunks plus a partial record
+    data = _ramp(n, dtype)
+    path = tmp_path / "ramp.fits"
+    torchfits.write(str(path), data, overwrite=True)
+    back = torchfits.read(str(path))
+    assert back.dtype == dtype
+    assert torch.equal(back, data)
+    assert os.path.getsize(path) % 2880 == 0
+
+
+def test_native_writer_stores_unsigned_without_a_signed_copy(tmp_path):
+    """write_fits_file takes unsigned tensors itself (BZERO storage), so the
+    Python layer no longer builds an int32 and an int16 copy of a uint16
+    image; a payload without the cards gets them from the writer."""
+    path = tmp_path / "u16.fits"
+    data = torch.tensor([[0, 1, 32767, 32768, 65535]], dtype=torch.uint16)
+    C.write_fits_file(str(path), [{"data": data}], False)
+    assert torch.equal(torchfits.read(str(path)), data)
+    header = torchfits.read_header(str(path))
+    assert int(header["BZERO"]) == 32768 and float(header["BSCALE"]) == 1.0
+
+
+def test_header_cards_and_checksums_are_written_in_one_handle(tmp_path, monkeypatch):
+    """No second open per HDU for the card replay or the checksum stamp."""
+
+    def reopened(*args, **kwargs):
+        raise AssertionError("file reopened after the native write")
+
+    monkeypatch.setattr(C, "write_hdu_header_cards", reopened)
+    monkeypatch.setattr(C, "write_hdu_checksums", reopened)
+    header = torchfits.Header({"OBJECT": "M31"})
+    header.add_history("calibrated")
+    header.add_comment("one comment")
+    header["LONGSTR"] = "x" * 150
+    image = torch.arange(64.0).reshape(8, 8)
+    path = tmp_path / "img.fits"
+    torchfits.write(str(path), image, header=header, checksum=True)
+    hdul_path = tmp_path / "mef.fits"
+    torchfits.write(
+        str(hdul_path),
+        torchfits.HDUList(
+            [
+                torchfits.TensorHDU(image, header=header),
+                torchfits.TableHDU({"x": torch.arange(5)}, header=header),
+            ]
+        ),
+        checksum=True,
+    )
+    monkeypatch.undo()
+
+    cards = torchfits.read_header(str(path))
+    assert cards["OBJECT"] == "M31" and cards["LONGSTR"] == "x" * 150
+    assert "calibrated" in str(cards.get("HISTORY"))
+    keys = [str(card.key) for card in cards.cards]
+    # Value cards first, then the commentary, then the checksum pair.
+    assert keys.index("LONGSTR") < keys.index("HISTORY") < keys.index("CHECKSUM")
+    assert keys[-2:] == ["CHECKSUM", "DATASUM"]
+    assert torch.equal(torchfits.read(str(path)), image)
+    for p, nhdu in ((path, 1), (hdul_path, 2)):
+        for hdu in range(nhdu):
+            assert torchfits.verify_checksums(str(p), hdu=hdu)["ok"]
+    assert "calibrated" in str(torchfits.read_header(str(hdul_path), hdu=1))
+
+
+def test_large_header_does_not_move_written_data(tmp_path):
+    """Cards go in before the pixels: a header that needs several blocks is
+    laid out like one written up front, and the data reads back intact."""
+    header = {f"KEY{i:04d}": float(i) for i in range(200)}
+    image = torch.rand(256, 256)
+    path = tmp_path / "hdr.fits"
+    torchfits.write(str(path), image, header=header, checksum=True)
+    raw = path.read_bytes()
+    end = raw.index(b"END" + b" " * 77)
+    data_start = (end // 2880 + 1) * 2880
+    assert len(raw) == data_start + ((image.numel() * 4 + 2879) // 2880) * 2880
+    stored = np.frombuffer(raw[data_start : data_start + image.numel() * 4], ">f4")
+    assert np.array_equal(stored.reshape(256, 256), image.numpy())
+    assert torchfits.verify_checksums(str(path))["ok"]
+
+
+def test_temp_name_is_not_precreated(tmp_path, monkeypatch):
+    """The temp file is created once, by CFITSIO: no mkstemp create+unlink
+    (an inode allocation per write, more than a small image's write)."""
+    import tempfile
+
+    def no_mkstemp(*args, **kwargs):
+        raise AssertionError("mkstemp used for the write temp file")
+
+    monkeypatch.setattr(tempfile, "mkstemp", no_mkstemp)
+    path = tmp_path / "small.fits"
+    torchfits.write(str(path), torch.ones(2, 2))
+    torchfits.write(str(path), torch.zeros(2, 2), overwrite=True)
+    temp = _file_ops._sibling_temp_path(str(path))
+    assert os.path.dirname(temp) == str(tmp_path)
+    assert os.path.basename(temp).startswith(".small.fits.")
+    assert temp.endswith(".tmp.fits") and not os.path.lexists(temp)
+    assert sorted(os.listdir(tmp_path)) == ["small.fits"]
+
+
+def _mixed_table(n: int) -> dict:
+    rng = np.random.default_rng(7)
+    return {
+        "f8": rng.random(n),
+        "f4": rng.random(n).astype(np.float32),
+        "i2": rng.integers(-3000, 3000, n).astype(np.int16),
+        "i4": rng.integers(-(2**31), 2**31 - 1, n).astype(np.int32),
+        "i8": rng.integers(-(2**62), 2**62, n),
+        "u1": rng.integers(0, 255, n).astype(np.uint8),
+        "u2": rng.integers(0, 65535, n).astype(np.uint16),
+        "flag": rng.random(n) > 0.5,
+        "c8": (rng.random(n) + 1j * rng.random(n)).astype(np.complex64),
+        "vec": rng.random((n, 3)).astype(np.float32),
+        "name": np.array([f"obj{i % 977}" for i in range(n)], dtype="S8"),
+        "uname": np.array([f"u{i % 13}" for i in range(n)]),
+        "vla": [np.arange(i % 4, dtype=np.int32) for i in range(n)],
+    }
+
+
+@pytest.mark.parametrize("nrows", [0, 1, 70_001])
+def test_row_packed_table_round_trips(tmp_path, nrows):
+    """Fixed-width columns are written row-packed in ~1 MiB chunks (70k rows
+    of this table is several chunks); VLA columns still go per column."""
+    data = _mixed_table(nrows)
+    if nrows == 0:
+        data = {k: v for k, v in data.items() if k not in {"vla", "name", "uname"}}
+    path = tmp_path / "t.fits"
+    torchfits.table.write(str(path), data, overwrite=True)
+    back = torchfits.table.read_torch(str(path))
+    for name, value in data.items():
+        got = back[name]
+        if name in {"name", "uname"}:
+            assert _strings(got) == [str(v) for v in value.astype(str)], name
+        elif name == "vla":
+            assert all(np.array_equal(a.numpy(), b) for a, b in zip(got, value))
+        else:
+            assert np.array_equal(got.numpy(), value), name
+
+
+def _strings(cells: torch.Tensor) -> list[str]:
+    """read_torch string cells (blank-padded uint8 rows) as str."""
+    return [bytes(row).rstrip(b" ").decode("ascii") for row in cells.tolist()]
+
+
+def test_numpy_string_columns_skip_python_str(tmp_path, monkeypatch):
+    """numpy 'S'/'U' columns reach the native writer as fixed-width bytes,
+    not a Python str per cell."""
+    from torchfits._io_engine import _write_helpers
+
+    def no_tolist(self):
+        raise AssertionError("string column converted to a list of str")
+
+    monkeypatch.setattr(_write_helpers._FixedWidthStrings, "tolist", no_tolist)
+    names = np.array([b"alpha", b"be", b""], dtype="S5")
+    path = tmp_path / "s.fits"
+    torchfits.table.write(str(path), {"s": names, "u": names.astype(str)})
+    torchfits.write(str(path), {"s": names, "x": np.arange(3)}, overwrite=True)
+    torchfits.table.write(
+        str(path), {"s": names}, schema={"s": {"format": "6A"}}, overwrite=True
+    )
+    assert _strings(torchfits.table.read_torch(str(path))["s"]) == ["alpha", "be", ""]
+
+
+@pytest.mark.parametrize("schema", [None, {"x": {"unit": "m"}}])
+def test_table_cards_and_checksums_in_one_handle(tmp_path, monkeypatch, schema):
+    def reopened(*args, **kwargs):
+        raise AssertionError("file reopened after the native table write")
+
+    monkeypatch.setattr(C, "write_hdu_header_cards", reopened)
+    monkeypatch.setattr(C, "write_hdu_checksums", reopened)
+    header = torchfits.Header({"OBJECT": "M31"})
+    header.add_history("built")
+    path = tmp_path / "t.fits"
+    torchfits.table.write(
+        str(path),
+        {"x": np.arange(10.0), "s": np.array([b"a"] * 10)},
+        header=header,
+        schema=schema,
+        checksum=True,
+    )
+    monkeypatch.undo()
+    hdr = torchfits.read_header(str(path), hdu=1)
+    assert hdr["OBJECT"] == "M31" and "built" in str(hdr.get("HISTORY"))
+    for hdu in (0, 1):
+        assert torchfits.verify_checksums(str(path), hdu=hdu)["ok"]
+
+
+def test_stream_batches_and_appends_round_trip(tmp_path):
+    """Later stream batches and appends go row-packed when every column is
+    written in its stored type; scaled and partial writes keep per-column."""
+    first, second = _mixed_table(40_000), _mixed_table(30_000)
+    for batch in (first, second):
+        batch.pop("vla")
+        batch.pop("c8")  # read_torch below; complex is covered elsewhere
+    path = tmp_path / "s.fits"
+    with torchfits.table.writer(str(path)) as writer:
+        writer.write(first)
+        writer.write(second)
+    torchfits.table.append_rows(str(path), first)
+    back = torchfits.table.read_torch(str(path))
+    for name in first:
+        want = np.concatenate([first[name], second[name], first[name]])
+        got = back[name]
+        if name in {"name", "uname"}:
+            assert _strings(got) == [str(v) for v in want.astype(str)], name
+        else:
+            assert np.array_equal(got.numpy(), want), name
+
+    scaled = tmp_path / "scaled.fits"
+    torchfits.table.write(
+        str(scaled),
+        {"x": np.arange(4.0), "k": np.arange(4, dtype=np.int16)},
+        schema={"x": {"format": "J", "bscale": 0.5, "bzero": 3.0}},
+    )
+    torchfits.table.append_rows(
+        str(scaled), {"x": np.array([5.5, 7.0]), "k": np.array([9, 8], np.int16)}
+    )
+    back = torchfits.table.read_torch(str(scaled))
+    # table.write stores the payload as given; append_rows takes physical values.
+    assert back["x"].tolist() == [3.0, 3.5, 4.0, 4.5, 5.5, 7.0]
+    assert back["k"].tolist() == [0, 1, 2, 3, 9, 8]
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.uint32])
+def test_unsigned_column_storage_has_no_widened_temporary(dtype):
+    """PF-12: uint16/uint32 columns become signed storage by a sign-bit flip
+    into one output buffer (the old path built an int32/int64 copy first)."""
+    import tracemalloc
+
+    from torchfits._io_engine._write_helpers import (
+        _unsigned_table_storage_for_fits_write,
+    )
+
+    info = np.iinfo(dtype)
+    values = np.linspace(0, info.max, 1_000_000).astype(dtype)
+    values[-1] = info.max
+    tracemalloc.start()
+    try:
+        raw, _, tzero = _unsigned_table_storage_for_fits_write(values)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1.5 * values.nbytes
+    assert raw.dtype == np.dtype(f"i{values.itemsize}")
+    assert np.array_equal(raw.astype(np.int64) + int(tzero), values.astype(np.int64))

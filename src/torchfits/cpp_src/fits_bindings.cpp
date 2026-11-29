@@ -20,6 +20,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -47,6 +50,7 @@
 #include "fits_detail.h"
 #include "fits_file.h"
 #include "fits_rw.h"
+#include "table_pack.h"
 
 namespace nb = nanobind;
 
@@ -937,6 +941,68 @@ static std::string big_int_literal(nb::handle value, const std::string& key) {
     return text;
 }
 
+void write_header_card_list(fitsfile* fptr, nb::handle cards) {
+    int status = 0;
+    for (nb::handle card_h : cards) {
+        nb::object card = nb::borrow<nb::object>(card_h);
+        std::string key;
+        nb::object value = nb::none();
+        std::string comment;
+
+        if (nb::hasattr(card, "key")) {
+            key = nb::cast<std::string>(card.attr("key"));
+            value = nb::borrow<nb::object>(card.attr("value"));
+            if (nb::hasattr(card, "comment")) {
+                comment = nb::cast<std::string>(card.attr("comment"));
+            }
+        } else {
+            nb::tuple tup = nb::cast<nb::tuple>(card);
+            if (tup.size() < 2) {
+                throw std::runtime_error(
+                    "header card tuples must be (key, value[, comment])");
+            }
+            key = nb::cast<std::string>(tup[0]);
+            value = nb::borrow<nb::object>(tup[1]);
+            if (tup.size() >= 3) {
+                comment = nb::cast<std::string>(tup[2]);
+            }
+        }
+
+        key = d::sanitize_fits_key(key);
+        std::string key_upper = key;
+        std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (is_structural_header_key(key_upper)) {
+            continue;
+        }
+
+        int key_status = 0;
+        std::string sanitized_comment =
+            d::require_fits_ascii(comment, "header comment");
+        char* comment_ptr = sanitized_comment.empty() ? nullptr : sanitized_comment.data();
+
+        if (key_upper == "HISTORY") {
+            std::string text = commentary_text(value, comment, "HISTORY");
+            text = d::require_fits_ascii(text, "HISTORY text");
+            fits_write_history(fptr, text.c_str(), &key_status);
+        } else if (key_upper == "COMMENT") {
+            std::string text = commentary_text(value, comment, "COMMENT");
+            text = d::require_fits_ascii(text, "COMMENT text");
+            fits_write_comment(fptr, text.c_str(), &key_status);
+        } else {
+            update_header_value(fptr, key, value, comment_ptr, &key_status);
+        }
+        if (key_status != 0) {
+            status = key_status;
+            break;
+        }
+    }
+
+    if (status != 0) {
+        throw std::runtime_error("Failed to write FITS header cards");
+    }
+}
+
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
                          const char* comment, int* status) {
     switch (fits_header_value_type(value)) {
@@ -1041,6 +1107,11 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         nb::ndarray<> fixed;
         std::vector<nb::ndarray<>> vla_rows;
         std::vector<std::string> string_values;
+        // A fixed-width byte-string column (numpy 'S', passed by the Python
+        // writers as a (rows, itemsize) uint8 view): the cells, trailing NULs
+        // being padding, without a std::string per row.
+        nb::ndarray<> fixed_bytes;
+        size_t fixed_itemsize = 0;
         int datatype = 0;
         std::string tform;
         std::string tunit;
@@ -1217,6 +1288,74 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
 
         bool force_vla = has_schema_tform && schema_info.vla;
         bool force_string = has_schema_tform && schema_info.code == 'A';
+
+        nb::object fixed_bytes_obj;
+        nb::object as_list;  // keeps a converted payload alive for `obj`
+        if (nb::hasattr(obj, "_fits_fixed_bytes")) {
+            if (force_vla || (has_schema_tform && schema_info.code != 'A')) {
+                // A layout only the generic string path knows how to refuse
+                // or convert: hand it the list of str it always took.
+                as_list = obj.attr("tolist")();
+                obj = as_list;
+            } else {
+                fixed_bytes_obj = obj.attr("_fits_fixed_bytes");
+            }
+        }
+        if (fixed_bytes_obj.is_valid()) {
+            nb::ndarray<> raw = nb::cast<nb::ndarray<>>(fixed_bytes_obj);
+            const nb::dlpack::dtype rdt = raw.dtype();
+            if (raw.ndim() != 2 || rdt.code != (uint8_t)nb::dlpack::dtype_code::UInt ||
+                rdt.bits != 8 || !ndarray_is_c_contiguous(raw) ||
+                raw.device_type() != nb::device::cpu::value) {
+                throw std::runtime_error(
+                    "column '" + col.name + "': fixed-width strings must be a C-contiguous "
+                    "(rows, width) uint8 CPU array");
+            }
+            col.is_string = true;
+            col.fixed_bytes = raw;
+            col.fixed_itemsize = static_cast<size_t>(raw.shape(1));
+            const long rows = static_cast<long>(raw.shape(0));
+            if (num_rows < 0) {
+                num_rows = rows;
+            } else if (num_rows != rows) {
+                throw std::runtime_error("String column row count mismatch in write_table_hdu");
+            }
+            // Same check and message as the list path's require_fits_ascii.
+            const auto* cells = static_cast<const uint8_t*>(raw.data());
+            long max_len = 1;
+            for (long r = 0; r < rows; ++r) {
+                const uint8_t* cell = cells + static_cast<size_t>(r) * col.fixed_itemsize;
+                size_t len = col.fixed_itemsize;
+                while (len > 0 && cell[len - 1] == 0) --len;
+                for (size_t k = 0; k < len; ++k) {
+                    if (cell[k] < 32 || cell[k] > 126) {
+                        d::require_fits_ascii(
+                            std::string(reinterpret_cast<const char*>(cell), len),
+                            "table string value");
+                    }
+                }
+                max_len = std::max(max_len, static_cast<long>(len));
+            }
+            if (has_schema_tform) {
+                col.tform = schema_tform;
+                if (is_ascii) {
+                    const size_t a = schema_tform.find_first_of("Aa");
+                    if (a != std::string::npos) {
+                        const long w = std::strtol(schema_tform.c_str() + a + 1, nullptr, 10);
+                        if (w > 0) col.width = w;
+                    }
+                } else if (schema_info.repeat > 0) {
+                    col.width = schema_info.repeat;
+                }
+            } else if (is_ascii) {
+                col.tform = "A" + std::to_string(max_len);
+            } else {
+                col.tform = std::to_string(max_len) + "A";
+            }
+            if (col.width <= 0) col.width = max_len;
+            columns.push_back(std::move(col));
+            continue;
+        }
 
         bool treat_vla = false;
         bool treat_string = false;
@@ -1567,8 +1706,88 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         throw std::runtime_error("Failed to create table");
     }
 
+    // Fixed-width columns whose payload is the stored type go in row-packed
+    // chunks; the rest (VLA, bit, converted or sub-string columns) keep
+    // fits_write_col below.
+    std::vector<char> packed(static_cast<size_t>(num_cols), 0);
+    std::vector<std::vector<uint8_t>> pack_bufs;
+    if (!is_ascii && num_rows > 0) {
+        LONGLONG headstart = 0, datastart = 0, dataend = 0;
+        fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &status);  // parses the new header
+        std::vector<table_pack::PackedColumn> pack;
+        const tcolumn* tcols = status == 0 ? fptr->Fptr->tableptr : nullptr;
+        for (int i = 0; tcols != nullptr && i < num_cols; ++i) {
+            const auto& col = columns[i];
+            const tcolumn& tc = tcols[i];
+            table_pack::PackedColumn pc;
+            pc.offset = tc.tbcol;
+            pc.repeat = tc.trepeat;
+            if (col.is_vla) continue;
+            if (col.is_string) {
+                // 'wA' only: an 'rAw' column holds r/w sub-strings per row.
+                if (tc.tdatatype != TSTRING || tc.twidth != tc.trepeat ||
+                    col.width != tc.trepeat) continue;
+                if (col.fixed_itemsize > 0) {
+                    pc.src = static_cast<const uint8_t*>(col.fixed_bytes.data());
+                    pc.src_itemsize = col.fixed_itemsize;
+                } else {
+                    if (col.string_values.size() != static_cast<size_t>(num_rows)) continue;
+                    pc.strings = &col.string_values;
+                }
+            } else {
+                if (col.datatype == TBIT || tc.trepeat != col.repeat) continue;
+                const nb::dlpack::dtype dt = col.fixed.dtype();
+                const int esize = static_cast<int>(dt.bits / 8);
+                int unit = esize;
+                bool ok = false;
+                switch (tc.tdatatype) {
+                    case TLOGICAL: ok = col.datatype == TLOGICAL && esize == 1; pc.logical = true; break;
+                    case TBYTE: ok = col.datatype == TBYTE && esize == 1; break;
+                    case TSHORT: ok = col.datatype == TSHORT && esize == 2; break;
+                    case TLONG: ok = col.datatype == TINT && esize == 4; break;
+                    case TLONGLONG: ok = col.datatype == TLONGLONG && esize == 8; break;
+                    case TFLOAT: ok = col.datatype == TFLOAT && esize == 4; break;
+                    case TDOUBLE: ok = col.datatype == TDOUBLE && esize == 8; break;
+                    case TCOMPLEX: ok = col.datatype == TCOMPLEX && esize == 8; unit = 4; break;
+                    case TDBLCOMPLEX: ok = col.datatype == TDBLCOMPLEX && esize == 16; unit = 8; break;
+                    default: break;
+                }
+                if (!ok) continue;
+                const LONGLONG nelem = static_cast<LONGLONG>(num_rows) * col.repeat;
+                nb::ndarray<> view = col.fixed;
+                pack_bufs.emplace_back();
+                pc.src = static_cast<const uint8_t*>(
+                    ensure_c_contiguous_ndarray(view, static_cast<long>(nelem), pack_bufs.back()));
+                pc.elem_size = esize;
+                pc.swap_unit = unit;
+            }
+            pack.push_back(pc);
+            packed[static_cast<size_t>(i)] = 1;
+        }
+        table_pack::write_packed_rows(fptr, pack, 1, num_rows, fptr->Fptr->rowlength, &status);
+        if (status != 0) {
+            char err_msg[FLEN_STATUS];
+            fits_get_errstatus(status, err_msg);
+            throw std::runtime_error(std::string("Failed to write table rows: ") + err_msg);
+        }
+    }
+
     for (int i = 0; i < num_cols; ++i) {
-        const auto& col = columns[i];
+        auto& col = columns[i];
+        if (packed[static_cast<size_t>(i)]) continue;
+        if (col.fixed_itemsize > 0) {
+            // Sub-string ('rAw') and ASCII-table columns go through
+            // write_string_rows: give them the cells as strings.
+            const auto* cells = static_cast<const char*>(col.fixed_bytes.data());
+            const size_t nrows = static_cast<size_t>(col.fixed_bytes.shape(0));
+            col.string_values.reserve(nrows);
+            for (size_t r = 0; r < nrows; ++r) {
+                const char* cell = cells + r * col.fixed_itemsize;
+                size_t len = col.fixed_itemsize;
+                while (len > 0 && cell[len - 1] == 0) --len;
+                col.string_values.emplace_back(cell, len);
+            }
+        }
         if (col.is_vla) {
             for (long row = 0; row < num_rows; ++row) {
                 const auto& arr = col.vla_rows[static_cast<size_t>(row)];
@@ -1927,7 +2146,31 @@ void bind_fits(nb::module_& m) {
         return tensor_to_python(tensor);
     }, nb::arg("file"), nb::arg("hdu_num"), nb::arg("use_mmap") = true);
 
-    m.def("write_fits_file", [](const std::string& path, nb::list hdus, bool overwrite) {
+    // Atomically swap two existing directory entries (Linux renameat2
+    // RENAME_EXCHANGE). The atomic publish of an overwrite uses it instead of
+    // rename(): ext4 (auto_da_alloc) and btrfs start synchronous writeback of
+    // the new file when rename() replaces an existing one -- milliseconds per
+    // megabyte, and not a durability guarantee torchfits ever made. Returns 0
+    // on success, else the errno (ENOSYS where unsupported) so the caller can
+    // fall back to os.replace.
+    m.def("exchange_paths", [](const std::string& a, const std::string& b) -> int {
+#if defined(__linux__) && defined(SYS_renameat2)
+        nb::gil_scoped_release release;
+        constexpr unsigned int kRenameExchange = 1U << 1;  // RENAME_EXCHANGE
+        if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(),
+                      kRenameExchange) == 0) {
+            return 0;
+        }
+        return errno != 0 ? errno : EINVAL;
+#else
+        (void)a;
+        (void)b;
+        return ENOSYS;
+#endif
+    }, nb::arg("a"), nb::arg("b"));
+
+    m.def("write_fits_file", [](const std::string& path, nb::list hdus, bool overwrite,
+                                bool checksum) {
         std::string final_path = path;
         if (overwrite) {
             final_path = "!" + path;
@@ -1942,10 +2185,10 @@ void bind_fits(nb::module_& m) {
             nb::gil_scoped_release release;
             file.emplace(final_path.c_str(), 1);
         }
-        file->write_hdus(hdus, overwrite);
+        file->write_hdu_list(hdus, checksum);
         nb::gil_scoped_release release;
         file->close();
-    });
+    }, nb::arg("path"), nb::arg("hdus"), nb::arg("overwrite"), nb::arg("checksum") = false);
 
     m.def("write_fits_file_compressed_images",
           [](const std::string& path, nb::list hdus, bool overwrite, const std::string& algorithm) {
@@ -2092,64 +2335,7 @@ void bind_fits(nb::module_& m) {
         };
         move_to_hdu(fptr, hdu_num);
 
-        for (nb::handle card_h : cards) {
-            nb::object card = nb::borrow<nb::object>(card_h);
-            std::string key;
-            nb::object value = nb::none();
-            std::string comment;
-
-            if (nb::hasattr(card, "key")) {
-                key = nb::cast<std::string>(card.attr("key"));
-                value = nb::borrow<nb::object>(card.attr("value"));
-                if (nb::hasattr(card, "comment")) {
-                    comment = nb::cast<std::string>(card.attr("comment"));
-                }
-            } else {
-                nb::tuple tup = nb::cast<nb::tuple>(card);
-                if (tup.size() < 2) {
-                    throw std::runtime_error(
-                        "header card tuples must be (key, value[, comment])");
-                }
-                key = nb::cast<std::string>(tup[0]);
-                value = nb::borrow<nb::object>(tup[1]);
-                if (tup.size() >= 3) {
-                    comment = nb::cast<std::string>(tup[2]);
-                }
-            }
-
-            key = d::sanitize_fits_key(key);
-            std::string key_upper = key;
-            std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            if (is_structural_header_key(key_upper)) {
-                continue;
-            }
-
-            int key_status = 0;
-            std::string sanitized_comment =
-                d::require_fits_ascii(comment, "header comment");
-            char* comment_ptr = sanitized_comment.empty() ? nullptr : sanitized_comment.data();
-
-            if (key_upper == "HISTORY") {
-                std::string text = commentary_text(value, comment, "HISTORY");
-                text = d::require_fits_ascii(text, "HISTORY text");
-                fits_write_history(fptr, text.c_str(), &key_status);
-            } else if (key_upper == "COMMENT") {
-                std::string text = commentary_text(value, comment, "COMMENT");
-                text = d::require_fits_ascii(text, "COMMENT text");
-                fits_write_comment(fptr, text.c_str(), &key_status);
-            } else {
-                update_header_value(fptr, key, value, comment_ptr, &key_status);
-            }
-            if (key_status != 0) {
-                status = key_status;
-                break;
-            }
-        }
-
-        if (status != 0) {
-            throw std::runtime_error("Failed to write FITS header cards");
-        }
+        write_header_card_list(fptr, cards);
         guard.close_checked("writing FITS header cards");
     }, nb::arg("path"), nb::arg("hdu_num"), nb::arg("cards"));
 

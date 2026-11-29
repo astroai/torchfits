@@ -1,0 +1,132 @@
+#pragma once
+
+// Row-packed binary-table writes, shared by the table creator
+// (write_table_hdu) and the row writers (stream batches, appends).
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <fitsio.h>
+
+#include "internal_utils.h"
+
+namespace torchfits {
+namespace table_pack {
+
+// ---------------------------------------------------------------------------
+// Row-packed binary-table writes
+// ---------------------------------------------------------------------------
+// fits_write_col writes one column at a time: every element is a separate
+// strided group (one ffpbyt per element for logicals), and each column pass
+// re-reads and rewrites every record of the table through CFITSIO's 40
+// 2880-byte buffers. A table of fixed-width columns is instead laid out row
+// by row in ~1 MiB chunks (big-endian, logicals as 'T'/'F', strings blank
+// padded -- the bytes fits_write_col would produce) and written with
+// fits_write_tblbytes, one write() per chunk.
+struct PackedColumn {
+    const uint8_t* src = nullptr;          // fixed: C-contiguous payload
+    const std::vector<std::string>* strings = nullptr;  // string column
+    size_t src_itemsize = 0;  // fixed-width byte strings in `src`
+    LONGLONG offset = 0;   // byte offset in the row
+    LONGLONG repeat = 0;   // elements (chars) per row
+    int elem_size = 0;     // payload bytes per element
+    int swap_unit = 0;     // bytes per swapped unit (complex: half an element)
+    bool logical = false;
+};
+
+inline void pack_column_rows(const PackedColumn& c, uint8_t* rows, LONGLONG rowlen,
+                             LONGLONG first_row, LONGLONG nrows) {
+    uint8_t* dst = rows + c.offset;
+    if (c.src_itemsize > 0) {
+        const size_t width = static_cast<size_t>(c.repeat);
+        const uint8_t* cell = c.src + static_cast<size_t>(first_row) * c.src_itemsize;
+        for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, cell += c.src_itemsize) {
+            size_t n = std::min(c.src_itemsize, width);
+            const void* nul = std::memchr(cell, 0, n);
+            if (nul != nullptr) n = static_cast<size_t>(static_cast<const uint8_t*>(nul) - cell);
+            std::memcpy(dst, cell, n);
+            std::memset(dst + n, ' ', width - n);
+        }
+        return;
+    }
+    if (c.strings != nullptr) {
+        const size_t width = static_cast<size_t>(c.repeat);
+        for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen) {
+            const std::string& v = (*c.strings)[static_cast<size_t>(first_row + r)];
+            // CFITSIO copies up to the first NUL, then blank-fills.
+            size_t n = std::min(v.size(), width);
+            const void* nul = std::memchr(v.data(), '\0', n);
+            if (nul != nullptr) n = static_cast<size_t>(static_cast<const char*>(nul) - v.data());
+            std::memcpy(dst, v.data(), n);
+            std::memset(dst + n, ' ', width - n);
+        }
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(c.repeat) * static_cast<size_t>(c.elem_size);
+    const uint8_t* src = c.src + static_cast<size_t>(first_row) * row_bytes;
+    if (c.logical) {
+        for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes) {
+            for (size_t k = 0; k < row_bytes; ++k) dst[k] = src[k] ? 'T' : 'F';
+        }
+        return;
+    }
+    const size_t units = row_bytes / static_cast<size_t>(c.swap_unit);
+    switch (c.swap_unit) {
+        case 1:
+            for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                std::memcpy(dst, src, row_bytes);
+            break;
+        case 2:
+            if (units == 1) {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += 2)
+                    torchfits::internal::store_unaligned<uint16_t>(
+                        dst, torchfits::internal::bswap_16(torchfits::internal::load_unaligned<uint16_t>(src)));
+            } else {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                    torchfits::internal::bswap16_copy(src, dst, units);
+            }
+            break;
+        case 4:
+            if (units == 1) {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += 4)
+                    torchfits::internal::store_unaligned<uint32_t>(
+                        dst, torchfits::internal::bswap_32(torchfits::internal::load_unaligned<uint32_t>(src)));
+            } else {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                    torchfits::internal::bswap32_copy(src, dst, units);
+            }
+            break;
+        default:
+            if (units == 1) {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += 8)
+                    torchfits::internal::store_unaligned<uint64_t>(
+                        dst, torchfits::internal::bswap_64(torchfits::internal::load_unaligned<uint64_t>(src)));
+            } else {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                    torchfits::internal::bswap64_copy(src, dst, units);
+            }
+            break;
+    }
+}
+
+// Write `cols` (all `nrows` rows of each, from table row `first_row`, 1-based)
+// into the binary table at the current HDU.
+// Bytes of columns not in `cols` are left zero for their own writer.
+inline void write_packed_rows(fitsfile* fptr, const std::vector<PackedColumn>& cols,
+                              LONGLONG first_row, LONGLONG nrows, LONGLONG rowlen,
+                              int* status) {
+    if (cols.empty() || nrows <= 0 || rowlen <= 0 || *status > 0) return;
+    constexpr LONGLONG kChunkBytes = 1LL << 20;
+    const LONGLONG chunk_rows = std::max<LONGLONG>(1, kChunkBytes / rowlen);
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min(chunk_rows, nrows) * rowlen), 0);
+    for (LONGLONG row0 = 0; row0 < nrows && *status <= 0; row0 += chunk_rows) {
+        const LONGLONG n = std::min(chunk_rows, nrows - row0);
+        for (const auto& c : cols) pack_column_rows(c, buf.data(), rowlen, row0, n);
+        fits_write_tblbytes(fptr, first_row + row0, 1, n * rowlen, buf.data(), status);
+    }
+}
+
+}  // namespace table_pack
+}  // namespace torchfits
