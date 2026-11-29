@@ -677,12 +677,14 @@ def verify_checksums(path: str, hdu: int | str = 0) -> dict[str, Any]:
     return _verify_checksums_impl(path, hdu=hdu)
 
 
-def _normalize_cpp_table_data(table_dict: dict[str, Any]) -> dict[str, Any]:
+def _normalize_cpp_table_data(
+    table_dict: dict[str, Any], *, fixed_strings: bool = False
+) -> dict[str, Any]:
     from ._io_engine._write_helpers import (
         _normalize_cpp_table_data as _impl,
     )
 
-    return _impl(table_dict)
+    return _impl(table_dict, fixed_strings=fixed_strings)
 
 
 __all__ = [

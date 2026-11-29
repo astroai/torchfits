@@ -1073,8 +1073,61 @@ def _normalize_list_sequence(items: list[Any]) -> Any:
     return np.asarray(items)
 
 
-def _normalize_ndarray_column(value: np.ndarray) -> Any:
-    """Normalize an ndarray column."""
+class _FixedWidthStrings:
+    """A 1-D ASCII numpy string column for the native table writer.
+
+    ``_fits_fixed_bytes`` is a ``(rows, itemsize)`` uint8 view of the cells
+    (trailing NULs are padding, as in numpy), so ``write_table_hdu`` packs
+    the rows without a Python ``str`` -- and a ``std::string`` -- per cell.
+    ``tolist()`` is the list of ``str`` the generic string path takes.
+    """
+
+    __slots__ = ("_array", "_fits_fixed_bytes")
+
+    def __init__(self, array: np.ndarray):
+        import numpy as np
+
+        self._array = array
+        self._fits_fixed_bytes = array.view(np.uint8).reshape(
+            array.shape[0], array.dtype.itemsize
+        )
+
+    def __len__(self) -> int:
+        return int(self._array.shape[0])
+
+    def tolist(self) -> list[str]:
+        return self._array.astype(str).tolist()
+
+    def str_lengths(self) -> np.ndarray:
+        import numpy as np
+
+        return np.char.str_len(self._array)
+
+
+def _fixed_width_strings(value: np.ndarray) -> Optional[_FixedWidthStrings]:
+    """``value`` as fixed-width ASCII bytes, or None for the generic path
+    (non-ASCII text keeps raising the error it always raised)."""
+    import numpy as np
+
+    if value.ndim != 1 or value.dtype.itemsize == 0:
+        return None
+    if value.dtype.kind == "U":
+        try:
+            value = value.astype(f"S{value.dtype.itemsize // 4}")
+        except UnicodeEncodeError:
+            return None
+    value = np.ascontiguousarray(value)
+    if value.size and int(value.view(np.uint8).max()) >= 128:
+        return None
+    return _FixedWidthStrings(value)
+
+
+def _normalize_ndarray_column(value: np.ndarray, *, fixed_strings: bool = False) -> Any:
+    """Normalize an ndarray column.
+
+    ``fixed_strings``: return ASCII ``S``/``U`` columns as
+    :class:`_FixedWidthStrings` (only ``write_table_hdu`` takes them).
+    """
     import numpy as np
 
     if value.dtype == np.object_:
@@ -1084,7 +1137,8 @@ def _normalize_ndarray_column(value: np.ndarray) -> Any:
             return [_decode_col_string(x) for x in value]
         return [_normalize_vla_item(item) for item in value]
     if value.dtype.kind in {"U", "S"}:
-        return value.astype(str).tolist()
+        fixed = _fixed_width_strings(value) if fixed_strings else None
+        return fixed if fixed is not None else value.astype(str).tolist()
     if not value.flags.writeable:
         return np.ascontiguousarray(value).copy()
     return np.ascontiguousarray(value)
@@ -1281,7 +1335,8 @@ def _warn_clipped_string_columns(
     if not schema:
         return
     for name, value in data.items():
-        if not isinstance(value, list) or not value:
+        fixed = isinstance(value, _FixedWidthStrings)
+        if not (fixed or isinstance(value, list)) or not len(value):
             continue
         meta = schema.get(name) or {}
         tform = meta.get("format") or meta.get("tform")
@@ -1291,9 +1346,12 @@ def _warn_clipped_string_columns(
         if info.vla or info.code != "A":
             continue
         width = info.repeat
-        clipped = sum(
-            1 for text in value if isinstance(text, str) and len(text) > width
-        )
+        if fixed:
+            clipped = int((value.str_lengths() > width).sum())
+        else:
+            clipped = sum(
+                1 for text in value if isinstance(text, str) and len(text) > width
+            )
         if clipped:
             warnings.warn(
                 f"Column '{name}' has width {width}: "
@@ -1397,8 +1455,15 @@ def _table_schema_scale_header_cards(
     return out
 
 
-def _normalize_cpp_table_data(table_dict: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize table data for the C++ writer (strings/VLA/object arrays)."""
+def _normalize_cpp_table_data(
+    table_dict: Dict[str, Any], *, fixed_strings: bool = False
+) -> Dict[str, Any]:
+    """Normalize table data for the C++ writer (strings/VLA/object arrays).
+
+    ``fixed_strings=True`` is for payloads bound for ``write_table_hdu``
+    (``write_fits_table``, ``write_fits_file*``), which take numpy string
+    columns as fixed-width bytes; the row mutations take lists of ``str``.
+    """
     import numpy as np
 
     out: Dict[str, Any] = {}
@@ -1413,7 +1478,7 @@ def _normalize_cpp_table_data(table_dict: Dict[str, Any]) -> Dict[str, Any]:
             arr = np.asarray(value)
             if not arr.flags.writeable or not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr.copy())
-            out[name] = _normalize_ndarray_column(arr)
+            out[name] = _normalize_ndarray_column(arr, fixed_strings=fixed_strings)
         else:
             out[name] = value
     return out
@@ -1431,7 +1496,7 @@ class _TableHDUWriteProxy:
         prepared, schema, _ = _prepare_quantized_table_data_for_write(
             prepared, quantize, schema
         )
-        self._raw_data = _normalize_cpp_table_data(prepared)
+        self._raw_data = _normalize_cpp_table_data(prepared, fixed_strings=True)
         self._schema = schema
         full = _merge_fits_write_header(
             _write_boundary_header(header),

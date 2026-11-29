@@ -196,3 +196,90 @@ def test_temp_name_is_not_precreated(tmp_path, monkeypatch):
     assert os.path.basename(temp).startswith(".small.fits.")
     assert temp.endswith(".tmp.fits") and not os.path.lexists(temp)
     assert sorted(os.listdir(tmp_path)) == ["small.fits"]
+
+
+def _mixed_table(n: int) -> dict:
+    rng = np.random.default_rng(7)
+    return {
+        "f8": rng.random(n),
+        "f4": rng.random(n).astype(np.float32),
+        "i2": rng.integers(-3000, 3000, n).astype(np.int16),
+        "i4": rng.integers(-(2**31), 2**31 - 1, n).astype(np.int32),
+        "i8": rng.integers(-(2**62), 2**62, n),
+        "u1": rng.integers(0, 255, n).astype(np.uint8),
+        "u2": rng.integers(0, 65535, n).astype(np.uint16),
+        "flag": rng.random(n) > 0.5,
+        "c8": (rng.random(n) + 1j * rng.random(n)).astype(np.complex64),
+        "vec": rng.random((n, 3)).astype(np.float32),
+        "name": np.array([f"obj{i % 977}" for i in range(n)], dtype="S8"),
+        "uname": np.array([f"u{i % 13}" for i in range(n)]),
+        "vla": [np.arange(i % 4, dtype=np.int32) for i in range(n)],
+    }
+
+
+@pytest.mark.parametrize("nrows", [0, 1, 70_001])
+def test_row_packed_table_round_trips(tmp_path, nrows):
+    """Fixed-width columns are written row-packed in ~1 MiB chunks (70k rows
+    of this table is several chunks); VLA columns still go per column."""
+    data = _mixed_table(nrows)
+    if nrows == 0:
+        data = {k: v for k, v in data.items() if k not in {"vla", "name", "uname"}}
+    path = tmp_path / "t.fits"
+    torchfits.table.write(str(path), data, overwrite=True)
+    back = torchfits.table.read_torch(str(path))
+    for name, value in data.items():
+        got = back[name]
+        if name in {"name", "uname"}:
+            assert _strings(got) == [str(v) for v in value.astype(str)], name
+        elif name == "vla":
+            assert all(np.array_equal(a.numpy(), b) for a, b in zip(got, value))
+        else:
+            assert np.array_equal(got.numpy(), value), name
+
+
+def _strings(cells: torch.Tensor) -> list[str]:
+    """read_torch string cells (blank-padded uint8 rows) as str."""
+    return [bytes(row).rstrip(b" ").decode("ascii") for row in cells.tolist()]
+
+
+def test_numpy_string_columns_skip_python_str(tmp_path, monkeypatch):
+    """numpy 'S'/'U' columns reach the native writer as fixed-width bytes,
+    not a Python str per cell."""
+    from torchfits._io_engine import _write_helpers
+
+    def no_tolist(self):
+        raise AssertionError("string column converted to a list of str")
+
+    monkeypatch.setattr(_write_helpers._FixedWidthStrings, "tolist", no_tolist)
+    names = np.array([b"alpha", b"be", b""], dtype="S5")
+    path = tmp_path / "s.fits"
+    torchfits.table.write(str(path), {"s": names, "u": names.astype(str)})
+    torchfits.write(str(path), {"s": names, "x": np.arange(3)}, overwrite=True)
+    torchfits.table.write(
+        str(path), {"s": names}, schema={"s": {"format": "6A"}}, overwrite=True
+    )
+    assert _strings(torchfits.table.read_torch(str(path))["s"]) == ["alpha", "be", ""]
+
+
+@pytest.mark.parametrize("schema", [None, {"x": {"unit": "m"}}])
+def test_table_cards_and_checksums_in_one_handle(tmp_path, monkeypatch, schema):
+    def reopened(*args, **kwargs):
+        raise AssertionError("file reopened after the native table write")
+
+    monkeypatch.setattr(C, "write_hdu_header_cards", reopened)
+    monkeypatch.setattr(C, "write_hdu_checksums", reopened)
+    header = torchfits.Header({"OBJECT": "M31"})
+    header.add_history("built")
+    path = tmp_path / "t.fits"
+    torchfits.table.write(
+        str(path),
+        {"x": np.arange(10.0), "s": np.array([b"a"] * 10)},
+        header=header,
+        schema=schema,
+        checksum=True,
+    )
+    monkeypatch.undo()
+    hdr = torchfits.read_header(str(path), hdu=1)
+    assert hdr["OBJECT"] == "M31" and "built" in str(hdr.get("HISTORY"))
+    for hdu in (0, 1):
+        assert torchfits.verify_checksums(str(path), hdu=hdu)["ok"]

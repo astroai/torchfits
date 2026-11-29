@@ -118,7 +118,7 @@ def write(
         from .._io_engine.write_api import atomic_write_target
 
         _invalidate_path_caches(path)
-        data = _normalize_cpp_table_data(data)
+        data = _normalize_cpp_table_data(data, fixed_strings=True)
         from .._io_engine._write_helpers import _warn_clipped_string_columns
 
         _warn_clipped_string_columns(data, schema)
@@ -127,6 +127,8 @@ def write(
         # reaches fits_create_file("!path"), which unlinks the target before the
         # payload is validated. A rejected overwrite therefore destroyed the
         # caller's file (R2-013). Same wrapper, same protection.
+        from .._io_engine._write_helpers import _replay_cards
+
         with atomic_write_target(path, overwrite) as write_path:
             cpp.write_fits_table(
                 write_path,
@@ -137,13 +139,10 @@ def write(
                 False,
                 schema if schema else None,
                 table_kind,
+                # Card replay and checksums in the creating handle.
+                _replay_cards(hdr),
+                checksum,
             )
-            if hdr:
-                _write_header_cards_if_supported(write_path, 1, hdr)
-            if checksum:
-                from .._io_engine.write_api import _write_all_checksums
-
-                _write_all_checksums(write_path)
         _invalidate_path_caches(path)
         return
 

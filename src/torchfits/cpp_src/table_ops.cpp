@@ -223,7 +223,8 @@ long null_fill_elements(fitsfile* fptr, int colnum, int typecode, long repeat,
 
 
 
-void write_fits_table(const char* filename, nb::dict tensor_dict, nb::dict header, bool overwrite, nb::object schema_obj, const std::string& table_type) {
+void write_fits_table(const char* filename, nb::dict tensor_dict, nb::dict header, bool overwrite, nb::object schema_obj, const std::string& table_type,
+                      nb::object cards, bool checksum) {
     // The payload is converted with the GIL held; creating the file, writing
     // the table data and closing (flushing) it run without it.
     torchfits::check_fits_filename_security(filename ? filename : "");
@@ -264,6 +265,19 @@ void write_fits_table(const char* filename, nb::dict tensor_dict, nb::dict heade
                 "' (expected 'binary' or 'ascii')");
         }
         torchfits::write_table_hdu(fptr, tensor_dict, header, schema_obj, is_ascii, true);
+        if (!cards.is_none()) {
+            torchfits::write_header_card_list(fptr, cards);
+        }
+        if (checksum) {
+            nb::gil_scoped_release release;
+            // Every HDU, as write(checksum=True) stamps them: the table, then
+            // the empty primary fits_create_tbl made.
+            fits_write_chksum(fptr, &status);
+            int hdutype = 0;
+            if (status == 0) fits_movabs_hdu(fptr, 1, &hdutype, &status);
+            if (status == 0) fits_write_chksum(fptr, &status);
+            if (status != 0) throw std::runtime_error("Failed to write FITS checksums");
+        }
     } catch (...) {
         int close_status = 0;
         fits_close_file(fptr, &close_status);

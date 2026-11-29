@@ -34,7 +34,7 @@ from ._write_helpers import (
     _prepare_quantized_table_data_for_write,
     _prepare_unsigned_table_data_for_write,
     _write_boundary_header,
-    _write_header_cards_if_supported,
+    _replay_cards,
 )
 
 from ._hdu_edit import delete_hdu
@@ -174,6 +174,7 @@ def _write_dict_table(
     header: Optional[Header | Dict[str, Any]],
     quantize: Any,
     overwrite: bool,
+    checksum: bool = False,
 ) -> None:
     """Write a dict table through the native CFITSIO table writer."""
     import torchfits._C as cpp
@@ -190,8 +191,9 @@ def _write_dict_table(
             "(numeric/bool/complex, strings, or VLA lists). Unsupported object/structure "
             "columns should be converted before writing."
         )
-    data = _normalize_cpp_table_data(data)
+    data = _normalize_cpp_table_data(data, fixed_strings=True)
     header_obj = _write_boundary_header(header)
+    # The full card list and the checksums go in through the creating handle.
     cpp.write_fits_table(
         path,
         data,
@@ -199,8 +201,9 @@ def _write_dict_table(
         overwrite,
         table_schema,
         "binary",
+        _replay_cards(header_obj),
+        checksum,
     )
-    _write_header_cards_if_supported(path, 1, header_obj)
 
 
 def _write_new_file(
@@ -245,9 +248,7 @@ def _write_new_file(
         return
 
     if isinstance(data, dict) and "data" not in data:
-        _write_dict_table(path, data, header, quantize, overwrite)
-        if checksum:
-            _write_all_checksums(path)
+        _write_dict_table(path, data, header, quantize, overwrite, checksum)
         return
 
     # One native call writes every HDU's cards, pixels and checksums. ``path``

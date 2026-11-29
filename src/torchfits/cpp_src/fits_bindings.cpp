@@ -1098,6 +1098,117 @@ void validate_hdu_list_headers(nb::list hdus) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Row-packed binary-table writes
+// ---------------------------------------------------------------------------
+// fits_write_col writes one column at a time: every element is a separate
+// strided group (one ffpbyt per element for logicals), and each column pass
+// re-reads and rewrites every record of the table through CFITSIO's 40
+// 2880-byte buffers. A table of fixed-width columns is instead laid out row
+// by row in ~1 MiB chunks (big-endian, logicals as 'T'/'F', strings blank
+// padded -- the bytes fits_write_col would produce) and written with
+// fits_write_tblbytes, one write() per chunk.
+struct PackedColumn {
+    const uint8_t* src = nullptr;          // fixed: C-contiguous payload
+    const std::vector<std::string>* strings = nullptr;  // string column
+    size_t src_itemsize = 0;  // fixed-width byte strings in `src`
+    LONGLONG offset = 0;   // byte offset in the row
+    LONGLONG repeat = 0;   // elements (chars) per row
+    int elem_size = 0;     // payload bytes per element
+    int swap_unit = 0;     // bytes per swapped unit (complex: half an element)
+    bool logical = false;
+};
+
+static void pack_column_rows(const PackedColumn& c, uint8_t* rows, LONGLONG rowlen,
+                             LONGLONG first_row, LONGLONG nrows) {
+    uint8_t* dst = rows + c.offset;
+    if (c.src_itemsize > 0) {
+        const size_t width = static_cast<size_t>(c.repeat);
+        const uint8_t* cell = c.src + static_cast<size_t>(first_row) * c.src_itemsize;
+        for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, cell += c.src_itemsize) {
+            size_t n = std::min(c.src_itemsize, width);
+            const void* nul = std::memchr(cell, 0, n);
+            if (nul != nullptr) n = static_cast<size_t>(static_cast<const uint8_t*>(nul) - cell);
+            std::memcpy(dst, cell, n);
+            std::memset(dst + n, ' ', width - n);
+        }
+        return;
+    }
+    if (c.strings != nullptr) {
+        const size_t width = static_cast<size_t>(c.repeat);
+        for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen) {
+            const std::string& v = (*c.strings)[static_cast<size_t>(first_row + r)];
+            // CFITSIO copies up to the first NUL, then blank-fills.
+            size_t n = std::min(v.size(), width);
+            const void* nul = std::memchr(v.data(), '\0', n);
+            if (nul != nullptr) n = static_cast<size_t>(static_cast<const char*>(nul) - v.data());
+            std::memcpy(dst, v.data(), n);
+            std::memset(dst + n, ' ', width - n);
+        }
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(c.repeat) * static_cast<size_t>(c.elem_size);
+    const uint8_t* src = c.src + static_cast<size_t>(first_row) * row_bytes;
+    if (c.logical) {
+        for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes) {
+            for (size_t k = 0; k < row_bytes; ++k) dst[k] = src[k] ? 'T' : 'F';
+        }
+        return;
+    }
+    const size_t units = row_bytes / static_cast<size_t>(c.swap_unit);
+    switch (c.swap_unit) {
+        case 1:
+            for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                std::memcpy(dst, src, row_bytes);
+            break;
+        case 2:
+            if (units == 1) {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += 2)
+                    internal::store_unaligned<uint16_t>(
+                        dst, internal::bswap_16(internal::load_unaligned<uint16_t>(src)));
+            } else {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                    internal::bswap16_copy(src, dst, units);
+            }
+            break;
+        case 4:
+            if (units == 1) {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += 4)
+                    internal::store_unaligned<uint32_t>(
+                        dst, internal::bswap_32(internal::load_unaligned<uint32_t>(src)));
+            } else {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                    internal::bswap32_copy(src, dst, units);
+            }
+            break;
+        default:
+            if (units == 1) {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += 8)
+                    internal::store_unaligned<uint64_t>(
+                        dst, internal::bswap_64(internal::load_unaligned<uint64_t>(src)));
+            } else {
+                for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes)
+                    internal::bswap64_copy(src, dst, units);
+            }
+            break;
+    }
+}
+
+// Write `cols` (all rows of each) into the binary table at the current HDU.
+// Bytes of columns not in `cols` are left zero for their own writer.
+static void write_packed_rows(fitsfile* fptr, const std::vector<PackedColumn>& cols,
+                              LONGLONG nrows, LONGLONG rowlen, int* status) {
+    if (cols.empty() || nrows <= 0 || rowlen <= 0 || *status > 0) return;
+    constexpr LONGLONG kChunkBytes = 1LL << 20;
+    const LONGLONG chunk_rows = std::max<LONGLONG>(1, kChunkBytes / rowlen);
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min(chunk_rows, nrows) * rowlen), 0);
+    for (LONGLONG row0 = 0; row0 < nrows && *status <= 0; row0 += chunk_rows) {
+        const LONGLONG n = std::min(chunk_rows, nrows - row0);
+        for (const auto& c : cols) pack_column_rows(c, buf.data(), rowlen, row0, n);
+        fits_write_tblbytes(fptr, row0 + 1, 1, n * rowlen, buf.data(), status);
+    }
+}
+
 void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::object schema_obj, bool is_ascii, bool release_gil) {
     struct ColumnWriteInfo {
         std::string name;
@@ -1106,6 +1217,11 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         nb::ndarray<> fixed;
         std::vector<nb::ndarray<>> vla_rows;
         std::vector<std::string> string_values;
+        // A fixed-width byte-string column (numpy 'S', passed by the Python
+        // writers as a (rows, itemsize) uint8 view): the cells, trailing NULs
+        // being padding, without a std::string per row.
+        nb::ndarray<> fixed_bytes;
+        size_t fixed_itemsize = 0;
         int datatype = 0;
         std::string tform;
         std::string tunit;
@@ -1282,6 +1398,74 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
 
         bool force_vla = has_schema_tform && schema_info.vla;
         bool force_string = has_schema_tform && schema_info.code == 'A';
+
+        nb::object fixed_bytes_obj;
+        nb::object as_list;  // keeps a converted payload alive for `obj`
+        if (nb::hasattr(obj, "_fits_fixed_bytes")) {
+            if (force_vla || (has_schema_tform && schema_info.code != 'A')) {
+                // A layout only the generic string path knows how to refuse
+                // or convert: hand it the list of str it always took.
+                as_list = obj.attr("tolist")();
+                obj = as_list;
+            } else {
+                fixed_bytes_obj = obj.attr("_fits_fixed_bytes");
+            }
+        }
+        if (fixed_bytes_obj.is_valid()) {
+            nb::ndarray<> raw = nb::cast<nb::ndarray<>>(fixed_bytes_obj);
+            const nb::dlpack::dtype rdt = raw.dtype();
+            if (raw.ndim() != 2 || rdt.code != (uint8_t)nb::dlpack::dtype_code::UInt ||
+                rdt.bits != 8 || !ndarray_is_c_contiguous(raw) ||
+                raw.device_type() != nb::device::cpu::value) {
+                throw std::runtime_error(
+                    "column '" + col.name + "': fixed-width strings must be a C-contiguous "
+                    "(rows, width) uint8 CPU array");
+            }
+            col.is_string = true;
+            col.fixed_bytes = raw;
+            col.fixed_itemsize = static_cast<size_t>(raw.shape(1));
+            const long rows = static_cast<long>(raw.shape(0));
+            if (num_rows < 0) {
+                num_rows = rows;
+            } else if (num_rows != rows) {
+                throw std::runtime_error("String column row count mismatch in write_table_hdu");
+            }
+            // Same check and message as the list path's require_fits_ascii.
+            const auto* cells = static_cast<const uint8_t*>(raw.data());
+            long max_len = 1;
+            for (long r = 0; r < rows; ++r) {
+                const uint8_t* cell = cells + static_cast<size_t>(r) * col.fixed_itemsize;
+                size_t len = col.fixed_itemsize;
+                while (len > 0 && cell[len - 1] == 0) --len;
+                for (size_t k = 0; k < len; ++k) {
+                    if (cell[k] < 32 || cell[k] > 126) {
+                        d::require_fits_ascii(
+                            std::string(reinterpret_cast<const char*>(cell), len),
+                            "table string value");
+                    }
+                }
+                max_len = std::max(max_len, static_cast<long>(len));
+            }
+            if (has_schema_tform) {
+                col.tform = schema_tform;
+                if (is_ascii) {
+                    const size_t a = schema_tform.find_first_of("Aa");
+                    if (a != std::string::npos) {
+                        const long w = std::strtol(schema_tform.c_str() + a + 1, nullptr, 10);
+                        if (w > 0) col.width = w;
+                    }
+                } else if (schema_info.repeat > 0) {
+                    col.width = schema_info.repeat;
+                }
+            } else if (is_ascii) {
+                col.tform = "A" + std::to_string(max_len);
+            } else {
+                col.tform = std::to_string(max_len) + "A";
+            }
+            if (col.width <= 0) col.width = max_len;
+            columns.push_back(std::move(col));
+            continue;
+        }
 
         bool treat_vla = false;
         bool treat_string = false;
@@ -1632,8 +1816,88 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         throw std::runtime_error("Failed to create table");
     }
 
+    // Fixed-width columns whose payload is the stored type go in row-packed
+    // chunks; the rest (VLA, bit, converted or sub-string columns) keep
+    // fits_write_col below.
+    std::vector<char> packed(static_cast<size_t>(num_cols), 0);
+    std::vector<std::vector<uint8_t>> pack_bufs;
+    if (!is_ascii && num_rows > 0) {
+        LONGLONG headstart = 0, datastart = 0, dataend = 0;
+        fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &status);  // parses the new header
+        std::vector<PackedColumn> pack;
+        const tcolumn* tcols = status == 0 ? fptr->Fptr->tableptr : nullptr;
+        for (int i = 0; tcols != nullptr && i < num_cols; ++i) {
+            const auto& col = columns[i];
+            const tcolumn& tc = tcols[i];
+            PackedColumn pc;
+            pc.offset = tc.tbcol;
+            pc.repeat = tc.trepeat;
+            if (col.is_vla) continue;
+            if (col.is_string) {
+                // 'wA' only: an 'rAw' column holds r/w sub-strings per row.
+                if (tc.tdatatype != TSTRING || tc.twidth != tc.trepeat ||
+                    col.width != tc.trepeat) continue;
+                if (col.fixed_itemsize > 0) {
+                    pc.src = static_cast<const uint8_t*>(col.fixed_bytes.data());
+                    pc.src_itemsize = col.fixed_itemsize;
+                } else {
+                    if (col.string_values.size() != static_cast<size_t>(num_rows)) continue;
+                    pc.strings = &col.string_values;
+                }
+            } else {
+                if (col.datatype == TBIT || tc.trepeat != col.repeat) continue;
+                const nb::dlpack::dtype dt = col.fixed.dtype();
+                const int esize = static_cast<int>(dt.bits / 8);
+                int unit = esize;
+                bool ok = false;
+                switch (tc.tdatatype) {
+                    case TLOGICAL: ok = col.datatype == TLOGICAL && esize == 1; pc.logical = true; break;
+                    case TBYTE: ok = col.datatype == TBYTE && esize == 1; break;
+                    case TSHORT: ok = col.datatype == TSHORT && esize == 2; break;
+                    case TLONG: ok = col.datatype == TINT && esize == 4; break;
+                    case TLONGLONG: ok = col.datatype == TLONGLONG && esize == 8; break;
+                    case TFLOAT: ok = col.datatype == TFLOAT && esize == 4; break;
+                    case TDOUBLE: ok = col.datatype == TDOUBLE && esize == 8; break;
+                    case TCOMPLEX: ok = col.datatype == TCOMPLEX && esize == 8; unit = 4; break;
+                    case TDBLCOMPLEX: ok = col.datatype == TDBLCOMPLEX && esize == 16; unit = 8; break;
+                    default: break;
+                }
+                if (!ok) continue;
+                const LONGLONG nelem = static_cast<LONGLONG>(num_rows) * col.repeat;
+                nb::ndarray<> view = col.fixed;
+                pack_bufs.emplace_back();
+                pc.src = static_cast<const uint8_t*>(
+                    ensure_c_contiguous_ndarray(view, static_cast<long>(nelem), pack_bufs.back()));
+                pc.elem_size = esize;
+                pc.swap_unit = unit;
+            }
+            pack.push_back(pc);
+            packed[static_cast<size_t>(i)] = 1;
+        }
+        write_packed_rows(fptr, pack, num_rows, fptr->Fptr->rowlength, &status);
+        if (status != 0) {
+            char err_msg[FLEN_STATUS];
+            fits_get_errstatus(status, err_msg);
+            throw std::runtime_error(std::string("Failed to write table rows: ") + err_msg);
+        }
+    }
+
     for (int i = 0; i < num_cols; ++i) {
-        const auto& col = columns[i];
+        auto& col = columns[i];
+        if (packed[static_cast<size_t>(i)]) continue;
+        if (col.fixed_itemsize > 0) {
+            // Sub-string ('rAw') and ASCII-table columns go through
+            // write_string_rows: give them the cells as strings.
+            const auto* cells = static_cast<const char*>(col.fixed_bytes.data());
+            const size_t nrows = static_cast<size_t>(col.fixed_bytes.shape(0));
+            col.string_values.reserve(nrows);
+            for (size_t r = 0; r < nrows; ++r) {
+                const char* cell = cells + r * col.fixed_itemsize;
+                size_t len = col.fixed_itemsize;
+                while (len > 0 && cell[len - 1] == 0) --len;
+                col.string_values.emplace_back(cell, len);
+            }
+        }
         if (col.is_vla) {
             for (long row = 0; row < num_rows; ++row) {
                 const auto& arr = col.vla_rows[static_cast<size_t>(row)];

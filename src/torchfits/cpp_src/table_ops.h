@@ -8,8 +8,12 @@
 #include <nanobind/ndarray.h>
 #include <fitsio.h>
 
+// `cards` (a card list, or None) is written to the table HDU after its
+// mapping `header`; `checksum` stamps DATASUM/CHECKSUM on both HDUs. Both run
+// in the creating handle (no reopen).
 void write_fits_table(const char* filename, nb::dict tensor_dict, nb::dict header,
-                      bool overwrite, nb::object schema_obj, const std::string& table_type);
+                      bool overwrite, nb::object schema_obj, const std::string& table_type,
+                      nb::object cards = nb::none(), bool checksum = false);
 long infer_num_rows_from_payload(nb::dict tensor_dict);
 void append_rows(const char* filename, int hdu_num, nb::dict tensor_dict);
 void insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row);
