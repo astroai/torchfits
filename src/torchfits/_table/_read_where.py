@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     import torch
 
 from .. import fits_schema
+from .._fits_structure import BINARY_TABLE_XTENSIONS
 from .._table.cache import _acquire_cpp_reader
 from .._where import parse_where_expression, where_columns_from_ast
 from .._table_engine import (
@@ -800,7 +801,7 @@ def _native_where_filters(
     """
     if header is None:
         return None
-    if str(header.get("XTENSION", "")).strip().upper() != "BINTABLE":
+    if str(header.get("XTENSION", "")).strip().upper() not in BINARY_TABLE_XTENSIONS:
         return None
     predicates = _compile_where_to_simple_predicates(where)
     if not predicates:

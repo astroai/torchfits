@@ -236,6 +236,10 @@ without loading them, and compress images with fpack's controls.
   of every column 406 -> 287 ms. VLA output columns are split into row
   tensors only for the matching rows.
 
+- **FITS format completeness.** Legacy `XTENSION = 'A3DTABLE'` (and
+  `'3DTABLE'`) HDUs read as binary tables on every path: `table.read`,
+  `scan`, `where=`, `open()`, `torchfits info` and partial remote reads.
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, TextIO, TypeVar
 
+from torchfits._fits_structure import BINARY_TABLE_XTENSIONS
 from torchfits._io_engine.paths import cfitsio_base_path
 
 EXIT_OK = 0
@@ -246,7 +247,7 @@ def hdu_type_name(header: Any, hdu_obj: Any) -> str:
     if isinstance(hdu_obj, TableHDURef):
         return "TABLE"
     xtension = str(header.get("XTENSION", "")).strip().upper()
-    if xtension in {"BINTABLE", "TABLE", "A3DTABLE"}:
+    if xtension == "TABLE" or xtension in BINARY_TABLE_XTENSIONS:
         return "TABLE"
     if xtension == "IMAGE":
         return "IMAGE"

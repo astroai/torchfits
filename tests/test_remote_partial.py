@@ -731,6 +731,28 @@ def test_narrow_projection_of_wide_rows_fetches_only_that_column(server, www):
     assert fetched < 2 * 64 * 1024 + 100 * 4
 
 
+def test_legacy_a3dtable_is_read_partially(server, www):
+    """FN-6: XTENSION='A3DTABLE' is a binary table to the partial planner too."""
+    import torchfits.table as T
+
+    base, log = server
+    n = 300
+    cols: list[tuple[str, str, object]] = [
+        ("BLOB", "70000B", np.zeros((n, 70000), np.uint8)),
+        ("ID", "1J", (np.arange(n) * 7).astype(">i4")),
+    ]
+    blob = image_hdu(np.zeros((0,), np.int16), primary=True) + bintable_hdu(n, cols)
+    blob = blob.replace(b"XTENSION= 'BINTABLE'", b"XTENSION= 'A3DTABLE'", 1)
+    path = www / "a3d_table.fits"
+    path.write_bytes(blob)
+    url = f"{base}/a3d_table.fits"
+    since = _mark(log)
+    got = T.read(url, hdu=1, columns=["ID"], row_slice=(100, 200))
+    assert got.column("ID").to_pylist() == [7 * i for i in range(100, 200)]
+    fetched = sum(h[2] for h in _hits(log, "/a3d_table.fits", since))
+    assert fetched < 2 * 64 * 1024 + 100 * 4
+
+
 def test_ascii_table_read_matches(server, www):
     import torchfits.table as T
 

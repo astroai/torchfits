@@ -16,6 +16,7 @@ from torchfits._io_engine.paths import (
 )
 
 from .._errors import FITSFileNotFoundError, HDUNotFoundError
+from .._fits_structure import BINARY_TABLE_XTENSIONS
 from ._repr import render_html_table
 from .card import _reassemble_longstr_cards
 from .header import Header
@@ -358,10 +359,8 @@ class HDUList:
         if name == "TensorHDU":
             # Compressed images live in a BINTABLE but are images to the user.
             return False
-        return str(hdu.header.get("XTENSION", "")).strip().upper() in {
-            "TABLE",
-            "BINTABLE",
-        }
+        xtension = str(hdu.header.get("XTENSION", "")).strip().upper()
+        return xtension == "TABLE" or xtension in BINARY_TABLE_XTENSIONS
 
     def info(self, output: Any = None) -> None:
         summary = self._get_summary()
