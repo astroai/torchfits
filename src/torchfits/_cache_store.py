@@ -39,6 +39,7 @@ import errno
 import fnmatch
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
@@ -220,14 +221,43 @@ class Tier:
     max_bytes: int | None = None
 
 
+_TIER_ENV = (
+    "TORCHFITS_CACHE_MAX_BYTES",
+    "TORCHFITS_REMOTE_CACHE",
+    "TORCHFITS_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "HOME",
+    *_LOCAL_ENV,
+)
+_tiers_memo: dict[tuple[Any, ...], tuple[Tier, ...]] = {}
+
+
 def tiers() -> list[Tier]:
-    """Managed tiers, fastest first: ``[local?, shared]``."""
+    """Managed tiers, fastest first: ``[local?, shared]``.
+
+    Memoized per environment snapshot: every fetch asks several times
+    (partial name, upstream tier, budget), and each answer otherwise costs
+    a dozen environment lookups and path constructions.
+    """
+    snapshot = (
+        tuple(os.environ.get(name) for name in _TIER_ENV),
+        str(_CANFAR_ARC),
+        str(_CANFAR_SCRATCH),
+    )
+    hit = _tiers_memo.get(snapshot)
+    if hit is not None:
+        return list(hit)
     budget = max_bytes()
     shared = Tier(remote_cache_root(), "shared", budget)
     local_root, _why = local_tier_root()
     if local_root is not None and not _same_dir(local_root, shared.root):
-        return [Tier(local_root, "local", budget), shared]
-    return [shared]
+        out = (Tier(local_root, "local", budget), shared)
+    else:
+        out = (shared,)
+    if len(_tiers_memo) > 64:
+        _tiers_memo.clear()
+    _tiers_memo[snapshot] = out
+    return list(out)
 
 
 _same_dir_memo: dict[tuple[str, str], bool] = {}
@@ -366,7 +396,7 @@ def entry_lock(entry: Path, make_dir: MakeDir | None = None) -> Iterator[None]:
         if _fcntl is None:
             yield
             return
-        (make_dir or _mkdir)(entry.parent)
+        _ensure_dir(entry.parent, make_dir)
         fd = os.open(lock_path(entry), os.O_CREAT | os.O_RDWR, 0o644)
         try:
             _fcntl.flock(fd, _fcntl.LOCK_EX)
@@ -407,6 +437,32 @@ def _release(fd: int | None) -> None:
 
 def _mkdir(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_dir(directory: Path, make_dir: MakeDir | None) -> None:
+    """*make_dir(directory)*, skipped for the default ``mkdir`` once this
+    process saw the directory exist (every entry of a tier shares it); a
+    caller's own *make_dir* (a cancellable scope) always runs."""
+    if make_dir is not None:
+        make_dir(directory)
+        return
+    key = str(directory)
+    if key in _known_dirs and os.path.isdir(key):
+        return
+    _mkdir(directory)
+    if len(_known_dirs) > 4096:
+        _known_dirs.clear()
+    _known_dirs.add(key)
+
+
+_known_dirs: set[str] = set()
+
+
+def _unlink(path: str | Path) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -616,22 +672,27 @@ def entry_is_complete(dest: Path) -> bool:
 
 def read_sidecar(entry: Path) -> dict[str, Any]:
     try:
-        data = json.loads(sidecar_path(entry).read_text())
+        with open(sidecar_path(entry), "rb") as handle:
+            data = json.loads(handle.read())
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def write_sidecar(entry: Path, data: dict[str, Any]) -> None:
-    target = sidecar_path(entry)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident():x}")
+    target = str(sidecar_path(entry))
+    tmp = f"{target}.{os.getpid()}.{threading.get_ident():x}"
     try:
-        tmp.write_text(json.dumps(data, sort_keys=True))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(fd, json.dumps(data, sort_keys=True).encode())
+        finally:
+            os.close(fd)
         os.replace(tmp, target)
     except OSError as exc:
         # The sidecar is bookkeeping: an entry without one is still valid.
         _log.debug("could not write cache sidecar for %s: %s", entry, exc)
-        tmp.unlink(missing_ok=True)
+        _unlink(tmp)
 
 
 _TOUCH_INTERVAL = 60.0
@@ -822,15 +883,22 @@ def fetch_once(
     The caller holds the entry lock. Raises on any failure without touching
     *dest*.
     """
-    (make_dir or _mkdir)(dest.parent)
+    _ensure_dir(dest.parent, make_dir)
     tmp = partial_path(dest)
     shown = source.display
     try:
         result = source.download(tmp, check=check, progress=progress)
-        if not tmp.is_file():
-            raise OSError(f"{shown}: download produced no file")
         datasum: str | None = None
-        with open(tmp, "rb") as handle:
+        payload = result.payload
+        try:
+            # A small body the source kept in memory is validated from
+            # there: the bytes on disk are the ones it just wrote.
+            handle: Any = (
+                io.BytesIO(payload) if payload is not None else open(tmp, "rb")
+            )
+        except FileNotFoundError:
+            raise OSError(f"{shown}: download produced no file") from None
+        with handle:
             head = handle.read(9)
             magic = any(head.startswith(m) for m in FITS_PAYLOAD_MAGIC)
             plain = head.startswith(b"SIMPLE  =")
@@ -842,7 +910,11 @@ def fetch_once(
                     f"{shown}: response is not a FITS file (no 'SIMPLE  =' "
                     "header or gzip/bzip2 signature); not cached"
                 )
-            size = os.fstat(handle.fileno()).st_size
+            size = (
+                len(payload)
+                if payload is not None
+                else os.fstat(handle.fileno()).st_size
+            )
             try:
                 if plain:
                     # One handle for the completeness walk and the DATASUMs.
@@ -876,8 +948,9 @@ def fetch_once(
                 datasum = "not-fits"
         if check is not None:
             check()
-        tmp.replace(dest)
-        Path(str(tmp) + ".meta").unlink(missing_ok=True)
+        os.replace(tmp, dest)
+        if result.resume_state:
+            _unlink(str(tmp) + ".meta")
         write_sidecar(
             dest,
             {
@@ -889,8 +962,8 @@ def fetch_once(
                 "datasum": datasum,
             },
         )
+        st = os.stat(dest)
         with _verified_lock:
-            st = dest.stat()
             _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
         return dest
     finally:

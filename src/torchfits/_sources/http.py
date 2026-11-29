@@ -43,6 +43,8 @@ _CHUNK = 1024 * 1024
 #: validators in ``<tmp>.meta`` before the first byte, so even a killed
 #: process can resume; a shorter one records them only when it fails.
 RESUME_MIN_BYTES = 1024 * 1024
+# Bodies up to this size are handed to the cache in memory for validation.
+_PAYLOAD_MAX = 1024 * 1024
 
 
 def _read_resume_validators(meta_path: Path) -> dict[str, str]:
@@ -97,9 +99,12 @@ class HttpSource(Source):
         url = self.uri
         shown = self.display
         meta_path = Path(str(tmp) + ".meta")
-        validators = _read_resume_validators(meta_path) if meta_path.is_file() else {}
-
-        existing = tmp.stat().st_size if tmp.is_file() else 0
+        try:
+            existing = os.stat(tmp).st_size
+            leftover = True
+        except FileNotFoundError:
+            existing, leftover = 0, False
+        validators = _read_resume_validators(meta_path) if existing > 0 else {}
         headers: dict[str, str] = {}
         if existing > 0:
             if not (validators.get("etag") or validators.get("last_modified")):
@@ -118,7 +123,7 @@ class HttpSource(Source):
                 url, headers=headers or None, timeout=http_timeout()
             ) as response:
                 return self._consume(
-                    response, tmp, meta_path, existing, check, progress, shown
+                    response, tmp, meta_path, existing, check, progress, shown, leftover
                 )
         except HttpBlockedError:
             raise
@@ -141,6 +146,7 @@ class HttpSource(Source):
         check: CancelCheck | None,
         progress: Progress | None,
         shown: str,
+        leftover: bool = True,
     ) -> FetchResult:
         status = getattr(response, "status", None) or response.getcode()
         content_range = _parse_http_content_range(response.headers.get("Content-Range"))
@@ -185,7 +191,8 @@ class HttpSource(Source):
             ):
                 meta_path.write_text(validators)
                 resumable = True
-            else:
+            elif leftover:
+                # Only a leftover partial can have left resume state behind.
                 meta_path.unlink(missing_ok=True)
         else:
             stored = _read_resume_validators(meta_path)
@@ -201,6 +208,9 @@ class HttpSource(Source):
                 return True
             return resumable
 
+        # A small body is also kept in memory for validation (FetchResult.
+        # payload), so the cache does not read the file back.
+        kept: list[bytes] | None = [] if not append else None
         try:
             with open(tmp, mode) as handle:
                 while True:
@@ -211,6 +221,11 @@ class HttpSource(Source):
                         break
                     handle.write(chunk)
                     wrote += len(chunk)
+                    if kept is not None:
+                        if wrote <= _PAYLOAD_MAX:
+                            kept.append(chunk)
+                        else:
+                            kept = None
                     if progress is not None:
                         progress(len(chunk))
                 handle.flush()
@@ -262,6 +277,8 @@ class HttpSource(Source):
         return FetchResult(
             framed=framed,
             version=SourceVersion(size, etag or last_modified or None),
+            payload=None if kept is None else b"".join(kept),
+            resume_state=resumable or leftover,
         )
 
 

@@ -104,6 +104,12 @@ class FetchResult:
 
     framed: bool
     version: SourceVersion | None = None
+    #: The whole body, when the source kept a small one in memory: the cache
+    #: validates it from here instead of reading the file back.
+    payload: bytes | None = None
+    #: ``False`` when the transfer left no ``<tmp>.meta`` resume state to
+    #: remove on promotion.
+    resume_state: bool = True
 
 
 CancelCheck = Callable[[], None]

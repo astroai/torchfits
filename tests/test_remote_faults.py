@@ -217,13 +217,13 @@ def test_kill_9_around_promotion_never_leaves_a_corrupt_entry(server, cache, sta
     url = f"{base}/promote-{stage}.fits?k=8&size={size}"
     if stage.startswith("promote"):
         hook = """
-        import os, signal, pathlib
-        real = pathlib.Path.replace
-        def replace(self, target):
+        import os, signal
+        real = os.replace
+        def replace(source, target):
             if not str(target).endswith(".json"):
                 os.kill(os.getpid(), signal.SIGKILL)
-            return real(self, target)
-        pathlib.Path.replace = replace
+            return real(source, target)
+        os.replace = replace
         """
     else:
         hook = """
