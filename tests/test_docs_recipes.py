@@ -47,6 +47,8 @@ PAGES = [
 ]
 
 COMPARATORS = ("astropy", "fitsio")
+# The `torchfits` console script lives next to this interpreter.
+_PATH = os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")])
 
 _FENCE = re.compile(
     r"^(?P<indent>[ \t]*)```(?P<lang>[\w-]*)[^\n]*\n(?P<body>.*?)^(?P=indent)```[ \t]*$",
@@ -112,7 +114,10 @@ def _script(page: str) -> tuple[str, int]:
                 if not cmd or cmd.startswith("#"):
                     continue
                 first = shlex.split(cmd, comments=True)[0]
-                if "=" not in first and shutil.which(first) is None:
+                if "=" not in first and shutil.which(first, path=_PATH) is None:
+                    # A comparator tool (fpack, stilts, ...) may be missing;
+                    # torchfits itself never may.
+                    assert first != "torchfits", "the torchfits CLI is not on PATH"
                     continue
                 parts.append(f"# --- {where}")
                 parts.append(f"_sh({cmd!r})")
@@ -133,8 +138,7 @@ def test_page_runs_top_to_bottom(page: str, tmp_path: Path) -> None:
     path = tmp_path / "page.py"
     path.write_text(script, encoding="utf-8")
     env = dict(os.environ)
-    # The `torchfits` console script lives next to this interpreter.
-    env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env["PATH"]])
+    env["PATH"] = _PATH
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     work = tmp_path / "work"
     work.mkdir()
