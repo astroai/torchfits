@@ -168,8 +168,8 @@ except for a `where=` predicate that compares a string column.
   the shared cache as before and copied to that node-local directory, which
   is the path datasets read. `TORCHFITS_LOCAL_CACHE=off` keeps the single
   1.3 cache.
-- Remote datasets prefetch the next 8 files in the background (1.3: 2), at
-  most 16 transfers at a time per process; staged-cutout datasets keep 2.
+- Remote datasets prefetch the next 16 files in the background (1.3: 2), at
+  most 32 transfers at a time per process; staged-cutout datasets keep 2.
 - `torchfits.cache.clear_cache(disk=True)` also clears the node-local tier.
 - `TORCHFITS_OFFLINE=1` makes every network fetch, `torchfits.read()` of an
   `http(s)`/`ftp` URL included, raise `torchfits.cache.OfflineError`.

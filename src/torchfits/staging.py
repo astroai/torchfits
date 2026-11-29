@@ -147,7 +147,7 @@ def stage(
     sources: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
     to: str | os.PathLike[str] | None = None,
     *,
-    workers: int = 8,
+    workers: int = 32,
     pin: bool = False,
     refresh: bool = False,
     manifest: str | os.PathLike[str] | bool | None = None,
@@ -170,8 +170,10 @@ def stage(
         datasets and ``resolve`` calls then hit the staged copies; with
         ``to=``, pass the same directory as the dataset's ``cache_dir``.
     workers
-        Concurrent transfers (large single files are additionally split into
-        parallel streams).
+        Concurrent remote transfers (large objects are additionally split
+        into parallel streams). Small remote files are latency-bound, so the
+        default keeps many requests in flight. Filesystem copies run one at a
+        time next to them (large files as parallel in-kernel streams).
     pin
         Pin the staged entries so the cache budget never evicts them.
     refresh
@@ -280,15 +282,28 @@ def stage(
         if progress is not None:
             progress(event)
 
+    from torchfits._sources import is_fetchable_url
+
     order = _rotate_for_rank(unique)
-    if workers == 1 or len(order) == 1:
-        for item in order:
+    # Remote transfers wait on the network: many in flight. Filesystem copies
+    # are syscall-bound Python, where threads only contend for the GIL, so
+    # they run one after another (a large file is still copied as parallel
+    # in-kernel streams) -- alongside the remote pool.
+    remote_items = [i for i in order if is_fetchable_url(i)]
+    local_items = [i for i in order if not is_fetchable_url(i)]
+    pool_size = min(workers, len(remote_items))
+    if pool_size <= 1:
+        for item in remote_items + local_items:
             one(item)
     else:
         with ThreadPoolExecutor(
-            min(workers, len(order)), thread_name_prefix="torchfits-stage"
+            pool_size, thread_name_prefix="torchfits-stage"
         ) as pool:
-            list(pool.map(one, order))
+            futures = [pool.submit(one, item) for item in remote_items]
+            for item in local_items:
+                one(item)
+            for future in futures:
+                future.result()
 
     manifest_path: str | None = None
     if manifest:

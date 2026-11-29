@@ -509,11 +509,32 @@ class ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+_ssl_contexts: dict[tuple[str, str], Any] = {}
+
+
+def _default_ssl_context() -> Any:
+    """One verified TLS context per CA configuration, shared by every opener.
+
+    ``HTTPSHandler()`` without a context builds a fresh default context per
+    opener, which re-reads the system CA store (~4 ms with the GIL held): a
+    quarter of the time of fetching a small file. Contexts are safe to share
+    between connections and threads.
+    """
+    import ssl
+
+    key = (os.environ.get("SSL_CERT_FILE", ""), os.environ.get("SSL_CERT_DIR", ""))
+    ctx = _ssl_contexts.get(key)
+    if ctx is None:
+        ctx = ssl.create_default_context()
+        _ssl_contexts[key] = ctx
+    return ctx
+
+
 def build_http_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         ValidatingRedirectHandler(),
         _PinnedHTTPHandler(),
-        _PinnedHTTPSHandler(),
+        _PinnedHTTPSHandler(context=_default_ssl_context()),
         _PinnedFTPHandler(),
     )
 

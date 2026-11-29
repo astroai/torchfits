@@ -60,6 +60,10 @@ _STREAM_CHUNK = 8 * 1024 * 1024
 # A whole-object stream must finish within one request timeout.
 _REQUEST_TIMEOUT = timedelta(seconds=600)
 
+#: Ranged parts in flight per process, across objects (bounds memory:
+#: each holds up to PART_BYTES).
+_part_slots = threading.BoundedSemaphore(32)
+
 _stores: dict[tuple[str, str, str], Any] = {}
 _stores_lock = threading.Lock()
 
@@ -287,33 +291,59 @@ class ObjectStoreSource(Source):
         check: CancelCheck | None = None,
         progress: Progress | None = None,
     ) -> FetchResult:
+        """One GET for objects up to :data:`PARALLEL_MIN_BYTES`; larger ones
+        add ETag-pinned :data:`PART_BYTES` parts, requested as soon as the
+        first response names the size, while the first body streams."""
         obs = obstore_module()
         store = self._store()
         meta_path = Path(str(tmp) + ".meta")
-        try:
-            version = _version_from_meta(obs.head(store, self.key))
-        except Exception as exc:
-            raise _map_error(exc, self.display) from None
-        size = version.size or 0
-        etag = version.tag
-        start = 0
-        if tmp.is_file() and etag:
+        start, pinned = 0, None
+        if tmp.is_file():
             try:
                 stored = json.loads(meta_path.read_text())
             except (OSError, ValueError):
                 stored = {}
-            if isinstance(stored, dict) and stored.get("etag") == etag:
-                start = min(tmp.stat().st_size, size)
+            if isinstance(stored, dict) and isinstance(stored.get("etag"), str):
+                start, pinned = tmp.stat().st_size, stored["etag"]
+        if start == 0:
+            pinned = None
+        try:
+            first = obs.get(
+                store,
+                self.key,
+                options=self._options(pinned, (start, start + PARALLEL_MIN_BYTES)),
+            )
+        except Exception as exc:
+            if start == 0:
+                raise _map_error(exc, self.display) from None
+            # The object changed (412) or the partial is already whole
+            # (range past the end): restart from the first byte.
+            start, pinned = 0, None
+            try:
+                first = obs.get(
+                    store,
+                    self.key,
+                    options=self._options(None, (0, PARALLEL_MIN_BYTES)),
+                )
+            except Exception as exc2:
+                raise _map_error(exc2, self.display) from None
+        version = _version_from_meta(first.meta)
+        size = version.size or 0
+        etag = version.tag
         meta_path.write_text(json.dumps({"etag": etag}))
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT, 0o644)
         try:
             os.ftruncate(fd, start)
             if progress is not None and start:
                 progress(start)
-            if size - start >= PARALLEL_MIN_BYTES and STREAMS > 1:
-                self._parallel(obs, store, fd, start, size, etag, check, progress)
-            elif size > start:
-                self._stream(obs, store, fd, start, etag, check, progress)
+            first_end = min(size, start + PARALLEL_MIN_BYTES)
+            parts = [
+                (off, min(off + PART_BYTES, size))
+                for off in range(first_end, size, PART_BYTES)
+            ]
+            self._fetch_parts(
+                obs, store, fd, first, start, parts, etag, check, progress
+            )
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -330,21 +360,16 @@ class ObjectStoreSource(Source):
             options["if_match"] = etag
         return options
 
-    def _stream(
+    def _write(
         self,
-        obs: Any,
-        store: Any,
         fd: int,
-        start: int,
-        etag: str | None,
+        result: Any,
+        offset: int,
         check: CancelCheck | None,
         progress: Progress | None,
-    ) -> None:
+    ) -> int:
+        """Stream *result*'s body to *fd* at *offset*; return the end offset."""
         try:
-            result = obs.get(
-                store, self.key, options=self._options(etag, {"offset": start})
-            )
-            offset = start
             for chunk in result.stream(min_chunk_size=_STREAM_CHUNK):
                 if check is not None:
                     check()
@@ -359,58 +384,66 @@ class ObjectStoreSource(Source):
             raise
         except Exception as exc:
             raise _map_error(exc, self.display) from None
+        return offset
 
-    def _parallel(
+    def _fetch_parts(
         self,
         obs: Any,
         store: Any,
         fd: int,
+        first: Any,
         start: int,
-        size: int,
+        parts: list[tuple[int, int]],
         etag: str | None,
         check: CancelCheck | None,
         progress: Progress | None,
     ) -> None:
-        # Parts are written in place, so the partial is not a contiguous
-        # prefix until every part lands: resume only from the first part
-        # boundary (the kept size is truncated back on failure).
-        os.ftruncate(fd, size)
-        parts = [
-            (off, min(off + PART_BYTES, size)) for off in range(start, size, PART_BYTES)
-        ]
-        done: list[bool] = [False] * len(parts)
+        if not parts:
+            self._write(fd, first, start, check, progress)
+            return
+        # Parts land in place, so the file is a contiguous prefix only up to
+        # the first missing part: on failure it is cut back there so a later
+        # attempt resumes from a valid prefix.
+        done = [False] * (len(parts) + 1)
+        bounds = [(start, parts[0][0]), *parts]
 
         def fetch(index: int) -> None:
             if check is not None:
                 check()
-            lo, hi = parts[index]
-            try:
-                data = obs.get(
-                    store, self.key, options=self._options(etag, (lo, hi))
-                ).bytes()
-            except Exception as exc:
-                raise _map_error(exc, self.display) from None
-            view = memoryview(data)
-            if len(view) != hi - lo:
+            lo, hi = bounds[index]
+            with _part_slots:
+                try:
+                    result = obs.get(
+                        store, self.key, options=self._options(etag, (lo, hi))
+                    )
+                except Exception as exc:
+                    raise _map_error(exc, self.display) from None
+                end = self._write(fd, result, lo, check, progress)
+            if end != hi:
                 raise TransientFetchError(
-                    f"{self.display}: short part at {lo} ({len(view)} of {hi - lo} bytes)"
+                    f"{self.display}: short part at {lo} ({end - lo} of {hi - lo} bytes)"
                 )
-            written = 0
-            while written < len(view):
-                written += os.pwrite(fd, view[written:], lo + written)
             done[index] = True
-            if progress is not None:
-                progress(len(view))
 
-        pool = ThreadPoolExecutor(STREAMS, thread_name_prefix="torchfits-get")
+        def first_body() -> None:
+            end = self._write(fd, first, start, check, progress)
+            if end != bounds[0][1]:
+                raise TransientFetchError(
+                    f"{self.display}: short first part ({end - start} bytes)"
+                )
+            done[0] = True
+
+        os.ftruncate(fd, parts[-1][1])
+        pool = ThreadPoolExecutor(max(1, STREAMS), thread_name_prefix="torchfits-get")
         try:
-            for future in [pool.submit(fetch, i) for i in range(len(parts))]:
+            futures = [pool.submit(fetch, i) for i in range(1, len(bounds))]
+            first_body()
+            for future in futures:
                 future.result()
         except BaseException:
             pool.shutdown(wait=True, cancel_futures=True)
-            # Keep the longest completed prefix for a resumed attempt.
             keep = start
-            for (lo, hi), ok in zip(parts, done):
+            for (lo, hi), ok in zip(bounds, done):
                 if not ok:
                     break
                 keep = hi

@@ -86,7 +86,7 @@ Destination-qualified spelling of `table.read` (same object): `table.read_arrow`
 | Reset in-process + disk caches | `clear_all_caches()` | [Core I/O](api-core-io.md#cache-utilities) |
 | Evict one file's cached state | `clear_file_cache(data=True, ..., cpp=True)` | [Core I/O](api-core-io.md#cache-utilities) |
 | Cache hit / eviction counters | `get_cache_performance()` | [Core I/O](api-core-io.md#cache-utilities) |
-| Stage remote / shared-filesystem files to local disk | `stage(sources, to=None, workers=8)` | [Remote](api-remote.md#stage) |
+| Stage remote / shared-filesystem files to local disk | `stage(sources, to=None, workers=32)` | [Remote](api-remote.md#stage) |
 | Cache budget, node-local tier, offline mode | `cache.set_cache_policy(max_bytes=..., offline=...)` | [Remote](api-remote.md#budget-pinning-offline) |
 
 

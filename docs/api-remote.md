@@ -52,7 +52,7 @@ torchfits.stage(
     sources,
     to=None,
     *,
-    workers=8,
+    workers=32,
     pin=False,
     refresh=False,
     manifest=None,
@@ -73,7 +73,7 @@ failures, proven complete and `DATASUM`-checked before it becomes visible.
 |---|---|---|---|
 | `sources` | `str`, path, or iterable of them | *(required)* | URLs (`http(s)://`, `vos:`, `vault:`, `s3://`, `gs://`, `az://`) or filesystem paths; a directory stages every file under it |
 | `to` | `str`, path or `None` | `None` | Staging directory. `None` uses the cache: the node-local tier when one is detected, else the shared cache, so datasets over the same URLs hit the staged copies. With a directory, pass it as the dataset's `cache_dir` too, or use the returned paths |
-| `workers` | `int` | `8` | Concurrent transfers; large files are also split into parallel streams |
+| `workers` | `int` | `32` | Concurrent remote transfers (small remote files are latency-bound); large objects are also split into parallel parts, at most 32 in flight per process. Filesystem copies run one at a time beside them (a large file as parallel in-kernel streams) |
 | `pin` | `bool` | `False` | Pin the entries: the cache budget never evicts them |
 | `refresh` | `bool` | `False` | Revalidate cache hits against the source version (one metadata request each) and fetch changed sources again. Filesystem sources are always revalidated |
 | `manifest` | path, `True` or `None` | `None` | Write a JSON manifest (source with credentials redacted, local path, size, version, `DATASUM` result, fetched or cached, pinned); `True` writes `torchfits-manifest.json` in the staging directory |

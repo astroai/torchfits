@@ -155,6 +155,7 @@ def hits(log_path: Path) -> list[dict[str, object]]:
 def main() -> None:
     port_file, log_path = sys.argv[1], sys.argv[2]
     _Handler.log_path = log_path
+    http.server.ThreadingHTTPServer.request_queue_size = 256
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.daemon_threads = True
     tmp = port_file + ".tmp"

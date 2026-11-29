@@ -41,6 +41,22 @@ _FALLBACK_ERRNOS = frozenset(
 )
 
 
+def _durable() -> bool:
+    """``TORCHFITS_FSYNC=1``: sync local copies before they are published.
+
+    A local copy is atomic either way (it is renamed into place only once
+    complete); like torchfits' own writes, it is ``fsync``ed only on request
+    -- the source is still there after a power loss. Network downloads are
+    always synced.
+    """
+    return os.environ.get("TORCHFITS_FSYNC", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _strip_file_scheme(uri: str) -> str:
     if uri.lower().startswith("file://"):
         return uri[len("file://") :]
@@ -105,7 +121,8 @@ class FileSource(Source):
                 # Resume on a chunk boundary: the tail of the partial may be
                 # a half-written buffer from the interrupted copy.
                 start -= start % CHUNK_BYTES
-            meta_path.write_text(json.dumps(version.to_json()))
+            if size >= CHUNK_BYTES:  # smaller copies restart, never resume
+                meta_path.write_text(json.dumps(version.to_json()))
             flags = os.O_WRONLY | os.O_CREAT
             dst = os.open(tmp, flags, 0o644)
             try:
@@ -123,7 +140,8 @@ class FileSource(Source):
                         raise
                 else:
                     _copy_span(src, dst, start, remaining, check, progress)
-                os.fsync(dst)
+                if _durable():
+                    os.fsync(dst)
             finally:
                 os.close(dst)
             after = os.stat(self.path)
@@ -246,7 +264,7 @@ def copy_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
                 os.close(dfd)
                 dfd = -1
                 shutil.copyfile(src, dst)
-            if dfd >= 0:
+            if dfd >= 0 and _durable():
                 os.fsync(dfd)
         finally:
             if dfd >= 0:

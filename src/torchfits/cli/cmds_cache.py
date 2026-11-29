@@ -64,7 +64,7 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
     stage.add_argument("sources", nargs="+", metavar="SOURCE")
     stage.add_argument("--to", default=None, help="stage into this directory")
     stage.add_argument(
-        "-j", "--workers", type=int, default=8, help="parallel transfers (default 8)"
+        "-j", "--workers", type=int, default=32, help="parallel transfers (default 32)"
     )
     stage.add_argument(
         "--pin", action="store_true", help="pin the entries (never evicted)"

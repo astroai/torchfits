@@ -515,47 +515,50 @@ def check_datasums(path: Path) -> str:
     with open(path, "rb") as handle:
         if not handle.read(9).startswith(b"SIMPLE  ="):
             return "not-fits"
-        handle.seek(0)
-        size = os.fstat(handle.fileno()).st_size
-        pos = 0
-        index = 0
-        checked = 0
-        while pos < size:
-            handle.seek(pos)
-            block = handle.read(FITS_BLOCK)
-            if index > 0 and not block.startswith(b"XTENSION="):
-                break
-            cards: dict[str, bytes] = {}
-            header_len = 0
-            found_end = False
-            while block and not found_end:
-                for off in range(0, len(block) - FITS_CARD + 1, FITS_CARD):
-                    card = block[off : off + FITS_CARD]
-                    key = card[:8].rstrip().decode("ascii", "replace")
-                    if key == "END":
-                        found_end = True
-                        break
-                    if card[8:10] == b"= " and key not in cards:
-                        cards[key] = card[10:]
-                header_len += FITS_BLOCK
-                if not found_end:
-                    block = handle.read(FITS_BLOCK)
+        return _check_datasums_handle(handle, os.fstat(handle.fileno()).st_size)
+
+
+def _check_datasums_handle(handle: Any, size: int) -> str:
+    """:func:`check_datasums` on an open plain-FITS *handle* of *size* bytes."""
+    pos = 0
+    index = 0
+    checked = 0
+    while pos < size:
+        handle.seek(pos)
+        block = handle.read(FITS_BLOCK)
+        if index > 0 and not block.startswith(b"XTENSION="):
+            break
+        cards: dict[str, bytes] = {}
+        header_len = 0
+        found_end = False
+        while block and not found_end:
+            for off in range(0, len(block) - FITS_CARD + 1, FITS_CARD):
+                card = block[off : off + FITS_CARD]
+                key = card[:8].rstrip().decode("ascii", "replace")
+                if key == "END":
+                    found_end = True
+                    break
+                if card[8:10] == b"= " and key not in cards:
+                    cards[key] = card[10:]
+            header_len += FITS_BLOCK
             if not found_end:
-                break
-            data_size = _hdu_data_size(cards, index == 0)
-            padded = data_size + (-data_size % FITS_BLOCK)
-            expected = _datasum_value(cards.get("DATASUM"))
-            if expected is not None:
-                got = _ones_complement_sum(handle, pos + header_len, padded)
-                if got != expected:
-                    raise IntegrityError(
-                        errno.EIO,
-                        f"HDU {index}: DATASUM mismatch (header {expected}, "
-                        f"data sums to {got})",
-                    )
-                checked += 1
-            pos += header_len + padded
-            index += 1
+                block = handle.read(FITS_BLOCK)
+        if not found_end:
+            break
+        data_size = _hdu_data_size(cards, index == 0)
+        padded = data_size + (-data_size % FITS_BLOCK)
+        expected = _datasum_value(cards.get("DATASUM"))
+        if expected is not None:
+            got = _ones_complement_sum(handle, pos + header_len, padded)
+            if got != expected:
+                raise IntegrityError(
+                    errno.EIO,
+                    f"HDU {index}: DATASUM mismatch (header {expected}, "
+                    f"data sums to {got})",
+                )
+            checked += 1
+        pos += header_len + padded
+        index += 1
     return "ok" if checked else "absent"
 
 
@@ -813,17 +816,27 @@ def fetch_once(
         result = source.download(tmp, check=check, progress=progress)
         if not tmp.is_file():
             raise OSError(f"{shown}: download produced no file")
-        if source.require_fits_magic and not looks_like_fits_payload(tmp):
-            # A 200 error page (CDN outage, login wall, quota notice) is not
-            # a FITS file; caching it would be trusted forever.
-            _cleanup_partial(tmp)
-            raise OSError(
-                f"{shown}: response is not a FITS file (no 'SIMPLE  =' header "
-                "or gzip/bzip2 signature); not cached"
-            )
-        if source.require_fits_magic or looks_like_fits_payload(tmp):
+        datasum: str | None = None
+        with open(tmp, "rb") as handle:
+            head = handle.read(9)
+            magic = any(head.startswith(m) for m in FITS_PAYLOAD_MAGIC)
+            plain = head.startswith(b"SIMPLE  =")
+            if source.require_fits_magic and not magic:
+                # A 200 error page (CDN outage, login wall, quota notice) is
+                # not a FITS file; caching it would be trusted forever.
+                _cleanup_partial(tmp)
+                raise OSError(
+                    f"{shown}: response is not a FITS file (no 'SIMPLE  =' "
+                    "header or gzip/bzip2 signature); not cached"
+                )
+            size = os.fstat(handle.fileno()).st_size
             try:
-                verify_fits_payload(tmp, framed=result.framed)
+                if plain:
+                    # One handle for the completeness walk and the DATASUMs.
+                    handle.seek(0)
+                    _walk_fits_hdus(handle, size)
+                elif magic:
+                    verify_fits_payload(tmp, framed=result.framed)
             except _FitsStructureError as exc:
                 # A truncated body promoted here would be trusted forever and
                 # fail every later read (CFITSIO status 108).
@@ -836,20 +849,20 @@ def fetch_once(
                         else " (server sent no usable Content-Length)"
                     )
                 ) from exc
-        datasum: str | None = None
-        if verify_datasum_enabled():
-            try:
-                datasum = check_datasums(tmp)
-            except IntegrityError as exc:
-                _cleanup_partial(tmp)
-                raise IntegrityError(
-                    errno.EIO, f"{shown}: {exc.strerror}; not cached"
-                ) from None
-            except (OSError, ValueError, _FitsStructureError):
-                datasum = None
+            if plain and verify_datasum_enabled():
+                try:
+                    datasum = _check_datasums_handle(handle, size)
+                except IntegrityError as exc:
+                    _cleanup_partial(tmp)
+                    raise IntegrityError(
+                        errno.EIO, f"{shown}: {exc.strerror}; not cached"
+                    ) from None
+                except (OSError, ValueError, _FitsStructureError):
+                    datasum = None
+            elif not plain:
+                datasum = "not-fits"
         if check is not None:
             check()
-        size = tmp.stat().st_size
         tmp.replace(dest)
         Path(str(tmp) + ".meta").unlink(missing_ok=True)
         write_sidecar(

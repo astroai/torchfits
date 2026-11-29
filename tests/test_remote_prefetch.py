@@ -207,4 +207,4 @@ def test_dataset_prefetches_a_window_of_files_concurrently(
     _join_background()
     assert peak >= 4
     cached = {p.name for p in (tmp_path / "c").glob("*.fits")}
-    assert len(cached) == 1 + remote.PREFETCH_AHEAD
+    assert len(cached) == min(len(urls), 1 + remote.PREFETCH_AHEAD)

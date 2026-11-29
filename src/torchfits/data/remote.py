@@ -76,9 +76,9 @@ _download_locks: dict[_StateKey, threading.Lock] = {}
 #: Remote files a dataset prefetches ahead of the one it is reading (map-style
 #: and streaming image/spectrum datasets; staged cutouts keep 2, since they
 #: hold the staged copies on scratch).
-PREFETCH_AHEAD = 8
+PREFETCH_AHEAD = 16
 #: Background transfers running at once per process (the rest queue).
-PREFETCH_CONCURRENCY = 16
+PREFETCH_CONCURRENCY = 32
 _prefetch_slots = threading.BoundedSemaphore(PREFETCH_CONCURRENCY)
 _log = logging.getLogger(__name__)
 
@@ -187,7 +187,43 @@ def _default_cache_dir() -> Path:
 
 
 def cache_path_for_url(url: str, *, cache_dir: Path | None = None) -> Path:
-    return _store.entry_path(_cache_key(url), cache_dir or _default_cache_dir())
+    return _placement(url, cache_dir)[1]
+
+
+_CACHE_ENV = (
+    "TORCHFITS_REMOTE_CACHE",
+    "TORCHFITS_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "TORCHFITS_LOCAL_CACHE",
+    "SLURM_TMPDIR",
+    "TMPDIR",
+    "HOME",
+)
+_placements: dict[tuple[object, ...], tuple[str, Path]] = {}
+
+
+def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path]:
+    """``(cache key, entry path)`` of *url*, memoized per cache configuration.
+
+    Datasets resolve every item (and its look-ahead window) through here on
+    every epoch; the URL parsing, hashing and tier probing behind the answer
+    only change with the URL, ``cache_dir`` and the cache environment.
+    """
+    memo_key = (
+        url,
+        cache_dir,
+        tuple(os.environ.get(name) for name in _CACHE_ENV),
+        str(_store._CANFAR_ARC),
+    )
+    hit = _placements.get(memo_key)
+    if hit is not None:
+        return hit
+    key = _cache_key(url)
+    out = (key, _store.entry_path(key, cache_dir or _default_cache_dir()))
+    if len(_placements) > 65536:
+        _placements.clear()
+    _placements[memo_key] = out
+    return out
 
 
 @contextmanager
@@ -307,8 +343,7 @@ def resolve_local_path(
         return path
     # Cache key: normalized vos URI so short and long forms share one file;
     # signed-URL signatures are not part of it.
-    cache_key = _cache_key(path)
-    dest = cache_path_for_url(cache_key, cache_dir=cache_dir)
+    cache_key, dest = _placement(path, cache_dir)
     key = _state_key(cache_key, dest)
     if dest.is_file():
         if not _store.entry_is_complete_for(open_source(path), dest):
@@ -365,8 +400,7 @@ def prefetch_urls(
             continue
         if scope is not None and scope.cancelled:
             return
-        cache_key = _cache_key(url)
-        dest = cache_path_for_url(cache_key, cache_dir=cache_dir)
+        cache_key, dest = _placement(url, cache_dir)
         if dest.is_file():
             continue
         key = _state_key(cache_key, dest)
