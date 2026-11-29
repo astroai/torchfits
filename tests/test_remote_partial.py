@@ -1179,3 +1179,26 @@ def test_remote_scan_resumes_a_window_after_a_fill_race(server, catalog):
     assert [b["rows"][0] for b in batches] == [0, 1000, 2000]
     # Resumed after the two batches already yielded, not from the start.
     assert calls == [(0, 3000), (2000, 3000)]
+
+
+@pytest.mark.parametrize("fn", ["read", "read_subset", "read_header", "table"])
+def test_partial_read_errors_never_carry_url_signatures(server, fn):
+    """Errors of partial reads name the URL redacted (review M1)."""
+    import traceback
+
+    base, _log = server
+    url = (
+        f"{base}/missing.fits?X-Amz-Credential=AKIDSECRET"
+        "&X-Amz-Signature=TOPSECRETSIG"
+    )
+    calls = {
+        "read": lambda: torchfits.read(url),
+        "read_subset": lambda: torchfits.read_subset(url, 0, 0, 0, 2, 2),
+        "read_header": lambda: torchfits.read_header(url),
+        "table": lambda: torchfits.table.read(url, hdu=1),
+    }
+    with pytest.raises(OSError) as info:
+        calls[fn]()
+    text = "".join(traceback.format_exception(info.value))
+    assert "TOPSECRETSIG" not in text and "AKIDSECRET" not in text
+    assert "missing.fits" in str(info.value)

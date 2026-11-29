@@ -296,6 +296,16 @@ def _flock(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _shown(source: RangeSource) -> str:
+    """*source* for messages: redacted, never a signed URL's secrets."""
+    shown = getattr(source, "display", None)
+    if isinstance(shown, str):
+        return shown
+    from torchfits._sources.base import redact_uri
+
+    return redact_uri(source.key)
+
+
 def _file_ident(path: Path) -> tuple[int, int] | None:
     """``(st_dev, st_ino)`` of *path*, or ``None`` when it is not a file."""
     try:
@@ -497,7 +507,7 @@ class RangeEntry:
                 self._reset_to(stat)
             elif self.stat is None or not self.stat.same_version(stat):
                 raise RangeSourceChanged(
-                    f"{self.source.key}: remote file changed during the read"
+                    f"{_shown(self.source)}: remote file changed during the read"
                 )
 
     def _reset_to(self, stat: SourceStat) -> None:
@@ -796,7 +806,7 @@ class RangeEntry:
                     while pos < job[1]:
                         piece = _read_exactly(stream[0], min(1 << 20, job[1] - pos))
                         if not piece:
-                            raise OSError(f"{source.key}: body ended at offset {pos}")
+                            raise OSError(f"{_shown(source)}: body ended at offset {pos}")
                         write(piece, pos)
                         pos += len(piece)
                     _count(bytes_fetched=job[1] - job[0])
@@ -857,7 +867,7 @@ class RangeEntry:
                 ident = _file_ident(self.data_path)
                 if held.st_nlink == 0 or ident != (held.st_dev, held.st_ino):
                     raise _DataFileReplaced(
-                        f"{self.source.key}: cache file replaced during the read"
+                        f"{_shown(self.source)}: cache file replaced during the read"
                     )
             raw = self._load_index()
             have = self.ranges
@@ -871,7 +881,7 @@ class RangeEntry:
                 # written belong to a file it already unlinked.
                 self._adopt(raw)
                 raise _DataFileReplaced(
-                    f"{self.source.key}: cache file replaced during the read"
+                    f"{_shown(self.source)}: cache file replaced during the read"
                 )
             self.ranges = coalesce([*have, *done])
             self._write_index(self.stat, self.data_path.name, self.ranges)

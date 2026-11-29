@@ -44,6 +44,7 @@ from typing import (
 )
 
 from torchfits._fits_structure import FitsStructureError, HduExtent, iter_fits_hdus
+from torchfits._sources.base import redact_uri, scrub_secrets
 from torchfits.http_util import HttpBlockedError, HttpRangeNotSatisfied
 
 from .range_cache import (
@@ -609,6 +610,13 @@ class Localized:
         return hdus[index]
 
     @property
+    def shown(self) -> str:
+        """The URL for messages (credentials and signatures redacted)."""
+        from torchfits._sources.base import redact_uri
+
+        return redact_uri(self.url)
+
+    @property
     def path(self) -> str:
         assert self.entry.data_path is not None
         return str(self.entry.data_path)
@@ -626,7 +634,7 @@ class Localized:
                     return hdu
                 except IndexError:
                     pass
-            raise HDUNotFoundError.for_request(self.url, hdu, len(self.hdus))
+            raise HDUNotFoundError.for_request(self.shown, hdu, len(self.hdus))
         if isinstance(hdu, str):
             import torchfits._C as cpp
 
@@ -635,7 +643,7 @@ class Localized:
                 return int(cpp.resolve_hdu_name_cached(self.path, hdu))
             except Exception as exc:  # noqa: BLE001 - re-raised typed
                 raise HDUNotFoundError.for_request(
-                    self.url, hdu, len(self.hdus)
+                    self.shown, hdu, len(self.hdus)
                 ) from exc
         raise PartialUnsupported(f"HDU selector {hdu!r}")
 
@@ -644,7 +652,7 @@ class Localized:
         if stat is None or stat.version != self.version:
             # The entry moved to another version (a change seen by another
             # reader of the same URL): what was planned is for the old one.
-            raise RangeSourceChanged(f"{self.url}: remote file changed")
+            raise RangeSourceChanged(f"{self.shown}: remote file changed")
 
     def ensure(self, ranges: Iterable[Range], *, defer: bool = False) -> None:
         self._check_version()
@@ -670,7 +678,11 @@ def _run(
                 continue
             raise
         except (PartialUnsupported, HttpRangeNotSatisfied) as exc:
-            _log.debug("partial read of %s not possible: %s", url, exc)
+            _log.debug(
+                "partial read of %s not possible: %s",
+                redact_uri(url),
+                scrub_secrets(str(exc)),
+            )
             return None
         except HttpBlockedError:
             raise

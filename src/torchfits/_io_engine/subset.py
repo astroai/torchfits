@@ -16,6 +16,7 @@ from ._hdu_lookup import (
     resolve_hdu_name,
 )
 from .paths import require_bz2_support
+from torchfits._sources.base import redact_uri
 
 
 def _remote_helpers() -> tuple[
@@ -56,7 +57,7 @@ def read_subset(
     elif is_vos_path(path):
         path = resolve_local_path(path)
     # Name the URL, not only the cache file, when a downloaded copy fails.
-    label = path if source == path else f"{source} (cached at {path})"
+    label = path if source == path else f"{redact_uri(source)} (cached at {path})"
 
     if isinstance(hdu, str):
         hdu = resolve_hdu_name(path, hdu)
@@ -80,7 +81,7 @@ def read_subset(
         # IO errors surface typed; wrapping them in RuntimeError would hide
         # FileNotFoundError/PermissionError from callers (r4a-05).
         if source != path:
-            exc.add_note(f"while reading the cached copy of {source}")
+            exc.add_note(f"while reading the cached copy of {redact_uri(source)}")
         raise
 
 
@@ -108,11 +109,11 @@ def _open_cached_copy(url: str, path: str, hdu: int | str) -> Any:
             hdu = int(cpp.resolve_hdu_name_cached(path, hdu))
         return cpp.SubsetReader(path, int(hdu))
     except OSError as exc:
-        exc.add_note(f"while reading the cached copy of {url} at {path}")
+        exc.add_note(f"while reading the cached copy of {redact_uri(url)} at {path}")
         raise
     except RuntimeError as exc:
         raise RuntimeError(
-            f"{exc} (reading the cached copy of {url} at {path})"
+            f"{exc} (reading the cached copy of {redact_uri(url)} at {path})"
         ) from exc
 
 
@@ -152,7 +153,7 @@ class _RemoteSubset:
         index = local.resolve(hdu)
         h = local.get(index)
         if not (h.is_compressed_image or h.xtension in ("PRIMARY", "IMAGE")):
-            raise ValueError(f"HDU {hdu!r} of {url} is not an image")
+            raise ValueError(f"HDU {hdu!r} of {redact_uri(url)} is not an image")
         return cls(url, hdu, local, index)
 
     def _relocalize(self) -> None:
@@ -160,7 +161,7 @@ class _RemoteSubset:
 
         local = localize_headers(self.url)
         if local is None:
-            raise OSError(f"{self.url}: partial read no longer possible")
+            raise OSError(f"{redact_uri(self.url)}: partial read no longer possible")
         self.close()
         self.local = local
         self.index = local.resolve(self.hdu_arg)
