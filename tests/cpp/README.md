@@ -1,6 +1,6 @@
 # `tests/cpp` — standalone C++ self-checks
 
-Seven small programs that exercise C++ behaviour the Python suite cannot reach
+Eight small programs that exercise C++ behaviour the Python suite cannot reach
 directly: SIMD byte-swaps, the `parallel_for` pool (nesting and fork safety),
 CFITSIO's open-mode conflict contract, `FitsReader`'s thread safety, and the
 shared read cache's descriptor handling.
@@ -86,6 +86,7 @@ Throughput and upstream-parity checks live in
 | `test_fork_after_pool.cpp` | that a child forked after the pool has started can still run `parallel_for` | no |
 | `test_open_for_write_conflict.cpp` | the CFITSIO contract `open_fits_for_write` relies on: a held READONLY handle makes a READWRITE open return `FILE_NOT_OPENED` (104) | yes |
 | `test_fitsreader_threads.cpp` | one `FitsReader` shared by 4 threads — CFITSIO keeps one mutable current-HDU cursor per handle, so unlocked queries could interleave into another HDU's answer. The full shape vector is compared, not just its first axis. | yes (≥ 2 usable HDUs) |
+| `test_tile_parallel_threads.cpp` | six threads reading and writing tile-compressed images through `core/tile_parallel` (PF-1/PF-2) at once: every read equals the source pixels and every write the serial bytes. The sanitizer harness for that code (its header gives the `-fsanitize=thread` build); the same behaviour runs under pytest as `tests/test_tile_parallel.py::test_concurrent_compressed_reads_and_writes`. | no (writes its own files) |
 | `test_raw_fd_retry.cpp` | that `get_shared_raw_fd` does not memoise a *failed* open: `chmod` the file unreadable (which leaves inode, size and mtime — the identity the invalidation watches — untouched), then make it readable again and require a live descriptor on the next call. Skips as root, where `chmod` cannot make `open` fail. | yes |
 
 `test_parallel_for_nesting`, `test_fork_after_pool`, `test_fitsreader_threads`

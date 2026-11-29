@@ -111,6 +111,7 @@ CASES=(
   "test_open_for_write_conflict|yes||@FIXTURE"
   "test_raw_fd_retry|yes||@FIXTURE"
   "test_fitsreader_threads|yes||@FIXTURE"
+  "test_tile_parallel_threads|yes||"
 )
 
 # --- run one check under a timeout -----------------------------------------
