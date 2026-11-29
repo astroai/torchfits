@@ -672,6 +672,18 @@ def test_header_sizes_the_file_cannot_hold_are_refused(tmp_path):
         torchfits.table.read_torch(bad, 1)
 
 
+def test_gzip_wrapped_compressed_table_still_reads(pair, tmp_path):
+    # The size cap allows for the wrapper's own ratio: a .gz file is smaller
+    # than the FITS bytes CFITSIO expands it to.
+    plain, packed = pair
+    wrapped = str(tmp_path / "packed.fits.gz")
+    with open(packed, "rb") as src, gzip.open(wrapped, "wb") as dst:
+        dst.write(src.read())
+    _same_torch(
+        torchfits.table.read_torch(plain, 2), torchfits.table.read_torch(wrapped, 2)
+    )
+
+
 def test_block_expanding_past_any_codec_ratio_is_refused(tmp_path):
     # Plausible for the file size, but a ~30-byte gzip block cannot expand
     # to 20 MB: refused before the tile buffers are allocated.

@@ -474,9 +474,14 @@ def _stored_limit(src: str) -> Optional[int]:
             magic = f.read(2)
     except (OSError, TypeError, ValueError):
         return None
-    # CFITSIO expands a gzip/compress file in memory: its FITS bytes can
-    # exceed the file size by the codec's ratio.
-    return size * 1032 if magic in (b"\x1f\x8b", b"\x1f\x9d") else size
+    # CFITSIO expands a wrapped file in memory: its FITS bytes exceed the
+    # file size by up to the wrapper's ratio (deflate: 1032:1; compress and
+    # bzip2 have no useful bound).
+    if magic == b"\x1f\x8b":
+        return size * 1032
+    if magic in (b"\x1f\x9d", b"BZ"):
+        return None
+    return size
 
 
 def _check_plausible(
