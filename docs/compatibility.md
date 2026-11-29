@@ -127,7 +127,9 @@ except for a `where=` predicate that compares a string column.
   results are deterministic and within the tolerances in
   [Accuracy of the robust statistics](api-transforms.md#accuracy-of-the-robust-statistics);
   pass `exact=True` for 1.3's full-frame values. Smaller images are
-  unchanged.
+  unchanged, and so is a large one whose sample holds fewer than 1,024
+  valid pixels: it is summarised from its own valid pixels (exactly, when
+  there are at most 131,072).
 - `float16` / `bfloat16` input returns `float16` / `bfloat16` from every
   transform (1.3 returned `float32` from the normalizers, clips and mesh
   background), computed in `float32`; a `float16` result too large for

@@ -290,7 +290,10 @@ def _group_values(
     (:func:`_sample_index`) *before* anything else is computed, so the
     upcast, the validity test and the selection all run on the sample. For
     the usual trailing reduction dims the flattening is a view and the
-    whole call reads only the sampled elements.
+    call reads only the sampled elements -- unless a group's sample holds
+    fewer than :func:`_sample_floor` valid elements: that group is then
+    sampled from its valid elements (:func:`_valid_sample`), which reads it
+    all (on CUDA/MPS every group's is built, to avoid a host read-back).
     """
     if mask is not None:
         shape = _broadcast_shape(x.shape, mask.shape)
@@ -301,15 +304,98 @@ def _group_values(
     flat = _flatten_dims(x, dims)
     mflat = None if mask is None else _flatten_dims(mask, dims)
     n = int(flat.shape[-1])
-    if max_samples is not None and n > max_samples:
-        idx = _sample_index(n, max_samples, flat.device)
-        flat = flat.index_select(-1, idx)
-        mflat = None if mflat is None else mflat.index_select(-1, idx)
+    if max_samples is None or n <= max_samples:
+        return _valid_or_nan(flat, mflat), shape_out
+    idx = _sample_index(n, max_samples, flat.device)
+    values = _valid_or_nan(
+        flat.index_select(-1, idx),
+        None if mflat is None else mflat.index_select(-1, idx),
+    )
+    # The fixed positions ignore validity: a mostly masked frame can have
+    # few or no valid pixels among them (all-NaN statistics where exact=True
+    # is finite). Such a group is summarised from its valid pixels instead.
+    sparse = (~torch.isnan(values)).sum(dim=-1, keepdim=True) < _sample_floor(
+        max_samples
+    )
+    if _can_sync(values):
+        rows = sparse.reshape(-1).nonzero().squeeze(1)
+        if rows.numel() == 0:
+            return values, shape_out
+        lead = values.shape[:-1]
+        values = values.reshape(-1, max_samples).clone()
+        values[rows] = _valid_sample(
+            flat.reshape(-1, n).index_select(0, rows),
+            None if mflat is None else mflat.reshape(-1, n).index_select(0, rows),
+            max_samples,
+        )
+        return values.reshape(*lead, max_samples), shape_out
+    # Accelerators: no host read-back, so every group's valid-pixel sample is
+    # built and the sparse groups take it (same values as the CPU branch).
+    return torch.where(sparse, _valid_sample(flat, mflat, max_samples), values), (
+        shape_out
+    )
+
+
+def _sample_floor(max_samples: int) -> int:
+    """Fewest valid pixels a fixed-position sample must hold: 1/128 of it
+    (1,024 of the default 131,072); fewer and the group's own valid pixels
+    are sampled instead (:func:`_valid_sample`)."""
+    return max(1, max_samples // 128)
+
+
+def _valid_or_nan(flat: torch.Tensor, mflat: torch.Tensor | None) -> torch.Tensor:
+    """*flat* in the stats dtype with masked and non-finite elements NaN."""
     flat = _stats_upcast(flat)
     valid = _finite(flat)
     if mflat is not None:
         valid = valid & mflat
-    return torch.where(valid, flat, _mask_fill(flat, "nan")), shape_out
+    return torch.where(valid, flat, _mask_fill(flat, "nan"))
+
+
+_JITTER_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def _valid_sample(
+    flat: torch.Tensor, mflat: torch.Tensor | None, m: int
+) -> torch.Tensor:
+    """``(*kept, m)`` values drawn from the *valid* elements of each group.
+
+    A group with at most ``m`` valid elements gets all of them (the rest of
+    the row is NaN), so its statistics are exact; a larger one gets one
+    element from each of ``m`` equal runs of its valid elements, in order,
+    at the same seeded jitter as :func:`_sample_index`. Fixed shapes and no
+    host read-back: the ``k``-th valid element is located by a search of the
+    running count of valid elements.
+    """
+    n = int(flat.shape[-1])
+    device = flat.device
+    valid = _finite(flat)
+    if mflat is not None:
+        valid = valid & mflat
+    count_dtype = torch.int32 if n < 2**31 else torch.int64
+    running = valid.cumsum(dim=-1, dtype=count_dtype)
+    n_valid = running[..., -1:].to(torch.int64)
+    key = (m, str(device))
+    jitter = _JITTER_CACHE.get(key)
+    if jitter is None:
+        # Fixed-point (24-bit) so the offsets are integer arithmetic: the
+        # same on every device, MPS (no float64) included.
+        gen = torch.Generator().manual_seed(_SAMPLE_SEED)
+        draws = torch.rand(m, generator=gen, dtype=torch.float64)
+        jitter = (draws * (1 << 24)).floor().to(torch.int64).to(device)
+        if len(_JITTER_CACHE) >= 16:
+            _JITTER_CACHE.clear()
+        _JITTER_CACHE[key] = jitter
+    k = torch.arange(m, dtype=torch.int64, device=device)
+    lo = torch.div(k * n_valid, m, rounding_mode="floor")
+    hi = torch.div((k + 1) * n_valid, m, rounding_mode="floor")
+    strided = lo + torch.bitwise_right_shift((hi - lo) * jitter, 24)
+    rank = torch.where(n_valid > m, strided, k)  # 0-based rank among valid
+    present = k < n_valid
+    pos = torch.searchsorted(running, (rank + 1).to(count_dtype))
+    pos = pos.clamp_max(n - 1)
+    picked = _stats_upcast(flat.gather(-1, pos))
+    return torch.where(present, picked, _mask_fill(picked, "nan"))
 
 
 def _nanquantile_last(values: torch.Tensor, q: Any) -> torch.Tensor:

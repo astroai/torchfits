@@ -132,6 +132,103 @@ class TestExactOptOut:
         assert torch.equal(both[1], _quantile(x, 0.98, (-2, -1)))
 
 
+def _sparse_outside_sample(groups: int = 2, side: int = 600) -> torch.Tensor:
+    """Frames whose 2000 valid pixels all miss the fixed sample positions
+    (group 0), next to one fully valid frame (group 1)."""
+    n = side * side
+    idx = _sample_index(n, FAST_STATS_SAMPLES, torch.device("cpu"))
+    outside = torch.ones(n, dtype=torch.bool)
+    outside[idx] = False
+    cand = outside.nonzero().flatten()
+    pick = cand[torch.linspace(0, len(cand) - 1, 2000).long()]
+    gen = torch.Generator().manual_seed(3)
+    x = 10.0 + 3.0 * torch.randn(groups, n, generator=gen)
+    x[0] = float("nan")
+    x[0, pick] = 10.0 + 3.0 * torch.randn(2000, generator=gen)
+    return x.reshape(groups, 1, side, side)
+
+
+class TestSparseValidFallback:
+    """A large group whose fixed sample holds too few valid pixels is
+    summarised from its own valid pixels (exact when they fit the sample)
+    instead of returning NaN."""
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            RobustNormalize,
+            BackgroundSubtract,
+            PercentileClipNormalize,
+            ZScaleNormalize,
+            SigmaNormalize,
+            lambda **kw: InterquantileScale(dim=(-3, -2, -1), **kw),
+        ],
+    )
+    def test_transforms_match_exact(self, make) -> None:
+        x = _sparse_outside_sample()
+        fast, exact = make()(x), make(exact=True)(x)
+        assert int(torch.isfinite(fast[0]).sum()) == 2000
+        assert torch.allclose(fast[0], exact[0], equal_nan=True, rtol=1e-5, atol=1e-5)
+
+    def test_estimate_background_is_exact_for_the_sparse_group(self) -> None:
+        x = _sparse_outside_sample()
+        (med, std), (emed, estd) = (
+            estimate_background(x),
+            estimate_background(x, exact=True),
+        )
+        assert torch.isfinite(med).all() and torch.isfinite(std).all()
+        assert torch.equal(med[0], emed[0]) and torch.equal(std[0], estd[0])
+        # The fully valid frame keeps its fixed-position sample.
+        assert torch.equal(
+            med[1].reshape(()),
+            _median(x[1:], (-3, -2, -1), max_samples=FAST_STATS_SAMPLES).reshape(()),
+        )
+
+    def test_random_sparse_frame_is_exact(self) -> None:
+        # ~0.55 % valid: about 730 of them land in the sample (< 1,024).
+        gen = torch.Generator().manual_seed(5)
+        x = torch.randn(1, 600, 600, generator=gen)
+        keep = torch.rand(x.shape, generator=gen) < 2000 / 360000
+        x = torch.where(keep, x, float("nan"))
+        got = _quantile(x, (0.1, 0.5, 0.9), (-2, -1), max_samples=FAST_STATS_SAMPLES)
+        want = _quantile(x, (0.1, 0.5, 0.9), (-2, -1))
+        assert torch.equal(got, want)
+
+    def test_mask_counts_as_invalid(self) -> None:
+        x = _sparse_outside_sample()
+        finite = torch.isfinite(x)
+        y = torch.where(finite, x, 0.0)  # all finite, invalid ones masked
+        got = _median(y, (-3, -2, -1), mask=finite, max_samples=FAST_STATS_SAMPLES)
+        want = _median(y, (-3, -2, -1), mask=finite)
+        assert torch.equal(got[0], want[0])
+
+    def test_valid_sample_of_a_large_valid_set_is_stratified(self) -> None:
+        m = 1000
+        x = torch.full((2, 200_000), float("nan"))
+        x[0, 50_000:60_000] = torch.arange(10_000, dtype=torch.float32)
+        x[1, ::7] = 1.0
+        out = helpers._valid_sample(x, None, m)
+        assert out.shape == (2, m) and bool(torch.isfinite(out).all())
+        # group 0: one value from each run of 10 consecutive valid values
+        runs = torch.div(out[0], 10, rounding_mode="floor")
+        assert torch.equal(runs, torch.arange(m, dtype=torch.float32))
+        few = helpers._valid_sample(x[:, :700], None, m)  # 100 valid in group 1
+        assert int(torch.isfinite(few[1]).sum()) == 100
+
+    def test_no_host_sync_and_same_values(self) -> None:
+        from host_sync_guard import no_host_sync
+
+        x = _sparse_outside_sample()
+        cpu = _quantile(x, (0.25, 0.5), (-3, -2, -1), max_samples=FAST_STATS_SAMPLES)
+        with no_host_sync():
+            accel = _quantile(
+                x, (0.25, 0.5), (-3, -2, -1), max_samples=FAST_STATS_SAMPLES
+            )
+            RobustNormalize()(x)
+            estimate_background(x)
+        assert torch.equal(cpu, accel)
+
+
 class TestZScaleIrafCompaction:
     def test_matches_full_sort_reference(self) -> None:
         # The searchsorted compaction picks exactly the pixels a stride over

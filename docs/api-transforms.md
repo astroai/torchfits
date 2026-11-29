@@ -237,13 +237,22 @@ Medians, MADs, percentiles and quantiles (every transform built on them:
 
 - **Groups of up to 131,072 pixels are always exact** — every cutout up to
   362 × 362 — and match `numpy.nanmedian` / `numpy.nanpercentile` (linear
-  interpolation).
+  interpolation). The count includes masked and NaN pixels.
 - A larger group with `exact=False` (the **default**) reads a fixed, seeded,
   stratified subsample of 131,072 of its pixels — one pixel drawn at random
   from each of 131,072 equal runs of the frame, the same pixels on every call
-  and every device. The result is the exact quantile of a rank within about
-  `sqrt(q (1 - q) / 131072)` of `q`: ±0.14 % in rank for the median, ±0.03 %
-  for the 1st/99th percentile (one standard error).
+  and every device. Masked and non-finite pixels in the sample are dropped,
+  so the effective sample is `k ≈ f × 131072` for a valid fraction `f`, and
+  the result is the exact quantile of a rank within about
+  `sqrt(q (1 - q) / k)` of `q`: for a fully valid frame ±0.14 % in rank for
+  the median, ±0.03 % for the 1st/99th percentile (one standard error).
+- A large group whose sample holds fewer than 1,024 valid pixels (under
+  about 0.8 % valid) is summarised from its own valid pixels instead: all of
+  them — the exact result — when there are at most 131,072, otherwise one
+  from each of 131,072 equal runs of them. A sparse frame therefore never
+  returns NaN where `exact=True` is finite. On CUDA/MPS this valid-pixel
+  sample is built for every large group (selected per group without a host
+  synchronisation), which adds a pass over the frame.
 - `exact=True` uses every pixel: the full-frame result of earlier releases,
   bit for bit.
 
