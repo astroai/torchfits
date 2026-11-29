@@ -45,6 +45,12 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
         dest="preview",
         help="preview row count (default: 5; 0 = schema only)",
     )
+    parser.add_argument(
+        "-c",
+        "--columns",
+        default=None,
+        help="comma-separated columns to show, in this order (default: all)",
+    )
     add_emit_format_args(parser)
     parser.set_defaults(func=run)
 
@@ -63,22 +69,38 @@ def _complex_type_name(info: Any) -> str:
     return base
 
 
+def _selected_columns(header: Any, wanted: list[str] | None, where: str) -> list[Any]:
+    """Column metadata in file order, or in ``wanted`` order (``--columns``)."""
+    columns = list(iter_table_columns(header))
+    if wanted is None:
+        return columns
+    by_name = {col.name: col for col in columns}
+    missing = [name for name in wanted if name not in by_name]
+    if missing:
+        raise UsageError(f"{where}: --columns: unknown column(s): {', '.join(missing)}")
+    return [by_name[name] for name in dict.fromkeys(wanted)]
+
+
 def _schema_fields(
-    path: str, hdu: int, header: Any, complex_names: set[str]
+    path: str,
+    hdu: int,
+    header: Any,
+    complex_names: set[str],
+    wanted: list[str] | None = None,
 ) -> list[dict[str, str]]:
-    """Column name/type list in file order.
+    """Column name/type list in file order (or ``wanted`` order).
 
     Arrow has no complex type, so complex columns (TFORM ``C``/``M``) are
     described from the header and every other column from the Arrow schema.
     """
-    columns = list(iter_table_columns(header))
+    columns = _selected_columns(header, wanted, f"{path}:{hdu}")
     arrow_names = [col.name for col in columns if col.name not in complex_names]
     arrow_types: dict[str, str] = {}
     if arrow_names:
         schema = tf_table.schema(
             path,
             hdu=hdu,
-            columns=arrow_names if complex_names else None,
+            columns=arrow_names if complex_names or wanted else None,
             decode_errors=_PREVIEW_DECODE_ERRORS,
         )
         arrow_types = {field.name: str(field.type) for field in schema}
@@ -94,12 +116,17 @@ def _schema_fields(
 
 
 def _preview_rows(
-    path: str, hdu: int, limit: int, header: Any, complex_names: set[str]
+    path: str,
+    hdu: int,
+    limit: int,
+    header: Any,
+    complex_names: set[str],
+    wanted: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """The first ``limit`` rows as JSON-ready dicts (complex via read_torch)."""
     if limit <= 0:
         return []
-    names = [col.name for col in iter_table_columns(header)]
+    names = [col.name for col in _selected_columns(header, wanted, path)]
     columns: dict[str, list[Any]] = {}
     num_rows = 0
     arrow_names = [name for name in names if name not in complex_names]
@@ -107,21 +134,22 @@ def _preview_rows(
         arrow_table = tf_table.read(
             path,
             hdu=hdu,
-            columns=arrow_names if complex_names else None,
+            columns=arrow_names if complex_names or wanted else None,
             row_slice=slice(0, limit),
             decode_errors=_PREVIEW_DECODE_ERRORS,
         )
         num_rows = arrow_table.num_rows
         for name in arrow_table.column_names:
             columns[name] = arrow_table.column(name).to_pylist()
-    if complex_names:
+    complex_selected = [name for name in names if name in complex_names]
+    if complex_selected:
         total = int(header.get("NAXIS2", 0) or 0)
         count = min(limit, total)
         if count > 0:
             tensors = tf_table.read_torch(
                 path,
                 hdu=hdu,
-                columns=[name for name in names if name in complex_names],
+                columns=complex_selected,
                 start_row=1,
                 num_rows=count,
             )
@@ -141,6 +169,11 @@ def run(args: argparse.Namespace) -> int:
         # Every other numeric flag (-j, -J) rejects negatives; -n silently
         # rendering zero rows would read as "this table has no rows".
         raise UsageError(f"--rows must be >= 0 (0 = schema only), got {args.preview}")
+    wanted = None
+    if args.columns is not None:
+        wanted = [part.strip() for part in args.columns.split(",") if part.strip()]
+        if not wanted:
+            raise UsageError("--columns requires at least one column name")
     paths = resolve_paths(args.paths, use_stdin=args.stdin)
     records: list[dict[str, Any]] = []
     for path in paths:
@@ -157,11 +190,13 @@ def run(args: argparse.Namespace) -> int:
                         "file": path,
                         "hdu": index,
                         "name": header_extname(header, index),
-                        "schema": _schema_fields(path, index, header, complex_names),
+                        "schema": _schema_fields(
+                            path, index, header, complex_names, wanted
+                        ),
                         "nrows": int(header.get("NAXIS2", 0)),
                     }
                     record["preview"] = _preview_rows(
-                        path, index, args.preview, header, complex_names
+                        path, index, args.preview, header, complex_names, wanted
                     )
                     records.append(record)
         except CliError:

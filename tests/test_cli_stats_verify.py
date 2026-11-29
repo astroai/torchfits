@@ -370,3 +370,31 @@ def test_every_subcommand_reports_a_missing_hdu_as_usage_error(tmp_path, argv, c
     fields = {"img": img, "tbl": tbl, "out": tmp_path / "out", "dir": tmp_path / "d"}
     assert main([a.format(**fields) for a in argv]) == 2
     assert "out of range" in capsys.readouterr().err
+
+
+def test_table_columns_select_and_order(tmp_path, capsys):
+    """``table -c`` (ftlist ``columns=``) lists only the named columns, in
+    that order, complex columns included; an unknown name is exit 2."""
+    from torchfits.cli.main import main
+
+    path = tmp_path / "cols.fits"
+    tf_table.write(
+        str(path),
+        {
+            "A": np.arange(4, dtype=np.int32),
+            "B": np.arange(4) / 2.0,
+            "Z": (np.arange(4) + 1j).astype(np.complex64),
+        },
+    )
+    assert main(["table", str(path), "-c", "Z,A", "-n", "2", "-f", "json"]) == 0
+    (record,) = json.loads(capsys.readouterr().out)
+    assert [f["name"] for f in record["schema"]] == ["Z", "A"]
+    assert record["preview"] == [
+        {"Z": {"re": 0.0, "im": 1.0}, "A": 0},
+        {"Z": {"re": 1.0, "im": 1.0}, "A": 1},
+    ]
+    assert main(["table", str(path), "-c", "B", "-n", "1", "-f", "json"]) == 0
+    (record,) = json.loads(capsys.readouterr().out)
+    assert record["preview"] == [{"B": 0.0}]
+    assert main(["table", str(path), "-c", "A,NOPE"]) == 2
+    assert "NOPE" in capsys.readouterr().err

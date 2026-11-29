@@ -307,7 +307,14 @@ torchfits table catalog.fits -e 1 -n 5 -f json
 
 # Schema only, no preview rows
 torchfits table catalog.fits -e 1 -n 0
+
+# Only some columns, in this order (ftlist columns=RA,DEC)
+torchfits table catalog.fits -e 1 -c RA,DEC -n 10
 ```
+
+`-c` / `--columns` limits the schema and the preview to the named columns, in
+the order given; every listed table must have them (select it with `-e`), else
+the command is a usage error (exit `2`).
 
 `-n` / `--rows` takes a non-negative count; a negative value is a usage error (exit `2`).
 
