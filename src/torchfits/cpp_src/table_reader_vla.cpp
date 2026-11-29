@@ -198,6 +198,25 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
                 std::to_string(row) + ": heap range exceeds HDU extent");
         }
     }
+    // Each row lies inside the heap, but rows may share or overlap cells,
+    // so the decoded size is bounded per row, not in sum: a small file whose
+    // many descriptors all name the whole heap would make the allocation
+    // below (and its fill) arbitrarily large. The rows asked for may decode
+    // to at most the heap present in the HDU, or kSharedDecodeFloor bytes
+    // when that is larger (legitimately shared cells in a small heap).
+    {
+        constexpr uint64_t kSharedDecodeFloor = 256ULL << 20;
+        const uint64_t heap_present = static_cast<uint64_t>(data_extent - heap_base);
+        const uint64_t decoded = static_cast<uint64_t>(total_size) * elem_bytes;
+        if (decoded > std::max(heap_present, kSharedDecodeFloor)) {
+            throw std::runtime_error(
+                "Invalid VLA geometry for column " + col.name + " rows " +
+                std::to_string(start_row) + "-" + std::to_string(start_row + num_rows - 1) +
+                ": descriptors decode to " + std::to_string(decoded) +
+                " bytes, more than the " + std::to_string(heap_present) +
+                "-byte heap they point into (shared or overlapping cells)");
+        }
+    }
 
     native::Tensor values = native::empty(
         {total}, native::TensorOptions().dtype(col.torch_type)

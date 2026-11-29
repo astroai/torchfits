@@ -212,3 +212,23 @@ def test_p_descriptor_fields_are_unsigned(tmp_path, field):
         with pytest.raises(RuntimeError, match="exceeds HDU extent") as info:
             read()
         assert "negative" not in str(info.value)
+
+
+def test_descriptors_sharing_the_heap_cannot_force_a_huge_allocation(tmp_path):
+    """Every row may lie inside the heap and still name the same cells: 20k
+    descriptors of one 64 KiB cell would decode to 1.3 GB from a 220 KB file.
+    The decoded size of the rows read is capped by the heap present (or 256
+    MiB, for legitimately shared cells in a small heap)."""
+    cell = np.arange(16384, dtype=">i4")
+    path = str(tmp_path / "shared_heap.fits")
+    _write(path, "J", [(cell.size, 0)] * 20_000, cell.tobytes())
+    for read in (
+        lambda: T.read_torch(path, hdu=1),
+        lambda: T.read(path, hdu=1),
+        lambda: T.read_torch(path, hdu=1, start_row=100, num_rows=19_000),
+    ):
+        with pytest.raises(RuntimeError, match="Invalid VLA geometry.*decode to"):
+            read()
+    # A window that fits under the cap still reads.
+    rows = T.read_torch(path, hdu=1, start_row=1, num_rows=3)["V"]
+    assert [r.tolist() for r in rows] == [cell.tolist()] * 3
