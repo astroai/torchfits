@@ -443,9 +443,11 @@ from a pool thread stay on the calling thread, exactly as before.
 `_core.set_tile_parallel_min_pixels()` and `_core.tile_parallel_stats()`
 exist for tests and benchmarks. On a 4-core host, full reads and large cutouts
 of RICE / GZIP / PLIO images run 2.5-3.5x faster and compressed writes
-2-3.5x; HCOMPRESS gains little (1.1-1.4x reads), because CFITSIO's HCOMPRESS
-bit coder keeps its state in statics and holds the global CFITSIO lock while
-it runs. In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
+2-3.5x. HCOMPRESS used to gain little (1.1-1.4x reads), because CFITSIO's
+HCOMPRESS bit coder kept its state in statics under the global CFITSIO lock;
+with that state per call (see "Vendored CFITSIO patches") a 4096x4096 `int16`
+HCOMPRESS read takes 120 ms (was 360 ms with the lock) and a write 90 ms (was
+255 ms). In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
 small number) so workers do not each fan out over every core.
 
 ### Handle / metadata thread safety
@@ -580,6 +582,33 @@ Such a file now raises `RuntimeError` (or `OSError` from header-only calls)
 instead of crashing the process; `tests/test_cfitsio_backports.py` holds the
 crafted inputs. The vendor stamp covers the patches, so a tree vendored
 before one was added is re-vendored (git checkout) or refused by the build.
+
+Six more make CFITSIO safe to call from several threads at once, which the
+tile-parallel paths and multi-threaded data loaders do (none is upstream yet;
+each patch header says so):
+
+- `hcompress-reentrant`, `hdecompress-reentrant`: the `HCOMPRESS_1` encoder
+  and decoder kept their bit-stream state in file-scope statics and held the
+  global CFITSIO lock for a whole tile; the state is now per call and the
+  lock is gone, so HCOMPRESS tiles are coded concurrently. Output bytes and
+  pixels are unchanged (a differential check of the two coders over 17k
+  random tiles, all scales, smoothing on and off, found no difference);
+- `randoms-publish`: the dither random-number table was published before it
+  was filled, so a thread starting to (de)quantize while another initialised
+  it could use zeros;
+- `pthread-status`: the `FFLOCK` macro stored every lock result in a shared
+  global, a data race on every locked call;
+- `file-close-lock`: the disk driver released a handle-table slot outside the
+  lock that concurrent opens scan the table under;
+- `thread-safe-lazy-init`: the "initialised" flag, the stream driver number
+  and the decimal-point cache, computed on first use and read without the
+  lock, are published with release/acquire atomics.
+
+`tests/cpp/test_cfitsio_open_close_threads.cpp` (concurrent first opens,
+opens, creates and closes) and `tests/cpp/test_tile_parallel_threads.cpp`
+are the ThreadSanitizer harnesses for these: built with CFITSIO compiled
+with `-fsanitize=thread`, they reported 956 and 376 races before the patches
+and none after.
 
 ---
 
