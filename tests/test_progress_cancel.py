@@ -156,10 +156,13 @@ def test_cli_interrupt_leaves_only_complete_outputs(
     assert "interrupted" in capsys.readouterr().err
     left = _listing(out)
     # Only finished outputs, each a complete compressed file; no temp files.
-    assert "in1.fits" not in left
-    assert all(name.startswith("in") and name.endswith(".fits") for name in left), left
+    # --out-dir names outputs like fpack: NAME.fz
+    assert "in1.fits.fz" not in left
+    assert all(name.startswith("in") and name.endswith(".fits.fz") for name in left), (
+        left
+    )
     for name in left:
-        source = tmp_path / name
+        source = tmp_path / name.removesuffix(".fz")
         assert torch.equal(
             torchfits.read(str(out / name), hdu=1), torchfits.read(str(source))
         )
