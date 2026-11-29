@@ -342,11 +342,56 @@ def _compress_to(
     moved to HDU 1 (every later HDU then sits one index further)."""
     with torchfits.open(input_path) as hdul:
         primary_image = len(hdul) > 0 and _naxis_has_data(hdul[0].header)
+        sums = {
+            index: (
+                hdul[index].header.get("CHECKSUM"),
+                hdul[index].header.get("DATASUM"),
+            )
+            for index in range(len(hdul))
+            if "CHECKSUM" in hdul[index].header or "DATASUM" in hdul[index].header
+        }
         torchfits.write(
             output_path, hdul, overwrite=True, compress=algorithm, **options
         )
-    if not primary_image:
-        return False
+    moved = _mark_moved_primary(output_path) if primary_image else False
+    _restamp_checksums(output_path, sums, shift=int(moved))
+    return moved
+
+
+def _restamp_checksums(
+    path: str, sums: dict[int, tuple[Any, Any]], *, shift: int
+) -> None:
+    """Keep checksums on the HDUs that had them, as fpack does.
+
+    The rewrite drops CHECKSUM/DATASUM. Every output HDU whose input HDU
+    carried them gets fresh ones; a compressed image also keeps the original
+    HDU's values as ZHECKSUM/ZDATASUM (fpack's cards, which funpack uses to
+    restore them), and the empty primary in front of a moved primary image
+    is stamped too. HDUs without checksums do not gain them.
+    """
+    if not sums:
+        return
+    targets: list[int] = []
+    for index, (checksum, datasum) in sorted(sums.items()):
+        out = index + shift
+        header = torchfits.read_header(path, out)
+        if is_compressed_image_header(header):
+            cards: dict[str, Any] = {}
+            if checksum is not None:
+                cards["ZHECKSUM"] = (str(checksum), "original HDU checksum")
+            if datasum is not None:
+                cards["ZDATASUM"] = (str(datasum), "original data unit checksum")
+            torchfits.io._write_header_cards_if_supported(path, out, cards)
+        targets.append(out)
+    if shift and 0 in sums:
+        targets.append(0)
+    for out in sorted(set(targets)):
+        torchfits.write_checksums(path, out)
+    torchfits.io._invalidate_path_caches(path)
+
+
+def _mark_moved_primary(output_path: str) -> bool:
+    """Flag a primary image that ``write`` moved to HDU 1 with ZSIMPLE."""
     # A FITS primary cannot be compressed: the image moves to HDU 1 behind an
     # empty primary. Record that with ZSIMPLE (as fpack / CFITSIO do) so
     # decompress can put it back as the primary.
@@ -437,11 +482,25 @@ def _decompress_to(input_path: str, output_path: str) -> None:
         if restore_primary:
             hdus = hdus[1:]
             compressed = compressed[1:]
+        # Which HDUs carried checksums: a plain HDU its CHECKSUM/DATASUM, a
+        # compressed image the original's ZHECKSUM/ZDATASUM (fpack's cards).
+        # The rewrite drops them; funpack writes fresh ones, and so do we.
+        stamp = [
+            any(
+                key in hdu.header
+                for key in (
+                    ("ZHECKSUM", "ZDATASUM") if comp else ("CHECKSUM", "DATASUM")
+                )
+            )
+            for hdu, comp in zip(hdus, compressed)
+        ]
         torchfits.write(
             output_path, torchfits.HDUList(hdus), overwrite=True, compress=False
         )
     for index, was_compressed in enumerate(compressed):
         if not was_compressed:
+            if stamp[index]:
+                torchfits.write_checksums(output_path, index)
             continue
         header = torchfits.read_header(output_path, index)
         leaked = [key for key in _RESTORE_CARDS if key in header]
@@ -449,16 +508,13 @@ def _decompress_to(input_path: str, output_path: str) -> None:
         # imcopy) treats that EXTNAME as compression bookkeeping and drops it.
         if str(header.get("EXTNAME", "")).strip() == "COMPRESSED_IMAGE":
             leaked.append("EXTNAME")
-        # ZHECKSUM/ZDATASUM: the original HDU carried checksums. funpack
-        # writes fresh ones for the expanded HDU; so does decompress.
-        had_sums = "ZHECKSUM" in header or "ZDATASUM" in header
         for key in leaked:
             torchfits.io._delete_header_key_if_supported(output_path, index, key)
-        if had_sums:
+        if stamp[index]:
             torchfits.write_checksums(output_path, index)
-            torchfits.io._invalidate_path_caches(output_path)
         elif leaked:
             _refresh_checksums(output_path, index)
+    torchfits.io._invalidate_path_caches(output_path)
 
 
 def _rewrite_file(
@@ -774,6 +830,10 @@ def run_compress(args: argparse.Namespace) -> int:
         tables["mode"] = "table-only"
     rows = getattr(args, "table_rows", None)
     if rows is not None:
+        if tables["mode"] is None:
+            # Like the other mode-specific flags (quantization without a
+            # float image, PNG flags on table convert): refused, not ignored.
+            raise UsageError("--table-rows applies only with --table or --table-only")
         if rows < 1:
             raise UsageError(f"invalid --table-rows {rows}: must be positive")
         tables["rows"] = rows

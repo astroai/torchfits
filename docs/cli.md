@@ -575,7 +575,7 @@ without writing the output.
 | `--int-to-float` | off | Compress integer images as quantized floats, like `fpack -i2f` (lossy; default level `4` even with `GZIP_1`). Physical values (`BSCALE`/`BZERO` applied, `BLANK` pixels as NaN) are stored, so `decompress` writes them as `BITPIX = -32`. Not with `PLIO_1` or `-q 0`. |
 | `--table` | off | Also tile-compress every binary table with rows (lossless; fpack's per-column codecs: `RICE_1` for 32-bit integers, `GZIP_2` for other numbers, `GZIP_1` for the rest). Not with `--split hdu`. |
 | `--table-only` | off | Tile-compress binary tables only; every other HDU is copied byte for byte (images stay as they are). Does not load PyTorch. |
-| `--table-rows N` | about 10 MB of rows | Rows per table tile, with `--table` / `--table-only` |
+| `--table-rows N` | about 10 MB of rows | Rows per table tile; requires `--table` or `--table-only` (alone it is a usage error, exit `2`) |
 
 ```bash
 # Compress losslessly with default GZIP_1
@@ -616,6 +616,14 @@ name with `.fz` appended (`science.fits` -> `science.fits.fz`; a name that
 already ends in `.fz` is kept). Two inputs whose output names would collide are
 a usage error (exit `2`).
 
+Checksums are kept as `fpack` keeps them: every output HDU whose input HDU
+carried `CHECKSUM`/`DATASUM` gets fresh ones, and a compressed HDU also stores
+the original HDU's values as `ZHECKSUM`/`ZDATASUM`, which `decompress` (and
+`funpack`) use to restore checksums on the expanded HDU. The empty primary put
+in front of a moved primary image is stamped when that image had checksums.
+HDUs without checksums do not gain them (`fpack` stamps every HDU; run
+`torchfits setkey OUT --checksum -e all` for that).
+
 The same controls are keyword arguments of [`torchfits.write()`](api-core-io.md#write)
 (`tile_shape=`, `quantize_level=`, `quantize_method=`, `dither_seed=`,
 `int_to_float=`); note that `tile_shape` is in tensor axis order (rows first)
@@ -650,6 +658,11 @@ torchfits decompress *.fits.fz --out-dir /tmp/uncompressed -J 0
 
 With `--out-dir`, a trailing `.fz` is dropped from each output name, as
 `funpack` does (`science.fits.fz` -> `science.fits`; other names are kept).
+
+An expanded HDU gets fresh `CHECKSUM`/`DATASUM` when the original carried them
+(`ZHECKSUM`/`ZDATASUM` on a compressed HDU, `CHECKSUM`/`DATASUM` on a copied
+one), and fpack's default `EXTNAME = 'COMPRESSED_IMAGE'` is dropped, as
+`funpack` drops it.
 
 ---
 

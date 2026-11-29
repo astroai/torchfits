@@ -404,7 +404,12 @@ Runnable examples for each feature:
   the whole file; `compress --out-dir` names its outputs `NAME.fz` and
   `decompress --out-dir` drops a trailing `.fz`, as fpack / funpack do (1.3
   kept the input name, so a compressed file could be called `x.fits` and an
-  expanded one `x.fits.fz`).
+  expanded one `x.fits.fz`); `compress` keeps checksums like fpack (fresh
+  `CHECKSUM`/`DATASUM` on HDUs that had them, the originals in
+  `ZHECKSUM`/`ZDATASUM`) and `decompress` restores them (1.3 dropped every
+  checksum); `decompress` drops fpack's default `EXTNAME = 'COMPRESSED_IMAGE'`;
+  `compress --table-rows` without `--table`/`--table-only` is a usage error
+  (1.3 ignored it).
 
 - Header cards that contradicted the data are no longer written: a
   `BZERO`/`BSCALE` in `header=` no longer shifts an `int8` image by 128,

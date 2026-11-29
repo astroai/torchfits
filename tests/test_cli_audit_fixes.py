@@ -370,6 +370,68 @@ def test_compressed_primary_image_expands_with_funpack(tmp_path):
     assert torchfits.read_header(str(out), 0).get("OBJECT") == "M31"
 
 
+def test_decompress_restamps_checksums_the_original_had(tmp_path):
+    """An HDU compressed with checksums (kept as ZHECKSUM/ZDATASUM) expands
+    with fresh CHECKSUM/DATASUM, as funpack writes them; one without stays
+    without."""
+    image = torch.arange(12, dtype=torch.int16).reshape(3, 4)
+    for checksum in (True, False):
+        src = tmp_path / f"img{checksum}.fits"
+        torchfits.write(str(src), image, checksum=checksum)
+        packed = tmp_path / f"img{checksum}.fits.fz"
+        restored = tmp_path / f"out{checksum}.fits"
+        assert main(["compress", str(src), str(packed)]) == 0
+        assert main(["decompress", str(packed), str(restored)]) == 0
+        header = torchfits.read_header(str(restored), 0)
+        assert ("CHECKSUM" in header) is checksum
+        assert "ZHECKSUM" not in header and "ZDATASUM" not in header
+        if checksum:
+            assert torchfits.verify_checksums(str(restored), hdu=0)["status"] == "ok"
+
+
+def test_compress_keeps_checksums_like_fpack(tmp_path):
+    """fpack keeps an HDU's checksums: the compressed HDU gets fresh
+    CHECKSUM/DATASUM and the original values as ZHECKSUM/ZDATASUM; copied
+    HDUs keep theirs. ``compress`` used to drop them all."""
+    path = tmp_path / "mef.fits"
+    image = torch.arange(12, dtype=torch.int16).reshape(3, 4)
+    torchfits.write(str(path), [image, image.float()])
+    torchfits.write_checksums(str(path), hdu=0)
+    with torchfits.table.writer(str(path), append=True, checksum=True) as w:
+        w.write({"ID": np.arange(5, dtype=np.int32)})
+    original = torchfits.read_header(str(path), 0)
+    for flags in ([], ["--table"]):
+        packed = tmp_path / f"mef{len(flags)}.fits.fz"
+        assert main(["compress", *flags, str(path), str(packed)]) == 0
+        with torchfits.open(str(packed)) as hdul:
+            count = len(hdul)
+        sums = {
+            i: torchfits.verify_checksums(str(packed), hdu=i)["status"]
+            for i in range(count)
+        }
+        # 0: new empty primary, 1: the moved primary image, 2: image without
+        # checksums, 3: the table.
+        assert sums == {0: "ok", 1: "ok", 2: "no_checksums", 3: "ok"}, sums
+        moved = torchfits.read_header(str(packed), 1)
+        assert moved["ZHECKSUM"] == original["CHECKSUM"]
+        assert str(moved["ZDATASUM"]) == str(original["DATASUM"])
+        restored = tmp_path / f"back{len(flags)}.fits"
+        assert main(["decompress", str(packed), str(restored)]) == 0
+        statuses = [
+            torchfits.verify_checksums(str(restored), hdu=i)["status"] for i in range(3)
+        ]
+        assert statuses == ["ok", "no_checksums", "ok"]
+
+
+def test_table_rows_requires_table_mode(tmp_path, capsys):
+    src = tmp_path / "img.fits"
+    torchfits.write(str(src), torch.zeros(4, 4))
+    out = tmp_path / "img.fits.fz"
+    assert main(["compress", str(src), str(out), "--table-rows", "10"]) == 2
+    assert "--table-rows" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_decompress_keeps_empty_primary_of_mef(tmp_path):
     # Hand-built: a data-less primary followed by two float32 image extensions.
     def block(cards, data=b""):

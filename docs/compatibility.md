@@ -240,6 +240,9 @@ except for a `where=` predicate that compares a string column.
   the whole file); `copy -e` extracts HDUs.
 - `compress --out-dir` writes `NAME.fz` and `decompress --out-dir` drops a
   trailing `.fz` (fpack / funpack naming); 1.3 kept the input file name.
+- `compress` keeps checksums (fpack style, with `ZHECKSUM`/`ZDATASUM`) and
+  `decompress` restores them; 1.3 dropped them. `compress --table-rows`
+  without `--table` / `--table-only` is a usage error (exit `2`).
 - `table` previews are strict JSON: complex values are `{"re", "im"}` objects
   and undecodable bytes become U+FFFD.
 
