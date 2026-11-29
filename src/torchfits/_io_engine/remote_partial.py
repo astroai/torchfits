@@ -187,7 +187,7 @@ class Hdu:
 # ---------------------------------------------------------------------------
 
 _index_lock = threading.Lock()
-_index_memo: dict[tuple[str, str], list[Hdu]] = {}
+_index_memo: dict[tuple[str, str], _Walk] = {}
 
 
 def open_entry(url: str) -> RangeEntry:
@@ -197,33 +197,63 @@ def open_entry(url: str) -> RangeEntry:
     return entry
 
 
-def hdu_index(entry: RangeEntry) -> list[Hdu]:
-    """Every HDU of the remote file, walked by Range requests (headers only)."""
+@dataclass
+class _Walk:
+    """The HDUs walked so far for one remote file version."""
+
+    hdus: list[Hdu]
+    complete: bool = False
+
+
+def hdu_index(entry: RangeEntry, upto: int | None = None) -> list[Hdu]:
+    """HDUs of the remote file, walked by Range requests (headers only).
+
+    With *upto*, the walk stops once HDU *upto* is known (or the file ends):
+    reaching HDU *k* costs the headers of HDUs 0..k, not of the whole file.
+    Without it every HDU is walked. The result is a prefix of the HDU list
+    when the walk stopped early.
+    """
     assert entry.stat is not None
     key = (entry.digest, entry.stat.version)
-    with _index_lock:
-        found = _index_memo.get(key)
-    if found is not None:
-        # The memo outlives the cached bytes (eviction, another cache
-        # directory): make sure every header is still there -- a no-op when
-        # it is, and concurrent ranged GETs instead of a walk when not.
-        entry.ensure([(h.extent.header_start, h.data_start) for h in found], gap=0)
-        return found
-    reader = entry.reader(readahead=HEADER_READAHEAD)
-    try:
-        hdus = [
-            Hdu(extent)
-            for extent in iter_fits_hdus(
-                cast(Any, reader), entry.size, check_data=False
+    with entry._lock:
+        with _index_lock:
+            walk = _index_memo.get(key)
+        if walk is None:
+            walk = _Walk([])
+        else:
+            # The memo outlives the cached bytes (eviction, another cache
+            # directory): make sure every known header is still there -- a
+            # no-op when it is, concurrent ranged GETs instead of a walk
+            # when not.
+            entry.ensure(
+                [(h.extent.header_start, h.data_start) for h in walk.hdus], gap=0
             )
-        ]
-    except FitsStructureError as exc:
-        raise PartialUnsupported(f"not a plain FITS file: {exc}") from exc
-    with _index_lock:
-        if len(_index_memo) > 256:
-            _index_memo.clear()
-        _index_memo[key] = hdus
-    return hdus
+        target = upto if upto is not None else -1
+        if not walk.complete and (upto is None or target >= len(walk.hdus)):
+            if walk.hdus:
+                last = walk.hdus[-1].extent
+                start = (last.index + 1, min(last.end, entry.size))
+            else:
+                start = (0, 0)
+            reader = entry.reader(readahead=HEADER_READAHEAD)
+            reader.seek(start[1])
+            try:
+                complete = True
+                for extent in iter_fits_hdus(
+                    cast(Any, reader), entry.size, check_data=False, start=start
+                ):
+                    walk.hdus.append(Hdu(extent))
+                    if upto is not None and extent.index >= upto:
+                        complete = False
+                        break
+            except FitsStructureError as exc:
+                raise PartialUnsupported(f"not a plain FITS file: {exc}") from exc
+            walk.complete = complete
+        with _index_lock:
+            if len(_index_memo) > 256:
+                _index_memo.clear()
+            _index_memo[key] = walk
+        return walk.hdus
 
 
 # ---------------------------------------------------------------------------
@@ -514,12 +544,25 @@ class Localized:
 
     url: str
     entry: RangeEntry
-    hdus: list[Hdu]
     version: str = ""
 
     def __post_init__(self) -> None:
         if not self.version and self.entry.stat is not None:
             self.version = self.entry.stat.version
+
+    @property
+    def hdus(self) -> list[Hdu]:
+        """Every HDU (walks the whole file's headers once)."""
+        self._check_version()
+        return hdu_index(self.entry)
+
+    def get(self, index: int) -> Hdu:
+        """HDU *index*, walking only as far as it; IndexError past the end."""
+        self._check_version()
+        hdus = hdu_index(self.entry, upto=index)
+        if index >= len(hdus):
+            raise IndexError(index)
+        return hdus[index]
 
     @property
     def path(self) -> str:
@@ -533,12 +576,17 @@ class Localized:
         if isinstance(hdu, bool):
             raise PartialUnsupported("bool HDU")
         if isinstance(hdu, int):
-            if 0 <= hdu < len(self.hdus):
-                return hdu
+            if hdu >= 0:
+                try:
+                    self.get(hdu)
+                    return hdu
+                except IndexError:
+                    pass
             raise HDUNotFoundError.for_request(self.url, hdu, len(self.hdus))
         if isinstance(hdu, str):
             import torchfits._C as cpp
 
+            self.hdus  # a name may be on any HDU: every header must be cached
             try:
                 return int(cpp.resolve_hdu_name_cached(self.path, hdu))
             except Exception as exc:  # noqa: BLE001 - re-raised typed
@@ -547,12 +595,15 @@ class Localized:
                 ) from exc
         raise PartialUnsupported(f"HDU selector {hdu!r}")
 
-    def ensure(self, ranges: Iterable[Range]) -> None:
+    def _check_version(self) -> None:
         stat = self.entry.stat
         if stat is None or stat.version != self.version:
             # The entry moved to another version (a change seen by another
-            # reader of the same URL): this HDU index describes the old one.
+            # reader of the same URL): what was planned is for the old one.
             raise RangeSourceChanged(f"{self.url}: remote file changed")
+
+    def ensure(self, ranges: Iterable[Range]) -> None:
+        self._check_version()
         self.entry.ensure(ranges)
 
 
@@ -564,7 +615,8 @@ def _run(url: str, plan: Callable[[Localized], _T]) -> _T | None:
     for attempt in (0, 1):
         try:
             entry = open_entry(url)
-            local = Localized(url, entry, hdu_index(entry))
+            local = Localized(url, entry)
+            local.get(0)  # a plain FITS file at all? (gzip etc. fall back)
             return plan(local)
         except RangeSourceChanged:
             if attempt == 0:
@@ -600,7 +652,7 @@ def ensure_subset(
     local: Localized, index: int, x1: int, y1: int, x2: int, y2: int
 ) -> None:
     """Fetch what a window of HDU *index* needs into *local*'s cache."""
-    h = local.hdus[index]
+    h = local.get(index)
     if h.is_compressed_image:
         rows = _tile_rows(h, x1, y1, x2, y2)
         row_ranges = _rows_to_ranges(rows)
@@ -621,7 +673,7 @@ def ensure_table_rows(
     where: Optional[str] = None,
 ) -> None:
     """Fetch a table's row window(s) for the projected columns (+ heap)."""
-    h = local.hdus[index]
+    h = local.get(index)
     if not h.is_table:
         # An image (or compressed image) read through a table entry point:
         # the reader raises its own error; or it is an image read() with
@@ -716,9 +768,12 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
         return path, hdu
     if isinstance(hdu, int) and not isinstance(hdu, bool):
         if hdu >= 0:
-            local.resolve(hdu)
+            local.resolve(hdu)  # walks HDUs 0..hdu only
     elif isinstance(hdu, str) and hdu.strip().lower() != "auto":
         hdu = local.resolve(hdu)
+    else:
+        # The HDU count, or autodetection: every header.
+        local.hdus
     return local.path, hdu
 
 
@@ -748,14 +803,15 @@ def localize_read(
         ):
             if autodetect_hdu is None:
                 raise PartialUnsupported("HDU autodetection unavailable")
+            local.hdus  # autodetection may look at every header
             target = int(autodetect_hdu(local.path))
         if isinstance(target, (list, tuple)):
             for item in target:
-                h = local.hdus[local.resolve(item)]
+                h = local.get(local.resolve(item))
                 local.ensure([(h.data_start, h.data_end)])
             return local.path, target
         index = local.resolve(target)
-        h = local.hdus[index]
+        h = local.get(index)
         if h.is_table and mode != "image":
             ensure_table_rows(
                 local,
@@ -861,7 +917,7 @@ def remote_scan(
 
     def plan(local: Localized) -> RemoteScan:
         index = local.resolve(hdu)
-        h = local.hdus[index]
+        h = local.get(index)
         if not h.is_table:
             # Not a table: the reader raises its own error from the headers.
             return RemoteScan(local, index, columns, 0, 0, 1)

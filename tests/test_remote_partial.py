@@ -933,3 +933,27 @@ def test_processes_sharing_one_cache_read_correctly(server, compressed, tmp_path
         out, err = proc.communicate(timeout=300)
         assert proc.returncode == 0, err[-2000:]
         assert out.strip() == "ok"
+
+
+def test_early_hdu_reads_do_not_walk_the_whole_file(server, www):
+    base, log = server
+    blob = image_hdu(np.arange(100, dtype=np.int16).reshape(10, 10), primary=True)
+    for i in range(12):
+        # 200 kB per extension: each header is its own read-ahead window.
+        blob += image_hdu(
+            np.full((250, 200), i, dtype=np.float32), primary=False, extname=f"E{i}"
+        )
+    path = www / "many.fits"
+    path.write_bytes(blob)
+    url = f"{base}/many.fits"
+    since = _mark(log)
+    _same(torchfits.read(url, hdu=1), torchfits.read(str(path), hdu=1))
+    assert dict(torchfits.read_header(url, 2)) == dict(
+        torchfits.read_header(str(path), 2)
+    )
+    early = len(_hits(log, "/many.fits", since))
+    assert early <= 4
+    # Counting HDUs, or finding a name, walks the rest.
+    assert torchfits.read_num_hdus(url) == 13
+    _same(torchfits.read(url, hdu="E11"), torchfits.read(str(path), hdu="E11"))
+    assert len(_hits(log, "/many.fits", since)) > early

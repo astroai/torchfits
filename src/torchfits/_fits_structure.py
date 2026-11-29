@@ -99,7 +99,11 @@ class HduExtent:
 
 
 def iter_fits_hdus(
-    handle: ByteStream, size: int | None, *, check_data: bool = True
+    handle: ByteStream,
+    size: int | None,
+    *,
+    check_data: bool = True,
+    start: tuple[int, int] = (0, 0),
 ) -> Iterator[HduExtent]:
     """Yield each HDU's :class:`HduExtent` while walking *handle*.
 
@@ -110,10 +114,11 @@ def iter_fits_hdus(
     yet). A missing final 2880-byte pad is tolerated (CFITSIO reads such
     files), and bytes after the last HDU that do not start an ``XTENSION``
     header are ignored as trailing junk. *size* is the byte length for
-    seekable files, ``None`` for streams.
+    seekable files, ``None`` for streams. ``start=(index, offset)`` resumes
+    a walk at HDU *index*, whose header the caller has positioned *handle*
+    at (*offset*).
     """
-    index = 0
-    offset = 0
+    index, offset = start
     while True:
         header_start = offset
         block = handle.read(FITS_BLOCK)

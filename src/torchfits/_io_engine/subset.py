@@ -136,7 +136,7 @@ class _RemoteSubset:
         self._generation = -1
         # One cutout at a time: a fetch may swap the native reader.
         self._lock = threading.Lock()
-        h = local.hdus[index]
+        h = local.get(index)
         prefix = "ZNAXIS" if h.is_compressed_image else "NAXIS"
         self.shape = (h.int(f"{prefix}2", 0), h.int(f"{prefix}1", 0))
 
@@ -150,7 +150,7 @@ class _RemoteSubset:
         if local is None:
             return None
         index = local.resolve(hdu)
-        h = local.hdus[index]
+        h = local.get(index)
         if not (h.is_compressed_image or h.xtension in ("PRIMARY", "IMAGE")):
             raise ValueError(f"HDU {hdu!r} of {url} is not an image")
         return cls(url, hdu, local, index)
