@@ -149,8 +149,11 @@ except for a `where=` predicate that compares a string column.
   CFITSIO's error stack, and a redirect is followed the way remote downloads
   follow it: every hop re-checked by the SSRF guard, credentials dropped when
   it leaves the origin (CFITSIO refuses cross-host redirects). Set
-  `TORCHFITS_HTTP_PARTIAL=0` for the 1.3 behaviour. `torchfits.open()` on a
-  URL is unchanged.
+  `TORCHFITS_HTTP_PARTIAL=0` for the 1.3 behaviour. A list of URLs given
+  to `read()` or `read_batch()` is read the same way, URL by URL.
+  `torchfits.open()` on an `http(s)://` URL is unchanged (CFITSIO downloads
+  the file); on an object-store or VOSpace URL it opens the whole-file cache
+  entry (1.3 raised "file not found").
 - `open_subset_reader()` on a URL reports the HDU index it resolved in
   `.hdu` (1.3 returned `-1` for an EXTNAME), and refuses a table HDU with
   `ValueError` as before.

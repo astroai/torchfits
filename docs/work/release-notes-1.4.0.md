@@ -529,6 +529,12 @@ The full list, with what to change, is in
   `flock` (Lustre `noflock`, NFSv3 without `lockd`) the cache logs one
   warning and works without cross-process locks instead of failing.
 
+- A list of URLs given to `read(..., mmap=True)` or `read_batch()` is read
+  partially, URL by URL (CFITSIO's batch reader downloaded every file
+  whole), and `torchfits.open()` of an object-store or VOSpace URL opens its
+  whole-file cache entry (it raised "file not found"). Which remote calls
+  read partially and which download is tabulated in
+  [Remote sources](https://astroai.github.io/torchfits/api-remote/#partial-reads-and-whole-downloads).
 - A URL with a scheme torchfits cannot read (`sftp://`, a misspelled
   scheme) raises a `ValueError` (also `OSError` / `RuntimeError`) naming the
   scheme and the supported ones, instead of CFITSIO's "could not find

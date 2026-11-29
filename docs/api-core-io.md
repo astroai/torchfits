@@ -298,8 +298,10 @@ Failed requests are retried like [remote fetches](api-remote.md#integrity-and-fa
 A file partial reads cannot serve -- gzip-wrapped, or a server without
 Range support -- is downloaded whole as before (an object or a VOSpace
 `vos:`/`vault:` file through the [remote cache](api-remote.md)), and
-`TORCHFITS_HTTP_PARTIAL=0` forces that for every read. `torchfits.open()`
-(`HDUList`) and a list of URLs passed to `read()` still download whole files.
+`TORCHFITS_HTTP_PARTIAL=0` forces that for every read. A list of URLs
+passed to `read()` or `read_batch()` is read partially, URL by URL;
+`torchfits.open()` (`HDUList`) downloads the whole file (see
+[Partial reads and whole downloads](api-remote.md#partial-reads-and-whole-downloads)).
 The variables are listed in
 [Environment variables](architecture.md#environment-variables).
 

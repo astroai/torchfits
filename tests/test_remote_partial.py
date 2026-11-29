@@ -290,6 +290,24 @@ def test_whole_hdu_read_matches_and_fetches_only_that_hdu(server, images, name):
     assert fetched < hdu_bytes + 1_200_000 < images.stat().st_size
 
 
+def test_lists_of_urls_are_read_partially(server, images):
+    # read([urls], mmap=True) and read_batch([urls]) took CFITSIO's batch
+    # reader, which downloads every file whole; they now read each URL
+    # partially, like a single read.
+    base, log = server
+    urls = [f"{base}/images.fits?k=list{i}" for i in range(2)]
+    local = torchfits.read(str(images), hdu=1)
+    for call in (
+        lambda: torchfits.read(urls, hdu=1, mmap=True),
+        lambda: torchfits.read_batch(urls, hdu=1),
+    ):
+        since = _mark(log)
+        for got in call():
+            _same(got, local)
+        fetched = sum(h[2] for h in range_server.read_log(log)[since:])
+        assert fetched < 2 * images.stat().st_size // 3
+
+
 def test_cutout_of_a_large_image_fetches_only_its_rows(server, www):
     base, log = server
     array = (np.arange(1500 * 2000) % 65521).astype(np.float32).reshape(1500, 2000)

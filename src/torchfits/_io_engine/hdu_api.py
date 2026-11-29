@@ -292,6 +292,18 @@ def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDULis
     """Open a FITS file for reading/writing."""
     path = coerce_fits_path(path)
     guard_fits_path(path)
+    if mode == "r" and isinstance(path, str):
+        from .paths import is_remote_read_url
+
+        if is_remote_read_url(path):
+            # An HDUList reads its HDUs through one open file handle, so it
+            # cannot fetch byte ranges on demand: an object-store or VOSpace
+            # URL (no CFITSIO driver; it raised "file not found") is fetched
+            # whole into the remote cache, as a read partial requests cannot
+            # serve is; http(s) stays with CFITSIO's network driver.
+            from .remote_partial import whole_file
+
+            path = whole_file(path)
     check_path = cfitsio_base_path(path)
     # Network URLs are opened by CFITSIO itself; only local paths need exists().
     if (

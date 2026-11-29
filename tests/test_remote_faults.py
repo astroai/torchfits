@@ -439,6 +439,23 @@ def test_s3_objects_reach_datasets_and_stage(s3, cache, monkeypatch):
     _assert_clean(cache)
 
 
+def test_open_of_an_object_store_url_reads_the_cached_copy(s3, cache):
+    # torchfits.open("s3://...") raised "FITS file not found": CFITSIO has no
+    # object-store driver. The HDUList now opens the whole-file cache entry.
+    import torchfits
+
+    body = fault.fits_bytes(5000)
+    url = s3("open/x.fits", body)
+    with torchfits.open(url) as hdul:
+        assert len(hdul) == 1
+        assert hdul[0].header["NAXIS1"] == 5000
+        pixels = hdul[0].to_tensor().numpy()
+    assert pixels.tobytes() == body[2880 : 2880 + 5000]
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == body
+    _assert_clean(cache)
+
+
 def test_s3_partial_download_resumes_against_the_same_etag(s3, cache):
     import json as _json
 
