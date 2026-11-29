@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import warnings
 from pathlib import Path
 from typing import Any, Dict
@@ -126,13 +127,28 @@ def set_cache_policy(
             os.environ[name] = "1" if value else "0"
 
 
+# get_cache_stats() key -> range_cache_stats() key (partial remote reads).
+_RANGE_STATS = {
+    "range_requests": "requests",
+    "range_bytes_fetched": "bytes_fetched",
+    "range_lookups": "ensure_calls",
+    "range_hits": "ensure_hits",
+    "range_retries": "retries",
+}
+
+
 def get_cache_stats() -> Dict[str, Any]:
     """Return in-process cache statistics.
 
     The I/O engine's counters, plus this process's remote-cache counters:
-    ``remote_hits``, ``remote_fetches``, ``remote_bytes_fetched``,
-    ``remote_fetch_seconds``, ``remote_retries``, ``remote_errors`` and
-    ``remote_evictions``.
+    ``remote_hits``, ``remote_misses``, ``remote_fetches``,
+    ``remote_bytes_fetched``, ``remote_fetch_seconds``,
+    ``remote_ttfb_seconds``, ``remote_retries``, ``remote_errors``,
+    ``remote_evictions``, ``decoded_hits``, ``decoded_derivations``; the
+    partial-read (byte-range) counters ``range_requests``,
+    ``range_bytes_fetched``, ``range_lookups``, ``range_hits`` and
+    ``range_retries``; and ``remote_sources``, the transfers, bytes, seconds,
+    throughput and mean time to first byte per ``scheme://host``.
     """
     from ._cache_store import stats as remote_stats
 
@@ -143,6 +159,11 @@ def get_cache_stats() -> Dict[str, Any]:
     except (ImportError, AttributeError):
         out = {}
     out.update(remote_stats())
+    # Only a process that made a partial remote read has the module loaded.
+    range_cache = sys.modules.get("torchfits._io_engine.range_cache")
+    ranges = range_cache.range_cache_stats() if range_cache is not None else {}
+    for name, key in _RANGE_STATS.items():
+        out[name] = ranges.get(key, 0)
     return out
 
 
@@ -158,6 +179,9 @@ def clear_cache(*, disk: bool = False) -> None:
         from ._cache_store import reset_stats
 
         reset_stats()
+        range_cache = sys.modules.get("torchfits._io_engine.range_cache")
+        if range_cache is not None:
+            range_cache.range_cache_stats(reset=True)
     except Exception as exc:
         # Best effort: a failed in-process clear must not stop the disk clear.
         warnings.warn(

@@ -242,6 +242,13 @@ without loading them, and compress images with fpack's controls.
   )
   ```
 
+- **Cache observability.** `torchfits.cache.get_cache_stats()` now reports
+  cache misses, time to first byte, the partial-read (byte-range) counters and
+  a per-source table (`remote_sources`: transfers, bytes, throughput and mean
+  time to first byte per `scheme://host`), and every transfer is logged at
+  `DEBUG` on the `torchfits.cache` logger, so a slow epoch shows whether it
+  waits on the network and on which source.
+
 - **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
   byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on the
   image, tensor and cube datasets, derived on first use) keeps a decoded copy

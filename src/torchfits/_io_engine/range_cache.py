@@ -282,6 +282,19 @@ def _count(**deltas: int) -> None:
             _stats[key] += value
 
 
+def _record(source: RangeSource, nbytes: int, started: float) -> None:
+    """Per-source throughput of one ranged transfer (``get_cache_stats``)."""
+    from torchfits._cache_store import record_transfer
+
+    record_transfer(
+        source.key,
+        _shown(source),
+        nbytes,
+        time.perf_counter() - started,
+        what="range",
+    )
+
+
 # ---------------------------------------------------------------------------
 # thread pool (per process: a forked DataLoader worker builds its own)
 # ---------------------------------------------------------------------------
@@ -708,8 +721,10 @@ class RangeEntry:
                     )
                     return head, current, None
 
+                started = time.perf_counter()
                 head, current, body = _with_retries(probe, self.source)
                 _count(requests=1, bytes_fetched=len(head))
+                _record(self.source, len(head), started)
             else:
                 current = _with_retries(self.source.stat, self.source)
                 _count(requests=1)
@@ -932,6 +947,7 @@ class RangeEntry:
 
             def fetch(job: Range) -> Range:
                 nonlocal stream_broken
+                started = time.perf_counter()
                 if job is stream_job and stream is not None:
                     pos = job[0]
                     try:
@@ -967,6 +983,7 @@ class RangeEntry:
                             _count(requests=1)
                             pos = stop
                     _count(bytes_fetched=job[1] - job[0])
+                    _record(source, job[1] - job[0], started)
                     return job
                 data, _st = _with_retries(
                     lambda: source.read_range(job[0], job[1], expect=stat), source
@@ -977,6 +994,7 @@ class RangeEntry:
                 else:
                     write(data, job[0])
                 _count(requests=1, bytes_fetched=len(data))
+                _record(source, len(data), started)
                 return job
 
             done: list[Range] = []

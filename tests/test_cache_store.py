@@ -595,6 +595,60 @@ def test_remote_counters_reach_get_cache_stats(shared):
     assert stats["remote_bytes_fetched"] == len(_fits_bytes(1000))
 
 
+def test_cache_stats_report_misses_ttfb_and_per_source_throughput(shared, caplog):
+    """RC-8: why is an epoch slow? Misses, time to first byte and the
+    throughput of each source are in get_cache_stats() and the debug log."""
+    import logging
+
+    from torchfits.cache import clear_cache, get_cache_stats
+
+    store.reset_stats()
+    bodies = {"a.fits": _fits_bytes(5000), "b.fits": _fits_bytes(9000, fill=3)}
+    with _serve(bodies), caplog.at_level(logging.DEBUG, logger="torchfits.cache"):
+        remote.resolve_local_path("https://example.test/a.fits?X-Amz-Signature=s3cr3t")
+        remote.resolve_local_path("https://user:pw@example.test/b.fits")
+        remote.resolve_local_path("https://example.test/a.fits")
+    stats = get_cache_stats()
+    assert stats["remote_misses"] == 2 and stats["remote_hits"] == 1
+    assert stats["remote_fetches"] == 2
+    assert 0 < stats["remote_ttfb_seconds"] <= stats["remote_fetch_seconds"]
+    total = len(bodies["a.fits"]) + len(bodies["b.fits"])
+    assert stats["remote_bytes_fetched"] == total
+    # One row per scheme://host, never a path, a credential or a signature.
+    row = stats["remote_sources"]["https://example.test"]
+    assert set(stats["remote_sources"]) == {"https://example.test"}
+    assert row["transfers"] == 2 and row["bytes"] == total
+    assert row["bytes_per_second"] > 0 and row["mean_ttfb_seconds"] > 0
+    fetched = [r.getMessage() for r in caplog.records if "MB/s" in r.getMessage()]
+    assert len(fetched) == 2 and all("first byte" in m for m in fetched)
+    assert not any("s3cr3t" in m or "pw@" in m for m in caplog.messages)
+    clear_cache()
+    cleared = get_cache_stats()
+    assert cleared["remote_sources"] == {} and cleared["remote_misses"] == 0
+
+
+def test_a_hit_does_not_touch_the_per_source_table(shared):
+    from torchfits.cache import get_cache_stats
+
+    with _serve({"a.fits": _fits_bytes(1000)}):
+        remote.resolve_local_path("https://example.test/a.fits")
+        store.reset_stats()
+        for _ in range(3):
+            remote.resolve_local_path("https://example.test/a.fits")
+    stats = get_cache_stats()
+    assert stats["remote_hits"] == 3 and stats["remote_misses"] == 0
+    assert stats["remote_sources"] == {}
+
+
+def test_source_labels_keep_only_scheme_and_host():
+    assert store.source_label("s3://bucket/key/x.fits") == "s3://bucket"
+    assert (
+        store.source_label("https://h.example:8443/p?q=1") == "https://h.example:8443"
+    )
+    assert store.source_label("file:///arc/projects/x.fits") == "file"
+    assert store.source_label("/scratch/x.fits") == "file"
+
+
 def _lock_in_forked_child(entry: str, out) -> None:
     with store.entry_lock(Path(entry)):
         out.put("locked")

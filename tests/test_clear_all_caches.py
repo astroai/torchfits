@@ -211,7 +211,12 @@ def test_clear_cache_is_the_engine_clear_once(
     engine = torchfits.get_cache_performance()
     assert {k: stats[k] for k in engine} == engine
     # The remote-cache counters ride along and are cleared with the rest.
-    assert all(v == 0 for k, v in stats.items() if k.startswith("remote_"))
+    assert all(
+        v == 0
+        for k, v in stats.items()
+        if k.startswith(("remote_", "range_")) and k != "remote_sources"
+    )
+    assert stats["remote_sources"] == {}
     assert torchfits.get_cache_performance()["total_requests"] == 0
 
 

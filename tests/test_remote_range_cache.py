@@ -537,3 +537,23 @@ def test_a_forked_child_never_inherits_a_held_range_cache_lock(tmp_path):
             lock.release()
     _pid, status = os.waitpid(pid, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+
+def test_ranged_reads_reach_get_cache_stats_per_source(server, tmp_path):
+    """RC-8: partial remote reads show up in get_cache_stats() -- request
+    and byte counters, and the source's throughput row."""
+    from torchfits import _cache_store
+    from torchfits.cache import get_cache_stats
+
+    root, base, _log = server
+    (root / "r.bin").write_bytes(_blob(2_000_000))
+    range_cache.range_cache_stats(reset=True)
+    _cache_store.reset_stats()
+    entry = _entry(RangeCache(tmp_path / "rs", budget=1 << 30), f"{base}/r.bin")
+    entry.ensure([(1_000_000, 1_000_500)], gap=0)
+    stats = get_cache_stats()
+    assert stats["range_requests"] >= 2
+    assert stats["range_bytes_fetched"] == range_cache.OPEN_HEAD_BYTES + 500
+    row = stats["remote_sources"][base]
+    assert row["bytes"] == stats["range_bytes_fetched"] and row["transfers"] >= 2
+    assert row["mean_ttfb_seconds"] is None
