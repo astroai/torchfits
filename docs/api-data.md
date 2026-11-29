@@ -708,12 +708,12 @@ batch raises `ValueError` naming the field and the shapes. Non-tensor
 columns (strings, VLA lists) raise `ValueError` too.
 
 ```python
-fits_collate_fn(batch, *, pad=False, pad_value=0.0)
+batch = fits_collate_fn(samples, pad=False, pad_value=0.0)
 ```
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `batch` | `list` | *(required)* | Samples from a torchfits dataset |
+| `batch` | `list` | *(required)* | Samples from a torchfits dataset (passed positionally) |
 | `pad` | `bool` | `False` | Keyword-only. Pad samples of the same rank to the batch maximum (at the end of each axis) |
 | `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
 
