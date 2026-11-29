@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Callable, NamedTuple, Optional, Union
 
 import torch
@@ -522,6 +523,11 @@ class _WherePlan(NamedTuple):
 # the planner, which cost more than the scan itself.
 _WHERE_PLANS: dict[Any, _WherePlan] = {}
 _WHERE_PLANS_MAX = 64
+# Guards _WHERE_PLANS: readers on several threads look up, insert and evict
+# at once, and the eviction's iterator raised "dictionary changed size during
+# iteration" (and let the cache outgrow its bound) without it. The planning
+# itself runs outside the lock.
+_WHERE_PLANS_LOCK = threading.Lock()
 
 
 def _where_plan(
@@ -535,7 +541,8 @@ def _where_plan(
 
     key = (path, hdu, where, tuple(columns) if columns is not None else None)
     version = path_version(path)
-    plan = _WHERE_PLANS.get(key)
+    with _WHERE_PLANS_LOCK:
+        plan = _WHERE_PLANS.get(key)
     if plan is not None and version is not None and plan.version == version:
         return plan
     header = torchfits.read_header(path, hdu=hdu)
@@ -550,9 +557,11 @@ def _where_plan(
         ),
     )
     if version is not None:
-        if len(_WHERE_PLANS) >= _WHERE_PLANS_MAX:
-            _WHERE_PLANS.pop(next(iter(_WHERE_PLANS)), None)
-        _WHERE_PLANS[key] = plan
+        with _WHERE_PLANS_LOCK:
+            _WHERE_PLANS.pop(key, None)
+            while len(_WHERE_PLANS) >= _WHERE_PLANS_MAX:
+                del _WHERE_PLANS[next(iter(_WHERE_PLANS))]
+            _WHERE_PLANS[key] = plan
     return plan
 
 

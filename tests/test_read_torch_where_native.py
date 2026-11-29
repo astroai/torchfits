@@ -304,3 +304,39 @@ def test_plan_cache_follows_file_rewrites(tmp_path):
     )
     second = torchfits.table.read_torch(path, 1, columns=["A"], where="A > 6")
     assert second["A"].tolist() == [8.0, 10.0, 12.0, 14.0, 16.0, 18.0]
+
+
+def test_plan_cache_is_safe_under_concurrent_readers(monkeypatch, tmp_path):
+    """Threads filling and evicting the plan cache at once: the eviction took
+    ``next(iter(_WHERE_PLANS))`` while other threads inserted, which raised
+    "dictionary changed size during iteration" (or StopIteration)."""
+    import sys
+    import threading
+
+    path = str(tmp_path / "plans.fits")
+    torchfits.table.write(path, {"A": np.arange(10, dtype=np.int32)}, overwrite=True)
+    # Only the cache is exercised: header parse and planner are stubbed out.
+    monkeypatch.setattr(torchfits, "read_header", lambda *a, **k: {})
+    monkeypatch.setattr(table_api, "_native_torch_where_filters", lambda *a: None)
+    monkeypatch.setattr(table_api, "_WHERE_PLANS", {})
+    errors: list[BaseException] = []
+
+    def worker(t: int) -> None:
+        try:
+            for i in range(3000):
+                table_api._where_plan(path, 1, ["A"], f"A > {t * 100000 + i}")
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    finally:
+        sys.setswitchinterval(old)
+    assert errors == []
+    assert len(table_api._WHERE_PLANS) <= table_api._WHERE_PLANS_MAX
