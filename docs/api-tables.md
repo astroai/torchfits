@@ -662,7 +662,10 @@ when random row access matters more than the last few percent of ratio. Copies
 are dropped least recently used first and removed at exit. Mutations
 (`append_rows`, `insert_column`, ...) refuse a compressed table with
 `ValueError`: expand it with `torchfits decompress` first. Corrupt tiles
-raise `ValueError` naming the tile and column.
+raise `ValueError` naming the tile and column. `fpack -table` output of a
+table that has a `THEAP` card keeps that `THEAP` and writes the heap there
+without counting the gap in `PCOUNT` (not standard, but what `funpack`
+reads): torchfits reads it too, with the heap bounded by the end of the file.
 
 **Writing.** `table.write(..., compress=...)` and
 `table.writer(..., compress=...)`:

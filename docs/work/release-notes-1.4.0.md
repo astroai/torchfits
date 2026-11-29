@@ -336,7 +336,9 @@ Runnable examples for each feature:
   compressed bytes) can expand to is refused as corrupt before anything is
   allocated. Their `P` descriptors are read unsigned, like every other table
   read, so a table whose `P` heap is between 2 and 4 GiB compresses and
-  expands (it was refused as "negative array descriptor").
+  expands (it was refused as "negative array descriptor"). `fpack -table`
+  output of a table with a `THEAP` card (heap at `THEAP`, gap not counted in
+  `PCOUNT`) reads, as with `funpack`.
 - `torchfits compress` writes `ZSIMPLE` just before `ZBITPIX`, where CFITSIO
   puts it: funpack can now expand a file whose primary image was compressed
   (it refused torchfits output with "1st key not SIMPLE or XTENSION").

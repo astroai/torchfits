@@ -381,6 +381,7 @@ struct Layout {
     int64_t c_heap_size = 0;   // heap bytes (PCOUNT minus the gap)
     std::vector<int64_t> c_desc_offset;  // per column, in the compressed row
     std::vector<int> c_desc_width;       // 8 (P) or 16 (Q)
+    bool heap_clipped = false;  // THEAP gap: the file ends before THEAP + PCOUNT
 };
 
 bool read_key_string(fitsfile* f, const std::string& key, std::string* out) {
@@ -429,14 +430,34 @@ Layout read_layout(fitsfile* f) {
     const int64_t pcount = read_key_ll(f, "PCOUNT", false, 0);
     const int64_t table_bytes = checked_mul(L.c_naxis1, L.c_naxis2, "compressed table size");
     L.c_heap_start = read_key_ll(f, "THEAP", false, table_bytes);
-    if (pcount < 0 || L.c_heap_start < table_bytes || L.c_heap_start - table_bytes > pcount)
+    if (pcount < 0 || L.c_heap_start < table_bytes)
         corrupt("compressed heap outside the data unit (THEAP/PCOUNT)");
-    L.c_heap_size = pcount - (L.c_heap_start - table_bytes);
     if (L.c_naxis2 < L.ntiles) corrupt("fewer compressed rows than row tiles (NAXIS2 < ZNAXIS2 / ZTILELEN)");
 
     LONGLONG headstart = 0, dataend = 0;
     fits_get_hduaddrll(f, &headstart, &L.data_start, &dataend, &status);
     if (status) fits_fail("cannot locate the data unit", status);
+
+    const int64_t gap = L.c_heap_start - table_bytes;
+    if (gap == 0) {
+        L.c_heap_size = pcount;
+    } else {
+        // A THEAP gap. The standard counts it in PCOUNT (heap = PCOUNT -
+        // gap); CFITSIO (fpack) keeps the uncompressed table's THEAP and
+        // writes the heap there with PCOUNT = the heap alone, so its heap
+        // runs past the declared data unit (funpack reads it). Accept both,
+        // as CFITSIO does, but never past the end of the file.
+        const int64_t heap_pos = checked_add(static_cast<int64_t>(L.data_start), L.c_heap_start, "THEAP");
+        const int64_t file_size = static_cast<int64_t>(f->Fptr->logfilesize);
+        if (heap_pos > file_size)
+            corrupt("THEAP puts the heap past the end of the file (a THEAP gap that PCOUNT does not count?)");
+        if (gap > pcount && file_size - heap_pos < pcount)
+            corrupt("the heap at THEAP (a THEAP gap that PCOUNT does not count, as fpack writes "
+                    "it) runs past the end of the file");
+        L.c_heap_size = std::min<int64_t>(pcount, file_size - heap_pos);
+        L.heap_clipped = L.c_heap_size < pcount;
+        if (gap <= pcount) L.c_heap_size = std::max<int64_t>(L.c_heap_size, pcount - gap);
+    }
 
     int64_t row_offset = 0, c_offset = 0;
     for (int i = 0; i < L.ncols; ++i) {
@@ -695,7 +716,11 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
             Block b{load_descriptor(d, w), load_descriptor(d + w, w)};
             if (b.len <= 0 || b.off < 0 || b.off > L.c_heap_size || b.len > L.c_heap_size - b.off)
                 corrupt("tile " + std::to_string(t + 1) + " of column " + std::to_string(c + 1) +
-                        " has an invalid heap descriptor");
+                        " has an invalid heap descriptor" +
+                        (L.heap_clipped ? std::string(" (the file ends before THEAP + PCOUNT: a THEAP gap that "
+                                                      "PCOUNT does not count, as fpack writes it, with the heap "
+                                                      "truncated?)")
+                                        : std::string()));
             if (!expands_plausibly(b.len, block_bytes(L, col, t)))
                 corrupt("tile " + std::to_string(t + 1) + " of column " + std::to_string(c + 1) +
                         " declares more bytes than its compressed size can hold");
