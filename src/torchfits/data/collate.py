@@ -300,8 +300,11 @@ def fits_collate_fn(
     gathered = getattr(batch, "_torchfits_collate", None)
     if gathered is not None and not pad and callable(gathered):
         # FitsTableDataset rows fetched by DataLoader in one __getitems__:
-        # the columns are gathered once for the batch.
-        return gathered()
+        # the columns are gathered once for the batch (None: the rows were
+        # already built, and possibly changed, so collate those).
+        collated = gathered()
+        if collated is not None:
+            return collated
     first = batch[0]
     if isinstance(first, tuple) and len(first) == 2:
         payloads = _collate_samples([s[0] for s in batch], pad=pad, pad_value=pad_value)

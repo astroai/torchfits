@@ -386,3 +386,51 @@ def test_local_dataset_skips_remote_checks_per_item(tmp_path, monkeypatch):
     ds.files = list(ds.files) + ["https://example.invalid/x.fits"]
     assert datasets._item_read_path(ds, 0) == ds.files[0]
     assert calls  # re-checked against the new list
+
+
+def test_table_batched_fetch_behaves_like_a_list(tmp_path):
+    """The lazily gathered batch is a full list for custom collate_fns:
+    copy(), reversed(), +, in, ==, index, repr and C consumers all see the
+    rows (a list subclass with empty own storage showed them nothing)."""
+    import copy
+    import json
+
+    from torch.utils.data import DataLoader
+
+    from torchfits.data import FitsTableDataset
+
+    ds = FitsTableDataset(_catalog(tmp_path), return_label=False)
+    loader = DataLoader(
+        ds,
+        batch_size=4,
+        collate_fn=lambda b: (len(b), len(b.copy()), len(list(reversed(b)))),
+    )
+    assert next(iter(loader)) == (4, 4, 4)
+
+    def fresh():  # each check on a batch nothing has iterated yet
+        return ds.__getitems__([0, 1, 2, 3])
+
+    rows = list(fresh())
+    first = rows[0]
+    assert len(fresh().copy()) == 4
+    assert len(list(reversed(fresh()))) == 4
+    assert len(fresh() + []) == 4 and len([] + fresh()) == 4
+    assert len(copy.copy(fresh())) == 4 and len(tuple(fresh())) == 4
+    assert "'A'" in repr(fresh())
+    assert json.dumps([float(r["A"]) for r in fresh()]) == "[0.0, 1.0, 2.0, 3.0]"
+    assert [float(a) for a in torch.stack([r["A"] for r in fresh()])] == [0, 1, 2, 3]
+    # Equality, membership and index on rows the batch itself built.
+    b = fresh()
+    assert b[0] is b[0] and b == list(b) and list(b) == b
+    assert b[0] in b and b.index(b[0]) == 0
+    assert first["A"].item() == 0.0
+    assert not (fresh() == [])  # was equal to [] before materialising
+
+    # A collate that reorders the rows before fits_collate_fn gets the
+    # rows as changed, not the batch as fetched.
+    batch = ds.__getitems__([0, 1, 2])
+    batch.sort(key=lambda r: -float(r["A"]))
+    assert torch.equal(fits_collate_fn(batch)["A"], torch.tensor([2.0, 1.0, 0.0]))
+    batch = ds.__getitems__([0, 1, 2])
+    batch.append(ds[5])
+    assert torch.equal(fits_collate_fn(batch)["A"], torch.tensor([0.0, 1.0, 2.0, 5.0]))

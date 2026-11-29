@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from collections.abc import MutableSequence
 from typing import Any, Callable, Iterator, Sequence
 
 import torch
@@ -215,7 +216,7 @@ class FitsTableDataset(Dataset[Any]):
         label = torch.tensor(label_val, dtype=torch.long)
         return row, label
 
-    def __getitems__(self, indices: Sequence[int]) -> list[Any]:
+    def __getitems__(self, indices: Sequence[int]) -> Sequence[Any]:
         """Rows *indices* as one batch, for ``DataLoader``'s batched fetch.
 
         An eager, untransformed dataset gathers each column once for the
@@ -241,46 +242,139 @@ class FitsTableDataset(Dataset[Any]):
         )
 
 
-class _TableRowBatch(list):  # type: ignore[type-arg]
+class _TableRowBatch(MutableSequence):  # type: ignore[type-arg]
     """A batch of ``FitsTableDataset`` rows, gathered per column on demand.
 
-    It is a ``list`` of the dataset's items (``row`` or ``(row, label)``) for
-    any consumer, materialised on first access; :func:`fits_collate_fn`
-    instead asks it for the batch's columns directly (one index per column
-    instead of one dict per row and one stack per column).
+    For any consumer it is a mutable sequence of the dataset's items
+    (``row`` or ``(row, label)``) with the ``list`` methods, materialised
+    into a real ``list`` on first access; :func:`fits_collate_fn` instead
+    asks it for the batch's columns directly (one index per column instead
+    of one dict per row and one stack per column). It is deliberately *not*
+    a ``list`` subclass: C code reads a list's own storage directly (``==``,
+    ``copy``, ``str.join``, ``json``, ``numpy`` ...), and that storage would
+    look empty until the rows were built.
     """
 
+    __slots__ = ("_dataset", "_indices", "_rows")
+
     def __init__(self, dataset: FitsTableDataset, indices: list[int]) -> None:
-        super().__init__()
         self._dataset = dataset
         self._indices = indices
-        self._materialized = False
+        self._rows: list[Any] | None = None
 
-    def _materialize(self) -> None:
-        if not self._materialized:
-            self._materialized = True
-            list.extend(self, (self._dataset[i] for i in self._indices))
+    def _list(self) -> list[Any]:
+        rows = self._rows
+        if rows is None:
+            dataset = self._dataset
+            rows = self._rows = [dataset[i] for i in self._indices]
+        return rows
 
     def __len__(self) -> int:
-        return len(self._indices)
-
-    def __iter__(self) -> Iterator[Any]:
-        self._materialize()
-        return list.__iter__(self)
-
-    def __getitem__(self, item: Any) -> Any:
-        self._materialize()
-        return list.__getitem__(self, item)
+        rows = self._rows
+        return len(self._indices) if rows is None else len(rows)
 
     def __bool__(self) -> bool:
-        return bool(self._indices)
+        return len(self) > 0
+
+    def __getitem__(self, item: Any) -> Any:
+        return self._list()[item]
+
+    def __setitem__(self, item: Any, value: Any) -> None:
+        self._list()[item] = value
+
+    def __delitem__(self, item: Any) -> None:
+        del self._list()[item]
+
+    def insert(self, index: int, value: Any) -> None:
+        self._list().insert(index, value)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._list())
+
+    def __reversed__(self) -> Iterator[Any]:
+        return iter(self._list()[::-1])
+
+    def __contains__(self, value: Any) -> bool:
+        return value in self._list()
+
+    def index(self, value: Any, *args: Any) -> int:
+        return self._list().index(value, *args)
+
+    def count(self, value: Any) -> int:
+        return self._list().count(value)
+
+    def append(self, value: Any) -> None:
+        self._list().append(value)
+
+    def extend(self, values: Any) -> None:
+        self._list().extend(values)
+
+    def pop(self, index: int = -1) -> Any:
+        return self._list().pop(index)
+
+    def remove(self, value: Any) -> None:
+        self._list().remove(value)
+
+    def reverse(self) -> None:
+        self._list().reverse()
+
+    def clear(self) -> None:
+        self._list().clear()
+
+    def sort(self, *, key: Any = None, reverse: bool = False) -> None:
+        self._list().sort(key=key, reverse=reverse)
+
+    def copy(self) -> list[Any]:
+        return self._list().copy()
+
+    @staticmethod
+    def _other(other: Any) -> Any:
+        return other._list() if isinstance(other, _TableRowBatch) else other
+
+    def __eq__(self, other: object) -> bool:
+        return bool(self._list() == self._other(other))
+
+    def __ne__(self, other: object) -> bool:
+        return bool(self._list() != self._other(other))
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __add__(self, other: Any) -> Any:
+        other = self._other(other)
+        if not isinstance(other, list):
+            return NotImplemented
+        return self._list() + other
+
+    def __radd__(self, other: Any) -> Any:
+        if not isinstance(other, list):
+            return NotImplemented
+        return other + self._list()
+
+    def __iadd__(self, other: Any) -> _TableRowBatch:
+        self._list().extend(other)
+        return self
+
+    def __mul__(self, n: int) -> list[Any]:
+        return self._list() * n
+
+    __rmul__ = __mul__
+
+    def __imul__(self, n: int) -> _TableRowBatch:
+        self._list()[:] = self._list() * n
+        return self
+
+    def __repr__(self) -> str:
+        return repr(self._list())
 
     def __reduce__(self) -> Any:
-        self._materialize()
-        return (list, (list(list.__iter__(self)),))
+        # Pickles (DataLoader workers, copy.copy) as the plain list.
+        return (list, (self._list(),))
 
     def _torchfits_collate(self) -> Any:
-        """The collated batch ``fits_collate_fn`` would build from the rows."""
+        """The collated batch ``fits_collate_fn`` would build from the rows,
+        or ``None`` once the rows exist (they may have been changed)."""
+        if self._rows is not None:
+            return None
         ds = self._dataset
         index = torch.tensor(self._indices, dtype=torch.int64)
         cols: dict[str, Any] = {}
