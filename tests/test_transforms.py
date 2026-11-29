@@ -14,6 +14,7 @@ from transforms_reference import (
 
 from torchfits.transforms.base import INVERSE_STATS_META_KEY
 from torchfits.transforms import (
+    AffineTransform,
     ArcsinhStretch,
     AsymmetricSigmaClip,
     BackgroundSubtract,
@@ -2348,3 +2349,22 @@ def test_dict_payload_inverse_keeps_instance_statistics() -> None:
     fa = t(a)
     assert set(fa) == {"flux"}
     assert torch.allclose(t.inverse(fa)["flux"], a["flux"], atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 1.4.0 (ML-1 / ML-4) regressions
+# ---------------------------------------------------------------------------
+
+
+def test_rgb_accepts_a_batch_and_scales_each_image_alone() -> None:
+    from torchfits.transforms import rgb
+
+    g = torch.Generator().manual_seed(2)
+    cubes = 20.0 + torch.randn(2, 3, 40, 40, generator=g)
+    cubes[1, :, 10:30, 10:30] += 3000.0  # filled scene next to an empty one
+    batched = rgb(cubes)
+    assert batched.shape == (2, 40, 40, 3)
+    for i in range(2):
+        torch.testing.assert_close(batched[i], rgb(cubes[i]), rtol=1e-6, atol=1e-6)
+    # separate (B, H, W) bands are the same batch
+    torch.testing.assert_close(rgb(*cubes.unbind(1)), batched, rtol=1e-6, atol=1e-6)
