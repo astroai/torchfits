@@ -348,6 +348,10 @@ class RangeEntry:
     def _reset_to(self, stat: SourceStat) -> None:
         """Start a fresh, empty data file for *stat* (caller holds the flock)."""
         old = self.data_path
+        if self._fd is not None:
+            # The descriptor may name an unlinked file of the same name.
+            os.close(self._fd)
+            self._fd = None
         name = self._data_name(stat)
         path = self._cache.root / name
         if old is not None and old != path:

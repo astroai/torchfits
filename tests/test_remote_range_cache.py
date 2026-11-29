@@ -210,3 +210,19 @@ def test_index_does_not_store_the_url(server, tmp_path):
     text = entry.index_path.read_text()
     assert "SECRET" not in text and "s.bin" not in text
     assert "SECRET" not in str(entry.data_path)
+
+
+def test_entry_survives_its_cache_directory_being_wiped(server, tmp_path):
+    import shutil
+
+    root, base, _log = server
+    blob = _blob(300_000, seed=9)
+    (root / "w.bin").write_bytes(blob)
+    cache = RangeCache(tmp_path / "c10", budget=1 << 30)
+    entry = _entry(cache, f"{base}/w.bin")
+    entry.ensure([(100_000, 100_100)])
+    shutil.rmtree(tmp_path / "c10")
+    entry.open()
+    entry.ensure([(200_000, 200_100)])
+    assert entry.read(200_000, 100) == blob[200_000:200_100]
+    assert entry.data_path is not None and entry.data_path.exists()
