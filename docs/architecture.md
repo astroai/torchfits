@@ -561,6 +561,11 @@ Variables a typical caller sets to point caching at a different disk location.
 | `TORCHFITS_HTTP_TIMEOUT` | `120` | HTTP(S) download / Range timeout in seconds. Must be a positive, finite number; anything else (a typo like `30s`, or `0`, a negative, `nan`, `inf`) is ignored with a `UserWarning` naming the value and the fallback |
 | `TORCHFITS_HTTP_AUTHORIZATION` | unset | Full `Authorization` header value for remotes (wins over `_TOKEN`) |
 | `TORCHFITS_HTTP_TOKEN` | unset | Sent as `Authorization: Bearer <token>` when `_AUTHORIZATION` is unset |
+| `TORCHFITS_LOCAL_CACHE` | auto-detected | Node-local fast cache tier for remote files. Unset: `$SLURM_TMPDIR/torchfits-cache`, the per-job `$TMPDIR` under PBS/LSF/SGE, or CANFAR `/scratch/torchfits-cache`, else none. A path forces one; `off` disables it |
+| `TORCHFITS_CACHE_MAX_BYTES` | unset (no limit) | Size budget for each managed cache tier (`500G`, `2T`, or bytes); least recently used unpinned entries are evicted after each fetch |
+| `TORCHFITS_OFFLINE` | unset | `1` serves remote files from the cache only: a miss raises `torchfits.cache.OfflineError` and nothing is fetched |
+| `TORCHFITS_CACHE_VERIFY` | `1` | `0` skips the `DATASUM` check of fetched FITS files (the completeness walk always runs) |
+| `TORCHFITS_FETCH_RETRIES` | `3` | Retries after a transient fetch failure (dropped connection, timeout, 429, 5xx), with exponential backoff and jitter; a server `Retry-After` is honoured |
 | `TORCHFITS_FSYNC` | unset | `1` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)) |
 
 ### Expert

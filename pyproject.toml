@@ -77,6 +77,10 @@ test = [
 docs = [
     "zensical>=0.1.4",
 ]
+# s3://, gs:// and az:// sources (remote cache, torchfits.stage).
+cloud = [
+    "obstore>=0.12",
+]
 examples = [
     "matplotlib>=3.11",
 ]

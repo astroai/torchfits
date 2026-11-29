@@ -1,0 +1,451 @@
+"""The byte-source interface behind torchfits' remote cache (internal).
+
+Every place torchfits fetches FITS bytes from -- HTTP(S), VOSpace, a local or
+shared filesystem, an object store -- is a :class:`Source`: it reports a
+version (:meth:`Source.stat`), serves byte ranges (:meth:`Source.read_range`)
+and streams the whole object into a local file, resuming a partial one when it
+can (:meth:`Source.download`). The cache store (``torchfits._cache_store``)
+only talks to this interface.
+
+Everything here is torch-free and standard-library only.
+"""
+
+from __future__ import annotations
+
+import email.utils
+import errno
+import http.client
+import os
+import random
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+
+class OfflineError(OSError):
+    """``TORCHFITS_OFFLINE`` is set and the source is not in the cache."""
+
+
+class CacheFullError(OSError):
+    """The cache disk is full even after evicting unpinned entries."""
+
+
+class IntegrityError(OSError):
+    """A fetched payload failed its checksum (``DATASUM``) or size check."""
+
+
+class TransientFetchError(OSError):
+    """A fetch failure worth retrying (dropped connection, 5xx, throttling).
+
+    ``retry_after`` carries a server-requested delay in seconds, if any.
+    """
+
+    def __init__(self, *args: Any, retry_after: float | None = None) -> None:
+        super().__init__(*args)
+        self.retry_after = retry_after
+
+
+class SourceAuthError(PermissionError):
+    """The source rejected the request's credentials (missing or expired)."""
+
+
+@dataclass(frozen=True)
+class SourceVersion:
+    """What identifies one version of a source object.
+
+    ``size`` is the byte length when known; ``tag`` is the strongest validator
+    the source offers: an HTTP/object-store ETag (or ``Last-Modified``), a
+    VOSpace MD5, or ``"<dev>:<ino>:<mtime_ns>"`` for a filesystem path.
+    """
+
+    size: int | None
+    tag: str | None
+
+    def to_json(self) -> dict[str, Any]:
+        return {"size": self.size, "tag": self.tag}
+
+    @classmethod
+    def from_json(cls, data: Any) -> "SourceVersion | None":
+        if not isinstance(data, Mapping):
+            return None
+        size = data.get("size")
+        tag = data.get("tag")
+        return cls(
+            size if isinstance(size, int) else None,
+            tag if isinstance(tag, str) else None,
+        )
+
+    def matches(self, other: "SourceVersion | None") -> bool:
+        """True when *other* names the same content (unknown fields are lenient
+        only when both sides lack them)."""
+        if other is None:
+            return False
+        if self.tag != other.tag:
+            return False
+        if self.size is not None and other.size is not None:
+            return self.size == other.size
+        return self.tag is not None
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """Outcome of :meth:`Source.download`.
+
+    ``framed`` is true when the transfer length was known and checked (a
+    Content-Length, an object size, a file size): only an unframed transfer
+    needs its compressed payload decompressed to prove completeness.
+    """
+
+    framed: bool
+    version: SourceVersion | None = None
+
+
+CancelCheck = Callable[[], None]
+Progress = Callable[[int], None]
+
+
+class Source(ABC):
+    """One fetchable object, addressed by a URI.
+
+    ``cache_key`` is the canonical, secret-free identity the cache files the
+    object under (signature query parameters and URL credentials removed);
+    ``display`` is the redacted form used in logs and error messages.
+    """
+
+    #: The cache demands a FITS signature in the payload (an HTTP 200 may be
+    #: an HTML error page); other sources serve exactly the stored bytes.
+    require_fits_magic = False
+
+    def __init__(self, uri: str) -> None:
+        self.uri = uri
+
+    @property
+    def cache_key(self) -> str:
+        return canonical_cache_key(self.uri)
+
+    @property
+    def display(self) -> str:
+        return redact_uri(self.uri)
+
+    @abstractmethod
+    def stat(self) -> SourceVersion:
+        """Current version of the object (may cost one request)."""
+
+    @abstractmethod
+    def read_range(self, offset: int, length: int) -> bytes:
+        """Bytes ``[offset, offset + length)``; shorter only at end of object."""
+
+    @abstractmethod
+    def download(
+        self,
+        tmp: Path,
+        *,
+        check: CancelCheck | None = None,
+        progress: Progress | None = None,
+    ) -> FetchResult:
+        """Write the whole object to *tmp*, resuming a partial *tmp* if possible.
+
+        Resume state lives in ``<tmp>.meta``. *check* is called between chunks
+        and raises to cancel; *progress* receives byte counts as they land.
+        Raises :class:`OSError` (often :class:`TransientFetchError`) on failure;
+        *tmp* may be left behind for a later resume.
+        """
+
+
+# --------------------------------------------------------------------------
+# Secret hygiene (RC-9): cache keys, logs and messages never carry credentials.
+
+# Query parameters that authenticate rather than select content. A signed
+# URL's identity is the URL without them, so a re-signed URL hits the cache.
+_SIGNATURE_PARAM_SETS: tuple[tuple[str, frozenset[str], str], ...] = (
+    # (trigger parameter, removable parameter prefixes/names, kind)
+    ("x-amz-signature", frozenset({"x-amz-"}), "prefix"),
+    ("x-goog-signature", frozenset({"x-goog-"}), "prefix"),
+    ("signature", frozenset({"signature", "awsaccesskeyid", "expires"}), "names"),
+    (
+        "sig",
+        frozenset(
+            {
+                "sig",
+                "sv",
+                "ss",
+                "srt",
+                "sp",
+                "se",
+                "st",
+                "spr",
+                "sr",
+                "si",
+                "sdd",
+                "sip",
+                "skoid",
+                "sktid",
+                "skt",
+                "ske",
+                "sks",
+                "skv",
+                "saoid",
+                "suoid",
+                "scid",
+                "rscc",
+                "rscd",
+                "rsce",
+                "rscl",
+                "rsct",
+            }
+        ),
+        "names",
+    ),
+)
+# Always-secret parameter names (redacted in display, dropped from keys).
+_SECRET_PARAMS = frozenset(
+    {
+        "token",
+        "access_token",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "secret",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-goog-signature",
+        "x-goog-credential",
+        "signature",
+        "sig",
+        "awsaccesskeyid",
+    }
+)
+
+
+def _removable_params(names: set[str]) -> set[str]:
+    removable = {n for n in names if n in _SECRET_PARAMS}
+    for trigger, items, kind in _SIGNATURE_PARAM_SETS:
+        if trigger not in names:
+            continue
+        if kind == "prefix":
+            removable |= {n for n in names if any(n.startswith(p) for p in items)}
+        else:
+            removable |= {n for n in names if n in items}
+    return removable
+
+
+def _split(uri: str) -> urllib.parse.SplitResult | None:
+    if "://" not in uri:
+        return None
+    try:
+        return urllib.parse.urlsplit(uri)
+    except ValueError:
+        return None
+
+
+def _netloc_without_userinfo(parts: urllib.parse.SplitResult, mask: str) -> str:
+    netloc = parts.netloc
+    if "@" not in netloc:
+        return netloc
+    host = netloc.rsplit("@", 1)[1]
+    return f"{mask}@{host}" if mask else host
+
+
+def canonical_cache_key(uri: str) -> str:
+    """*uri* without URL credentials or signature/token query parameters.
+
+    Identity for every URI that carries none, so existing cache entries keep
+    their names.
+    """
+    parts = _split(uri)
+    if parts is None:
+        return uri
+    query = parts.query
+    netloc = parts.netloc
+    changed = False
+    if "@" in netloc:
+        netloc = _netloc_without_userinfo(parts, "")
+        changed = True
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        removable = _removable_params({k.lower() for k, _ in pairs})
+        if removable:
+            kept = [(k, v) for k, v in pairs if k.lower() not in removable]
+            query = urllib.parse.urlencode(kept)
+            changed = True
+    if not changed:
+        return uri
+    return urllib.parse.urlunsplit(
+        (parts.scheme, netloc, parts.path, query, parts.fragment)
+    )
+
+
+def redact_uri(uri: str) -> str:
+    """*uri* with credentials and signature values replaced by ``***``."""
+    parts = _split(str(uri))
+    if parts is None:
+        return str(uri)
+    netloc = _netloc_without_userinfo(parts, "***")
+    query = parts.query
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        removable = _removable_params({k.lower() for k, _ in pairs})
+        if removable:
+            query = "&".join(
+                f"{urllib.parse.quote(k, safe='')}="
+                + ("***" if k.lower() in removable else urllib.parse.quote(v, safe=""))
+                for k, v in pairs
+            )
+    if netloc == parts.netloc and query == parts.query:
+        return str(uri)
+    return urllib.parse.urlunsplit(
+        (parts.scheme, netloc, parts.path, query, parts.fragment)
+    )
+
+
+# Credentials torchfits or its backends read from the environment. Their
+# values are scrubbed from any message that crosses the public boundary.
+SECRET_ENV_VARS: tuple[str, ...] = (
+    "TORCHFITS_HTTP_AUTHORIZATION",
+    "TORCHFITS_HTTP_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECURITY_TOKEN",
+    "GOOGLE_SERVICE_ACCOUNT_KEY",
+    "AZURE_STORAGE_ACCOUNT_KEY",
+    "AZURE_STORAGE_ACCESS_KEY",
+    "AZURE_STORAGE_KEY",
+    "AZURE_STORAGE_SAS_KEY",
+    "AZURE_STORAGE_SAS_TOKEN",
+    "AZURE_STORAGE_TOKEN",
+    "AZURE_CLIENT_SECRET",
+)
+
+_URL_IN_TEXT = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+")
+
+
+def scrub_secrets(text: str) -> str:
+    """Remove credential values and signed-URL secrets from *text*."""
+    out = _URL_IN_TEXT.sub(lambda m: redact_uri(m.group(0)), str(text))
+    for name in SECRET_ENV_VARS:
+        value = os.environ.get(name, "").strip()
+        if len(value) >= 4:
+            out = out.replace(value, "***")
+            if name == "TORCHFITS_HTTP_AUTHORIZATION" and " " in value:
+                out = out.replace(value.split(" ", 1)[1], "***")
+    return out
+
+
+# --------------------------------------------------------------------------
+# Transient-failure classification and retry policy (RC-3 / RC-7).
+
+_TRANSIENT_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504, 507, 509})
+_TRANSIENT_ERRNO = frozenset(
+    {
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.ECONNREFUSED,
+        errno.EPIPE,
+        errno.ETIMEDOUT,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ENETRESET,
+    }
+)
+_DISK_FULL_ERRNO = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EFBIG})
+
+
+def is_disk_full(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and exc.errno in _DISK_FULL_ERRNO
+
+
+def parse_retry_after(value: str | None, *, now: float | None = None) -> float | None:
+    """Seconds from a ``Retry-After`` header (delta-seconds or HTTP-date)."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(int(value)))
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    return max(0.0, when.timestamp() - (time.time() if now is None else now))
+
+
+def http_status(exc: BaseException) -> int | None:
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(exc.code)
+    return None
+
+
+def is_transient(exc: BaseException) -> bool:
+    """True for failures a retry may cure: dropped connections, timeouts,
+    throttling and 5xx. Never for SSRF blocks, 4xx, integrity failures, or
+    a full disk (handled by eviction instead)."""
+    from torchfits.http_util import HttpBlockedError
+
+    if isinstance(exc, (HttpBlockedError, IntegrityError, OfflineError)):
+        return False
+    if isinstance(exc, TransientFetchError):
+        return True
+    status = http_status(exc)
+    if status is not None:
+        return status in _TRANSIENT_HTTP
+    if isinstance(exc, (http.client.IncompleteRead, http.client.RemoteDisconnected)):
+        return True
+    if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, BaseException):
+            return is_transient(reason)
+        return False
+    if isinstance(exc, http.client.HTTPException):
+        return True
+    if isinstance(exc, OSError) and exc.errno in _TRANSIENT_ERRNO:
+        return True
+    return False
+
+
+def retry_after_of(exc: BaseException) -> float | None:
+    if isinstance(exc, TransientFetchError):
+        return exc.retry_after
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers is not None:
+        return parse_retry_after(exc.headers.get("Retry-After"))
+    return None
+
+
+def fetch_retries() -> int:
+    """Retries after the first attempt, from ``TORCHFITS_FETCH_RETRIES`` (3)."""
+    raw = os.environ.get("TORCHFITS_FETCH_RETRIES", "").strip()
+    if not raw:
+        return 3
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 3
+
+
+# Exposed for tests (monkeypatched to a no-op so retries cost no wall time).
+sleep = time.sleep
+
+_BACKOFF_BASE = 0.5
+_BACKOFF_CAP = 30.0
+_RETRY_AFTER_CAP = 120.0
+
+
+def backoff_delay(attempt: int, retry_after: float | None) -> float:
+    """Full-jitter exponential backoff; a server ``Retry-After`` wins (capped)."""
+    if retry_after is not None:
+        return min(retry_after, _RETRY_AFTER_CAP)
+    ceiling = min(_BACKOFF_CAP, _BACKOFF_BASE * (2**attempt))
+    return random.uniform(0.0, ceiling)

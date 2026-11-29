@@ -19,6 +19,7 @@ import torch
 
 import torchfits
 from torchfits.data import FitsStagedCutoutIterableDataset
+from torchfits._sources import http as _http_source
 from torchfits.data import remote
 
 
@@ -118,7 +119,7 @@ def test_closed_staged_iterator_retires_its_prefetches(
     def fake_http_open(u, *, headers=None, timeout=None):
         return _SlowResp(fits_payload, 0.0 if u == fast else 0.05)
 
-    monkeypatch.setattr(remote, "http_open", fake_http_open)
+    monkeypatch.setattr(_http_source, "http_open", fake_http_open)
     staging = tmp_path / "staging"
     ds = FitsStagedCutoutIterableDataset(
         urls, cutouts_per_file=1, cutout_size=8, staging_dir=staging, cleanup=True
@@ -153,7 +154,7 @@ def test_retired_scope_never_creates_its_directory(tmp_path, monkeypatch):
     """A transfer that starts after retirement does not ``mkdir`` its dest."""
     opened: list[str] = []
     monkeypatch.setattr(
-        remote, "http_open", lambda u, **kw: opened.append(u) or _SlowResp(b"", 0)
+        _http_source, "http_open", lambda u, **kw: opened.append(u) or _SlowResp(b"", 0)
     )
     scope = remote.PrefetchScope()
     remote.retire_prefetches(scope)

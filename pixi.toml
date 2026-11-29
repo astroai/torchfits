@@ -76,6 +76,7 @@ matplotlib = ">=3.11"
 pandas = ">=2.2"
 polars = ">=1.43.2"
 duckdb = ">=1.5.5"
+obstore = ">=0.12"
 
 [tasks]
 # Development tasks

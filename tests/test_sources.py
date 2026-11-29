@@ -1,0 +1,248 @@
+"""The byte-source interface behind the remote cache (``torchfits._sources``).
+
+Filesystem copies (sequential, parallel, resumed, changed underneath), URI
+dispatch, secret-free cache keys, and the lazy ``obstore`` import. HTTP is
+covered by ``test_remote_resume.py``; object stores against a real MinIO by
+``test_remote_faults.py``.
+"""
+
+from __future__ import annotations
+
+import builtins
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from torchfits import _cache_store
+from torchfits._sources import (
+    FileSource,
+    HttpSource,
+    ObjectStoreSource,
+    VosSource,
+    canonical_cache_key,
+    open_source,
+    redact_uri,
+)
+from torchfits._sources import fs as fs_source
+from torchfits._sources.base import (
+    TransientFetchError,
+    is_transient,
+    parse_retry_after,
+    scrub_secrets,
+)
+
+
+def _fits_bytes(n_bytes: int) -> bytes:
+    cards = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                    8",
+        "NAXIS   =                    1",
+        f"NAXIS1  = {n_bytes:20d}",
+        "END",
+    ]
+    header = "".join(c.ljust(80) for c in cards).ljust(2880).encode("ascii")
+    data = bytes((i * 7) % 251 for i in range(n_bytes))
+    return header + data + b"\0" * (-n_bytes % 2880)
+
+
+@pytest.mark.parametrize(
+    ("uri", "kind"),
+    [
+        ("https://h.example/a.fits", HttpSource),
+        ("http://h.example/a.fits", HttpSource),
+        ("vos:alice/a.fits", VosSource),
+        ("vault:alice/a.fits", VosSource),
+        ("s3://bucket/key/a.fits", ObjectStoreSource),
+        ("s3a://bucket/a.fits", ObjectStoreSource),
+        ("gs://bucket/a.fits", ObjectStoreSource),
+        ("az://container/a.fits", ObjectStoreSource),
+        ("/arc/projects/x/a.fits", FileSource),
+        ("file:///arc/projects/x/a.fits", FileSource),
+    ],
+)
+def test_open_source_dispatch(uri, kind):
+    assert isinstance(open_source(uri), kind)
+
+
+def test_s3a_and_s3_share_one_cache_key():
+    assert open_source("s3a://b/k.fits").cache_key == "s3://b/k.fits"
+    assert open_source("s3://b/k.fits").cache_key == "s3://b/k.fits"
+
+
+def test_plain_urls_keep_their_cache_key():
+    """Existing cache entries keep their names: no secret, no change."""
+    for url in (
+        "https://archive.example/data/a.fits",
+        "https://archive.example/cgi?file=a.fits&ext=1",
+    ):
+        assert canonical_cache_key(url) == url
+
+
+def test_presigned_url_key_and_display_drop_the_signature():
+    signed = (
+        "https://bucket.s3.amazonaws.com/a.fits?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        "&X-Amz-Credential=AKIAFAKE%2F20261129%2Fus-east-1%2Fs3%2Faws4_request"
+        "&X-Amz-Date=20261129T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host"
+        "&X-Amz-Signature=deadbeefcafef00d&versionId=7"
+    )
+    resigned = signed.replace("deadbeefcafef00d", "0123456789abcdef")
+    assert canonical_cache_key(signed) == canonical_cache_key(resigned)
+    assert "deadbeef" not in canonical_cache_key(signed)
+    assert "versionId=7" in canonical_cache_key(signed)  # content-selecting
+    shown = redact_uri(signed)
+    assert "deadbeef" not in shown and "AKIAFAKE" not in shown
+    assert "X-Amz-Signature=***" in shown
+    assert redact_uri("https://user:pw@h.example/a.fits") == (
+        "https://***@h.example/a.fits"
+    )
+    assert canonical_cache_key("https://user:pw@h.example/a.fits") == (
+        "https://h.example/a.fits"
+    )
+    sas = "https://acct.blob.core.windows.net/c/a.fits?sv=2024&sp=r&sig=SECRETSIG"
+    assert "SECRETSIG" not in redact_uri(sas)
+    assert canonical_cache_key(sas) == "https://acct.blob.core.windows.net/c/a.fits"
+
+
+def test_scrub_secrets_removes_env_credentials(monkeypatch):
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake-secret-value-123")
+    monkeypatch.setenv("TORCHFITS_HTTP_TOKEN", "tok-abcdef")
+    text = scrub_secrets(
+        "failed with key fake-secret-value-123 and Bearer tok-abcdef at "
+        "https://h.example/a.fits?token=tok-abcdef"
+    )
+    assert "fake-secret" not in text and "tok-abcdef" not in text
+
+
+def test_transient_classification():
+    import urllib.error
+
+    assert is_transient(TransientFetchError("x"))
+    assert is_transient(ConnectionResetError())
+    assert is_transient(TimeoutError())
+    assert is_transient(urllib.error.HTTPError("u", 503, "busy", None, None))
+    assert is_transient(urllib.error.HTTPError("u", 429, "slow", None, None))
+    assert not is_transient(urllib.error.HTTPError("u", 404, "nf", None, None))
+    assert not is_transient(OSError("incomplete FITS download"))
+    assert parse_retry_after("7") == 7.0
+    assert parse_retry_after("garbage") is None
+    assert parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT") == 0.0
+
+
+def test_file_source_stat_and_read_range(tmp_path):
+    payload = _fits_bytes(5000)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(payload)
+    src = FileSource(str(src_path))
+    st = os.stat(src_path)
+    version = src.stat()
+    assert version.size == len(payload)
+    assert version.tag == f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+    assert src.read_range(2880, 10) == payload[2880:2890]
+    assert src.read_range(len(payload) - 3, 10) == payload[-3:]
+    assert FileSource("file://" + str(src_path)).path == str(src_path)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_file_source_copies_exactly(tmp_path, monkeypatch, parallel):
+    payload = _fits_bytes(300_000)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(payload)
+    if parallel:
+        monkeypatch.setattr(fs_source, "PARALLEL_MIN_BYTES", 1)
+        monkeypatch.setattr(fs_source, "CHUNK_BYTES", 4096 * 7)
+    seen: list[int] = []
+    tmp = tmp_path / "out.partial"
+    result = FileSource(str(src_path)).download(tmp, progress=seen.append)
+    assert tmp.read_bytes() == payload
+    assert sum(seen) == len(payload)
+    assert result.framed and result.version is not None
+
+
+def test_file_source_copy_falls_back_without_copy_file_range(tmp_path, monkeypatch):
+    payload = _fits_bytes(100_000)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(payload)
+
+    def refuse(*args, **kwargs):
+        raise OSError(18, "Invalid cross-device link")  # EXDEV
+
+    monkeypatch.setattr(os, "copy_file_range", refuse, raising=False)
+    tmp = tmp_path / "out.partial"
+    FileSource(str(src_path)).download(tmp)
+    assert tmp.read_bytes() == payload
+
+
+def test_file_source_resumes_a_matching_partial(tmp_path, monkeypatch):
+    monkeypatch.setattr(fs_source, "CHUNK_BYTES", 2880)
+    payload = _fits_bytes(50_000)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(payload)
+    src = FileSource(str(src_path))
+    tmp = tmp_path / "out.partial"
+    tmp.write_bytes(payload[: 2880 * 3 + 100])
+    Path(str(tmp) + ".meta").write_text(json.dumps(src.stat().to_json()))
+    seen: list[int] = []
+    src.download(tmp, progress=seen.append)
+    assert tmp.read_bytes() == payload
+    # Resumed at the last whole chunk (the torn tail was rewritten).
+    assert seen[0] == 2880 * 3
+
+
+def test_file_changed_during_copy_is_not_kept(tmp_path, monkeypatch):
+    payload = _fits_bytes(10_000)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(payload)
+    real_copy = fs_source._copy_span
+
+    def copy_then_touch(*args, **kwargs):
+        real_copy(*args, **kwargs)
+        st = os.stat(src_path)
+        os.utime(src_path, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+
+    monkeypatch.setattr(fs_source, "_copy_span", copy_then_touch)
+    tmp = tmp_path / "out.partial"
+    with pytest.raises(TransientFetchError, match="changed while being copied"):
+        FileSource(str(src_path)).download(tmp)
+    assert not tmp.exists()
+
+
+def test_filesystem_entry_is_revalidated_by_version(tmp_path):
+    """A shared-filesystem source rewritten in place is fetched again."""
+    src_path = tmp_path / "shared" / "a.fits"
+    src_path.parent.mkdir()
+    src_path.write_bytes(_fits_bytes(3000))
+    cache = tmp_path / "cache"
+    first, fetched = _cache_store.ensure(FileSource(str(src_path)), cache_dir=cache)
+    assert fetched and first.read_bytes() == src_path.read_bytes()
+    again, fetched = _cache_store.ensure(FileSource(str(src_path)), cache_dir=cache)
+    assert again == first and not fetched
+    src_path.write_bytes(_fits_bytes(6000))
+    third, fetched = _cache_store.ensure(FileSource(str(src_path)), cache_dir=cache)
+    assert fetched and third.read_bytes() == src_path.read_bytes()
+
+
+def test_object_store_without_obstore_names_the_extra(monkeypatch):
+    real_import = builtins.__import__
+
+    def no_obstore(name, *args, **kwargs):
+        if name == "obstore" or name.startswith("obstore."):
+            raise ImportError("No module named 'obstore'")
+        return real_import(name, *args, **kwargs)
+
+    import importlib
+
+    monkeypatch.setattr(builtins, "__import__", no_obstore)
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name, *a: no_obstore(name) if "obstore" in name else None,
+    )
+    with pytest.raises(ImportError, match=r"torchfits\[cloud\]"):
+        ObjectStoreSource("s3://bucket/a.fits").stat()
+
+
+def test_object_store_url_needs_bucket_and_key():
+    with pytest.raises(ValueError, match="bucket"):
+        ObjectStoreSource("s3://bucket-only")

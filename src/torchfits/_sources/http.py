@@ -1,0 +1,267 @@
+"""HTTP(S) source: torchfits' own SSRF-guarded stack (internal).
+
+Every request goes through :func:`torchfits.http_util.http_open`, which
+resolves and pins each hop to public addresses. Downloads resume with
+``Range`` + ``If-Range`` from the validators recorded in ``<tmp>.meta`` and
+check their framing (Content-Length / Content-Range) before the cache layer
+validates the payload. Public and presigned object-store HTTPS URLs use this
+source too: no extra dependency, and the signature never reaches a log or a
+cache path (see :func:`torchfits._sources.base.canonical_cache_key`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+from pathlib import Path
+from typing import Any
+
+from torchfits.http_util import (
+    HttpBlockedError,
+    _parse_http_content_range,
+    build_http_opener,
+    http_open,
+    http_read_range,
+    http_request,
+    http_timeout,
+)
+
+from .base import (
+    CancelCheck,
+    FetchResult,
+    Progress,
+    Source,
+    SourceVersion,
+    TransientFetchError,
+    parse_retry_after,
+)
+
+_CHUNK = 1024 * 1024
+
+
+def _read_resume_validators(meta_path: Path) -> dict[str, str]:
+    try:
+        data = json.loads(meta_path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _version_from_headers(headers: Any, size: int | None) -> SourceVersion:
+    etag = headers.get("ETag") if headers is not None else None
+    last_modified = headers.get("Last-Modified") if headers is not None else None
+    return SourceVersion(size, etag or last_modified or None)
+
+
+class HttpSource(Source):
+    """``http://`` / ``https://`` URL."""
+
+    require_fits_magic = True
+
+    def stat(self) -> SourceVersion:
+        try:
+            request = http_request(self.uri, method="HEAD")
+            with build_http_opener().open(request, timeout=http_timeout()) as resp:
+                length = resp.headers.get("Content-Length")
+                size = int(length) if length and length.isdigit() else None
+                return _version_from_headers(resp.headers, size)
+        except HttpBlockedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (405, 501):
+                raise _http_error(self.display, exc) from None
+        # HEAD refused: a one-byte Range GET carries the same validators.
+        with http_open(self.uri, headers={"Range": "bytes=0-0"}) as resp:
+            parsed = _parse_http_content_range(resp.headers.get("Content-Range"))
+            size = parsed[2] if parsed is not None else None
+            return _version_from_headers(resp.headers, size)
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        return http_read_range(self.uri, offset, offset + length - 1)
+
+    def download(
+        self,
+        tmp: Path,
+        *,
+        check: CancelCheck | None = None,
+        progress: Progress | None = None,
+    ) -> FetchResult:
+        url = self.uri
+        shown = self.display
+        meta_path = Path(str(tmp) + ".meta")
+        validators = _read_resume_validators(meta_path) if meta_path.is_file() else {}
+
+        existing = tmp.stat().st_size if tmp.is_file() else 0
+        headers: dict[str, str] = {}
+        if existing > 0:
+            if not (validators.get("etag") or validators.get("last_modified")):
+                # A leftover partial without a validator cannot be checked
+                # against the current remote content: restart cleanly rather
+                # than risk gluing old bytes onto new ones.
+                tmp.unlink(missing_ok=True)
+                existing = 0
+            else:
+                headers["Range"] = f"bytes={existing}-"
+                headers["If-Range"] = (
+                    validators.get("etag") or validators["last_modified"]
+                )
+        try:
+            with http_open(
+                url, headers=headers or None, timeout=http_timeout()
+            ) as response:
+                return self._consume(
+                    response, tmp, meta_path, existing, check, progress, shown
+                )
+        except HttpBlockedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and "Range" in headers:
+                # Resume offset at/behind EOF (interrupted after the last byte,
+                # or the remote changed size): the partial is dead. Drop it and
+                # fetch cleanly instead of retrying the same doomed Range.
+                tmp.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
+                return self.download(tmp, check=check, progress=progress)
+            raise _http_error(shown, exc) from None
+
+    def _consume(
+        self,
+        response: Any,
+        tmp: Path,
+        meta_path: Path,
+        existing: int,
+        check: CancelCheck | None,
+        progress: Progress | None,
+        shown: str,
+    ) -> FetchResult:
+        status = getattr(response, "status", None) or response.getcode()
+        content_range = _parse_http_content_range(response.headers.get("Content-Range"))
+        # Server ignored Range → restart from scratch.
+        append = (
+            status == 206
+            and existing > 0
+            and content_range is not None
+            and content_range[0] == existing
+        )
+        if status == 206 and content_range is None:
+            raise OSError(f"{shown}: invalid or missing Content-Range")
+        if status == 206 and existing > 0 and not append:
+            raise OSError(
+                f"{shown}: resumed response starts at "
+                f"{None if content_range is None else content_range[0]}, "
+                f"expected {existing}"
+            )
+        if not append:
+            existing = 0
+        mode = "ab" if append else "wb"
+        content_length = response.headers.get("Content-Length")
+        try:
+            expected = int(content_length) if content_length else None
+        except ValueError:
+            # Malformed/duplicated length: same trust level as an absent
+            # one (connection-close framing, checked by the cache layer).
+            expected = None
+        wrote = 0
+        etag = response.headers.get("ETag")
+        last_modified = response.headers.get("Last-Modified")
+        if not append:
+            # Capture validators so a later interrupted attempt can resume
+            # safely (If-Range makes the server reject stale partials).
+            if etag or last_modified:
+                meta_path.write_text(
+                    json.dumps({"etag": etag, "last_modified": last_modified})
+                )
+            else:
+                meta_path.unlink(missing_ok=True)
+        else:
+            stored = _read_resume_validators(meta_path)
+            etag = etag or stored.get("etag")
+            last_modified = last_modified or stored.get("last_modified")
+        with open(tmp, mode) as handle:
+            while True:
+                if check is not None:
+                    check()
+                chunk = response.read(_CHUNK)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                wrote += len(chunk)
+                if progress is not None:
+                    progress(len(chunk))
+            handle.flush()
+            os.fsync(handle.fileno())
+        transfer_encoding = (response.headers.get("Transfer-Encoding") or "").lower()
+        # Connection-close framing (no usable Content-Length, not chunked): a
+        # clean EOF is indistinguishable from a connection dropped mid-body,
+        # so the cache layer checks completeness from the payload itself.
+        framed = expected is not None or "chunked" in transfer_encoding
+        if expected is not None and wrote != expected:
+            if not (etag or last_modified):
+                # Nothing to resume against: never keep the fragment.
+                tmp.unlink(missing_ok=True)
+            # A body cut short of its Content-Length is a dropped connection:
+            # retryable, and resumable from the kept partial when validated.
+            raise TransientFetchError(
+                f"{shown}: short download ({wrote} bytes, expected {expected})"
+            )
+        if not append and wrote == 0:
+            # A zero-byte body cannot be distinguished from a connection
+            # dropped before the first chunk; never promote it to the
+            # permanent cache (a cached empty file would be trusted forever).
+            tmp.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+            raise OSError(f"{shown}: empty download")
+        size: int | None = None
+        if status == 206 and content_range is not None:
+            range_start, range_end, total = content_range
+            range_size = range_end - range_start + 1
+            final_size = existing + wrote
+            if (
+                wrote != range_size
+                or total is None
+                or range_end + 1 != total
+                or final_size != total
+            ):
+                raise OSError(
+                    f"{shown}: incomplete Range download "
+                    f"({final_size} bytes, total={total})"
+                )
+            size = total
+        elif expected is not None:
+            size = expected
+        return FetchResult(
+            framed=framed,
+            version=SourceVersion(size, etag or last_modified or None),
+        )
+
+
+def _http_error(shown: str, exc: urllib.error.HTTPError) -> OSError:
+    """Re-raise an HTTP status without the request URL's secrets.
+
+    ``HTTPError`` stringifies with the full (possibly presigned) URL; the
+    replacement keeps the status and ``Retry-After`` but names the redacted
+    URL. 5xx/429/408 come back as :class:`TransientFetchError`.
+    """
+    from .base import _TRANSIENT_HTTP
+
+    message = f"{shown}: HTTP {exc.code} {exc.reason}"
+    retry_after = (
+        parse_retry_after(exc.headers.get("Retry-After"))
+        if exc.headers is not None
+        else None
+    )
+    if exc.code in _TRANSIENT_HTTP:
+        err: OSError = TransientFetchError(message, retry_after=retry_after)
+    elif exc.code in (401, 403):
+        from .base import SourceAuthError
+
+        err = SourceAuthError(message)
+    elif exc.code == 404:
+        err = FileNotFoundError(message)
+    else:
+        err = OSError(message)
+    err.http_status = exc.code  # type: ignore[attr-defined]
+    return err

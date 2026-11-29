@@ -20,6 +20,7 @@ from unittest import mock
 
 import pytest
 
+from torchfits import _cache_store
 from torchfits.data import remote
 
 
@@ -124,7 +125,7 @@ def test_416_on_resume_restarts_instead_of_wedging(tmp_path):
             raise urllib.error.HTTPError(u, 416, "Range Not Satisfiable", None, None)
         return _FakeResp(200, {"Content-Length": str(len(body))}, body)
 
-    with mock.patch("torchfits.data.remote.http_open", side_effect=fake_http_open):
+    with mock.patch("torchfits._sources.http.http_open", side_effect=fake_http_open):
         local = remote.resolve_local_path(url, cache_dir=cache)
     assert Path(local).read_bytes() == body
     # The dead offset was attempted first, then a clean fetch followed.
@@ -147,7 +148,7 @@ def test_empty_body_is_not_promoted_to_cache(tmp_path):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     resp = _FakeResp(200, {}, b"")
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         with pytest.raises(OSError, match="empty download"):
             remote._download_http(url, dest)
     assert not dest.exists()
@@ -167,13 +168,13 @@ def test_malformed_content_length_treated_as_unverifiable(tmp_path):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     resp = _FakeResp(200, {"Content-Length": "not-a-number"}, body)
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         remote._download_http(url, dest)
     assert dest.read_bytes() == body
 
     resp = _FakeResp(200, {"Content-Length": "not-a-number"}, body[:4000])
     dest.unlink()
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         with pytest.raises(OSError, match="incomplete FITS download"):
             remote._download_http(url, dest)
     assert not dest.exists()
@@ -187,7 +188,7 @@ def test_short_download_is_not_promoted(tmp_path):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     resp = _FakeResp(200, {"Content-Length": "100"}, b"only-10b")
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         with pytest.raises(OSError, match="short download"):
             remote._download_http(url, dest)
     assert not dest.exists()
@@ -202,7 +203,7 @@ def test_complete_body_without_content_length_is_promoted(tmp_path):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     resp = _FakeResp(200, {}, body)
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         remote._download_http(url, dest)
     assert dest.read_bytes() == body
 
@@ -217,7 +218,7 @@ def test_complete_body_missing_final_padding_is_promoted(tmp_path):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     with mock.patch(
-        "torchfits.data.remote.http_open", return_value=_FakeResp(200, {}, body)
+        "torchfits._sources.http.http_open", return_value=_FakeResp(200, {}, body)
     ):
         remote._download_http(url, dest)
     assert dest.read_bytes() == body
@@ -242,7 +243,7 @@ def test_truncated_body_without_content_length_is_not_cached(tmp_path, cut):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     with mock.patch(
-        "torchfits.data.remote.http_open",
+        "torchfits._sources.http.http_open",
         return_value=_FakeResp(200, {"ETag": '"v1"'}, body[:cut]),
     ):
         with pytest.raises(OSError, match="incomplete FITS download"):
@@ -266,7 +267,7 @@ def test_truncated_compressed_body_without_content_length_is_not_cached(
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     with mock.patch(
-        "torchfits.data.remote.http_open",
+        "torchfits._sources.http.http_open",
         return_value=_FakeResp(200, {}, packed[: len(packed) - 6]),
     ):
         with pytest.raises(OSError, match="incomplete FITS download"):
@@ -274,7 +275,7 @@ def test_truncated_compressed_body_without_content_length_is_not_cached(
     assert not dest.exists()
 
     with mock.patch(
-        "torchfits.data.remote.http_open", return_value=_FakeResp(200, {}, packed)
+        "torchfits._sources.http.http_open", return_value=_FakeResp(200, {}, packed)
     ):
         local = remote.resolve_local_path(url, cache_dir=cache)
     assert Path(local).read_bytes() == packed
@@ -288,13 +289,13 @@ def test_unverifiable_compression_without_content_length_is_not_cached(tmp_path)
     url = "https://example.test/img.fits.Z"
     dest = remote.cache_path_for_url(url, cache_dir=cache)
     with mock.patch(
-        "torchfits.data.remote.http_open", return_value=_FakeResp(200, {}, body)
+        "torchfits._sources.http.http_open", return_value=_FakeResp(200, {}, body)
     ):
         with pytest.raises(OSError, match="cannot be verified"):
             remote.resolve_local_path(url, cache_dir=cache)
     assert not dest.exists()
     framed = _FakeResp(200, {"Content-Length": str(len(body))}, body)
-    with mock.patch("torchfits.data.remote.http_open", return_value=framed):
+    with mock.patch("torchfits._sources.http.http_open", return_value=framed):
         assert (
             Path(remote.resolve_local_path(url, cache_dir=cache)).read_bytes() == body
         )
@@ -309,12 +310,12 @@ def test_truncated_cached_copy_is_dropped_and_refetched(tmp_path):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
     dest.write_bytes(body[: 2880 + 1000])
     resp = _FakeResp(200, {"Content-Length": str(len(body))}, body)
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp) as fetch:
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp) as fetch:
         local = remote.resolve_local_path(url, cache_dir=cache)
     assert fetch.call_count == 1
     assert Path(local).read_bytes() == body
     # A complete cached copy is served without contacting the server.
-    with mock.patch("torchfits.data.remote.http_open") as fetch:
+    with mock.patch("torchfits._sources.http.http_open") as fetch:
         assert remote.resolve_local_path(url, cache_dir=cache) == local
     assert fetch.call_count == 0
 
@@ -368,7 +369,7 @@ def test_failed_download_leaves_no_temporaries_without_fcntl(tmp_path, monkeypat
     """Token-named temporaries cannot be resumed; a failed transfer must not
     leave them behind (they would accumulate forever on no-fcntl platforms).
     """
-    monkeypatch.setattr(remote, "_fcntl", None)
+    monkeypatch.setattr(_cache_store, "_fcntl", None)
     cache = tmp_path / "cache"
     cache.mkdir()
     url = "https://example.test/reset.fits"
@@ -380,7 +381,7 @@ def test_failed_download_leaves_no_temporaries_without_fcntl(tmp_path, monkeypat
         b"",
         read_error=OSError("connection reset by peer"),
     )
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         with pytest.raises(OSError, match="connection reset"):
             remote._download_http(url, dest)
     assert list(cache.glob("*.partial*")) == []
@@ -403,7 +404,7 @@ def test_failed_download_keeps_resume_state_with_fcntl(tmp_path):
         b"",
         read_error=OSError("connection reset by peer"),
     )
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         with pytest.raises(OSError, match="connection reset"):
             remote._download_http(url, dest)
     partial = dest.with_suffix(dest.suffix + ".partial")
@@ -437,7 +438,7 @@ def test_concurrent_vos_downloads_use_private_temporaries(tmp_path, monkeypatch)
     in-flight file. Two threads calling ``_download_vos`` directly model two
     processes (neither the per-key thread lock nor flock applies there).
     """
-    monkeypatch.setattr(remote, "_fcntl", None)
+    monkeypatch.setattr(_cache_store, "_fcntl", None)
     fake_vos = types.ModuleType("vos")
     fake_vos.Client = _FakeVosClient  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vos", fake_vos)
@@ -477,7 +478,7 @@ def test_error_page_body_is_not_promoted_to_cache(tmp_path):
     dest = remote.cache_path_for_url(url, cache_dir=cache)
 
     resp = _FakeResp(200, {"Content-Length": str(len(_HTML))}, _HTML)
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         with pytest.raises(OSError, match="not a FITS file") as excinfo:
             remote.resolve_local_path(url, cache_dir=cache)
     assert url in str(excinfo.value)
@@ -494,7 +495,7 @@ def test_fits_and_compressed_bodies_are_cached(tmp_path, magic):
     url = "https://example.test/ok.fits"
     body = _fits_image_bytes() if magic is None else magic + b"x" * 64
     resp = _FakeResp(200, {"Content-Length": str(len(body))}, body)
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         local = remote.resolve_local_path(url, cache_dir=cache)
     assert Path(local).read_bytes() == body
 
@@ -509,7 +510,7 @@ def test_previously_poisoned_cache_entry_is_refetched(tmp_path):
     dest.write_bytes(_HTML)
     body = _fits_image_bytes()
     resp = _FakeResp(200, {"Content-Length": str(len(body))}, body)
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp) as fetch:
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp) as fetch:
         local = remote.resolve_local_path(url, cache_dir=cache)
     assert fetch.call_count == 1
     assert Path(local).read_bytes() == body
@@ -599,7 +600,7 @@ def test_resume_sends_if_range_and_appends_on_206(tmp_path):
             body[2880:],
         )
 
-    with mock.patch("torchfits.data.remote.http_open", side_effect=fake_open):
+    with mock.patch("torchfits._sources.http.http_open", side_effect=fake_open):
         remote._download_http(url, dest)
     assert seen == {"Range": "bytes=2880-", "If-Range": '"v1"'}
     assert dest.read_bytes() == body
@@ -613,7 +614,7 @@ def test_resume_restarts_when_if_range_validator_is_stale(tmp_path):
     url = "https://example.test/changed.fits"
     dest = _seed_partial(tmp_path, url, old[:2880], '"v1"')
     resp = _FakeResp(200, {"Content-Length": str(len(new)), "ETag": '"v2"'}, new)
-    with mock.patch("torchfits.data.remote.http_open", return_value=resp):
+    with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         remote._download_http(url, dest)
     assert dest.read_bytes() == new
 
