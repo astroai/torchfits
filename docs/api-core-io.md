@@ -371,10 +371,13 @@ torchfits.read_batch_info(file_paths)
 Multi-HDU context manager for low-level HDU/header access.
 
 ```python
-torchfits.open(path, mode="r")
+torchfits.open(path, mode="r", *, inherit=False)
 ```
 
-**Returns:** `HDUList` context manager.
+**Returns:** `HDUList` context manager. `inherit=True` merges the primary
+header into every extension header that has `INHERIT = T` (the same rule as
+[`read_header(inherit=True)`](#read_header)); the default leaves headers as
+stored.
 
 Header and HDU inspection (`hdul[i].header`, `hdul.info()`, `TableHDURef`
 metadata) uses a metadata-only reader that does not import PyTorch. Reading
@@ -414,7 +417,7 @@ torchfits `open` surface yet.
 Read only the FITS header from an HDU.
 
 ```python
-torchfits.read_header(path, hdu=0)
+torchfits.read_header(path, hdu=0, *, inherit=False)
 ```
 
 **Returns:** `Header` (dict-like). Default `hdu=0`; pass `hdu=None` / `"auto"`
@@ -423,6 +426,24 @@ to autodetect.
 ```python
 header = torchfits.read_header("image.fits", hdu=0)
 print(header["EXPTIME"])  # e.g. 300.0
+```
+
+**`INHERIT` convention.** With `inherit=True`, an extension header that has
+`INHERIT = T` also carries the primary header's keywords, appended after its
+own cards ([FITS registry convention](https://fits.gsfc.nasa.gov/registry/inherit.html)).
+A keyword the extension defines keeps the extension's value. Never inherited:
+the mandatory and structural primary keywords (`SIMPLE`, `BITPIX`, `NAXIS`,
+`NAXISn`, `EXTEND`, `GROUPS`, `PCOUNT`, `GCOUNT`, `PTYPEn`/`PSCALn`/`PZEROn`),
+`CHECKSUM`/`DATASUM`, the primary array's `BSCALE`/`BZERO`/`BLANK`, and
+`COMMENT`/`HISTORY`/blank cards. The merged header reads `INHERIT = F`, as
+the convention asks, so writing it out does not merge twice. The default
+(`inherit=False`) returns the extension header as stored; the primary, an
+extension without `INHERIT = T`, and the data read are unaffected.
+`torchfits header --inherit` prints merged headers.
+
+```python
+hdr = torchfits.read_header("hst_flt.fits", "SCI", inherit=True)
+hdr["TELESCOP"]  # from the primary header
 ```
 
 For bloated headers when you only need a few cards or the row count, prefer

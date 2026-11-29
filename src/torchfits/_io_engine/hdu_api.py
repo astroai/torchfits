@@ -270,7 +270,7 @@ def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
     return out if changed else None
 
 
-def open_hdulist(path: str, mode: str = "r") -> HDUList:
+def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDUList:
     """Open a FITS file for reading/writing."""
     path = coerce_fits_path(path)
     guard_fits_path(path)
@@ -284,7 +284,7 @@ def open_hdulist(path: str, mode: str = "r") -> HDUList:
         raise FITSFileNotFoundError(f"FITS file not found: {path}")
 
     try:
-        hdul = HDUList.fromfile(path, mode)
+        hdul = HDUList.fromfile(path, mode, inherit=inherit)
         # r4c-15: join LONGSTRN '&'+CONTINUE chains in place (the object is
         # shared with TensorHDU's DataView) so open() headers carry the same
         # string values read_header produces.

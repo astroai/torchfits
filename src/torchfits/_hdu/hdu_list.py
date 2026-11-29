@@ -19,7 +19,7 @@ from .._errors import FITSFileNotFoundError, HDUNotFoundError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from ._repr import render_html_table
 from .card import _reassemble_longstr_cards
-from .header import Header
+from .header import Header, merge_inherited
 
 if TYPE_CHECKING:
     from .table_hdu import TableHDU
@@ -101,7 +101,9 @@ class HDUList:
         self._registry_key: Optional[str] = None
 
     @classmethod
-    def fromfile(cls, path: str, mode: str = "r") -> "HDUList":
+    def fromfile(
+        cls, path: str, mode: str = "r", *, inherit: bool = False
+    ) -> "HDUList":
         if not path or not isinstance(path, str):
             raise ValueError("Path must be a non-empty string")
 
@@ -152,16 +154,23 @@ class HDUList:
 
             _register_open_hdulist(path, lazy, hdul)
 
+            primary_header: Header | None = None
             for info in hdu_infos:
+                i = info.index
                 # LONGSTRN '&'+CONTINUE chains are rejoined at construction
                 # (r4b-13 root fix): the core keeps the chain markers and
                 # detached CONTINUE cards verbatim, so without reassembly every
                 # >68-char string value read back truncated and every rewrite
                 # through this header corrupted it.
                 header = Header(_reassemble_longstr_cards(info.header))
+                if inherit and i > 0:
+                    if primary_header is None:
+                        primary_header = Header(
+                            _reassemble_longstr_cards(hdu_infos[0].header)
+                        )
+                    header = merge_inherited(primary_header, header)
 
                 hdu_type = info.type
-                i = info.index
 
                 if hdu_type == "IMAGE":
                     hdu: Any = _hdu_class("TensorHDU")(

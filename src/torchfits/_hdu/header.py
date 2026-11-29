@@ -421,3 +421,81 @@ def naxis2_row_count(header: Any, path: str | None = None) -> int:
         where = f" in {path!r}" if path else ""
         raise ValueError(f"cannot parse NAXIS2 row count {raw!r}{where}")
     return value
+
+
+# Keywords the INHERIT convention never copies from the primary header: the
+# mandatory primary-array keywords and the structural ones a primary can carry
+# (random groups, EXTEND), the HDU's own integrity keywords, the primary
+# array's scaling and commentary / blank cards. Everything else is inherited
+# unless the extension defines the same keyword.
+_NOT_INHERITED = frozenset(
+    {
+        "SIMPLE",
+        "BITPIX",
+        "NAXIS",
+        "EXTEND",
+        "GROUPS",
+        "PCOUNT",
+        "GCOUNT",
+        "BLOCKED",
+        "XTENSION",
+        "INHERIT",
+        "END",
+        "CHECKSUM",
+        "DATASUM",
+        "BSCALE",
+        "BZERO",
+        "BLANK",
+        "COMMENT",
+        "HISTORY",
+        "CONTINUE",
+        "",
+    }
+)
+
+
+def _inherited_key(key: str) -> bool:
+    upper = key.upper()
+    if upper in _NOT_INHERITED:
+        return False
+    for prefix in ("NAXIS", "PTYPE", "PSCAL", "PZERO"):
+        if upper.startswith(prefix) and upper[len(prefix) :].isdigit():
+            return False
+    return True
+
+
+def _header_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().upper() in {"T", "TRUE"}
+    return False
+
+
+def merge_inherited(primary: Any, extension: Header) -> Header:
+    """Apply the FITS ``INHERIT`` convention to an extension header.
+
+    When *extension* has ``INHERIT = T``, the result is its cards followed by
+    every primary card it does not define itself, except the mandatory and
+    structural primary keywords (``SIMPLE``, ``BITPIX``, ``NAXIS``/``NAXISn``,
+    ``EXTEND``, random-groups ``GROUPS``/``PCOUNT``/``GCOUNT``/``PTYPEn``...),
+    ``CHECKSUM``/``DATASUM``, the primary array's ``BSCALE``/``BZERO``/
+    ``BLANK``, and ``COMMENT``/``HISTORY``/blank cards. As the convention asks,
+    ``INHERIT`` is set to ``F`` in the merged header so a merged header is
+    never merged twice. Without ``INHERIT = T`` a copy of *extension* is
+    returned unchanged. https://fits.gsfc.nasa.gov/registry/inherit.html
+    """
+    merged = Header(extension)
+    if not _header_flag(extension.get("INHERIT")):
+        return merged
+    own = {str(card.key).upper() for card in extension.cards}
+    cards = primary.cards if isinstance(primary, Header) else Header(primary).cards
+    for card in cards:
+        key = str(card.key)
+        if key.upper() in own or not _inherited_key(key):
+            continue
+        own.add(key.upper())
+        merged.append(card)
+    comment = next((c.comment for c in extension.cards if c.key == "INHERIT"), "")
+    merged["INHERIT"] = (False, comment)
+    return merged

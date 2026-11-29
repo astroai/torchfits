@@ -239,6 +239,9 @@ without loading them, and compress images with fpack's controls.
 - **FITS format completeness.** Legacy `XTENSION = 'A3DTABLE'` (and
   `'3DTABLE'`) HDUs read as binary tables on every path: `table.read`,
   `scan`, `where=`, `open()`, `torchfits info` and partial remote reads.
+  `read_header(..., inherit=True)`, `open(..., inherit=True)` and
+  `torchfits header --inherit` apply the `INHERIT` convention (extension
+  headers with `INHERIT = T` carry the primary keywords; off by default).
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,

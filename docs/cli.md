@@ -159,6 +159,9 @@ torchfits header science.fits -e 0 -f json
 
 # Build a tabular summary across multiple files
 torchfits header *.fits --keyword-table -k OBJECT -k FILTER -k EXPTIME
+
+# Show extensions with INHERIT = T merged with the primary header
+torchfits header science.fits -e 1 --inherit
 ```
 
 ---

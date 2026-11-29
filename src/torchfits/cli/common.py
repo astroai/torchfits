@@ -692,7 +692,7 @@ def emit_records(
 
 
 def iter_file_hdu_pairs(
-    paths: Iterable[str], hdu: str | None
+    paths: Iterable[str], hdu: str | None, *, inherit: bool = False
 ) -> Iterator[tuple[str, int, Any]]:
     import torchfits
 
@@ -700,7 +700,7 @@ def iter_file_hdu_pairs(
         if is_remote_path(path):
             raise IoError(f"remote paths are not supported: {path}")
         try:
-            with torchfits.open(path) as hdul:
+            with torchfits.open(path, inherit=inherit) as hdul:
                 for index in selected_hdu_indices(len(hdul), hdu, path=path):
                     yield path, index, hdul[index]
         except CliError:
