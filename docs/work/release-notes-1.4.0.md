@@ -62,6 +62,25 @@ without loading them, and compress images with fpack's controls.
   `torchfits.ColumnExistsError` (both `KeyError` and `ValueError`).
 - **Faster buffered reads.** `mmap=False` column projections read the table
   in parallel tiles.
+- **Loader to device.** `make_loader(ds, device="cuda")` yields batches
+  already on the GPU: pinned host batches, `non_blocking` copies on a side
+  stream one step ahead of the model, and `device_transform=` to run batched
+  transforms on the copy. `pad=True` pads variable-length spectra and cutouts
+  with a validity mask, `bucket_by=` batches equal shapes without padding, and
+  `seed=` makes the shuffle and worker seeds replay exactly.
+
+  ```python
+  from torchfits.data import FitsSpectrumDataset, make_loader
+
+  loader = make_loader(
+      FitsSpectrumDataset(paths), batch_size=64, pad=True, seed=0, device="cuda"
+  )
+  ```
+
+- **Faster small reads.** A repeated `torchfits.read()` of the same small
+  image skips straight to the native read (about 12 µs for a 10×10 image, was
+  about 27 µs; `fitsio.read` takes about 22 µs), and a small
+  `FitsImageDataset` item loads about twice as fast.
 - **Correctness.** A sweep of silent-wrong-result and partial-output bugs:
   NaN pixels survive quantized compression, repeated `TTYPE` names no longer
   drop columns, every CLI output is written atomically, 64-bit `arith` is
@@ -83,6 +102,9 @@ Runnable examples for each feature:
 - `num_rows` raises on a malformed `NAXIS2` instead of returning 0.
 - `append_rows` / `insert_rows` fill an omitted float column with NaN (was 0).
 - Quantized float compression keeps NaN pixels (1.3 wrote garbage values).
+- `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged
+  batch, naming the field and suggesting `pad=True`; it now collates
+  `Payload` samples and payload dicts with `state` / `meta`.
 - CLI: atomic outputs; `convert --to fits` keeps the stored table layout and
   cards; exact, saturating 64-bit `arith` (a NaN into an integer image is exit
   2); `BUNIT` / `DATAMIN` / `DATAMAX` dropped or checked when stale; `verify`

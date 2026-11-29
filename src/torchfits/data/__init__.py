@@ -18,6 +18,7 @@ See [API Reference — Data Module](api.md#data-module).
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Any, Callable, Iterator, Sequence
 
@@ -42,6 +43,8 @@ from .datasets import (
     _resolve_rank_and_world_size,
     discover_bands,
 )
+from .collate import ShapeBucketBatchSampler, fits_collate_fn
+from .prefetch import DevicePrefetcher
 from .remote import resolve_local_path
 
 _log = logging.getLogger(__name__)
@@ -942,78 +945,7 @@ class FitsCutoutDataset(Dataset[Any]):
 
 
 # ---------------------------------------------------------------------------
-# fits_collate_fn — stack homogeneous tensors from batch of dicts/tensors
-# ---------------------------------------------------------------------------
-
-
-def _collate_dicts(samples: list[Any], prefix: str = "") -> dict[str, Any]:
-    """Stack a list of (possibly nested) ``dict[str, Tensor]`` samples per key."""
-    out: dict[str, Any] = {}
-    for key in samples[0]:
-        values = [sample[key] for sample in samples]
-        name = f"{prefix}{key}"
-        if all(isinstance(v, dict) for v in values):
-            out[key] = _collate_dicts(values, prefix=f"{name}.")
-            continue
-        if not all(isinstance(v, torch.Tensor) for v in values):
-            raise ValueError(
-                f"Cannot collate non-tensor column {name!r}. "
-                f"Drop string/VLA columns or supply a custom collate_fn."
-            )
-        out[key] = torch.stack(values)
-    return out
-
-
-def fits_collate_fn(
-    batch: list[Any],
-) -> Any:
-    """Collate a list of samples into a batch.
-
-    - Lists of ``dict[str, Tensor]`` are stacked per key; nested dicts (e.g.
-      multi-arm spectra ``{arm: {"flux": ...}}``) are collated recursively.
-    - Lists of ``Tensor`` are stacked with ``torch.stack``.
-    - Lists of ``(dict[str, Tensor], Tensor)`` (table row, label) pairs are
-      stacked into ``(dict, labels)``.
-    - Lists of ``(Tensor, Tensor)`` (image, label) pairs are stacked into
-      ``(images, labels)`` tuples.
-    - Ragged / VLA columns raise ``ValueError``.
-
-    Parameters
-    ----------
-    batch : list
-        List of samples from a torchfits dataset.
-
-    Returns
-    -------
-    Collated batch (torch.Tensor, tuple, or dict).
-    """
-    if not batch:
-        return batch
-
-    first = batch[0]
-
-    if isinstance(first, dict):
-        return _collate_dicts(batch)
-
-    if isinstance(first, tuple) and len(first) == 2:
-        if isinstance(first[0], dict):
-            # (dict[str, Tensor], Tensor) — table rows with labels
-            stacked = _collate_dicts([s[0] for s in batch])
-            labels = torch.stack([s[1] for s in batch])
-            return stacked, labels
-        # (Tensor, Tensor) — image, label pairs
-        images = torch.stack([s[0] for s in batch])
-        labels = torch.stack([s[1] for s in batch])
-        return images, labels
-
-    if isinstance(first, torch.Tensor):
-        return torch.stack(batch)
-
-    raise TypeError(f"Unsupported sample type for collation: {type(first)}")
-
-
-# ---------------------------------------------------------------------------
-# make_loader — DataLoader with cache optimisation
+# make_loader — DataLoader with torchfits collation, seeding and device prefetch
 # ---------------------------------------------------------------------------
 
 
@@ -1022,11 +954,20 @@ def make_loader(
     batch_size: int | None = 32,
     shuffle: bool | None = None,
     num_workers: int = 0,
-    pin_memory: bool = False,
+    pin_memory: bool | None = None,
     prefetch_factor: int = 2,
     drop_last: bool = False,
+    *,
+    device: str | torch.device | None = None,
+    device_transform: Callable[[Any], Any] | None = None,
+    non_blocking: bool = True,
+    prefetch_depth: int = 1,
+    pad: bool = False,
+    pad_value: float = 0.0,
+    bucket_by: Sequence[Any] | Callable[[int], Any] | None = None,
+    seed: int | None = None,
     **loader_kwargs: Any,
-) -> DataLoader[Any]:
+) -> DataLoader[Any] | DevicePrefetcher:
     """Create a DataLoader with sensible defaults.
 
     Parameters
@@ -1041,35 +982,103 @@ def make_loader(
         Whether to shuffle.  Defaults to True for map-style datasets.
     num_workers : int
         Number of DataLoader worker processes.
-    pin_memory : bool
-        Pin memory for faster CPU→GPU transfers.
+    pin_memory : bool or None
+        Pin host batches for faster CPU→GPU transfers. ``None`` (default)
+        pins when ``device`` is a CUDA device and CUDA is available.
     prefetch_factor : int
         Prefetch factor for multi-worker loading.
     drop_last : bool
         Drop the last incomplete batch.
+    device : str, torch.device or None
+        When set, return a :class:`DevicePrefetcher` that yields batches
+        already on this device, copying the next batch while the current one
+        is used (CUDA copy stream; MPS one batch ahead; CPU pass-through).
+    device_transform : callable or None
+        Applied to each batch on the device after the copy (requires
+        ``device``); for ``(payload, label)`` batches it gets the payload.
+    non_blocking : bool
+        Asynchronous host-to-device copies (with ``device``).
+    prefetch_depth : int
+        Batches copied ahead of the one in use (with ``device``).
+    pad : bool
+        Pad variable-shape samples to the batch maximum and return a validity
+        mask (see :func:`fits_collate_fn`).
+    pad_value : float
+        Fill value for padded flux.
+    bucket_by : sequence or callable or None
+        One hashable key per dataset index (or a function ``index -> key``);
+        each batch then holds samples with one key only (see
+        :class:`ShapeBucketBatchSampler`). Map-style datasets only.
+    seed : int or None
+        Seed the shuffle order (and, through it, each worker's ``torch`` /
+        ``random`` / NumPy seeds) so a run replays exactly.
     **loader_kwargs :
         Passed through to :class:`torch.utils.data.DataLoader`.
 
     Returns
     -------
-    DataLoader
+    DataLoader, or DevicePrefetcher when ``device`` is set
     """
     # Without automatic batching DataLoader calls collate_fn on each single
     # sample, not on a list of samples, so fits_collate_fn does not apply;
     # keep DataLoader's own per-sample conversion unless one was passed.
-    default_collate = fits_collate_fn if batch_size is not None else None
+    default_collate: Any = None
+    if batch_size is not None:
+        default_collate = (
+            functools.partial(fits_collate_fn, pad=True, pad_value=pad_value)
+            if pad
+            else fits_collate_fn
+        )
+    elif pad:
+        raise ValueError("pad=True needs automatic batching (batch_size)")
     collate_fn = loader_kwargs.pop("collate_fn", default_collate)
+    if device_transform is not None and device is None:
+        raise ValueError("device_transform= needs device= (the batch's device)")
 
+    is_iterable = isinstance(dataset, IterableDataset)
     if shuffle is None:
         # Map-style datasets shuffle by default; IterableDataset must not
-        shuffle = not isinstance(dataset, IterableDataset)
+        shuffle = not is_iterable
+
+    if seed is not None and "generator" not in loader_kwargs:
+        loader_kwargs["generator"] = torch.Generator().manual_seed(int(seed))
+
+    if bucket_by is not None:
+        if is_iterable:
+            raise ValueError("bucket_by= needs a map-style dataset")
+        if batch_size is None:
+            raise ValueError("bucket_by= needs a batch_size")
+        n = len(dataset)  # type: ignore[arg-type]
+        keys = (
+            [bucket_by(i) for i in range(n)] if callable(bucket_by) else list(bucket_by)
+        )
+        if len(keys) != n:
+            raise ValueError(f"bucket_by has {len(keys)} keys for {n} samples")
+        if seed is not None:
+            bucket_seed = int(seed)
+        else:
+            bucket_seed = int(torch.empty((), dtype=torch.int64).random_().item())
+        loader_kwargs["batch_sampler"] = ShapeBucketBatchSampler(
+            keys,
+            batch_size,
+            shuffle=bool(shuffle),
+            drop_last=drop_last,
+            seed=bucket_seed,
+        )
+        batch_size, shuffle, drop_last = 1, False, False
+
+    if pin_memory is None:
+        pin_memory = (
+            device is not None
+            and torch.device(device).type == "cuda"
+            and torch.cuda.is_available()
+        )
 
     # prefetch_factor is only valid with num_workers > 0
     if num_workers == 0:
         prefetch_factor = None  # type: ignore[assignment]
 
-    return DataLoader(
-        dataset,
+    loader_args: dict[str, Any] = dict(
         batch_size=batch_size,
         shuffle=shuffle,
         num_workers=num_workers,
@@ -1077,7 +1086,21 @@ def make_loader(
         prefetch_factor=prefetch_factor,
         drop_last=drop_last,
         collate_fn=collate_fn,
-        **loader_kwargs,
+    )
+    if "batch_sampler" in loader_kwargs:
+        # DataLoader refuses batch_size/shuffle/drop_last next to a batch sampler.
+        for key in ("batch_size", "shuffle", "drop_last"):
+            loader_args.pop(key)
+    loader: DataLoader[Any] = DataLoader(dataset, **loader_args, **loader_kwargs)
+    if device is None:
+        return loader
+    return DevicePrefetcher(
+        loader,
+        device,
+        transform=device_transform,
+        non_blocking=non_blocking,
+        pin_memory=pin_memory,
+        depth=prefetch_depth,
     )
 
 
@@ -1099,4 +1122,6 @@ __all__ = [
     "FitsStagedCutoutIterableDataset",
     "fits_collate_fn",
     "make_loader",
+    "DevicePrefetcher",
+    "ShapeBucketBatchSampler",
 ]

@@ -1,0 +1,294 @@
+"""ML-5: payload/padded collation, shape buckets, seeding and device prefetch."""
+
+from __future__ import annotations
+
+import functools
+
+import pytest
+import torch
+
+import torchfits
+from torchfits.data import (
+    DevicePrefetcher,
+    FitsImageDataset,
+    FitsSpectrumDataset,
+    ShapeBucketBatchSampler,
+    fits_collate_fn,
+    make_loader,
+)
+from torchfits.data.prefetch import batch_to
+from torchfits.transforms import DataState, Payload
+
+
+# ---------------------------------------------------------------------------
+# collation
+# ---------------------------------------------------------------------------
+
+
+def test_payload_objects_collate_to_a_payload():
+    samples = [
+        Payload(
+            flux=torch.full((2, 3), float(i)),
+            ivar=torch.ones(2, 3),
+            state=DataState.PHYSICAL,
+            meta={"zp": torch.tensor(25.0 + i), "band": "g"},
+        )
+        for i in range(4)
+    ]
+    out = fits_collate_fn(samples)
+    assert isinstance(out, Payload)
+    assert out.flux.shape == (4, 2, 3) and out.ivar.shape == (4, 2, 3)
+    assert out.mask is None
+    assert out.state is DataState.PHYSICAL
+    assert out.meta["zp"].tolist() == [25.0, 26.0, 27.0, 28.0]
+    assert out.meta["band"] == ["g"] * 4
+
+
+def test_payload_dict_state_is_kept_and_must_agree():
+    base = {"flux": torch.zeros(5), "state": DataState.PHYSICAL}
+    out = fits_collate_fn([dict(base), dict(base)])
+    assert out["state"] is DataState.PHYSICAL and out["flux"].shape == (2, 5)
+    other = {"flux": torch.zeros(5), "state": DataState.STORED}
+    with pytest.raises(ValueError, match="disagree"):
+        fits_collate_fn([dict(base), other])
+
+
+def test_partial_masks_are_completed_as_valid():
+    a = {"flux": torch.zeros(3), "mask": torch.tensor([True, False, True])}
+    b = {"flux": torch.zeros(3)}
+    out = fits_collate_fn([a, b])
+    assert out["mask"].tolist() == [[True, False, True], [True, True, True]]
+
+
+def test_ragged_without_pad_names_the_fix():
+    with pytest.raises(ValueError, match="pad=True"):
+        fits_collate_fn([torch.zeros(3), torch.zeros(4)])
+
+
+def test_pad_tensor_samples_become_masked_payloads():
+    out = fits_collate_fn([torch.ones(2, 3), torch.ones(4, 2)], pad=True, pad_value=-1)
+    assert out["flux"].shape == (2, 4, 3)
+    assert out["flux"][0, 2:].eq(-1).all() and out["flux"][1, :, 2:].eq(-1).all()
+    assert out["mask"].sum().item() == 6 + 8
+    assert out["mask"][0, :2, :3].all() and not out["mask"][0, 2:].any()
+    # Same structure when nothing needed padding.
+    same = fits_collate_fn([torch.ones(3), torch.ones(3)], pad=True)
+    assert set(same) == {"flux", "mask"} and same["mask"].all()
+
+
+def test_pad_payload_dicts_combine_masks_and_zero_ivar():
+    a = {
+        "flux": torch.arange(3.0),
+        "ivar": torch.full((3,), 2.0),
+        "mask": torch.tensor([True, False, True]),
+        "wavelength": torch.arange(3.0),
+    }
+    b = {
+        "flux": torch.arange(5.0),
+        "ivar": torch.full((5,), 2.0),
+        "mask": torch.ones(5, dtype=torch.bool),
+        "wavelength": torch.arange(5.0),
+    }
+    out, labels = fits_collate_fn(
+        [(a, torch.tensor(0)), (b, torch.tensor(1))], pad=True
+    )
+    assert labels.tolist() == [0, 1]
+    assert out["mask"].tolist() == [
+        [True, False, True, False, False],
+        [True, True, True, True, True],
+    ]
+    assert out["ivar"][0].tolist() == [2.0, 2.0, 2.0, 0.0, 0.0]
+    assert out["wavelength"].shape == (2, 5)
+
+
+def test_pad_nested_arms_and_payload_objects():
+    arms = [
+        {"B": {"flux": torch.zeros(4)}, "R": {"flux": torch.zeros(6)}},
+        {"B": {"flux": torch.zeros(5)}, "R": {"flux": torch.zeros(6)}},
+    ]
+    out = fits_collate_fn(arms, pad=True)
+    assert out["B"]["flux"].shape == (2, 5) and out["B"]["mask"][0].sum() == 4
+    assert out["R"]["mask"].all()
+    payloads = [Payload(flux=torch.zeros(2)), Payload(flux=torch.zeros(3))]
+    batch = fits_collate_fn(payloads, pad=True)
+    assert isinstance(batch, Payload) and batch.mask.tolist() == [
+        [True, True, False],
+        [True, True, True],
+    ]
+
+
+def test_pad_table_rows_masks_vector_columns_only():
+    rows = [
+        {"x": torch.tensor(1.0), "vla": torch.arange(2)},
+        {"x": torch.tensor(2.0), "vla": torch.arange(4)},
+    ]
+    out = fits_collate_fn(rows, pad=True)
+    assert out["x"].shape == (2,) and "x_mask" not in out
+    assert out["vla"].tolist() == [[0, 1, 0, 0], [0, 1, 2, 3]]
+    assert out["vla_mask"].sum().item() == 6
+
+
+def test_pad_refuses_rank_mismatch():
+    with pytest.raises(ValueError, match="different ranks"):
+        fits_collate_fn([torch.zeros(3), torch.zeros(3, 1)], pad=True)
+
+
+# ---------------------------------------------------------------------------
+# loader: padding, buckets, seeding
+# ---------------------------------------------------------------------------
+
+
+def _spectra(tmp_path, lengths):
+    paths = []
+    for i, n in enumerate(lengths):
+        p = str(tmp_path / f"spec{i}.fits")
+        torchfits.write(p, torch.arange(float(n)) + i, overwrite=True)
+        paths.append(p)
+    return paths
+
+
+def test_make_loader_pads_variable_length_spectra(tmp_path):
+    paths = _spectra(tmp_path, [5, 7, 6, 5])
+    ds = FitsSpectrumDataset(paths)
+    batches = list(make_loader(ds, batch_size=4, shuffle=False, pad=True))
+    assert len(batches) == 1
+    flux, mask = batches[0]["flux"], batches[0]["mask"]
+    assert flux.shape == (4, 7)
+    assert mask.sum(dim=1).tolist() == [5, 7, 6, 5]
+
+
+def test_make_loader_buckets_by_shape(tmp_path):
+    lengths = [5, 7, 5, 7, 7, 5, 6]
+    paths = _spectra(tmp_path, lengths)
+    ds = FitsSpectrumDataset(paths)
+    keys = [torchfits.read_shape(p)[1] for p in paths]
+    loader = make_loader(ds, batch_size=2, bucket_by=keys, seed=3)
+    seen = []
+    for batch in loader:
+        # Never ragged, so plain stacking works and no mask is added.
+        assert set(batch) == {"flux"}
+        seen.append(batch["flux"].shape[1])
+    assert sorted(seen) == [5, 5, 6, 7, 7]
+    assert len(loader) == 5
+    # Seeded: a fresh loader replays the same batch order.
+    again = [
+        b["flux"].shape[1]
+        for b in make_loader(ds, batch_size=2, bucket_by=keys, seed=3)
+    ]
+    assert again == seen
+
+
+def test_bucket_sampler_epochs_differ_and_replay():
+    keys = [i % 3 for i in range(30)]
+    s = ShapeBucketBatchSampler(keys, 4, seed=7)
+    e0, e1 = list(s), list(s)
+    assert e0 != e1
+    assert sorted(i for b in e0 for i in b) == list(range(30))
+    for batch in e0:
+        assert len({keys[i] for i in batch}) == 1
+    r = ShapeBucketBatchSampler(keys, 4, seed=7)
+    assert list(r) == e0 and list(r) == e1
+    r.set_epoch(0)
+    assert list(r) == e0
+    assert len(ShapeBucketBatchSampler(keys, 4, drop_last=True)) == 6
+    with pytest.raises(ValueError):
+        ShapeBucketBatchSampler(keys, 0)
+
+
+def _images(tmp_path, n=10):
+    paths = []
+    for i in range(n):
+        p = str(tmp_path / f"img{i}.fits")
+        torchfits.write(p, torch.full((4, 4), float(i)), overwrite=True)
+        paths.append(p)
+    return paths
+
+
+def _order(loader):
+    return [int(x[:, 0, 0, 0].tolist()[j]) for x, _ in loader for j in range(len(x))]
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_make_loader_seed_replays_shuffle(tmp_path, num_workers):
+    ds = FitsImageDataset(_images(tmp_path))
+    a = _order(make_loader(ds, batch_size=3, seed=11, num_workers=num_workers))
+    b = _order(make_loader(ds, batch_size=3, seed=11, num_workers=num_workers))
+    c = _order(make_loader(ds, batch_size=3, seed=12, num_workers=num_workers))
+    assert a == b and sorted(a) == list(range(10))
+    assert a != c
+
+
+def test_make_loader_argument_errors(tmp_path):
+    ds = FitsImageDataset(_images(tmp_path, 2))
+    with pytest.raises(ValueError, match="device="):
+        make_loader(ds, device_transform=lambda x: x)
+    with pytest.raises(ValueError, match="batch_size"):
+        make_loader(ds, batch_size=None, pad=True)
+    with pytest.raises(ValueError, match="keys"):
+        make_loader(ds, bucket_by=[1, 2, 3])
+
+
+# ---------------------------------------------------------------------------
+# device prefetch
+# ---------------------------------------------------------------------------
+
+
+def test_cpu_prefetcher_applies_device_transform_to_payload_only(tmp_path):
+    ds = FitsImageDataset(_images(tmp_path, 6))
+    seen = []
+
+    def transform(x):
+        seen.append(type(x))
+        return x * 2
+
+    loader = make_loader(
+        ds, batch_size=4, shuffle=False, device="cpu", device_transform=transform
+    )
+    assert isinstance(loader, DevicePrefetcher)
+    assert len(loader) == 2 and loader.batch_size == 4
+    batches = list(loader)
+    assert seen == [torch.Tensor, torch.Tensor]
+    images, labels = batches[0]
+    assert images[1, 0, 0, 0].item() == 2.0 and labels.tolist() == [0, 0, 0, 0]
+
+
+def test_prefetcher_iterates_all_batches_at_any_depth():
+    data = [torch.full((2,), float(i)) for i in range(5)]
+    for depth in (1, 3, 8):
+        out = list(DevicePrefetcher(data, "cpu", depth=depth))
+        assert [int(b[0]) for b in out] == [0, 1, 2, 3, 4]
+    with pytest.raises(ValueError):
+        DevicePrefetcher(data, "cpu", depth=0)
+
+
+def test_batch_to_keeps_containers_and_payloads():
+    payload = Payload(flux=torch.zeros(2), mask=torch.ones(2, dtype=torch.bool))
+    batch = ({"a": torch.zeros(1), "b": [torch.ones(1)]}, payload, "tag")
+    out = batch_to(batch, "cpu")
+    assert isinstance(out, tuple) and out[2] == "tag"
+    assert isinstance(out[1], Payload) and out[1].mask.dtype == torch.bool
+    assert isinstance(out[0]["b"], list)
+
+
+@pytest.mark.skipif(torch.cuda.is_available(), reason="checks the no-CUDA path")
+def test_cuda_prefetcher_without_cuda_fails_clearly():
+    with pytest.raises(RuntimeError, match="CUDA is not available"):
+        list(DevicePrefetcher([torch.zeros(1)], "cuda"))
+    # Auto pin_memory stays off without CUDA, so no DataLoader warning.
+    loader = make_loader([torch.zeros(1)], batch_size=1, device="cpu")
+    assert loader.loader.pin_memory is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_prefetcher_overlaps_and_matches(tmp_path):  # pragma: no cover - GPU lane
+    ds = FitsImageDataset(_images(tmp_path, 8))
+    loader = make_loader(
+        ds,
+        batch_size=4,
+        shuffle=False,
+        device="cuda",
+        device_transform=functools.partial(torch.mul, other=2),
+    )
+    assert loader.loader.pin_memory is True
+    out = list(loader)
+    assert out[0][0].is_cuda and out[0][0][1, 0, 0, 0].item() == 2.0

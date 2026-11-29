@@ -606,7 +606,8 @@ that pairs `read_subset` calls with labels.
 ## `make_loader()`
 
 Builds a `torch.utils.data.DataLoader` with torchfits collation and shuffle
-defaults.
+defaults; with `device=` it also moves every batch to the device ahead of the
+training step.
 
 ```python
 from torchfits.data import make_loader
@@ -615,9 +616,14 @@ loader = make_loader(
     ds,
     batch_size=32,
     num_workers=4,
-    pin_memory=True,
     shuffle=True,  # default for map-style; False for iterable
+    seed=0,  # reproducible shuffle and worker seeds
+    device="cuda",  # batches arrive on the GPU, copied one step ahead
+    device_transform=None,  # e.g. a batched torchfits.transforms pipeline
 )
+if __name__ == "__main__":
+    for images, labels in loader:
+        ...
 ```
 
 Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
@@ -626,15 +632,52 @@ Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `dataset` | `Dataset` or `IterableDataset` | *(required)* | A torchfits dataset |
-| `batch_size` | `int` | `32` | Batch size |
+| `batch_size` | `int` or `None` | `32` | Batch size; `None` yields the dataset's own items (e.g. `as_batches=True`) |
 | `shuffle` | `bool` or `None` | `None` | Auto: `True` for map-style, `False` for iterable |
 | `num_workers` | `int` | `0` | Worker processes |
-| `pin_memory` | `bool` | `False` | Pin for GPU transfers |
+| `pin_memory` | `bool` or `None` | `None` | Pin host batches; `None` pins when `device` is CUDA and CUDA is available |
 | `prefetch_factor` | `int` | `2` | Prefetch per worker |
 | `drop_last` | `bool` | `False` | Drop incomplete batches |
+| `device` | `str`, `torch.device` or `None` | `None` | Keyword-only. Return a [`DevicePrefetcher`](#deviceprefetcher) yielding batches on this device |
+| `device_transform` | `callable` or `None` | `None` | Keyword-only. Applied to each batch on the device after the copy (needs `device`); a `(payload, label)` batch passes only the payload |
+| `non_blocking` | `bool` | `True` | Keyword-only. Asynchronous host-to-device copies |
+| `prefetch_depth` | `int` | `1` | Keyword-only. Batches copied ahead of the one in use |
+| `pad` | `bool` | `False` | Keyword-only. Pad variable-shape samples and add a validity mask (see [`fits_collate_fn`](#fits_collate_fn)) |
+| `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
+| `bucket_by` | sequence, `callable` or `None` | `None` | Keyword-only. One key per index (or `index -> key`); each batch holds one key only (see [`ShapeBucketBatchSampler`](#shapebucketbatchsampler)); map-style only |
+| `seed` | `int` or `None` | `None` | Keyword-only. Seeds the shuffle order and, through it, each worker's `torch` / `random` / NumPy seeds |
 | `**loader_kwargs` | | | Passed to `DataLoader` (`collate_fn` defaults to `fits_collate_fn`) |
 
-**Returns:** `torch.utils.data.DataLoader`
+**Returns:** `torch.utils.data.DataLoader`, or a `DevicePrefetcher` wrapping
+one when `device` is set.
+
+!!! tip "Feeding a GPU"
+    `make_loader(ds, device="cuda", num_workers=k)` pins host batches in the
+    DataLoader's pin thread, copies batch `k + 1` on a separate CUDA stream
+    while the model runs on batch `k`, and orders each batch after its copy
+    with a CUDA event (no host synchronisation). Apply the normalisation on
+    the GPU with `device_transform=` instead of the dataset's per-sample
+    `transform=`: one batched kernel launch per step instead of one per sample.
+
+### Variable-shape batches
+
+Spectra of different lengths and cutouts clamped at an image edge do not stack.
+Either pad them, or batch equal shapes together:
+
+```python
+import torchfits
+from torchfits.data import FitsSpectrumDataset, make_loader
+
+ds = FitsSpectrumDataset(paths)
+
+# 1. Pad to the longest spectrum in each batch; mask marks real pixels.
+for batch in make_loader(ds, batch_size=64, pad=True):
+    flux, mask = batch["flux"], batch["mask"]
+
+# 2. Or bucket by shape: no padding, every batch is rectangular.
+shapes = [torchfits.read_shape(p)[1] for p in paths]
+loader = make_loader(ds, batch_size=64, bucket_by=shapes, seed=0)
+```
 
 ---
 
@@ -643,18 +686,136 @@ Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
 Default collation function for torchfits datasets:
 
 - `list[Tensor]` → stacked `Tensor` (all must have the same shape)
-- `list[(Tensor, Tensor)]` → `(stacked_images, stacked_labels)`
+- `list[(sample, Tensor)]` → `(collated_samples, stacked_labels)`
 - `list[dict[str, Tensor]]` → `dict[str, stacked_Tensor]`
-- `list[(dict[str, Tensor], Tensor)]` → `(stacked_dict, stacked_labels)`
 - Nested dicts, such as multi-arm spectra `{arm: {"flux": Tensor, ...}}`, are
   collated per leaf: `batch["R"]["flux"]` has shape `(batch, n_pixels)`
+- Payload dicts (`{"flux", "ivar"?, "mask"?, "state"?, "meta"?}`) and
+  `torchfits.transforms.Payload` objects collate to the same container:
+  tensors stacked, one `state` per batch (samples must agree), `meta` per
+  key (tensors stacked, other values listed). A `mask` present in some
+  samples only is completed as "all valid".
 
-All tensors in a batch must have identical shapes — `torch.stack` is used
-under the hood. Raises `ValueError` on non-tensor columns (strings, VLA
-lists). For variable-size images, either pad externally before collation or
-supply a custom `collate_fn`.
+Without padding all tensors in a batch must have identical shapes; a ragged
+batch raises `ValueError` naming the field and the shapes. Non-tensor
+columns (strings, VLA lists) raise `ValueError` too.
+
+```python
+fits_collate_fn(batch, *, pad=False, pad_value=0.0)
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `batch` | `list` | *(required)* | Samples from a torchfits dataset |
+| `pad` | `bool` | `False` | Keyword-only. Pad samples of the same rank to the batch maximum (at the end of each axis) |
+| `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
+
+With `pad=True` the batch says which entries are real, and its structure does
+not depend on whether a given batch needed padding:
+
+- tensor samples become `{"flux": padded, "mask": valid}`;
+- payloads always carry a boolean `mask` (`False` in the padding, combined
+  with the samples' own masks); `flux` is padded with `pad_value`, `ivar` and
+  other companion tensors (e.g. `wavelength`) with 0, so padded pixels carry
+  no weight;
+- in a dict that is not a payload (table rows), every per-row vector or
+  variable-length column `name` gets a `name_mask` companion; scalar columns
+  are stacked as before.
+
+Pass it to your own `DataLoader` as
+`functools.partial(fits_collate_fn, pad=True)` (picklable for spawn workers).
 
 ---
+
+## `DevicePrefetcher`
+
+Wraps any iterable of host batches (usually a `DataLoader`) and yields them on
+a device, `depth` batches ahead. `make_loader(..., device=...)` returns one.
+
+```python
+from torchfits.data import DevicePrefetcher
+
+batches = DevicePrefetcher(
+    loader,
+    "cuda",
+    transform=None,  # batched transform applied on the device copy
+    non_blocking=True,
+    pin_memory=None,  # None: pin when the target is CUDA
+    depth=1,
+)
+for images, labels in batches:
+    ...
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `loader` | iterable | *(required)* | Source of host batches (tensor, dict, tuple, list or `Payload` trees) |
+| `device` | `str` or `torch.device` | *(required)* | `"cuda"`, `"cuda:N"`, `"mps"`, `"mps:N"` or `"cpu"` |
+| `transform` | `callable` or `None` | `None` | Keyword-only. Applied to each batch on the device, on the consuming stream; gets the payload of a `(payload, label)` batch |
+| `non_blocking` | `bool` | `True` | Keyword-only. Asynchronous copies |
+| `pin_memory` | `bool` or `None` | `None` | Keyword-only. Pin host tensors the loader did not pin (e.g. `Payload` fields) before a CUDA copy |
+| `depth` | `int` | `1` | Keyword-only. Batches in flight ahead of the one being consumed |
+
+| Device | What happens |
+|---|---|
+| CUDA | Copies on a dedicated stream from pinned memory; each batch waits on its own CUDA event and is recorded against the consuming stream |
+| MPS | Copies issued one batch ahead (MPS queues them asynchronously); float64 becomes float32 with a warning |
+| CPU | Batches pass through; `transform` still applies |
+
+`len()` and DataLoader attributes (`dataset`, `batch_size`, ...) pass
+through to the wrapped loader. Asking for CUDA on a machine without it raises
+`RuntimeError` at iteration.
+
+---
+
+## `ShapeBucketBatchSampler`
+
+Batch sampler that only puts samples with the same key (usually their shape)
+in one batch, so variable-shape data batches without padding.
+`make_loader(..., bucket_by=keys)` builds one.
+
+```python
+from torchfits.data import ShapeBucketBatchSampler
+
+sampler = ShapeBucketBatchSampler(
+    keys, batch_size=64, shuffle=True, drop_last=False, seed=0
+)
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `keys` | sequence of hashables | *(required)* | One key per dataset index |
+| `batch_size` | `int` | *(required)* | Samples per batch |
+| `shuffle` | `bool` | `True` | Keyword-only. Shuffle within buckets and the batch order, differently every epoch |
+| `drop_last` | `bool` | `False` | Keyword-only. Drop each bucket's last incomplete batch |
+| `seed` | `int` | `0` | Keyword-only. Epoch `e` shuffles with `seed + e`; `set_epoch(e)` pins it (e.g. under DDP) |
+
+---
+
+## `torch.compile` and CUDA graphs
+
+Collation and file reads run in DataLoader workers, outside the compiled
+region. What runs inside it is the device side: the `device_transform` and
+the model. Compile them together (or separately) and hand the prefetcher
+plain tensors or payload dicts:
+
+```python
+import torch
+
+from torchfits.data import make_loader
+
+step_transform = torch.compile(transform)  # batched torchfits transforms
+loader = make_loader(ds, batch_size=64, device="cuda", device_transform=step_transform)
+model = torch.compile(model, mode="max-autotune")  # CUDA graphs need fixed shapes
+for x, y in loader:
+    loss = loss_fn(model(x), y)
+```
+
+CUDA graphs (`mode="reduce-overhead"` / `"max-autotune"`) replay one shape:
+use `drop_last=True`, and `bucket_by=` or a fixed-size `pad=` layout rather
+than ragged batches, so every step has the same input shape. A `Payload`
+crossing the compiled boundary is fine; dict payloads are the cheapest to
+trace.
 
 ---
 

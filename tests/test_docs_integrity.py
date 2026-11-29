@@ -828,6 +828,8 @@ def test_documented_api_members_exist() -> None:
             "FitsStagedCutoutIterableDataset",
             "make_loader",
             "fits_collate_fn",
+            "DevicePrefetcher",
+            "ShapeBucketBatchSampler",
         ],
         cache: [
             "get_cache_stats",

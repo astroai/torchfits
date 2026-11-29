@@ -115,6 +115,11 @@ except for a `where=` predicate that compares a string column.
   [Transforms](api-transforms.md).
 - `read_batch(strict=True)` raises the failing file's own error, the one a
   single `read()` of it raises.
+- `fits_collate_fn` raises `ValueError` naming the field and the shapes for a
+  ragged batch (1.3 let `torch.stack`'s `RuntimeError` through), collates
+  `Payload` samples and payload dicts carrying `state` / `meta` (1.3 raised),
+  and completes a `mask` missing from some samples as all-valid. See
+  [`fits_collate_fn`](api-data.md#fits_collate_fn).
 
 **CLI** (see [CLI](cli.md))
 
