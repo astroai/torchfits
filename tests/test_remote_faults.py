@@ -761,9 +761,9 @@ def test_vospace_urls_are_read_through_the_remote_cache(cache, tmp_path, monkeyp
 def test_warm_epochs_trust_verified_entries_and_survive_their_removal(
     server, cache, monkeypatch
 ):
-    """Warm epochs resolve verified entries without a stat per item (only the
-    directory, once a second); an entry removed by another process in that
-    window is fetched again by the dataset instead of failing (item 4)."""
+    """Warm epochs: the look-ahead prefetch skips verified entries without a
+    stat (only the directory, once a second); an entry removed between the
+    resolve and the read is fetched again by the dataset (item 4)."""
     import numpy as np
 
     from torchfits.data import FitsImageDataset
@@ -783,17 +783,31 @@ def test_warm_epochs_trust_verified_entries_and_survive_their_removal(
         return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(store, "_DIR_RECHECK_S", 3600.0)
-    remote.resolve_local_path(urls[2])  # warm the directory signature
+    [ds[i] for i in range(4)]  # the prefetch learns the directory signature
     monkeypatch.setattr(os, "stat", counting_stat)
     again = [ds[i] for i in range(4)]
     monkeypatch.setattr(os, "stat", real_stat)
-    assert not any(p.endswith(entry.name) for p in stats), stats
+    # One stat per item (the resolve); the look-ahead prefetch adds none.
+    assert sum(p.endswith(entry.name) for p in stats) <= 1, stats
     for a, b in zip(first, again):
         assert torch_equal(a, b)
     assert len(fault.hits(log)) == hits  # nothing fetched
 
-    entry.unlink()  # "evicted by another process" inside the trust window
+    from torchfits.data import datasets as _datasets
+
+    real_resolve = _datasets.resolve_local_path
+    evicted: list[str] = []
+
+    def resolve_then_evict(path, **kwargs):
+        local = real_resolve(path, **kwargs)
+        if not evicted and path == urls[2]:
+            evicted.append(local)
+            Path(local).unlink()  # another process evicts it right here
+        return local
+
+    monkeypatch.setattr(_datasets, "resolve_local_path", resolve_then_evict)
     got = ds[2]
+    assert evicted
     assert torch_equal(got, first[2])
     assert len(fault.hits(log)) == hits + 1
     assert np.asarray(got).shape[-1] == 3002

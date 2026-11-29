@@ -749,28 +749,36 @@ def _dir_sig(directory: str) -> tuple[int, int] | None:
 
 def is_verified(dest: Path | str) -> bool:
     """*dest* was proven complete by this process and is unchanged since
-    (same size and mtime), with no read: a ``stat`` of the file, or none
-    while its directory has not changed (see :func:`_dir_sig`; a removal in
-    the last second can go unnoticed, so readers must expect
-    ``FileNotFoundError`` and resolve again)."""
+    (same size and mtime): one ``stat``, no read."""
     key = os.fspath(dest)
     stamp = _verified.get(key)
     if stamp is None:
         return False
-    sig = _dir_sig(os.path.dirname(key))
-    if sig is not None and _quiet_since.get(key) == sig:
-        return True
     try:
         st = os.stat(key)
     except OSError:
         return False
-    if stamp != (st.st_size, st.st_mtime_ns):
-        return False
-    if sig is not None:
-        if len(_quiet_since) > 65536:
-            _quiet_since.clear()
-        _quiet_since[key] = sig
-    return True
+    return stamp == (st.st_size, st.st_mtime_ns)
+
+
+def probably_cached(dest: Path | str) -> bool:
+    """Cheap hint that *dest* is a complete entry, for look-ahead prefetch
+    (a wrong answer only costs a missed prefetch): an entry this process
+    verified, with no ``stat`` while its directory has not changed (see
+    :func:`_dir_sig`), else a ``stat`` of the file."""
+    key = os.fspath(dest)
+    stamp = _verified.get(key)
+    if stamp is not None:
+        sig = _dir_sig(os.path.dirname(key))
+        if sig is not None and _quiet_since.get(key) == sig:
+            return True
+        if is_verified(key):
+            if sig is not None:
+                if len(_quiet_since) > 65536:
+                    _quiet_since.clear()
+                _quiet_since[key] = sig
+            return True
+    return os.path.isfile(key)
 
 
 def forget_verified(dest: Path | str) -> None:

@@ -416,8 +416,7 @@ def resolve_local_path(
     key = _state_key(cache_key, dest)
     if _store.is_verified(dest):
         # Warm epochs: an entry this process already proved complete and
-        # that has not changed since (no stat while its directory is
-        # unchanged; see _cache_store.is_verified).
+        # that has not changed since (one stat).
         _store.touch(dest)
         _store.count("remote_hits")
         if key in _prefetch_threads or key in _prefetch_errors:
@@ -481,7 +480,7 @@ def prefetch_urls(
             return
         cache_key, dest = _placement(url, cache_dir)
         # Warm epochs: an entry this process verified needs no stat.
-        if _store.is_verified(dest) or dest.is_file():
+        if _store.probably_cached(dest):
             continue
         key = _state_key(cache_key, dest)
         with _prefetch_lock:
