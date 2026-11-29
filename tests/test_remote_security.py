@@ -140,3 +140,40 @@ def test_ssrf_block_message_redacts_the_signed_url(env, monkeypatch):
     with pytest.raises(OSError) as info:
         hu.http_read_range(url, 0, 10)
     _assert_no_secret(str(info.value))
+
+
+def test_slow_dns_for_one_host_does_not_stall_pools_of_others(monkeypatch):
+    """The connection-pool registry lock is not held across DNS resolution
+    (review LOW)."""
+    import threading
+
+    from torchfits import http_util
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    def resolve(url):
+        if "slow.example" in url:
+            entered.set()
+            release.wait(10)
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", resolve)
+    http_util.close_connection_pools()
+    slow = threading.Thread(
+        target=http_util._pool_for, args=("http://slow.example/a.fits",)
+    )
+    slow.start()
+    try:
+        assert entered.wait(5)
+        done = threading.Event()
+        fast = threading.Thread(
+            target=lambda: (http_util._pool_for("http://fast.example/b"), done.set())
+        )
+        fast.start()
+        assert done.wait(2), "a slow resolution blocked another host's pool"
+        fast.join()
+    finally:
+        release.set()
+        slow.join()
+        http_util.close_connection_pools()

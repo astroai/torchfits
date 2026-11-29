@@ -34,6 +34,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - transforms: Batch/axis convention, missing-data table, accuracy
 - data: Make the fits_collate_fn signature snippet valid Python
 - work: Release-notes entries for small reads and the loader benchmark
+- compat: Note streamed-write changes and record 1.4.0 plan decisions
+- remote: Note the remote-cache hardening in the 1.4.0 behaviour changes
+- release: Note flush errors and VLA descriptor reads for 1.4.0
+- table: Note that compressed-table row windows decode whole tiles
+- Document tile-compressed tables (read, write, CLI, architecture)
+- compat: FITS format coverage table
+- remote: Note small-file staging and prefetch numbers for 1.4.0
+- cache: Decoded cache layouts, cache_layout= and the cache CLI
+- compat: Note Q heap descriptors and VLA row views
+- Describe the CFITSIO thread-safety patches and HCOMPRESS speedup
+- remote: Add measured partial-read numbers to the 1.4.0 notes
+- remote: Describe the round-trip savings of partial reads
+- Describe parallel tile decode and encode
+- remote: Say that remote reads walk headers only up to the HDU read
+- remote: Document partial HTTP(S) reads and the range cache
 ### Fixed
 - io: Keep the failing path's own error in read_batch(strict=True)
 - hdu: Slice numpy and tuple columns in TableHDU.iter_rows/head/filter
@@ -130,6 +145,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - transforms: No host-to-device copies of constants per call
 - transforms: Header transforms honour masks on bare tensors, no read-back
 - transforms: Keep float16/bfloat16 results in the input dtype
+- data: Keep the per-file check when resolving verified cache entries
+- table: Never serve a stale decoded compressed table; clean up in workers
+- table: Write decoded table tiles with pwrite, not a shared mapping
+- image: Check tile-read band handles against the opened version
+- cache: Cross-check a blocks entry's geometry before allocating
+- remote: Retry transient failures of partial reads with typed errors
+- table: Lock the read_torch(where=) plan cache
+- table: Cap the decoded size of VLA rows by the heap they share
+- cfitsio: Release memory-driver slots under the CFITSIO lock
+- remote: Give forked workers fresh range-cache and HDU-index locks
+- table: Widen P descriptors to Q on a temp copy, not in place
+- remote: Resolve pool hosts outside the connection-pool registry lock
+- cache: Bound cache-lock waits and drop locks inherited by forked children
+- cfitsio: Report write errors from the buffer flush
+- cache: Let small-object prefetches fill the shared tier first
+- remote: Read 'P' heap descriptors as unsigned in partial table reads
+- cache: Keep content-selecting query parameters in remote cache keys
+- cache: Degrade to lock-free fetches where the filesystem has no flock
+- hdu: Write the spliced XTENSION card in fixed format
+- remote: Enforce offline mode on pooled range requests
+- remote: Refuse partial reads that cannot pin the object version
+- remote: Redact signed URLs in partial-read errors and logs
+- cache: Refuse planted range-cache indexes and symlinks in cache dirs
+- remote: Never record range-cache bytes written into an evicted file
+- remote: Never serve holes after another process re-creates a range-cache entry
+- table: Read 'P' VLA descriptors as unsigned 32-bit fields
+- remote: Allow ten consecutive fill-race refusals per batch
+- remote: Retry handle reads of a range-cache file filled under them
+- data: Reset the prefetch pool guard in forked workers
+- remote: Write prefetched bytes before a read's ensure reports them cached
+- cache: Decoded entries of staged local files match in-place reads
+- cache: Reset in-process entry locks in forked children
+- cfitsio: Publish CFITSIO's first-use globals with atomics
+- cfitsio: Remove two data races in CFITSIO locking
+- remote: Keep scan prefetch from invalidating the open native reader
+- http: Keep signed-URL secrets out of guard and range-read errors
+- remote: Reopen the range-cache data file after its entry is reset
 ### Performance
 - native: Release the GIL while deleting table rows
 - cli: Stream convert --columns/--where for non-FITS output
@@ -174,6 +226,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Plan repeated EXTNAME and multi-HDU image reads too
 - io: Replay a resolved plan for repeated small image reads
 - data: Test the vos prefix before scanning the path for whitespace
+- remote: Cheaper cold header reads: pooled first request, small probe
+- image: Bound the encoded tiles a parallel tile write holds
+- data: Resolve warm remote items without a stat per file
+- data: Cut per-item overhead of warm remote epochs
+- data: Prefetch small remote files on a shared pool with one committer
+- stage: Fetch small objects ahead, promote them on one thread
+- stage: Copy small filesystem files through memory, large ones side by side
+- cache: Trim per-entry bookkeeping of a fetch
+- data: Stack batches straight into pinned memory without workers
+- cache: Two-stat warm path for decoded cache reads
+- table: Reuse the read_torch(where=) plan per file version
+- remote: Fetch whole HTTP files over pinned keep-alive connections
+- table: Run read_torch(where=) through the native windowed scan
+- table: Decode VLA heaps in bulk instead of per row
+- cfitsio: Make the HCOMPRESS coder reentrant
+- remote: ACK ranged responses at once on keep-alive connections
+- remote: Cheaper per-object bookkeeping for small object-store fetches
+- remote: Sync fetched files only on TORCHFITS_FSYNC and reuse copy buffers
+- remote: Fewer round trips and less per-file overhead when staging
+- remote: Fetch an extension's data with its header on whole-HDU reads
+- remote: Stream a whole-HDU read from the opening request
+- remote: Walk remote headers only as far as the requested HDU
+- remote: Serve warm partial reads without requests or index reads
+- io: Decode and encode compressed image tiles in parallel
 ### Added
 - Compress integer images as quantized floats (fpack -i2f)
 - compress: Explicit float quantization and dither controls
@@ -190,6 +266,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - transforms: Rgb() takes (B, C, H, W) batches
 - examples: "GPU never idle" training-loop benchmark
 - data: Device prefetch, padded and bucketed batches, seeded make_loader
+- remote: Read s3/gs/az URLs partially and VOSpace URLs through the cache
+- table: Keep fixed TFORM for vector and N-D Arrow cells with nulls
+- data: Serve tile-compressed tables in FitsTableDataset
+- table: Shaped string arrays (TDIM on A columns) read and write
+- cli: Compress and decompress tables; read ZTABLE in info/table/convert
+- table: Append, quantize and automatic TNULL in table.writer()
+- table: Read and write tile-compressed tables (ZTABLE)
+- io: Update image sections in place with write_subset()
+- header: LONGSTRN, CONTINUE comments and padding-safe in-place edits
+- image: Stream images larger than memory with image.writer()
+- io: Read random groups (UVFITS) primary HDUs
+- header: Opt-in INHERIT convention for extension headers
+- table: Read legacy A3DTABLE extensions as binary tables
+- cache: Decoded cache layouts "fits" and "blocks" (RC-4)
+- table: Write 64-bit Q heap descriptors past 2 GiB
+- remote: Stage() returns the list of local paths and expands directories
+- remote: Concurrent prefetch window, remote cache counters, private-host opt-in
+- remote: Read only the needed bytes of remote images and tables
+- cli: Let -j set the tile compression threads
+- cache: Budgeted tiered cache, torchfits.stage() and `torchfits cache`
+- remote: One Source interface for HTTP, VOSpace, filesystems and object stores
+- remote: Walk remote FITS headers by Range requests
+- remote: Add an on-disk byte-range cache for partial HTTP reads
 
 ## [1.3.3] — 2026-11-20
 

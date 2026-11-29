@@ -28,6 +28,8 @@ from torchfits.http_util import (
 from torchfits.http_util import http_open_keepalive as http_open
 
 from .base import (
+    O_CLOEXEC,
+    O_NOFOLLOW,
     CancelCheck,
     FetchResult,
     Progress,
@@ -261,7 +263,9 @@ class HttpSource(Source):
         # payload), so the cache does not read the file back.
         kept: list[bytes] | None = [] if not append else None
         try:
-            with open(tmp, mode) as handle:
+            flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC
+            flags |= os.O_APPEND if append else os.O_TRUNC
+            with os.fdopen(os.open(tmp, flags, 0o644), mode) as handle:
                 while True:
                     if check is not None:
                         check()

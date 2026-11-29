@@ -20,6 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .base import (
+    O_CLOEXEC,
+    O_NOFOLLOW,
     CancelCheck,
     durable,
     FetchResult,
@@ -112,7 +114,7 @@ class FileSource(Source):
                 start -= start % CHUNK_BYTES
             if size >= CHUNK_BYTES:  # smaller copies restart, never resume
                 meta_path.write_text(json.dumps(version.to_json()))
-            flags = os.O_WRONLY | os.O_CREAT
+            flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC
             dst = os.open(tmp, flags, 0o644)
             try:
                 os.ftruncate(dst, start)
@@ -162,7 +164,9 @@ class FileSource(Source):
             if not more:
                 break
             data += more
-        dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        dst = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644
+        )
         try:
             view = memoryview(data)
             while view:
@@ -285,7 +289,9 @@ def copy_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
     sfd = os.open(src, os.O_RDONLY)
     try:
         size = os.fstat(sfd).st_size
-        dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        dfd = os.open(
+            dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644
+        )
         try:
             if size >= PARALLEL_MIN_BYTES and STREAMS > 1:
                 _copy_parallel(sfd, dfd, 0, size, None, None)

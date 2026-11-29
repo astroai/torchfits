@@ -361,6 +361,8 @@ def test_quantize_stream_column_selection_and_errors(tmp_path) -> None:
         (pa.int16(), [-32768, None, 4], 32767),  # the minimum is in use
         (pa.uint16(), [1, None, 65535], 0),  # unsigned: max first, then 0
         (pa.uint8(), [None, 7], 255),
+        (pa.uint32(), [None, 7], 2**32 - 1),
+        (pa.uint64(), [3, None], 2**64 - 1),  # past int64: typed comparisons
     ],
 )
 def test_integer_nulls_get_an_automatic_tnull(tmp_path, typ, values, want) -> None:
@@ -383,6 +385,10 @@ def test_automatic_tnull_collision_and_full_range(tmp_path) -> None:
     assert not os.path.exists(path)
     with pytest.raises(ValueError, match="chose as the column's TNULL"):
         table.write(path, iter([first, {"A": np.array([-(2**31)], np.int32)}]))
+    big = pa.record_batch([pa.array([1, None], pa.uint64())], names=["U"])
+    big_hit = pa.record_batch([pa.array([2**64 - 1], pa.uint64())], names=["U"])
+    with pytest.raises(ValueError, match="chose as the column's TNULL"):
+        table.write(path, [big, big_hit])
     every = pa.record_batch(
         [pa.array([*range(-128, 128), None], pa.int8())], names=["B"]
     )

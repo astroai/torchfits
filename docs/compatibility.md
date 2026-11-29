@@ -109,6 +109,11 @@ except for a `where=` predicate that compares a string column.
   atomically, the stream in its temp file); every FITS 4.0 reader
   (astropy, fitsio, CFITSIO) reads `Q`. A `TFORMn` card in `header=` that
   would change a column's layout is no longer written over it.
+- Streamed table writes (`table.writer`, `table.write` of batches) give an
+  integer column with nulls in its first batch an automatic `TNULL` (1.3
+  raised `ValueError` without `schema=`), accept `quantize=` (1.3 raised
+  `ValueError`) and can append the table as a new HDU of an existing file
+  with `append=True`.
 - `read_torch` row tensors of a variable-length column are views of one
   buffer per column (1.3 gave each row its own), so a kept row keeps the
   whole column's values alive; `.clone()` it to keep only the row.

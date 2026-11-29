@@ -154,12 +154,14 @@ not apply. Writing random groups is not supported: store the parameters as a
 binary table and the data as an image, or write UVFITS with another tool.
 Remote (`http(s)://`) and `.gz`/`.bz2` files are read like local ones.
 
-### Remote files (HTTP/HTTPS) {#remote-files}
+### Remote files (HTTP/HTTPS, object stores, VOSpace) {#remote-files}
 
-`path` may be an `http://` or `https://` URL. `read()`, `read_tensor()`,
+`path` may be an `http://` or `https://` URL, or an object-store URL
+(`s3://bucket/key`, `gs://`, `az://`; needs `torchfits[cloud]`, see
+[Object stores](api-remote.md#object-stores)). `read()`, `read_tensor()`,
 `read_hdus()`, `read_subset()`, `open_subset_reader()`, `read_header()` and
 the other header readers below, and the [table readers](api-tables.md)
-fetch only the bytes the call needs, with HTTP Range requests:
+fetch only the bytes the call needs, with Range requests:
 
 - the HDU headers up to the one read (every header for an HDU count or an
   `EXTNAME` lookup; one request covers a run of small HDUs);
@@ -175,8 +177,11 @@ land in a sparse local copy (the byte-range cache, `TORCHFITS_RANGE_CACHE`,
 256 MiB budget by default) and the ordinary local reader reads it. Requests
 run concurrently over keep-alive connections; a file whose `ETag`,
 `Last-Modified` or size changed is fetched afresh, never mixed with the
-cached bytes. A file partial reads cannot serve -- gzip-wrapped, or a server
-without Range support -- is downloaded whole as before, and
+cached bytes (object-store ranges are pinned to the ETag with `If-Match`).
+Failed requests are retried like [remote fetches](api-remote.md#integrity-and-failures).
+A file partial reads cannot serve -- gzip-wrapped, or a server without
+Range support -- is downloaded whole as before (an object or a VOSpace
+`vos:`/`vault:` file through the [remote cache](api-remote.md)), and
 `TORCHFITS_HTTP_PARTIAL=0` forces that for every read. `torchfits.open()`
 (`HDUList`) and a list of URLs passed to `read()` still download whole files.
 The variables are listed in
@@ -890,7 +895,9 @@ with torchfits.image.writer(
   (unsigned and `int8` conventions included): the data unit is pre-sized as a
   sparse file and each section's big-endian bytes are written in place, so
   sections may come in any order and may overwrite each other. Pixels never
-  written read as zero.
+  written hold the stored value 0: they read as zero in signed-integer and
+  float images, but as the storage offset in `int8` / unsigned images
+  (`-128`, `32768`, `2**31`, `2**63`) -- write every pixel of those.
 - **Tile-compressed images** (`compress=`) are written as `write(compress=)`
   lays them out (an empty primary plus one compressed image extension).
   Sections must be bands of whole tile rows along the first axis

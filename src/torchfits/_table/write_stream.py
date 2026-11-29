@@ -374,6 +374,7 @@ class TableWriter:
         non-null value of the batch uses.
         """
         import numpy as np
+        import pyarrow as pa
         import pyarrow.compute as pc
 
         tnull = self._user_tnull(name)
@@ -397,7 +398,10 @@ class TableWriter:
         for value in candidates:
             if not info.min <= value <= info.max:
                 continue
-            if lo is None or not pc.any(pc.equal(col, value)).as_py():
+            # A typed scalar: pyarrow cannot infer one for ints past int64
+            # (a uint64 column's extremes).
+            probe = pa.scalar(int(value), type=col.type)
+            if lo is None or not pc.any(pc.equal(col, probe)).as_py():
                 self._auto_tnull[name] = int(value)
                 return int(value)
         if info.bits <= 16:
@@ -419,9 +423,14 @@ class TableWriter:
         if tnull is None:
             return
         if hasattr(values, "type"):  # Arrow array: compare the non-null values
+            import pyarrow as pa
             import pyarrow.compute as pc
 
-            hit = bool(pc.any(pc.equal(values, tnull)).as_py())
+            try:
+                probe = pa.scalar(int(tnull), type=values.type)
+            except (OverflowError, pa.ArrowInvalid):
+                return  # the column's type cannot hold the sentinel at all
+            hit = bool(pc.any(pc.equal(values, probe)).as_py())
         else:
             arr = np.asarray(values)
             hit = arr.dtype.kind in "iu" and bool((arr == tnull).any())

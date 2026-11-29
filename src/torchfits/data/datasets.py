@@ -12,7 +12,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence, TypeVar
 
 import torch
 from torch.utils.data import Dataset, IterableDataset
@@ -361,6 +361,32 @@ def _item_read_path(dataset: Any, idx: int) -> str:
         prefetch_ahead=files[start:end],
         cache_dir=dataset.cache_dir,
     )
+
+
+_R = TypeVar("_R")
+
+
+def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
+    """``load(local path of item idx)``, resolving a remote item once more if
+    its cached copy vanished in between (evicted or removed by another
+    process): warm epochs trust entries this process verified without a
+    ``stat`` per item (see ``_cache_store.is_verified``)."""
+    path = _item_read_path(dataset, idx)
+    try:
+        return load(path)
+    except FileNotFoundError:
+        source = dataset.files[idx]
+        if path == source or not is_remote_url(source):
+            raise
+        _store_forget(path)
+        dataset.__dict__.pop("_prefetch_mark", None)  # prefetch the window again
+        return load(_item_read_path(dataset, idx))
+
+
+def _store_forget(path: str) -> None:
+    from torchfits._cache_store import forget_verified
+
+    forget_verified(path)
 
 
 def _read_image(
@@ -994,7 +1020,7 @@ class FitsTensorDataset(Dataset[Any]):
                 entry, layout=layout, fallback=lambda: _item_read_path(self, idx)
             )
         else:
-            payload = self._load(_item_read_path(self, idx))
+            payload = _read_item(self, idx, self._load)
         if not self._return_label:
             return payload
         label = torch.tensor(self._labels[idx], dtype=torch.long)
@@ -1566,11 +1592,12 @@ class FitsSpectrumDataset(Dataset[Any]):
         return out
 
     def __getitem__(self, idx: int) -> Any:
-        path = _item_read_path(self, idx)
-        if self.column is not None:
-            payload = self._read_table_arm(path)
-        else:
-            payload = self._layout_arms(self._read_image_arms(path))
+        def load(path: str) -> Any:
+            if self.column is not None:
+                return self._read_table_arm(path)
+            return self._layout_arms(self._read_image_arms(path))
+
+        payload = _read_item(self, idx, load)
         if self.transform is not None:
             payload = self.transform(payload)
         if self.labels is None:

@@ -19,6 +19,7 @@ import os
 import random
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -247,7 +248,24 @@ _SECRET_PARAMS = frozenset(
 
 
 def _removable_params(names: set[str]) -> set[str]:
-    removable = {n for n in names if n in _SECRET_PARAMS}
+    """Parameters :func:`redact_uri` masks: every secret-looking one."""
+    return {n for n in names if n in _SECRET_PARAMS} | _signature_params(names)
+
+
+def _key_ignored_params() -> frozenset[str]:
+    """``TORCHFITS_CACHE_KEY_IGNORE_PARAMS``: extra query parameters (comma
+    separated, case-insensitive) that do not select content and are left
+    out of cache keys, e.g. ``token`` for a service whose download tokens
+    are per-session credentials rather than object ids."""
+    raw = os.environ.get("TORCHFITS_CACHE_KEY_IGNORE_PARAMS", "")
+    return frozenset(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
+def _signature_params(names: set[str]) -> set[str]:
+    """The well-known URL-signing parameters present in *names* (AWS SigV4
+    and SigV2, GCS V4, Azure SAS): they authenticate a request and change
+    with every signing, but never select different content."""
+    removable: set[str] = set()
     for trigger, items, kind in _SIGNATURE_PARAM_SETS:
         if trigger not in names:
             continue
@@ -276,10 +294,14 @@ def _netloc_without_userinfo(parts: urllib.parse.SplitResult, mask: str) -> str:
 
 
 def canonical_cache_key(uri: str) -> str:
-    """*uri* without URL credentials or signature/token query parameters.
+    """*uri* without URL credentials or signature query parameters.
 
-    Identity for every URI that carries none, so existing cache entries keep
-    their names.
+    Only the well-known signing parameters are dropped (so a re-signed URL
+    hits the same entry); anything else -- ``token=``, ``id=``, ``file=`` --
+    may select the object and stays part of the key (it is only ever hashed,
+    never stored or logged in clear). ``TORCHFITS_CACHE_KEY_IGNORE_PARAMS``
+    names more parameters to drop. Identity for every URI that carries
+    none, so existing cache entries keep their names.
     """
     parts = _split(uri)
     if parts is None:
@@ -292,7 +314,8 @@ def canonical_cache_key(uri: str) -> str:
         changed = True
     if query:
         pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
-        removable = _removable_params({k.lower() for k, _ in pairs})
+        names = {k.lower() for k, _ in pairs}
+        removable = _signature_params(names) | (names & _key_ignored_params())
         if removable:
             kept = [(k, v) for k, v in pairs if k.lower() not in removable]
             query = urllib.parse.urlencode(kept)
@@ -381,6 +404,180 @@ def env_snapshot(names: tuple[str, ...]) -> tuple[Any, ...]:
     return tuple(data.get(key) for key in keys)
 
 
+#: Flags for files torchfits creates or rewrites inside a cache directory,
+#: which may be shared with other users: never follow a planted symlink, and
+#: never leak the descriptor into an exec'd child.
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+_checked_dirs: set[str] = set()
+
+# flock() errors meaning "this filesystem has no flock" (Lustre mounted with
+# noflock, NFSv3 without lockd, some FUSE mounts): callers degrade to their
+# lock-free mode instead of failing every fetch.
+_FLOCK_UNSUPPORTED = frozenset(
+    e
+    for e in (
+        errno.ENOSYS,
+        errno.ENOLCK,
+        errno.EOPNOTSUPP,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        errno.EINVAL,
+    )
+)
+_flock_warned: set[str] = set()
+
+
+def flock_unsupported(exc: BaseException, where: str | os.PathLike[str]) -> bool:
+    """True (and a one-time warning per directory) when *exc* says the
+    filesystem of *where* does not support ``flock``."""
+    if not (isinstance(exc, OSError) and exc.errno in _FLOCK_UNSUPPORTED):
+        return False
+    key = os.fspath(where)
+    if key not in _flock_warned:
+        _flock_warned.add(key)
+        import logging
+
+        logging.getLogger("torchfits.cache").warning(
+            "%s: the filesystem does not support flock (%s); torchfits uses "
+            "per-attempt file names there instead of cross-process locks "
+            "(concurrent processes may fetch the same file twice)",
+            key,
+            os.strerror(exc.errno or 0),
+        )
+    return True
+
+
+def check_cache_dir(path: str | os.PathLike[str]) -> None:
+    """Warn (once per directory) when a cache directory is group- or
+    world-writable and not owned by this user: anyone who can write there
+    can plant entries, indexes or links that torchfits would trust."""
+    key = os.fspath(path)
+    if key in _checked_dirs or not hasattr(os, "getuid"):
+        return
+    _checked_dirs.add(key)
+    try:
+        st = os.stat(key)
+    except OSError:
+        return
+    if st.st_uid != os.getuid() and st.st_mode & 0o022:
+        import warnings
+
+        warnings.warn(
+            f"torchfits cache directory {key} is writable by other users and "
+            "not owned by you: its entries could be tampered with. Use a "
+            "private cache directory (TORCHFITS_CACHE_DIR / "
+            "TORCHFITS_REMOTE_CACHE / TORCHFITS_RANGE_CACHE).",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+# --------------------------------------------------------------------------
+# Cross-process cache locks: bounded waits, and no lock outliving its owner
+# through a forked child.
+
+_LOCK_POLL_MAX = 0.05
+_held_flocks: set[int] = set()
+_held_flocks_guard = threading.Lock()
+
+
+def lock_timeout() -> float:
+    """Seconds to wait for a cache lock (``TORCHFITS_LOCK_TIMEOUT``, 3600;
+    ``0`` waits forever)."""
+    raw = os.environ.get("TORCHFITS_LOCK_TIMEOUT", "").strip()
+    if not raw:
+        return 3600.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 3600.0
+    return value if value == value and value >= 0 else 3600.0
+
+
+def flock_exclusive(fcntl_mod: Any, fd: int, path: str | os.PathLike[str]) -> bool:
+    """Take an exclusive ``flock`` on *fd* (the lock file *path*).
+
+    Returns ``False`` when the filesystem does not support ``flock`` (see
+    :func:`flock_unsupported`; the caller degrades). Waits at most
+    :func:`lock_timeout` seconds, then raises :class:`TimeoutError` naming
+    the lock file: a holder that never lets go (a hung process, or the
+    forked child of a killed one on a system where the lock was inherited)
+    surfaces as an error instead of a silent hang.
+    """
+    where = os.path.dirname(os.fspath(path)) or "."
+    deadline: float | None = None
+    delay = 0.001
+    while True:
+        try:
+            fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+        except OSError as exc:
+            if flock_unsupported(exc, where):
+                return False
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise
+        else:
+            with _held_flocks_guard:
+                _held_flocks.add(fd)
+            return True
+        timeout = lock_timeout()
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + timeout
+        elif timeout > 0 and now >= deadline:
+            raise TimeoutError(
+                errno.ETIMEDOUT,
+                f"torchfits cache lock {os.fspath(path)} has been held by another "
+                f"process for more than {timeout:g}s; if no torchfits process "
+                "is using this cache any more, a stale holder (for example a "
+                "hung DataLoader worker) still has it open. Stop it, or raise "
+                "TORCHFITS_LOCK_TIMEOUT",
+            )
+        time.sleep(delay)
+        delay = min(delay * 2, _LOCK_POLL_MAX)
+
+
+def flock_noted(fd: int) -> None:
+    """Record *fd* as a held lock taken without :func:`flock_exclusive`."""
+    with _held_flocks_guard:
+        _held_flocks.add(fd)
+
+
+def flock_released(fd: int) -> None:
+    """Forget *fd* as a held lock (call before unlocking/closing it)."""
+    with _held_flocks_guard:
+        _held_flocks.discard(fd)
+
+
+def _drop_inherited_flocks() -> None:
+    # A forked child shares the parent's lock file descriptions: if it kept
+    # them, a parent killed mid-fetch would leave the lock held for as long
+    # as the child lives. Point the child's copies at /dev/null instead (the
+    # descriptor numbers stay valid for whoever closes them later).
+    global _held_flocks_guard
+    _held_flocks_guard = threading.Lock()
+    fds = list(_held_flocks)
+    _held_flocks.clear()
+    if not fds:
+        return
+    try:
+        null = os.open(os.devnull, os.O_RDWR)
+    except OSError:
+        return
+    try:
+        for fd in fds:
+            try:
+                os.dup2(null, fd)
+            except OSError:
+                pass
+    finally:
+        os.close(null)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_inherited_flocks)
+
+
 def durable() -> bool:
     """``TORCHFITS_FSYNC=1``: ``fsync`` a fetched file before it is published.
 
@@ -425,9 +622,15 @@ def parse_retry_after(value: str | None, *, now: float | None = None) -> float |
         return None
     value = value.strip()
     try:
-        return max(0.0, float(int(value)))
+        # RFC 9110 says delta-seconds is an integer; some throttling
+        # proxies send fractions ("0.5"), which mean the same thing.
+        seconds = float(value)
     except ValueError:
         pass
+    else:
+        if seconds == seconds and seconds != float("inf"):
+            return max(0.0, seconds)
+        return None
     try:
         when = email.utils.parsedate_to_datetime(value)
     except (TypeError, ValueError, IndexError):

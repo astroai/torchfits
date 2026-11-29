@@ -534,13 +534,29 @@ class HeapRun {
     bool pending_flush_ = false;
 };
 
+// Most bytes `clen` compressed bytes can expand to: deflate tops out at
+// 1032:1 and RICE_1 at about 205:1 (32 equal 32-bit values in 5 bits). A
+// block claiming more is corrupt; checking first keeps a header that lies
+// about the sizes from driving the allocations.
+bool expands_plausibly(int64_t clen, int64_t full) {
+    return full <= checked_add(checked_mul(clen, 1040, "block size"), 1024, "block size");
+}
+
+int64_t block_bytes(const Layout& L, const Column& col, int64_t tile, int64_t* fixed_out = nullptr) {
+    const int64_t trows = std::min(L.tile_rows, L.naxis2 - tile * L.tile_rows);
+    const int64_t fixed = checked_mul(col.row_bytes, trows, "tile size");
+    if (fixed_out != nullptr) *fixed_out = fixed;
+    return col.vla ? checked_add(fixed, checked_mul(16, trows, "tile size"), "tile size") : fixed;
+}
+
 void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_t* src, const Block& blk,
                   const uint8_t* cheap, const DecodeTarget& out) {
     const int64_t first_row = tile * L.tile_rows;
     const int64_t trows = std::min(L.tile_rows, L.naxis2 - first_row);
     const std::string what = "tile " + std::to_string(tile + 1) + " of column " + std::to_string(col.index + 1);
-    const int64_t fixed = checked_mul(col.row_bytes, trows, "tile size");
-    const int64_t full = col.vla ? checked_add(fixed, checked_mul(16, trows, "tile size"), "tile size") : fixed;
+    int64_t fixed = 0;
+    const int64_t full = block_bytes(L, col, tile, &fixed);
+    if (!expands_plausibly(blk.len, full)) corrupt(what + " declares more bytes than its compressed size can hold");
     std::vector<uint8_t> cm(static_cast<size_t>(full));
     if (!col.vla && col.codec == kRice1) {
         rice_decode(src, static_cast<size_t>(blk.len), cm.data(), full / col.width, static_cast<int>(col.width),
@@ -582,6 +598,8 @@ void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_
         if (coff > L.c_heap_size || clen > L.c_heap_size - coff) corrupt("compressed array of " + rw + " lies outside the heap");
         const int64_t vbytes = col.elem == 'X' ? (vlen + 7) / 8 : checked_mul(vlen, col.vla_elem_bytes, "array size");
         if (voff > out.heap_size || vbytes > out.heap_size - voff) corrupt("array of " + rw + " lies outside the heap");
+        if (clen != vbytes && !expands_plausibly(clen, vbytes))
+            corrupt("array of " + rw + " declares more bytes than its compressed size can hold");
         const uint8_t* csrc = cheap + coff;
         uint8_t* vdst = run.reserve(voff, vbytes);
         if (clen == vbytes) {
@@ -676,6 +694,9 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
             if (b.len <= 0 || b.off < 0 || b.off > L.c_heap_size || b.len > L.c_heap_size - b.off)
                 corrupt("tile " + std::to_string(t + 1) + " of column " + std::to_string(c + 1) +
                         " has an invalid heap descriptor");
+            if (!expands_plausibly(b.len, block_bytes(L, col, t)))
+                corrupt("tile " + std::to_string(t + 1) + " of column " + std::to_string(c + 1) +
+                        " declares more bytes than its compressed size can hold");
             any_vla = any_vla || col.vla;
             jobs.push_back(Job{c, t, b});
         }

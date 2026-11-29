@@ -150,14 +150,14 @@ def _shift_crpix(header: Any, x1: int, y1: int) -> None:
 def _read_box(path: str, hdu: int, box: tuple[int, int, int, int]) -> tuple[Any, Any]:
     """Header and pixel box of one image HDU.
 
-    An http(s) URL is read partially: its headers by Range requests, then
-    only the rows (or compressed tiles) the box needs; a file that cannot be
-    read that way (gzip, no Range support) is downloaded once and read
-    locally.
+    An http(s) or object-store URL is read partially: its headers by Range
+    requests, then only the rows (or compressed tiles) the box needs; a file
+    that cannot be read that way (gzip, no Range support, VOSpace) is
+    downloaded once and read locally.
     """
-    from torchfits.data.remote import is_http_url, resolve_local_path
+    from torchfits.data.remote import is_remote_url, resolve_local_path
 
-    if is_http_url(path):
+    if is_remote_url(path):
         from torchfits._io_engine.remote_partial import (
             ensure_subset,
             is_partial_url,

@@ -19,6 +19,29 @@ __all__ = [
 ]
 
 
+# URLs torchfits reads through its own remote machinery: partial reads for
+# http(s) and object stores, the remote cache for VOSpace.
+_REMOTE_READ_PREFIXES = (
+    "http://",
+    "https://",
+    "s3://",
+    "s3a://",
+    "gs://",
+    "az://",
+    "azure://",
+    "abfs://",
+    "abfss://",
+    "vos:",
+    "vault:",
+)
+
+
+def is_remote_read_url(path: Any) -> bool:
+    """Cheap prefix test: is *path* a URL the remote read path handles
+    (http(s), s3/gs/az object stores, VOSpace)? Local paths answer at once."""
+    return isinstance(path, str) and path[:8].lower().startswith(_REMOTE_READ_PREFIXES)
+
+
 def has_bz2_support() -> bool:
     """True when this build can read bzip2-wrapped (``.bz2``) FITS files.
 

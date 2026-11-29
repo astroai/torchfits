@@ -231,6 +231,7 @@ def cache_path_for_url(url: str, *, cache_dir: Path | None = None) -> Path:
 
 
 _CACHE_ENV = (
+    "TORCHFITS_CACHE_KEY_IGNORE_PARAMS",
     "TORCHFITS_REMOTE_CACHE",
     "TORCHFITS_CACHE_DIR",
     "XDG_CACHE_HOME",
@@ -478,7 +479,8 @@ def prefetch_urls(
         if scope is not None and scope.cancelled:
             return
         cache_key, dest = _placement(url, cache_dir)
-        if dest.is_file():
+        # Warm epochs: an entry this process verified needs no stat.
+        if _store.probably_cached(dest):
             continue
         key = _state_key(cache_key, dest)
         with _prefetch_lock:

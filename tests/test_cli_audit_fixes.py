@@ -7,6 +7,10 @@ and written files.
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+
 import numpy as np
 import pytest
 import torch
@@ -337,6 +341,33 @@ def test_decompress_drops_fpack_default_extname(tmp_path):
     assert "EXTNAME" not in torchfits.read_header(str(restored), 0)
     assert torchfits.read_header(str(restored), 1)["EXTNAME"] == "SCI"
     assert torch.equal(torchfits.read_tensor(str(restored), hdu=0), image)
+
+
+def test_compressed_primary_image_expands_with_funpack(tmp_path):
+    # funpack rebuilds the primary header in card order: ZSIMPLE must come
+    # before ZBITPIX, where CFITSIO writes it, or the restored header starts
+    # with BITPIX and funpack refuses the file.
+    src = tmp_path / "prim.fits"
+    image = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    torchfits.write(str(src), image, header={"OBJECT": "M31"})
+    packed = tmp_path / "prim.fits.fz"
+    assert main(["compress", str(src), str(packed)]) == 0
+    keys = [card[0] for card in torchfits.read_header(str(packed), 1).cards]
+    assert keys.index("ZSIMPLE") + 1 == keys.index("ZBITPIX")
+    funpack = shutil.which("funpack") or next(
+        (
+            p
+            for p in ("/home/user/torchfits-harness/.pixi/envs/default/bin/funpack",)
+            if os.access(p, os.X_OK)
+        ),
+        None,
+    )
+    if funpack is None:
+        pytest.skip("funpack not available")
+    out = tmp_path / "unpacked.fits"
+    subprocess.run([funpack, "-O", str(out), str(packed)], check=True)
+    assert torch.equal(torchfits.read_tensor(str(out), hdu=0), image)
+    assert torchfits.read_header(str(out), 0).get("OBJECT") == "M31"
 
 
 def test_decompress_keeps_empty_primary_of_mef(tmp_path):

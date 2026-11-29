@@ -21,7 +21,12 @@ from ._hdu_lookup import (
     raise_lookup_failures,
     resolve_hdu_name,
 )
-from .paths import coerce_fits_path, guard_fits_path, require_bz2_support
+from .paths import (
+    coerce_fits_path,
+    guard_fits_path,
+    is_remote_read_url,
+    require_bz2_support,
+)
 
 
 def validate_read_image_args(
@@ -73,7 +78,7 @@ def read_image(
     path = coerce_fits_path(path)
     validate_read_image_args(path, hdu, mmap, device)
     guard_fits_path(path)
-    if path[:8].lower().startswith(("http://", "https://")):
+    if is_remote_read_url(path):
         from .remote_partial import localize_read
 
         path, hdu = localize_read(path, hdu, mode="image")
@@ -124,7 +129,7 @@ def read_hdus(
     validate_device(device)
     if not isinstance(mmap, bool):
         raise ValueError("mmap must be a bool for read_hdus")
-    if path[:8].lower().startswith(("http://", "https://")) and all(
+    if is_remote_read_url(path) and all(
         isinstance(h, (int, str)) and not isinstance(h, bool) for h in hdus
     ):
         from .remote_partial import localize_read

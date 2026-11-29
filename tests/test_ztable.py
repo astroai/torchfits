@@ -634,6 +634,82 @@ def test_corrupt_compressed_tables_raise_typed_errors(tmp_path):
         assert any(o != "ok" for o in outcomes)
 
 
+def _lying_header(tmp_path, nbytes, pcount):
+    """A tiny compressed table whose header claims one ``nbytes``-byte row."""
+    src = str(tmp_path / "small.fits")
+    torchfits.table.write(
+        src, {"b": np.zeros(10, np.uint8)}, compress="GZIP_1", tile_rows=10
+    )
+    raw = bytearray(open(src, "rb").read())
+    hstart, dstart = ztable._walk(src)[1][:2]
+    cards = ztable._cards(raw[hstart:dstart])
+    values = {
+        "ZNAXIS1": str(nbytes),
+        "ZNAXIS2": "1",
+        "ZTILELEN": "1",
+        "ZFORM1": f"'{nbytes}B'",
+        "PCOUNT": str(pcount),
+    }
+    cards = [
+        ztable._card(ztable._key(c), values[ztable._key(c)])
+        if ztable._key(c) in values
+        else c
+        for c in cards
+    ]
+    block = ztable.header_block(cards)
+    assert len(block) == dstart - hstart
+    raw[hstart:dstart] = block
+    bad = str(tmp_path / "lying.fits")
+    with open(bad, "wb") as f:
+        f.write(raw)
+    return bad
+
+
+def test_header_sizes_the_file_cannot_hold_are_refused(tmp_path):
+    # A heap (PCOUNT) larger than the file must not vouch for a 1 GB row.
+    bad = _lying_header(tmp_path, 10**9, 10**9)
+    with pytest.raises(ValueError, match="cannot come from"):
+        torchfits.table.read_torch(bad, 1)
+
+
+def test_a_copy_just_handed_out_survives_the_entry_budget(pair, monkeypatch):
+    # Another thread's read sits between localize() and its open: evicting
+    # (unlinking) the copy it was just given made that read fail with
+    # FITSFileNotFoundError. Copies handed out within the grace period stay.
+    _plain, packed = pair
+    torchfits.table.clear_cache()
+    monkeypatch.setattr(ztable, "_MAX_ENTRIES", 2)
+    first, _ = ztable.localize(packed, 2, row_ranges=[(0, 1)])
+    for tile in range(1, 6):
+        ztable.localize(packed, 2, row_ranges=[(tile * TILE, tile * TILE + 1)])
+    assert os.path.exists(first)
+    # Past the grace period the budget applies again.
+    monkeypatch.setattr(ztable, "_GRACE_NS", 0)
+    ztable.localize(packed, 2, row_ranges=[(7 * TILE, 7 * TILE + 1)])
+    assert not os.path.exists(first)
+    torchfits.table.clear_cache()
+
+
+def test_gzip_wrapped_compressed_table_still_reads(pair, tmp_path):
+    # The size cap allows for the wrapper's own ratio: a .gz file is smaller
+    # than the FITS bytes CFITSIO expands it to.
+    plain, packed = pair
+    wrapped = str(tmp_path / "packed.fits.gz")
+    with open(packed, "rb") as src, gzip.open(wrapped, "wb") as dst:
+        dst.write(src.read())
+    _same_torch(
+        torchfits.table.read_torch(plain, 2), torchfits.table.read_torch(wrapped, 2)
+    )
+
+
+def test_block_expanding_past_any_codec_ratio_is_refused(tmp_path):
+    # Plausible for the file size, but a ~30-byte gzip block cannot expand
+    # to 20 MB: refused before the tile buffers are allocated.
+    bad = _lying_header(tmp_path, 20_000_000, 5000)
+    with pytest.raises(ValueError, match="more bytes than its compressed size"):
+        torchfits.table.read_torch(bad, 1)
+
+
 # --- CLI -----------------------------------------------------------------------
 
 
