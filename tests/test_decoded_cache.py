@@ -235,8 +235,21 @@ def test_blocks_reads_are_zero_copy_and_private(shared, tmp_path):
 def test_changed_source_invalidates_derived_entries(shared, tmp_path):
     src = tmp_path / "a.fits"
     torchfits.write(str(src), torch.zeros(8, 8), compress="RICE_1")
-    for layout in ("fits", "blocks"):
-        _derive(src, layout)
+    datasets = {
+        layout: FitsImageDataset(
+            [str(src)], hdu=1, cache_layout=layout, return_label=False
+        )
+        for layout in ("fits", "blocks")
+    }
+    for layout, ds in datasets.items():
+        assert torch.equal(ds[0], torch.zeros(1, 8, 8))  # warm: memoised
+        assert torch.equal(ds[0], torch.zeros(1, 8, 8))
+    time.sleep(0.01)
+    torchfits.write(
+        str(src), torch.full((8, 8), 2.0), compress="RICE_1", overwrite=True
+    )
+    for layout, ds in datasets.items():
+        assert torch.equal(ds[0], torch.full((1, 8, 8), 2.0))
     time.sleep(0.01)
     torchfits.write(str(src), torch.ones(8, 8), compress="RICE_1", overwrite=True)
     for layout in ("fits", "blocks"):

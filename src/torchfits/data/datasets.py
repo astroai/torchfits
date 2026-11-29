@@ -426,7 +426,7 @@ def _read_decoded_images(
     tensors: list[torch.Tensor] = []
     try:
         for hdu in hdus:
-            tensor = _decoded.read_blocks(Path(entry), hdu, pin_memory=pinned)
+            tensor = _decoded.read_blocks(entry, hdu, pin_memory=pinned)
             if tensor is None:
                 return _read_images(fallback(), hdus, device=device, mmap=mmap)
             tensors.append(tensor)

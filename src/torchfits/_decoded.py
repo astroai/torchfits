@@ -709,7 +709,7 @@ class BlocksIndex:
 _index_memo: dict[str, BlocksIndex] = {}
 
 
-def open_blocks(path: Path) -> BlocksIndex:
+def open_blocks(path: Path | str) -> BlocksIndex:
     """Parse and check a blocks entry's header and index (memoised by stamp).
 
     Raises :class:`ValueError` for a file that is not a complete, current
@@ -718,37 +718,39 @@ def open_blocks(path: Path) -> BlocksIndex:
     """
     fd = os.open(path, os.O_RDONLY)
     try:
-        st = os.fstat(fd)
-        stamp = _stamp(st)
-        hit = _index_memo.get(str(path))
-        if hit is not None and hit.stamp == stamp:
-            return hit
-        head = os.pread(fd, PAGE, 0)
-        if len(head) < _HEAD.size:
-            raise ValueError(f"{path}: truncated blocks entry")
-        magic, version, index_len, total, crc, _, index_offset = _HEAD.unpack_from(head)
-        if magic != BLOCKS_MAGIC:
-            raise ValueError(f"{path}: not a torchfits blocks entry")
-        if version != BLOCKS_VERSION:
-            raise ValueError(f"{path}: blocks format version {version} unsupported")
-        if total != st.st_size:
-            raise ValueError(
-                f"{path}: blocks entry is {st.st_size} bytes, its header says {total}"
-            )
-        if index_offset + index_len > total:
-            raise ValueError(f"{path}: blocks index lies past the end of the file")
-        raw = os.pread(fd, index_len, index_offset)
-        if zlib.crc32(raw) != crc:
-            raise ValueError(f"{path}: blocks index fails its checksum")
-        doc = json.loads(raw)
-        if doc.get("byteorder") != sys.byteorder:
-            raise ValueError(
-                f"{path}: blocks entry has {doc.get('byteorder')} byte order"
-            )
+        return _index_of(path, fd)
     finally:
         os.close(fd)
-    index = BlocksIndex(path, stamp, doc)
-    _index_memo[str(path)] = index
+
+
+def _index_of(path: Path | str, fd: int) -> BlocksIndex:
+    stamp = _stamp(os.fstat(fd))
+    key = os.fspath(path)
+    hit = _index_memo.get(key)
+    if hit is not None and hit.stamp == stamp:
+        return hit
+    head = os.pread(fd, PAGE, 0)
+    if len(head) < _HEAD.size:
+        raise ValueError(f"{path}: truncated blocks entry")
+    magic, version, index_len, total, crc, _, index_offset = _HEAD.unpack_from(head)
+    if magic != BLOCKS_MAGIC:
+        raise ValueError(f"{path}: not a torchfits blocks entry")
+    if version != BLOCKS_VERSION:
+        raise ValueError(f"{path}: blocks format version {version} unsupported")
+    if total != stamp[0]:
+        raise ValueError(
+            f"{path}: blocks entry is {stamp[0]} bytes, its header says {total}"
+        )
+    if index_offset + index_len > total:
+        raise ValueError(f"{path}: blocks index lies past the end of the file")
+    raw = os.pread(fd, index_len, index_offset)
+    if zlib.crc32(raw) != crc:
+        raise ValueError(f"{path}: blocks index fails its checksum")
+    doc = json.loads(raw)
+    if doc.get("byteorder") != sys.byteorder:
+        raise ValueError(f"{path}: blocks entry has {doc.get('byteorder')} byte order")
+    index = BlocksIndex(Path(path), stamp, doc)
+    _index_memo[key] = index
     return index
 
 
@@ -811,7 +813,7 @@ def _torch_dtype(name: str) -> "torch.dtype":
 
 
 def read_blocks(
-    path: Path,
+    path: Path | str,
     hdu: Any,
     *,
     pin_memory: bool = False,
@@ -829,22 +831,22 @@ def read_blocks(
     """
     import torch
 
-    index = open_blocks(path)
-    entry = index.hdu(hdu)
-    if entry is None:
-        return None
-    if verify is None:
-        _verify_once(path, index)
-    elif verify:
-        verify_blocks(path, index)
-    dtype = _torch_dtype(entry["dtype"])
-    shape = tuple(entry["shape"])
-    nbytes = int(entry["nbytes"])
-    offset = int(entry.get("offset", 0))
-    if nbytes == 0:
-        return torch.empty(shape, dtype=dtype)
     fd = os.open(path, os.O_RDONLY)
     try:
+        index = _index_of(path, fd)
+        entry = index.hdu(hdu)
+        if entry is None:
+            return None
+        if verify is None:
+            _verify_once(index.path, index)
+        elif verify:
+            verify_blocks(index.path, index)
+        dtype = _torch_dtype(entry["dtype"])
+        shape = tuple(entry["shape"])
+        nbytes = int(entry["nbytes"])
+        if nbytes == 0:
+            return torch.empty(shape, dtype=dtype)
+        offset = int(entry["offset"])
         if pin_memory:
             out = torch.empty(shape, dtype=dtype, pin_memory=True)
             _pread_into(fd, out, offset, nbytes)
@@ -852,8 +854,7 @@ def read_blocks(
         view = mmap.mmap(fd, nbytes, offset=offset, access=mmap.ACCESS_COPY)
     finally:
         os.close(fd)
-    count = nbytes // torch.empty((), dtype=dtype).element_size()
-    return torch.frombuffer(view, dtype=dtype, count=count).view(shape)
+    return torch.frombuffer(view, dtype=dtype).view(shape)
 
 
 def _pread_into(fd: int, out: "torch.Tensor", offset: int, nbytes: int) -> None:
@@ -897,6 +898,9 @@ def read_blocks_into(path: Path, hdu: Any, out: "torch.Tensor") -> bool:
 def drop_corrupt(path: Path, exc: BaseException) -> None:
     """Remove a derived entry that failed a check (the next use derives it)."""
     _log.warning("dropping corrupt decoded cache entry %s: %s", path, exc)
+    for key, value in list(_resolve_memo.items()):
+        if value[0] == path:
+            _resolve_memo.pop(key, None)
     _index_memo.pop(str(path), None)
     _verified_memo.pop(str(path), None)
     _valid_memo.pop(str(path), None)
@@ -920,16 +924,68 @@ def resolve(
     *fetch(item)* returns a local path for a remote *item* whose raw entry is
     not cached (the dataset's own resolve, with its prefetch bookkeeping).
     """
+    memo_key = (item, layout, values, None if cache_dir is None else str(cache_dir))
+    hit = _resolve_memo.get(memo_key)
+    if hit is not None:
+        dest, watch, watch_stamp, dest_stamp = hit
+        try:
+            fresh = (
+                _stamp(os.stat(dest)) == dest_stamp
+                and _stamp_or_none(watch) == watch_stamp
+            )
+        except OSError:
+            fresh = False
+        if fresh:
+            store.touch(dest)
+            store.count("decoded_hits")
+            return dest
+        _resolve_memo.pop(memo_key, None)
     origin = origin_of(item, cache_dir=cache_dir)
     dest = derived_path(origin, layout, values, cache_dir)
-    if is_current(dest, origin, layout, values):
+    if not is_current(dest, origin, layout, values):
+        if origin.local is None and fetch is not None:
+            origin = origin_of(fetch(item), cache_dir=cache_dir)
+        dest, _ = ensure_derived(origin, layout, values=values, cache_dir=cache_dir)
+    else:
         store.touch(dest)
         store.count("decoded_hits")
-        return dest
-    if origin.local is None and fetch is not None:
-        origin = origin_of(fetch(item), cache_dir=cache_dir)
-    path, _ = ensure_derived(origin, layout, values=values, cache_dir=cache_dir)
-    return path
+    _remember(memo_key, dest, origin, cache_dir)
+    return dest
+
+
+# item -> (entry, watched file, its stamp, entry stamp): a warm read re-checks
+# the two stamps (two ``stat`` calls) instead of re-deriving the identity.
+_resolve_memo: dict[tuple[Any, ...], tuple[Path, str, Any, Any]] = {}
+
+
+def _stamp_or_none(path: str) -> tuple[int, int, int] | None:
+    try:
+        return _stamp(os.stat(path))
+    except FileNotFoundError:
+        return None
+
+
+def _remember(
+    memo_key: tuple[Any, ...], dest: Path, origin: Origin, cache_dir: Path | None
+) -> None:
+    # Watch the file the entry was derived from: a changed source file, or a
+    # re-fetched raw entry (a new file), changes its stamp. With no raw entry
+    # (a remote source whose download was dropped), watch where one would
+    # land, so a later fetch is noticed. An evicted or re-derived entry
+    # changes its own stamp.
+    if origin.local is not None:
+        watch = str(origin.local)
+    else:
+        watch = str(store.entry_path(origin.key, derived_root(origin, cache_dir)))
+    try:
+        _resolve_memo[memo_key] = (
+            dest,
+            watch,
+            _stamp_or_none(watch),
+            _stamp(os.stat(dest)),
+        )
+    except OSError:
+        pass
 
 
 __all__ = [
