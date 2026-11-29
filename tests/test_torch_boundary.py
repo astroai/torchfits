@@ -136,10 +136,25 @@ _CLI_METADATA_COMMANDS: dict[str, tuple[str, Callable[[Path], list[str]]]] = {
         "table",
         lambda p: ["setkey", str(p), "--key", "TESTKEY", "--value", "7"],
     ),
+    # Pixels as numpy arrays (PF-13; tests/test_cli_startup.py covers the
+    # other pixel-moving commands).
+    "stats": ("image", lambda p: ["stats", str(p)]),
 }
 
 _CLI_PIXEL_COMMANDS: dict[str, tuple[str, Callable[[Path], list[str]]]] = {
-    "stats": ("image", lambda p: ["stats", str(p)]),
+    "arith": (
+        "image",
+        lambda p: [
+            "arith",
+            str(p),
+            "--op",
+            "add",
+            "--value",
+            "1",
+            "-o",
+            str(p.with_name("arith-out.fits")),
+        ],
+    ),
 }
 
 _BLOCK_TORCH = """\
