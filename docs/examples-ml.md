@@ -372,6 +372,108 @@ an in-memory catalog (`FitsTableDataset`) `num_workers=0`, since its batches
 are gathered per column in about 0.1 ms and a worker process only adds a
 transfer.
 
+## Survey recipes {#survey-recipes}
+
+One recipe per archive: the `Band` spec that assembles its science,
+uncertainty and quality planes with
+[`FitsMultiBandDataset`](api-data.md#fitsmultibanddataset) (or
+`FitsSpectrumDataset` for spectra), and a batched
+[augmentation](api-transforms.md#augmentation) pipeline applied to each batch
+after loading. [`example_ml_survey_recipes.py`](published-examples/example_ml_survey_recipes.py)
+runs all of them on small synthetic files laid out like each archive's
+products (no network), checks the payloads and prints the loader throughput.
+
+```python
+from torchfits.data import Band, Ext
+from torchfits.transforms import Compose, RandomDihedral, RobustNormalize
+
+# HST _flt.fits: SCI/ERR/DQ per chip, chips told apart by EXTVER.
+# DQ 4 = bad detector pixel, 16 = hot, 256 = saturated: bits 2, 4, 8.
+hst = [
+    Band("F814W", sci=("SCI", v), sigma=("ERR", v), dq=("DQ", v), bad_bits=[2, 4, 8])
+    for v in (1, 2)  # one dataset per chip, then ConcatDataset
+]
+
+# JWST _cal.fits, one file per filter: SCI/ERR/DQ, DQ bit 0 is DO_NOT_USE.
+jwst = [
+    Band(f, sci="SCI", sigma="ERR", dq="DQ", file=f, bad_bits=[0])
+    for f in ("F115W", "F200W", "F444W")
+]
+
+# Euclid MER: BGSUB mosaic, RMS and FLAG maps are separate files per band.
+euclid = [
+    Band(
+        b,
+        sci=Ext(0, file=f"{b}-BGSUB-MOSAIC"),
+        sigma=Ext(0, file=f"{b}-MOSAIC-RMS"),
+        dq=Ext(0, file=f"{b}-MOSAIC-FLAG"),
+    )
+    for b in ("VIS", "NIR_Y", "NIR_J", "NIR_H")
+]
+
+# Rubin visit image: IMAGE / MASK / VARIANCE; mask planes are named in the
+# MASK header's MP_* keys (MP_BAD = 0, MP_SAT = 1, MP_CR = 3, MP_NO_DATA = 8).
+rubin = [Band("i", sci="IMAGE", variance="VARIANCE", dq="MASK", bad_bits=[0, 1, 3, 8])]
+
+# Legacy Survey bricks: tile-compressed image-<band> / invvar-<band> files.
+legacy = [
+    Band(b, sci=Ext(1, file=f"image-{b}"), ivar=Ext(1, file=f"invvar-{b}"))
+    for b in "grz"
+]
+
+augment = Compose([RandomDihedral(), RobustNormalize()])  # batched, after loading
+```
+
+A sample is a path for one multi-extension file (HST, JWST with one filter,
+Rubin) or a `{key: path}` mapping when the planes are spread over files (the
+`file=` keys above). Spectra use `FitsSpectrumDataset`:
+
+```python
+from torchfits.data import FitsSpectrumDataset
+
+# SDSS spec-PLATE-MJD-FIBER.fits: COADD table; and_mask is a bitfield.
+sdss = FitsSpectrumDataset(
+    "spectra/spec-*.fits",
+    hdu=1,
+    column="flux",
+    ivar_column="ivar",
+    mask_column="and_mask",
+    wavelength_column="loglam",
+    mask_is_dq=True,
+)  # make_loader(sdss, pad=True): spectra differ in length
+
+# DESI coadd: B/R/Z _FLUX/_IVAR/_MASK rows per target, one shared _WAVELENGTH.
+desi_target_7 = FitsSpectrumDataset(
+    ["coadd-main-dark-10032.fits"],
+    hdu=["B_FLUX", "R_FLUX", "Z_FLUX"],
+    ivar_hdu=["B_IVAR", "R_IVAR", "Z_IVAR"],
+    mask_hdu=["B_MASK", "R_MASK", "Z_MASK"],
+    wavelength_hdu=["B_WAVELENGTH", "R_WAVELENGTH", "Z_WAVELENGTH"],
+    mask_is_dq=True,
+    row=7,
+    layout="concat",
+)  # one per target row, combined with ConcatDataset
+```
+
+Loader throughput the script measured for its 32 synthetic samples (64 × 64
+cutouts; one process, `num_workers=0`, warm page cache, the augmentation
+pipeline included; a shared 4-core CPU, so treat it as an order of magnitude
+and run the script on your machine):
+
+| Recipe | Files per sample | Planes per sample | Samples/s |
+|---|---:|---:|---:|
+| HST `_flt` (one chip) | 1 | 3 | ~1,800 |
+| JWST `_cal`, 3 filters | 3 | 9 | ~600 |
+| Euclid MER, 4 bands | 12 | 12 | ~600 |
+| Rubin visit image, rebinned 2 × 2 | 1 | 3 | ~1,500 |
+| Legacy Survey, `grz`, tile-compressed | 6 | 6 | ~500 |
+| SDSS `spec` (≈ 4,000 pixels) | 1 | 4 columns | ~1,300 |
+| DESI coadd, B+R+Z (≈ 8,000 pixels) | 1 | 12 | ~750 |
+
+Per-sample cost grows with the number of files opened: spread a sample over
+fewer files (or stage a [decoded cache](api-remote.md#decoded-cache-layouts))
+and use DataLoader workers when a sample needs many.
+
 ## Related Example Scripts
 
 | Script | Topic |
@@ -384,4 +486,5 @@ transfer.
 | [`example_data_catalogs.py`](published-examples/example_data_catalogs.py) | Tabular catalog and cutout dataset integration |
 | [`example_custom_transform.py`](published-examples/example_custom_transform.py) | Custom `FITSTransform` data augmentations |
 | [`example_make_loader_vs_dataloader.py`](published-examples/example_make_loader_vs_dataloader.py) | Performance benchmark comparing `make_loader` vs `DataLoader` |
+| [`example_ml_survey_recipes.py`](published-examples/example_ml_survey_recipes.py) | Per-survey recipes (HST, JWST, Euclid, Rubin, Legacy Survey, SDSS, DESI) on synthetic files with each archive's HDU layout, with measured loader throughput |
 | [`bench_training_loop.py`](published-examples/bench_training_loop.py) | "GPU never idle": training step with `make_loader(device=...)` vs a perfect in-memory loader on four reference workloads |

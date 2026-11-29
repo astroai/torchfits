@@ -20,6 +20,15 @@ Import from this package only::
 
 from __future__ import annotations
 
+from .augment import (
+    IvarNoise,
+    RandomCrop,
+    RandomCutout,
+    RandomDihedral,
+    RandomFlip,
+    RandomRot90,
+    Rebin,
+)
 from .background import MeshBackgroundSubtract
 from .base import AsModule, Compose, FITSTransform, as_module
 from .clip import AsymmetricSigmaClip, SigmaClip
@@ -85,6 +94,14 @@ __all__ = [
     "GlobalScalarNorm",
     "InterquantileScale",
     "InterquantileNormalize",
+    # Augmentation
+    "RandomFlip",
+    "RandomRot90",
+    "RandomDihedral",
+    "RandomCrop",
+    "RandomCutout",
+    "Rebin",
+    "IvarNoise",
     # Outlier rejection
     "SigmaClip",
     "AsymmetricSigmaClip",

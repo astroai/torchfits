@@ -144,7 +144,10 @@ without loading them, and compress images with fpack's controls.
   native read: about 12 µs for a 10×10 image, was about 27 µs, where
   `fitsio.read` takes about 22 µs. Dataset items read flux and companion HDUs
   in one call (a FLUX/IVAR/MASK spectrum item is about 5× faster), and a
-  `FitsTableDataset` batch is gathered per column (about 25× faster).
+  `FitsTableDataset` batch is gathered per column (about 25× faster). An
+  image dataset's `DataLoader` batch is fetched without per-item dispatch
+  (`__getitems__`): a warm epoch over 64 × 64 stamps spends about 3 µs per
+  item in the dataset and collation on top of the read, was about 6 µs.
 - **"GPU never idle" benchmark.** `examples/bench_training_loop.py` times a
   training step fed by `make_loader(device=...)` against a perfect in-memory
   loader on four reference workloads (cutouts/ResNet-18, MEF tiles/U-Net,
@@ -200,6 +203,36 @@ without loading them, and compress images with fpack's controls.
   x = pipeline(batch.to("cuda", non_blocking=True))  # (B, C, H, W)
   ```
 
+- **Astronomy-aware augmentation.** `RandomFlip`, `RandomRot90`,
+  `RandomDihedral`, `RandomCrop`, `RandomCutout`, flux-conserving `Rebin`
+  and `IvarNoise` (noise drawn from the payload's own inverse variance) run on
+  a whole `(B, C, H, W)` batch with one draw per sample and no host
+  synchronisation, are seedable (`generator=`), and move `ivar`, `mask` and a
+  `dq` bitfield with the flux: `Rebin` sums the flux, adds the variances and
+  ORs the flags; `RandomCutout` marks what it blanks as masked.
+
+  ```python
+  from torchfits.transforms import Compose, IvarNoise, RandomCrop, RandomDihedral
+
+  augment = Compose([RandomCrop(64), RandomDihedral(), IvarNoise(0.5)])
+  batch = augment({"flux": flux, "ivar": ivar, "mask": mask})
+  ```
+
+- **Multi-band, multi-HDU samples.** `FitsMultiBandDataset` assembles
+  science, uncertainty (`ivar`, `variance` or `sigma`), validity mask and DQ
+  planes per band from one multi-extension file or several files per sample,
+  registers bands by `EXTNAME` and `EXTVER` (`Band("chip2", sci=("SCI", 2),
+  sigma=("ERR", 2), dq=("DQ", 2))`), checks every plane is pixel-aligned, and
+  names the file, HDU, band and plane in every error. The image datasets'
+  shape errors now name the file too.
+
+- **Per-survey ML recipes.** `examples/example_ml_survey_recipes.py` and the
+  "Survey recipes" section of the ML guide show the dataset spec and a batched
+  augmentation pipeline for HST, JWST, Euclid, Rubin, Legacy Survey, SDSS and
+  DESI products, run on synthetic files with each archive's HDU layout, with
+  the measured loader throughput. `FitsSpectrumDataset(row=...)` now accepts a
+  1-D wavelength HDU shared by every row (DESI `B_WAVELENGTH`).
+
 - **Remote sources, staging and a managed cache.** Datasets and the new
   `torchfits.stage()` read from `s3://`, `gs://` and `az://` object stores
   (S3-compatible endpoints such as MinIO, Ceph and CANFAR/Arbutus included;
@@ -233,6 +266,13 @@ without loading them, and compress images with fpack's controls.
       manifest="staged.json",
   )
   ```
+
+- **Cache observability.** `torchfits.cache.get_cache_stats()` now reports
+  cache misses, time to first byte, the partial-read (byte-range) counters and
+  a per-source table (`remote_sources`: transfers, bytes, throughput and mean
+  time to first byte per `scheme://host`), and every transfer is logged at
+  `DEBUG` on the `torchfits.cache` logger, so a slow epoch shows whether it
+  waits on the network and on which source.
 
 - **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
   byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on the

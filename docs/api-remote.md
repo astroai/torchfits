@@ -285,12 +285,48 @@ local tier).
 
 ## Observability
 
-`torchfits.cache.get_cache_stats()` adds this process's remote-cache
-counters to the I/O statistics: `remote_hits`, `remote_fetches`,
-`remote_bytes_fetched`, `remote_fetch_seconds`, `remote_retries`,
-`remote_errors`, `remote_evictions`, and for decoded entries `decoded_hits`
-and `decoded_derivations`. Retries and evictions are also logged
-at `WARNING`/`INFO` on the `torchfits.cache` logger.
+When an epoch is slow, `torchfits.cache.get_cache_stats()` says whether it is
+waiting on the network and on which source. Next to the I/O engine's
+counters it returns this process's remote-cache counters (cleared by
+`clear_cache()`):
+
+| Key | Meaning |
+|---|---|
+| `remote_hits` | Lookups served from a complete cache entry |
+| `remote_misses` | Lookups that had to start a transfer |
+| `remote_fetches`, `remote_bytes_fetched`, `remote_fetch_seconds` | Completed whole-object transfers, their bytes and wall time (retries included) |
+| `remote_ttfb_seconds` | Summed time to first byte of those transfers (divide by `remote_fetches` for the mean) |
+| `remote_retries`, `remote_errors`, `remote_evictions` | Retried transient failures, failed transfers, entries evicted for the budget |
+| `decoded_hits`, `decoded_derivations` | [Decoded cache entries](#decoded-cache-layouts) served and derived |
+| `range_requests`, `range_bytes_fetched`, `range_lookups`, `range_hits`, `range_retries` | [Partial remote reads](api-core-io.md#remote-files): ranged requests, their bytes, byte-range lookups, lookups already cached, retries |
+| `remote_sources` | Per source (`scheme://host`; `"file"` for filesystem sources): `transfers`, `bytes`, `seconds`, `bytes_per_second` and `mean_ttfb_seconds` (`None` for ranged reads), over whole-object and ranged transfers |
+
+```python
+import torchfits
+
+stats = torchfits.cache.get_cache_stats()
+hit_rate = stats["remote_hits"] / max(1, stats["remote_hits"] + stats["remote_misses"])
+for source, row in stats["remote_sources"].items():
+    print(source, row["bytes_per_second"] / 1e6, "MB/s", row["mean_ttfb_seconds"])
+```
+
+The counters are per process (each DataLoader worker keeps its own) and cost
+nothing measurable on a warm epoch: a hit bumps one counter, the
+per-source table is written once per transfer. Source keys carry no path,
+credential or signature.
+
+Every completed transfer is also logged at `DEBUG` on the `torchfits.cache`
+logger, with the redacted URI, bytes, seconds, throughput and time to first
+byte; retries and evictions log at `WARNING`/`INFO` there too:
+
+```python
+import logging
+
+logging.basicConfig()
+logging.getLogger("torchfits.cache").setLevel(logging.DEBUG)
+# DEBUG:torchfits.cache:fetched https://data.example/x.fits: 8640 bytes in
+#   0.120 s (0.1 MB/s, first byte 95.3 ms)
+```
 
 ## Integrity and failures
 

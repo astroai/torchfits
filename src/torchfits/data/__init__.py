@@ -42,11 +42,13 @@ from .datasets import (
     FitsTensorIterableDataset,
     _check_return_label,
     _EpochSeed,
+    _label_tensor,
     _EpochStream,
     _resolve_rank_and_world_size,
     discover_bands,
 )
 from .collate import ShapeBucketBatchSampler, fits_collate_fn
+from .multiband import Band, Ext, FitsMultiBandDataset
 from .prefetch import DevicePrefetcher
 from .remote import resolve_local_path
 
@@ -222,7 +224,7 @@ class FitsTableDataset(Dataset[Any]):
         if not self._return_label:
             return row
         label_val = 0 if self._labels is None else self._labels[idx]
-        label = torch.tensor(label_val, dtype=torch.long)
+        label = _label_tensor(label_val)
         return row, label
 
     def __getitems__(self, indices: Sequence[int]) -> Sequence[Any]:
@@ -1366,6 +1368,9 @@ __all__ = [
     "FitsTableIterableDataset",
     "FitsCutoutDataset",
     "FitsStagedCutoutIterableDataset",
+    "FitsMultiBandDataset",
+    "Band",
+    "Ext",
     "fits_collate_fn",
     "make_loader",
     "DevicePrefetcher",

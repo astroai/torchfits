@@ -47,6 +47,7 @@ import secrets
 import socket
 import threading
 import time
+import urllib.parse
 import zipfile
 import zlib
 from contextlib import contextmanager
@@ -301,15 +302,21 @@ def tier_of(path: Path) -> Tier | None:
 
 _stats: dict[str, float] = {
     "remote_hits": 0,
+    "remote_misses": 0,
     "remote_fetches": 0,
     "remote_bytes_fetched": 0,
     "remote_fetch_seconds": 0.0,
+    "remote_ttfb_seconds": 0.0,
     "remote_retries": 0,
     "remote_errors": 0,
     "remote_evictions": 0,
     "decoded_hits": 0,
     "decoded_derivations": 0,
 }
+# Per source (scheme://host): [transfers, bytes, seconds, ttfb sum, ttfb n].
+# Written once per transfer (never on a cache hit), so the lock is never on a
+# warm read's path.
+_sources: dict[str, list[float]] = {}
 _stats_lock = threading.Lock()
 
 
@@ -318,15 +325,79 @@ def count(name: str, amount: float = 1) -> None:
         _stats[name] = _stats.get(name, 0) + amount
 
 
-def stats() -> dict[str, float]:
+def source_label(key: str) -> str:
+    """``scheme://host[:port]`` of a cache key (never a path or credential);
+    ``"file"`` for filesystem sources."""
+    try:
+        parts = urllib.parse.urlsplit(key)
+        if parts.scheme in ("", "file"):
+            return "file"
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return "unknown"
+    return f"{parts.scheme}://{host}{port}"
+
+
+def record_transfer(
+    key: str,
+    display: str,
+    nbytes: int,
+    seconds: float,
+    *,
+    ttfb: float | None = None,
+    what: str = "fetched",
+) -> None:
+    """Account one completed transfer (a whole object or a byte range) under
+    the :func:`source_label` of its cache *key*, and log it at ``DEBUG``
+    (*display* is the redacted URI)."""
+    label = source_label(key)
     with _stats_lock:
-        return dict(_stats)
+        row = _sources.get(label)
+        if row is None:
+            row = _sources[label] = [0, 0, 0.0, 0.0, 0]
+        row[0] += 1
+        row[1] += nbytes
+        row[2] += seconds
+        if ttfb is not None:
+            row[3] += ttfb
+            row[4] += 1
+    if _log.isEnabledFor(logging.DEBUG):
+        rate = nbytes / seconds / 1e6 if seconds > 0 else float("inf")
+        first = "" if ttfb is None else f", first byte {ttfb * 1e3:.1f} ms"
+        _log.debug(
+            "%s %s: %d bytes in %.3f s (%.1f MB/s%s)",
+            what,
+            display,
+            nbytes,
+            seconds,
+            rate,
+            first,
+        )
+
+
+def stats() -> dict[str, Any]:
+    with _stats_lock:
+        out: dict[str, Any] = dict(_stats)
+        rows = {label: list(row) for label, row in _sources.items()}
+    out["remote_sources"] = {
+        label: {
+            "transfers": int(n),
+            "bytes": int(nbytes),
+            "seconds": seconds,
+            "bytes_per_second": nbytes / seconds if seconds > 0 else 0.0,
+            "mean_ttfb_seconds": ttfb / n_ttfb if n_ttfb else None,
+        }
+        for label, (n, nbytes, seconds, ttfb, n_ttfb) in sorted(rows.items())
+    }
+    return out
 
 
 def reset_stats() -> None:
     with _stats_lock:
         for name in _stats:
             _stats[name] = 0
+        _sources.clear()
 
 
 # --------------------------------------------------------------------------
@@ -477,9 +548,10 @@ def _reset_thread_locks_in_child() -> None:
     # state the parent's threads held them, e.g. mid-prefetch: a held one
     # would block the child forever. The child has no such threads; start
     # with fresh locks (the cross-process flock still serialises writers).
-    global _thread_locks_guard
+    global _thread_locks_guard, _stats_lock
     _thread_locks_guard = threading.Lock()
     _thread_locks.clear()
+    _stats_lock = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -1063,6 +1135,20 @@ def _cleanup_partial(tmp: Path) -> None:
     Path(str(tmp) + ".meta").unlink(missing_ok=True)
 
 
+# fetch_with_retries() installs a per-thread hook here that every
+# fetch_once() of its attempts reports bytes to (time to first byte),
+# whichever transport function the attempt went through.
+_first_byte_probe = threading.local()
+
+
+def _both(first: Progress, second: Progress) -> Progress:
+    def report(n: int) -> None:
+        first(n)
+        second(n)
+
+    return report
+
+
 def fetch_once(
     source: Source,
     dest: Path,
@@ -1078,6 +1164,9 @@ def fetch_once(
     *dest*. With *prefetched* (a body :meth:`Source.fetch_small` already
     holds in memory) the partial is written from it instead of downloaded.
     """
+    hook = getattr(_first_byte_probe, "hook", None)
+    if hook is not None:
+        progress = hook if progress is None else _both(hook, progress)
     lockless = _lockless(dest)
     if lockless:
         # Elsewhere the caller's entry lock already made the directory.
@@ -1208,6 +1297,8 @@ class SmallFetch:
     fetched: bool
     held: HeldLock | None = None
     body: FetchResult | None = None
+    started: float | None = None  # perf_counter() before the body was asked for
+    ttfb: float | None = None  # seconds until the body arrived
 
 
 def fetch_small_locked(
@@ -1243,13 +1334,17 @@ def fetch_small_locked(
             # cluster, see fill()): the regular transfer does that.
             return SmallFetch(fallback(), True)
         require_online(source.display)
+        started = time.perf_counter()
         try:
             body = source.fetch_small(limit)
         except Exception:
             body = None  # the regular transfer retries and reports it
             source.release()
         if body is not None:
-            out = SmallFetch(None, True, held, body)
+            # The whole small body: its arrival bounds the first byte's.
+            out = SmallFetch(
+                None, True, held, body, started, time.perf_counter() - started
+            )
             held = None
             return out
         return SmallFetch(fallback(), True)
@@ -1277,6 +1372,8 @@ def promote_small(
             dest,
             make_dir=make_dir,
             retries=0,
+            started=pending.started,
+            ttfb=pending.ttfb,
             attempt_fn=lambda target: fetch_once(
                 source,
                 target,
@@ -1299,6 +1396,8 @@ def fetch_with_retries(
     progress: Progress | None = None,
     retries: int | None = None,
     attempt_fn: Callable[[Path], Path] | None = None,
+    started: float | None = None,
+    ttfb: float | None = None,
 ) -> Path:
     """:func:`fetch_once` with backoff + jitter on transient failures.
 
@@ -1310,10 +1409,55 @@ def fetch_with_retries(
     """
     require_online(source.display)
     budget = _base.fetch_retries() if retries is None else retries
+    count("remote_misses")
+    if started is None:
+        started = time.perf_counter()
+    # Time to first byte: the first progress report of the attempt's
+    # fetch_once (however the attempt reaches it); a small body fetched ahead
+    # of the lock brings its own measurement.
+    first_byte: list[float] = []
+
+    def on_bytes(n: int) -> None:
+        if n and not first_byte:
+            first_byte.append(time.perf_counter())
+
+    previous_hook = getattr(_first_byte_probe, "hook", None)
+    _first_byte_probe.hook = on_bytes
+    try:
+        return _fetch_attempts(
+            source,
+            dest,
+            check=check,
+            make_dir=make_dir,
+            progress=progress,
+            attempt_fn=attempt_fn,
+            budget=budget,
+            started=started,
+            ttfb=ttfb,
+            first_byte=first_byte,
+        )
+    finally:
+        _first_byte_probe.hook = previous_hook
+
+
+def _fetch_attempts(
+    source: Source,
+    dest: Path,
+    *,
+    check: CancelCheck | None,
+    make_dir: MakeDir | None,
+    progress: Progress | None,
+    attempt_fn: Callable[[Path], Path] | None,
+    budget: int,
+    started: float,
+    ttfb: float | None,
+    first_byte: list[float],
+) -> Path:
     attempt = 0
     evicted = False
-    started = time.perf_counter()
     while True:
+        attempt_started = time.perf_counter()
+        first_byte.clear()
         try:
             if attempt_fn is not None:
                 result = attempt_fn(dest)
@@ -1321,12 +1465,22 @@ def fetch_with_retries(
                 result = fetch_once(
                     source, dest, check=check, make_dir=make_dir, progress=progress
                 )
-            count("remote_fetches")
-            count("remote_fetch_seconds", time.perf_counter() - started)
+            seconds = time.perf_counter() - started
+            if ttfb is None and first_byte:
+                ttfb = first_byte[0] - attempt_started
             try:
-                count("remote_bytes_fetched", result.stat().st_size)
+                nbytes = result.stat().st_size
             except OSError:
-                pass
+                nbytes = 0
+            with _stats_lock:
+                _stats["remote_fetches"] += 1
+                _stats["remote_fetch_seconds"] += seconds
+                _stats["remote_bytes_fetched"] += nbytes
+                if ttfb is not None:
+                    _stats["remote_ttfb_seconds"] += ttfb
+            record_transfer(
+                source.cache_key, source.display, nbytes, seconds, ttfb=ttfb
+            )
             enforce_budget(result)
             return result
         except Exception as exc:
