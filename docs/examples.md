@@ -219,6 +219,7 @@ The fitsio and CCfits cookbooks live in [torchfits-harness](https://github.com/a
 | [`example_time_series.py`](published-examples/example_time_series.py) | Light curve filtering with symmetric and asymmetric sigma clipping |
 | [`example_custom_transform.py`](published-examples/example_custom_transform.py) | Implementing custom `FITSTransform` subclasses |
 | [`example_make_loader_vs_dataloader.py`](published-examples/example_make_loader_vs_dataloader.py) | Benchmark comparing `make_loader` cache warmup vs `DataLoader` |
+| [`bench_training_loop.py`](published-examples/bench_training_loop.py) | Training step fed by `make_loader(device=...)` vs a perfect in-memory loader: cutouts/ResNet-18, MEF tiles/U-Net, spectra/1-D CNN, catalog `where=`/MLP ([ML guide](examples-ml.md#gpu-never-idle)) |
 | [`example_image_dataset.py`](published-examples/example_image_dataset.py) | Minimal `FitsImageDataset` + `make_loader` ([ML guide](examples-ml.md)) |
 | [`example_data_catalogs.py`](published-examples/example_data_catalogs.py) | Table + cutout datasets ([ML guide](examples-ml.md)) |
 

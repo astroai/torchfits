@@ -325,19 +325,52 @@ loader = make_loader(
     batch_size=64,
     shuffle=True,
     num_workers=4,
-    pin_memory=True,  # Accelerate host-to-GPU memory copies
-    persistent_workers=True,  # Prevent re-spawning workers between epochs
+    persistent_workers=True,  # keep workers (and their warm read plans) across epochs
+    seed=0,  # reproducible shuffle and worker seeds
+    device="cuda",  # pinned host batches, copied one step ahead on a side stream
 )
 ```
 
 | Feature | Standard `torch.utils.data.DataLoader` | `torchfits.data.make_loader` |
 |---|---|---|
-| **Multi-worker FITS Collation** | Requires custom `collate_fn` | Built-in `fits_collate_fn` handles tensors & dicts |
+| **Multi-worker FITS Collation** | Requires custom `collate_fn` | Built-in `fits_collate_fn` handles tensors, payload dicts and `Payload` |
+| **Variable-shape spectra / cutouts** | Custom padding `collate_fn` | `pad=True` (validity mask) or `bucket_by=` |
 | **Collation and shuffle defaults** | Manual implementation | Supplied by `make_loader` |
 | **Remote HTTP URL Handling** | Dataset-specific | Dataset-specific caching and range reads |
-| **Memory Pinning** | `pin_memory=False` by default | `pin_memory=False` by default |
+| **Memory Pinning** | `pin_memory=False` by default | Pinned automatically with `device="cuda"` |
+| **Host-to-device overlap** | Manual CUDA stream code | `device=` (copy stream + events), `device_transform=` on the copy |
 
 ---
+
+## Is the GPU Waiting for Data? {#gpu-never-idle}
+
+[`bench_training_loop.py`](published-examples/bench_training_loop.py) times a
+training step fed by a *perfect* loader (the same batches pre-placed in device
+memory) against the same step fed by `make_loader(..., device=...)` from a warm
+local cache, for four reference workloads: ResNet-18 on 3-band cutouts, a U-Net
+on tiles cut from multi-extension CCD frames, a 1-D CNN on spectra with
+inverse variance and masks, and an MLP on catalog rows selected with `where=`.
+A ratio of 1.00 means the loader never makes the model wait.
+
+```bash
+python examples/bench_training_loop.py                        # CPU-sized run
+python examples/bench_training_loop.py --device cuda --num-workers 8 --json gpu.json
+python examples/bench_training_loop.py --workload spectra --profile
+```
+
+`--profile` adds a single-process breakdown of one loader batch (file reads,
+collation, host-to-device copy, device transform), which tells you how many
+workers a workload needs: one worker delivers a batch every
+`read + collate` milliseconds, so the step time divided by that is the
+minimum `num_workers`. On a CPU the model and the workers share the same
+cores, so the ratio there mostly measures that contention; the GPU runs are
+the ones that matter.
+
+Two habits keep the ratio at 1: apply normalisation as a batched
+`device_transform=` on the GPU rather than a per-sample `transform=`, and give
+an in-memory catalog (`FitsTableDataset`) `num_workers=0`, since its batches
+are gathered per column in about 0.1 ms and a worker process only adds a
+transfer.
 
 ## Related Example Scripts
 
@@ -351,3 +384,4 @@ loader = make_loader(
 | [`example_data_catalogs.py`](published-examples/example_data_catalogs.py) | Tabular catalog and cutout dataset integration |
 | [`example_custom_transform.py`](published-examples/example_custom_transform.py) | Custom `FITSTransform` data augmentations |
 | [`example_make_loader_vs_dataloader.py`](published-examples/example_make_loader_vs_dataloader.py) | Performance benchmark comparing `make_loader` vs `DataLoader` |
+| [`bench_training_loop.py`](published-examples/bench_training_loop.py) | "GPU never idle": training step with `make_loader(device=...)` vs a perfect in-memory loader on four reference workloads |
