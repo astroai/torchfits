@@ -197,11 +197,11 @@ def read(
         and not bf16
         and not raw_scale
         and scale_on_device is True
-        and use_cache is None
+        and (use_cache is None or use_cache is False)
         and columns is None
         and start_row == 1
         and num_rows == -1
-        and cache_capacity == 10
+        and type(cache_capacity) is int
         and fast_header is True
         and (
             (type(hdu) is int and hdu >= 0)
@@ -216,7 +216,15 @@ def read(
             )
         )
     ):
-        plan_key = (path, hdu if type(hdu) is not list else tuple(hdu), mmap, mode)
+        # use_cache=False (or cache_capacity <= 0) reads through the
+        # uncached native entry point; it is part of the plan's identity.
+        nocache = use_cache is False or cache_capacity <= 0
+        plan_key = (
+            path,
+            hdu if type(hdu) is not list else tuple(hdu),
+            mmap,
+            mode if not nocache else mode + ":nocache",
+        )
         native: Any = cpp
         if type(native) is _LazyNativeModule:
             native = sys.modules.get("torchfits._C") or _import_native_module()
@@ -238,6 +246,8 @@ def read(
                         if len(data) != len(index):
                             raise RuntimeError("short multi-HDU read")
                         data = list(data)
+                    elif nocache:
+                        data = native.read_full_nocache(path, index, plan[2])
                     else:
                         data = native.read_full(path, index, plan[2])
                     _count_plain_read()
@@ -332,7 +342,12 @@ def _record_small_read_plan(
         try:
             native = sys.modules.get("torchfits._C") or _import_native_module()
             index = int(native.resolve_hdu_name_cached(path, hdu))
-            plan = (generation, index, bool(_resolve_image_mmap(path, index, mmap, 10)))
+            capacity = 0 if _mode.endswith(":nocache") else 10
+            plan = (
+                generation,
+                index,
+                bool(_resolve_image_mmap(path, index, mmap, capacity)),
+            )
         except (*_READ_EXC_TYPES, TypeError):
             return
     if len(_small_read_plans) >= _SMALL_READ_PLANS_MAX:

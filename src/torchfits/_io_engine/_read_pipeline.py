@@ -664,8 +664,8 @@ def _read_cpu_fast_path(
             data = cpp_module.read_full_nocache(path, hdu, effective_mmap)
         else:
             data = cpp_module.read_full(path, hdu, effective_mmap)
-            if plan_sink is not None:
-                plan_sink["mmap"] = bool(effective_mmap)
+        if plan_sink is not None:
+            plan_sink["mmap"] = bool(effective_mmap)
 
         if fp16:
             data = data.to(torch.float16)

@@ -251,3 +251,24 @@ def test_clear_file_cache_drops_plans(tmp_path):
 )
 def test_is_vos_path_contract(path, expected):
     assert is_vos_path(path) is expected
+
+
+def test_uncached_read_is_planned_through_the_uncached_entry(tmp_path, monkeypatch):
+    path = str(tmp_path / "i16.fits")
+    data = torch.arange(64 * 64, dtype=torch.int16).reshape(64, 64)
+    _write(path, data)
+    assert torch.equal(torchfits.read(path, use_cache=False), data)
+    plan = caches.small_read_plans[(path, 0, "auto", "auto:nocache")]
+    assert plan[1] == 0
+    _forbid_dispatch(monkeypatch)
+    calls = []
+    real = native.read_full_nocache
+    monkeypatch.setattr(
+        native, "read_full_nocache", lambda *a: calls.append(a) or real(*a)
+    )
+    assert torch.equal(torchfits.read(path, use_cache=False), data)
+    assert calls == [(path, 0, plan[2])]
+    # The cached and uncached plans are separate entries.
+    monkeypatch.undo()
+    torchfits.read(path)
+    assert (path, 0, "auto", "auto") in caches.small_read_plans
