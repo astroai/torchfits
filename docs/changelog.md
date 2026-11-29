@@ -49,6 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Describe parallel tile decode and encode
 - remote: Say that remote reads walk headers only up to the HDU read
 - remote: Document partial HTTP(S) reads and the range cache
+- transforms: Say what RandomCutout does with a size larger than the image
+- table: Document ZTABLE interop limits (PA in funpack, THEAP)
+- cli: Side-by-side recipes for fpack, imcopy, fitscopy, ftools, STILTS
+- compat: Document every default with its reason
+- ml: Per-survey recipes for HST, JWST, Euclid, Rubin, Legacy, SDSS, DESI
+- image: Unwritten image.writer pixels are stored 0, not zero
+- release: Note ZTABLE size checks and the ZSIMPLE card position
 ### Fixed
 - io: Keep the failing path's own error in read_batch(strict=True)
 - hdu: Slice numpy and tuple columns in TableHDU.iter_rows/head/filter
@@ -182,6 +189,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - remote: Keep scan prefetch from invalidating the open native reader
 - http: Keep signed-URL secrets out of guard and range-read errors
 - remote: Reopen the range-cache data file after its entry is reset
+- io: Write_subset refuses a truncated data unit before writing
+- table: Read fpack ZTABLE output whose heap sits at an uncounted THEAP
+- typing: Give public reads their real return types for strict users
+- table: Warn when a stream's first batch fixes a degenerate quantize scale
+- cli: Compress keeps checksums like fpack; refuse stray --table-rows
+- image: Refuse bool section starts in image.writer and write_subset
+- table: Read_table_info names a compressed table's missing ZFORMn
+- table: Read ZTABLE P descriptors unsigned
+- cli: Decompress drops fpack's default EXTNAME 'COMPRESSED_IMAGE'
+- table: Never unlink a decoded ZTABLE copy another read was just given
+- cli: Name compress/decompress --out-dir outputs like fpack/funpack
+- table: No file-size cap on ZTABLE reads of bzip2/compress files
+- cli: Write ZSIMPLE where funpack expects it
+- table: Automatic TNULL for uint64 columns in table.writer()
+- io: Refuse 2**63 in write_subset to 64-bit integer images
+- table: Bound ZTABLE decode allocations by the compressed bytes
 ### Performance
 - native: Release the GIL while deleting table rows
 - cli: Stream convert --columns/--where for non-FITS output
@@ -250,6 +273,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - remote: Walk remote headers only as far as the requested HDU
 - remote: Serve warm partial reads without requests or index reads
 - io: Decode and encode compressed image tiles in parallel
+- data: Cut image dataset per-item overhead on a warm epoch
+- table: Read only the needed tiles' VLA heap ranges of a ZTABLE
 ### Added
 - Compress integer images as quantized floats (fpack -i2f)
 - compress: Explicit float quantization and dither controls
@@ -289,6 +314,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - remote: One Source interface for HTTP, VOSpace, filesystems and object stores
 - remote: Walk remote FITS headers by Range requests
 - remote: Add an on-disk byte-range cache for partial HTTP reads
+- cache: Misses, time to first byte and per-source throughput in get_cache_stats
+- io: Add progress callbacks and --progress, cancel without partial output
+- hdu: Print headers as cards and show compression in HDU reprs
+- data: Multi-band, multi-HDU samples by EXTNAME/EXTVER
+- cli: Table -c/--columns selects preview columns
+- errors: Name the file, HDU, column or keyword in every user error
+- cli: Verify walks .gz/.bz2/remote files; add verify --strict
+- transforms: Astronomy-aware batched augmentation
+- cli: Setkey --checksum writes CHECKSUM/DATASUM
+- cli: Copy -e extracts HDUs; refuse [...] filters on copy
+- cli: Diff --ignore-keyword, --ignore-comment, --rtol/--atol
+- cli: Convert --row-slice and several input tables
 
 ## [1.3.3] — 2026-11-20
 
