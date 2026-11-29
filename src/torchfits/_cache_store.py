@@ -230,11 +230,24 @@ def tiers() -> list[Tier]:
     return [shared]
 
 
+_same_dir_memo: dict[tuple[str, str], bool] = {}
+
+
 def _same_dir(a: Path, b: Path) -> bool:
+    """*a* and *b* name one directory (memoized: every fetch asks which tier
+    its entry is in several times, and each answer costs two ``realpath``)."""
+    key = (str(a), str(b))
+    hit = _same_dir_memo.get(key)
+    if hit is not None:
+        return hit
     try:
-        return a.resolve() == b.resolve()
+        same = a.resolve() == b.resolve()
     except OSError:
         return a == b
+    if len(_same_dir_memo) > 4096:
+        _same_dir_memo.clear()
+    _same_dir_memo[key] = same
+    return same
 
 
 def tier_of(path: Path) -> Tier | None:

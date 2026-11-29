@@ -245,8 +245,8 @@ def stage(
             )
             if pin:
                 store.set_pinned(path, True)
-            else:
-                store.touch(path)
+            elif not fetched:
+                store.touch(path)  # a fresh entry's sidecar is already new
             meta = store.read_sidecar(path)
             record = {
                 "source": shown,

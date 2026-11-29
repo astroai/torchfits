@@ -25,9 +25,11 @@ import http.client
 import ipaddress
 import math
 import os
+import queue
 import re
 import socket
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -640,6 +642,273 @@ def http_open(
     request = http_request(url, headers=headers)
     opener = build_http_opener()
     return opener.open(request, timeout=http_timeout() if timeout is None else timeout)
+
+
+# --------------------------------------------------------------------------
+# HTTP/1.1 keep-alive connections, pinned to the SSRF guard's addresses.
+
+# Idle keep-alive connections kept per origin (one per concurrent transfer of
+# the default stage/prefetch pools).
+_POOL_IDLE_MAX = 32
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+_PROXY_ENV = tuple(
+    name
+    for base in ("http", "https", "all", "no")
+    for name in (f"{base}_proxy", f"{base.upper()}_PROXY")
+) + ("REQUEST_METHOD",)
+_proxy_memo: dict[tuple[Any, ...], bool] = {}
+
+
+def _uses_proxy(url: str) -> bool:
+    """True when urllib would route *url* through an HTTP proxy.
+
+    On Linux urllib reads proxies from the environment only; scanning every
+    variable costs more than a small transfer, so the answer is memoized per
+    origin and proxy-variable snapshot.
+    """
+    parts = urllib.parse.urlsplit(url)
+    key: tuple[Any, ...] | None = None
+    if sys.platform.startswith("linux"):
+        key = (
+            parts.scheme.lower(),
+            parts.hostname,
+            tuple(os.environ.get(name) for name in _PROXY_ENV),
+        )
+        hit = _proxy_memo.get(key)
+        if hit is not None:
+            return hit
+    proxies = urllib.request.getproxies()
+    if parts.scheme.lower() not in proxies:
+        uses = False
+    else:
+        uses = not urllib.request.proxy_bypass(parts.hostname or "")
+    if key is not None:
+        if len(_proxy_memo) > 1024:
+            _proxy_memo.clear()
+        _proxy_memo[key] = uses
+    return uses
+
+
+class _ConnectionPool:
+    """Idle HTTP/1.1 keep-alive connections for one origin.
+
+    Connections dial only the addresses the SSRF guard pinned for the origin.
+    The pool is per process: a forked worker starts with an empty one rather
+    than sharing its parent's sockets.
+    """
+
+    def __init__(self, scheme: str, host: str, port: int, addrs: tuple[str, ...]):
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.addrs = addrs
+        self._idle: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue()
+
+    def get(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        try:
+            idle = self._idle.get_nowait()
+            idle.timeout = timeout
+            if idle.sock is not None:
+                idle.sock.settimeout(timeout)
+            return idle, True
+        except queue.Empty:
+            pass
+        conn: http.client.HTTPConnection
+        if self.scheme == "https":
+            conn = _PinnedHTTPSConnection(
+                self.host,
+                self.addrs,
+                port=self.port,
+                timeout=timeout,
+                context=_default_ssl_context(),
+            )
+        else:
+            conn = _PinnedHTTPConnection(
+                self.host, self.addrs, port=self.port, timeout=timeout
+            )
+        return conn, False
+
+    def put(self, conn: http.client.HTTPConnection) -> None:
+        if self._idle.qsize() >= _POOL_IDLE_MAX:
+            conn.close()
+            return
+        self._idle.put(conn)
+
+    def close(self) -> None:
+        while True:
+            try:
+                self._idle.get_nowait().close()
+            except queue.Empty:
+                return
+
+
+_pools_lock = threading.Lock()
+_pools: dict[tuple[Any, ...], _ConnectionPool] = {}
+
+
+def _pool_for(url: str) -> _ConnectionPool:
+    scheme, host, port = _origin(url)
+    # The private-host opt-in is part of the key: turning it off must not
+    # leave a pool of connections the guard would now refuse.
+    allow = os.environ.get("TORCHFITS_ALLOW_PRIVATE_HOSTS", "").strip().lower()
+    key = (os.getpid(), scheme, host, port, allow)
+    with _pools_lock:
+        pool = _pools.get(key)
+        if pool is None:
+            # Resolve (and SSRF-validate) once per origin and process.
+            pool = _ConnectionPool(scheme, host, port, _resolve_public_addrs(url))
+            _pools[key] = pool
+        return pool
+
+
+def close_connection_pools() -> None:
+    """Close every idle keep-alive connection (tests, fork hygiene)."""
+    with _pools_lock:
+        pools = list(_pools.values())
+        _pools.clear()
+    for pool in pools:
+        pool.close()
+
+
+_TCP_QUICKACK = getattr(socket, "TCP_QUICKACK", None)
+
+
+def _quickack(conn: http.client.HTTPConnection) -> None:
+    """Ask Linux to ACK the response at once on a reused connection.
+
+    A keep-alive connection leaves TCP's quick-ACK start-up mode, and a
+    server that writes the status line and the body separately (Nagle on
+    its side) then waits for the client's delayed ACK -- 40 ms per request,
+    more than a WAN round trip. The flag is not sticky, so it is set before
+    every response.
+    """
+    sock = conn.sock
+    if _TCP_QUICKACK is None or sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, _TCP_QUICKACK, 1)
+    except OSError:
+        pass
+
+
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+
+
+class _PooledResponse:
+    """A response on a pooled connection, shaped like urllib's.
+
+    Closing it returns the connection to its pool when the body was read to
+    its framed end; anything else (an exception, an unread body, a
+    connection-close response) drops the connection.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        conn: http.client.HTTPConnection,
+        response: http.client.HTTPResponse,
+        pool: _ConnectionPool,
+    ) -> None:
+        self.url = url
+        self.status = response.status
+        self.reason = response.reason
+        self.headers = response.headers
+        self._conn: http.client.HTTPConnection | None = conn
+        self._response = response
+        self._pool = pool
+
+    def getcode(self) -> int:
+        return self.status
+
+    def geturl(self) -> str:
+        return self.url
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._response.read(amt)
+
+    def close(self, *, reuse: bool = True) -> None:
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        response = self._response
+        if reuse and response.isclosed() and not response.will_close:
+            self._pool.put(conn)
+            return
+        response.close()
+        conn.close()
+
+    def __enter__(self) -> "_PooledResponse":
+        return self
+
+    def __exit__(self, exc_type: Any, *_exc: Any) -> None:
+        self.close(reuse=exc_type is None)
+
+
+def http_open_keepalive(
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> Any:
+    """:func:`http_open` for a GET, over a pinned keep-alive connection.
+
+    Many small files from one server cost one round trip each instead of a
+    new TCP (and TLS) connection each. The same guard applies: the origin is
+    resolved and validated once per process and every connection dials only
+    those addresses. A redirect, a proxy, URL credentials or a non-ASCII URL
+    take the urllib path (:func:`http_open`), which re-validates every hop.
+    Error statuses raise :class:`urllib.error.HTTPError` like urllib does.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if (
+        parts.scheme.lower() not in ("http", "https")
+        or "@" in parts.netloc
+        or not url.isascii()
+        or _uses_proxy(url)
+    ):
+        return http_open(url, headers=headers, timeout=timeout)
+    _refuse_when_offline(url)
+    wait = http_timeout() if timeout is None else timeout
+    pool = _pool_for(url)
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    merged = dict(auth_headers())
+    if headers:
+        merged.update(headers)
+    merged.setdefault("User-Agent", "torchfits")
+    for attempt in (0, 1):
+        conn, reused = pool.get(wait)
+        try:
+            conn.request("GET", target, headers=merged)
+            _quickack(conn)
+            response = conn.getresponse()
+        except (http.client.HTTPException, OSError):
+            conn.close()
+            if reused and attempt == 0:
+                # A keep-alive connection the server closed while idle.
+                continue
+            raise
+        break
+    status = response.status
+    if status in _REDIRECTS:
+        response.close()
+        conn.close()
+        return http_open(url, headers=headers, timeout=timeout)
+    if status >= 400:
+        error_headers = response.headers
+        response.close()
+        conn.close()
+        raise urllib.error.HTTPError(url, status, response.reason, error_headers, None)
+    return _PooledResponse(url, conn, response, pool)
 
 
 def http_read_range(

@@ -233,3 +233,32 @@ def test_stage_a_directory_stages_every_file_under_it(tmp_path, caches):
     assert isinstance(staged, list) and len(staged) == 3
     for src in sources:
         assert Path(staged.mapping[str(src)]).read_bytes() == src.read_bytes()
+
+
+def test_stage_reuses_keep_alive_connections_for_many_small_files(
+    tmp_path, caches, monkeypatch
+):
+    """Small files from one server share pooled HTTP/1.1 connections (one
+    round trip each, no TCP/TLS handshake per file) and land intact."""
+    import _range_http_server as range_server
+    from torchfits import http_util
+
+    www = tmp_path / "www"
+    sources = _write_images(www, 12)
+    proc, port, log = range_server.start(www, tmp_path)
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    http_util.close_connection_pools()
+    try:
+        urls = [f"http://127.0.0.1:{port}/{p.name}" for p in sources]
+        result = torchfits.stage(urls, to=tmp_path / "out", workers=1)
+        hits = range_server.read_log(log)
+    finally:
+        http_util.close_connection_pools()
+        proc.kill()
+        proc.wait()
+    for url, src in zip(urls, sources):
+        assert Path(result.mapping[url]).read_bytes() == src.read_bytes()
+    assert len(hits) == len(urls)
+    assert len({h[3] for h in hits}) == 1  # one client port: one connection
+    # Small bodies leave no resume bookkeeping behind.
+    assert not list((tmp_path / "out").glob("*.meta"))

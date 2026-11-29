@@ -21,11 +21,11 @@ from torchfits.http_util import (
     HttpBlockedError,
     _parse_http_content_range,
     build_http_opener,
-    http_open,
     http_read_range,
     http_request,
     http_timeout,
 )
+from torchfits.http_util import http_open_keepalive as http_open
 
 from .base import (
     CancelCheck,
@@ -39,6 +39,10 @@ from .base import (
 )
 
 _CHUNK = 1024 * 1024
+#: Bodies at least this long (or of unknown length) record their resume
+#: validators in ``<tmp>.meta`` before the first byte, so even a killed
+#: process can resume; a shorter one records them only when it fails.
+RESUME_MIN_BYTES = 1024 * 1024
 
 
 def _read_resume_validators(meta_path: Path) -> dict[str, str]:
@@ -168,40 +172,61 @@ class HttpSource(Source):
         wrote = 0
         etag = response.headers.get("ETag")
         last_modified = response.headers.get("Last-Modified")
+        validators = json.dumps({"etag": etag, "last_modified": last_modified})
+        resumable = append
         if not append:
             # Capture validators so a later interrupted attempt can resume
-            # safely (If-Range makes the server reject stale partials).
-            if etag or last_modified:
-                meta_path.write_text(
-                    json.dumps({"etag": etag, "last_modified": last_modified})
-                )
+            # safely (If-Range makes the server reject stale partials). A
+            # small body records them only if it fails (below): writing and
+            # removing a file per small object is a large share of its cost,
+            # and a killed process merely refetches it.
+            if (etag or last_modified) and (
+                expected is None or expected >= RESUME_MIN_BYTES
+            ):
+                meta_path.write_text(validators)
+                resumable = True
             else:
                 meta_path.unlink(missing_ok=True)
         else:
             stored = _read_resume_validators(meta_path)
             etag = etag or stored.get("etag")
             last_modified = last_modified or stored.get("last_modified")
-        with open(tmp, mode) as handle:
-            while True:
-                if check is not None:
-                    check()
-                chunk = response.read(_CHUNK)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                wrote += len(chunk)
-                if progress is not None:
-                    progress(len(chunk))
-            handle.flush()
-            if durable():
-                os.fsync(handle.fileno())
+
+        def keep_for_resume() -> bool:
+            if not resumable and (etag or last_modified) and wrote > 0:
+                try:
+                    meta_path.write_text(validators)
+                except OSError:
+                    return False
+                return True
+            return resumable
+
+        try:
+            with open(tmp, mode) as handle:
+                while True:
+                    if check is not None:
+                        check()
+                    chunk = response.read(_CHUNK)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    wrote += len(chunk)
+                    if progress is not None:
+                        progress(len(chunk))
+                handle.flush()
+                if durable():
+                    os.fsync(handle.fileno())
+        except BaseException:
+            resumable = keep_for_resume()
+            raise
         transfer_encoding = (response.headers.get("Transfer-Encoding") or "").lower()
         # Connection-close framing (no usable Content-Length, not chunked): a
         # clean EOF is indistinguishable from a connection dropped mid-body,
         # so the cache layer checks completeness from the payload itself.
         framed = expected is not None or "chunked" in transfer_encoding
         if expected is not None and wrote != expected:
-            if not (etag or last_modified):
+            resumable = keep_for_resume()
+            if not resumable:
                 # Nothing to resume against: never keep the fragment.
                 tmp.unlink(missing_ok=True)
             # A body cut short of its Content-Length is a dropped connection:
