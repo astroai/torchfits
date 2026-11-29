@@ -144,9 +144,10 @@ def test_stage_cleanup_removes_only_what_it_fetched(tmp_path, caches):
     assert not Path(staged.mapping[str(sources[1])]).exists()
 
 
-def test_stage_decode_is_reserved():
-    with pytest.raises(NotImplementedError, match="decode"):
-        torchfits.stage("x.fits", decode=True)
+@pytest.mark.parametrize("decode", [True, "zarr", "raw-ish"])
+def test_stage_decode_rejects_unknown_layouts(decode):
+    with pytest.raises(ValueError, match="decode|layout"):
+        torchfits.stage("x.fits", decode=decode)
 
 
 def test_ranks_start_at_different_offsets(monkeypatch):

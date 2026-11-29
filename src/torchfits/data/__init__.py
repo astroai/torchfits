@@ -1142,17 +1142,33 @@ def _stage_working_set(dataset: Any, where: bool | str | os.PathLike[str]) -> No
         copy_local = True
     else:
         return
+    layout = getattr(dataset, "cache_layout", None)
     wanted = [
         f
         for f in files
         if isinstance(f, str)
         and (is_remote_url(f) or (copy_local and os.path.isfile(f)))
     ]
-    if not wanted:
+    if wanted:
+        staged = stage_files(wanted, to=to, pin=True, decode=layout or False)
+        local = staged.mapping
+        dataset.files = [local.get(f, f) if isinstance(f, str) else f for f in files]
+    if layout is None:
         return
-    staged = stage_files(wanted, to=to, pin=True)
-    local = staged.mapping
-    dataset.files = [local.get(f, f) if isinstance(f, str) else f for f in files]
+    # Files read in place still get their decoded entry before the first
+    # epoch, so no epoch pays for the decode.
+    from torchfits import _decoded
+
+    staged_set = set(wanted)
+    cache_dir = getattr(dataset, "cache_dir", None)
+    for f in files:
+        if isinstance(f, str) and f not in staged_set and os.path.isfile(f):
+            _decoded.ensure_derived(
+                _decoded.origin_of(f, cache_dir=cache_dir),
+                layout,
+                cache_dir=cache_dir,
+                pin=True,
+            )
 
 
 def make_loader(
@@ -1225,7 +1241,9 @@ def make_loader(
         dataset at the local copies. ``True`` stages remote URLs into the
         cache (the dataset's ``cache_dir`` when set) and, when a node-local
         tier is detected, copies filesystem paths there too; a directory
-        stages every file into it. Off by default.
+        stages every file into it. Off by default. For a dataset built with
+        ``cache_layout=``, each file's decoded cache entry is derived here
+        too (pinned), so no epoch decodes.
     **loader_kwargs :
         Passed through to :class:`torch.utils.data.DataLoader`.
 
@@ -1293,6 +1311,11 @@ def make_loader(
     # prefetch_factor is only valid with num_workers > 0
     if num_workers == 0:
         prefetch_factor = None  # type: ignore[assignment]
+        if pin_memory and collate_fn is default_collate and collate_fn is not None:
+            # Batches are built in this process: stack them straight into
+            # pinned memory (one host copy; the DataLoader's pinning and the
+            # DevicePrefetcher then leave them as they are).
+            collate_fn = functools.partial(collate_fn, pin_memory=True)
 
     loader_args: dict[str, Any] = dict(
         batch_size=batch_size,

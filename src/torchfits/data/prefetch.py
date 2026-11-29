@@ -90,7 +90,11 @@ class DevicePrefetcher:
     from :func:`make_loader`) and keeps ``depth`` batches in flight:
 
     - **CUDA**: host tensors are pinned (unless the loader already pinned
-      them) and copied with ``non_blocking=True`` on a dedicated copy stream,
+      them: :func:`make_loader` without workers stacks each batch straight
+      into pinned memory, so a dataset reading a decoded ``blocks`` cache
+      entry goes page cache -> pinned batch -> device with one host copy and
+      no decode or byte swap) and copied with ``non_blocking=True`` on a
+      dedicated copy stream,
       so the copy of batch ``k + 1`` overlaps the training step on batch
       ``k``. Each yielded batch is ordered after its copy on the current
       stream (a CUDA event, no host synchronisation) and its memory is

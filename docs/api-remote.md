@@ -79,13 +79,15 @@ failures, proven complete and `DATASUM`-checked before it becomes visible.
 | `manifest` | path, `True` or `None` | `None` | Write a JSON manifest (source with credentials redacted, local path, size, version, `DATASUM` result, fetched or cached, pinned); `True` writes `torchfits-manifest.json` in the staging directory |
 | `progress` | callable or `None` | `None` | Called with a `StageProgress` after each source finishes |
 | `cleanup` | `bool` | `False` | Remove the files this call fetched when the result's `with` block exits, or at interpreter exit otherwise (job-scoped staging). Entries that were already cached are never removed |
-| `decode` | `bool` | `False` | Reserved for decoded cache layouts; anything but `False` raises `NotImplementedError` |
+| `decode` | `"fits"`, `"blocks"` or `False` | `False` | Also derive a [decoded cache entry](#decoded-cache-layouts) from each staged file (beside it, pinned with it when `pin=True`), so warm reads do no decompression: `"fits"` is an uncompressed FITS copy, `"blocks"` native-endian arrays for datasets built with `cache_layout="blocks"`. Any other value raises `ValueError` |
 
 **Returns:** `StageResult`, a `list` of local paths in source order;
 `result.mapping[source]` is one source's local path; `fetched` lists the
 sources this call transferred,
 `bytes_fetched` their size, `seconds` the wall time, `manifest` the manifest
-path. `cleanup()` removes what this call fetched.
+path, and with `decode=` `decoded[source]` the decoded entry (the manifest
+records it as `decoded` with its `layout`). `cleanup()` removes what this
+call fetched or derived.
 
 **Raises:** after every transfer has finished, the first failure (an
 `OSError` such as `FileNotFoundError`, `PermissionError`, or one of the cache
@@ -114,7 +116,97 @@ file is fetched once per node, and the others wait for it and reuse it.
 epoch and points the dataset at the local copies: remote URLs go to the cache
 (or the dataset's `cache_dir`), and filesystem paths are copied when a
 node-local tier is detected. `stage="/path/to/nvme"` stages every file into
-that directory.
+that directory. For a dataset built with `cache_layout=`, the decoded entries
+are derived (pinned) at the same time, including for files read in place.
+
+---
+
+## Decoded cache layouts
+
+A FITS file in the cache still has to be decoded on every read: tile
+decompression (RICE, GZIP, HCOMPRESS), `BSCALE`/`BZERO` scaling and the
+big-endian byte swap. A *decoded* cache entry does that work once, so warm
+epochs only move bytes.
+
+```python
+import torchfits
+from torchfits.data import FitsImageDataset, make_loader
+
+urls = [f"s3://survey/cutouts/{i:06d}.fits.fz" for i in range(100_000)]
+
+# Stage and decode before the first epoch ...
+torchfits.stage(urls, decode="blocks", pin=True)
+# ... or let the dataset derive each entry on first use.
+ds = FitsImageDataset(urls, hdu=1, cache_layout="blocks")
+loader = make_loader(ds, batch_size=256, num_workers=8, device="cuda")
+```
+
+| Layout | What it holds | Read by | Use it for |
+|---|---|---|---|
+| `"fits"` | An uncompressed FITS copy: each tile-compressed image HDU becomes a plain IMAGE extension at the same HDU index, with the original `BITPIX`, `BSCALE`/`BZERO`, `BLANK` and big-endian stored values (header translated as `funpack` does, a fresh `DATASUM`); every other HDU is copied byte for byte, and a gzip-wrapped file is unwrapped | any FITS tool; torchfits reads it with `mmap` | portability: the decoded copy is still a FITS file. Scaling and the byte swap still happen on each read |
+| `"blocks"` | Native-endian, C-contiguous arrays, one per image HDU, holding exactly what `torchfits.read(path, hdu)` returns (scaled `int16` → `float32`, `BLANK` → NaN, `BZERO = 32768` → `uint16`), page-aligned, with a small index and a CRC-32 per block | torchfits datasets with `cache_layout="blocks"` | the fastest warm epoch: a read maps the file's pages (zero copy) with no decode, scaling or byte swap |
+
+Both are cache entries like the raw downloads: named
+`<sha256(uri)[:32]>.decoded.fits` or `<sha256(uri)[:32]>.phys.tfblocks`
+beside the raw entry (or in the dataset's `cache_dir`, or the cache for a
+local file read in place), listed by `torchfits cache ls` with their layout,
+counted in the budget, evicted least recently used first, pinned with
+`stage(pin=True)` or `torchfits cache pin`. One process per node derives an
+entry (under the entry's lock; the others wait and reuse it), and a derived
+entry is published with an atomic rename. The sidecar records the source
+version it was derived from: a changed local file, or a raw entry fetched
+again at a new version (`stage(..., refresh=True)`), makes it stale, and the
+next use derives it again. Keeping the raw download is optional: a decoded
+entry serves its source on its own, offline included, so the raw entry can
+be pruned (`torchfits cache prune --layout raw`).
+
+**Datasets.** `FitsTensorDataset`, `FitsImageDataset`, `FitsCubeDataset` and
+their iterable peers take `cache_layout="blocks"` or `"fits"`. Items are bit
+for bit what a plain read returns. An HDU the entry does not hold (a table)
+is read from the source; a source that cannot be decoded into the layout (a
+`.bz2` file for `"fits"`) is read as usual with a warning. With
+`make_loader(..., device="cuda", num_workers=0)` each batch is stacked from
+the mapped pages straight into pinned memory and copied to the GPU with
+`non_blocking=True` (one host copy); a dataset with `device="cuda"` reads each
+array into pinned memory directly. Measured on CPU (4 shared cores, page
+cache warm, `make_loader(batch_size=32)`): 48 RICE-compressed 1024 × 1024
+`float32` images per epoch took 303 ms decoding each time, 155 ms from
+`"fits"` and 55 ms from `"blocks"` (3.4 GiB/s, the same as an in-memory
+list of tensors); 512 RICE `int16` 128 × 128 cutouts scaled to `float32`
+took 91 ms, 34 ms and 25 ms.
+
+**The `blocks` format** (version 1), for tools that read it directly (1.5's
+GPU-direct path reads this layout):
+
+| Bytes | Field |
+|---|---|
+| 0–7 | magic `TFBLOCKS` |
+| 8–11 | format version (`uint32`, little-endian) |
+| 12–15 | index length |
+| 16–23 | file size (`uint64`) |
+| 24–27 | CRC-32 of the index |
+| 28–31 | reserved |
+| 32–39 | index offset (`uint64`) |
+
+The arrays start at byte 4096; each starts on a 4096-byte boundary (2 MiB
+for arrays of 64 MiB or more) and is split into row bands (slices along the
+first axis) of about 4 MiB. The index (UTF-8 JSON, after the last array) has
+`format`, `version`, `byteorder`, `values` (`"physical"`), `checksum`
+(`"crc32"`), the source's `uri`, `key_sha256` and `origin` version, and per
+HDU `index`, `kind` (`image`, or `table` / `unreadable` for HDUs not
+stored), `names` (`EXTNAME`, `HDUNAME`), `dtype` (a `torch` dtype name),
+`shape`, `offset`, `nbytes`, `block_rows` and `blocks` (`[offset, nbytes,
+crc32]` each). The file is padded to a multiple of 4096 bytes.
+
+**Integrity.** Every block's CRC-32 is checked the first time an entry is
+used and the result is recorded in its sidecar, so later processes (each
+epoch's DataLoader workers) do not re-check; `TORCHFITS_CACHE_VERIFY=0`
+skips the check. A truncated entry or a failed check drops the entry, the
+read falls back to the source, and the next use derives it again.
+`torchfits cache verify` re-checks every block.
+
+Image HDUs only in this release: tables are copied as they are into
+`"fits"` entries and not stored in `"blocks"` entries.
 
 ---
 
@@ -185,7 +277,8 @@ local tier).
 `torchfits.cache.get_cache_stats()` adds this process's remote-cache
 counters to the I/O statistics: `remote_hits`, `remote_fetches`,
 `remote_bytes_fetched`, `remote_fetch_seconds`, `remote_retries`,
-`remote_errors` and `remote_evictions`. Retries and evictions are also logged
+`remote_errors`, `remote_evictions`, and for decoded entries `decoded_hits`
+and `decoded_derivations`. Retries and evictions are also logged
 at `WARNING`/`INFO` on the `torchfits.cache` logger.
 
 ## Integrity and failures
