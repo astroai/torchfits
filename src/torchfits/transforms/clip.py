@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from typing import Any, Tuple
 
 import torch
@@ -8,6 +7,7 @@ import torch
 from .base import FITSTransform
 from .helpers import (
     _ThreadedAttr,
+    _can_sync,
     _flatten_dims,
     _get_valid_mask,
     _median,
@@ -85,10 +85,12 @@ class SigmaClip(FITSTransform):
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         """Iteratively sigma-clip outliers and fill with mean or median.
 
-        Optimised to minimise per-iteration allocations: uses a single
-        pre-allocated masked-copy buffer and in-place arithmetic instead
-        of allocating fresh ``torch.zeros_like`` / ``torch.where`` tensors
-        each iteration.
+        Every group (one per combination of the dims not in ``dim``; all of
+        them for ``dim=()``) is clipped independently in the same tensor
+        passes: no per-group Python loop and no read-back to the host. On
+        CPU the loop stops as soon as no group changes; on an accelerator it
+        runs ``max_iter`` passes, which gives the same result (a converged
+        group no longer changes) without a device synchronisation.
         """
         view = self.view(x, mask=mask)
         if view.ivar is not None:
@@ -96,9 +98,10 @@ class SigmaClip(FITSTransform):
         data = view.flux
         effective = view.effective_mask(mask)
         ndim = data.ndim
-        dims: tuple[int, ...] = ()
-        if len(self.dim) > 0:
-            dims = _normalize_dims(ndim, self.dim)
+        # ``dim=()`` clips over every dim at once: one group.
+        dims = (
+            _normalize_dims(ndim, self.dim) if len(self.dim) > 0 else tuple(range(ndim))
+        )
         # Integer images promote to float (like astropy.sigma_clip);
         # UInt16/32/64 additionally lack reduction kernels in torch;
         # complex inputs are rejected before any cast. Done outside
@@ -114,47 +117,35 @@ class SigmaClip(FITSTransform):
             # positions AND non-finite values even without an explicit mask,
             # so a single NaN cannot poison mean/std into wiping the frame.
             internal_mask = _get_valid_mask(data, effective)
-            # Pre-allocate working buffers for masked values and zeros
-            # to avoid per-iteration torch.zeros_like allocations.
-            masked_buf = data.clone()
+            if internal_mask.shape != data.shape:
+                internal_mask = internal_mask.expand(data.shape)
+            masked_buf = torch.empty_like(data)
             zero = data.new_zeros(())
             for _ in range(self.max_iter):
                 # Zero out masked-out positions, sum, and count.
                 torch.where(internal_mask, data, zero, out=masked_buf)
-                mask_f = internal_mask.to(data.dtype)
-
-                if len(dims) > 0:
-                    x_flat = _flatten_dims(masked_buf, dims)
-                    c_flat = _flatten_dims(mask_f, dims)
-                    total_sum = x_flat.sum(dim=-1, keepdim=True)
-                    total_cnt = c_flat.sum(dim=-1, keepdim=True)
-                    mean_v = total_sum / torch.clamp_min(total_cnt, 1.0)
-                    mean_v_full = _unflatten_result(mean_v, data.shape, dims)
-                    # Compute variance using the same buffer
-                    masked_buf.sub_(mean_v_full).pow_(2)
-                    torch.where(internal_mask, masked_buf, zero, out=masked_buf)
-                    d_flat = _flatten_dims(masked_buf, dims)
-                    var = d_flat.sum(dim=-1, keepdim=True) / torch.clamp_min(
-                        total_cnt, 1.0
-                    )
-                    std_v_full = _unflatten_result(
-                        torch.sqrt(torch.clamp_min(var, 0.0)), data.shape, dims
-                    )
-                else:
-                    cnt = mask_f.sum()
-                    mean_scalar = (masked_buf.sum() / max(cnt.item(), 1.0)).item()
-                    mean_v_full = data.new_full(data.shape, mean_scalar)
-                    masked_buf.sub_(mean_scalar).pow_(2)
-                    torch.where(internal_mask, masked_buf, zero, out=masked_buf)
-                    var = masked_buf.sum() / max(cnt.item(), 1.0)
-                    std_scalar = math.sqrt(max(var.item(), 0.0))
-                    std_v_full = data.new_full(data.shape, std_scalar)
-
+                x_flat = _flatten_dims(masked_buf, dims)
+                total_cnt = _flatten_dims(internal_mask, dims).sum(
+                    dim=-1, keepdim=True, dtype=data.dtype
+                )
+                mean_v = x_flat.sum(dim=-1, keepdim=True) / torch.clamp_min(
+                    total_cnt, 1.0
+                )
+                mean_v_full = _unflatten_result(mean_v, data.shape, dims)
+                # Population variance about the mean, from the same buffer.
+                masked_buf.sub_(mean_v_full).pow_(2)
+                torch.where(internal_mask, masked_buf, zero, out=masked_buf)
+                var = _flatten_dims(masked_buf, dims).sum(
+                    dim=-1, keepdim=True
+                ) / torch.clamp_min(total_cnt, 1.0)
+                std_v_full = _unflatten_result(
+                    torch.sqrt(torch.clamp_min(var, 0.0)), data.shape, dims
+                )
                 new_mask = (data >= mean_v_full - self.n_sigma * std_v_full) & (
                     data <= mean_v_full + self.n_sigma * std_v_full
                 )
                 new_mask = new_mask & internal_mask
-                if torch.equal(new_mask, internal_mask):
+                if _can_sync(data) and torch.equal(new_mask, internal_mask):
                     break
                 internal_mask = new_mask
 
@@ -165,31 +156,22 @@ class SigmaClip(FITSTransform):
             if self.fill == "nan":
                 fill_val = data.new_full((), float("nan"))
             elif self.fill == "mean":
-                # Fill clipped values with per-group mean
+                # Fill clipped values with the per-group mean of kept pixels.
                 torch.where(internal_mask, data, zero, out=masked_buf)
-                mask_f = internal_mask.to(data.dtype)
-                if len(dims) > 0:
-                    xf = _flatten_dims(masked_buf, dims)
-                    cf = _flatten_dims(mask_f, dims)
-                    fill_val = _unflatten_result(
-                        xf.sum(dim=-1, keepdim=True)
-                        / torch.clamp_min(cf.sum(dim=-1, keepdim=True), 1.0),
-                        data.shape,
-                        dims,
-                    )
-                else:
-                    cnt = mask_f.sum()
-                    fill_val = masked_buf.sum() / max(cnt.item(), 1.0)
-            else:
-                # Median fill: use the existing _median helper; masked
-                # positions are excluded by the mask (no inf sentinel).
-                # dim=() clips globally, so the fill must reduce globally
-                # too — (-1,) would fill per-row while thresholds are global.
-                fill_val = _median(
-                    data,
-                    dims if dims else tuple(range(data.ndim)),
-                    mask=internal_mask,
+                cnt = _flatten_dims(internal_mask, dims).sum(
+                    dim=-1, keepdim=True, dtype=data.dtype
                 )
+                fill_val = _unflatten_result(
+                    _flatten_dims(masked_buf, dims).sum(dim=-1, keepdim=True)
+                    / torch.clamp_min(cnt, 1.0),
+                    data.shape,
+                    dims,
+                )
+            else:
+                # Median fill over the same groups the thresholds used
+                # (dim=() fills globally); masked positions are excluded by
+                # the mask.
+                fill_val = _median(data, dims, mask=internal_mask)
                 # Replace non-finite fills (all-masked groups yield NaN from
                 # nanmedian, never inf) with 0
                 fill_val = torch.where(
@@ -240,6 +222,11 @@ class AsymmetricSigmaClip(FITSTransform):
     weighted : bool
         Use inverse-variance weighted background statistics when ``ivar``
         is present.
+    exact : bool
+        ``False`` (default): a group larger than ``FAST_STATS_SAMPLES``
+        (131072 elements) takes its median and MAD from a fixed, seeded
+        subsample; ``True`` uses every element. The clipping itself is
+        applied to every pixel either way.
 
     Examples
     --------
@@ -261,6 +248,7 @@ class AsymmetricSigmaClip(FITSTransform):
         fill: str = "median",
         *,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         # ``not (> 0)`` rather than ``<= 0``: NaN fails the comparison the
         # other way round, so ``n_low <= 0`` used to wave a NaN threshold
@@ -276,6 +264,7 @@ class AsymmetricSigmaClip(FITSTransform):
         self.dim = tuple(dim)
         self.fill = fill
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -293,6 +282,7 @@ class AsymmetricSigmaClip(FITSTransform):
                 mask=view.effective_mask(mask),
                 ivar=view.ivar,
                 weighted=self.weighted,
+                exact=self.exact,
             )
             lower = med - self.n_low * std
             upper = med + self.n_high * std
@@ -312,5 +302,5 @@ class AsymmetricSigmaClip(FITSTransform):
         return (
             f"AsymmetricSigmaClip(n_low={self.n_low}, "
             f"n_high={self.n_high}, dim={self.dim}, fill={self.fill!r}, "
-            f"weighted={self.weighted})"
+            f"weighted={self.weighted}, exact={self.exact})"
         )

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import math
 import threading
 import weakref
-from typing import Any, Callable, Tuple
+from typing import Any, Callable, Sequence, Tuple
 
 import torch
 
@@ -46,6 +47,24 @@ class _ThreadedAttr:
             self._table().pop(obj, None)
         else:
             self._table()[obj] = value
+
+
+#: Early exits that read a value back from a tensor (convergence of an
+#: iterative clip) are taken only for CPU tensors, where the read costs
+#: nothing; on CUDA/MPS they would stall the device queue, so the loops run
+#: their fixed number of passes instead (same result: a converged group no
+#: longer changes). Tests switch this off to run the accelerator code path on
+#: CPU under host-sync detection.
+_ALLOW_HOST_SYNC = True
+
+
+def _can_sync(t: torch.Tensor) -> bool:
+    """True when reading a value of *t* back to Python is free (CPU, eager)."""
+    return (
+        _ALLOW_HOST_SYNC
+        and t.device.type == "cpu"
+        and not torch.compiler.is_compiling()
+    )
 
 
 def _normalize_dims(ndim: int, dim: Tuple[int, ...]) -> Tuple[int, ...]:
@@ -170,10 +189,122 @@ def _reduce_keepdim(
     return result.reshape(shape_out)
 
 
+# ---------------------------------------------------------------------------
+# Robust statistics: one flattening, optional seeded subsample, nanquantile
+# ---------------------------------------------------------------------------
+
+#: Groups with more elements than this are summarised from a fixed, seeded
+#: subsample of this many elements when a robust statistic runs with
+#: ``exact=False`` (the default of the robust transforms and helpers).
+#: Smaller groups -- every cutout up to 362 x 362 -- are always exact.
+FAST_STATS_SAMPLES: int = 1 << 17
+
+_SAMPLE_SEED = 0x7F175  # fixed: the subsample is the same on every call
+_SAMPLE_CACHE: dict[tuple[int, int, str], torch.Tensor] = {}
+
+
+def _max_samples(exact: bool) -> int | None:
+    return None if exact else FAST_STATS_SAMPLES
+
+
+def _sample_index(n: int, m: int, device: torch.device) -> torch.Tensor:
+    """``m`` sorted, distinct indices into ``range(n)`` (``n > m``).
+
+    Jittered stratified sampling: ``range(n)`` is cut into ``m`` near-equal
+    strata and one position is drawn uniformly inside each, from a generator
+    with a fixed seed. Every region of the frame is represented (no clumps,
+    lower variance than i.i.d. draws) and, unlike a fixed stride, the sample
+    cannot alias with row length or a periodic pattern such as bad columns.
+    The indices depend only on ``(n, m)``, so results are deterministic and
+    identical on every device; they are built once on the host and cached
+    per device, so the hot path never touches the host.
+    """
+    key = (int(n), int(m), str(device))
+    idx = _SAMPLE_CACHE.get(key)
+    if idx is None:
+        gen = torch.Generator().manual_seed(_SAMPLE_SEED)
+        j = torch.arange(m + 1, dtype=torch.int64)
+        edges = torch.div(j * n, m, rounding_mode="floor")
+        width = (edges[1:] - edges[:-1]).to(torch.float64)
+        jitter = torch.rand(m, generator=gen, dtype=torch.float64)
+        idx = edges[:-1] + (jitter * width).floor().to(torch.int64)
+        idx = idx.to(device)
+        if len(_SAMPLE_CACHE) >= 64:
+            _SAMPLE_CACHE.clear()
+        _SAMPLE_CACHE[key] = idx
+    return idx
+
+
+def _broadcast_shape(*shapes: Any) -> torch.Size:
+    """``torch.broadcast_shapes`` (untyped upstream)."""
+    return torch.broadcast_shapes(*shapes)  # type: ignore[no-untyped-call,no-any-return]
+
+
+def _group_values(
+    x: torch.Tensor,
+    dim: Tuple[int, ...],
+    mask: torch.Tensor | None = None,
+    *,
+    max_samples: int | None = None,
+) -> tuple[torch.Tensor, list[int]]:
+    """Flatten the reduced *dim* of *x* into one trailing axis for statistics.
+
+    Returns ``(values, shape_out)``: ``values`` is ``(*kept, n)`` in the
+    stats dtype with every invalid element (masked or non-finite) set to NaN,
+    ready for ``nanquantile``; ``shape_out`` is the keepdim result shape.
+
+    With ``max_samples`` set and more than that many elements per group, the
+    groups are subsampled at the same fixed positions
+    (:func:`_sample_index`) *before* anything else is computed, so the
+    upcast, the validity test and the selection all run on the sample. For
+    the usual trailing reduction dims the flattening is a view and the
+    whole call reads only the sampled elements.
+    """
+    if mask is not None:
+        shape = _broadcast_shape(x.shape, mask.shape)
+        x = x.expand(shape)
+        mask = mask.to(torch.bool).expand(shape)
+    dims = _normalize_dims(x.ndim, dim)
+    shape_out = [1 if d in dims else int(s) for d, s in enumerate(x.shape)]
+    flat = _flatten_dims(x, dims)
+    mflat = None if mask is None else _flatten_dims(mask, dims)
+    n = int(flat.shape[-1])
+    if max_samples is not None and n > max_samples:
+        idx = _sample_index(n, max_samples, flat.device)
+        flat = flat.index_select(-1, idx)
+        mflat = None if mflat is None else mflat.index_select(-1, idx)
+    flat = _stats_upcast(flat)
+    valid = torch.isfinite(flat)
+    if mflat is not None:
+        valid = valid & mflat
+    return torch.where(valid, flat, _mask_fill(flat, "nan")), shape_out
+
+
+def _nanquantile_last(values: torch.Tensor, q: Any) -> torch.Tensor:
+    """``nanquantile`` over the last dim (keepdim); NaN for empty groups.
+
+    *q* is a float or a 1-D tensor (one leading output row per quantile:
+    several quantiles of one group cost one selection, not one each).
+    """
+    if values.shape[-1] == 0 or values.numel() == 0:
+        shape = list(values.shape)
+        shape[-1] = 1
+        if torch.is_tensor(q):
+            shape = [int(q.numel()), *shape]
+        return torch.full(shape, float("nan"), dtype=values.dtype, device=values.device)
+    # Old torch refused float32 quantiles over > 2**24 elements (rank indices
+    # are not exact in float32); promote only in that case.
+    if values.dtype == torch.float32 and values.shape[-1] > 2**24:
+        values = values.to(torch.float64)
+    return torch.nanquantile(values, q, dim=-1, keepdim=True)
+
+
 def _median(
     x: torch.Tensor,
     dim: Tuple[int, ...],
     mask: torch.Tensor | None = None,
+    *,
+    max_samples: int | None = None,
 ) -> torch.Tensor:
     """Mask-aware *interpolated* median over tuple dim.
 
@@ -181,16 +312,63 @@ def _median(
     the two central samples (matching numpy/astropy) instead of
     ``torch.median``'s lower-middle element. Masked-out pixels and non-finite
     values (NaN and ±inf) are excluded; an all-masked or empty group yields
-    NaN.
+    NaN. ``max_samples`` subsamples larger groups (see :func:`_group_values`).
+    """
+    values, shape_out = _group_values(x, dim, mask, max_samples=max_samples)
+    return _nanquantile_last(values, 0.5).reshape(shape_out)
+
+
+def _quantile(
+    x: torch.Tensor,
+    q: float | Sequence[float],
+    dim: Tuple[int, ...],
+    mask: torch.Tensor | None = None,
+    *,
+    max_samples: int | None = None,
+) -> torch.Tensor:
+    """Mask-aware ``torch.nanquantile`` over tuple dim.
+
+    Masked-out pixels and non-finite values are excluded; an all-masked or
+    empty group yields NaN. A sequence *q* returns the quantiles stacked on
+    a new leading dim, from one selection. ``max_samples`` subsamples larger
+    groups (see :func:`_group_values`).
+    """
+    values, shape_out = _group_values(x, dim, mask, max_samples=max_samples)
+    if isinstance(q, (int, float)):
+        return _nanquantile_last(values, float(q)).reshape(shape_out)
+    qt = torch.tensor([float(v) for v in q], dtype=values.dtype, device=values.device)
+    return _nanquantile_last(values, qt).reshape(len(qt), *shape_out)
+
+
+def _amin_amax(
+    x: torch.Tensor,
+    dim: Tuple[int, ...],
+    mask: torch.Tensor | None = None,
+    *,
+    valid: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact mask-aware ``(amin, amax)`` over tuple dim, one validity pass.
+
+    All-masked and empty groups yield ``(+inf, -inf)`` (the masked-fill
+    sentinels), which callers treat as "no valid pixels". *valid*, when the
+    caller already has it, must already exclude non-finite values.
     """
     x = _stats_upcast(x)
-    valid = _get_valid_mask(x, mask)
-    x = torch.where(valid, x, _mask_fill(x, "nan"))
-
-    def nan_median(t: torch.Tensor, d: int, keepdim: bool) -> torch.Tensor:
-        return torch.nanquantile(t, 0.5, dim=d, keepdim=keepdim)
-
-    return _reduce_keepdim(x, dim, nan_median)
+    if valid is None:
+        valid = _get_valid_mask(x, mask)
+    lo = _reduce_keepdim(
+        torch.where(valid, x, _mask_fill(x, "amin")),
+        dim,
+        lambda t, d, k: torch.amin(t, dim=d, keepdim=k),
+        empty_fill=float("inf"),
+    )
+    hi = _reduce_keepdim(
+        torch.where(valid, x, _mask_fill(x, "amax")),
+        dim,
+        lambda t, d, k: torch.amax(t, dim=d, keepdim=k),
+        empty_fill=float("-inf"),
+    )
+    return lo, hi
 
 
 def _amin(
@@ -232,33 +410,6 @@ def _amax(
         dim,
         lambda t, d, k: torch.amax(t, dim=d, keepdim=k),
         empty_fill=float("-inf"),
-    )
-
-
-def _quantile(
-    x: torch.Tensor,
-    q: float,
-    dim: Tuple[int, ...],
-    mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Mask-aware torch.quantile over tuple dim.
-
-    Masked-out pixels and non-finite values are excluded; an all-masked or
-    empty group yields NaN.
-    """
-    x = _stats_upcast(x)
-    # torch.quantile refuses float32 reductions over > 2**24 elements (rank
-    # indices are not exact); promote only in that case.
-    if x.dtype == torch.float32:
-        reduced = 1
-        for d in dim:
-            reduced *= int(x.shape[d])
-        if reduced > 2**24:
-            x = x.to(torch.float64)
-    valid = _get_valid_mask(x, mask)
-    x = torch.where(valid, x, _mask_fill(x, "nan"))
-    return _reduce_keepdim(
-        x, dim, lambda t, d, k: torch.nanquantile(t, q, dim=d, keepdim=k)
     )
 
 
@@ -437,6 +588,7 @@ def estimate_background(
     *,
     ivar: torch.Tensor | None = None,
     weighted: bool = False,
+    exact: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Robust background estimator: median and MAD-based dispersion.
 
@@ -459,7 +611,15 @@ def estimate_background(
         spacing, not bit-for-bit. Zero-information groups are defined: an
         empty group, a fully masked group, or a group with only non-positive /
         non-finite weights (e.g. ``ivar = inf``) yields ``(NaN, NaN)``; a
-        constant group yields ``(c, 0)``.
+        constant group yields ``(c, 0)``. Weighted statistics are always
+        exact.
+    exact :
+        ``False`` (default): a group with more than ``FAST_STATS_SAMPLES``
+        (131072) elements is summarised from a fixed, seeded subsample of
+        that many elements -- the same positions on every call and every
+        device. ``True`` uses every element. Groups at or below the
+        threshold are exact either way. See the accuracy notes in the
+        transforms guide.
 
     Returns
     -------
@@ -470,15 +630,18 @@ def estimate_background(
         the inverse-variance weighted RMS about the median (weighted).
     """
     with torch.no_grad():
-        x = _stats_upcast(x)
         if weighted and ivar is not None:
+            x = _stats_upcast(x)
             med = _weighted_quantile(x, 0.5, dim, mask=mask, ivar=ivar)
             std_approx = _weighted_dispersion(x, med, dim, mask=mask, ivar=ivar)
             return med, std_approx
-        med = _median(x, dim, mask=mask)
-        mad = _median(torch.abs(x - med), dim, mask=mask)
+        # One flattening (and, for large groups, one subsample) serves both
+        # selections: the MAD is taken over the same values as the median.
+        values, shape_out = _group_values(x, dim, mask, max_samples=_max_samples(exact))
+        med = _nanquantile_last(values, 0.5)
+        mad = _nanquantile_last((values - med.to(values.dtype)).abs_(), 0.5)
         std_approx = mad.mul_(1.4826)
-    return med, std_approx
+    return med.reshape(shape_out), std_approx.reshape(shape_out)
 
 
 # ---------------------------------------------------------------------------
@@ -550,10 +713,12 @@ def _iraf_zscale_groups(
     ngrow = (npix_f * 0.01).floor().to(torch.long).clamp_min(1)
 
     slope_final = torch.zeros(groups, dtype=dtype, device=device)
+    # A fixed number of passes, no early exit: a row whose fit has converged
+    # (``cont`` False) is left untouched by every later pass, so the result
+    # is the same as stopping when all rows converge -- without reading
+    # ``cont`` back to the host on every pass.
     for _ in range(int(max_iterations)):
         cont = (ngood < last_ngood) & (ngood >= minpix)
-        if not bool(cont.any()):
-            break
         good = (~badpix).to(dtype)
         w = good * cont.to(dtype).unsqueeze(-1)
         sw = w.sum(dim=-1)
@@ -622,6 +787,7 @@ def zscale_limits(
     weighted: bool = False,
     algorithm: str = "proxy",
     n_samples: int = 1000,
+    exact: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """IRAF-style zscale auto-contrast limits.
 
@@ -638,6 +804,12 @@ def zscale_limits(
         ``"proxy"`` (default) — median ± MAD/contrast, fast and differentiable.
         ``"iraf"`` — the iterative line-fit IRAF zscale algorithm, matching
         ``astropy.visualization.ZScaleInterval``.
+    exact :
+        For ``"proxy"``: compute the median and MAD from every pixel instead
+        of the seeded subsample used for groups larger than
+        ``FAST_STATS_SAMPLES`` (see :func:`estimate_background`). The min/max
+        clamps are always exact. ``"iraf"`` already samples ``n_samples``
+        pixels exactly as astropy does and ignores this flag.
 
     Returns (z1, z2) clipped to [vmin, vmax] with a fallback when the image
     is constant (z1 == z2).
@@ -656,13 +828,12 @@ def zscale_limits(
         )
     with torch.no_grad():
         med, std = estimate_background(
-            x, dim=dim, mask=mask, ivar=ivar, weighted=weighted
+            x, dim=dim, mask=mask, ivar=ivar, weighted=weighted, exact=exact
         )
         z1 = med - (std / max(contrast, 1e-5))
         z2 = med + (std / max(contrast, 1e-5))
 
-        vmin = _amin(x, dim, mask=mask)
-        vmax = _amax(x, dim, mask=mask)
+        vmin, vmax = _amin_amax(x, dim, mask=mask)
         z1 = torch.where(std == 0, vmin, torch.maximum(z1, vmin))
         z2 = torch.where(
             std == 0, vmax, torch.minimum(z2, vmax)
@@ -690,8 +861,8 @@ def _zscale_iraf(
         xf = _stats_upcast(x)
         dims = _normalize_dims(xf.ndim, dim)
         flat = _flatten_dims(xf, dims)
-        n = flat.shape[-1]
-        groups = flat.numel() // max(n, 1)
+        n = int(flat.shape[-1])
+        groups = math.prod(int(s) for s in flat.shape[:-1])
         sample = flat.reshape(groups, n)
         valid = torch.isfinite(sample)
         if mask is not None:
@@ -706,20 +877,37 @@ def _zscale_iraf(
         # astropy drops non-finite values first, then strides the remaining
         # values in their *original* order by ``n_finite / n_samples`` and
         # only then sorts (striding the sorted array would sample quantiles).
-        # Do the same per group without compacting: rank each valid pixel
-        # among its group's valid pixels and keep every stride-th one.
+        # Do the same per group without compacting the frame: the k-th sample
+        # is the valid pixel of rank ``k * stride``, found by a binary search
+        # in the running count of valid pixels. Only the (<= n_samples)
+        # samples are gathered and sorted, never the whole group, and every
+        # shape is fixed by ``n_samples`` (no read-back of the valid counts).
+        width = max(1, min(int(n_samples), n))
         n_valid = valid.sum(dim=-1, keepdim=True)
         stride = torch.div(n_valid, int(n_samples), rounding_mode="floor").clamp_min(1)
-        rank = torch.cumsum(valid.to(torch.long), dim=-1) - 1
-        keep = (
-            valid
-            & (torch.remainder(rank, stride) == 0)
-            & (torch.div(rank, stride, rounding_mode="floor") < int(n_samples))
-        )
-        sample = torch.where(keep, sample, torch.full_like(sample, float("nan")))
-        sample, _ = torch.sort(sample, dim=-1)  # NaNs to the end
-        counts = keep.sum(dim=-1)
-        sample = sample[:, : max(1, int(counts.max()) if counts.numel() else 1)]
+        count_dtype = torch.int32 if n < 2**31 - 1 else torch.int64
+        stride = stride.to(count_dtype)
+        k = torch.arange(width, device=sample.device, dtype=count_dtype)
+        counts = torch.minimum(
+            torch.div(n_valid + stride - 1, stride, rounding_mode="floor"),
+            torch.full_like(n_valid, width),
+        ).squeeze(-1)
+        counts = counts.to(torch.int64)
+        if n > 0:
+            if _can_sync(valid) and bool(valid.all()):
+                # Nothing to skip (CPU, where checking is free): the valid
+                # pixel of rank r is pixel r.
+                pos = (k.unsqueeze(0) * stride).clamp_max(n - 1).to(torch.int64)
+            else:
+                running = torch.cumsum(valid, dim=-1, dtype=count_dtype)
+                wanted = k.unsqueeze(0) * stride + 1  # 1-based running count
+                pos = torch.searchsorted(running, wanted).clamp_max(n - 1)
+            picked = sample.gather(-1, pos)
+        else:
+            picked = sample.new_zeros((groups, width))
+        taken = k.unsqueeze(0) < counts.unsqueeze(-1)
+        picked = torch.where(taken, picked, torch.full_like(picked, float("nan")))
+        sample, _ = torch.sort(picked, dim=-1)  # NaNs to the end
 
         z1, z2 = _iraf_zscale_groups(
             sample,
