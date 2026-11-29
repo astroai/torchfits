@@ -262,6 +262,8 @@ class RangeEntry:
         self.data_path: Path | None = None
         self.ranges: list[Range] = []
         self._validated_at = 0.0
+        # When open() last found the entry current (monotonic seconds).
+        self._checked_at = float("-inf")
         #: Bumped whenever new bytes land in the data file (readers holding
         #: buffered handles on it reopen when it changes).
         self.generation = 0
@@ -305,11 +307,18 @@ class RangeEntry:
             etag=raw.get("etag"),
             last_modified=raw.get("last_modified"),
         )
-        self.stat = stat
-        self.data_path = self._cache.root / str(raw["data"])
-        self.ranges = coalesce(
+        data_path = self._cache.root / str(raw["data"])
+        ranges = coalesce(
             (int(s), int(e)) for s, e in raw.get("ranges", []) if 0 <= s < e
         )
+        if ranges != self.ranges or data_path != self.data_path:
+            # Bytes another process (or another entry object) fetched:
+            # buffered readers of the data file must reopen, exactly as for
+            # this entry's own fetches.
+            self.generation += 1
+        self.stat = stat
+        self.data_path = data_path
+        self.ranges = ranges
 
     # -- data file --------------------------------------------------------
 
@@ -380,8 +389,19 @@ class RangeEntry:
         of them (the primary header, usually more), so it is not wasted.
         """
         with self._lock:
-            self._cache.root.mkdir(parents=True, exist_ok=True)
             ttl = range_cache_ttl()
+            if (
+                ttl > 0
+                and self.stat is not None
+                and self.data_path is not None
+                and time.monotonic() - self._checked_at < ttl
+                and self.data_path.is_file()
+            ):
+                # Checked recently in this process: the warm path costs no
+                # request and no index read.
+                self._touch()
+                return
+            self._cache.root.mkdir(parents=True, exist_ok=True)
             with _flock(self.lock_path):
                 raw = self._load_index()
                 if raw is not None:
@@ -394,6 +414,7 @@ class RangeEntry:
                         raw = None
                     elif fresh:
                         self._touch()
+                        self._checked_at = time.monotonic()
                         return
             # Validate (or learn) the version: one small ranged GET.
             head: bytes | None = None
@@ -419,6 +440,7 @@ class RangeEntry:
                     self._write_index(self.stat, self.data_path.name, self.ranges)
                     self._validated_at = time.monotonic()
                 self._touch()
+                self._checked_at = time.monotonic()
             if head:
                 fd = self._open_fd()
                 os.pwrite(fd, head, 0)
@@ -437,6 +459,7 @@ class RangeEntry:
             self.data_path = None
             self.ranges = []
             self._validated_at = 0.0
+            self._checked_at = float("-inf")
             self.generation += 1
 
     def _touch(self) -> None:
@@ -460,15 +483,15 @@ class RangeEntry:
             assert self.stat is not None and self.data_path is not None
             _count(ensure_calls=1)
             wanted = list(ranges)
+            if not self.missing(wanted):
+                # Ranges only grow within a version: nothing to fetch, and no
+                # index read either (the warm path).
+                _count(ensure_hits=1)
+                return 0
             # Refresh from the index first: another process may have fetched.
             raw = self._load_index()
             if raw is not None and raw.get("data") == self.data_path.name:
-                before = self.ranges
                 self._adopt(raw)
-                if self.ranges != before:
-                    # Bytes another process fetched: buffered readers of the
-                    # data file must reopen, exactly as for our own fetches.
-                    self.generation += 1
             missing = self.missing(wanted)
             if not missing:
                 _count(ensure_hits=1)
