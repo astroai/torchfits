@@ -96,7 +96,9 @@ without loading them, and compress images with fpack's controls.
   5.8 -> 1.3 ms (fitsio 3.0), with 50 header keys 10 -> 1.7 ms, with
   `checksum=True` 7.8 -> 2.8 ms; a 1e6-row table of numbers 66-80 -> 6-8 ms
   and with string and vector columns ~450 -> ~26 ms (fitsio ~230 and ~410).
-  Files are byte-identical to before.
+  Files are byte-identical to before. Set `TORCHFITS_FSYNC=1` to make each
+  write durable against a power loss (`fsync` of the file and its
+  directory); without it, as in 1.3, a write is atomic but not synced.
 - **Correctness.** A sweep of silent-wrong-result and partial-output bugs:
   NaN pixels survive quantized compression, repeated `TTYPE` names no longer
   drop columns, every CLI output is written atomically, 64-bit `arith` is
@@ -149,7 +151,9 @@ Runnable examples for each feature:
   FIFO, socket or device (`OSError`) at the output path and leave it as it
   was; this covers `table.write_parquet` / `write_csv` / `write_ipc`,
   `write_rgb_image` and every CLI `-o`, which before swapped the file in and
-  hid a directory under a temp name.
+  hid a directory under a temp name. Temp files a killed writer left
+  behind (`.<name>.<16 hex>.tmp.fits`) are removed by the next write into
+  that directory once they are a day old.
 
 - Transforms: robust statistics of images above 131,072 pixels are sampled
   by default (`exact=True` restores full-frame values); `float16` /

@@ -546,6 +546,7 @@ Variables a typical caller sets to point caching at a different disk location.
 | `TORCHFITS_HTTP_TIMEOUT` | `120` | HTTP(S) download / Range timeout in seconds. Must be a positive, finite number; anything else (a typo like `30s`, or `0`, a negative, `nan`, `inf`) is ignored with a `UserWarning` naming the value and the fallback |
 | `TORCHFITS_HTTP_AUTHORIZATION` | unset | Full `Authorization` header value for remotes (wins over `_TOKEN`) |
 | `TORCHFITS_HTTP_TOKEN` | unset | Sent as `Authorization: Bearer <token>` when `_AUTHORIZATION` is unset |
+| `TORCHFITS_FSYNC` | unset | `1` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)) |
 
 ### Expert
 

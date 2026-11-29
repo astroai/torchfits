@@ -10,7 +10,9 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import stat
+import time
 from collections.abc import Iterator
 from typing import Optional, Union
 
@@ -70,7 +72,9 @@ def _atomic_replace_target(
         yield temp_path
         publish = _publishable_temp(temp_path, target) if gzip_gz else temp_path
         os.chmod(publish, original_mode)
+        durable = _sync_before_publish(publish)
         _publish_over(publish, target)
+        _after_publish(target, durable)
     finally:
         for leftover in {temp_path, publish}:
             if os.path.exists(leftover):
@@ -86,11 +90,10 @@ def _publish_over(publish: str, target: str) -> None:
     the new file under ``target``, never neither and never a partial one,
     either way. The swap exists because ext4 (``auto_da_alloc``) and btrfs
     start writeback of the new file on a rename *over* an existing one --
-    about 1 ms per MB, so an overwrite cost 2-3x a fresh write. That flush is
-    a filesystem heuristic, not a guarantee: torchfits does not ``fsync``
-    (neither does a fresh write, published with ``os.link``), so a write is
-    atomic for readers and failures, not durable against a power loss until
-    the OS flushes it. Call ``os.fsync`` on the file if you need that.
+    about 1 ms per MB, so an overwrite cost 2-3x a fresh write. Without that
+    flush a power loss soon after an overwrite can leave ``target`` empty
+    with the old contents gone; ``TORCHFITS_FSYNC=1`` (``_fsync_requested``)
+    syncs the file before and the directory after the publish instead.
     """
     import torchfits._C as cpp
 
@@ -130,6 +133,87 @@ def _require_regular_target(mode: int, path: str) -> None:
         "not a regular file (FIFO, socket, device or symlink); refusing to replace it",
         path,
     )
+
+
+_FSYNC_ENV = "TORCHFITS_FSYNC"
+
+
+def _fsync_requested() -> bool:
+    """Whether ``TORCHFITS_FSYNC`` asks for durable publishes (read per write,
+    so setting ``os.environ`` at run time takes effect)."""
+    value = os.environ.get(_FSYNC_ENV, "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
+def _sync_before_publish(publish: str) -> bool:
+    """``fsync`` the finished temp file when durability is requested, so the
+    name published next never points at data still only in the page cache.
+    Returns whether durability is requested, for ``_after_publish``."""
+    if not _fsync_requested():
+        return False
+    fd = os.open(publish, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return True
+
+
+def _after_publish(target: str, durable: bool) -> None:
+    """Make a publish durable (``fsync`` of the directory, which records the
+    new name and the removal of the old file) when requested, then reclaim
+    temp files that crashed writers left in that directory."""
+    directory = os.path.dirname(target) or "."
+    if durable and os.name != "nt":  # Windows cannot open a directory
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    _reclaim_stale_temps(directory)
+
+
+# ``_sibling_temp_path`` names; the 16 hex digits make a user file unlikely
+# to match. ``.gz`` is the gzip-wrapped variant from ``_publishable_temp``.
+_TEMP_NAME = re.compile(r"\..+\.[0-9a-f]{16}\.tmp\.fits(?:\.gz)?\Z")
+STALE_TEMP_AGE_S = 24 * 3600.0
+_reclaimed_dirs: set[str] = set()
+
+
+def _reclaim_stale_temps(directory: str) -> None:
+    """Remove temp files a crashed or killed writer left in ``directory``.
+
+    A crash mid-write leaves the hidden temp file; one between the exchange
+    and the unlink in ``_publish_over`` leaves the *old* file under the temp
+    name. Neither is ever renamed again, so the first publish into a
+    directory in each process removes those whose name matches
+    ``_sibling_temp_path`` and whose newer of mtime and ctime is older than
+    ``STALE_TEMP_AGE_S`` (a day: a live writer's temp file is written to, or
+    renamed, far more recently; ctime also covers ``shutil.copy2``, which
+    backdates mtime). Best effort: errors are ignored.
+    """
+    if directory in _reclaimed_dirs:
+        return
+    if len(_reclaimed_dirs) >= 4096:
+        _reclaimed_dirs.clear()
+    _reclaimed_dirs.add(directory)
+    cutoff = time.time() - STALE_TEMP_AGE_S
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.startswith(".") and _TEMP_NAME.match(name)):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode) and (
+                        max(st.st_mtime, st.st_ctime) < cutoff
+                    ):
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _sibling_temp_path(target: str) -> str:
@@ -187,6 +271,7 @@ def _atomic_create_target(
     try:
         yield temp_path
         publish = _publishable_temp(temp_path, target) if gzip_gz else temp_path
+        durable = _sync_before_publish(publish)
         if replace:
             os.replace(publish, target)
         else:
@@ -205,6 +290,7 @@ def _atomic_create_target(
                         "Use overwrite=True to overwrite."
                     ) from None
                 os.rename(publish, target)
+        _after_publish(target, durable)
     finally:
         for leftover in {temp_path, publish}:
             if os.path.exists(leftover):

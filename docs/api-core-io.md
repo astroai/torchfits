@@ -516,13 +516,32 @@ torchfits.write(
 | `dither_seed` | `int` or `None` | `None` | Dither seed `1..10000`, recorded as `ZDITHER0`; fixing it makes repeated writes byte-identical. `None`: CFITSIO picks one from the clock. Keyword-only. |
 | `int_to_float` | `bool` | `False` | Compress integer images as quantized `float32`, like `fpack -i2f`: physical values (`BSCALE`/`BZERO` applied, `BLANK` pixels as NaN) are quantized at `quantize_level` (default `4.0`, even with `GZIP_1`), so the image is stored and read back as `float32` (`ZBITPIX = -32`, no `BSCALE`/`BZERO`/`BLANK`). Lossy. Float images are unaffected. Not with `PLIO_1` or `quantize_level=0`; requires `compress=`. Keyword-only. |
 
-!!! note "Atomic, not synced"
+!!! note "Atomic, not synced (unless `TORCHFITS_FSYNC=1`)"
     `write()` writes a hidden temp file beside `path` and publishes it in
     one step (a rename, or on Linux a swap of the two names), so a failed
     write leaves an existing `path` untouched and readers see the old file
-    or the new one, never a partial one. It does not `fsync`: like a plain
-    `open(path, "wb")`, the bytes reach the disk when the OS flushes them.
-    Call `os.fsync` on the file when it must survive a power loss.
+    or the new one, never a partial one. By default it does not `fsync`:
+    like a plain `open(path, "wb")`, the bytes reach the disk when the OS
+    flushes them. A power loss shortly after an overwrite can therefore
+    leave `path` empty **and** the old contents gone (ext4's
+    `auto_da_alloc` safety flush only covers a rename over an existing
+    file, not the swap used here). Set the environment variable
+    `TORCHFITS_FSYNC=1` (read at each write, so `os.environ` works too) to
+    `fsync` the new file before publishing it and its directory after: the
+    path then holds the old or the new contents across a power loss, at
+    the cost of a disk flush per write. This applies to every whole-file
+    writer -- `write()`, `write_tensor()`, `HDUList.write()`,
+    `insert_hdu()` / `replace_hdu()` / `delete_hdu()`, `table.write()`,
+    `table.writer()`, `table.write_parquet()` / `write_csv()` /
+    `write_ipc()`, `write_rgb_image()` and every CLI output -- but not to
+    in-place edits such as `append_rows()` or header updates.
+
+    The temp file is named `.<name>.<16 hex digits>.tmp.fits` (`.gz`
+    appended for a gzip target). A writer killed mid-write, or between
+    publishing and removing the old file, leaves it behind; the first
+    write into the same directory by a later process removes such files
+    once they are more than a day old. An existing directory, FIFO, socket
+    or device at `path` is refused, not replaced.
 
 !!! note "`uint16` images and `PLIO_1`"
     CFITSIO stores a `uint16` image compressed with `PLIO_1` as unsigned
