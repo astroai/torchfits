@@ -208,7 +208,9 @@ without loading them, and compress images with fpack's controls.
   warm (a full download: 0.9 s; astropy + fsspec `.section`: 0.57 s and
   4.2 MB); a 1 % row window of a 184 MB table is 76 ms and 1.9 MB (astropy +
   fsspec: 2.7 s and the whole table). A cold whole-image or MEF-extension
-  read is one to three requests, where 1.3 sent about forty.
+  read is one to three requests, where 1.3 sent about forty. Transient
+  failures of those requests (dropped or stalled connections, truncated
+  bodies, `429`, `5xx`) are retried with backoff like whole-file fetches.
 
   ```python
   base = "https://archive.example.org/survey"

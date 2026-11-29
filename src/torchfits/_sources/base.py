@@ -622,9 +622,15 @@ def parse_retry_after(value: str | None, *, now: float | None = None) -> float |
         return None
     value = value.strip()
     try:
-        return max(0.0, float(int(value)))
+        # RFC 9110 says delta-seconds is an integer; some throttling
+        # proxies send fractions ("0.5"), which mean the same thing.
+        seconds = float(value)
     except ValueError:
         pass
+    else:
+        if seconds == seconds and seconds != float("inf"):
+            return max(0.0, seconds)
+        return None
     try:
         when = email.utils.parsedate_to_datetime(value)
     except (TypeError, ValueError, IndexError):

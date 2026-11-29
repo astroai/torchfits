@@ -1233,3 +1233,89 @@ def test_p_descriptors_are_unsigned_heap_offsets():
     spans = rp.heap_spans(_Entry(), hdu, rp.binary_columns(hdu), [(0, 1)])
     heap = data_start + rowbytes
     assert spans == [(heap + 0x8000_0000, heap + 0x8000_0000 + 12)]
+
+
+# ---------------------------------------------------------------------------
+# RC-7 on the read path: retries with backoff, typed errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def faulty(www) -> tuple[Path, np.ndarray]:
+    data = np.random.default_rng(11).standard_normal((512, 1024)).astype(np.float32)
+    path = www / "faulty.fits"
+    path.write_bytes(image_hdu(data, primary=True))
+    return path, data
+
+
+@pytest.fixture
+def no_backoff(monkeypatch):
+    from torchfits._sources import base as source_base
+
+    delays: list[float] = []
+    monkeypatch.setattr(source_base, "sleep", delays.append)
+    return delays
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "status=503&times=1",
+        "status=429&retry_after=0.2&times=1",
+        "status=503&times=2",
+        "drop=100000&times=1",
+        "drop=1000&times=1",
+    ],
+)
+@pytest.mark.parametrize("op", ["read", "cutout"])
+def test_transient_failures_of_partial_reads_are_retried(
+    server, faulty, no_backoff, fault, op
+):
+    base, log = server
+    path, data = faulty
+    url = f"{base}/faulty.fits?k={op}-{fault}&{fault}"
+    if op == "read":
+        got = torchfits.read(url)
+        np.testing.assert_array_equal(np.asarray(got), data)
+    else:
+        got = torchfits.read_subset(url, 0, 100, 50, 300, 250)
+        np.testing.assert_array_equal(np.asarray(got), data[50:250, 100:300])
+    if "retry_after" in fault:
+        assert no_backoff[:1] == [0.2]  # the server's Retry-After wins
+    if "status" in fault:
+        assert len(no_backoff) == int(fault.rsplit("times=", 1)[1])
+    # Never a fallback to the whole-file path: every request was ranged.
+    assert all(h[4] != "-" for h in _hits(log, "faulty.fits") if "k=" + op in h[0])
+
+
+def test_a_stalled_partial_read_times_out_and_is_retried(
+    server, faulty, no_backoff, monkeypatch
+):
+    base, _log = server
+    path, data = faulty
+    monkeypatch.setenv("TORCHFITS_HTTP_TIMEOUT", "1")
+    url = f"{base}/faulty.fits?k=stall&stall=3&times=1"
+    np.testing.assert_array_equal(np.asarray(torchfits.read(url)), data)
+    assert len(no_backoff) == 1
+
+
+def test_persistent_partial_read_failures_are_typed_errors(server, faulty, no_backoff):
+    from torchfits._sources.base import TransientFetchError
+
+    base, log = server
+    url = f"{base}/faulty.fits?k=always&status=500&times=-1"
+    with pytest.raises(TransientFetchError, match="HTTP 500"):
+        torchfits.read(url)
+    assert len(no_backoff) == 3  # TORCHFITS_FETCH_RETRIES default
+    with pytest.raises(FileNotFoundError, match="404"):
+        torchfits.read(f"{base}/absent.fits")
+    for code in (401, 403):
+        with pytest.raises(PermissionError, match=str(code)):
+            torchfits.read_subset(
+                f"{base}/faulty.fits?k=auth{code}&status={code}&times=-1",
+                0,
+                0,
+                0,
+                2,
+                2,
+            )

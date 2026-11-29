@@ -52,10 +52,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence, TypeVar
 
+from torchfits._sources import base as _base
 from torchfits._sources.base import (
     O_CLOEXEC,
+    TransientFetchError,
+    scrub_secrets,
     O_NOFOLLOW,
     check_cache_dir,
     flock_exclusive,
@@ -72,6 +75,7 @@ except ImportError:  # Windows: in-process locking only
 _log = logging.getLogger(__name__)
 
 Range = tuple[int, int]  # half-open [start, end)
+_T = TypeVar("_T")
 
 DEFAULT_BUDGET_BYTES = 256 * 1024 * 1024
 DEFAULT_TTL_S = 60.0
@@ -252,7 +256,13 @@ def total_bytes(ranges: Iterable[Range]) -> int:
 # ---------------------------------------------------------------------------
 
 _stats_lock = threading.Lock()
-_stats = {"requests": 0, "bytes_fetched": 0, "ensure_calls": 0, "ensure_hits": 0}
+_stats = {
+    "requests": 0,
+    "bytes_fetched": 0,
+    "ensure_calls": 0,
+    "ensure_hits": 0,
+    "retries": 0,
+}
 
 
 def range_cache_stats(reset: bool = False) -> dict[str, int]:
@@ -317,6 +327,36 @@ def _flock(path: Path) -> Iterator[None]:
         if locked:
             flock_released(fd)
         os.close(fd)
+
+
+def _with_retries(call: Callable[[], _T], source: RangeSource) -> _T:
+    """*call()* with the fetch retry policy of whole-file downloads (RC-7).
+
+    Dropped connections, timeouts, throttling (429, honouring
+    ``Retry-After``) and 5xx are retried ``TORCHFITS_FETCH_RETRIES`` times
+    with full-jitter exponential backoff; anything else (404, 401/403, a
+    changed object, Range not supported) is raised at once.
+    """
+    budget = _base.fetch_retries()
+    attempt = 0
+    while True:
+        try:
+            return call()
+        except Exception as exc:
+            if attempt >= budget or not _base.is_transient(exc):
+                raise
+            delay = _base.backoff_delay(attempt, _base.retry_after_of(exc))
+            attempt += 1
+            _count(retries=1)
+            _log.warning(
+                "transient failure reading %s (%s); retry %d/%d in %.1fs",
+                _shown(source),
+                scrub_secrets(str(exc)),
+                attempt,
+                budget,
+                delay,
+            )
+            _base.sleep(delay)
 
 
 def _shown(source: RangeSource) -> str:
@@ -641,18 +681,25 @@ class RangeEntry:
             body: Any = None
             if raw is None or not self.ranges or self.ranges[0][0] != 0:
                 opener = getattr(self.source, "open_stream", None)
-                if stream and opener is not None:
-                    body, current = opener(0)
-                    try:
-                        head = _read_exactly(body, min(OPEN_HEAD_BYTES, current.size))
-                    except BaseException:
-                        body.close()
-                        raise
-                else:
+
+                def probe() -> tuple[bytes, SourceStat, Any]:
+                    if stream and opener is not None:
+                        got, current = opener(0)
+                        try:
+                            head = _read_exactly(
+                                got, min(OPEN_HEAD_BYTES, current.size)
+                            )
+                        except BaseException:
+                            got.close()
+                            raise
+                        return head, current, got
                     head, current = self.source.read_range(0, OPEN_HEAD_BYTES)
+                    return head, current, None
+
+                head, current, body = _with_retries(probe, self.source)
                 _count(requests=1, bytes_fetched=len(head))
             else:
-                current = self.source.stat()
+                current = _with_retries(self.source.stat, self.source)
                 _count(requests=1)
             if not (current.strong_etag or current.last_modified):
                 # Without a validator a change of the object cannot be seen
@@ -868,18 +915,51 @@ class RangeEntry:
                 while written < len(view):
                     written += os.pwrite(fd, view[written:], at + written)
 
+            stream_broken = False
+
             def fetch(job: Range) -> Range:
+                nonlocal stream_broken
                 if job is stream_job and stream is not None:
                     pos = job[0]
-                    while pos < job[1]:
-                        piece = _read_exactly(stream[0], min(1 << 20, job[1] - pos))
-                        if not piece:
-                            raise OSError(f"{_shown(source)}: body ended at offset {pos}")
-                        write(piece, pos)
-                        pos += len(piece)
+                    try:
+                        while pos < job[1]:
+                            piece = _read_exactly(
+                                stream[0], min(1 << 20, job[1] - pos)
+                            )
+                            if not piece:
+                                raise TransientFetchError(
+                                    f"{_shown(source)}: body ended at offset {pos}"
+                                )
+                            write(piece, pos)
+                            pos += len(piece)
+                    except Exception as exc:  # noqa: BLE001 - continued below
+                        # A dropped, truncated or stalled stream: the rest of
+                        # the span comes from ranged requests (retried, and
+                        # pinned to the version) from where it stopped.
+                        stream_broken = True
+                        _log.debug(
+                            "stream of %s broke at %d (%s); continuing with "
+                            "ranged requests",
+                            _shown(source),
+                            pos,
+                            scrub_secrets(str(exc)),
+                        )
+                        while pos < job[1]:
+                            stop = min(job[1], pos + CHUNK_BYTES)
+                            data, _st = _with_retries(
+                                lambda a=pos, b=stop: source.read_range(
+                                    a, b, expect=stat
+                                ),
+                                source,
+                            )
+                            write(data, pos)
+                            _count(requests=1)
+                            pos = stop
                     _count(bytes_fetched=job[1] - job[0])
                     return job
-                data, _st = source.read_range(job[0], job[1], expect=stat)
+                data, _st = _with_retries(
+                    lambda: source.read_range(job[0], job[1], expect=stat), source
+                )
                 if defer:
                     with staged_lock:
                         staged.append((job[0], data))
@@ -904,7 +984,11 @@ class RangeEntry:
                         if error is None or isinstance(exc, RangeSourceChanged):
                             error = exc
             if stream_job is not None:
-                if stream_job in done and stream_job[1] < self.size:
+                if (
+                    stream_job in done
+                    and stream_job[1] < self.size
+                    and not stream_broken
+                ):
                     self._stream = (stream[0], stream_job[1]) if stream else None
                 else:
                     self.close_stream()

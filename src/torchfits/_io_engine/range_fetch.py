@@ -21,6 +21,7 @@ the same three members.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import logging
 import threading
@@ -45,7 +46,15 @@ from torchfits.http_util import (
     http_timeout,
 )
 from torchfits.http_util import close_connection_pools as close_connection_pools
-from torchfits._sources.base import redact_uri, scrub_secrets
+from torchfits._sources.base import (
+    _TRANSIENT_HTTP,
+    SourceAuthError,
+    TransientFetchError,
+    is_transient,
+    parse_retry_after,
+    redact_uri,
+    scrub_secrets,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -105,6 +114,46 @@ class RangeSource(Protocol):
     def read_range(
         self, start: int, end: int, *, expect: SourceStat | None = None
     ) -> tuple[bytes, SourceStat]: ...
+
+
+def _status_error(shown: str, status: int, headers: Any = None) -> OSError:
+    """The typed error of an HTTP error status (as for whole-file fetches):
+    408/429/5xx are :class:`TransientFetchError` (with ``Retry-After``),
+    401/403 :class:`SourceAuthError`, 404/410 :class:`FileNotFoundError`."""
+    message = f"{shown}: HTTP {status}"
+    err: OSError
+    if status in _TRANSIENT_HTTP:
+        retry_after = None
+        if headers is not None:
+            retry_after = parse_retry_after(headers.get("Retry-After"))
+        err = TransientFetchError(message, retry_after=retry_after)
+    elif status in (401, 403):
+        err = SourceAuthError(message)
+    elif status in (404, 410):
+        err = FileNotFoundError(errno.ENOENT, message)
+        err.args = (message,)
+    else:
+        err = OSError(message)
+    err.http_status = status  # type: ignore[attr-defined]
+    return err
+
+
+_TYPED = (
+    HttpBlockedError,
+    HttpRangeNotSatisfied,
+    TransientFetchError,
+    FileNotFoundError,
+    PermissionError,
+)
+
+
+def _io_error(shown: str, exc: BaseException) -> OSError:
+    """*exc* (a transport failure) as an OSError naming the redacted URL;
+    transient ones (dropped connection, timeout) as TransientFetchError."""
+    message = f"{shown}: {scrub_secrets(str(exc)) or type(exc).__name__}"
+    if is_transient(exc):
+        return TransientFetchError(message)
+    return OSError(message)
 
 
 def _stat_from_headers(headers: Any, total: int | None) -> SourceStat | None:
@@ -207,7 +256,7 @@ class HttpRangeSource:
                 f"{self._shown}: server ignored the Range request (HTTP 200)"
             )
         if status >= 400:
-            raise OSError(f"{self._shown}: HTTP {status}")
+            raise _status_error(self._shown, status, headers)
         if status != 206:
             raise HttpRangeNotSatisfied(
                 f"{self._shown}: Range not satisfied (HTTP {status}, start={start})"
@@ -231,7 +280,8 @@ class HttpRangeSource:
             )
         want = min(end, st.size) - start
         if len(data) != want or range_end + 1 != start + want:
-            raise OSError(
+            # A connection dropped mid-body: worth another request.
+            raise TransientFetchError(
                 f"{self._shown}: short Range body ({len(data)} bytes, "
                 f"expected {want} at offset {start})"
             )
@@ -266,18 +316,16 @@ class HttpRangeSource:
                     expect,
                     "If-Range" in headers,
                 )
-        except (HttpBlockedError, HttpRangeNotSatisfied, RangeSourceChanged):
+        except (*_TYPED, RangeSourceChanged):
             raise
         except urllib.error.HTTPError as exc:
             if exc.code == 416:
                 raise HttpRangeNotSatisfied(
                     f"{self._shown}: Range not satisfied (HTTP 416, start={start})"
                 ) from exc
-            raise OSError(f"{self._shown}: HTTP {exc.code}") from exc
-        except OSError:
-            raise
+            raise _status_error(self._shown, exc.code, exc.headers) from exc
         except Exception as exc:
-            raise OSError(f"{self._shown}: {scrub_secrets(str(exc))}") from exc
+            raise _io_error(self._shown, exc) from exc
         with self._lock:
             if self._final_url is None:
                 self._final_url = final or self._request_url
@@ -314,7 +362,7 @@ class HttpRangeSource:
                 if reused and attempt == 0:
                     # A keep-alive connection the server already closed.
                     continue
-                raise OSError(f"{self._shown}: {scrub_secrets(str(exc))}") from exc
+                raise _io_error(self._shown, exc) from exc
             try:
                 status = response.status
                 if status in (301, 302, 303, 307, 308):
@@ -346,11 +394,11 @@ class HttpRangeSource:
                         expect,
                         "If-Range" in headers,
                     )
-            except (HttpRangeNotSatisfied, RangeSourceChanged):
+            except (*_TYPED, RangeSourceChanged):
                 raise
             except (http.client.HTTPException, OSError) as exc:
                 conn.close()
-                raise OSError(f"{self._shown}: {scrub_secrets(str(exc))}") from exc
+                raise _io_error(self._shown, exc) from exc
             if response.will_close:
                 conn.close()
             else:
@@ -382,25 +430,23 @@ class HttpRangeSource:
                 for name in auth_headers():
                     request.remove_header(name.capitalize())
             response = build_http_opener().open(request, timeout=http_timeout())
-        except (HttpBlockedError, HttpRangeNotSatisfied):
+        except _TYPED:
             raise
         except urllib.error.HTTPError as exc:
             if exc.code == 416:
                 raise HttpRangeNotSatisfied(
                     f"{self._shown}: Range not satisfied (HTTP 416, start={start})"
                 ) from exc
-            raise OSError(f"{self._shown}: HTTP {exc.code}") from exc
-        except OSError:
-            raise
+            raise _status_error(self._shown, exc.code, exc.headers) from exc
         except Exception as exc:
-            raise OSError(f"{self._shown}: {scrub_secrets(str(exc))}") from exc
+            raise _io_error(self._shown, exc) from exc
         status = getattr(response, "status", None) or response.getcode()
         parsed = _parse_http_content_range(response.headers.get("Content-Range"))
         st = _stat_from_headers(response.headers, None if parsed is None else parsed[2])
         if status != 206 or parsed is None or parsed[0] != start or st is None:
             response.close()
             if status >= 400:
-                raise OSError(f"{self._shown}: HTTP {status}")
+                raise _status_error(self._shown, status, response.headers)
             raise HttpRangeNotSatisfied(
                 f"{self._shown}: Range not satisfied (HTTP {status}, start={start})"
             )

@@ -309,6 +309,13 @@ transfers resume from the partial file (`If-Range` / `If-Match` on the ETag,
 so a changed source restarts instead of mixing versions). Missing objects,
 `401`/`403` (including expired credentials) and other client errors fail at
 once with `FileNotFoundError` or `PermissionError`.
+The byte-range requests of partial reads (`torchfits.read(url)`,
+`read_subset`, the header readers, table reads and scans) follow the same
+policy: a dropped connection, a truncated or stalled body, `429` and `5xx`
+are retried (an interrupted streamed body continues with ranged requests
+from where it stopped), and what remains raises
+`torchfits._sources.base.TransientFetchError` (an `OSError`),
+`FileNotFoundError` or `PermissionError` naming the redacted URL.
 
 On a filesystem that refuses `flock` (Lustre mounted with `noflock`, NFSv3
 without `lockd`, some FUSE mounts) torchfits logs one warning per directory
