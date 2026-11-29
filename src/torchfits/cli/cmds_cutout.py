@@ -150,29 +150,34 @@ def _shift_crpix(header: Any, x1: int, y1: int) -> None:
 def _read_box(path: str, hdu: int, box: tuple[int, int, int, int]) -> tuple[Any, Any]:
     """Header and pixel box of one image HDU.
 
-    An http(s) URL walks its HDU headers once, by Range requests, for both
-    the header and the pixels; a file Range cannot serve (compressed, scaled,
-    no Range support) is downloaded once and read locally.
+    An http(s) URL is read partially: its headers by Range requests, then
+    only the rows (or compressed tiles) the box needs; a file that cannot be
+    read that way (gzip, no Range support) is downloaded once and read
+    locally.
     """
     from torchfits.data.remote import is_http_url, resolve_local_path
 
     if is_http_url(path):
-        from torchfits._io_engine.http_subset import (
-            HttpRangeUnsupported,
-            locate_uncompressed_2d,
-            read_subset_http,
+        from torchfits._io_engine.remote_partial import (
+            ensure_subset,
+            is_partial_url,
+            localize_headers,
+            partial_enabled,
         )
-        from torchfits.header_parser import fast_parse_header_cards
-        from torchfits.hdu import Header
-        from torchfits.http_util import HttpRangeNotSatisfied
 
-        try:
-            meta = locate_uncompressed_2d(path, hdu)
-            header = Header(fast_parse_header_cards(meta["header_text"]))
-            _check_box_intersects_image(box, header, path=path, hdu=hdu)
-            return header, read_subset_http(path, hdu, *box, _meta=meta)
-        except (HttpRangeUnsupported, HttpRangeNotSatisfied):
+        local = (
+            localize_headers(path)
+            if partial_enabled() and is_partial_url(path)
+            else None
+        )
+        if local is None:
             path = resolve_local_path(path)
+        else:
+            index = local.resolve(hdu)
+            header = torchfits.read_header(local.path, index)
+            _check_box_intersects_image(box, header, path=path, hdu=hdu)
+            ensure_subset(local, index, *box)
+            return header, torchfits.read_subset(local.path, index, *box)
     header = torchfits.read_header(path, hdu)
     _check_box_intersects_image(box, header, path=path, hdu=hdu)
     return header, torchfits.read_subset(path, hdu, *box)

@@ -209,6 +209,27 @@ def _stat_from_headers(headers: Any, total: int | None) -> SourceStat | None:
     )
 
 
+def _iri_to_uri(url: str) -> str:
+    """Percent-encode non-ASCII characters of the path, query and fragment.
+
+    ``http.client`` only sends ASCII request targets; CFITSIO sends the raw
+    bytes, which servers decode as UTF-8 -- the same as this encoding.
+    """
+    if url.isascii():
+        return url
+    parts = urllib.parse.urlsplit(url)
+    safe = "/%:@&=+$,;~!*'()?#[]"
+    return urllib.parse.urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc,
+            urllib.parse.quote(parts.path, safe=safe),
+            urllib.parse.quote(parts.query, safe=safe),
+            urllib.parse.quote(parts.fragment, safe=safe),
+        )
+    )
+
+
 class HttpRangeSource:
     """:class:`RangeSource` over HTTP(S) with pinned keep-alive connections.
 
@@ -222,6 +243,7 @@ class HttpRangeSource:
 
     def __init__(self, url: str) -> None:
         self._url = url
+        self._request_url = _iri_to_uri(url)
         self._final_url: str | None = None
         self._send_auth = True
         self._lock = threading.Lock()
@@ -303,7 +325,7 @@ class HttpRangeSource:
     def _read_via_urllib(
         self, start: int, end: int, expect: SourceStat | None
     ) -> tuple[bytes, SourceStat]:
-        url = self._final_url or self._url
+        url = self._final_url or self._request_url
         headers = self._range_headers(start, end, expect)
         try:
             request = http_request(url, headers=headers)
@@ -343,11 +365,11 @@ class HttpRangeSource:
             raise OSError(f"{self._url}: {exc}") from exc
         with self._lock:
             if self._final_url is None:
-                self._final_url = final or self._url
-                if self._final_url != self._url:
+                self._final_url = final or self._request_url
+                if self._final_url != self._request_url:
                     # Same credential policy as the redirect handler.
                     self._send_auth = ValidatingRedirectHandler()._keep_credentials(
-                        self._url, self._final_url
+                        self._request_url, self._final_url
                     )
         return result
 
@@ -355,7 +377,7 @@ class HttpRangeSource:
         self, start: int, end: int, expect: SourceStat | None
     ) -> tuple[bytes, SourceStat] | None:
         """One ranged GET on a keep-alive connection; ``None`` = use urllib."""
-        url = self._final_url or self._url
+        url = self._final_url or self._request_url
         pool = _pool_for(url)
         parts = urllib.parse.urlsplit(url)
         target = parts.path or "/"

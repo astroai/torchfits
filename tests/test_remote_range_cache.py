@@ -200,3 +200,13 @@ def test_new_bytes_bump_the_data_file_mtime(server, tmp_path):
     entry.ensure([(80_000, 80_010)])
     assert entry.data_path.stat().st_mtime_ns > first
     assert seen[-1] == str(entry.data_path)
+
+
+def test_index_does_not_store_the_url(server, tmp_path):
+    root, base, _log = server
+    (root / "s.bin").write_bytes(_blob(1000))
+    cache = RangeCache(tmp_path / "c9", budget=1 << 30)
+    entry = _entry(cache, f"{base}/s.bin?signature=SECRET")
+    text = entry.index_path.read_text()
+    assert "SECRET" not in text and "s.bin" not in text
+    assert "SECRET" not in str(entry.data_path)

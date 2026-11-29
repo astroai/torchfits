@@ -73,6 +73,10 @@ def read_image(
     path = coerce_fits_path(path)
     validate_read_image_args(path, hdu, mmap, device)
     guard_fits_path(path)
+    if path[:8].lower().startswith(("http://", "https://")):
+        from .remote_partial import localize_read
+
+        path, hdu = localize_read(path, hdu, mode="image")
 
     if isinstance(hdu, str):
         hdu = resolve_hdu_name(path, hdu)
@@ -120,6 +124,13 @@ def read_hdus(
     validate_device(device)
     if not isinstance(mmap, bool):
         raise ValueError("mmap must be a bool for read_hdus")
+    if path[:8].lower().startswith(("http://", "https://")) and all(
+        isinstance(h, (int, str)) and not isinstance(h, bool) for h in hdus
+    ):
+        from .remote_partial import localize_read
+
+        path, localized = localize_read(path, list(hdus), mode="image")
+        hdus = list(localized)
 
     resolved_hdus: list[int] = []
     for hdu in hdus:

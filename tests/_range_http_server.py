@@ -24,8 +24,14 @@ import http.server
 import os
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 from pathlib import Path
+
+
+_link_lock = threading.Lock()
+_link_free = 0.0
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -46,16 +52,26 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if self.rate <= 0:
             self.wfile.write(body)
             return
+        # One link shared by every connection: each chunk reserves its
+        # transmission slot on a global clock, so concurrency does not
+        # multiply the bandwidth.
         chunk = 64 * 1024
         for pos in range(0, len(body), chunk):
             piece = body[pos : pos + chunk]
+            with _link_lock:
+                global _link_free
+                start = max(time.monotonic(), _link_free)
+                _link_free = start + len(piece) / self.rate
+                done = _link_free
             self.wfile.write(piece)
-            time.sleep(len(piece) / self.rate)
+            delay = done - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         if self.latency > 0:
             time.sleep(self.latency)
-        path = self.path.split("?", 1)[0]
+        path = urllib.parse.unquote(self.path.split("?", 1)[0])
         honor_range = True
         if path.startswith("/norange/"):
             honor_range = False
@@ -69,11 +85,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             self._log(404, len(body))
             return
-        data = full.read_bytes()
         st = full.stat()
-        etag = '"' + hashlib.sha256(data).hexdigest()[:16] + '"'
+        # Small files: a content hash (a same-size rewrite within one mtime
+        # tick must still change the ETag); large ones: size, mtime, inode.
+        if st.st_size <= 4 << 20:
+            tag = full.read_bytes()
+        else:
+            tag = f"{st.st_size}-{st.st_mtime_ns}-{st.st_ino}".encode()
+        etag = '"' + hashlib.sha256(tag).hexdigest()[:16] + '"'
         last_modified = email.utils.formatdate(st.st_mtime, usegmt=True)
-        size = len(data)
+        size = st.st_size
+
+        def data_slice(start: int, stop: int) -> bytes:
+            with open(full, "rb") as fh:
+                fh.seek(start)
+                return fh.read(stop - start)
+
         rng = self.headers.get("Range") if honor_range else None
         if_range = self.headers.get("If-Range")
         if rng and if_range and if_range not in (etag, last_modified):
@@ -93,12 +120,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._log(416, 0)
                 return
             end = min(end, size - 1)
-            body = data[start : end + 1]
+            body = data_slice(start, end + 1)
             status = 206
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         else:
-            body = data
+            body = data_slice(0, size)
             status = 200
             self.send_response(200)
         self.send_header("Content-Length", str(len(body)))

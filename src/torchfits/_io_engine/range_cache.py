@@ -7,7 +7,7 @@ sparse file as if it were the whole object -- they only ever touch bytes the
 partial-read planner fetched first. Next to it a small JSON index records
 which ranges are present and which version of the object they belong to::
 
-    {root}/{digest}.json             index: key, size, validators, ranges
+    {root}/{digest}.json             index: key digest, size, validators, ranges
     {root}/{digest}-{version}.fits   sparse data file of that version
     {root}/{digest}.lock             cross-process lock (flock)
 
@@ -61,17 +61,18 @@ DEFAULT_TTL_S = 60.0
 DEFAULT_WORKERS = 8
 # Largest single ranged GET; bigger spans are split and fetched concurrently.
 CHUNK_BYTES = 8 * 1024 * 1024
-# Gaps up to this size between wanted ranges are fetched rather than paying a
-# round trip (a 30 ms RTT moves ~ 3 MB at 1 Gbit/s; 256 KiB keeps the
-# over-fetch small on slow links while still merging row-by-row requests).
-DEFAULT_GAP_BYTES = 256 * 1024
+# Gaps up to this size between wanted ranges are fetched rather than paying
+# for another request. Requests run concurrently, so a gap costs bandwidth
+# while a request mostly costs server work; 64 KiB merges row-by-row and
+# tile-by-tile spans without dragging in much the read does not need.
+DEFAULT_GAP_BYTES = 64 * 1024
 # Upper bound on separate requests per ensure(); gaps widen to stay below it.
 MAX_REQUESTS = 256
 # Bytes fetched by the validating GET of a new entry (headers live there).
 OPEN_HEAD_BYTES = 64 * 1024
 # Entries used this recently are never evicted (another reader may be on them).
 EVICT_GRACE_S = 30.0
-_INDEX_VERSION = 1
+_INDEX_VERSION = 1  # bump when the index layout changes
 
 
 class PartialUnsupported(RuntimeError):
@@ -240,10 +241,6 @@ def _flock(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _digest(key: str) -> str:
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
-
-
 def _version_tag(stat: SourceStat) -> str:
     return hashlib.sha256(stat.version.encode("utf-8")).hexdigest()[:12]
 
@@ -254,7 +251,8 @@ class RangeEntry:
     def __init__(self, cache: RangeCache, source: RangeSource) -> None:
         self._cache = cache
         self.source = source
-        self.digest = _digest(source.key)
+        self.key_sha256 = hashlib.sha256(source.key.encode("utf-8")).hexdigest()
+        self.digest = self.key_sha256[:32]
         self.index_path = cache.root / f"{self.digest}.json"
         self.lock_path = cache.root / f"{self.digest}.lock"
         self._lock = threading.RLock()
@@ -277,7 +275,7 @@ class RangeEntry:
             return None
         if not isinstance(raw, dict) or raw.get("version") != _INDEX_VERSION:
             return None
-        if raw.get("key") != self.source.key:
+        if raw.get("key_sha256") != self.key_sha256:
             return None
         return raw
 
@@ -286,7 +284,8 @@ class RangeEntry:
     ) -> None:
         payload = {
             "version": _INDEX_VERSION,
-            "key": self.source.key,
+            # A digest, not the URL: a signed URL's query is a credential.
+            "key_sha256": self.key_sha256,
             "size": stat.size,
             "etag": stat.etag,
             "last_modified": stat.last_modified,
@@ -460,7 +459,12 @@ class RangeEntry:
             # Refresh from the index first: another process may have fetched.
             raw = self._load_index()
             if raw is not None and raw.get("data") == self.data_path.name:
+                before = self.ranges
                 self._adopt(raw)
+                if self.ranges != before:
+                    # Bytes another process fetched: buffered readers of the
+                    # data file must reopen, exactly as for our own fetches.
+                    self.generation += 1
             missing = self.missing(wanted)
             if not missing:
                 _count(ensure_hits=1)

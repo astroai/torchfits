@@ -32,7 +32,16 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar, cast
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Optional,
+    Sequence,
+    TypeVar,
+    cast,
+)
 
 from torchfits._fits_structure import FitsStructureError, HduExtent, iter_fits_hdus
 from torchfits.http_util import HttpBlockedError, HttpRangeNotSatisfied
@@ -57,7 +66,13 @@ HEADER_READAHEAD = 64 * 1024
 
 
 def partial_enabled() -> bool:
-    """False when ``TORCHFITS_HTTP_PARTIAL=0`` forces full downloads."""
+    """False when ``TORCHFITS_HTTP_PARTIAL=0`` forces full downloads.
+
+    Also false where the sparse cache cannot work (no ``os.pread`` /
+    ``os.pwrite``, i.e. Windows).
+    """
+    if not hasattr(os, "pwrite"):
+        return False
     return os.environ.get("TORCHFITS_HTTP_PARTIAL", "").strip().lower() not in (
         "0",
         "false",
@@ -189,6 +204,10 @@ def hdu_index(entry: RangeEntry) -> list[Hdu]:
     with _index_lock:
         found = _index_memo.get(key)
     if found is not None:
+        # The memo outlives the cached bytes (eviction, another cache
+        # directory): make sure every header is still there -- a no-op when
+        # it is, and concurrent ranged GETs instead of a walk when not.
+        entry.ensure([(h.extent.header_start, h.data_start) for h in found], gap=0)
         return found
     reader = entry.reader(readahead=HEADER_READAHEAD)
     try:
@@ -496,6 +515,11 @@ class Localized:
     url: str
     entry: RangeEntry
     hdus: list[Hdu]
+    version: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.version and self.entry.stat is not None:
+            self.version = self.entry.stat.version
 
     @property
     def path(self) -> str:
@@ -524,6 +548,11 @@ class Localized:
         raise PartialUnsupported(f"HDU selector {hdu!r}")
 
     def ensure(self, ranges: Iterable[Range]) -> None:
+        stat = self.entry.stat
+        if stat is None or stat.version != self.version:
+            # The entry moved to another version (a change seen by another
+            # reader of the same URL): this HDU index describes the old one.
+            raise RangeSourceChanged(f"{self.url}: remote file changed")
         self.entry.ensure(ranges)
 
 
@@ -552,18 +581,6 @@ def _run(url: str, plan: Callable[[Localized], _T]) -> _T | None:
 def localize_headers(url: str) -> Localized | None:
     """Cache every header of *url* (metadata reads); ``None`` = fall back."""
     return _run(url, lambda local: local)
-
-
-def localize_hdu(url: str, hdu: Any) -> tuple[Localized, int] | None:
-    """Headers plus the whole data unit of one HDU (``read`` of an HDU)."""
-
-    def plan(local: Localized) -> tuple[Localized, int]:
-        index = local.resolve(hdu)
-        h = local.hdus[index]
-        local.ensure([(h.data_start, h.data_end)])
-        return local, index
-
-    return _run(url, plan)
 
 
 def localize_subset(
@@ -691,7 +708,9 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
         return path, hdu
     from .paths import guard_fits_path
 
-    guard_fits_path(path, cfitsio_opens=False)
+    # Same contract as read(): https needs a libcurl build here, because a
+    # file partial reads cannot serve falls back to CFITSIO's driver.
+    guard_fits_path(path)
     local = localize_headers(path)
     if local is None:
         return path, hdu
@@ -701,3 +720,156 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
     elif isinstance(hdu, str) and hdu.strip().lower() != "auto":
         hdu = local.resolve(hdu)
     return local.path, hdu
+
+
+def localize_read(
+    path: str,
+    hdu: Any,
+    *,
+    columns: Optional[Sequence[str]] = None,
+    start_row: int = 1,
+    num_rows: int = -1,
+    mode: str = "auto",
+    autodetect_hdu: Callable[[str], int] | None = None,
+) -> tuple[str, Any]:
+    """``(path, hdu)`` for ``torchfits.read`` of a possibly remote *path*.
+
+    Fetches the headers plus, per requested HDU, its whole data unit -- or,
+    for a table, the requested row window and columns -- and returns the
+    sparse local copy. Unchanged when partial reads are off or impossible.
+    """
+    if not (partial_enabled() and is_partial_url(path)):
+        return path, hdu
+
+    def plan(local: Localized) -> tuple[str, Any]:
+        target = hdu
+        if target is None or (
+            isinstance(target, str) and target.strip().lower() == "auto"
+        ):
+            if autodetect_hdu is None:
+                raise PartialUnsupported("HDU autodetection unavailable")
+            target = int(autodetect_hdu(local.path))
+        if isinstance(target, (list, tuple)):
+            for item in target:
+                h = local.hdus[local.resolve(item)]
+                local.ensure([(h.data_start, h.data_end)])
+            return local.path, target
+        index = local.resolve(target)
+        h = local.hdus[index]
+        if h.is_table and mode != "image":
+            ensure_table_rows(
+                local,
+                index,
+                columns=columns,
+                row_ranges=row_ranges_for(start_row=start_row, num_rows=num_rows),
+            )
+        else:
+            local.ensure([(h.data_start, h.data_end)])
+        return local.path, index
+
+    found = _run(path, plan)
+    return (path, hdu) if found is None else found
+
+
+# Rows a lazy remote scan fetches per window: whole batches, about this many
+# bytes of rows (a larger window amortizes the request latency).
+SCAN_WINDOW_BYTES = 8 * 1024 * 1024
+
+
+@dataclass
+class RemoteScan:
+    """A remote table scan that fetches its rows window by window."""
+
+    local: Localized
+    index: int
+    columns: Optional[Sequence[str]]
+    first: int  # 0-based first row
+    stop: int  # 0-based end row (exclusive)
+    window: int  # rows per window (a multiple of the batch size)
+
+    @property
+    def path(self) -> str:
+        return self.local.path
+
+    def _ensure(self, a: int, b: int) -> None:
+        ensure_table_rows(
+            self.local, self.index, columns=self.columns, row_ranges=[(a, b)]
+        )
+
+    def iterate(
+        self, run: Callable[[Any], Iterable[_T]], row_slice: Any
+    ) -> Iterator[_T]:
+        """Yield ``run((a, b))`` over each window, prefetching the next one.
+
+        Windows are whole multiples of the batch size starting at the scan's
+        first row, so the batches are exactly those of a local scan.
+        """
+        windows = [
+            (a, min(self.stop, a + self.window))
+            for a in range(self.first, self.stop, self.window)
+        ]
+        return self._iterate(run, row_slice, windows)
+
+    def _iterate(
+        self,
+        run: Callable[[Any], Iterable[_T]],
+        row_slice: Any,
+        windows: list[Range],
+    ) -> Iterator[_T]:
+        if not windows:
+            yield from run(row_slice)
+            return
+        ahead: threading.Thread | None = None
+        for i, (a, b) in enumerate(windows):
+            if i + 1 < len(windows):
+                nxt = windows[i + 1]
+                ahead = threading.Thread(
+                    target=self._prefetch,
+                    args=nxt,
+                    name="torchfits-scan-prefetch",
+                    daemon=True,
+                )
+                ahead.start()
+            # Fetched by the previous window's prefetch (waits for it while it
+            # runs); an error there is raised here, by the read's own fetch.
+            self._ensure(a, b)
+            yield from run((a, b))
+        if ahead is not None:
+            ahead.join()
+
+    def _prefetch(self, a: int, b: int) -> None:
+        try:
+            self._ensure(a, b)
+        except Exception:  # noqa: BLE001 - the consumer's own fetch reports it
+            _log.debug("prefetch of rows [%d, %d) failed", a, b, exc_info=True)
+
+
+def remote_scan(
+    url: str,
+    hdu: Any,
+    *,
+    columns: Optional[Sequence[str]],
+    row_slice: Any,
+    batch_size: int,
+) -> RemoteScan | None:
+    """A :class:`RemoteScan` of a table HDU of *url*; ``None`` = fall back."""
+    if not (partial_enabled() and is_partial_url(url)):
+        return None
+    from torchfits._table.utils import _normalize_row_slice
+
+    start_row, num_rows = _normalize_row_slice(row_slice)
+
+    def plan(local: Localized) -> RemoteScan:
+        index = local.resolve(hdu)
+        h = local.hdus[index]
+        if not h.is_table:
+            # Not a table: the reader raises its own error from the headers.
+            return RemoteScan(local, index, columns, 0, 0, 1)
+        nrows = h.int("NAXIS2", 0)
+        first = min(nrows, max(0, start_row - 1))
+        stop = nrows if num_rows < 0 else min(nrows, first + num_rows)
+        rowbytes = max(1, h.int("NAXIS1", 1))
+        per_window = max(1, SCAN_WINDOW_BYTES // (rowbytes * max(1, batch_size)))
+        return RemoteScan(local, index, columns, first, stop, per_window * batch_size)
+
+    return _run(url, plan)

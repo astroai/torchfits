@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import threading
 from typing import Any, Callable, Optional, Tuple, Type, cast
 
 from torch import Tensor
 
 from .device import to_device, validate_device
-from .http_subset import HttpRangeUnsupported, read_subset_http
 from ._hdu_lookup import (
     call_with_lookup,
     raise_hdu_index_error,
@@ -15,7 +16,6 @@ from ._hdu_lookup import (
     resolve_hdu_name,
 )
 from .paths import require_bz2_support
-from torchfits.http_util import HttpRangeNotSatisfied
 
 
 def _remote_helpers() -> tuple[
@@ -46,9 +46,12 @@ def read_subset(
     is_http_url, is_vos_path, resolve_local_path = _remote_helpers()
     source = path
     if is_http_url(path):
-        try:
-            return read_subset_http(path, hdu, x1, y1, x2, y2)
-        except (HttpRangeUnsupported, HttpRangeNotSatisfied):
+        # Partial read: fetch the headers and the rows (or compressed tiles)
+        # the window needs into the range cache, then cut out locally.
+        localized = _localize_subset(path, hdu, x1, y1, x2, y2)
+        if localized is not None:
+            path, hdu = localized
+        else:
             path = resolve_local_path(path)
     elif is_vos_path(path):
         path = resolve_local_path(path)
@@ -81,6 +84,21 @@ def read_subset(
         raise
 
 
+def _localize_subset(
+    url: str, hdu: int | str, x1: int, y1: int, x2: int, y2: int
+) -> tuple[str, int] | None:
+    """Sparse local copy holding what a window of *url* needs, or ``None``."""
+    from .remote_partial import is_partial_url, localize_subset, partial_enabled
+
+    if not (partial_enabled() and is_partial_url(url)):
+        return None
+    found = localize_subset(url, hdu, x1, y1, x2, y2)
+    if found is None:
+        return None
+    local, index = found
+    return local.path, index
+
+
 def _open_cached_copy(url: str, path: str, hdu: int | str) -> Any:
     """``cpp.SubsetReader`` on a downloaded copy; failures name the URL."""
     import torchfits._C as cpp
@@ -96,6 +114,92 @@ def _open_cached_copy(url: str, path: str, hdu: int | str) -> Any:
         raise RuntimeError(
             f"{exc} (reading the cached copy of {url} at {path})"
         ) from exc
+
+
+class _RemoteSubset:
+    """Cutouts of one HDU of an http(s) URL through the range cache.
+
+    Each cutout fetches what its window needs into the sparse local copy and
+    reads it with a native ``SubsetReader`` on that copy. The native reader is
+    reopened whenever new bytes landed since it was opened, because CFITSIO
+    buffers (and its decompressed-tile cache) may hold blocks read before
+    they were fetched.
+    """
+
+    def __init__(self, url: str, hdu: int | str, local: Any, index: int) -> None:
+        self.url = url
+        self.hdu_arg = hdu
+        self.local = local
+        self.index = index
+        self._pid = os.getpid()
+        self._native: Any = None
+        self._generation = -1
+        # One cutout at a time: a fetch may swap the native reader.
+        self._lock = threading.Lock()
+        h = local.hdus[index]
+        prefix = "ZNAXIS" if h.is_compressed_image else "NAXIS"
+        self.shape = (h.int(f"{prefix}2", 0), h.int(f"{prefix}1", 0))
+
+    @classmethod
+    def open(cls, url: str, hdu: int | str) -> _RemoteSubset | None:
+        from .remote_partial import is_partial_url, localize_headers, partial_enabled
+
+        if not (partial_enabled() and is_partial_url(url)):
+            return None
+        local = localize_headers(url)
+        if local is None:
+            return None
+        index = local.resolve(hdu)
+        h = local.hdus[index]
+        if not (h.is_compressed_image or h.xtension in ("PRIMARY", "IMAGE")):
+            raise ValueError(f"HDU {hdu!r} of {url} is not an image")
+        return cls(url, hdu, local, index)
+
+    def _relocalize(self) -> None:
+        from .remote_partial import localize_headers
+
+        local = localize_headers(self.url)
+        if local is None:
+            raise OSError(f"{self.url}: partial read no longer possible")
+        self.close()
+        self.local = local
+        self.index = local.resolve(self.hdu_arg)
+        self._pid = os.getpid()
+
+    def read(self, x1: int, y1: int, x2: int, y2: int) -> Tensor:
+        if os.getpid() != self._pid:
+            # A forked child may have inherited the lock held mid-cutout.
+            self._lock = threading.Lock()
+        with self._lock:
+            return self._read(x1, y1, x2, y2)
+
+    def _read(self, x1: int, y1: int, x2: int, y2: int) -> Tensor:
+        from .range_fetch import RangeSourceChanged
+        from .remote_partial import ensure_subset
+
+        if os.getpid() != self._pid:
+            # A forked worker: its own entry, pool and native handle.
+            self._native = None
+            self._relocalize()
+        try:
+            ensure_subset(self.local, self.index, x1, y1, x2, y2)
+        except RangeSourceChanged:
+            # The remote file changed: read the new version from now on.
+            self._relocalize()
+            ensure_subset(self.local, self.index, x1, y1, x2, y2)
+        entry = self.local.entry
+        if self._native is None or self._generation != entry.generation:
+            self.close()
+            self._native = _open_cached_copy(self.url, self.local.path, self.index)
+            self._generation = entry.generation
+        return cast(Tensor, self._native.read(x1, y1, x2, y2))
+
+    def close(self) -> None:
+        if self._native is not None:
+            try:
+                self._native.close()
+            finally:
+                self._native = None
 
 
 class SubsetReader:
@@ -115,26 +219,16 @@ class SubsetReader:
         if isinstance(hdu, int) and hdu < 0:
             raise_hdu_index_error(path, hdu)
         validate_device(device)
-        self._http_url: str | None = None
-        self._http_hdu: int | str = hdu
         self._device = device
         self._reader: Any = None
-        self._shape: Tuple[int, int] | None = None
-        self._http_meta: Any = None
+        self._remote: _RemoteSubset | None = None
 
         is_http_url, is_vos_path, resolve_local_path = _remote_helpers()
         if is_http_url(path):
-            try:
-                from .http_subset import locate_uncompressed_2d
-
-                meta = locate_uncompressed_2d(path, hdu)
-                self._http_url = path
-                self._http_meta = meta
-                self._shape = (int(meta["naxis2"]), int(meta["naxis1"]))
-                return
-            except (HttpRangeUnsupported, HttpRangeNotSatisfied):
+            self._remote = _RemoteSubset.open(path, hdu)
+            if self._remote is None:
                 self._reader = _open_cached_copy(path, resolve_local_path(path), hdu)
-                return
+            return
         elif is_vos_path(path):
             self._reader = _open_cached_copy(path, resolve_local_path(path), hdu)
             return
@@ -146,45 +240,19 @@ class SubsetReader:
 
     @property
     def hdu(self) -> int:
-        if self._http_url is not None:
-            return int(self._http_hdu) if isinstance(self._http_hdu, int) else -1
+        if self._remote is not None:
+            return self._remote.index
         return int(self._reader.hdu)
 
     @property
     def shape(self) -> Tuple[int, int]:
-        if self._shape is not None:
-            return self._shape
+        if self._remote is not None:
+            return self._remote.shape
         return int(self._reader.height), int(self._reader.width)
 
     def read_subset(self, x1: int, y1: int, x2: int, y2: int) -> Tensor:
-        if self._http_url is not None:
-            try:
-                out: Tensor = read_subset_http(
-                    self._http_url,
-                    self._http_hdu,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    _meta=self._http_meta,
-                )
-            except (HttpRangeUnsupported, HttpRangeNotSatisfied):
-                _, _, resolve_local_path = _remote_helpers()
-                path = resolve_local_path(self._http_url)
-                # Build the replacement *before* clearing any state: this open
-                # is the one step that can fail, and committing early used to
-                # leave the reader with _reader=None and no remote URL, so
-                # every later call raised "AttributeError: 'NoneType' object
-                # has no attribute 'read'" instead of the real error and the
-                # HTTP route it could still retry was gone for good (r2-027).
-                reader = _open_cached_copy(self._http_url, path, self._http_hdu)
-                self._http_url = None
-                self._http_meta = None
-                self._reader = reader
-                self._shape = None
-                out = cast(
-                    Tensor, self._reader.read(int(x1), int(y1), int(x2), int(y2))
-                )
+        if self._remote is not None:
+            out = self._remote.read(int(x1), int(y1), int(x2), int(y2))
         else:
             out = cast(Tensor, self._reader.read(int(x1), int(y1), int(x2), int(y2)))
         if str(self._device) != "cpu":
@@ -192,6 +260,8 @@ class SubsetReader:
         return out
 
     def close(self) -> None:
+        if self._remote is not None:
+            self._remote.close()
         if self._reader is not None:
             self._reader.close()
 

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Iterator
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from .._io_engine.paths import coerce_fits_path, guard_fits_path
+
+if TYPE_CHECKING:
+    from .._io_engine.remote_partial import RemoteScan
 from .._string_decode import DecodeSpec
 from .._table.utils import _require_pyarrow
 from .._table.write import _resolve_table_hdu_index_and_columns
@@ -21,6 +24,100 @@ from ._read_scan import (
 )
 from ._read_schema import _empty_table_with_schema, _validate_projection_columns, schema
 from ._read_where import _read_table_with_where
+
+
+def _localize_remote_table(
+    path: Any,
+    hdu: Any,
+    *,
+    columns: Optional[list[str]] = None,
+    row_slice: Optional[slice | tuple[int, int]] = None,
+    rows: Optional[list[int]] = None,
+    where: Optional[str] = None,
+    start_row: int = 1,
+    num_rows: int = -1,
+) -> tuple[Any, Any]:
+    """``(path, hdu)`` for a table read of a possibly remote *path*.
+
+    An http(s) URL becomes its sparse local copy holding the headers and the
+    requested row window of the projected (and ``where=``) columns, plus
+    their heap cells; ``hdu`` becomes an index. Anything else is unchanged.
+    """
+    if not (
+        isinstance(path, str) and path[:8].lower().startswith(("http://", "https://"))
+    ):
+        return path, hdu
+    from .._io_engine.remote_partial import (
+        is_partial_url,
+        localize_table,
+        partial_enabled,
+        row_ranges_for,
+    )
+
+    if not (partial_enabled() and is_partial_url(path)):
+        return path, hdu
+    from .utils import _normalize_row_slice
+
+    if row_slice is not None:
+        start_row, num_rows = _normalize_row_slice(row_slice)
+    ranges = row_ranges_for(start_row=start_row, num_rows=num_rows)
+    if rows is not None:
+        picked = row_ranges_for(rows=rows)
+        if picked is None:
+            ranges = None
+        elif row_slice is None:
+            ranges = picked
+        elif ranges is not None:
+            ranges = [*ranges, *picked]
+    found = localize_table(
+        path, hdu, columns=columns or None, row_ranges=ranges, where=where
+    )
+    if found is None:
+        return path, hdu
+    local, index = found
+    return local.path, index
+
+
+def _localize_remote_scan(
+    path: Any,
+    hdu: Any,
+    *,
+    columns: Optional[list[str]],
+    row_slice: Optional[slice | tuple[int, int]],
+    where: Optional[str],
+    batch_size: int,
+    lazy: bool = True,
+) -> tuple[Any, Any, RemoteScan | None]:
+    """``(path, hdu, windows)`` for a scan of a possibly remote *path*.
+
+    Without ``where=`` (and when *lazy*), a remote scan fetches its rows one
+    window at a time, the next window in the background, instead of all of
+    them before the first batch: ``windows`` is then a
+    :class:`remote_partial.RemoteScan` whose ``iterate`` drives the scan.
+    Otherwise this is :func:`_localize_remote_table` and ``windows`` is None.
+    """
+    if not (
+        lazy
+        and where is None
+        and isinstance(path, str)
+        and path[:8].lower().startswith(("http://", "https://"))
+    ):
+        local_path, index = _localize_remote_table(
+            path, hdu, columns=columns, row_slice=row_slice, where=where
+        )
+        return local_path, index, None
+    from .._io_engine.remote_partial import remote_scan
+
+    found = remote_scan(
+        path,
+        hdu,
+        columns=columns or None,
+        row_slice=row_slice,
+        batch_size=batch_size,
+    )
+    if found is None:
+        return path, hdu, None
+    return found.path, found.index, found
 
 
 _COMPLEX_ERR = (
@@ -141,6 +238,16 @@ def scan(
     guard_fits_path(path)
     _validate_scan_request(row_slice=row_slice, batch_size=batch_size, backend=backend)
     encoding = DecodeSpec(encoding, decode_errors)
+    path, hdu, windows = _localize_remote_scan(
+        path,
+        hdu,
+        columns=columns,
+        row_slice=row_slice,
+        where=where,
+        batch_size=batch_size,
+        # The shape_cells branch re-enters scan() on the local copy.
+        lazy=not shape_cells,
+    )
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     header, columns = _read_prelude(path, hdu, columns, where)
@@ -167,22 +274,28 @@ def scan(
                 decode_errors=decode_errors,
             )
             return (shape_arrow_data(pa, batch, shapes) for batch in batches)
-    return _scan_iter(
-        path,
-        hdu=hdu,
-        columns=columns,
-        row_slice=row_slice,
-        where=where,
-        batch_size=batch_size,
-        mmap=mmap,
-        decode_bytes=decode_bytes,
-        encoding=encoding,
-        strip=strip,
-        include_fits_metadata=include_fits_metadata,
-        apply_fits_nulls=apply_fits_nulls,
-        backend=backend,
-        header=header,
-    )
+
+    def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[Any]:
+        return _scan_iter(
+            path,
+            hdu=hdu,
+            columns=columns,
+            row_slice=rows,
+            where=where,
+            batch_size=batch_size,
+            mmap=mmap,
+            decode_bytes=decode_bytes,
+            encoding=encoding,
+            strip=strip,
+            include_fits_metadata=include_fits_metadata,
+            apply_fits_nulls=apply_fits_nulls,
+            backend=backend,
+            header=header,
+        )
+
+    if windows is not None:
+        return windows.iterate(run, row_slice)
+    return run(row_slice)
 
 
 def read(
@@ -209,6 +322,9 @@ def read(
     backend = validate_table_backend(backend)
     encoding = DecodeSpec(encoding, decode_errors)
     pa = _require_pyarrow()
+    path, hdu = _localize_remote_table(
+        path, hdu, columns=columns, row_slice=row_slice, rows=rows, where=where
+    )
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     header, columns = _read_prelude(path, hdu, columns, where)
@@ -333,6 +449,14 @@ def read_torch(
     """
     path = coerce_fits_path(path)
     guard_fits_path(path)
+    path, hdu = _localize_remote_table(
+        path,
+        hdu,
+        columns=columns,
+        where=where,
+        start_row=start_row,
+        num_rows=num_rows,
+    )
     if not (isinstance(hdu, int) and columns is None):
         _header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
     import torchfits
@@ -386,25 +510,37 @@ def scan_torch(
         from .._where import parse_where_expression
 
         parse_where_expression(where)  # a malformed predicate fails here
+    path, hdu, windows = _localize_remote_scan(
+        path,
+        hdu,
+        columns=columns,
+        row_slice=row_slice,
+        where=where,
+        batch_size=batch_size,
+    )
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     # Torch dict scans serve complex columns, so only the projection is
     # validated here (r5a-03).
     header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
     shapes = _cell_shapes(path, hdu, header, columns) if shape_cells else {}
-    batches = _scan_torch_iter(
-        path,
-        hdu=hdu,
-        columns=columns,
-        row_slice=row_slice,
-        batch_size=batch_size,
-        mmap=mmap,
-        device=device,
-        non_blocking=non_blocking,
-        pin_memory=pin_memory,
-        header=header,
-        where=where,
-    )
+
+    def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[dict[str, Any]]:
+        return _scan_torch_iter(
+            path,
+            hdu=hdu,
+            columns=columns,
+            row_slice=rows,
+            batch_size=batch_size,
+            mmap=mmap,
+            device=device,
+            non_blocking=non_blocking,
+            pin_memory=pin_memory,
+            header=header,
+            where=where,
+        )
+
+    batches = windows.iterate(run, row_slice) if windows is not None else run(row_slice)
     if not shapes:
         return batches
     from ._cell_shape import shape_torch_columns
