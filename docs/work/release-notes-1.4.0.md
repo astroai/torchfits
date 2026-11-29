@@ -57,6 +57,21 @@ without loading them, and compress images with fpack's controls.
   replaced, and cached copies are dropped. In place (not atomic) by default;
   `atomic=True` publishes an edited copy instead.
 
+- **Header edits in one call.** `torchfits.update_header(path, {"OBJECT":
+  "NGC 1234"}, hdu=0)` sets, deletes (`delete=`), renames (`rename=`) and
+  appends `HISTORY`/`COMMENT` lines in place, on the same code path as
+  `torchfits setkey`: the cards go into the header padding when they fit
+  (same inode, no other byte moves), else the file is replaced atomically;
+  `CHECKSUM`/`DATASUM` stay valid; structural keywords are refused before
+  anything is written. Converting a table is one call too:
+  `torchfits.table.write_parquet("cat.parquet", "cat.fits", where=...)`.
+
+  ```python
+  import torchfits
+
+  torchfits.update_header("science.fits", {"OBJECT": ("NGC 1234", "target")})
+  ```
+
 - **Streaming table writes: append, quantize, integer nulls.**
   `table.writer(path, append=True)` adds the table as a new HDU of an
   existing file (published atomically on close, the file's HDUs
@@ -419,6 +434,11 @@ Runnable examples for each feature:
 
 ### Behaviour changes
 
+- `torchfits setkey` refuses a keyword CFITSIO would rewrite (`-k BAD=K`
+  used to set `BADK`) and finds a `HIERARCH` keyword in any case
+  (`--delete "eso det dit"`); deleting or renaming `CHECKSUM`/`DATASUM` is a
+  usage error before any edit (it failed midway before), and a
+  whole-file-compressed input (`.gz`) is refused with a message saying so.
 - Error types and messages (all still instances of the 1.3 types):
   a non-FITS, empty or truncated file raises `FITSFormatError` /
   `TruncatedFITSError` (`OSError` and `RuntimeError`); a table call on an

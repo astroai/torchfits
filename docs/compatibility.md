@@ -266,7 +266,7 @@ tables:
 | Nulls in vector / N-D cells | Supported | Written in the fixed `TFORM` as NaN (floats) or a `TNULL` sentinel (integers); nulls are per element |
 | `HIERARCH` keywords | Supported | Written for keywords longer than 8 characters or with spaces; read back under the bare name |
 | Long strings (`CONTINUE`, `LONGSTRN`) | Supported | Read and written; a write declares `LONGSTRN` |
-| In-place header edits | Supported | `write_checksums()` and `torchfits setkey` reuse header padding; a header that must grow is rewritten to a copy published atomically |
+| In-place header edits | Supported | `write_checksums()`, `update_header()` and `torchfits setkey` reuse header padding; a header that must grow is rewritten to a copy published atomically |
 
 ---
 

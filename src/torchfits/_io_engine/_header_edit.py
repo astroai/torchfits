@@ -1,0 +1,476 @@
+"""Keyword edits of an existing header: :func:`torchfits.update_header` and
+``torchfits setkey`` share this one planner and applier.
+
+An edit is validated against each target HDU's current header before any
+byte is written, so a refused edit leaves the file untouched. It is then
+applied through CFITSIO card update/delete only -- never a full header
+replay, which would duplicate HISTORY/COMMENT blocks -- inside
+:func:`._header_space.edit_header_safely`: in place when the new cards fit
+in the header's blank padding, else on a copy published atomically. An HDU
+that carried ``CHECKSUM``/``DATASUM`` gets them recomputed afterwards.
+
+Torch-free: only header metadata and the native card writers are used.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping, Sequence
+
+# Cards that define the HDU's data layout. CFITSIO maintains them; an edit
+# would either be dropped silently or corrupt the file, so they are refused.
+STRUCTURAL_KEY = re.compile(
+    r"^(SIMPLE|XTENSION|BITPIX|NAXIS[0-9]*|PCOUNT|GCOUNT|TFIELDS|TFORM[0-9]+"
+    r"|TBCOL[0-9]+|EXTEND|THEAP|END)$"
+)
+# Tile-compression cards: on a compressed HDU they describe how to rebuild
+# the image from the tile table.
+COMPRESSION_KEY = re.compile(
+    r"^Z(IMAGE|SIMPLE|TENSION|EXTEND|BITPIX|NAXIS[0-9]*|TILE[0-9]+|CMPTYPE"
+    r"|NAME[0-9]+|VAL[0-9]+|QUANTIZ|DITHER0|PCOUNT|GCOUNT|BLANK|SCALE|ZERO"
+    r"|MASKCMP|HECKSUM|DATASUM|THEAP)$"
+)
+CHECKSUM_KEYS = frozenset({"CHECKSUM", "DATASUM"})
+_COMPRESSION_CARDS = ("ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZTILE1")
+_SHORT_KEY = re.compile(r"[A-Z0-9_-]{1,8}")
+_HIERARCH_KEY = re.compile(r"[A-Z0-9_.-]+(?: +[A-Z0-9_.-]+)*")
+_NOT_VALUED = frozenset({"HISTORY", "COMMENT", "CONTINUE"})
+
+
+def normalize_keyword(raw: Any) -> str:
+    """The card name for *raw*: short keys uppercased, long ones HIERARCH.
+
+    A name longer than 8 characters or containing a space becomes an
+    upper-cased ``HIERARCH`` card (ESO convention), as the writers spell it.
+    Characters CFITSIO would silently drop (``=``, ``/``, ...) are refused:
+    they would make it write a different keyword.
+    """
+    if not isinstance(raw, str):
+        raise TypeError(f"a header keyword must be a str, got {type(raw).__name__}")
+    key = raw.strip()
+    if not key or key.upper() in _NOT_VALUED:
+        raise ValueError(
+            f"keyword {raw!r} must be a normal FITS card (not HISTORY/COMMENT)"
+        )
+    upper = key.upper()
+    if upper.startswith("HIERARCH "):
+        bare = upper[len("HIERARCH ") :].strip()
+    elif " " in key or len(key) > 8:
+        bare = upper
+    elif _SHORT_KEY.fullmatch(upper):
+        return upper
+    else:
+        raise ValueError(
+            f"keyword {raw!r} is not a valid FITS keyword: a keyword of up to 8 "
+            "characters uses only A-Z, 0-9, '-' and '_' (write "
+            f"'HIERARCH {key}' for a free-form name)"
+        )
+    if not _HIERARCH_KEY.fullmatch(bare):
+        raise ValueError(
+            f"keyword {raw!r} is not a valid HIERARCH keyword: use letters, "
+            "digits, '-', '_', '.' and spaces"
+        )
+    return f"HIERARCH {bare}"
+
+
+def reject_structural(key: str, *, compressed: bool = False, where: str = "") -> None:
+    """Refuse a card that describes the HDU's layout (``ValueError``)."""
+    name = key.upper()
+    if STRUCTURAL_KEY.match(name) or (compressed and COMPRESSION_KEY.match(name)):
+        prefix = f"{where}: " if where else ""
+        raise ValueError(
+            f"{prefix}{key} is a structural keyword and cannot be edited "
+            "(CFITSIO maintains it from the data layout)"
+        )
+
+
+def check_value(key: str, value: Any) -> Any:
+    """A header value CFITSIO can write, or ``TypeError``/``ValueError``.
+
+    Checked before any card is written, so a bad value in a batch never
+    leaves the earlier cards of that batch applied.
+    """
+    from .._hdu.header import _normalize_header_value
+
+    value = _normalize_header_value(value)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{key}: FITS cannot store the value {value!r}")
+        return value
+    if isinstance(value, complex):
+        if not (math.isfinite(value.real) and math.isfinite(value.imag)):
+            raise ValueError(f"{key}: FITS cannot store the value {value!r}")
+        return value
+    if isinstance(value, str):
+        _check_text(key, value)
+        return value
+    raise TypeError(
+        f"{key}: a header value must be str, int, float, bool, complex or None, "
+        f"got {type(value).__name__}"
+    )
+
+
+def _check_text(key: str, text: str) -> None:
+    if not text.isascii() or not (text.isprintable() or text == ""):
+        raise ValueError(f"{key}: FITS header text must be printable ASCII: {text!r}")
+
+
+def _is_compressed_image(header: Any) -> bool:
+    from .hdu_api import _header_truthy
+
+    if _header_truthy(header.get("ZIMAGE")):
+        return True
+    return any(card in header for card in _COMPRESSION_CARDS)
+
+
+def _header_key(header: Any, key: str) -> str | None:
+    """The spelling under which ``key`` is stored in ``header``, if present.
+
+    :func:`normalize_keyword` spells long keys ``HIERARCH X``, but a parsed
+    header stores a HIERARCH card under its bare name ``X``.
+    """
+    if key in header:
+        return key
+    if key.upper().startswith("HIERARCH "):
+        bare = key[len("HIERARCH ") :].strip()
+        if bare in header:
+            return bare
+    return None
+
+
+@dataclass(frozen=True)
+class HeaderEdit:
+    """A validated, file-independent edit request.
+
+    Applied to each HDU in this order: ``deletes``, ``renames``, ``sets``,
+    ``history``, ``comments``, then the checksum refresh/stamp.
+    """
+
+    sets: tuple[tuple[str, Any, str | None], ...] = ()
+    deletes: tuple[str, ...] = ()
+    renames: tuple[tuple[str, str], ...] = ()
+    history: tuple[str, ...] = ()
+    comments: tuple[str, ...] = ()
+    stamp: bool = False
+
+    def named_keys(self) -> set[str]:
+        keys = {*self.deletes, *(k for k, _v, _c in self.sets)}
+        for old, new in self.renames:
+            keys.update((old, new))
+        return keys
+
+
+def prepare_edit(
+    *,
+    sets: Iterable[tuple[str, Any, str | None]] = (),
+    deletes: Iterable[str] = (),
+    renames: Iterable[tuple[str, str]] = (),
+    history: Iterable[str] = (),
+    comments: Iterable[str] = (),
+    stamp: bool = False,
+    stamp_option: str = "checksum='write'",
+) -> HeaderEdit:
+    """Normalize and validate the file-independent parts of an edit.
+
+    *stamp_option* names the caller's stamping switch in the error raised
+    when a stamped edit also names CHECKSUM/DATASUM.
+    """
+    del_keys = tuple(normalize_keyword(raw) for raw in deletes)
+    rename_pairs: list[tuple[str, str]] = []
+    for old_raw, new_raw in renames:
+        old_key, new_key = normalize_keyword(old_raw), normalize_keyword(new_raw)
+        if old_key == new_key:
+            raise ValueError(f"rename {old_raw}={new_raw} names the same keyword")
+        rename_pairs.append((old_key, new_key))
+    set_cards: list[tuple[str, Any, str | None]] = []
+    for raw, value, comment in sets:
+        key = normalize_keyword(raw)
+        if comment is not None:
+            if not isinstance(comment, str):
+                raise TypeError(f"{key}: a card comment must be a str")
+            _check_text(key, comment)
+        set_cards.append((key, check_value(key, value), comment or None))
+    named = {*del_keys, *(k for pair in rename_pairs for k in pair)}
+    if stamp and (named | {k for k, _v, _c in set_cards}) & CHECKSUM_KEYS:
+        raise ValueError(
+            f"{stamp_option} computes CHECKSUM/DATASUM; do not also edit them"
+        )
+    for key in (*del_keys, *(k for pair in rename_pairs for k in pair)):
+        reject_structural(key)
+        if key.upper() in CHECKSUM_KEYS:
+            # CFITSIO refuses to delete them; a rename would leave a stale one.
+            raise ValueError(
+                f"{key} cannot be deleted or renamed: it is recomputed after "
+                "the edit, or stamped on request"
+            )
+    for key, _value, _comment in set_cards:
+        reject_structural(key)
+    texts: dict[str, tuple[str, ...]] = {}
+    for label, lines in (("HISTORY", history), ("COMMENT", comments)):
+        if isinstance(lines, str):
+            lines = (lines,)
+        texts[label] = tuple(str(line) for line in lines)
+        for line in texts[label]:
+            _check_text(label, line)
+    return HeaderEdit(
+        sets=tuple(set_cards),
+        deletes=del_keys,
+        renames=tuple(rename_pairs),
+        history=texts["HISTORY"],
+        comments=texts["COMMENT"],
+        stamp=bool(stamp),
+    )
+
+
+@dataclass
+class HduPlan:
+    hdu: int
+    ops: list[tuple[Any, ...]]
+    refresh_sums: bool
+    need: int  # upper bound of cards the edit adds to this header
+
+
+def _missing(path: str, hdu: int, key: str, header: Any) -> Exception:
+    from .._errors import KeywordNotFoundError
+
+    shown = key[len("HIERARCH ") :].strip() if key.startswith("HIERARCH ") else key
+    return KeywordNotFoundError.for_keys(
+        [shown], header.keys(), path=path, hdu=hdu, hint=""
+    )
+
+
+def plan_edit(path: str, hdus: Sequence[int], edit: HeaderEdit) -> list[HduPlan]:
+    """Validate *edit* against *path*'s headers and resolve the card ops.
+
+    Read-only. Raises ``ValueError`` (structural / compression keyword,
+    rename onto an existing keyword) or :class:`KeywordNotFoundError` (a
+    deleted or renamed keyword the HDU lacks), naming the file and HDU.
+    """
+    from .._hdu.header import Header
+    from ._header_space import cards_needed
+    from .hdu_api import autodetect_hdu, get_header
+
+    plans: list[HduPlan] = []
+    for hdu in hdus:
+        original = get_header(path, hdu, autodetect_hdu=autodetect_hdu)
+        header = Header(original)
+        where = f"{path}[{hdu}]"
+        # An HDU that carried CHECKSUM/DATASUM gets them recomputed after the
+        # edit (as fthedit / astropy do); a stale CHECKSUM would make verify
+        # fail. Edits that set those cards themselves are left as requested.
+        refresh = edit.stamp or (
+            any(k in header for k in CHECKSUM_KEYS)
+            and not edit.named_keys() & CHECKSUM_KEYS
+        )
+        if _is_compressed_image(header):
+            for key in edit.named_keys():
+                reject_structural(key, compressed=True, where=where)
+        ops: list[tuple[Any, ...]] = []
+        for del_key in edit.deletes:
+            present = _header_key(header, del_key)
+            if present is None:
+                raise _missing(path, hdu, del_key, header)
+            ops.append(("delete", present))
+            del header[present]
+        for old_key, new_key in edit.renames:
+            present = _header_key(header, old_key)
+            if present is None:
+                raise _missing(path, hdu, old_key, header)
+            if _header_key(header, new_key) is not None:
+                raise ValueError(
+                    f"{where}: cannot rename {old_key} to {new_key}: "
+                    f"{new_key} already exists"
+                )
+            card = next(c for c in header.cards if c.key == present)
+            ops.append(("set", new_key, card.value, card.comment or None))
+            ops.append(("delete", present))
+            header[new_key] = card.value
+            del header[present]
+        for key, value, comment in edit.sets:
+            ops.append(("set", key, value, comment))
+            header[key] = value
+        ops.extend(("history", line) for line in edit.history)
+        ops.extend(("comment", line) for line in edit.comments)
+        if edit.stamp:
+            ops.append(("checksum",))
+        updates: list[tuple[str, Any]] = [
+            (op[1], op[2]) for op in ops if op[0] == "set"
+        ]
+        if edit.history:
+            updates.append(("HISTORY", list(edit.history)))
+        if edit.comments:
+            updates.append(("COMMENT", list(edit.comments)))
+        need = cards_needed(original, updates)
+        if refresh and ops:
+            need += sum(key not in original for key in CHECKSUM_KEYS)
+        plans.append(HduPlan(hdu, ops, refresh, need))
+    return plans
+
+
+def apply_plan(path: str, plans: Sequence[HduPlan]) -> bool:
+    """Apply *plans* to *path*; ``True`` when edited in place.
+
+    Edits that fit in each header's blank padding change only header bytes;
+    one that needs another 2880-byte block would make CFITSIO shift the rest
+    of the file inside it, so it runs on a copy published atomically instead.
+    """
+    from ._header_space import edit_header_safely
+
+    needs = {plan.hdu: plan.need for plan in plans}
+    in_place = edit_header_safely(path, needs, lambda target: _apply(target, plans))
+    from .caches import invalidate_path_caches
+
+    invalidate_path_caches(path)
+    return in_place
+
+
+def _apply(path: str, plans: Sequence[HduPlan]) -> None:
+    from .. import io as _io
+    from .._hdu.header import Header
+
+    for plan in plans:
+        cards = Header()
+        for op in plan.ops:
+            kind = op[0]
+            if kind == "delete":
+                _io._write_header_cards_if_supported(path, plan.hdu, cards)
+                cards = Header()
+                _io._delete_header_key_if_supported(path, plan.hdu, op[1])
+            elif kind == "set":
+                _, key, value, comment = op
+                cards.append((key, value, comment or ""))
+            elif kind == "history":
+                cards.append(("HISTORY", op[1]))
+            elif kind == "comment":
+                cards.append(("COMMENT", op[1]))
+        # Consecutive card writes go through one open of the file.
+        _io._write_header_cards_if_supported(path, plan.hdu, cards)
+        if plan.refresh_sums and plan.ops:
+            _io.write_checksums(path, plan.hdu)
+            _io._invalidate_path_caches(path)
+
+
+_COMPRESSED_MAGIC_NAMES = {
+    b"\x1f\x8b": "gzip",
+    b"\x1f\x9d": "compress (.Z)",
+    b"\x1f\xa0": "compress (.Z)",
+    b"BZh": "bzip2",
+    b"PK\x03\x04": "zip",
+}
+
+
+def require_editable_file(path: str, *, writable: bool = True) -> None:
+    """Refuse what cannot be edited in place: remote, missing, whole-file
+    compressed, or CFITSIO extended-syntax paths (and, with *writable*, a
+    file this process cannot write)."""
+    from .._errors import FITSFileNotFoundError
+    from ._hdu_lookup import is_local_fits_path
+
+    if not is_local_fits_path(path):
+        raise ValueError(
+            f"{path}: a header can only be edited in a local file; download it "
+            "first (torchfits.stage) and edit the copy"
+        )
+    if path.endswith("]") or path.lstrip().startswith("!"):
+        raise ValueError(
+            f"{path}: pass a plain file path; select the HDU with hdu= instead "
+            "of a CFITSIO filter"
+        )
+    try:
+        with open(path, "rb") as handle:
+            magic = handle.read(4)
+    except FileNotFoundError:
+        raise FITSFileNotFoundError(f"FITS file not found: {path}") from None
+    except IsADirectoryError:
+        raise IsADirectoryError(f"{path} is a directory, not a FITS file") from None
+    for prefix, name in _COMPRESSED_MAGIC_NAMES.items():
+        if magic.startswith(prefix):
+            raise ValueError(
+                f"{path} is {name}-compressed as a whole, so its header cannot be "
+                "edited in place: decompress it, edit the .fits file, and "
+                "recompress it"
+            )
+    if writable and not os.access(path, os.W_OK):
+        raise PermissionError(f"{path}: the file is not writable")
+
+
+def _card_updates(
+    updates: Mapping[str, Any] | None,
+) -> list[tuple[str, Any, str | None]]:
+    if updates is None:
+        return []
+    if not isinstance(updates, Mapping):
+        raise TypeError(
+            "updates must be a mapping of keyword -> value or (value, comment), "
+            f"got {type(updates).__name__}"
+        )
+    sets: list[tuple[str, Any, str | None]] = []
+    for key, value in updates.items():
+        if isinstance(key, str) and key.strip().upper() in ("HISTORY", "COMMENT"):
+            option = key.strip().lower()
+            raise ValueError(
+                f"{key} cards are not set by keyword: pass {option}=[...] to "
+                "append them"
+            )
+        if isinstance(value, tuple):
+            if len(value) != 2:
+                raise ValueError(
+                    f"{key}: a tuple value must be (value, comment), got "
+                    f"{len(value)} items"
+                )
+            sets.append((key, value[0], value[1]))
+        else:
+            sets.append((key, value, None))
+    return sets
+
+
+def _lines(name: str, value: str | Iterable[str]) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, bytes):
+        raise TypeError(f"{name}= takes str lines, not bytes")
+    return tuple(value)
+
+
+def update_header(
+    path: Any,
+    updates: Mapping[str, Any] | None = None,
+    *,
+    hdu: int | str = 0,
+    delete: str | Iterable[str] = (),
+    rename: Mapping[str, str] | None = None,
+    history: str | Iterable[str] = (),
+    comment: str | Iterable[str] = (),
+    checksum: str = "keep",
+) -> None:
+    """Implementation of :func:`torchfits.update_header`."""
+    from .checksum_api import _validate_hdu
+    from .paths import coerce_fits_path, guard_fits_path
+
+    if checksum not in ("keep", "write"):
+        raise ValueError(f"checksum must be 'keep' or 'write', got {checksum!r}")
+    path = coerce_fits_path(path)
+    if not isinstance(path, str) or not path:
+        raise TypeError("path must be a non-empty str or os.PathLike")
+    if rename is not None and not isinstance(rename, Mapping):
+        raise TypeError("rename must be a mapping of OLD -> NEW keyword")
+    edit = prepare_edit(
+        sets=_card_updates(updates),
+        deletes=_lines("delete", delete),
+        renames=tuple((rename or {}).items()),
+        history=_lines("history", history),
+        comments=_lines("comment", comment),
+        stamp=checksum == "write",
+    )
+    guard_fits_path(path)
+    require_editable_file(path)
+    index = _validate_hdu(hdu, path)
+    plans = plan_edit(path, [index], edit)
+    if not any(plan.ops for plan in plans):
+        return
+    apply_plan(path, plans)

@@ -118,10 +118,11 @@ class HDUList:
 
         if mode != "r":
             raise ValueError(
-                f"HDUList supports mode='r' only; got {mode!r}. In-place "
-                "update is not supported — write modified HDUs to a new "
-                "path with hdul.write(path, overwrite=True) or use the "
-                "torchfits.insert_hdu / replace_hdu / delete_hdu APIs."
+                f"HDUList supports mode='r' only; got {mode!r}. Edit header "
+                "keywords in place with torchfits.update_header(path, "
+                "{'KEY': value}, hdu=...); change HDUs with "
+                "torchfits.insert_hdu / replace_hdu / delete_hdu, or write "
+                "modified HDUs with hdul.write(path, overwrite=True)."
             )
 
         guard_fits_path(path)

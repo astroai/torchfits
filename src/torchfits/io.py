@@ -11,7 +11,7 @@ import atexit
 import logging as _stdlib_logging
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 if TYPE_CHECKING:
@@ -924,6 +924,52 @@ def verify_checksums(path: str, hdu: int | str = 0) -> dict[str, Any]:
     return _verify_checksums_impl(path, hdu=hdu)
 
 
+def update_header(
+    path: str | os.PathLike[str],
+    updates: Mapping[str, Any] | None = None,
+    *,
+    hdu: int | str = 0,
+    delete: str | Iterable[str] = (),
+    rename: Mapping[str, str] | None = None,
+    history: str | Iterable[str] = (),
+    comment: str | Iterable[str] = (),
+    checksum: Literal["keep", "write"] = "keep",
+) -> None:
+    """Edit one HDU's header keywords in place.
+
+    ``updates`` maps keyword -> value, or -> ``(value, comment)`` to also set
+    the card comment (a bare value keeps the existing comment). Keywords
+    longer than 8 characters or with spaces are written as ``HIERARCH``
+    cards; long strings use ``CONTINUE`` cards. ``delete`` removes keywords,
+    ``rename`` maps OLD -> NEW (value and comment kept), and ``history`` /
+    ``comment`` append ``HISTORY`` / ``COMMENT`` lines. Edits run in that
+    order: delete, rename, set, history, comment.
+
+    The whole request is validated before any byte is written: a structural
+    keyword (``SIMPLE``, ``BITPIX``, ``NAXISn``, ``TFORMn``, ...) raises
+    ``ValueError``, and a deleted or renamed keyword the HDU lacks raises
+    :class:`KeywordNotFoundError`; the file is then unchanged. When the
+    new cards fit in the header's blank padding only header bytes change;
+    otherwise the file is rewritten to a copy that replaces it atomically.
+    With ``checksum="keep"`` (default) an HDU that carried
+    ``CHECKSUM``/``DATASUM`` gets them recomputed; ``"write"`` also adds
+    them where absent. Whole-file compressed (``.gz``) and remote files are
+    refused. Same code path as ``torchfits setkey``.
+    """
+    from ._io_engine._header_edit import update_header as _update_header_impl
+
+    _update_header_impl(
+        path,
+        updates,
+        hdu=hdu,
+        delete=delete,
+        rename=rename,
+        history=history,
+        comment=comment,
+        checksum=checksum,
+    )
+
+
 def _normalize_cpp_table_data(
     table_dict: dict[str, Any], *, fixed_strings: bool = False
 ) -> dict[str, Any]:
@@ -960,6 +1006,7 @@ __all__ = [
     "read_table_info",
     "read_tensor",
     "replace_hdu",
+    "update_header",
     "verify_checksums",
     "write",
     "write_checksums",

@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Any
 
 import torchfits
-from torchfits.hdu import Header
+from torchfits._io_engine._header_edit import (
+    HduPlan,
+    HeaderEdit,
+    apply_plan,
+    plan_edit,
+    prepare_edit,
+    require_editable_file,
+)
 
 from .common import (
     EXIT_OK,
@@ -22,7 +29,6 @@ from .common import (
     ensure_unique_basenames,
     expand_at_list_paths,
     hdu_out_of_range,
-    is_compressed_image_header,
     resolve_file_jobs,
     resolve_paths,
     run_file_jobs,
@@ -125,60 +131,6 @@ def _parse_value(raw: str) -> Any:
     return raw
 
 
-def _normalize_keyword(raw: str) -> str:
-    key = raw.strip()
-    if not key or key.upper() in {"HISTORY", "COMMENT"}:
-        raise UsageError("keyword must be a normal FITS card (not HISTORY/COMMENT)")
-    # Preserve HIERARCH / long keys; uppercase short FITS keywords.
-    if key.upper().startswith("HIERARCH ") or " " in key or len(key) > 8:
-        if not key.upper().startswith("HIERARCH"):
-            return f"HIERARCH {key}"
-        return key
-    return key.upper()
-
-
-# Cards that define the HDU's data layout. CFITSIO maintains them; an edit
-# would either be dropped silently or corrupt the file, so they are refused.
-_STRUCTURAL_KEY = re.compile(
-    r"^(SIMPLE|XTENSION|BITPIX|NAXIS[0-9]*|PCOUNT|GCOUNT|TFIELDS|TFORM[0-9]+"
-    r"|TBCOL[0-9]+|EXTEND|THEAP|END)$"
-)
-# Tile-compression cards: on a compressed HDU they describe how to rebuild
-# the image from the tile table.
-_COMPRESSION_KEY = re.compile(
-    r"^Z(IMAGE|SIMPLE|TENSION|EXTEND|BITPIX|NAXIS[0-9]*|TILE[0-9]+|CMPTYPE"
-    r"|NAME[0-9]+|VAL[0-9]+|QUANTIZ|DITHER0|PCOUNT|GCOUNT|BLANK|SCALE|ZERO"
-    r"|MASKCMP|HECKSUM|DATASUM|THEAP)$"
-)
-
-
-_CHECKSUM_KEYS = frozenset({"CHECKSUM", "DATASUM"})
-
-
-def _reject_structural(key: str, *, compressed: bool = False, where: str = "") -> None:
-    name = key.upper()
-    if _STRUCTURAL_KEY.match(name) or (compressed and _COMPRESSION_KEY.match(name)):
-        prefix = f"{where}: " if where else ""
-        raise UsageError(
-            f"{prefix}{key} is a structural keyword and cannot be edited with setkey"
-        )
-
-
-def _header_key(header: Any, key: str) -> str | None:
-    """The spelling under which ``key`` is stored in ``header``, if present.
-
-    ``_normalize_keyword`` spells long keys ``HIERARCH X``, but a parsed
-    header stores a HIERARCH card under its bare name ``X``.
-    """
-    if key in header:
-        return key
-    if key.upper().startswith("HIERARCH "):
-        bare = key[len("HIERARCH ") :].strip()
-        if bare in header:
-            return bare
-    return None
-
-
 def _parse_hdus(spec: str, n_hdus: int, path: str | None = None) -> list[int]:
     text = spec.strip().lower()
     if text in {"all", "*"}:
@@ -213,150 +165,47 @@ def _prepare_edits(
     value: str | None,
     rename: str | None,
     delete_keys: list[str],
-) -> tuple[str | None, Any, tuple[str, str] | None, list[str]]:
+    stamp: bool = False,
+) -> HeaderEdit:
     """Normalize and validate the file-independent parts of an edit request."""
-    del_keys = [_normalize_keyword(raw) for raw in delete_keys]
-    rename_pair: tuple[str, str] | None = None
+    renames: list[tuple[str, str]] = []
     if rename is not None:
         if "=" not in rename:
             raise UsageError("--rename must be OLD=NEW")
         old_raw, _, new_raw = rename.partition("=")
-        old_key = _normalize_keyword(old_raw)
-        new_key = _normalize_keyword(new_raw)
-        if old_key == new_key:
-            raise UsageError(f"--rename {old_raw}={new_raw} names the same keyword")
-        rename_pair = (old_key, new_key)
-    set_key = _normalize_keyword(key) if key is not None else None
-    for edited in (*del_keys, *(rename_pair or ()), *([set_key] if set_key else [])):
-        _reject_structural(edited)
-    if key is None:
-        set_value = None
-    elif value is None:  # unreachable: run() validates --key/--value pairing
-        raise UsageError("--key requires --value")
-    else:
-        set_value = _parse_value(value)
-    return set_key, set_value, rename_pair, del_keys
+        renames.append((old_raw, new_raw))
+    sets: list[tuple[str, Any, None]] = []
+    if key is not None:
+        if value is None:  # unreachable: run() validates --key/--value pairing
+            raise UsageError("--key requires --value")
+        sets.append((key, _parse_value(value), None))
+    try:
+        return prepare_edit(
+            sets=sets,
+            deletes=delete_keys,
+            renames=renames,
+            stamp=stamp,
+            stamp_option="--checksum",
+        )
+    except (ValueError, TypeError) as exc:
+        raise UsageError(str(exc)) from exc
 
 
-_Plan = list[tuple[int, list[tuple[Any, ...]], bool]]
-
-
-def _plan_edits(
-    path: str,
-    *,
-    hdu_spec: str,
-    set_key: str | None,
-    set_value: Any,
-    rename_pair: tuple[str, str] | None,
-    del_keys: list[str],
-    stamp: bool = False,
-) -> _Plan:
+def _plan_edits(path: str, *, hdu_spec: str, edit: HeaderEdit) -> list[HduPlan]:
     """Validate the edit against ``path``'s headers; read-only.
 
-    ``stamp`` (``--checksum``) adds a checksum op to every selected HDU, so
-    its CHECKSUM/DATASUM are written whether or not it had them.
+    ``edit.stamp`` (``--checksum``) adds a checksum op to every selected HDU,
+    so its CHECKSUM/DATASUM are written whether or not it had them.
     """
     with torchfits.open(path) as hdul:
         n_hdus = len(hdul)
     hdus = _parse_hdus(hdu_spec, n_hdus, path)
-
-    # Phase 1: validate every requested edit against the file's current
-    # headers and resolve the exact card updates. Nothing is written until the
-    # whole batch is known to succeed, so a failed run leaves the file
-    # untouched.
-    plans: list[list[tuple[Any, ...]]] = []
-    refresh: list[bool] = []
-    for hdu in hdus:
-        header = Header(torchfits.read_header(path, hdu))
-        # An HDU that carried CHECKSUM/DATASUM gets them recomputed after the
-        # edit (as fthedit / astropy do); a stale CHECKSUM would make verify
-        # fail. Edits that name those cards themselves are left as requested.
-        touched = {*del_keys, *(rename_pair or ())}
-        if set_key is not None:
-            touched.add(set_key)
-        refresh.append(
-            stamp
-            or (
-                any(k in header for k in _CHECKSUM_KEYS)
-                and not touched & _CHECKSUM_KEYS
-            )
-        )
-        if is_compressed_image_header(header):
-            edited_keys = [*del_keys, *(rename_pair or ())]
-            if set_key is not None:
-                edited_keys.append(set_key)
-            for edited in edited_keys:
-                _reject_structural(edited, compressed=True, where=f"{path}[{hdu}]")
-        ops: list[tuple[Any, ...]] = []
-        for del_key in del_keys:
-            present = _header_key(header, del_key)
-            if present is None:
-                raise UsageError(f"{path}[{hdu}]: missing keyword {del_key}")
-            ops.append(("delete", present))
-            del header[present]
-        if rename_pair is not None:
-            old_key, new_key = rename_pair
-            present = _header_key(header, old_key)
-            if present is None:
-                raise UsageError(f"{path}[{hdu}]: missing keyword {old_key}")
-            if _header_key(header, new_key) is not None:
-                raise UsageError(
-                    f"{path}[{hdu}]: cannot rename {old_key} to {new_key}: "
-                    f"{new_key} already exists"
-                )
-            card = next(c for c in header.cards if c.key == present)
-            ops.append(("set", new_key, card.value, card.comment))
-            ops.append(("delete", present))
-            header[new_key] = card.value
-            del header[present]
-        if set_key is not None:
-            ops.append(("set", set_key, set_value, ""))
-            header[set_key] = set_value
-        if stamp:
-            ops.append(("checksum",))
-        plans.append(ops)
-    return list(zip(hdus, plans, refresh))
-
-
-def _write_plan(path: str, plan: _Plan) -> None:
-    """Apply *plan* to *path* in place, unless a header would have to grow.
-
-    Edits that fit in each header's blank padding change only header bytes;
-    one that needs another 2880-byte block would make CFITSIO shift the rest
-    of the file inside it, so it runs on a copy published atomically instead.
-    """
-    from torchfits._io_engine._header_space import cards_needed, edit_header_safely
-
-    needs: dict[int, int] = {}
-    for hdu, ops, refresh_sums in plan:
-        header = torchfits.read_header(path, hdu)
-        updates = [(op[1], op[2]) for op in ops if op[0] == "set"]
-        need = cards_needed(header, updates)
-        if refresh_sums and ops:
-            need += sum(key not in header for key in _CHECKSUM_KEYS)
-        needs[hdu] = need
-    edit_header_safely(path, needs, lambda target: _apply_plan(target, plan))
-
-
-def _apply_plan(path: str, plan: _Plan) -> None:
-    # Phase 2: apply via CFITSIO card update/delete only (never an HDUList
-    # rewrite) and only for the edited cards -- replaying a full header would
-    # append a second copy of the file's HISTORY/COMMENT cards.
-    for hdu, ops, refresh_sums in plan:
-        for op in ops:
-            if op[0] == "checksum":
-                continue  # stamped below, after the card edits
-            if op[0] == "delete":
-                torchfits.io._delete_header_key_if_supported(path, hdu, op[1])
-            else:
-                _, card_key, card_value, comment = op
-                write_value = (card_value, comment) if comment else card_value
-                torchfits.io._write_header_cards_if_supported(
-                    path, hdu, {card_key: write_value}
-                )
-        if refresh_sums and ops:
-            torchfits.write_checksums(path, hdu)
-            torchfits.io._invalidate_path_caches(path)
+    # Nothing is written until the whole batch is known to succeed, so a
+    # failed run leaves the file untouched.
+    try:
+        return plan_edit(path, hdus, edit)
+    except (ValueError, KeyError) as exc:  # refused edit / missing keyword
+        raise UsageError(str(exc)) from exc
 
 
 def _same_file(src: str, dest: str) -> bool:
@@ -366,32 +215,27 @@ def _same_file(src: str, dest: str) -> bool:
         return False
 
 
-def _edit_one(job: tuple[str, str, str, tuple[Any, ...]]) -> None:
-    src, dest, hdu_spec, (set_key, set_value, rename_pair, del_keys, stamp) = job
+def _edit_one(job: tuple[str, str, str, HeaderEdit]) -> None:
+    src, dest, hdu_spec, edit = job
     try:
         # Validate against the source first: a rejected edit must not leave
         # an unedited copy behind at the destination.
-        plan = _plan_edits(
-            src,
-            hdu_spec=hdu_spec,
-            set_key=set_key,
-            set_value=set_value,
-            rename_pair=rename_pair,
-            del_keys=del_keys,
-            stamp=stamp,
-        )
-        if os.path.realpath(src) == os.path.realpath(dest) or _same_file(src, dest):
+        plan = _plan_edits(src, hdu_spec=hdu_spec, edit=edit)
+        in_place = os.path.realpath(src) == os.path.realpath(dest)
+        if in_place or _same_file(src, dest):
             # dest resolves to src (e.g. --out-dir reaching the input's
             # directory through a symlink, or a hard link): edit in place, as
             # with dest == src.
-            _write_plan(src, plan)
+            require_editable_file(src)
+            apply_plan(src, plan)
             return
+        require_editable_file(src, writable=False)
         # Copy and edit a temp file, published only once every edit landed:
         # a failure never leaves a half-edited copy, nor clobbers an
         # existing dest.
         with staged_output(dest, gzip_gz=False) as temp_path:
             shutil.copy2(src, temp_path)
-            _write_plan(temp_path, plan)
+            apply_plan(temp_path, plan)
     except UsageError:
         raise
     except IoError:
@@ -410,20 +254,13 @@ def run(args: argparse.Namespace) -> int:
         raise UsageError("--value is required with --key")
     if args.value is not None and not args.key:
         raise UsageError("--value requires --key")
-    prepared = _prepare_edits(
+    edits = _prepare_edits(
         key=args.key,
         value=args.value,
         rename=args.rename,
         delete_keys=delete_keys,
+        stamp=bool(args.checksum),
     )
-    if args.checksum:
-        set_key, _value, rename_pair, del_keys = prepared
-        named = {*del_keys, *(rename_pair or ()), *([set_key] if set_key else [])}
-        if named & _CHECKSUM_KEYS:
-            raise UsageError(
-                "--checksum computes CHECKSUM/DATASUM; do not also edit them"
-            )
-    edits: tuple[Any, ...] = (*prepared, bool(args.checksum))
 
     paths = expand_at_list_paths(resolve_paths(args.inputs, use_stdin=args.stdin))
     if args.out and len(paths) != 1:
@@ -448,7 +285,7 @@ def run(args: argparse.Namespace) -> int:
         ensure_unique_basenames(paths, directory=out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    jobs: list[tuple[str, str, str, tuple[Any, ...]]] = []
+    jobs: list[tuple[str, str, str, HeaderEdit]] = []
     for src in paths:
         if out_dir is not None:
             dest = str(out_dir / Path(src).name)

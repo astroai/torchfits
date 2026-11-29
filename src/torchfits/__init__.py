@@ -63,6 +63,7 @@ _ROOT_FUNCTIONS: dict[str, tuple[str, str]] = {
     "replace_hdu": ("torchfits.io", "replace_hdu"),
     "delete_hdu": ("torchfits.io", "delete_hdu"),
     "write_checksums": ("torchfits.io", "write_checksums"),
+    "update_header": ("torchfits.io", "update_header"),
     "write_tensor": ("torchfits.io", "write_tensor"),
     "to_pandas": ("torchfits.interop", "to_pandas"),
     "to_arrow": ("torchfits.interop", "to_arrow"),
@@ -93,6 +94,7 @@ _METADATA_ROOT_FUNCTIONS = frozenset(
         "verify_checksums",
         "delete_hdu",
         "write_checksums",
+        "update_header",
         "stage",
     }
 )
@@ -158,6 +160,7 @@ __all__ = tuple(
         "replace_hdu",
         "delete_hdu",
         "write_checksums",
+        "update_header",
         "write_tensor",
         "to_pandas",
         "to_arrow",
@@ -297,6 +300,7 @@ if TYPE_CHECKING:
     from .io import replace_hdu as replace_hdu
     from .io import verify_checksums as verify_checksums
     from .io import write as write
+    from .io import update_header as update_header
     from .io import write_checksums as write_checksums
     from .io import write_tensor as write_tensor
     from .interop import to_arrow as to_arrow
