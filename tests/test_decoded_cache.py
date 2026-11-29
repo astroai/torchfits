@@ -564,3 +564,58 @@ def test_cli_derive_ls_verify_prune(shared, tmp_path, capsys):
     assert not list(shared.glob("*.tfblocks")) and len(list(shared.glob("*.fits"))) == 2
     assert _cli("cache", "stage", "-q", "--decode", "fits", srcs[0]) == 0
     assert capsys.readouterr().out.strip().endswith(".decoded.fits")
+
+
+# ------------------------------------------------- pinned host -> device
+
+
+def test_collate_stacks_into_pinned_memory_when_asked(monkeypatch):
+    from torchfits.data import collate, fits_collate_fn
+
+    made = []
+
+    def fake_pinned(shape, dtype):
+        made.append((shape, dtype))
+        return torch.empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(collate, "_pinned_empty", fake_pinned)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    samples = [(torch.full((2, 3), float(i)), torch.tensor(i)) for i in range(4)]
+    flux, labels = fits_collate_fn(samples, pin_memory=True)
+    assert made == [((4, 2, 3), torch.float32), ((4,), torch.int64)]
+    assert torch.equal(flux[3], torch.full((2, 3), 3.0))
+    made.clear()
+    fits_collate_fn(samples)  # default: plain stack
+    assert made == []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    fits_collate_fn(samples, pin_memory=True)  # no CUDA: nothing to pin for
+    assert made == []
+
+
+def test_make_loader_pins_batches_in_the_collate_without_workers(shared, tmp_path):
+    p = tmp_path / "a.fits"
+    _case("rice_uint16", p)
+    ds = FitsImageDataset([str(p)], hdu=1, cache_layout="blocks")
+    pinned = make_loader(ds, batch_size=2, pin_memory=True, num_workers=0)
+    assert pinned.collate_fn.keywords.get("pin_memory") is True
+    workers = make_loader(ds, batch_size=2, pin_memory=True, num_workers=1)
+    assert "pin_memory" not in getattr(workers.collate_fn, "keywords", {})
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_blocks_to_cuda_through_the_prefetcher(shared, tmp_path):  # pragma: no cover
+    files = []
+    for i in range(4):
+        p = tmp_path / f"a{i}.fits"
+        _case("rice_float32_nan", p)
+        files.append(str(p))
+    ref = torch.stack([torchfits.read(f, hdu=1).unsqueeze(0) for f in files])
+    ds = FitsImageDataset(files, hdu=1, cache_layout="blocks", return_label=False)
+    batches = list(make_loader(ds, batch_size=4, shuffle=False, device="cuda"))
+    assert batches[0].is_cuda and _same(batches[0].cpu(), ref)
+    one = _decoded.read_blocks(_derive(Path(files[0]), "blocks"), 1, pin_memory=True)
+    assert one.is_pinned() and _same(one, ref[0, 0])
+    direct = FitsImageDataset(
+        files, hdu=1, cache_layout="blocks", device="cuda", return_label=False
+    )
+    assert direct[0].is_cuda and _same(direct[0].cpu(), ref[0])

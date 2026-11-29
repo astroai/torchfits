@@ -1311,6 +1311,11 @@ def make_loader(
     # prefetch_factor is only valid with num_workers > 0
     if num_workers == 0:
         prefetch_factor = None  # type: ignore[assignment]
+        if pin_memory and collate_fn is default_collate and collate_fn is not None:
+            # Batches are built in this process: stack them straight into
+            # pinned memory (one host copy; the DataLoader's pinning and the
+            # DevicePrefetcher then leave them as they are).
+            collate_fn = functools.partial(collate_fn, pin_memory=True)
 
     loader_args: dict[str, Any] = dict(
         batch_size=batch_size,

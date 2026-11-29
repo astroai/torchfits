@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import math
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from typing import Any
@@ -12,6 +13,37 @@ from torch.utils.data import Sampler
 # Payload dict keys that are per-batch metadata, not per-sample tensors.
 _STATE_KEY = "state"
 _META_KEY = "meta"
+
+# Set while fits_collate_fn(pin_memory=True) runs: stacked batches are
+# allocated in page-locked memory.
+_PIN_STACK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "torchfits_pin_stack", default=False
+)
+
+
+def _pinned_empty(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    return torch.empty(shape, dtype=dtype, pin_memory=True)
+
+
+def _stack(values: list[torch.Tensor]) -> torch.Tensor:
+    """``torch.stack``, into pinned host memory under ``pin_memory=True``.
+
+    Stacking straight into page-locked memory makes the batch the one host
+    copy of the samples (a decoded ``blocks`` cache entry maps its pages, so
+    that copy reads the page cache directly) and lets the DataLoader's own
+    pinning and :class:`DevicePrefetcher` skip a second copy before the
+    ``non_blocking`` transfer.
+    """
+    first = values[0]
+    if (
+        _PIN_STACK.get()
+        and first.device.type == "cpu"
+        and all(v.device.type == "cpu" and v.dtype == first.dtype for v in values)
+        and all(v.shape == first.shape for v in values)
+    ):
+        out = _pinned_empty((len(values), *first.shape), first.dtype)
+        return torch.stack(values, out=out)
+    return torch.stack(values)
 
 
 def _payload_cls() -> Any:
@@ -34,7 +66,7 @@ def _pad_stack(
     first = values[0]
     shape = first.shape
     if all(v.shape == shape for v in values):
-        return torch.stack(values), None
+        return _stack(values), None
     ndims = {v.ndim for v in values}
     if len(ndims) != 1:
         raise ValueError(
@@ -66,7 +98,7 @@ def _stack_tensors(values: list[Any], name: str) -> torch.Tensor:
             f"Drop string/VLA columns or supply a custom collate_fn."
         )
     try:
-        return torch.stack(values)
+        return _stack(values)
     except RuntimeError as exc:
         shapes = sorted({tuple(v.shape) for v in values})
         raise ValueError(
@@ -265,6 +297,7 @@ def fits_collate_fn(
     *,
     pad: bool = False,
     pad_value: float = 0.0,
+    pin_memory: bool = False,
 ) -> Any:
     """Collate a list of samples into a batch.
 
@@ -293,9 +326,20 @@ def fits_collate_fn(
 
     Use it through ``make_loader(..., pad=True)`` or
     ``functools.partial(fits_collate_fn, pad=True)``.
+
+    With ``pin_memory=True`` (and CUDA available) same-shape tensors are
+    stacked straight into page-locked memory, ready for a ``non_blocking``
+    copy; :func:`make_loader` sets it when the loader pins batches in the
+    main process (``num_workers=0``).
     """
     if not batch:
         return batch
+    if pin_memory and torch.cuda.is_available() and not _PIN_STACK.get():
+        token = _PIN_STACK.set(True)
+        try:
+            return fits_collate_fn(batch, pad=pad, pad_value=pad_value)
+        finally:
+            _PIN_STACK.reset(token)
     pad = bool(pad)
     gathered = getattr(batch, "_torchfits_collate", None)
     if gathered is not None and not pad and callable(gathered):
