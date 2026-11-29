@@ -17,7 +17,14 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, NoReturn, TypeVar
 
-from .._errors import FITSFileNotFoundError, HDUNotFoundError
+from .._errors import (
+    FITSFileNotFoundError,
+    FITSFormatError,
+    HDUNotFoundError,
+    HDUTypeError,
+    TruncatedFITSError,
+    UnknownColumnError,
+)
 from .paths import cfitsio_base_path, is_cfitsio_network_url
 
 _T = TypeVar("_T")
@@ -42,6 +49,68 @@ def missing_file_error(path: Any) -> FITSFileNotFoundError | None:
     if os.path.exists(cfitsio_base_path(path)):
         return None
     return FITSFileNotFoundError(f"FITS file not found: {path}")
+
+
+# Magic numbers of the whole-file compressions CFITSIO opens transparently
+# (gzip, Unix compress, bzip2, zip): the format probe does not decompress.
+_COMPRESSED_MAGIC = (b"\x1f\x8b", b"\x1f\x9d", b"\x1f\xa0", b"BZh", b"PK\x03\x04")
+
+
+def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
+    """:class:`FITSFormatError` when a local ``path`` is not readable FITS.
+
+    Run only after a native call failed: an empty file, one that does not
+    start with ``SIMPLE``, or one that ends inside a header or data unit
+    (:class:`TruncatedFITSError`) is reported as such instead of CFITSIO's
+    status text. A truncation past an integer ``hdu`` is not blamed for a
+    failure on that HDU. Returns ``None`` when the file looks fine, is
+    compressed as a whole, is remote, or cannot be opened.
+    """
+    if not is_local_fits_path(path):
+        return None
+    from .._fits_structure import FitsStructureError, iter_fits_hdus
+
+    base = cfitsio_base_path(path)
+    try:
+        with open(base, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            head = handle.read(80)
+            if size == 0:
+                return FITSFormatError.for_path(
+                    base, "is empty (0 bytes), not a FITS file"
+                )
+            if head.startswith(_COMPRESSED_MAGIC):
+                return None
+            if not head.startswith(b"SIMPLE  ="):
+                return FITSFormatError.for_path(
+                    base,
+                    "is not a FITS file: it does not start with a 'SIMPLE  =' card "
+                    f"(first bytes: {head[:20]!r})",
+                )
+            handle.seek(0)
+            walked = 0
+            try:
+                for extent in iter_fits_hdus(handle, size):
+                    walked = extent.index + 1
+            except FitsStructureError as exc:
+                if isinstance(hdu, int) and not isinstance(hdu, bool) and hdu < walked:
+                    return None  # the requested HDU is intact
+                text = str(exc)
+                if "truncated" in text or "ends before" in text:
+                    error = TruncatedFITSError.for_path(
+                        base,
+                        f"is truncated ({text}; the file has {size} bytes): it is "
+                        "shorter than its headers declare, usually an interrupted "
+                        "download or copy; fetch or copy it again",
+                    )
+                    error.hdu = walked
+                    return error
+                return FITSFormatError.for_path(
+                    base, f"has an invalid FITS header ({text})"
+                )
+    except OSError:
+        return None
+    return None
 
 
 def require_existing_file(path: Any) -> None:
@@ -76,7 +145,76 @@ def raise_hdu_index_error(path: str, hdu: int) -> NoReturn:
     raise HDUNotFoundError.for_request(path, hdu, count_hdus(path))
 
 
-def raise_lookup_failure(path: Any, hdu: Any, exc: BaseException) -> None:
+_TABLE_TYPES = frozenset({"BINARY_TABLE", "ASCII_TABLE"})
+
+
+def hdu_kind_error(path: Any, hdu: Any, expected: str) -> HDUTypeError | None:
+    """:class:`HDUTypeError` when ``hdu`` of ``path`` is not an ``expected`` HDU.
+
+    ``expected`` is ``"table"`` or ``"image"``. Run only after a call that
+    needs that kind failed; returns ``None`` when the HDU is the expected
+    kind or its type cannot be read (the caller re-raises its own error).
+    """
+    if isinstance(hdu, bool) or not isinstance(path, str):
+        return None
+    try:
+        from .. import _core_api
+
+        if isinstance(hdu, int):
+            index = hdu
+        elif isinstance(hdu, str) and hdu.strip().lower() != "auto":
+            from .hdu_api import _resolve_hdu_index, autodetect_hdu
+
+            index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
+        else:
+            return None
+        actual = str(_core_api.read_hdu_type(path, index))
+    except Exception:
+        return None
+    is_table = actual in _TABLE_TYPES
+    if expected == "table" and not is_table and actual != "UNKNOWN":
+        hint = (
+            f"read it with torchfits.read(path, hdu={index}), or pass the index or "
+            "EXTNAME of a table HDU (torchfits info lists them)"
+        )
+    elif expected == "image" and is_table:
+        hint = (
+            f"read it with torchfits.table.read(path, hdu={index}) or "
+            f"torchfits.read(path, hdu={index}) without mode='image'"
+        )
+    else:
+        return None
+    label: Any = hdu if isinstance(hdu, int) else f"{index} ({hdu!r})"
+    return HDUTypeError.for_hdu(path, label, actual, expected, hint=hint)
+
+
+def unknown_columns_error(
+    path: Any, hdu: Any, columns: Any
+) -> UnknownColumnError | None:
+    """:class:`UnknownColumnError` when ``columns`` names a column the table lacks.
+
+    Run only after a projected read failed; ``None`` when every name exists
+    or the table's columns cannot be listed.
+    """
+    if not is_local_fits_path(path) or isinstance(hdu, (bool, list, tuple)):
+        return None
+    try:
+        from .. import _core_api
+        from .hdu_api import _resolve_hdu_index, autodetect_hdu
+
+        index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
+        names = [str(n) for n in _core_api.read_colnames(path, index)]
+    except Exception:
+        return None
+    missing = [str(c) for c in columns if str(c) not in names]
+    if not missing:
+        return None
+    return UnknownColumnError.for_names(missing, names, path=path, hdu=index)
+
+
+def raise_lookup_failure(
+    path: Any, hdu: Any, exc: BaseException, *, expect: str | None = None
+) -> None:
     """From an ``except`` block: re-raise a lookup failure with its own type.
 
     Raises ``FileNotFoundError`` when ``path`` is a missing local file, and
@@ -95,6 +233,15 @@ def raise_lookup_failure(path: Any, hdu: Any, exc: BaseException) -> None:
     error = missing_file_error(path)
     if error is not None:
         raise error from exc
+    if isinstance(exc, FITSFormatError):
+        return
+    format_problem = format_error(path, hdu)
+    if format_problem is not None:
+        raise format_problem from exc
+    if expect is not None and not isinstance(exc, HDUTypeError):
+        kind_problem = hdu_kind_error(path, hdu, expect)
+        if kind_problem is not None:
+            raise kind_problem from exc
     if isinstance(hdu, bool):
         return
     if isinstance(hdu, int):
@@ -113,12 +260,22 @@ def raise_lookup_failure(path: Any, hdu: Any, exc: BaseException) -> None:
             return  # the re-check failed too: the caller re-raises *exc*
 
 
-def call_with_lookup(path: Any, hdu: Any, func: Callable[..., _T], *args: Any) -> _T:
-    """``func(*args)``, translating a lookup failure via :func:`raise_lookup_failure`."""
+def call_with_lookup(
+    path: Any,
+    hdu: Any,
+    func: Callable[..., _T],
+    *args: Any,
+    expect: str | None = None,
+) -> _T:
+    """``func(*args)``, translating a lookup failure via :func:`raise_lookup_failure`.
+
+    ``expect="table"`` / ``"image"`` also reports an HDU of the other kind as
+    :class:`HDUTypeError`.
+    """
     try:
         return func(*args)
     except Exception as exc:
-        raise_lookup_failure(path, hdu, exc)
+        raise_lookup_failure(path, hdu, exc, expect=expect)
         raise
 
 

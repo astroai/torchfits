@@ -54,6 +54,17 @@ def _resolve_mutable_table(
     return found
 
 
+def _reject_unknown_columns(
+    rows: dict[str, Any], columns: list[str], path: str, hdu: int, action: str
+) -> None:
+    """:class:`UnknownColumnError` naming the file, HDU and the table's columns."""
+    unknown = sorted({str(name) for name in rows} - set(columns))
+    if unknown:
+        raise UnknownColumnError.for_names(
+            unknown, columns, path=path, hdu=hdu, prefix=f"{action}: "
+        )
+
+
 def _is_binary_table(header_map: dict[str, Any]) -> bool:
     return str(header_map.get("XTENSION", "")).strip().upper() != "TABLE"
 
@@ -79,7 +90,13 @@ def insert_column(
 
     target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
     if name in columns:
-        raise ColumnExistsError(f"Column '{name}' already exists")
+        raise ColumnExistsError.for_names(
+            [name],
+            path=path,
+            hdu=target_hdu,
+            hint="choose a new name, or use torchfits.table.replace_column() to "
+            "overwrite it",
+        )
 
     if index is None:
         index = len(columns)
@@ -167,7 +184,9 @@ def replace_column(
 
     target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
     if name not in columns:
-        raise UnknownColumnError(f"Column '{name}' not found")
+        raise UnknownColumnError.for_names(
+            [name], columns, path=path, hdu=target_hdu, prefix="replace_column: "
+        )
 
     num_rows = _naxis2_row_count(header_map, path)
     values, cell_tdim = flatten_cells(name, values, dim)
@@ -319,6 +338,7 @@ def append_rows(
     import torchfits._C as cpp
 
     target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
+    _reject_unknown_columns(rows, columns, path, target_hdu, "append_rows")
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
     normalized, expected_rows = _normalize_mutation_rows(
@@ -368,6 +388,7 @@ def insert_rows(
             f"row index {row} is out of range for insert (num_rows={total_rows})"
         )
 
+    _reject_unknown_columns(rows, columns, path, target_hdu, "insert_rows")
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
     normalized, expected_rows = _normalize_mutation_rows(
@@ -454,9 +475,7 @@ def update_rows(
         raise ValueError("row_slice is required for update_rows")
 
     target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
-    unknown = sorted({str(name) for name in rows} - set(columns))
-    if unknown:
-        raise UnknownColumnError(f"Unknown columns for table mutation: extra={unknown}")
+    _reject_unknown_columns(rows, columns, path, target_hdu, "update_rows")
     from ..fits_schema import unsigned_column_dtype_names_from_header
 
     unsigned_names = unsigned_column_dtype_names_from_header(header_map)
@@ -608,12 +627,18 @@ def rename_columns(
     existing = set(columns)
     missing = sorted(set(normalized) - existing)
     if missing:
-        raise UnknownColumnError(f"Column(s) not found for rename_columns: {missing}")
+        raise UnknownColumnError.for_names(
+            missing, columns, path=path, hdu=target_hdu, prefix="rename_columns: "
+        )
     conflicts = sorted(set(normalized.values()) & (existing - set(normalized)))
     if conflicts:
-        raise ColumnExistsError(
-            "rename_columns target names collide with existing columns not being renamed: "
-            f"{conflicts}"
+        raise ColumnExistsError.for_names(
+            conflicts,
+            path=path,
+            hdu=target_hdu,
+            prefix="rename_columns: ",
+            hint="pick target names the table does not use, or rename or drop "
+            "the existing columns in the same call",
         )
 
     import torchfits._C as cpp
@@ -644,7 +669,13 @@ def drop_columns(
     )
     missing = sorted(set(normalized) - set(existing_columns))
     if missing:
-        raise UnknownColumnError(f"Column(s) not found for drop_columns: {missing}")
+        raise UnknownColumnError.for_names(
+            missing,
+            existing_columns,
+            path=path,
+            hdu=target_hdu,
+            prefix="drop_columns: ",
+        )
 
     import torchfits._C as cpp
 

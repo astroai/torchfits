@@ -319,7 +319,12 @@ def atomic_write_target(
     Callers must invalidate the path caches *after* the block, not inside it;
     ``_atomic_replace_target`` documents why, and ``_table/write.py`` and
     ``write_api.write()`` both follow it.
+
+    A missing or read-only parent directory is reported up front, naming the
+    directory (CFITSIO's "failed to create new file (already exists?)" named
+    the temp file instead).
     """
+    _require_writable_parent(path, target)
     if overwrite and os.path.exists(path):
         with _atomic_replace_target(path, gzip_gz=gzip_gz, target=target) as temp_path:
             yield temp_path
@@ -329,6 +334,23 @@ def atomic_write_target(
         path, replace=overwrite, gzip_gz=gzip_gz, target=target
     ) as temp_path:
         yield temp_path
+
+
+def _require_writable_parent(path: str, target: Optional[str]) -> None:
+    """Raise a typed error when the directory that will hold ``path`` cannot."""
+    from .._errors import FITSFileNotFoundError, FITSPermissionError
+
+    parent = os.path.dirname(os.path.abspath(target or path)) or os.curdir
+    if not os.path.isdir(parent):
+        raise FITSFileNotFoundError(
+            f"Cannot write {path}: directory {parent} does not exist; create it "
+            "first (os.makedirs(directory, exist_ok=True))"
+        )
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise FITSPermissionError(
+            f"Cannot write {path}: permission denied on directory {parent}; "
+            "write somewhere you can create files"
+        )
 
 
 def _invalidate_written_target(path: str, target: Optional[str] = None) -> None:

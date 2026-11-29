@@ -242,19 +242,32 @@ class TensorHDU:
         """Public accessor for the human-readable dtype string."""
         return self._get_dtype_str()
 
+    def _compression(self) -> str | None:
+        """``ZCMPTYPE`` of a tile-compressed image (``RICE_1``, ...), else None."""
+        if _image_geometry_keys(self.header)[0] != "ZNAXIS":
+            return None
+        codec = self.header.get("ZCMPTYPE")
+        return str(codec).strip() if codec else "compressed"
+
     def __repr__(self) -> str:
         name = self.header.get("EXTNAME", "PRIMARY")
-        return f"TensorHDU(name='{name}', shape={self._get_shape_str()}, dtype={self._get_dtype_str()})"
+        codec = self._compression()
+        extra = f", compression='{codec}'" if codec else ""
+        return (
+            f"TensorHDU(name='{name}', shape={self._get_shape_str()}, "
+            f"dtype={self._get_dtype_str()}{extra})"
+        )
 
     def _repr_html_(self) -> str:
         return render_html_table(
             "TensorHDU",
-            ["Name", "Shape", "Dtype"],
+            ["Name", "Shape", "Dtype", "Compression"],
             [
                 [
                     self.header.get("EXTNAME", "PRIMARY"),
                     self._get_shape_str(),
                     self._get_dtype_str(),
+                    self._compression() or "",
                 ]
             ],
         )

@@ -163,7 +163,8 @@ def write(
         except Exception as e:
             # Translation boundary: the documented RuntimeError for a failed
             # write (atomic_write_target has already removed the temp file).
-            raise RuntimeError(f"Failed to write FITS file '{path}': {e}") from e
+            reason = _unsupported_image_dtype(data) or str(e)
+            raise RuntimeError(f"Failed to write FITS file '{path}': {reason}") from e
     # After the rename, never before: see atomic_write_target.
     _invalidate_written_target(path, target)
 
@@ -204,6 +205,51 @@ def _write_dict_table(
         _replay_cards(header_obj),
         checksum,
     )
+
+
+_IMAGE_DTYPES = frozenset(
+    {
+        "uint8",
+        "int8",
+        "int16",
+        "uint16",
+        "int32",
+        "uint32",
+        "int64",
+        "uint64",
+        "float32",
+        "float64",
+    }
+)
+
+
+def _unsupported_image_dtype(data: Any) -> str | None:
+    """A sentence for an image payload whose dtype FITS cannot store, else None.
+
+    Run only after a write failed: names the dtype, lists what FITS images
+    hold and how to convert (the native writer only says "Unsupported").
+    """
+    items = data if isinstance(data, (list, tuple)) else [data]
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("data")
+        dtype = getattr(item, "dtype", None)
+        if dtype is None:
+            continue
+        name = getattr(dtype, "name", None) or str(dtype).removeprefix("torch.")
+        if name in _IMAGE_DTYPES:
+            continue
+        if "complex" in name:
+            fix = "store the real and imaginary parts, e.g. torch.view_as_real(x)"
+        elif name == "bool":
+            fix = "convert it, e.g. x.to(torch.uint8)"
+        else:
+            fix = "convert it, e.g. x.to(torch.float32)"
+        return (
+            f"a {name} image cannot be stored in FITS (images hold uint8, int8, "
+            f"int16, uint16, int32, uint32, int64, uint64, float32 or float64); {fix}"
+        )
+    return None
 
 
 def _write_new_file(

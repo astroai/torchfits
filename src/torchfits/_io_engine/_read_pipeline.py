@@ -13,7 +13,12 @@ from torch import Tensor
 from ..fits_schema import bit_column_names, unsigned_column_dtypes_from_header
 from ..hdu import Header
 from .device import to_device, validate_device
-from ._hdu_lookup import raise_hdu_index_error, raise_lookup_failure
+from .._errors import UnknownColumnError
+from ._hdu_lookup import (
+    raise_hdu_index_error,
+    raise_lookup_failure,
+    unknown_columns_error,
+)
 from .paths import coerce_fits_path, is_remote_read_url, require_bz2_support
 from .options import ReadOptions
 from .caches import (
@@ -115,6 +120,11 @@ def _validate_read_params(
     """
     if isinstance(hdu, int) and hdu < 0:
         raise ValueError("HDU index must be a non-negative integer")
+    if hdu is not None and not isinstance(hdu, (int, str, list, tuple)):
+        raise TypeError(
+            "hdu must be an int (0-based index), an EXTNAME string, None or "
+            f"'auto', or a list of those; got {type(hdu).__name__} {hdu!r}"
+        )
     validate_device(device)
     if isinstance(mmap, str) and mmap.strip().lower() != "auto":
         raise ValueError("mmap must be bool or 'auto'")
@@ -160,7 +170,21 @@ def read_unified(**kwargs: Any) -> Any:
     except Exception as exc:
         path = coerce_fits_path(kwargs.get("path"))
         if isinstance(path, str):
-            raise_lookup_failure(path, kwargs.get("hdu"), exc)
+            # The request's mode/columns: from the keyword dict (io.read) or
+            # the parsed ReadOptions (the per-file loop of a list read).
+            options = dict(kwargs.get("kwargs") or {})
+            parsed = kwargs.get("options")
+            for name in ("mode", "columns"):
+                if name not in options and parsed is not None:
+                    options[name] = getattr(parsed, name, None)
+            mode = str(options.get("mode") or "auto").strip().lower()
+            expect = mode if mode in ("image", "table") else None
+            raise_lookup_failure(path, kwargs.get("hdu"), exc, expect=expect)
+            columns = options.get("columns")
+            if columns and not isinstance(exc, UnknownColumnError):
+                unknown = unknown_columns_error(path, kwargs.get("hdu"), columns)
+                if unknown is not None:
+                    raise unknown from exc
         raise
 
 

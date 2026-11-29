@@ -2,6 +2,7 @@ import pytest
 import numpy as np
 import pyarrow as pa
 import torch
+import torchfits
 from torchfits._where import (
     _parse_where_literal,
     _tokenize_where_expression,
@@ -357,7 +358,7 @@ def test__evaluate_where():
     np.testing.assert_array_equal(mask, [True, False, True, False, False])
 
     # Missing column
-    with pytest.raises(ValueError, match="unknown column"):
+    with pytest.raises(torchfits.UnknownColumnError, match="'MISSING' not found"):
         _where_mask(data, "MISSING > 0")
 
     # == NULL and != NULL

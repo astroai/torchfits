@@ -6,6 +6,7 @@ import operator
 import os
 import threading
 from dataclasses import dataclass
+from collections.abc import Iterator
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, List, Optional, Type, Union
 
@@ -88,6 +89,14 @@ class _LazyFileHandle:
             handle, self._handle = self._handle, None
         if handle is not None:
             handle.close()
+
+
+def _image_format(hdu: Any) -> str:
+    """dtype, plus the codec of a tile-compressed image: ``float32 (RICE_1)``."""
+    dtype = str(hdu._get_dtype_str())
+    compression = getattr(hdu, "_compression", None)
+    codec = compression() if callable(compression) else None
+    return f"{dtype} ({codec})" if codec else dtype
 
 
 class HDUList:
@@ -209,10 +218,20 @@ class HDUList:
                 lazy.close()
             except Exception:
                 pass  # cleanup only: never mask the open error
+            from .._io_engine._hdu_lookup import format_error
+
+            problem = format_error(path)
+            if problem is not None:
+                raise problem from e
             raise RuntimeError(f"Failed to open FITS file '{path}': {str(e)}") from e
 
     def __len__(self) -> int:
         return len(self._hdus)
+
+    def __iter__(self) -> Iterator[TensorHDU | TableHDU | TableHDURef]:
+        # Explicit so type checkers see an iterable (the sequence protocol
+        # through __getitem__ worked at runtime only).
+        return iter(list(self._hdus))
 
     def _index_of_name(self, name: str) -> Optional[int]:
         """First HDU whose EXTNAME (else HDUNAME) matches *name*, like CFITSIO.
@@ -427,7 +446,7 @@ class HDUList:
                 fmt = "Table"
             elif hasattr(hdu, "_get_shape_str"):
                 dims = getattr(hdu, "_get_shape_str")()
-                fmt = getattr(hdu, "_get_dtype_str")()
+                fmt = _image_format(hdu)
             else:
                 dims = ""
                 fmt = ""
@@ -457,7 +476,7 @@ class HDUList:
                     else "ImageHDU"
                 )
                 dims = getattr(hdu, "_get_shape_str")()
-                fmt = getattr(hdu, "_get_dtype_str")()
+                fmt = _image_format(hdu)
             else:
                 hdu_type, dims, fmt = "Unknown", "", ""
 

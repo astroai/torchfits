@@ -1,0 +1,88 @@
+"""US-3: user code that calls the public API type-checks under ``mypy --strict``.
+
+The package ships ``py.typed`` (``scripts/check_wheel_contents.py`` pins it
+in the wheel). This test runs ``mypy --strict`` on a small user script: a
+public function whose return type leaks ``Any`` where the value has a known
+type, or an ``HDUList`` that is not iterable for the checker, fails it.
+"""
+
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+
+import pytest
+
+mypy_api = pytest.importorskip("mypy.api")
+
+USER_SCRIPT = textwrap.dedent(
+    """
+    from __future__ import annotations
+
+    import numpy as np
+    import torch
+
+    import torchfits
+    import torchfits.table as tt
+    from torchfits import Header, HDUNotFoundError, Progress, UnknownColumnError
+
+
+    def image(path: str) -> torch.Tensor:
+        torchfits.write(path, torch.zeros(4, 4), overwrite=True)
+        header: Header = torchfits.read_header(path)
+        pair: tuple[torch.Tensor, Header] = torchfits.read_tensor(
+            path, return_header=True
+        )
+        cut: torch.Tensor = torchfits.read_subset(path, 0, 0, 0, 2, 2)
+        batch: list[torch.Tensor] = torchfits.read_batch([path, path])
+        with torchfits.open_subset_reader(path) as reader:
+            cut = reader.read_subset(0, 0, 2, 2)
+        stats: dict[str, object] = torchfits.get_cache_performance()
+        _ = (header, pair, batch, stats, cut)
+        return torchfits.read_tensor(path)
+
+
+    def hdus(path: str) -> list[str]:
+        names: list[str] = []
+        with torchfits.open(path) as hdul:
+            for hdu in hdul:
+                names.append(repr(hdu))
+        try:
+            torchfits.read(path, hdu="NOPE")
+        except HDUNotFoundError as exc:
+            names.append(str(exc.n_hdus))
+        return names
+
+
+    def table(path: str) -> int:
+        def report(event: Progress) -> None:
+            print(event.done, event.total, event.unit, event.path)
+
+        tt.write(path, {"A": np.arange(3)}, overwrite=True, progress=report)
+        try:
+            tt.read(path, columns=["B"])
+        except UnknownColumnError as exc:
+            print(exc.columns, exc.path, exc.hdu)
+        return torchfits.read_nrows(path) + len(torchfits.read_colnames(path))
+
+
+    def stream(path: str) -> None:
+        with torchfits.image.writer(path, (4, 4), torch.float32) as w:
+            w.write(torch.zeros(4, 4))
+    """
+)
+
+
+def test_user_script_passes_mypy_strict(tmp_path: Path) -> None:
+    script = tmp_path / "user_script.py"
+    script.write_text(USER_SCRIPT)
+    stdout, stderr, status = mypy_api.run(
+        [
+            "--strict",
+            "--no-incremental",
+            "--cache-dir",
+            str(tmp_path / ".mypy_cache"),
+            str(script),
+        ]
+    )
+    assert status == 0, stdout + stderr

@@ -171,11 +171,24 @@ The root `torchfits.__all__` (public surface; see `__all__`):
   range; see [Missing files and HDUs](api-core-io.md#missing-files-and-hdus)),
   `UnknownColumnError` (a table column name the table does not have) and
   `ColumnExistsError` (a new column name the table already has; both are
-  documented in [Table Reference](api-tables.md))
+  documented in [Table Reference](api-tables.md)), `HDUTypeError` (an image
+  HDU given to a table call, or the reverse), `KeywordNotFoundError` (a header
+  keyword the HDU does not carry), `FITSFormatError` (not a FITS file) and its
+  subclass `TruncatedFITSError` (a file shorter than its headers declare); see
+  [Errors](api-core-io.md#errors)
+- **Progress:** `Progress`, the event a `progress=` callback receives; see
+  [Progress and cancellation](api-core-io.md#progress-and-cancellation)
 - **Namespaces:** `table`, `cache`, `transforms`, `data`, `where`, `hdu`
 
 Each entry has a reference on the pages above; common calls also have a
 quick-path row.
+
+The package is typed (`py.typed`): user code calling these functions
+type-checks under `mypy --strict`. `read()` is typed `Any` because its result
+depends on the HDU (a tensor, a dict of columns, a `(data, header)` pair);
+`read_tensor()` returns `torch.Tensor` (a `(Tensor, Header)` pair with
+`return_header=True`) and `read_header()` a `Header`, so prefer them where
+the static type matters.
 
 ---
 

@@ -45,6 +45,79 @@ errors of their transport.
 
 ---
 
+## Errors
+
+Every error a user can trigger names the file, the HDU and the column or
+keyword involved, and says what to do. Each typed exception also subclasses
+the built-in type earlier releases raised, so existing `except` clauses keep
+working:
+
+| Exception | Raised when | Also a |
+|---|---|---|
+| `FileNotFoundError` | a local path does not exist, or a write's directory does not | `OSError`, `RuntimeError` |
+| `PermissionError` | a write's directory is not writable | `OSError`, `RuntimeError` |
+| `torchfits.HDUNotFoundError` | an EXTNAME or index the file does not have | `KeyError`, `IndexError`, `ValueError`, `RuntimeError` |
+| `torchfits.HDUTypeError` | an image HDU given to a table call (`read_nrows`, `read_colnames`, `read_table_info`, `table.*`, `read(mode="table")`) or a table HDU given to an image call (`read_shape`, `read(mode="image")`) | `TypeError`, `RuntimeError` |
+| `torchfits.KeywordNotFoundError` | `read_keys` or `header[key]` asks for a keyword the HDU does not carry | `KeyError`, `RuntimeError` |
+| `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError` |
+| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
+| `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError` |
+
+```python
+import torchfits
+
+try:
+    torchfits.read("download.fits")
+except torchfits.TruncatedFITSError as exc:
+    print(exc)
+    # download.fits is truncated (HDU 1: data truncated (1000 of 40000 bytes);
+    # the file has 9640 bytes): it is shorter than its headers declare, usually
+    # an interrupted download or copy; fetch or copy it again
+```
+
+The format check runs only after a read failed, so it costs nothing on a
+good file; a whole-file compressed input (`.gz`, `.bz2`, `.Z`, `.zip`) is
+reported by CFITSIO as before. Writing an image whose dtype FITS cannot store
+(`complex64`, `bool`, `float16`, ...) raises `RuntimeError` naming the dtype
+and the conversion to use.
+
+---
+
+## Progress and cancellation
+
+Long operations take an optional `progress=` callable. It is called on the
+calling thread after each unit of work with an event whose `done` and
+`total` (`None` when unknown) count that work, and it may raise to cancel:
+
+| Operation | Event | `done` counts |
+|---|---|---|
+| [`table.write(..., progress=)`](api-tables.md#tablewrite) | `torchfits.Progress` (`done`, `total`, `unit`, `path`) | rows written |
+| [`stage(..., progress=)`](api-remote.md#stage) | `torchfits.staging.StageProgress` | sources staged (`bytes_done`: bytes) |
+| CLI `--progress` (`compress`, `decompress`, `verify`, ...) | one `[k/N] INPUT` line on stderr | inputs finished |
+
+An exception raised from the callback -- `KeyboardInterrupt` (Ctrl-C)
+included -- and a Ctrl-C anywhere in a write leave no partial output and no
+temp file: every writer (`write`, `write_tensor`, `table.write`,
+`table.writer`, `image.writer`, the CLI) writes a temp file next to the
+target and renames it into place only when it is complete, so an existing
+file is kept as it was. A streaming writer (`image.writer`, `table.writer`)
+is its own progress loop: the caller writes each section and can stop
+between them (leaving the `with` block by an exception discards the file).
+
+```python
+import torchfits
+
+
+def report(p: torchfits.Progress) -> None:
+    print(f"{p.done:,} rows -> {p.path}")
+
+
+batches = torchfits.table.reader("big.fits", where="MAG < 18")
+torchfits.table.write("bright.fits", batches, progress=report)
+```
+
+---
+
 ## `read()`
 
 Unified FITS reader. Auto-detects image or table HDUs.
@@ -430,6 +503,26 @@ with torchfits.open("mef.fits") as hdul:
     sci = hdul["SCI"]  # TensorHDU by EXTNAME
     data = sci.data  # DataView (lazy)
     header = sci.header  # Header (dict-like)
+```
+
+In a notebook or REPL every object describes itself in one line or one
+table: `hdul` shows the `hdul.info()` listing, an HDU shows its kind,
+geometry and dtype, and a header shows its cards in the `torchfits header`
+layout (`repr` stops after 40 cards; `print(header)` shows all). A
+tile-compressed image shows the image's shape and dtype, not the binary table
+that stores its tiles, plus its codec:
+
+```text
+>>> hdul
+Filename: mef.fits
+No.    Name         Type       Cards   Dimensions   Format
+0      PRIMARY      PrimaryHDU 8       (4, 4)       float32
+1      CAT          TableHDU   13      (3R x 2C)    Table
+2      SCI          ImageHDU   31      (10, 30)     float32 (RICE_1)
+>>> hdul["SCI"]
+TensorHDU(name='SCI', shape=(10, 30), dtype=float32, compression='RICE_1')
+>>> hdul["CAT"]
+TableHDURef(name='CAT', rows=3, cols=2)
 ```
 
 Paths may include a CFITSIO **image section** (`file.fits[10:100,20:200]`);

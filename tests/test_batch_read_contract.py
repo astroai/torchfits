@@ -167,7 +167,8 @@ def test_return_header_is_honoured_for_a_list(images):
 def test_mode_table_on_images_fails_the_same_way_for_a_list(images):
     """mode='table' on image files must raise, not quietly return pixels."""
     single, listed = _both(images, {"mode": "table"})
-    assert single == "RuntimeError", single
+    # HDUTypeError is a RuntimeError naming the image HDU (US-1).
+    assert single == "HDUTypeError", single
     assert listed == single, f"list form returned {listed!r} for mode='table'"
 
 

@@ -46,7 +46,7 @@ READERS = {
 def test_huge_declared_image_on_small_file_raises_truncated(tmp_path, reader):
     path = tmp_path / "huge.fits"
     _write_lying_header(path, 200000, 200000)
-    with pytest.raises(RuntimeError, match="FITS image is truncated") as info:
+    with pytest.raises(RuntimeError, match="is truncated") as info:
         READERS[reader](str(path))
     assert not isinstance(info.value, MemoryError)
     assert "5760" in str(info.value)
@@ -58,6 +58,6 @@ def test_cutout_inside_the_present_bytes_of_a_truncated_image_raises(tmp_path):
     # a cutout of the first rows of a file cut short is refused too.
     path = tmp_path / "short.fits"
     _write_lying_header(path, 100, 100, payload=2880)  # needs 40000 bytes
-    with pytest.raises(RuntimeError, match="FITS image is truncated"):
+    with pytest.raises(RuntimeError, match="is truncated"):
         torchfits.read_subset(str(path), 0, 0, 0, 5, 5)
     torchfits.clear_file_cache()

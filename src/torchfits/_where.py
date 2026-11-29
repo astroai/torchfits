@@ -376,10 +376,24 @@ def _parse_where_expression(where: str) -> tuple[Any, ...]:
         return _to_custom_ast(node)
     except SyntaxError as e:
         if where.count("(") != where.count(")"):
-            raise ValueError("Unbalanced parentheses in where expression")
-        if "end of" in str(e) or "EOF" in str(e) or "unexpected EOF" in str(e):
-            raise ValueError("Unexpected end of where expression")
-        raise ValueError("Unexpected trailing tokens in where expression")
+            reason = "Unbalanced parentheses in where expression"
+        elif "end of" in str(e) or "EOF" in str(e) or "unexpected EOF" in str(e):
+            reason = "Unexpected end of where expression"
+        else:
+            reason = "Unexpected trailing tokens in where expression"
+        raise ValueError(_where_error_text(reason, where)) from None
+    except ValueError as e:
+        raise ValueError(_where_error_text(str(e), where)) from None
+
+
+def _where_error_text(reason: str, where: str) -> str:
+    """``reason`` plus the expression and a reminder of the grammar."""
+    return (
+        f"{reason}: where={where!r}. A where= expression compares columns with "
+        "literals, e.g. \"MAG < 20 AND FLAG == 0\", \"BAND IN ('g', 'r')\", "
+        '"Z BETWEEN 0.1 AND 0.5", "ERR IS NOT NULL" (see the where= '
+        "grammar in the table docs)"
+    )
 
 
 def _where_columns_from_ast(ast: tuple[Any, ...]) -> List[str]:

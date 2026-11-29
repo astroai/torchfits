@@ -312,10 +312,14 @@ class TableHDURef:
     def __getitem__(self, col_name: str) -> Any:
         known = self._file_columns()
         if known and col_name not in known:
-            raise UnknownColumnError(f"Column '{col_name}' not found")
+            raise UnknownColumnError.for_names(
+                [col_name], known, path=self._source_path, hdu=self._source_hdu
+            )
         data = self.read(columns=[col_name])
         if col_name not in data:
-            raise UnknownColumnError(f"Column '{col_name}' not found")
+            raise UnknownColumnError.for_names(
+                [col_name], known or None, path=self._source_path, hdu=self._source_hdu
+            )
         return data[col_name]
 
     def get_string_column(
@@ -591,8 +595,7 @@ class TableHDURef:
 
     def __repr__(self) -> str:
         name = self.header.get("EXTNAME", "TABLE")
-        proj = f", cols={len(self.columns)}" if self._columns is not None else ""
-        return f"TableHDURef(name='{name}', rows={self.num_rows}{proj})"
+        return f"TableHDURef(name='{name}', rows={self.num_rows}, cols={len(self.columns)})"
 
     def _repr_html_(self) -> str:
         return render_html_table(

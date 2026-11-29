@@ -61,6 +61,7 @@ Shared flags (availability varies by subcommand):
 | `--stdin` | `--stdin` | Read input file paths from standard input (stdin is also read implicitly when no paths are given and stdin is not a terminal) | `False` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `setkey` |
 | `-j` | `--jobs` | CPU threads for PyTorch ops (`torch.set_num_threads`) and for torchfits' tile compression/decompression | `0` (all CPU cores) | `stats`, `arith`, `compress`, `decompress`, `transform` |
 | `-J` | `--file-jobs` | Parallel worker thread pool across multiple files | `0` (all CPU cores if $\ge 2$ files, else 1) | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
+| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable) | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 
 ### Parallelism & Multi-Core Execution
 
@@ -95,6 +96,11 @@ iterators and deep learning training pipelines), use the in-process Python API
 | `4` | Verification failure | `torchfits verify` detected an invalid `DATASUM` or `CHECKSUM`, or (with `--strict`) a FITS standard error; also `torchfits cache verify` / `cache derive` failures |
 | `5` | Internal error | Unexpected exception; traceback printed to stderr |
 | `130` | Interrupted | `KeyboardInterrupt` / Ctrl-C |
+
+An interrupted command (Ctrl-C, exit `130`) leaves only complete outputs:
+every output is written to a temp file next to it and renamed into place when
+finished, so the files already done are whole and the one in progress is
+discarded.
 
 A downstream consumer that closes the pipe early (`torchfits info many.fits | head -1`) is **not** an error: the output is truncated and the command still exits `0`. Without this, a block-buffered stdout would only fail during interpreter shutdown, which CPython reports as an undocumented exit `120` plus `Exception ignored on flushing sys.stdout` noise on stderr.
 

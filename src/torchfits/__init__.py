@@ -107,6 +107,11 @@ _ROOT_OBJECTS: dict[str, tuple[str, str]] = {
     "HDUNotFoundError": ("torchfits._errors", "HDUNotFoundError"),
     "UnknownColumnError": ("torchfits._errors", "UnknownColumnError"),
     "ColumnExistsError": ("torchfits._errors", "ColumnExistsError"),
+    "KeywordNotFoundError": ("torchfits._errors", "KeywordNotFoundError"),
+    "HDUTypeError": ("torchfits._errors", "HDUTypeError"),
+    "FITSFormatError": ("torchfits._errors", "FITSFormatError"),
+    "TruncatedFITSError": ("torchfits._errors", "TruncatedFITSError"),
+    "Progress": ("torchfits._progress", "Progress"),
 }
 
 __all__ = tuple(
@@ -138,6 +143,11 @@ __all__ = tuple(
         "HDUNotFoundError",
         "UnknownColumnError",
         "ColumnExistsError",
+        "KeywordNotFoundError",
+        "HDUTypeError",
+        "FITSFormatError",
+        "TruncatedFITSError",
+        "Progress",
         "read_batch",
         "read_batch_info",
         "get_cache_performance",
@@ -242,6 +252,7 @@ if TYPE_CHECKING:
         cache as cache,
         data as data,
         hdu as hdu,
+        image as image,
         table as table,
         transforms as transforms,
         where as where,
@@ -255,6 +266,11 @@ if TYPE_CHECKING:
     from ._errors import HDUNotFoundError as HDUNotFoundError
     from ._errors import UnknownColumnError as UnknownColumnError
     from ._errors import ColumnExistsError as ColumnExistsError
+    from ._errors import FITSFormatError as FITSFormatError
+    from ._errors import HDUTypeError as HDUTypeError
+    from ._errors import KeywordNotFoundError as KeywordNotFoundError
+    from ._errors import TruncatedFITSError as TruncatedFITSError
+    from ._progress import Progress as Progress
     from .cache import clear_all_caches as clear_all_caches
     from .io import clear_file_cache as clear_file_cache
     from .io import delete_hdu as delete_hdu

@@ -68,10 +68,10 @@ def test_explicit_mode_is_not_answered_from_cache(mef):
     torchfits.read(path, 1, return_header=True)  # caches the table read
     torchfits.read(path, 1)
     for kwargs in ({"return_header": True}, {}):
-        with pytest.raises(RuntimeError, match="image parameters"):
+        with pytest.raises(RuntimeError, match="is a binary table, not an image"):
             torchfits.read(path, 1, mode="image", **kwargs)
     torchfits.read(path, 2, return_header=True)
-    with pytest.raises(RuntimeError, match="table extension"):
+    with pytest.raises(RuntimeError, match="is an image, not a table"):
         torchfits.read(path, 2, mode="table", return_header=True)
 
 
@@ -86,7 +86,7 @@ def test_explicit_mode_reads_are_cached_under_their_own_key(mef):
     assert torch.equal(first["A"], again["A"])
     # The auto-mode entry is separate, and mode='image' still refuses.
     torchfits.read(path, 1)
-    with pytest.raises(RuntimeError, match="image parameters"):
+    with pytest.raises(RuntimeError, match="is a binary table, not an image"):
         torchfits.read(path, 1, mode="image")
     image = torchfits.read(path, 2, mode="image")
     assert torch.equal(torchfits.read(path, 2, mode="image"), image)
@@ -94,9 +94,9 @@ def test_explicit_mode_reads_are_cached_under_their_own_key(mef):
 
 def test_hdu_list_honors_mode_names_and_mixed_types(mef):
     path, image = mef
-    with pytest.raises(RuntimeError, match="image parameters"):
+    with pytest.raises(RuntimeError, match="is a binary table, not an image"):
         torchfits.read(path, hdu=[1], mode="image")
-    with pytest.raises(RuntimeError, match="table extension"):
+    with pytest.raises(RuntimeError, match="is an image, not a table"):
         torchfits.read(path, hdu=[2], mode="table")
     got = torchfits.read(path, hdu=["SCI"], mmap=True)
     assert torch.equal(got[0], image + 100)
