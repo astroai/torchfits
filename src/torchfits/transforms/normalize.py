@@ -9,7 +9,8 @@ from .base import FITSTransform
 from .helpers import (
     _ThreadedAttr,
     _amax,
-    _amin,
+    _amin_amax,
+    _max_samples,
     _median,
     _quantile,
     _stats_upcast,
@@ -19,6 +20,12 @@ from .helpers import (
     zscale_limits,
 )
 from .state import SCALABLE, DataState
+
+
+def _half_up(x: torch.Tensor) -> torch.Tensor:
+    """float16/bfloat16 -> float32 for the arithmetic (returned in the input
+    dtype by ``PayloadView.replace``); anything else unchanged."""
+    return x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
 
 
 def _nan_like(reference: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -51,12 +58,12 @@ class AffineTransform(FITSTransform):
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
-        out = view.flux * self.scale + self.offset
+        out = _half_up(view.flux) * self.scale + self.offset
         return view.replace(out, ivar=self.scale_ivar(view.ivar, self.scale))
 
     def inverse(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
-        out = (view.flux - self.offset) / self.scale
+        out = (_half_up(view.flux) - self.offset) / self.scale
         return view.replace(out, ivar=self.scale_ivar(view.ivar, 1.0 / self.scale))
 
     def __repr__(self) -> str:
@@ -80,6 +87,11 @@ class ZScaleNormalize(FITSTransform):
         ``"iraf"`` — the iterative line-fit IRAF algorithm (astropy parity).
     weighted : bool
         Use inverse-variance weighted limits when the payload carries ``ivar``.
+    exact : bool
+        ``"proxy"`` only: take the median and MAD from every pixel instead of
+        the seeded subsample used for groups larger than
+        ``FAST_STATS_SAMPLES`` (131072 elements). ``"iraf"`` samples
+        ``n_samples`` pixels exactly as astropy does either way.
     """
 
     propagates_ivar = True
@@ -94,11 +106,13 @@ class ZScaleNormalize(FITSTransform):
         *,
         algorithm: str = "proxy",
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         self.contrast = float(contrast)
         self.dim = tuple(dim)
         self.algorithm = algorithm
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -111,6 +125,7 @@ class ZScaleNormalize(FITSTransform):
             ivar=view.ivar,
             weighted=self.weighted,
             algorithm=self.algorithm,
+            exact=self.exact,
         )
         self._last_state = (z1, z2)
         span = z2 - z1
@@ -133,7 +148,8 @@ class ZScaleNormalize(FITSTransform):
     def __repr__(self) -> str:
         return (
             f"ZScaleNormalize(contrast={self.contrast}, dim={self.dim}, "
-            f"algorithm={self.algorithm!r}, weighted={self.weighted})"
+            f"algorithm={self.algorithm!r}, weighted={self.weighted}, "
+            f"exact={self.exact})"
         )
 
 
@@ -142,6 +158,19 @@ class RobustNormalize(FITSTransform):
 
     ``forward`` → ~zero median, unit MAD scale.
     ``inverse`` reverses using the cached statistics.
+
+    Parameters
+    ----------
+    dim :
+        Dimensions the statistics are computed over (one median and MAD per
+        group of the remaining dims).
+    weighted : bool
+        Use inverse-variance weighted statistics when ``ivar`` is present.
+    exact : bool
+        ``False`` (default): groups larger than ``FAST_STATS_SAMPLES``
+        (131072 elements) take their robust statistics from a fixed, seeded
+        subsample; ``True`` uses every element. Smaller groups are exact
+        either way.
     """
 
     propagates_ivar = True
@@ -155,9 +184,11 @@ class RobustNormalize(FITSTransform):
         dim: Tuple[int, ...] = (-2, -1),
         *,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         self.dim = tuple(dim)
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -167,6 +198,7 @@ class RobustNormalize(FITSTransform):
             mask=view.effective_mask(mask),
             ivar=view.ivar,
             weighted=self.weighted,
+            exact=self.exact,
         )
         self._last_med = med
         self._last_std = std
@@ -185,13 +217,28 @@ class RobustNormalize(FITSTransform):
         return view.replace(out, ivar=self.divide_ivar(view.ivar, 1.0 / safe_std))
 
     def __repr__(self) -> str:
-        return f"RobustNormalize(dim={self.dim}, weighted={self.weighted})"
+        return (
+            f"RobustNormalize(dim={self.dim}, weighted={self.weighted}, "
+            f"exact={self.exact})"
+        )
 
 
 class BackgroundSubtract(FITSTransform):
     """Subtract the estimated background (median).
 
     Pure offset: companion ``ivar`` is unchanged (variance is shift-invariant).
+
+    Parameters
+    ----------
+    dim :
+        Dimensions the median is computed over.
+    weighted : bool
+        Use the inverse-variance weighted median when ``ivar`` is present.
+    exact : bool
+        ``False`` (default): groups larger than ``FAST_STATS_SAMPLES``
+        (131072 elements) take their robust statistics from a fixed, seeded
+        subsample; ``True`` uses every element. Smaller groups are exact
+        either way.
     """
 
     propagates_ivar = True
@@ -204,9 +251,11 @@ class BackgroundSubtract(FITSTransform):
         dim: Tuple[int, ...] = (-2, -1),
         *,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         self.dim = tuple(dim)
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -216,6 +265,7 @@ class BackgroundSubtract(FITSTransform):
             mask=view.effective_mask(mask),
             ivar=view.ivar,
             weighted=self.weighted,
+            exact=self.exact,
         )
         self._last_bg = bg
         return view.replace(view.flux - bg)
@@ -229,7 +279,10 @@ class BackgroundSubtract(FITSTransform):
         return view.replace(view.flux + self._last_bg)
 
     def __repr__(self) -> str:
-        return f"BackgroundSubtract(dim={self.dim}, weighted={self.weighted})"
+        return (
+            f"BackgroundSubtract(dim={self.dim}, weighted={self.weighted}, "
+            f"exact={self.exact})"
+        )
 
 
 class PercentileClipNormalize(FITSTransform):
@@ -251,6 +304,11 @@ class PercentileClipNormalize(FITSTransform):
         Dimensions along which percentiles are computed jointly.
     weighted : bool
         Use inverse-variance weighted percentiles when ``ivar`` is present.
+    exact : bool
+        ``False`` (default): groups larger than ``FAST_STATS_SAMPLES``
+        (131072 elements) take their robust statistics from a fixed, seeded
+        subsample; ``True`` uses every element. Smaller groups are exact
+        either way.
     """
 
     propagates_ivar = False
@@ -265,6 +323,7 @@ class PercentileClipNormalize(FITSTransform):
         dim: Tuple[int, ...] = (-2, -1),
         *,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         # The in-package precedent is InterquantileScale's quantile check, but
         # here the inputs are percentiles and ``lower_pct == upper_pct`` is a
@@ -285,6 +344,7 @@ class PercentileClipNormalize(FITSTransform):
         self.upper_pct = upper_pct / 100.0
         self.dim = tuple(dim)
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -301,8 +361,13 @@ class PercentileClipNormalize(FITSTransform):
                     flux, self.upper_pct, self.dim, mask=effective, ivar=view.ivar
                 )
             else:
-                lower = _quantile(flux, self.lower_pct, self.dim, mask=effective)
-                upper = _quantile(flux, self.upper_pct, self.dim, mask=effective)
+                lower, upper = _quantile(
+                    flux,
+                    (self.lower_pct, self.upper_pct),
+                    self.dim,
+                    mask=effective,
+                    max_samples=_max_samples(self.exact),
+                )
 
         self._last_state = (lower, upper)
         clipped = torch.clamp(flux, lower, upper)
@@ -323,7 +388,7 @@ class PercentileClipNormalize(FITSTransform):
             f"PercentileClipNormalize("
             f"lower_pct={self.lower_pct * 100:.0f}, "
             f"upper_pct={self.upper_pct * 100:.0f}, "
-            f"dim={self.dim}, weighted={self.weighted})"
+            f"dim={self.dim}, weighted={self.weighted}, exact={self.exact})"
         )
 
 
@@ -350,15 +415,19 @@ class MinMaxNormalize(FITSTransform):
         flux = view.flux
         effective = view.effective_mask(mask)
         with torch.no_grad():
-            vmin = _amin(flux, self.dim, mask=effective)
-            vmax = _amax(flux, self.dim, mask=effective)
+            vmin, vmax = _amin_amax(
+                flux,
+                self.dim,
+                mask=effective,
+                valid=view.invalid,
+            )
             # All-masked / all-NaN groups come back as +inf / -inf.
             invalid = ~(torch.isfinite(vmin) & torch.isfinite(vmax))
             vmin = torch.where(invalid, torch.zeros_like(vmin), vmin)
             vmax = torch.where(invalid, torch.zeros_like(vmax), vmax)
             # Data-relative epsilon to avoid float32 underflow on constant images.
             _eps = torch.maximum(
-                torch.tensor(1e-6, device=flux.device, dtype=vmin.dtype),
+                torch.full((), 1e-6, device=flux.device, dtype=vmin.dtype),
                 vmin.abs() * 1e-6,
             )
             span = torch.where(vmin == vmax, _eps, vmax - vmin)
@@ -403,6 +472,11 @@ class GlobalScalarNorm(FITSTransform):
         (all dims — a single scalar for the whole tensor).
     weighted : bool
         Use inverse-variance weights for ``median`` / ``mean`` / ``rms``.
+    exact : bool
+        ``stat="median"`` only: ``False`` (default) takes the median of a
+        group larger than ``FAST_STATS_SAMPLES`` (131072 elements) from a
+        fixed, seeded subsample; ``True`` uses every element. ``max``,
+        ``mean`` and ``rms`` are always exact.
     """
 
     propagates_ivar = True
@@ -416,12 +490,14 @@ class GlobalScalarNorm(FITSTransform):
         dim: Optional[Tuple[int, ...]] = None,
         *,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         if stat not in ("median", "max", "mean", "rms"):
             raise ValueError("stat must be 'median', 'max', 'mean', or 'rms'")
         self.stat = stat
         self.dim = dim
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -434,7 +510,12 @@ class GlobalScalarNorm(FITSTransform):
                 scalar = (
                     _weighted_quantile(flux, 0.5, dims, mask=effective, ivar=view.ivar)
                     if self.weighted and view.ivar is not None
-                    else _median(flux, dims, mask=effective)
+                    else _median(
+                        flux,
+                        dims,
+                        mask=effective,
+                        max_samples=_max_samples(self.exact),
+                    )
                 )
             elif self.stat == "max":
                 scalar = _amax(flux, dims, mask=effective)
@@ -498,7 +579,7 @@ class GlobalScalarNorm(FITSTransform):
     def __repr__(self) -> str:
         return (
             f"GlobalScalarNorm(stat={self.stat!r}, dim={self.dim}, "
-            f"weighted={self.weighted})"
+            f"weighted={self.weighted}, exact={self.exact})"
         )
 
 
@@ -524,6 +605,11 @@ class SigmaNormalize(FITSTransform):
         Floor on the divisor for constant groups.
     weighted : bool
         Use inverse-variance weights for the dispersion.
+    exact : bool
+        ``False`` (default): a group larger than ``FAST_STATS_SAMPLES``
+        (131072 elements) takes its median and MAD from a fixed, seeded
+        subsample; ``True`` uses every element. ``stat="std"`` is always an
+        exact RMS about that median.
     """
 
     propagates_ivar = True
@@ -540,6 +626,7 @@ class SigmaNormalize(FITSTransform):
         zero_preserving: bool = True,
         eps: float = 1e-12,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         if stat not in ("mad", "std"):
             raise ValueError("stat must be 'mad' or 'std'")
@@ -548,6 +635,7 @@ class SigmaNormalize(FITSTransform):
         self.zero_preserving = bool(zero_preserving)
         self.eps = float(eps)
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -559,6 +647,7 @@ class SigmaNormalize(FITSTransform):
             mask=effective,
             ivar=view.ivar,
             weighted=self.weighted,
+            exact=self.exact,
         )
         if self.stat == "mad":
             sigma = mad
@@ -594,7 +683,8 @@ class SigmaNormalize(FITSTransform):
     def __repr__(self) -> str:
         return (
             f"SigmaNormalize(dim={self.dim}, stat={self.stat!r}, "
-            f"zero_preserving={self.zero_preserving}, weighted={self.weighted})"
+            f"zero_preserving={self.zero_preserving}, weighted={self.weighted}, "
+            f"exact={self.exact})"
         )
 
 
@@ -633,6 +723,10 @@ class InterquantileScale(FITSTransform):
         Minimum divisor floor.
     weighted : bool, default False
         Use inverse-variance weighted quantiles when ``ivar`` is present.
+    exact : bool, default False
+        ``False``: a group larger than ``FAST_STATS_SAMPLES`` (131072
+        elements) takes its quantiles from a fixed, seeded subsample;
+        ``True`` uses every element. Smaller groups are exact either way.
     """
 
     propagates_ivar = True
@@ -650,6 +744,7 @@ class InterquantileScale(FITSTransform):
         eps: float = 1e-9,
         *,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         if not (0.0 <= q_low < q_high <= 1.0):
             raise ValueError(
@@ -663,6 +758,7 @@ class InterquantileScale(FITSTransform):
         if not math.isfinite(self.eps) or self.eps <= 0.0:
             raise ValueError(f"eps must be finite and > 0, got {eps!r}")
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
     def _compute_statistics(
         self,
@@ -676,16 +772,24 @@ class InterquantileScale(FITSTransform):
             if self.weighted and ivar is not None:
                 q_lo = _weighted_quantile(xf, self.q_low, dim, mask=mask, ivar=ivar)
                 q_hi = _weighted_quantile(xf, self.q_high, dim, mask=mask, ivar=ivar)
+                median = (
+                    None
+                    if self.zero_preserving
+                    else _median(xf, dim, mask=mask).to(xf.dtype)
+                )
             else:
-                q_lo = _quantile(xf, self.q_low, dim, mask=mask)
-                q_hi = _quantile(xf, self.q_high, dim, mask=mask)
+                # One selection for every quantile the transform needs.
+                qs: tuple[float, ...] = (self.q_low, self.q_high)
+                if not self.zero_preserving:
+                    qs = (*qs, 0.5)
+                stats = _quantile(
+                    xf, qs, dim, mask=mask, max_samples=_max_samples(self.exact)
+                )
+                q_lo, q_hi = stats[0], stats[1]
+                median = None if self.zero_preserving else stats[2].to(xf.dtype)
             eps = max(self.eps, torch.finfo(xf.dtype).tiny)
             scale = torch.clamp_min(q_hi - q_lo, eps).to(xf.dtype)
-            offset = (
-                None
-                if self.zero_preserving
-                else _median(xf, dim, mask=mask).to(xf.dtype)
-            )
+            offset = median
         return scale, offset
 
     def compute_scale(self, x: Any, mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -737,7 +841,7 @@ class InterquantileScale(FITSTransform):
         return (
             f"InterquantileScale(q_low={self.q_low}, q_high={self.q_high}, "
             f"dim={self.dim}, zero_preserving={self.zero_preserving}, "
-            f"weighted={self.weighted})"
+            f"weighted={self.weighted}, exact={self.exact})"
         )
 
 

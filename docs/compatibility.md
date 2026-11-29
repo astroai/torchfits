@@ -120,6 +120,21 @@ except for a `where=` predicate that compares a string column.
   `Payload` samples and payload dicts carrying `state` / `meta` (1.3 raised),
   and completes a `mask` missing from some samples as all-valid. See
   [`fits_collate_fn`](api-data.md#fits_collate_fn).
+- Medians, MADs and percentiles of an image (band, or other group) larger
+  than 131,072 pixels come from a fixed, seeded subsample of 131,072 pixels by
+  default, in every robust transform, `estimate_background` and
+  `zscale_limits`; `MeshBackgroundSubtract` reads 4,096 pixels per tile. The
+  results are deterministic and within the tolerances in
+  [Accuracy of the robust statistics](api-transforms.md#accuracy-of-the-robust-statistics);
+  pass `exact=True` for 1.3's full-frame values. Smaller images are
+  unchanged.
+- `float16` / `bfloat16` input returns `float16` / `bfloat16` from every
+  transform (1.3 returned `float32` from the normalizers, clips and mesh
+  background), computed in `float32`; a `float16` result too large for
+  `float16` saturates at ±65504. Cast the output if your model expects
+  `float32`.
+- `FITSHeaderScale` on a bare tensor treats `mask=` and non-finite values as
+  no data (returns `NaN` there), as it always did for payloads.
 
 **CLI** (see [CLI](cli.md))
 

@@ -17,6 +17,8 @@ from typing import Iterable
 
 import torch
 
+from .helpers import _finite
+
 __all__ = [
     "mask_from_dq",
     "mask_from_ivar",
@@ -142,7 +144,7 @@ def mask_from_ivar(
 
 def mask_from_nan(x: torch.Tensor) -> torch.Tensor:
     """Validity mask for a flux tensor: finite values are valid."""
-    return torch.isfinite(x)
+    return _finite(x)
 
 
 def combine_masks(*masks: torch.Tensor | None) -> torch.Tensor | None:
@@ -181,5 +183,5 @@ def apply_mask(
             if x.dtype.itemsize <= 2 or x.device.type == "mps"
             else torch.float64
         )
-    value = torch.tensor(fill, dtype=x.dtype, device=x.device)
+    value = torch.full((), fill, dtype=x.dtype, device=x.device)
     return torch.where(mask.to(torch.bool), x, value)

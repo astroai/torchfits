@@ -92,6 +92,25 @@ without loading them, and compress images with fpack's controls.
   drop columns, every CLI output is written atomically, 64-bit `arith` is
   exact, `verify` catches truncated files.
 
+- **Batched, device-resident transforms.** Every transform takes a
+  `(B, C, H, W)` batch — statistics per image and band — on CPU, CUDA or MPS
+  with no per-sample loop and no host synchronisation, so a pipeline runs on
+  the GPU right after the copy; `rgb()` takes batches too. Robust statistics
+  are much faster: images above 131,072 pixels take their median, MAD and
+  percentiles from a seeded stratified subsample (`exact=True` for the
+  full-frame value), `MeshBackgroundSubtract` estimates every tile of every
+  image in one pass, and IRAF zscale samples without sorting the frame. On
+  8 × 2048 × 2048 `float32` (CPU) the mesh background is ~30× faster and the
+  robust normalizers 4–9×, all within documented tolerances of astropy and
+  photutils.
+
+  ```python
+  from torchfits.transforms import ArcsinhStretch, Compose, RobustNormalize
+
+  pipeline = Compose([ArcsinhStretch(a=0.1), RobustNormalize()])
+  x = pipeline(batch.to("cuda", non_blocking=True))  # (B, C, H, W)
+  ```
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,
@@ -115,6 +134,11 @@ Runnable examples for each feature:
   cards; exact, saturating 64-bit `arith` (a NaN into an integer image is exit
   2); `BUNIT` / `DATAMIN` / `DATAMAX` dropped or checked when stale; `verify`
   exits 3 on a truncated file; strict-JSON `table` previews.
+
+- Transforms: robust statistics of images above 131,072 pixels are sampled
+  by default (`exact=True` restores full-frame values); `float16` /
+  `bfloat16` input keeps its dtype through every transform; `FITSHeaderScale`
+  honours `mask=` on bare tensors.
 
 The full list, with what to change, is in
 [Compatibility → Upgrading from 1.3](https://astroai.github.io/torchfits/compatibility/#upgrading-from-13).

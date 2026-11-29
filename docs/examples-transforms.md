@@ -152,7 +152,37 @@ physical_flux = scaler(raw_counts)
 
 ---
 
-## 5. Building Custom Transforms
+## 5. Batched Pipelines on the Device
+
+Every transform takes a `(B, C, H, W)` batch and computes its statistics per
+image and band (over `dim`, the trailing spatial dims by default), in one
+pass, on whatever device the batch lives on — so the natural place for a
+pipeline is right after the batch reaches the GPU:
+
+```python
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
+from torchfits.transforms import ArcsinhStretch, Compose, RobustNormalize
+
+cutouts = 100.0 + torch.randn(256, 3, 64, 64)  # stand-in for a FITS dataset
+loader = DataLoader(TensorDataset(cutouts), batch_size=64)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+pipeline = Compose([ArcsinhStretch(a=0.1), RobustNormalize()])
+
+for (batch,) in loader:  # (B, C, H, W) cutouts
+    batch = batch.to(device, non_blocking=True)
+    x = pipeline(batch)  # no per-sample loop, no host synchronisation
+```
+
+Large frames (more than 131,072 pixels per image and band) take their
+median/MAD/percentiles from a fixed, seeded subsample by default; pass
+`exact=True` to any robust transform for the full-frame statistic. See
+[Accuracy of the robust statistics](api-transforms.md#accuracy-of-the-robust-statistics).
+
+---
+
+## 6. Building Custom Transforms
 
 You can create custom transforms by subclassing `FITSTransform`. This integrates directly into `Compose`, PyTorch `Dataset` classes, and GPU training pipelines:
 

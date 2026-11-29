@@ -14,6 +14,7 @@ from transforms_reference import (
 
 from torchfits.transforms.base import INVERSE_STATS_META_KEY
 from torchfits.transforms import (
+    AffineTransform,
     ArcsinhStretch,
     AsymmetricSigmaClip,
     BackgroundSubtract,
@@ -2348,3 +2349,79 @@ def test_dict_payload_inverse_keeps_instance_statistics() -> None:
     fa = t(a)
     assert set(fa) == {"flux"}
     assert torch.allclose(t.inverse(fa)["flux"], a["flux"], atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 1.4.0 (ML-1 / ML-4) regressions
+# ---------------------------------------------------------------------------
+
+
+def test_rgb_accepts_a_batch_and_scales_each_image_alone() -> None:
+    from torchfits.transforms import rgb
+
+    g = torch.Generator().manual_seed(2)
+    cubes = 20.0 + torch.randn(2, 3, 40, 40, generator=g)
+    cubes[1, :, 10:30, 10:30] += 3000.0  # filled scene next to an empty one
+    batched = rgb(cubes)
+    assert batched.shape == (2, 40, 40, 3)
+    for i in range(2):
+        torch.testing.assert_close(batched[i], rgb(cubes[i]), rtol=1e-6, atol=1e-6)
+    # separate (B, H, W) bands are the same batch
+    torch.testing.assert_close(rgb(*cubes.unbind(1)), batched, rtol=1e-6, atol=1e-6)
+
+
+def test_fits_header_scale_blanks_masked_pixels_of_a_bare_tensor() -> None:
+    # A mask means no data for a bare tensor exactly as for a payload: the
+    # bare-tensor path used to ignore it and scale the masked pixel.
+    x = torch.tensor([1.0, 2.0, float("inf")])
+    mask = torch.tensor([True, False, True])
+    out = FITSHeaderScale(bscale=2.0, bzero=1.0)(x, mask=mask)
+    assert out[0] == 3.0 and out[1:].isnan().all()
+    back = FITSHeaderScale(bscale=2.0, bzero=1.0).inverse(out, mask=mask)
+    assert back[0] == 1.0 and back[1:].isnan().all()
+
+
+def test_fits_header_normalize_scale_floats_keeps_limits_as_tensors() -> None:
+    # No host read-back: the fitted range stays on the device, per call.
+    t = FITSHeaderNormalize({"BITPIX": -32}, scale_floats=True)
+    x = torch.tensor([[2.0, 4.0], [6.0, float("nan")]])
+    out = t(x)
+    assert torch.allclose(out[~out.isnan()], torch.tensor([0.0, 0.5, 1.0]))
+    lo, hi = t._fit_range
+    assert torch.is_tensor(lo) and float(lo) == 2.0 and float(hi) == 6.0
+    assert torch.allclose(t.inverse(out)[:1], x[:1])
+    assert t(torch.full((2, 2), 3.0)).eq(0).all()  # constant frame -> zeros
+    assert t(torch.full((2, 2), float("nan"))).isnan().all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: RobustNormalize(),
+        lambda: ZScaleNormalize(),
+        lambda: MinMaxNormalize(),
+        lambda: PercentileClipNormalize(),
+        lambda: SigmaNormalize(),
+        lambda: SigmaClip(),
+        lambda: AffineTransform(2.0, 1.0),
+    ],
+)
+def test_reduced_precision_input_keeps_its_dtype(make, dtype) -> None:
+    from torchfits.transforms import Payload
+
+    x = (torch.randn(2, 8, 8, generator=torch.Generator().manual_seed(0)) * 5 + 30).to(
+        dtype
+    )
+    out = make()(Payload(flux=x, ivar=torch.ones_like(x)))
+    assert out.flux.dtype == dtype and out.ivar.dtype == dtype
+
+
+def test_float16_saturates_instead_of_overflowing() -> None:
+    # Statistics run in float32; a degenerate x / eps that does not fit in
+    # float16 saturates at its largest finite value rather than becoming inf.
+    x = torch.ones(4, 4, dtype=torch.float16)
+    out = SigmaNormalize()(x)
+    assert out.dtype == torch.float16 and torch.isfinite(out).all()
+    big = AffineTransform(scale=10.0)(torch.full((2,), 60000.0, dtype=torch.float16))
+    assert big.dtype == torch.float16 and torch.isfinite(big).all()

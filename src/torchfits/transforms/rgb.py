@@ -21,7 +21,7 @@ from typing import Any, Final, Sequence
 
 import torch
 
-from .helpers import _quantile, estimate_background
+from .helpers import _finite, _quantile, estimate_background
 
 # Astropy's LuptonAsinhStretch softens extreme Q to keep asinh(frac*Q) tame:
 # near-zero Q (below float32 machine epsilon, 2**-23) is treated as zero and
@@ -88,10 +88,26 @@ def lupton_rgb(
     red = torch.as_tensor(r, dtype=work_dtype) - float(minimum)
     green = torch.as_tensor(g, dtype=work_dtype) - float(minimum)
     blue = torch.as_tensor(b, dtype=work_dtype) - float(minimum)
+    out = _lupton_map(red, green, blue, q, float(stretch))
+    return out if dtype is None else out.to(dtype)
+
+
+def _lupton_map(
+    red: torch.Tensor,
+    green: torch.Tensor,
+    blue: torch.Tensor,
+    q: float,
+    stretch: float | torch.Tensor,
+) -> torch.Tensor:
+    """Lupton asinh colour mapping, elementwise: ``(..., 3)`` in ``[0, 1]``.
+
+    *stretch* may be a tensor broadcastable against the bands (one stretch
+    per image of a batch).
+    """
     intensity = (red + green + blue) / 3.0
 
     # LuptonAsinhStretch: asinh(Q*I/stretch) * (frac / asinh(frac*Q)), frac=0.1
-    soften = q / float(stretch)
+    soften = q / stretch
     frac = 0.1
     slope = frac / math.asinh(frac * q)
     f_intensity = torch.asinh(intensity * soften) * slope
@@ -107,8 +123,7 @@ def lupton_rgb(
     if channels.numel() > 0:
         peak = channels.amax(dim=-1, keepdim=True)
         channels = torch.where(peak > 1.0, channels / peak, channels)
-    out = torch.clamp(channels, 0.0, 1.0)
-    return out if dtype is None else out.to(dtype)
+    return torch.clamp(channels, 0.0, 1.0)
 
 
 # Scarlet ``channels_to_rgb`` matrices, bands short → long; row 0 = R.
@@ -165,35 +180,43 @@ def _work_dtype(device: torch.device) -> torch.dtype:
     return torch.float32
 
 
-def _as_band_stack(*bands: Any) -> torch.Tensor:
-    """Return ``(C, H, W)`` float stack, C in 1..7. Shortest-λ first."""
+def _as_band_stack(*bands: Any) -> tuple[torch.Tensor, bool]:
+    """Return a ``(B, C, H, W)`` float stack (C in 1..7) and whether the
+    input was batched. Shortest-λ first."""
     if not bands:
         raise ValueError("rgb() needs at least one band")
+    batched = False
     if len(bands) == 1:
         tensor = torch.as_tensor(bands[0])
         if tensor.ndim == 2:
             stack = tensor.unsqueeze(0)
         elif tensor.ndim == 3:
             stack = tensor
+        elif tensor.ndim == 4:
+            stack, batched = tensor, True
         else:
             raise ValueError(
-                f"single-argument rgb() expects (H, W) or (C, H, W), got {tuple(tensor.shape)}"
+                "single-argument rgb() expects (H, W), (C, H, W) or "
+                f"(B, C, H, W), got {tuple(tensor.shape)}"
             )
     else:
         tensors = [torch.as_tensor(band) for band in bands]
-        if any(item.ndim != 2 for item in tensors):
-            raise ValueError("each rgb() band must be a 2-D image")
+        if any(item.ndim not in (2, 3) for item in tensors):
+            raise ValueError(
+                "each rgb() band must be a 2-D image (or a (B, H, W) batch)"
+            )
         shape = tuple(tensors[0].shape)
         if any(tuple(item.shape) != shape for item in tensors):
             raise ValueError("rgb() bands must share the same spatial shape")
-        stack = torch.stack(tensors, dim=0)
-    channels = int(stack.shape[0])
+        batched = tensors[0].ndim == 3
+        stack = torch.stack(tensors, dim=-3)
+    channels = int(stack.shape[-3])
     if not 1 <= channels <= 7:
         raise ValueError(f"rgb() supports 1–7 bands, got C={channels}")
-    if stack.ndim != 3:
-        raise ValueError(f"rgb() stack must be (C, H, W), got {tuple(stack.shape)}")
+    if not batched:
+        stack = stack.unsqueeze(0)
     dtype = _work_dtype(stack.device)
-    return stack.to(dtype=dtype)
+    return stack.to(dtype=dtype), batched
 
 
 def _subsample(image: torch.Tensor) -> torch.Tensor:
@@ -204,72 +227,82 @@ def _subsample(image: torch.Tensor) -> torch.Tensor:
     return image[..., ::stride, ::stride]
 
 
-def _scalar_stats(image: torch.Tensor) -> tuple[float, float, float, float]:
-    """Median, raw MAD, p0.5, p99.5 of a 2-D image (NaNs ignored)."""
+def _image_stats(
+    image: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Median, raw MAD, p0.5, p99.5 per ``(..., H, W)`` image (NaNs ignored).
+
+    Each comes back with shape ``(..., 1, 1)``; undefined statistics fall
+    back the way a single image always did (median 0, MAD 0, p0.5 the
+    median, p99.5 one above p0.5) -- with tensor ``where``s, never a
+    read-back, so a batch is one pass.
+    """
     sample = _subsample(image)
+    lead = (*image.shape[:-2], 1, 1)
     if sample.numel() == 0:
-        return 0.0, 0.0, 0.0, 1.0
-    med_t, std_t = estimate_background(sample, dim=(-2, -1))
-    lo_t = _quantile(sample, 0.005, dim=(-2, -1))
-    hi_t = _quantile(sample, 0.995, dim=(-2, -1))
-    med = float(med_t.reshape(()).item())
-    std = float(std_t.reshape(()).item())
-    mad = std / _MAD_SCALE if math.isfinite(std) else 0.0
-    lo = float(lo_t.reshape(()).item())
-    hi = float(hi_t.reshape(()).item())
-    if not math.isfinite(med):
-        med = 0.0
-    if not math.isfinite(mad) or mad < 0.0:
-        mad = 0.0
-    if not math.isfinite(lo):
-        lo = med
-    if not math.isfinite(hi) or hi <= lo:
-        hi = lo + 1.0
+        zero = image.new_zeros(lead)
+        return zero, zero, zero, zero + 1.0
+    med, std = estimate_background(sample, dim=(-2, -1), exact=True)
+    lo, hi = _quantile(sample, (0.005, 0.995), (-2, -1))
+    mad = std / _MAD_SCALE
+    med = torch.where(torch.isfinite(med), med, torch.zeros_like(med))
+    mad = torch.where(torch.isfinite(mad) & (mad >= 0.0), mad, torch.zeros_like(mad))
+    lo = torch.where(torch.isfinite(lo), lo, med)
+    hi = torch.where(torch.isfinite(hi) & (hi > lo), hi, lo + 1.0)
     return med, mad, lo, hi
 
 
 def _equalize_bands(stack: torch.Tensor) -> torch.Tensor:
     """Sky-subtract and divide by MAD so ADU scale / pedestal do not paint colour."""
-    out = stack.clone()
-    for index in range(int(stack.shape[0])):
-        med, mad, _lo, _hi = _scalar_stats(stack[index])
-        band = stack[index] - med
-        if mad > 0.0:
-            band = band / mad
-        out[index] = band
-    return out
+    med, mad, _lo, _hi = _image_stats(stack)
+    band = stack - med
+    return torch.where(mad > 0.0, band / torch.where(mad > 0.0, mad, 1.0), band)
 
 
 def _mix_to_rgb(stack: torch.Tensor, weights: Any | None) -> torch.Tensor:
-    channels, height, width = (int(n) for n in stack.shape)
+    """``(B, C, H, W)`` bands -> ``(B, H, W, 3)`` linear RGB."""
+    channels = int(stack.shape[-3])
+    matrix: Any
     if weights is None:
-        matrix = torch.tensor(
-            _SCARLET_MAPS[channels],
-            dtype=stack.dtype,
-            device=stack.device,
-        )
+        # Python floats: no host-to-device copy of the default mix.
+        matrix = _SCARLET_MAPS[channels]
     else:
         matrix = torch.as_tensor(weights, dtype=stack.dtype, device=stack.device)
         if tuple(matrix.shape) != (3, channels):
             raise ValueError(
                 f"weights must have shape (3, {channels}), got {tuple(matrix.shape)}"
             )
-    mixed = matrix @ stack.reshape(channels, -1)
-    return mixed.T.reshape(height, width, 3)
+    # An explicit sum over the (<= 7) bands rather than a matmul: the
+    # accumulation order then never depends on the batch size, so an image
+    # mixes bit-identically alone or inside a batch.
+    rows = []
+    for r in range(3):
+        acc = stack[:, 0] * matrix[r][0]
+        for c in range(1, channels):
+            acc = acc + stack[:, c] * matrix[r][c]
+        rows.append(acc)
+    return torch.stack(rows, dim=-1)
 
 
-def _stretch_for_target(i_ref: float, target: float, q: float) -> float:
-    """Lupton stretch so ``f(i_ref) ≈ target`` (``f`` = asinh mapping)."""
+def _stretch_for_target(i_ref: torch.Tensor, target: float, q: float) -> torch.Tensor:
+    """Lupton stretch so ``f(i_ref) ≈ target`` (``f`` = asinh mapping).
+
+    Elementwise over *i_ref*; 1.0 wherever the reference is not a finite
+    positive intensity.
+    """
     frac = 0.1
     slope = frac / math.asinh(frac * q)
     goal = min(max(target, 1e-4), 0.99)
     denom = math.sinh(goal / slope)
-    if denom <= 0.0 or i_ref <= 0.0 or not math.isfinite(i_ref):
-        return 1.0
     stretch = q * i_ref / denom
-    if not math.isfinite(stretch) or stretch <= 0.0:
-        return 1.0
-    return stretch
+    ok = (
+        (i_ref > 0.0)
+        & torch.isfinite(i_ref)
+        & torch.isfinite(stretch)
+        & (stretch > 0.0)
+        & (denom > 0.0)
+    )
+    return torch.where(ok, stretch, torch.ones_like(stretch))
 
 
 def _srgb_oetf(linear: torch.Tensor) -> torch.Tensor:
@@ -306,13 +339,17 @@ def rgb(
         One ``(H, W)`` image, one ``(C, H, W)`` cube with ``C`` in 1..7, or
         1–7 separate ``(H, W)`` tensors. Order is **blue → red**
         (``rgb(g, r, i)``), unlike :func:`lupton_rgb` which is reddest first.
+        A batch -- one ``(B, C, H, W)`` tensor, or separate ``(B, H, W)``
+        bands -- returns ``(B, H, W, 3)``, every image scaled on its own
+        statistics exactly as if it were passed alone, in one pass.
     brightness :
         Display value of sky + 1σ on empty fields (default ``0.15``).
     saturation :
         STIFF-style chroma boost around luma. ``1`` is photometric.
     scene :
         ``"empty"``, ``"filled"``, or ``"auto"`` (median in the 0.5–99.5
-        percentile span; filled when that fraction exceeds 0.22).
+        percentile span; filled when that fraction exceeds 0.22), decided
+        per image.
     weights :
         Optional ``(3, C)`` mix (rows R, G, B). Default is scarlet's map.
     calibrated :
@@ -330,7 +367,8 @@ def rgb(
     Returns
     -------
     Tensor
-        Display-referred ``(H, W, 3)`` in ``[0, 1]`` after sRGB OETF.
+        Display-referred ``(H, W, 3)`` (or ``(B, H, W, 3)``) in ``[0, 1]``
+        after sRGB OETF.
     """
     if brightness <= 0.0 or brightness >= 1.0:
         raise ValueError(f"brightness must be in (0, 1), got {brightness}")
@@ -340,14 +378,12 @@ def rgb(
         raise ValueError(f"scene must be 'auto', 'empty', or 'filled', got {scene!r}")
     _require_float_dtype(dtype)
 
-    stack = _as_band_stack(*bands)
+    stack, batched = _as_band_stack(*bands)
     # Keep NaN through stats / equalize so mosaic holes are not a fake sky
     # floor (zero-fill made HiPS footprints look filled and washed-out).
-    # In-place below: never mutate a caller's tensor that came through as-is.
-    if any(stack.data_ptr() == torch.as_tensor(b).data_ptr() for b in bands):
-        stack = stack.clone()
-    stack.masked_fill_(~torch.isfinite(stack), float("nan"))
-    n_band = int(stack.shape[0])
+    # Out of place: never mutate a caller's tensor that came through as-is.
+    stack = torch.where(_finite(stack), stack, float("nan"))
+    n_band = int(stack.shape[-3])
     use_calibrated = bool(calibrated) or zeropoints is not None
     if zeropoints is not None:
         zps = [float(z) for z in zeropoints]
@@ -355,67 +391,68 @@ def rgb(
             raise ValueError(
                 f"zeropoints length must equal number of bands ({n_band}), got {len(zps)}"
             )
-        scales = torch.tensor(
-            [10.0 ** (-0.4 * (zp - _RGB_NMGY_ZP)) for zp in zps],
-            dtype=stack.dtype,
-            device=stack.device,
+        # One Python-float scale per band (no host-to-device copy).
+        stack = torch.stack(
+            [
+                stack[:, c] * (10.0 ** (-0.4 * (zp - _RGB_NMGY_ZP)))
+                for c, zp in enumerate(zps)
+            ],
+            dim=1,
         )
-        stack.mul_(scales.reshape(n_band, 1, 1))
 
     if not use_calibrated:
         stack = _equalize_bands(stack)
 
-    mixed = _mix_to_rgb(stack, weights)
+    mixed = _mix_to_rgb(stack, weights)  # (B, H, W, 3)
     if mixed.numel() == 0:
         out = mixed.clamp(0.0, 1.0)
+        out = out if batched else out[0]
         return out if dtype is None else out.to(dtype)
 
     luma = mixed.mean(dim=-1)
-    med, mad, p_lo, p_hi = _scalar_stats(luma)
+    med, mad, p_lo, p_hi = _image_stats(luma)  # (B, 1, 1) each
     span = p_hi - p_lo
-    frac = (med - p_lo) / span if span > 0.0 else 1.0
+    frac = torch.where(span > 0.0, (med - p_lo) / span, torch.ones_like(span))
 
-    luma_sample = _subsample(luma)
-    finite_luma = luma_sample[torch.isfinite(luma_sample)]
-    p90_sigma = (
-        float(_quantile(finite_luma, 0.90, dim=(-1,)).reshape(()))
-        if finite_luma.numel() > 0
-        else 0.0
+    p90 = _quantile(_subsample(luma), 0.90, (-2, -1))
+    p90_sigma = torch.where(torch.isfinite(p90), p90, torch.zeros_like(p90))
+    object_span_sigmas = torch.where(
+        mad > 0.0, (p90_sigma - med) / torch.where(mad > 0.0, mad, 1.0), 0.0
     )
-    object_span_sigmas = (p90_sigma - med) / mad if mad > 0.0 else 0.0
     if scene == "filled":
-        filled = True
+        filled = torch.ones_like(med, dtype=torch.bool)
     elif scene == "empty":
-        filled = False
+        filled = torch.zeros_like(med, dtype=torch.bool)
     else:
-        filled = frac > _RGB_FILLED_FRAC or object_span_sigmas > _RGB_OBJECT_SPAN_SIGMAS
+        filled = (frac > _RGB_FILLED_FRAC) | (
+            object_span_sigmas > _RGB_OBJECT_SPAN_SIGMAS
+        )
 
-    if filled:
-        # Anchor the stretch near the bright structure (p90), not the top
-        # quantile of the whole range: for extreme dynamic ranges (Jupiter
-        # disks, saturated cores) p99.5 sits deep in the asinh-saturated
-        # zone and every extended pixel clips.
-        black = p_lo
-        anchor = max(p90_sigma - max(black, 0.0), mad, 1e-12)
-        stretch = _stretch_for_target(anchor, _RGB_FILLED_TARGET, _RGB_Q)
-    else:
-        black = med - _RGB_BLACK_MAD * mad
-        i_ref = (_RGB_BLACK_MAD * mad) + (_MAD_SCALE * mad)
-        stretch = _stretch_for_target(max(i_ref, 1e-12), float(brightness), _RGB_Q)
+    # Filled scenes anchor the stretch near the bright structure (p90), not
+    # the top quantile of the whole range: for extreme dynamic ranges
+    # (Jupiter disks, saturated cores) p99.5 sits deep in the
+    # asinh-saturated zone and every extended pixel clips.
+    anchor = torch.maximum(
+        torch.maximum(p90_sigma - p_lo.clamp_min(0.0), mad),
+        torch.full_like(mad, 1e-12),
+    )
+    stretch_filled = _stretch_for_target(anchor, _RGB_FILLED_TARGET, _RGB_Q)
+    i_ref = (_RGB_BLACK_MAD * mad) + (_MAD_SCALE * mad)
+    stretch_empty = _stretch_for_target(
+        i_ref.clamp_min(1e-12), float(brightness), _RGB_Q
+    )
+    black = torch.where(filled, p_lo, med - _RGB_BLACK_MAD * mad)
+    stretch = torch.where(filled, stretch_filled, stretch_empty)
 
-    shifted = torch.clamp(mixed - black, min=0.0)
+    shifted = torch.clamp(mixed - black.unsqueeze(-1), min=0.0)
     shifted = torch.nan_to_num(shifted, nan=0.0, posinf=0.0, neginf=0.0)
-    mapped = lupton_rgb(
-        shifted[..., 0],
-        shifted[..., 1],
-        shifted[..., 2],
-        Q=_RGB_Q,
-        stretch=stretch,
-        minimum=0.0,
+    mapped = _lupton_map(
+        shifted[..., 0], shifted[..., 1], shifted[..., 2], _RGB_Q, stretch
     )
     mapped = _apply_saturation(mapped, float(saturation))
     mapped = torch.clamp(mapped, 0.0, 1.0)
     out = _srgb_oetf(mapped)
+    out = out if batched else out[0]
     return out if dtype is None else out.to(dtype)
 
 

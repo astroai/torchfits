@@ -10,14 +10,17 @@ recipe in torch and is mask/IVAR aware per tile.
 
 from __future__ import annotations
 
-from typing import Any, Tuple
+from fractions import Fraction
+from typing import Any, Callable, Tuple
 
 import torch
 
 from .base import FITSTransform
 from .helpers import (
     _ThreadedAttr,
-    _get_valid_mask,
+    _broadcast_shape,
+    _can_sync,
+    _sample_index,
     _stats_upcast,
     estimate_background,
 )
@@ -47,39 +50,266 @@ def _median_filter_3x3(grid: torch.Tensor) -> torch.Tensor:
     return torch.nanmedian(neighbours, dim=0).values
 
 
-def _clipped_background(
+def _clipped_center(
     x: torch.Tensor,
-    mask: torch.Tensor | None,
+    keep: torch.Tensor,
     ivar: torch.Tensor | None,
     *,
     weighted: bool,
     n_sigma: float,
     max_iter: int,
 ) -> torch.Tensor:
-    """Sigma-clipped background over the trailing two dims (keepdim).
+    """Sigma-clipped background of each row of *x* (last dim, keepdim).
 
-    Each pass re-estimates the centre and scale with
-    :func:`estimate_background` on the surviving pixels and rejects those
-    more than ``n_sigma`` scales from the centre, stopping after
-    ``max_iter`` passes or when nothing new is rejected. A group whose scale
-    is zero or undefined is not clipped (there is no width to clip against).
+    *x* is in the stats dtype; *keep* marks the valid elements (finite and
+    unmasked). Each pass re-estimates the centre and scale with
+    :func:`estimate_background` on the surviving elements and rejects those
+    more than ``n_sigma`` scales from the centre, for up to ``max_iter``
+    passes. A row whose scale is zero or undefined is not clipped (there is
+    no width to clip against). Every row is clipped in the same tensor
+    passes; on CPU the loop stops once no row changes, elsewhere it runs all
+    passes (same result, no device synchronisation).
     """
-    dims = (-2, -1)
-    xf = _stats_upcast(x)
-    keep = _get_valid_mask(xf, mask)
-    med, std = estimate_background(x, dim=dims, mask=keep, ivar=ivar, weighted=weighted)
+    if not (weighted and ivar is not None):
+        return _sorted_clipped_median(x, keep, n_sigma=n_sigma, max_iter=max_iter)
+    return _selection_clipped_center(
+        x, keep, ivar, weighted=weighted, n_sigma=n_sigma, max_iter=max_iter
+    )
+
+
+def _selection_clipped_center(
+    x: torch.Tensor,
+    keep: torch.Tensor,
+    ivar: torch.Tensor | None,
+    *,
+    weighted: bool,
+    n_sigma: float,
+    max_iter: int,
+) -> torch.Tensor:
+    """:func:`_clipped_center` with one pair of selections per pass.
+
+    The general path (inverse-variance weighted statistics have no sorted
+    window shortcut); the unweighted case is computed identically, and
+    faster, by :func:`_sorted_clipped_median`.
+    """
+
+    def stats(k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # The rows are already the (sub)sample: no second subsampling.
+        return estimate_background(
+            x, dim=(-1,), mask=k, ivar=ivar, weighted=weighted, exact=True
+        )
+
+    med, std = stats(keep)
     for _ in range(max_iter):
         limit = std * n_sigma
         clippable = torch.isfinite(limit) & (limit > 0)
-        inside = (xf - med).abs() <= limit
+        inside = (x - med).abs() <= limit
         new_keep = keep & (inside | ~clippable)
-        if torch.equal(new_keep, keep):
+        if _can_sync(x) and torch.equal(new_keep, keep):
             break
         keep = new_keep
-        med, std = estimate_background(
-            x, dim=dims, mask=keep, ivar=ivar, weighted=weighted
-        )
+        med, std = stats(keep)
     return med
+
+
+def _sorted_order_stat_pair(
+    s: torch.Tensor, start: torch.Tensor, count: torch.Tensor, q: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rank bookkeeping of ``torch.nanquantile`` for a sorted window.
+
+    Returns ``(index_below, index_above, weight)`` into *s* for quantile *q*
+    of the ``count`` elements starting at ``start`` -- the same float rank,
+    truncation and weight ``nanquantile`` uses, so a ``lerp`` of the two
+    gathered values reproduces it bit for bit.
+    """
+    rank = (q * (count - 1)).clamp_min(0)
+    below = rank.to(torch.int64)
+    weight = rank - below
+    above = rank.ceil().to(torch.int64)
+    return start + below, start + above, weight
+
+
+def _sorted_clipped_median(
+    x: torch.Tensor, keep: torch.Tensor, *, n_sigma: float, max_iter: int
+) -> torch.Tensor:
+    """:func:`_clipped_center` (unweighted) from one sort per row.
+
+    Sorting each row once turns every later step into index arithmetic:
+    the surviving set of a median/MAD sigma clip is always a contiguous
+    window of the sorted row (``|x - median| <= limit`` holds on an interval
+    of values, and intersections of intervals are intervals), its median is
+    two gathers, its MAD is the k-th smallest of two sorted runs (the
+    deviations left and right of the median), found by a vectorised binary
+    search, and the clip is two more binary searches. Every comparison is
+    the elementwise one of :func:`_clipped_center`, so the result is
+    identical to it, at the cost of one sort instead of two selections per
+    pass.
+    """
+    n = int(x.shape[-1])
+    if n == 0:
+        return x.new_full((*x.shape[:-1], 1), float("nan"))
+    inf = torch.full((), float("inf"), dtype=x.dtype, device=x.device)
+    s = torch.sort(torch.where(keep, x, inf), dim=-1).values
+    nan = torch.full((), float("nan"), dtype=x.dtype, device=x.device)
+    half = torch.full((), 0.5, dtype=x.dtype, device=x.device)
+    steps = n.bit_length() + 1  # enough halvings of any window in [0, n]
+    top = n - 1
+
+    def at(idx: torch.Tensor) -> torch.Tensor:
+        return s.gather(-1, idx.clamp(0, top))
+
+    def deviation(idx: torch.Tensor, center: torch.Tensor) -> torch.Tensor:
+        return (at(idx) - center).abs()
+
+    def first_true(
+        lo: torch.Tensor,
+        hi: torch.Tensor,
+        predicate: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        # Smallest i in [lo, hi) with predicate(i) (monotone False -> True),
+        # else hi; a fixed number of steps for every row.
+        for _ in range(steps):
+            active = lo < hi
+            mid = torch.div(lo + hi, 2, rounding_mode="floor")
+            ok = predicate(mid)
+            hi = torch.where(active & ok, mid, hi)
+            lo = torch.where(active & ~ok, mid + 1, lo)
+        return lo
+
+    def median_mad(
+        lo_i: torch.Tensor, hi_i: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        count = hi_i - lo_i
+        empty = count <= 0
+        b_idx, a_idx, w = _sorted_order_stat_pair(s, lo_i, count, half)
+        med = torch.lerp(at(b_idx), at(a_idx), w)
+        med = torch.where(empty, nan, med)
+        center = torch.where(empty, torch.zeros_like(med), med)
+        # Split of the window at the median: [lo_i, p) below, [p, hi_i) at
+        # or above. Deviations ascend leftwards from p-1 and rightwards from
+        # p: two sorted runs whose merged order statistics are the MAD's.
+        p = first_true(lo_i, hi_i, lambda i: at(i) >= center)
+        n_left, n_right = p - lo_i, hi_i - p
+        rank = (half * (count - 1)).clamp_min(0)
+        r = rank.to(torch.int64)
+        w2 = rank - r
+        # Smallest number i of left-run elements among the r+1 smallest.
+        lo_k = (r + 1 - n_right).clamp_min(0)
+        hi_k = torch.minimum(n_left, r + 1)
+
+        def take_left(i: torch.Tensor) -> torch.Tensor:
+            j = r + 1 - i
+            stop = (i >= n_left) | (j <= 0)
+            return stop | (deviation(p - 1 - i, center) >= deviation(p + j - 1, center))
+
+        i = first_true(lo_k, hi_k, take_left)
+        j = r + 1 - i
+        neg = torch.full_like(med, float("-inf"))
+        pos = torch.full_like(med, float("inf"))
+        d_lo = torch.maximum(
+            torch.where(i > 0, deviation(p - i, center), neg),
+            torch.where(j > 0, deviation(p + j - 1, center), neg),
+        )
+        d_hi = torch.minimum(
+            torch.where(i < n_left, deviation(p - 1 - i, center), pos),
+            torch.where(j < n_right, deviation(p + j, center), pos),
+        )
+        mad = torch.where(w2 > 0, torch.lerp(d_lo, d_hi, w2), d_lo)
+        std = torch.where(empty, nan, mad) * 1.4826
+        return med, center, p, std
+
+    lo_i = torch.zeros((*x.shape[:-1], 1), dtype=torch.int64, device=x.device)
+    hi_i = keep.sum(dim=-1, keepdim=True)
+    med, center, p, std = median_mad(lo_i, hi_i)
+    for _ in range(max_iter):
+        limit = std * n_sigma
+        clippable = torch.isfinite(limit) & (limit > 0)
+
+        def inside(i: torch.Tensor) -> torch.Tensor:
+            return deviation(i, center) <= limit
+
+        new_lo = first_true(lo_i, p, inside)
+        new_hi = first_true(p, hi_i, lambda i: ~inside(i))
+        new_lo = torch.where(clippable, new_lo, lo_i)
+        new_hi = torch.where(clippable, new_hi, hi_i)
+        if _can_sync(x) and torch.equal(new_lo, lo_i) and torch.equal(new_hi, hi_i):
+            break
+        lo_i, hi_i = new_lo, new_hi
+        med, center, p, std = median_mad(lo_i, hi_i)
+    return med
+
+
+def _tile_edges(size: int, tiles: int) -> list[int]:
+    """Tile boundaries ``round(i * size / tiles)`` (round half to even).
+
+    Exact rational arithmetic, so no host round-trip through a tensor; the
+    values equal ``torch.linspace(0, size, tiles + 1).round()``.
+    """
+    return [round(Fraction(i * size, tiles)) for i in range(tiles + 1)]
+
+
+_TILE_INDEX_CACHE: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+
+
+def _tile_index(
+    height: int,
+    width: int,
+    gh: int,
+    gw: int,
+    max_samples: int | None,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather indices laying a ``(H, W)`` frame out as ``(gh, gw, P)`` tiles.
+
+    Returns ``(rows, cols, pad_valid, tile_pixels)``: ``image[..., rows,
+    cols]`` is ``(..., gh, gw, P)`` with every tile's pixels along the last
+    dim. Tiles differ in size by at most one row/column; shorter tiles are
+    padded with a repeat of their last row/column, marked ``False`` in
+    ``pad_valid`` ``(gh, gw, P)``. ``tile_pixels`` ``(gh, gw)`` is each
+    tile's true pixel count. With ``max_samples`` below the padded tile
+    size, ``P`` is a fixed, seeded stratified subsample of each tile's
+    positions (:func:`_sample_index`), the same for every tile. Built on the
+    host once per geometry and cached per device.
+    """
+    key = (height, width, gh, gw, max_samples, str(device))
+    cached = _TILE_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached  # type: ignore[return-value]
+    ys = _tile_edges(height, gh)
+    xs = _tile_edges(width, gw)
+    h_list = [ys[i + 1] - ys[i] for i in range(gh)]
+    w_list = [xs[j + 1] - xs[j] for j in range(gw)]
+    hmax, wmax = max(h_list), max(w_list)
+    hs = torch.tensor(h_list, dtype=torch.int64)
+    ws = torch.tensor(w_list, dtype=torch.int64)
+    positions = hmax * wmax
+    if max_samples is not None and positions > max_samples:
+        flat = _sample_index(positions, max_samples, torch.device("cpu"))
+    else:
+        flat = torch.arange(positions, dtype=torch.int64)
+    k = torch.div(flat, wmax, rounding_mode="floor")  # row inside the tile
+    m = flat - k * wmax  # column inside the tile
+    y0 = torch.tensor(ys[:-1], dtype=torch.int64)
+    x0 = torch.tensor(xs[:-1], dtype=torch.int64)
+    rows = y0[:, None] + torch.minimum(k[None, :], hs[:, None] - 1)  # (gh, P)
+    cols = x0[:, None] + torch.minimum(m[None, :], ws[:, None] - 1)  # (gw, P)
+    pad_valid = (k[None, None, :] < hs[:, None, None]) & (
+        m[None, None, :] < ws[None, :, None]
+    )
+    out = (
+        rows[:, None, :].to(device),
+        cols[None, :, :].to(device),
+        pad_valid.to(device),
+        (hs[:, None] * ws[None, :]).to(device),
+    )
+    if len(_TILE_INDEX_CACHE) >= 32:
+        _TILE_INDEX_CACHE.clear()
+    _TILE_INDEX_CACHE[key] = out
+    return out
+
+
+#: Pixels per tile the default (``exact=False``) mesh estimate reads.
+MESH_TILE_SAMPLES: int = 1 << 12
 
 
 class MeshBackgroundSubtract(FITSTransform):
@@ -111,6 +341,16 @@ class MeshBackgroundSubtract(FITSTransform):
     weighted : bool
         Use inverse-variance weighted tile statistics when ``ivar`` is
         present.
+    exact : bool
+        ``False`` (default): each tile's clipped median is taken from a
+        fixed, seeded stratified sample of ``MESH_TILE_SAMPLES`` (4096)
+        positions in the tile, and ``min_tile_pixels`` is checked against
+        the valid count that sample implies. ``True`` uses every pixel.
+        Tiles at or below 4096 pixels are exact either way.
+
+    All tiles of every image in the batch are estimated together in the
+    same tensor passes (no per-tile or per-image Python loop, no read-back
+    to the host on CUDA/MPS).
 
     Examples
     --------
@@ -133,6 +373,7 @@ class MeshBackgroundSubtract(FITSTransform):
         filter_mesh: bool = True,
         min_tile_pixels: int = 4,
         weighted: bool = False,
+        exact: bool = False,
     ) -> None:
         if len(mesh) != 2 or mesh[0] < 1 or mesh[1] < 1:
             raise ValueError(f"mesh must be two positive ints, got {mesh!r}")
@@ -148,9 +389,19 @@ class MeshBackgroundSubtract(FITSTransform):
         self.filter_mesh = bool(filter_mesh)
         self.min_tile_pixels = int(min_tile_pixels)
         self.weighted = bool(weighted)
+        self.exact = bool(exact)
 
-    def _tile_boundaries(self, size: int, tiles: int) -> torch.Tensor:
-        return torch.linspace(0, size, tiles + 1, device="cpu").round().to(torch.long)
+    def _clip(
+        self, x: torch.Tensor, keep: torch.Tensor, ivar: torch.Tensor | None
+    ) -> torch.Tensor:
+        return _clipped_center(
+            x,
+            keep,
+            ivar,
+            weighted=self.weighted,
+            n_sigma=self.n_sigma,
+            max_iter=self.max_iter,
+        )
 
     def _estimate_grid(
         self,
@@ -161,46 +412,37 @@ class MeshBackgroundSubtract(FITSTransform):
         height, width = int(flux.shape[-2]), int(flux.shape[-1])
         gh = min(self.mesh[0], height)
         gw = min(self.mesh[1], width)
-        ys = self._tile_boundaries(height, gh)
-        xs = self._tile_boundaries(width, gw)
-        batch = flux.shape[:-2]
-        # The stats dtype (float for integer/float16 flux): NaN is not
-        # representable in an integer grid, and the tile medians come back in
-        # the stats dtype.
-        grid = torch.full(
-            (*batch, gh, gw),
-            float("nan"),
-            dtype=_stats_upcast(flux).dtype,
-            device=flux.device,
+        rows, cols, pad_valid, tile_pixels = _tile_index(
+            height,
+            width,
+            gh,
+            gw,
+            None if self.exact else MESH_TILE_SAMPLES,
+            flux.device,
         )
-
-        for i in range(gh):
-            y0, y1 = int(ys[i]), int(ys[i + 1])
-            for j in range(gw):
-                x0, x1 = int(xs[j]), int(xs[j + 1])
-                tile = flux[..., y0:y1, x0:x1]
-                tile_mask = None if mask is None else mask[..., y0:y1, x0:x1]
-                tile_ivar = None if ivar is None else ivar[..., y0:y1, x0:x1]
-                med = _clipped_background(
-                    tile,
-                    tile_mask,
-                    tile_ivar,
-                    weighted=self.weighted,
-                    n_sigma=self.n_sigma,
-                    max_iter=self.max_iter,
-                )
-                med_flat = med.squeeze(-1).squeeze(-1)
-                # min_tile_pixels is a floor on the tile's own evidence: a
-                # tile with fewer valid pixels than this cannot pin its
-                # background (one garbage pixel would become the sky level),
-                # so it falls back to the frame level below.
-                n_valid = _get_valid_mask(tile, tile_mask).sum(dim=(-2, -1))
-                med_flat = torch.where(
-                    n_valid >= self.min_tile_pixels,
-                    med_flat,
-                    torch.full_like(med_flat, float("nan")),
-                )
-                grid[..., i, j] = med_flat
+        # (..., gh, gw, P): every tile of every image along the last dim, in
+        # the stats dtype (NaN must be representable for integer flux).
+        values = _stats_upcast(flux[..., rows, cols])
+        valid = pad_valid & torch.isfinite(values)
+        if mask is not None:
+            full = mask.to(torch.bool).expand(_broadcast_shape(mask.shape, flux.shape))
+            valid = valid & full[..., rows, cols]
+        tile_ivar = None
+        if ivar is not None:
+            tile_ivar = ivar.expand(_broadcast_shape(ivar.shape, flux.shape))[
+                ..., rows, cols
+            ]
+        grid = self._clip(values, valid, tile_ivar).squeeze(-1)
+        # min_tile_pixels is a floor on the tile's own evidence: a tile with
+        # fewer valid pixels than this cannot pin its background (one
+        # garbage pixel would become the sky level), so it falls back to the
+        # frame level below. Sampled tiles scale their valid count by the
+        # fraction of the tile the sample covers (integer arithmetic: exact
+        # when every pixel is read).
+        n_valid = valid.sum(dim=-1)
+        covered = pad_valid.sum(dim=-1)
+        enough = n_valid * tile_pixels >= self.min_tile_pixels * covered
+        grid = torch.where(enough, grid, torch.full_like(grid, float("nan")))
 
         if self.filter_mesh and gh > 1 and gw > 1:
             grid = _median_filter_3x3(grid)
@@ -209,16 +451,17 @@ class MeshBackgroundSubtract(FITSTransform):
         # fall back to the frame-level background so the correction stays
         # continuous instead of punching holes in the data. A fully invalid
         # frame falls back to 0 (no correction) rather than NaN-poisoning
-        # every output pixel.
-        frame_med = _clipped_background(
-            flux,
-            mask,
-            ivar,
-            weighted=self.weighted,
-            n_sigma=self.n_sigma,
-            max_iter=self.max_iter,
+        # every output pixel. The tiles cover the frame, so their pixels (or
+        # samples) together are the frame's.
+        # (On CPU, where checking is free, skip it when no tile needs it.)
+        if _can_sync(grid) and bool(torch.isfinite(grid).all()):
+            return grid
+        frame_med = self._clip(
+            values.flatten(-3),
+            valid.flatten(-3),
+            None if tile_ivar is None else tile_ivar.flatten(-3),
         )
-        frame_grid = frame_med.squeeze(-1).squeeze(-1).unsqueeze(-1).unsqueeze(-1)
+        frame_grid = frame_med.unsqueeze(-1)
         grid = torch.where(torch.isfinite(grid), grid, frame_grid)
         grid = torch.where(torch.isfinite(grid), grid, torch.zeros_like(grid))
         return grid
@@ -234,8 +477,12 @@ class MeshBackgroundSubtract(FITSTransform):
         if flux.numel() == 0 or flux.shape[-2] == 0 or flux.shape[-1] == 0:
             # No pixels: there is no background to measure or subtract, so
             # the (empty) flux passes through unchanged with defined shapes
-            # instead of dying inside the tile/interpolation kernels.
-            return view.replace(flux)
+            # instead of dying inside the tile/interpolation kernels. The
+            # (zero) background is still recorded so inverse() round-trips,
+            # and integer flux still promotes like a non-empty frame.
+            empty = _stats_upcast(flux)
+            self._last_bg = torch.zeros_like(empty)
+            return view.replace(empty - self._last_bg)
         effective = view.effective_mask(mask)
         grid = self._estimate_grid(flux, effective, view.ivar)
         height, width = int(flux.shape[-2]), int(flux.shape[-1])
@@ -262,5 +509,6 @@ class MeshBackgroundSubtract(FITSTransform):
     def __repr__(self) -> str:
         return (
             f"MeshBackgroundSubtract(mesh={self.mesh}, "
-            f"filter_mesh={self.filter_mesh}, weighted={self.weighted})"
+            f"filter_mesh={self.filter_mesh}, weighted={self.weighted}, "
+            f"exact={self.exact})"
         )
