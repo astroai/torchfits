@@ -54,7 +54,7 @@ Shared flags (availability varies by subcommand):
 
 | Flag | Name | Purpose | Default | Available on |
 |---|---|---|---|---|
-| `-e` | `--hdu` | Target HDU index (e.g. `-e 0`, `-e 1,2`, or `-e all` for `setkey`); a repeated index (`-e 0,0`) is a usage error | All HDUs or 0/1 depending on command | every subcommand except `copy`, `diff`; table-only on `convert`, local-only on `probe`, and requires `--split hdu` on compression commands |
+| `-e` | `--hdu` | Target HDU index (e.g. `-e 0`, `-e 1,2`, or `-e all` for `setkey`); a repeated index (`-e 0,0`) is a usage error | All HDUs or 0/1 depending on command | every subcommand except `diff`; table-only on `convert`, local-only on `probe` and `copy`, and requires `--split hdu` on compression commands |
 | `-f` | `--format` | Output format: `text`, `json`, or `jsonl` (aliases `--json`, `--jsonl`) | `text` | `info`, `header`, `verify`, `stats`, `table`, `probe` |
 | `-o` | `--out` | Output path (alias of the positional `OUTPUT`) | positional `OUTPUT` | `convert`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 | `--out-dir` | `--out-dir` | Output directory for batch file processing | unset (required for multi-input batches) | `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
@@ -112,7 +112,7 @@ A downstream consumer that closes the pipe early (`torchfits info many.fits | he
 | [`table`](#table) | Inspect binary/ASCII table schemas and preview rows |
 | [`cutout`](#cutout) | Extract sub-regions using pixel coordinates or CFITSIO sections |
 | [`convert`](#convert) | Export tables to Parquet, CSV, TSV, Arrow, or render 1–7 band RGB PNGs |
-| [`copy`](#copy) | Byte-identical copy of a FITS file (CompImage tiles stay compressed) |
+| [`copy`](#copy) | Byte-identical copy of a FITS file or of selected HDUs (CompImage tiles stay compressed) |
 | [`arith`](#arith) | Perform scalar or image-to-image arithmetic (+, -, *, /) |
 | [`compress`](#compress) | Tile-compress images using Rice, Gzip, or Hcompress algorithms (and binary tables with `--table`) |
 | [`decompress`](#decompress) | Uncompress tile-compressed FITS files (images and tables) to standard FITS |
@@ -416,7 +416,27 @@ torchfits copy science.fits backup.fits
 
 # Batch copy multiple files
 torchfits copy *.fits --out-dir /backup/fits -J 0
+
+# Extract HDUs into a new file (imcopy 'mef.fits[3]', ftcopy)
+torchfits copy mef.fits ccd3.fits -e 3
+torchfits copy mef.fits subset.fits -e 0,2,5
 ```
+
+`-e` / `--hdu` copies only the listed HDUs of a local file, in the order
+given. Every data unit, and every header that keeps its role, is copied byte
+for byte. An image extension that becomes the output's first HDU is rewritten
+as a primary header (`XTENSION` -> `SIMPLE = T`, `PCOUNT`/`GCOUNT` dropped,
+`EXTEND = T` added), like `imcopy 'mef.fits[3]'`; a table (or a tile-compressed
+image, which stays compressed) gets an empty primary HDU in front of it; and a
+primary image listed after another HDU becomes an `IMAGE` extension. A rewritten
+header's `CHECKSUM`/`DATASUM` are recomputed. A `.gz` OUTPUT is gzip-compressed.
+An index the file does not have, or a remote INPUT with `-e`, is a usage error
+(exit `2`).
+
+`copy` never applies CFITSIO extended-filename syntax: an INPUT ending in a
+`[...]` filter (`'mef.fits[1]'`) is a usage error (exit `2`) instead of a
+silent copy of the whole file. Select HDUs with `-e`, an image section with
+[`cutout`](#cutout), and rows or columns with [`convert`](#convert).
 
 ---
 
@@ -741,7 +761,7 @@ torchfits cache prune --layout raw
 | `table` | [`asttable`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-asttable.html) (Gnuastro), `tablist` (NASA HEASARC FTOOLS) | Preview binary/ASCII table schema and row values |
 | `cutout` | [`astcrop`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-astcrop.html) (Gnuastro), CFITSIO image sections | Extract sub-regions using pixel ranges (`[x1:x2, y1:y2]`) or bounding boxes |
 | `convert` | [`astconvertt`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-astconvertt.html) (Gnuastro), [`STILTS`](https://www.star.bristol.ac.uk/~mbt/stilts/) (Starlink) | Export tables to Parquet/CSV/Arrow with SQL filters; render 1–7 band RGB PNGs |
-| `copy` | [`fitscopy` / `imcopy`](https://heasarc.gsfc.nasa.gov/fitsio/fpack/) (CFITSIO) | Byte-identical copy (not an HDU rewrite) |
+| `copy` | [`fitscopy` / `imcopy`](https://heasarc.gsfc.nasa.gov/fitsio/fpack/) (CFITSIO) | Byte-identical copy of a file or of selected HDUs (not an HDU rewrite) |
 | `arith` | [`imarith`](https://iraf.net/irafdocs/imarith.php) (IRAF) | Perform scalar or image-to-image addition, subtraction, multiplication, division |
 | `compress` / `decompress` | [`fpack` / `funpack`](https://heasarc.gsfc.nasa.gov/fitsio/fpack/) (NASA HEASARC) | Lossless / lossy tile compression (Rice, Gzip, Hcompress) and expansion |
 | `transform` | [`imfunction`](https://iraf.net/irafdocs/imfunction.php) (IRAF) | Apply astronomical stretches (Arcsinh, Sqrt, Log) and ZScale / percentile scaling |

@@ -324,7 +324,8 @@ without loading them, and compress images with fpack's controls.
   script and STILTS task to its torchfits command. New:
   `torchfits convert --row-slice START:STOP` (fitscopy `[#row ...]`, STILTS
   `head`/`rowrange`), several input tables appended into one output
-  (`ftmerge`, STILTS `tcat`), and `torchfits diff --ignore-keyword`,
+  (`ftmerge`, STILTS `tcat`), `torchfits copy -e` to extract HDUs into a
+  new file (`imcopy 'mef.fits[3]'`), and `torchfits diff --ignore-keyword`,
   `--ignore-comment`, `--rtol` / `--atol` (fitsdiff `-k`, `-c`, `-r`, `-a`).
 
 Runnable examples for each feature:
@@ -372,7 +373,9 @@ Runnable examples for each feature:
 - CLI: atomic outputs; `convert --to fits` keeps the stored table layout and
   cards; exact, saturating 64-bit `arith` (a NaN into an integer image is exit
   2); `BUNIT` / `DATAMIN` / `DATAMAX` dropped or checked when stale; `verify`
-  exits 3 on a truncated file; strict-JSON `table` previews.
+  exits 3 on a truncated file; strict-JSON `table` previews; `copy` refuses
+  an INPUT with a CFITSIO `[...]` filter (exit 2) instead of silently copying
+  the whole file.
 
 - Header cards that contradicted the data are no longer written: a
   `BZERO`/`BSCALE` in `header=` no longer shifts an `int8` image by 128,
