@@ -321,6 +321,28 @@ def test_cutout_of_a_large_image_fetches_only_its_rows(server, www):
     )
 
 
+def test_cutout_of_a_wide_image_coalesces_its_rows(server, www):
+    """Rows of a wide image are fetched as one range, not one request each.
+
+    Rows of 80 KB leave more than the cache's 64 KiB gap between two row
+    segments, so a 64-row cutout cost 65 requests (the opening probe plus
+    one per row). It is now the probe plus one request for the row block.
+    """
+    base, log = server
+    array = (np.arange(160 * 20_000) % 65521).astype(np.float32).reshape(160, 20_000)
+    path = www / "wide_rows.fits"
+    path.write_bytes(image_hdu(array, primary=True))
+    since = _mark(log)
+    _same(
+        torchfits.read_subset(f"{base}/wide_rows.fits", 0, 7000, 80, 7064, 144),
+        torchfits.read_subset(str(path), 0, 7000, 80, 7064, 144),
+    )
+    hits = _hits(log, "/wide_rows.fits", since)
+    assert len(hits) == 2
+    # The rows' block, not the whole 12.8 MB image.
+    assert sum(h[2] for h in hits) <= 64 * 80_000 + 64 * 1024
+
+
 def test_cli_cutout_of_a_url_reads_partially(server, images, tmp_path):
     from torchfits.cli.main import main
 

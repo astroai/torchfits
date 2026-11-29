@@ -412,6 +412,10 @@ without loading them, and compress images with fpack's controls.
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
 
+- **Fewer requests for remote cutouts of wide images.** A cutout reads
+  each plane's rows as one range while fewer than 256 KiB separate two row
+  segments: a 64-row cutout of a 20000-pixel-wide `float32` image over
+  HTTP is 2 requests instead of 65.
 - **`row_slice=` on every table read.** `table.read_torch` takes the same
   0-based `row_slice=` as `table.read`, `table.scan` and the table datasets
   (`start_row` / `num_rows` keep working and select the same rows).

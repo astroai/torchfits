@@ -260,9 +260,11 @@ fetch only the bytes the call needs, with Range requests:
 - the HDU headers up to the one read (every header for an HDU count or an
   `EXTNAME` lookup; one request covers a run of small HDUs);
 - for an image read, that HDU's data unit only -- not the other HDUs;
-- for a cutout, only the image rows the window covers (only the row
-  segments when rows are wide), in every plane of a cube; for a
-  tile-compressed image only the tiles the window intersects;
+- for a cutout, only the image rows the window covers, in every plane of a
+  cube, as one request per plane while the bytes skipped between two row
+  segments are at most 256 KiB (only the row segments, fetched
+  concurrently, when rows are wider); for a tile-compressed image only the
+  tiles the window intersects;
 - for a table, only the requested rows of the requested columns (plus the
   `where=` columns and the heap cells of variable-length columns).
 

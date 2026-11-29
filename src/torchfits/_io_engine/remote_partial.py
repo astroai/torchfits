@@ -72,6 +72,12 @@ FITS_BLOCK = 2880
 # Header walk read-ahead: one miss fetches this much, so a run of small HDUs
 # costs one round trip instead of one per header.
 HEADER_READAHEAD = 64 * 1024
+# An image cutout reads each plane's rows y1..y2 as one range when the bytes
+# skipped between two row segments are at most this: a request (a round trip,
+# and a billed call on object stores) costs about as much as transferring
+# this much, so a 64-row cutout of a 20000-pixel-wide float32 image is one
+# request, not 64. Wider rows keep one range per row segment.
+IMAGE_ROW_GAP_BYTES = 256 * 1024
 
 
 def partial_enabled() -> bool:
@@ -521,7 +527,7 @@ def plan_image_subset(hdu: Hdu, x1: int, y1: int, x2: int, y2: int) -> list[Rang
     row = n1 * elem
     base = hdu.data_start
     out: list[Range] = []
-    if (n1 - (x2 - x1)) * elem <= DEFAULT_GAP_BYTES:
+    if (n1 - (x2 - x1)) * elem <= IMAGE_ROW_GAP_BYTES:
         for p in range(planes):
             plane = base + p * n2 * row
             out.append((plane + y1 * row, plane + y2 * row))
