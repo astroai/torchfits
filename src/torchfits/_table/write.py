@@ -186,6 +186,7 @@ def _write_single_table(
         _prepare_unsigned_table_data_for_write,
     )
 
+    data = _encode_text_vla_cells(data, schema)
     data, schema, unsigned_converted = _prepare_unsigned_table_data_for_write(
         data, schema, ascii_table=table_kind == "ascii"
     )
@@ -239,6 +240,63 @@ def _write_single_table(
         quantize=quantize,
         checksum=checksum,
     )
+
+
+def _encode_text_vla_cells(
+    data: dict[str, Any], schema: dict[str, dict[str, Any]] | None
+) -> dict[str, Any]:
+    """Text cells of a variable-length ``PA`` / ``QA`` (or ``PB``) column.
+
+    The native writer takes array cells only: ``str`` / ``bytes`` cells of a
+    column the schema declares variable-length failed with a bare
+    ``std::bad_cast``. They are now stored as their ASCII bytes (what a
+    ``PA`` heap holds); text cells for any other variable-length element type
+    raise a ``TypeError`` naming the column.
+    """
+    if not schema:
+        return data
+    import numpy as np
+
+    from ..fits_schema import parse_tform
+
+    out: dict[str, Any] | None = None
+    for name, meta in schema.items():
+        fmt = meta.get("format") if isinstance(meta, dict) else None
+        if not isinstance(fmt, str) or name not in data:
+            continue
+        info = parse_tform(fmt)
+        cells = data[name]
+        if not info.vla or isinstance(cells, (str, bytes)):
+            continue
+        if isinstance(cells, np.ndarray) and cells.dtype.kind not in "OSU":
+            continue
+        try:
+            seq = list(cells)
+        except TypeError:
+            continue
+        if not any(isinstance(c, (str, bytes, bytearray)) for c in seq):
+            continue
+        if info.code not in ("A", "B"):
+            raise TypeError(
+                f"column {name!r} has format {fmt!r}: text cells need a "
+                "variable-length character format ('PA' or 'QA')"
+            )
+        encoded = []
+        for row, cell in enumerate(seq):
+            if isinstance(cell, str):
+                try:
+                    cell = cell.encode("ascii")
+                except UnicodeEncodeError as exc:
+                    raise ValueError(
+                        f"column {name!r} row {row}: FITS strings are ASCII, "
+                        f"got {cell!r}"
+                    ) from exc
+            if isinstance(cell, (bytes, bytearray)):
+                cell = np.frombuffer(bytes(cell), dtype=np.uint8)
+            encoded.append(cell)
+        out = dict(data) if out is None else out
+        out[name] = encoded
+    return data if out is None else out
 
 
 def writer(

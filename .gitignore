@@ -39,6 +39,8 @@ extern/cfitsio/
 
 # Test and example data
 *.fits
+# Inputs the fuzz lane once crashed on (tests/test_fuzz_regressions.py)
+!tests/data/fuzz_regressions/*.fits
 examples/data_*/
 examples/output/
 # Real CFHT samples fetched by scripts/fetch_cfht_*.sh

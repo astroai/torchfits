@@ -162,6 +162,8 @@ testpaths = ["tests"]
 markers = [
     "performance: performance-oriented benchmark or stress tests",
     "integration: integration tests across multiple modules",
+    "fuzz: seeded fuzz lane (tests/_fuzz.py; pixi run test-fuzz scales it)",
+    "write_validity: write paths checked by fitsverify, astropy and fitsio when present",
 ]
 
 [tool.mypy]

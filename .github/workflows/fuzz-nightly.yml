@@ -1,0 +1,94 @@
+name: Fuzz nightly
+
+# The fuzz lane (tests marked `fuzz`, engine in tests/_fuzz.py) runs on every
+# PR with fixed seeds and small counts, so it is deterministic and fast. This
+# workflow runs the same tests nightly with a fresh, date-derived seed and a
+# case count bounded only by a per-test time budget, so each night explores
+# inputs no earlier run has. Every input that crashed, hung or raised an
+# undocumented exception is uploaded as an artifact with a note on how to
+# replay it; once the bug is fixed the input goes to
+# tests/data/fuzz_regressions/, which tests/test_fuzz_regressions.py replays
+# on every PR (plan RE-1).
+on:
+  schedule:
+    # 03:17 UTC daily, off the hour (torch-canary 04:41, docs-drift 06:23).
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "First seed (default: today's date x 100000)"
+        required: false
+        default: ""
+      budget:
+        description: "Seconds each fuzz test function may spend"
+        required: false
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: 1
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Eight fuzz test functions x the budget, plus build and setup.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Resolve supported torch range
+        run: python scripts/release_lane.py --print-pins | tee -a "$GITHUB_ENV"
+      - name: Vendor CFITSIO
+        run: bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          pip install "torch$TORCH_TESTED_PIN" --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pytest nanobind scikit-build-core psutil pyarrow
+          # Optional oracle: the image fuzzer also compares decoded
+          # compressed images with astropy when it is importable.
+          pip install astropy
+          pip install -e . --no-build-isolation
+      - name: Seed and budget
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_BUDGET: ${{ inputs.budget }}
+        shell: bash
+        run: |
+          # Seeds are SEED, SEED+1, ...: a date x 100000 keeps successive
+          # nights' ranges disjoint however many cases a night gets through.
+          seed="${INPUT_SEED:-$(( $(date -u +%Y%m%d) * 100000 ))}"
+          {
+            echo "TORCHFITS_FUZZ_SEED=${seed}"
+            echo "TORCHFITS_FUZZ_BUDGET=${INPUT_BUDGET:-600}"
+            # Far more cases than the budget allows: the budget is the bound.
+            echo "TORCHFITS_FUZZ_SCALE=1000"
+            echo "TORCHFITS_FUZZ_ARTIFACTS=${RUNNER_TEMP}/fuzz-artifacts"
+          } | tee -a "$GITHUB_ENV"
+      - name: Fuzz
+        env:
+          KMP_DUPLICATE_LIB_OK: "TRUE"
+        # Seeds that ran past the budget are reported as skipped; -rfE lists
+        # every failing seed with its id (the seed) in the log.
+        run: pytest tests/ -m fuzz -q -p no:cacheprovider -rfE
+      - name: Upload failing inputs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fuzz-failing-inputs-${{ matrix.os }}-${{ env.TORCHFITS_FUZZ_SEED }}
+          path: ${{ runner.temp }}/fuzz-artifacts
+          if-no-files-found: ignore
+          retention-days: 30

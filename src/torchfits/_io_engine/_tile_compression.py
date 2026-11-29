@@ -187,6 +187,23 @@ def resolve_tile_dims(
                 f"{tile_shape!r} gives {tuple(dims)} on image HDU {idx} "
                 f"(shape {tuple(shape)})"
             )
+        for size, axis in zip(dims, shape):
+            # CFITSIO grows a tile whose last partial tile along an axis
+            # would be under 4 pixels, once, and fails mid-write with a bare
+            # "error compressing image" (status 413) when that is not enough
+            # (imcompress.c, imcomp_init_table). Refuse those up front.
+            remain = axis % size
+            if size > 1 and 0 < remain < _HCOMPRESS_MIN_TILE:
+                grown = size + -(-remain // (axis // size))
+                if 0 < axis % grown < _HCOMPRESS_MIN_TILE:
+                    raise ValueError(
+                        f"HCOMPRESS_1 tile size {size} leaves a last tile of "
+                        f"{remain} pixels along an axis of {axis} (each tile "
+                        f"needs at least {_HCOMPRESS_MIN_TILE}); tile_shape "
+                        f"{tile_shape!r} on image HDU {idx} (shape "
+                        f"{tuple(shape)}): pick a size that divides {axis} or "
+                        f"leaves {_HCOMPRESS_MIN_TILE} or more pixels over"
+                    )
     return list(reversed(dims))
 
 

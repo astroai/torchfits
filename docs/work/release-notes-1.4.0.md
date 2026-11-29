@@ -509,6 +509,10 @@ The full list, with what to change, is in
   expands (it was refused as "negative array descriptor"). `fpack -table`
   output of a table with a `THEAP` card (heap at `THEAP`, gap not counted in
   `PCOUNT`) reads, as with `funpack`.
+- A variable-length character column (`schema={"S": {"format": "PA"}}`)
+  takes `str` / `bytes` cells in `table.write` and `table.writer` (it failed
+  with a bare `std::bad_cast`), and `table.writer` no longer crashes on its
+  second batch of such a column.
 - `torchfits compress` writes `ZSIMPLE` just before `ZBITPIX`, where CFITSIO
   puts it: funpack can now expand a file whose primary image was compressed
   (it refused torchfits output with "1st key not SIMPLE or XTENSION").

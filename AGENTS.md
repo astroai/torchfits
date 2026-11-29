@@ -25,6 +25,10 @@ pure-Python checks do not exercise native changes.
   `--run-performance` (`pixi run test-scale`), and CI deselects the marker.
   Slow numbers on a loaded machine are not regressions; compare on the same
   quiet host.
+- Tests marked `fuzz` (engine and knobs in `tests/_fuzz.py`) run in every
+  suite at fixed seeds; `pixi run test-fuzz` runs ten times the cases, and
+  `.github/workflows/fuzz-nightly.yml` runs them nightly from a date seed.
+  A fixed crash's input goes to `tests/data/fuzz_regressions/`.
 - `pixi run ci-local-fast` is the short loop; `pixi run ci-local` is the gate.
 
 ## Generated and vendored files

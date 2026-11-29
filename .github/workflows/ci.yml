@@ -69,6 +69,13 @@ jobs:
           - os: macos-15
             python-version: "3.13"
             torch: min
+          # Linux aarch64 is a published wheel platform; without this cell
+          # its native code (the NEON byte-swap branch on Linux, the arm64
+          # build of CFITSIO) was first exercised by build_wheels.yml at tag
+          # time.
+          - os: ubuntu-24.04-arm
+            python-version: "3.13"
+            torch: tested
         # macOS + py3.15 needs PyTorch 2.15 or newer: torch 2.12-2.14's cp315 macOS
         # wheels were built against CPython 3.15.0b3 and segfault on the first
         # tensor op outside the main thread (pytorch/pytorch#200779). That cell
@@ -96,6 +103,111 @@ jobs:
         run: pip install -e . --no-build-isolation
       - name: Pytest
         run: pytest tests/ -q -m "not performance"
+
+  # Every write path's output must pass fitsverify with zero errors and read
+  # back identically in astropy and fitsio (plan RE-4). The lane also runs in
+  # the matrix above, where those checkers are absent and skip; here they
+  # are installed and TORCHFITS_WRITE_VALIDITY_STRICT makes a missing one
+  # fail instead.
+  write-validity:
+    name: Write validity (fitsverify, astropy, fitsio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Resolve supported torch range
+        run: python scripts/release_lane.py --print-pins | tee -a "$GITHUB_ENV"
+      - name: Vendor CFITSIO
+        run: bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fitsverify
+          python -m pip install --upgrade pip wheel setuptools
+          pip install "torch$TORCH_TESTED_PIN" --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pytest nanobind scikit-build-core psutil pyarrow astropy fitsio
+          pip install -e . --no-build-isolation
+      - name: Write validity
+        env:
+          KMP_DUPLICATE_LIB_OK: "TRUE"
+          TORCHFITS_WRITE_VALIDITY_STRICT: "1"
+        run: |
+          fitsverify 2>&1 | head -3 || true
+          pytest tests/test_write_validity.py -q -rs
+
+  # Line coverage (plan RE-3): Python (pytest-cov) and native (the extension,
+  # the torch-free core and vendored CFITSIO, built with
+  # -DTORCHFITS_COVERAGE=ON, summarised by gcovr), published as the job
+  # summary and as an artifact. Informational: it reports, it does not gate.
+  coverage:
+    name: Coverage (Python and native)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Resolve supported torch range
+        run: python scripts/release_lane.py --print-pins | tee -a "$GITHUB_ENV"
+      - name: Vendor CFITSIO
+        run: bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt
+      - name: Install (instrumented build)
+        env:
+          CMAKE_ARGS: -DTORCHFITS_COVERAGE=ON
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          pip install "torch$TORCH_TESTED_PIN" --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pytest pytest-cov nanobind scikit-build-core psutil pyarrow gcovr
+          pip install -e . --no-build-isolation
+      - name: Tests with coverage
+        env:
+          KMP_DUPLICATE_LIB_OK: "TRUE"
+        run: >-
+          pytest tests/ -q -m "not performance" --cov=torchfits
+          --cov-report=term:skip-covered --cov-report=xml:coverage.xml
+      - name: Native self-checks (tests/cpp)
+        if: ${{ !cancelled() }}
+        env:
+          # The checks link the instrumented core library.
+          CXX: g++ --coverage
+          TORCHFITS_CPP_PYTHON: python
+        run: bash tests/cpp/run_all.sh
+      - name: Coverage summary
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p reports
+          # --gcov-ignore-errors=all: CFITSIO's generated lexer and parser
+          # name .l/.y sources that no longer exist after generation.
+          # --gcov-ignore-parse-errors: counters that forked children also bumped
+          # can still read as negative or huge; line hit/miss is what counts.
+          gcovr --root . --gcov-ignore-errors=all \
+            --gcov-ignore-parse-errors=all \
+            --filter src/torchfits/cpp_src/ --filter extern/cfitsio/ \
+            --txt reports/cpp-coverage.txt --print-summary \
+            > reports/cpp-coverage-summary.txt
+          python -m coverage report --format=total > reports/python-total.txt
+          {
+            echo "## Coverage"
+            echo
+            echo "Python (torchfits): $(cat reports/python-total.txt)% of lines"
+            echo
+            echo "Native (cpp_src + vendored CFITSIO):"
+            echo '```'
+            cat reports/cpp-coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat reports/cpp-coverage-summary.txt
+          cp coverage.xml reports/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-reports
+          path: reports/
+          if-no-files-found: ignore
 
   # Wheels are otherwise built only on a `v*` tag, so a packaging regression
   # (dropped py.typed, missing native stub, absent vendored-CFITSIO licence,

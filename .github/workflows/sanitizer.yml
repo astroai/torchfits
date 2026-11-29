@@ -1,5 +1,9 @@
 name: Sanitizers
 
+# ASan+UBSan over the native code on every PR (plan RE-2): the standalone C++
+# self-checks (tests/cpp), the native-heavy pytest modules, the tests of every
+# patched CFITSIO path (extern/patches) and the PR seeds of the fuzz lane.
+
 on:
   pull_request:
     branches: [main, develop]
@@ -56,25 +60,17 @@ jobs:
             otool -L "${so}" | grep asan
           fi
         shell: bash
-      - name: Native-heavy smoke under sanitizers
-        env:
-          # LeakSanitizer reports CPython's intentional interpreter leaks.
-          # strip_env=0: on macOS the ASan runtime removes itself from
-          # DYLD_INSERT_LIBRARIES at startup, so `python -c` children the tests
-          # spawn load the instrumented extension without it and abort with
-          # "Interceptors are not working". No-op on Linux (LD_PRELOAD stays).
-          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:strip_env=0
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-          TORCHFITS_TABLE_BUFFERED: "1"
+      - name: Locate the sanitizer runtime
         run: |
           # python is not instrumented, so the ASan runtime must be loaded
-          # before anything else in the process.
-          # The C++ probes in tests/ link the instrumented libtorchfits_core
-          # (and its static CFITSIO), so they need the same sanitizer flags or
-          # the link fails on undefined __asan_*/__ubsan_* symbols.
-          export CXX="clang++ -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer"
+          # before anything else in the process. The C++ probes in tests/
+          # (pytest drivers and tests/cpp/run_all.sh) link the instrumented
+          # libtorchfits_core (and its static CFITSIO), so they need the same
+          # sanitizer flags or the link fails on undefined __asan_*/__ubsan_*
+          # symbols.
+          cxx="clang++ -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer"
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            CXX="${CXX} -shared-libasan"
+            cxx="${cxx} -shared-libasan"
             rt="$(clang -print-file-name=libclang_rt.asan-x86_64.so)"
             [[ -f "${rt}" ]] || rt="$(clang -print-file-name=libclang_rt.asan.so)"
             preload=LD_PRELOAD
@@ -83,13 +79,62 @@ jobs:
             preload=DYLD_INSERT_LIBRARIES
           fi
           [[ -f "${rt}" ]] || { echo "ASan runtime not found: ${rt}" >&2; exit 1; }
-          echo "${preload}=${rt}"
+          {
+            echo "SAN_CXX=${cxx}"
+            echo "SAN_PRELOAD=${preload}=${rt}"
+          } | tee -a "$GITHUB_ENV"
+        shell: bash
+      - name: Native self-checks (tests/cpp) under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:strip_env=0
+          # Scoped suppressions: CFITSIO's coders shift negative ints by design.
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1:suppressions=${{ github.workspace }}/tests/sanitizer/ubsan.supp
+          # The Rosetta x86 rebuild is not instrumented; the native branch is.
+          TORCHFITS_CPP_X86: "0"
+          # Instrumented checks run ~3x slower than the default budget assumes.
+          TORCHFITS_CPP_CHECK_TIMEOUT: "600"
+        run: |
+          # Preload only the interpreter run_all.sh starts (it writes the
+          # fixture and runs every check, which inherit the runtime), not pixi.
+          export CXX="${SAN_CXX}"
+          export TORCHFITS_CPP_PYTHON="env ${SAN_PRELOAD} python"
+          pixi run -e test -- bash tests/cpp/run_all.sh
+        shell: bash
+      - name: Native-heavy tests, CFITSIO backports and the fuzz lane under sanitizers
+        env:
+          # LeakSanitizer reports CPython's intentional interpreter leaks.
+          # strip_env=0: on macOS the ASan runtime removes itself from
+          # DYLD_INSERT_LIBRARIES at startup, so `python -c` children the tests
+          # spawn load the instrumented extension without it and abort with
+          # "Interceptors are not working". No-op on Linux (LD_PRELOAD stays).
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:strip_env=0
+          # Scoped suppressions: CFITSIO's coders shift negative ints by design.
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1:suppressions=${{ github.workspace }}/tests/sanitizer/ubsan.supp
+          TORCHFITS_TABLE_BUFFERED: "1"
+          # The fuzz lane reads hostile files in child interpreters, which
+          # inherit the preload; instrumented children are slower to start
+          # and to read, so give a silent child longer before calling it hung.
+          TORCHFITS_FUZZ_HANG_S: "240"
+        run: |
+          export CXX="${SAN_CXX}"
           # Preload only the test interpreter, not pixi itself.
-          pixi run -e test -- env "${preload}=${rt}" python -m pytest \
+          # Fuzz subset: the PR seeds of every fuzz module (hostile inputs,
+          # image/table differentials, mutation sequences) and the replay of
+          # every input that ever crashed (tests/data/fuzz_regressions).
+          pixi run -e test -- env "${SAN_PRELOAD}" python -m pytest \
             tests/test_io.py tests/test_checksum.py tests/test_bz2.py \
             tests/test_core_library.py tests/test_native_tree.py \
-            tests/test_mutation_errors.py tests/test_cfitsio_backports.py \
+            tests/test_mutation_errors.py \
+            tests/test_cfitsio_backports.py tests/test_cfitsio_first_use.py \
+            tests/test_cfitsio_redirect_guard.py tests/test_cfitsio_url_at_sign.py \
+            tests/test_compress_bzip2.py \
             tests/test_compress_hcompress_bounds.py \
+            tests/test_compress_hcompress_noise.py \
             tests/test_compress_rice_decode_bounds.py \
+            tests/test_write_close_failure.py tests/test_write_plio_unsigned.py \
+            tests/test_tile_parallel.py \
+            tests/test_fuzz_regressions.py tests/test_fuzz_hostile.py \
+            tests/test_fuzz_images.py tests/test_fuzz_mutations.py \
+            tests/test_fuzz_table_paths.py \
             -q --no-header
         shell: bash

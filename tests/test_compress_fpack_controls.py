@@ -68,6 +68,16 @@ def test_tile_shape_applies_to_every_image_hdu(tmp_path):
     assert _ztile(path, 2) == (8, 8)
 
 
+@pytest.mark.parametrize(("shape", "tile"), [((30, 32), (7, 7)), ((14, 14), (6, 6))])
+def test_hcompress_short_edge_tiles_cfitsio_grows_still_write(tmp_path, shape, tile):
+    # 30 % 7 == 2 and 14 % 6 == 2: CFITSIO grows the tile once (to 8 and 7),
+    # which leaves no short last tile, so these must not be refused.
+    path = tmp_path / "h.fits"
+    data = _image(shape, torch.int32)
+    torchfits.write(str(path), data, compress="HCOMPRESS_1", tile_shape=tile)
+    assert torch.equal(torchfits.read(str(path), hdu=1), data)
+
+
 def test_hcompress_tile_shape(tmp_path):
     data = _image((40, 48), torch.int32)
     path = tmp_path / "h.fits"
@@ -82,6 +92,10 @@ def test_hcompress_tile_shape(tmp_path):
         ((40, 48), (1, 48), "HCOMPRESS_1 needs 2-D tiles"),
         ((40, 48), (3, 48), "at least 4 pixels"),
         ((4, 40, 48), (2, 8, 8), "exactly two tile axes"),
+        # Last partial tiles of 2 and 1 pixels that CFITSIO's one-step tile
+        # growth cannot fix (fuzz lane seeds 879 and 1449): status 413 before.
+        ((29, 32), (59, 5), "last tile of 2 pixels"),
+        ((26, 17), (35, 4), "last tile of 1 pixels"),
     ],
 )
 def test_hcompress_tile_constraints(tmp_path, shape, tile, match):

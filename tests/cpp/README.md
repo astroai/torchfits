@@ -38,6 +38,9 @@ checks both x86 mask tables statically, on any platform.
 
 `CXX` selects the compiler (default `clang++`) and may include flags, the way
 the pytest drivers read it (`CXX="c++ -pipe"` works).
+`TORCHFITS_CPP_PYTHON` replaces the interpreter that writes the fixture and
+runs each check (default `pixi run -q python`); the sanitizer workflow sets it
+to `env LD_PRELOAD=<ASan runtime> python` so an instrumented build imports.
 `TORCHFITS_CPP_CHECK_TIMEOUT` sets the per-check budget in seconds (default
 180). The timeout is load-bearing, not defensive: the regression
 `test_parallel_for_nesting` guards *is* a deadlock, so a regression makes that

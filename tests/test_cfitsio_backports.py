@@ -203,6 +203,36 @@ def test_truncated_gzip_tile_raises(tmp_path: Path, algorithm: str) -> None:
     _assert_read_raises(str(path), hdu=1)
 
 
+_EXPECT_NUM_HDUS_ERROR = """
+import sys
+import torchfits
+try:
+    n = torchfits.read_num_hdus(sys.argv[1])
+except (RuntimeError, OSError, ValueError) as exc:
+    print("RAISED", type(exc).__name__, exc)
+else:
+    print("COUNTED", n)
+"""
+
+
+@pytest.mark.parametrize(("znaxis1", "ztile1"), [(0, 1), (-5, 1), (48, -16)])
+def test_compressed_image_without_tiles_raises(
+    tmp_path: Path, znaxis1: int, ztile1: int
+) -> None:
+    """znaxis-zero-tiles: ZNAXIS1 = 0 with ZTILE1 = 1 made the tile count 0 and
+    imcomp_get_compressed_image_par divided LONG_MAX by it (SIGFPE) as soon as
+    the HDU was opened -- even counting HDUs crashed (found by the fuzz lane)."""
+    path = _write_compressed(tmp_path / "ztiles.fits", torch.int16, "RICE_1")
+    buf = bytearray(path.read_bytes())
+    for key, value in (("ZNAXIS1", znaxis1), ("ZTILE1", ztile1)):
+        at = buf.index(f"{key:<8}=".encode())
+        buf[at : at + 80] = _card(key, value).ljust(80)
+    path.write_bytes(bytes(buf))
+    out = _run_child(_EXPECT_NUM_HDUS_ERROR, str(path))
+    assert out.startswith("RAISED"), out
+    _assert_read_raises(str(path), hdu=1)
+
+
 def test_intact_compressed_tiles_still_read(tmp_path: Path) -> None:
     """The decoder checks must not reject valid tiles."""
     for algorithm in ("RICE_1", "HCOMPRESS_1", "GZIP_1", "GZIP_2"):
@@ -257,6 +287,40 @@ def test_ten_axis_image_reads_raise(tmp_path: Path) -> None:
 
 # --------------------------------------------------------------------------
 # Tables
+
+
+@pytest.mark.parametrize(
+    ("xtension", "naxis1", "naxis2"),
+    [("BINTABLE", 8, "-1J"), ("BINTABLE", "x", 4), ("TABLE", 8, "abc")],
+)
+def test_table_with_a_non_integer_naxis_raises(
+    tmp_path: Path, xtension: str, naxis1: object, naxis2: object
+) -> None:
+    """getkey-naxes-status: ffgttb returned `*status == BAD_NAXES` (0) for a
+    NAXIS1/NAXIS2 that is not an integer, so ffbinit/ffainit went on with
+    TFIELDS, PCOUNT and NAXIS2 never read and calloc'd column descriptors
+    for an uninitialised TFIELDS -- petabyte requests (AddressSanitizer
+    aborts on them in the sanitizer workflow) or gigabytes it then
+    initialised. Found by the fuzz lane under ASan."""
+    cards = [
+        _card("XTENSION", xtension),
+        _card("BITPIX", 8),
+        _card("NAXIS", 2),
+        _card("NAXIS1", naxis1),
+        _card("NAXIS2", naxis2),
+        _card("PCOUNT", 0),
+        _card("GCOUNT", 1),
+        _card("TFIELDS", 2),
+        _card("TFORM1", "J" if xtension == "BINTABLE" else "I4"),
+        _card("TFORM2", "J" if xtension == "BINTABLE" else "I4"),
+    ]
+    if xtension == "TABLE":
+        cards += [_card("TBCOL1", 1), _card("TBCOL2", 5)]
+    path = tmp_path / "naxes.fits"
+    path.write_bytes(_PRIMARY_NULL + _header(cards) + _pad(b"\0" * 64))
+    out = _run_child(_EXPECT_NUM_HDUS_ERROR, str(path))
+    assert out.startswith(("RAISED", "COUNTED")), out
+    _assert_read_raises(str(path), hdu=1)
 
 
 def test_ascii_table_with_too_many_fields_raises(tmp_path: Path) -> None:

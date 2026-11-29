@@ -57,7 +57,10 @@ if(TORCHFITS_COVERAGE)
     endif()
     # Applied per target below, not directory-wide: the bundled nanobind-static
     # is third-party code and would otherwise flood every gcov report.
-    set(_TORCHFITS_COVERAGE_COMPILE_OPTIONS --coverage -O0 -g)
+    # -fprofile-update=atomic: the pool and tile-parallel code bump the same
+    # counters from several threads; without it the counts race (gcovr then
+    # reads negative or absurd hit values and aborts the report).
+    set(_TORCHFITS_COVERAGE_COMPILE_OPTIONS --coverage -fprofile-update=atomic -O0 -g)
     set(_TORCHFITS_COVERAGE_LINK_OPTIONS --coverage)
     message(STATUS
         "Coverage: C/C++ instrumented with --coverage (optimisation pinned to -O0)")

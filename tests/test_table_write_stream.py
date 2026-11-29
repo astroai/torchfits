@@ -475,3 +475,37 @@ def test_checksum_option_on_one_shot_write(tmp_path) -> None:
     path2 = str(tmp_path / "c2.fits")
     table.write(path2, {"A": np.arange(4, dtype=np.uint16)}, checksum=True)
     assert torchfits.verify_checksums(path2)["ok"]
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def test_variable_length_string_column_streams_text_cells(tmp_path, compress):
+    # A 'PA' column fed str cells: the first batch raised a bare
+    # std::bad_cast, and once cells were bytes the second batch crashed the
+    # process -- write_rows passed the byte buffer to fits_write_col as
+    # TSTRING, which reads it as char* pointers (SIGSEGV).
+    path = tmp_path / "pa.fits"
+    with torchfits.table.writer(
+        str(path), schema={"S": {"format": "PA"}}, compress=compress
+    ) as w:
+        w.write({"S": ["ab", "cde"], "I": np.arange(2)})
+        w.write({"S": ["", b"x"], "I": np.arange(2)})
+        w.write({"S": [np.frombuffer(b"yz", np.uint8)], "I": np.arange(1)})
+    cells = torchfits.table.read_torch(str(path), hdu=1)["S"]
+    assert [bytes(c.tolist()) for c in cells] == [b"ab", b"cde", b"", b"x", b"yz"]
+    assert torchfits.read_header(str(path), 1)["TFORM1"].startswith(
+        "1QB" if compress else "PA"
+    )
+
+
+def test_text_cells_need_a_character_vla_format(tmp_path):
+    with pytest.raises(TypeError, match="'PA' or 'QA'"):
+        torchfits.table.write(
+            str(tmp_path / "pj.fits"),
+            {"S": ["ab", "c"]},
+            schema={"S": {"format": "PJ"}},
+        )
+    torchfits.table.write(
+        str(tmp_path / "pa.fits"), {"S": ["ab", "c"]}, schema={"S": {"format": "QA"}}
+    )
+    cells = torchfits.table.read_torch(str(tmp_path / "pa.fits"), hdu=1)["S"]
+    assert [bytes(c.tolist()) for c in cells] == [b"ab", b"c"]
