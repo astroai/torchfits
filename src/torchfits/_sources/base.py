@@ -340,6 +340,21 @@ def scrub_secrets(text: str) -> str:
     return out
 
 
+def durable() -> bool:
+    """``TORCHFITS_FSYNC=1``: ``fsync`` a fetched file before it is published.
+
+    Promotion is an atomic rename either way, so a killed process never leaves
+    a partial entry; like torchfits' own writes, the data is synced to disk
+    only on request (a power loss can otherwise lose a just-cached file).
+    """
+    return os.environ.get("TORCHFITS_FSYNC", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 # --------------------------------------------------------------------------
 # Transient-failure classification and retry policy (RC-3 / RC-7).
 

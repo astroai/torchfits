@@ -34,6 +34,7 @@ from .base import (
     Source,
     SourceVersion,
     TransientFetchError,
+    durable,
     parse_retry_after,
 )
 
@@ -192,7 +193,8 @@ class HttpSource(Source):
                 if progress is not None:
                     progress(len(chunk))
             handle.flush()
-            os.fsync(handle.fileno())
+            if durable():
+                os.fsync(handle.fileno())
         transfer_encoding = (response.headers.get("Transfer-Encoding") or "").lower()
         # Connection-close framing (no usable Content-Length, not chunked): a
         # clean EOF is indistinguishable from a connection dropped mid-body,

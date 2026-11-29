@@ -21,6 +21,7 @@ from pathlib import Path
 
 from .base import (
     CancelCheck,
+    durable,
     FetchResult,
     Progress,
     Source,
@@ -39,22 +40,6 @@ _BUFFER = 8 * 1024 * 1024
 _FALLBACK_ERRNOS = frozenset(
     {errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EBADF}
 )
-
-
-def _durable() -> bool:
-    """``TORCHFITS_FSYNC=1``: sync local copies before they are published.
-
-    A local copy is atomic either way (it is renamed into place only once
-    complete); like torchfits' own writes, it is ``fsync``ed only on request
-    -- the source is still there after a power loss. Network downloads are
-    always synced.
-    """
-    return os.environ.get("TORCHFITS_FSYNC", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
 
 
 def _strip_file_scheme(uri: str) -> str:
@@ -140,7 +125,7 @@ class FileSource(Source):
                         raise
                 else:
                     _copy_span(src, dst, start, remaining, check, progress)
-                if _durable():
+                if durable():
                     os.fsync(dst)
             finally:
                 os.close(dst)
@@ -208,6 +193,7 @@ def _copy_span(
     """
     out = offset if dst_offset is None else dst_offset
     done = 0
+    buffer: memoryview | None = None
     can_sendfile = allow_sendfile and sys.platform.startswith("linux")
     method = "copy_file_range" if hasattr(os, "copy_file_range") else "sendfile"
     if method == "sendfile" and not can_sendfile:
@@ -235,13 +221,20 @@ def _copy_span(
                 method = "pread"
                 continue
         else:
-            data = os.pread(src, min(step, _BUFFER), offset + done)
-            moved = len(data)
-            if moved:
-                view = memoryview(data)
-                written = 0
-                while written < moved:
-                    written += os.pwrite(dst, view[written:], out + done + written)
+            if buffer is None:
+                # One reused buffer per stream: a fresh 8 MiB bytes object per
+                # read costs an allocation and page faults every time.
+                buffer = memoryview(bytearray(_BUFFER))
+            want = min(step, _BUFFER)
+            if hasattr(os, "preadv"):
+                moved = os.preadv(src, [buffer[:want]], offset + done)
+            else:  # pragma: no cover - macOS < 11
+                data = os.pread(src, want, offset + done)
+                moved = len(data)
+                buffer[:moved] = data
+            written = 0
+            while written < moved:
+                written += os.pwrite(dst, buffer[written:moved], out + done + written)
         if moved == 0:
             break  # source shorter than expected: caught by the size check
         done += moved
@@ -264,7 +257,7 @@ def copy_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
                 os.close(dfd)
                 dfd = -1
                 shutil.copyfile(src, dst)
-            if dfd >= 0 and _durable():
+            if dfd >= 0 and durable():
                 os.fsync(dfd)
         finally:
             if dfd >= 0:

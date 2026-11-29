@@ -170,6 +170,10 @@ except for a `where=` predicate that compares a string column.
   1.3 cache.
 - Remote datasets prefetch the next 16 files in the background (1.3: 2), at
   most 32 transfers at a time per process; staged-cutout datasets keep 2.
+- A downloaded file is no longer `fsync`ed before it enters the cache
+  (promotion is still an atomic rename, so a killed process never leaves a
+  partial entry); set `TORCHFITS_FSYNC=1` for 1.3's durability against a
+  power loss.
 - `torchfits.cache.clear_cache(disk=True)` also clears the node-local tier.
 - `TORCHFITS_OFFLINE=1` makes every network fetch, `torchfits.read()` of an
   `http(s)`/`ftp` URL included, raise `torchfits.cache.OfflineError`.

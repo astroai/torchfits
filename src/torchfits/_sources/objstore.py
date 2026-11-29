@@ -37,6 +37,7 @@ from .base import (
     SourceAuthError,
     SourceVersion,
     TransientFetchError,
+    durable,
     scrub_secrets,
 )
 
@@ -344,7 +345,8 @@ class ObjectStoreSource(Source):
             self._fetch_parts(
                 obs, store, fd, first, start, parts, etag, check, progress
             )
-            os.fsync(fd)
+            if durable():
+                os.fsync(fd)
         finally:
             os.close(fd)
         got = tmp.stat().st_size

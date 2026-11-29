@@ -198,6 +198,9 @@ present, and every `DATASUM` in the file matches its data. A body that fails
 is never cached; a `DATASUM` mismatch raises `torchfits.cache.IntegrityError`
 (`TORCHFITS_CACHE_VERIFY=0` skips that check). A process killed at any point
 leaves the previous state or a resumable partial file, never a corrupt entry.
+Like torchfits' writes, a promoted file is atomic but not synced to disk
+unless `TORCHFITS_FSYNC=1`; after a power loss, `torchfits cache verify
+--remove` drops anything the crash cut short.
 
 Dropped connections, timeouts, HTTP 408/429/5xx and object-store throttling
 are retried `TORCHFITS_FETCH_RETRIES` times (default 3) with exponential

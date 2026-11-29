@@ -578,7 +578,7 @@ Variables a typical caller sets to point caching at a different disk location.
 | `TORCHFITS_CACHE_VERIFY` | `1` | `0` skips the `DATASUM` check of fetched FITS files (the completeness walk always runs) |
 | `TORCHFITS_ALLOW_PRIVATE_HOSTS` | unset | Test and benchmark opt-in: `1` lets the SSRF guard pass loopback, private and link-local addresses (a local fixture server or MinIO). Read on every request, warned about once, never on by default; do not set it in production |
 | `TORCHFITS_FETCH_RETRIES` | `3` | Retries after a transient fetch failure (dropped connection, timeout, 429, 5xx), with exponential backoff and jitter; a server `Retry-After` is honoured |
-| `TORCHFITS_FSYNC` | unset | `1` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)) |
+| `TORCHFITS_FSYNC` | unset | `1` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)); remote-cache and staged files are `fsync`ed before promotion too |
 
 ### Expert
 
