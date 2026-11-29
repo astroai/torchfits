@@ -308,7 +308,10 @@ Runnable examples for each feature:
   429, 5xx) are retried 3 times with backoff (`TORCHFITS_FETCH_RETRIES`); a
   fetched FITS file whose `DATASUM` does not match is not cached and raises
   `torchfits.cache.IntegrityError` (`TORCHFITS_CACHE_VERIFY=0` to skip); a
-  presigned URL's cache entry no longer depends on its signature; in a Slurm
+  presigned URL's cache entry no longer depends on its signature (only the
+  AWS/GCS/Azure signing parameters are ignored: `token=` and other query
+  parameters still name distinct entries unless listed in
+  `TORCHFITS_CACHE_KEY_IGNORE_PARAMS`); in a Slurm
   job (or CANFAR session) remote files are also copied to node-local storage
   (`TORCHFITS_LOCAL_CACHE=off` to keep 1.3's single cache). Datasets now
   prefetch up to 64 files ahead (16 until the files turn out to be 1 MiB or

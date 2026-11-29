@@ -231,6 +231,7 @@ def cache_path_for_url(url: str, *, cache_dir: Path | None = None) -> Path:
 
 
 _CACHE_ENV = (
+    "TORCHFITS_CACHE_KEY_IGNORE_PARAMS",
     "TORCHFITS_REMOTE_CACHE",
     "TORCHFITS_CACHE_DIR",
     "XDG_CACHE_HOME",

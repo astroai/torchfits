@@ -247,7 +247,24 @@ _SECRET_PARAMS = frozenset(
 
 
 def _removable_params(names: set[str]) -> set[str]:
-    removable = {n for n in names if n in _SECRET_PARAMS}
+    """Parameters :func:`redact_uri` masks: every secret-looking one."""
+    return {n for n in names if n in _SECRET_PARAMS} | _signature_params(names)
+
+
+def _key_ignored_params() -> frozenset[str]:
+    """``TORCHFITS_CACHE_KEY_IGNORE_PARAMS``: extra query parameters (comma
+    separated, case-insensitive) that do not select content and are left
+    out of cache keys, e.g. ``token`` for a service whose download tokens
+    are per-session credentials rather than object ids."""
+    raw = os.environ.get("TORCHFITS_CACHE_KEY_IGNORE_PARAMS", "")
+    return frozenset(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
+def _signature_params(names: set[str]) -> set[str]:
+    """The well-known URL-signing parameters present in *names* (AWS SigV4
+    and SigV2, GCS V4, Azure SAS): they authenticate a request and change
+    with every signing, but never select different content."""
+    removable: set[str] = set()
     for trigger, items, kind in _SIGNATURE_PARAM_SETS:
         if trigger not in names:
             continue
@@ -276,10 +293,14 @@ def _netloc_without_userinfo(parts: urllib.parse.SplitResult, mask: str) -> str:
 
 
 def canonical_cache_key(uri: str) -> str:
-    """*uri* without URL credentials or signature/token query parameters.
+    """*uri* without URL credentials or signature query parameters.
 
-    Identity for every URI that carries none, so existing cache entries keep
-    their names.
+    Only the well-known signing parameters are dropped (so a re-signed URL
+    hits the same entry); anything else -- ``token=``, ``id=``, ``file=`` --
+    may select the object and stays part of the key (it is only ever hashed,
+    never stored or logged in clear). ``TORCHFITS_CACHE_KEY_IGNORE_PARAMS``
+    names more parameters to drop. Identity for every URI that carries
+    none, so existing cache entries keep their names.
     """
     parts = _split(uri)
     if parts is None:
@@ -292,7 +313,8 @@ def canonical_cache_key(uri: str) -> str:
         changed = True
     if query:
         pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
-        removable = _removable_params({k.lower() for k, _ in pairs})
+        names = {k.lower() for k, _ in pairs}
+        removable = _signature_params(names) | (names & _key_ignored_params())
         if removable:
             kept = [(k, v) for k, v in pairs if k.lower() not in removable]
             query = urllib.parse.urlencode(kept)
