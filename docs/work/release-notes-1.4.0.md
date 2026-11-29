@@ -358,8 +358,9 @@ lists every FITS structure and convention with the tests that cover it.
   (`ftmerge`, STILTS `tcat`), `torchfits copy -e` to extract HDUs into a new
   file (`imcopy 'mef.fits[3]'`), `torchfits table -c` (ftlist `columns=`),
   `torchfits setkey --checksum` (`fitscheck --write`), and
-  `torchfits diff --ignore-keyword`, `--ignore-comment`, `--rtol` /
-  `--atol` (fitsdiff `-k`, `-c`, `-r`, `-a`).
+  `torchfits diff --ignore-keyword`, `--ignore-comment`, `--ignore-hdus`,
+  `--ignore-fields`, `--rtol` / `--atol` (fitsdiff `-k`, `-c`, `-u`, `-f`,
+  `-r`, `-a`).
 - **`verify` everywhere.** `torchfits verify` checks the structure of gzip,
   bzip2 and `http(s)://` files too, and `verify --strict` adds fitsverify's
   header and structure checks (mandatory keywords and their order,

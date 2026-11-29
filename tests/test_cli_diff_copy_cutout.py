@@ -170,3 +170,44 @@ def test_cutout_section_opens_the_section_once(tmp_path, monkeypatch):
     )
     header = torchfits.read_header(str(out), 0)
     assert header["CRPIX1"] == 8.0 and header["CRPIX2"] == 1.0
+
+
+def _mef(path, *, sci, extra=None):
+    hdus = [{"data": sci, "header": {"EXTNAME": "SCI"}}]
+    if extra is not None:
+        hdus.append({"data": extra, "header": {"EXTNAME": "WHT"}})
+    torchfits.write(str(path), hdus, overwrite=True)
+
+
+def test_diff_ignore_hdus_drops_hdus_by_extname(tmp_path):
+    from torchfits.cli.main import main
+
+    sci = np.arange(12, dtype=np.float32).reshape(3, 4)
+    a, b, c = tmp_path / "a.fits", tmp_path / "b.fits", tmp_path / "c.fits"
+    _mef(a, sci=sci, extra=np.zeros((2, 2), np.int16))
+    _mef(b, sci=sci, extra=np.ones((2, 2), np.int16))
+    # An extra HDU in one file only: ignoring it re-pairs the rest.
+    _mef(c, sci=sci)
+    assert main(["diff", str(a), str(b)]) == 1
+    assert main(["diff", str(a), str(b), "--ignore-hdus", "wht"]) == 0
+    assert main(["diff", str(a), str(b), "--ignore-hdus", "W*"]) == 0
+    assert main(["diff", str(a), str(c), "--ignore-hdus", "WHT"]) == 0
+    # The primary HDU is named PRIMARY; SCI still differs in b.
+    _mef(b, sci=sci + 1, extra=np.zeros((2, 2), np.int16))
+    assert main(["diff", str(a), str(b), "--ignore-hdus", "PRIMARY,WHT"]) == 1
+    assert main(["diff", str(a), str(b), "--ignore-hdus", "SCI"]) == 0
+
+
+def test_diff_ignore_fields_skips_table_columns(tmp_path, capsys):
+    from torchfits.cli.main import main
+
+    a, b = tmp_path / "a.fits", tmp_path / "b.fits"
+    tf_table.write(str(a), {"ID": np.arange(4), "FLUX": np.ones(4)}, overwrite=True)
+    tf_table.write(
+        str(b), {"ID": np.arange(4), "FLUX": np.full(4, 2.0)}, overwrite=True
+    )
+    assert main(["diff", str(a), str(b)]) == 1
+    assert "'FLUX'" in capsys.readouterr().err
+    assert main(["diff", str(a), str(b), "--ignore-fields", "flux"]) == 0
+    assert main(["diff", str(a), str(b), "--ignore-fields", "*"]) == 0
+    assert main(["diff", str(a), str(b), "--ignore-fields", "ID"]) == 1

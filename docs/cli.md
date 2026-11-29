@@ -273,12 +273,17 @@ torchfits diff image_v1.fits image_v2.fits
 # fitsdiff -k DATE,ORIGIN -c '*' -r 1e-6: skip keywords, comments, and
 # tolerate small floating-point differences
 torchfits diff a.fits b.fits --ignore-keyword DATE,ORIGIN --ignore-comment '*' --rtol 1e-6
+
+# fitsdiff -u WHT -f FLUX_ERR: skip an HDU and a table column
+torchfits diff a.fits b.fits --ignore-hdus WHT --ignore-fields FLUX_ERR
 ```
 
 | Flag | Purpose |
 |---|---|
 | `--ignore-keyword KEY` | Leave these header keywords out of the comparison (comma list, `fnmatch` wildcards, case-insensitive; repeatable). Like `fitsdiff -k` |
 | `--ignore-comment KEY` | Do not compare the comments of these keywords' cards (`'*'` for every card). Like `fitsdiff -c` |
+| `--ignore-hdus EXTNAME` | Leave these HDUs out, matched by `EXTNAME` (the primary HDU without one is `PRIMARY`; comma list, wildcards, case-insensitive; repeatable). They are dropped from both files before the remaining HDUs are paired in order, so an HDU present in only one file can be skipped. Like `fitsdiff -u` |
+| `--ignore-fields COLUMN` | Do not compare these table columns' data (comma list, wildcards, `'*'` for every column; repeatable). Their header cards (`TTYPEn`, `TFORMn`, ...) are still compared; add `--ignore-keyword` for those. Like `fitsdiff -f` |
 | `--rtol R` / `--atol A` | Floating-point header values, pixels and table cells are equal when `abs(a - b) <= A + R * abs(b)` (numpy `isclose`; NaN equals NaN). Default `0`: exact. Integer values are always compared exactly. A negative or non-finite tolerance is a usage error (exit `2`) |
 
 Ignored keywords are removed before the cards are compared position by
