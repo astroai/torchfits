@@ -252,6 +252,7 @@ if TYPE_CHECKING:
         cache as cache,
         data as data,
         hdu as hdu,
+        image as image,
         table as table,
         transforms as transforms,
         where as where,

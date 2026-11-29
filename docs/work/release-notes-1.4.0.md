@@ -114,6 +114,10 @@ without loading them, and compress images with fpack's controls.
   it cancels the write with nothing published), and the multi-file CLI
   commands take `--progress` (`[k/N] INPUT` on stderr). A Ctrl-C anywhere in
   a write or a CLI batch leaves only complete outputs and no temp files.
+- **Typed for users.** Code calling the public API passes `mypy --strict`:
+  `read_header()` returns `Header`, `read_tensor()` / `read_subset()` a
+  `torch.Tensor`, `read_batch()` a list of them, the reusable readers their
+  classes, and an `HDUList` is iterable for type checkers.
 - **Notebook reprs.** A header prints as FITS cards (the `torchfits header`
   layout; `repr` stops after 40 cards, `print(header)` shows all), a
   `TableHDURef` always shows its column count, and a tile-compressed image

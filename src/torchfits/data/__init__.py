@@ -1117,7 +1117,7 @@ class FitsCutoutDataset(Dataset[Any]):
             image = image.unsqueeze(0)
         if self.transform is not None:
             image = self.transform(image)
-        return image  # type: ignore[no-any-return]
+        return image
 
     def __repr__(self) -> str:
         return f"FitsCutoutDataset(n={len(self.cutouts)}, device={self.device!r})"

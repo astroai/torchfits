@@ -12,9 +12,13 @@ import logging as _stdlib_logging
 import os
 import sys
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 if TYPE_CHECKING:
+    from torch import Tensor
+
+    from ._io_engine.subset import SubsetReader
+    from ._io_engine.table_reader_api import TableReaderHandle
     from .hdu import HDUList, Header
 
 # Nothing below imports ``torch`` or the native extension at module scope.  The
@@ -383,6 +387,35 @@ def _count_plain_read() -> None:
         _cache_stats["misses"] += 1
 
 
+@overload
+def read_tensor(
+    path: str,
+    hdu: int | str = ...,
+    device: str = ...,
+    mmap: bool = ...,
+    fp16: bool = ...,
+    bf16: bool = ...,
+    raw_scale: bool = ...,
+    return_header: Literal[False] = ...,
+    fallback_get_header: Any = ...,
+) -> Tensor: ...
+
+
+@overload
+def read_tensor(
+    path: str,
+    hdu: int | str = ...,
+    device: str = ...,
+    mmap: bool = ...,
+    fp16: bool = ...,
+    bf16: bool = ...,
+    raw_scale: bool = ...,
+    *,
+    return_header: Literal[True],
+    fallback_get_header: Any = ...,
+) -> tuple[Tensor, Header]: ...
+
+
 def read_tensor(
     path: str,
     hdu: int | str = 0,
@@ -393,7 +426,7 @@ def read_tensor(
     raw_scale: bool = False,
     return_header: bool = False,
     fallback_get_header: Any = None,
-) -> Any:
+) -> Tensor | tuple[Tensor, Header]:
     """Read an N-dimensional array directly to a PyTorch Tensor."""
     from ._io_engine.image import read_image as _read_image_impl
 
@@ -418,11 +451,11 @@ def read_hdus(
     device: str = "cpu",
     mmap: bool = True,
     return_header: bool = False,
-) -> Any:
+) -> list[Any]:
     """Read multiple HDUs from a single FITS file. Returns a list of tensors."""
     from ._io_engine.image import read_hdus as _read_hdus_impl
 
-    return _read_hdus_impl(
+    result: list[Any] = _read_hdus_impl(
         path,
         hdus,
         device=device,
@@ -432,6 +465,7 @@ def read_hdus(
         # the native dict is raw CFITSIO strings.
         fallback_get_header=read_header,
     )
+    return result
 
 
 def read_subset(
@@ -441,7 +475,7 @@ def read_subset(
     y1: int,
     x2: int,
     y2: int,
-) -> Any:
+) -> Tensor:
     """Read a rectangular subset from an image HDU: box corners (x1, y1)-(x2, y2), half-open."""
     with open_subset_reader(path, hdu=hdu) as reader:
         return reader.read_subset(x1, y1, x2, y2)
@@ -472,14 +506,16 @@ def write_subset(
     _write_subset_impl(path, data, start, hdu, atomic=atomic)
 
 
-def open_subset_reader(path: str, hdu: int | str = 0, device: str = "cpu") -> Any:
+def open_subset_reader(
+    path: str, hdu: int | str = 0, device: str = "cpu"
+) -> SubsetReader:
     """Open a reusable subset reader for repeated cutout access on an image HDU."""
     from ._io_engine.subset import open_subset_reader as _open_subset_reader_impl
 
     return _open_subset_reader_impl(path, hdu=hdu, device=device)
 
 
-def open_table_reader(path: str, hdu: int | str = 1) -> Any:
+def open_table_reader(path: str, hdu: int | str = 1) -> TableReaderHandle:
     """Open a reusable table reader for repeated column/row access on one HDU.
 
     Filtered reads (``where=``) are not supported on the persistent reader;
@@ -681,7 +717,7 @@ def delete_hdu(
     return _delete_hdu_impl(path, hdu, compress=compress)
 
 
-def read_header(path: str, hdu: Any = 0, *, inherit: bool = False) -> Any:
+def read_header(path: str, hdu: Any = 0, *, inherit: bool = False) -> Header:
     """Read the FITS header for the given HDU as a Header dict-like object.
 
     Default ``hdu=0``. Pass ``hdu=None`` or ``hdu="auto"`` to autodetect.
@@ -789,7 +825,7 @@ def read_batch(
     device: str = "cpu",
     *,
     strict: bool = False,
-) -> Any:
+) -> list[Tensor]:
     """Read the same HDU from multiple FITS files.
 
     Returns a ``list`` of tensors, one per input path and in input order.
@@ -822,7 +858,7 @@ def read_batch_info(file_paths: list[str]) -> Any:
     return _get_batch_info_impl(file_paths)
 
 
-def get_cache_performance() -> Any:
+def get_cache_performance() -> dict[str, Any]:
     """Return cache hit/miss statistics for the in-process I/O caches."""
     return _get_cache_performance_impl()
 

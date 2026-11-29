@@ -183,6 +183,13 @@ The root `torchfits.__all__` (public surface; see `__all__`):
 Each entry has a reference on the pages above; common calls also have a
 quick-path row.
 
+The package is typed (`py.typed`): user code calling these functions
+type-checks under `mypy --strict`. `read()` is typed `Any` because its result
+depends on the HDU (a tensor, a dict of columns, a `(data, header)` pair);
+`read_tensor()` returns `torch.Tensor` (a `(Tensor, Header)` pair with
+`return_header=True`) and `read_header()` a `Header`, so prefer them where
+the static type matters.
+
 ---
 
 ## HDU Types

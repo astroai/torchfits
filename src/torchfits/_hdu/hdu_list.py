@@ -6,6 +6,7 @@ import operator
 import os
 import threading
 from dataclasses import dataclass
+from collections.abc import Iterator
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, List, Optional, Type, Union
 
@@ -226,6 +227,11 @@ class HDUList:
 
     def __len__(self) -> int:
         return len(self._hdus)
+
+    def __iter__(self) -> Iterator[TensorHDU | TableHDU | TableHDURef]:
+        # Explicit so type checkers see an iterable (the sequence protocol
+        # through __getitem__ worked at runtime only).
+        return iter(list(self._hdus))
 
     def _index_of_name(self, name: str) -> Optional[int]:
         """First HDU whose EXTNAME (else HDUNAME) matches *name*, like CFITSIO.
