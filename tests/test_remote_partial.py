@@ -1378,6 +1378,8 @@ def test_cold_primary_header_is_one_small_pooled_request(server, faulty, monkeyp
     mark = _mark(log)
     header = torchfits.read_header(f"{base}/faulty.fits?k=hdr", 0)
     assert header["NAXIS1"] == 1024
+    # The server logs a request after answering it: wait for the line.
+    range_server.wait_log(log, mark + 1)
     hits = _hits(log, "faulty.fits?k=hdr", mark)
     assert len(hits) == 1 and hits[0][2] <= remote_partial.HEADER_PROBE_BYTES
     monkeypatch.undo()
