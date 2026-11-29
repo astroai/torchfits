@@ -417,3 +417,60 @@ def test_a_cache_directory_writable_by_others_is_warned_about(tmp_path):
     shared.chmod(0o777)
     with pytest.warns(RuntimeWarning, match="writable by other users"):
         base.check_cache_dir(shared)
+
+
+class _MemorySource:
+    """A RangeSource over bytes in memory with chosen validators."""
+
+    def __init__(self, data: bytes, etag=None, last_modified=None) -> None:
+        self.data = data
+        self.etag = etag
+        self.last_modified = last_modified
+
+    @property
+    def key(self) -> str:
+        return "mem://object.bin"
+
+    def stat(self):
+        return range_fetch.SourceStat(len(self.data), self.etag, self.last_modified)
+
+    def read_range(self, start, end, *, expect=None):
+        st = self.stat()
+        if expect is not None and not expect.same_version(st):
+            raise RangeSourceChanged("changed")
+        return self.data[start:end], st
+
+
+def test_an_object_without_validators_is_not_read_partially(tmp_path):
+    """Same size is no proof of the same content (review M3)."""
+    cache = RangeCache(tmp_path / "nv", budget=1 << 30)
+    entry = cache.entry(_MemorySource(_blob(200_000)))
+    with pytest.raises(range_cache.PartialUnsupported, match="ETag"):
+        entry.open()
+    weak = cache.entry(_MemorySource(_blob(200_000), etag='W/"x"'))
+    with pytest.raises(range_cache.PartialUnsupported):
+        weak.open()
+
+
+def test_a_same_second_last_modified_is_not_trusted_after_the_ttl(
+    tmp_path, monkeypatch
+):
+    import email.utils
+
+    now = email.utils.formatdate(time.time(), usegmt=True)
+    old = email.utils.formatdate(time.time() - 3600, usegmt=True)
+    for last_modified, kept in ((now, False), (old, True)):
+        root = tmp_path / ("lm-" + str(kept))
+        source = _MemorySource(_blob(300_000), etag='W/"w"', last_modified=last_modified)
+        entry = RangeCache(root, budget=1 << 30).entry(source)
+        entry.open()
+        entry.ensure([(200_000, 210_000)], gap=0)
+        monkeypatch.setattr(range_cache, "range_cache_ttl", lambda: 0.0)
+        # A rewrite within the same second: same size, same validators.
+        source.data = _blob(300_000, seed=9)
+        again = RangeCache(root, budget=1 << 30).entry(source)
+        again.open()
+        assert ((200_000, 210_000) in again.ranges) is kept
+        if not kept:
+            assert again.read(200_000, 100) == source.data[200_000:200_100]
+        monkeypatch.undo()

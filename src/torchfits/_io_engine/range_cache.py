@@ -23,7 +23,10 @@ which ranges are present and which version of the object they belong to::
   ``Last-Modified``. Every ranged GET carries ``If-Range`` and is checked
   against them, and an entry not checked for ``TORCHFITS_RANGE_CACHE_TTL``
   seconds is re-validated before use. A changed object gets a fresh, empty
-  data file; bytes of two versions are never mixed.
+  data file; bytes of two versions are never mixed. An object served with
+  neither a strong ETag nor a Last-Modified is not read partially (its
+  change could not be seen), and an entry whose only validator is a
+  Last-Modified within a second of the caching is not reused after its TTL.
 * **Integrity**: data is written with ``pwrite`` *before* the index (written
   to a temporary and renamed) says it is there, so an interrupted fetch
   leaves at worst unreferenced bytes. ``TORCHFITS_FSYNC=1`` also syncs the
@@ -306,6 +309,17 @@ def _shown(source: RangeSource) -> str:
     return redact_uri(source.key)
 
 
+def _http_date(value: str | None) -> float | None:
+    if not value:
+        return None
+    import email.utils
+
+    try:
+        return email.utils.parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
 def _file_ident(path: Path) -> tuple[int, int] | None:
     """``(st_dev, st_ino)`` of *path*, or ``None`` when it is not a file."""
     try:
@@ -334,6 +348,8 @@ class RangeEntry:
         self._fd_path: Path | None = None
         # (st_dev, st_ino) of the data file this entry trusts, once known.
         self._ident: tuple[int, int] | None = None
+        # Wall time the data file was started (weak-validator check).
+        self._created = 0.0
         self.stat: SourceStat | None = None
         self.data_path: Path | None = None
         self.ranges: list[Range] = []
@@ -381,6 +397,7 @@ class RangeEntry:
             "data": data_name,
             "ranges": [[s, e] for s, e in ranges],
             "validated": time.time(),
+            "created": self._created,
         }
         tmp = self.index_path.with_name(
             f"{self.index_path.name}.{secrets.token_hex(8)}.tmp"
@@ -426,6 +443,10 @@ class RangeEntry:
         self.stat = stat
         self.data_path = data_path
         self.ranges = ranges
+        try:
+            self._created = float(raw.get("created", 0.0))
+        except (TypeError, ValueError):
+            self._created = 0.0
 
     # -- data file --------------------------------------------------------
 
@@ -475,6 +496,19 @@ class RangeEntry:
         self._ident = (st.st_dev, st.st_ino)
         return fd
 
+    def _validators_trusted(self, stat: SourceStat) -> bool:
+        """Whether *stat*'s validators can prove the cached bytes current.
+
+        A strong ETag can. Otherwise only a ``Last-Modified`` at least one
+        second older than the data file: an object rewritten within the
+        second the caching started keeps its (one-second) Last-Modified,
+        so such an entry is not reused once its TTL has passed.
+        """
+        if stat.strong_etag:
+            return True
+        modified = _http_date(stat.last_modified)
+        return modified is not None and modified < self._created - 1.0
+
     def _file_is_current(self) -> bool:
         """The data file at :attr:`data_path` is still the one this entry
         trusts (not evicted, not replaced by a re-created file)."""
@@ -521,6 +555,7 @@ class RangeEntry:
             old.unlink(missing_ok=True)
         self._create_data_file(path, stat.size)
         self._ident = _file_ident(path)
+        self._created = time.time()
         self._write_index(stat, name, [])
         self.stat = stat
         self.data_path = path
@@ -596,6 +631,15 @@ class RangeEntry:
             else:
                 current = self.source.stat()
                 _count(requests=1)
+            if not (current.strong_etag or current.last_modified):
+                # Without a validator a change of the object cannot be seen
+                # (same size = "same version"): never mix two versions' bytes.
+                if body is not None:
+                    body.close()
+                raise PartialUnsupported(
+                    f"{_shown(self.source)}: no ETag or Last-Modified to pin "
+                    "the version of cached ranges"
+                )
             with _flock(self.lock_path):
                 raw = self._load_index()
                 if raw is not None:
@@ -604,6 +648,7 @@ class RangeEntry:
                     raw is None
                     or self.stat is None
                     or not self.stat.same_version(current)
+                    or not self._validators_trusted(self.stat)
                     or self.data_path is None
                     or not self.data_path.is_file()
                 ):
