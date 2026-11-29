@@ -298,9 +298,9 @@ same tensor passes.
     `FITSScaleColumns` also **return float** (physical values) rather than
     casting back to the storage dtype.
 
-Stateless stretches are the most likely to work under `torch.compile`;
-data-dependent normalizers cache Python-side state and may graph-break.
-There is no certified compile matrix yet.
+Every transform traces under `torch.compile` without a graph break (also
+inside `Compose` and on `Payload` input); the once-per-instance `ivar`
+warning is only issued outside a compiled region.
 
 The implementation lives under `torchfits.transforms` as a small package
 (`stretch`, `normalize`, `fits_meta`, `clip`, `rgb`) re-exported from

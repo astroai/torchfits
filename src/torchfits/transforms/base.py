@@ -168,7 +168,12 @@ class PayloadView:
             new_ivar = _to_input_dtype(new_ivar, self.ivar.dtype)
         # A result that shares no memory with the input is the transform's
         # own: blank it in place rather than allocating another output.
-        fresh = flux.untyped_storage().data_ptr() not in self._input_storages()
+        # (Not while torch.compile traces: storage pointers graph-break, and
+        # the compiler fuses the blanking anyway.)
+        fresh = (
+            not torch.compiler.is_compiling()
+            and flux.untyped_storage().data_ptr() not in self._input_storages()
+        )
         flux = _blank_invalid(flux, self.invalid, inplace=fresh)
         new_ivar = _blank_ivar(new_ivar, self.invalid)
         if self.is_plain:
@@ -208,13 +213,20 @@ INVERSE_STATS_META_KEY = "torchfits.inverse_stats"
 
 
 def _threaded_attr_names(cls: type) -> tuple[str, ...]:
-    """Names of the ``_ThreadedAttr`` inverse caches a transform class keeps."""
-    cached = cls.__dict__.get("_inverse_cache_names")
-    if cached is not None:
-        return tuple(cached)
+    """Names of the ``_ThreadedAttr`` inverse caches a transform class keeps.
+
+    Computed once per class by ``FITSTransform.__init_subclass__`` and read
+    back as a plain class attribute, so a ``torch.compile`` trace of
+    ``forward``/``inverse`` neither inspects ``cls.__dict__`` nor mutates the
+    class (both graph-break).
+    """
+    return getattr(cls, "_inverse_cache_names", ())
+
+
+def _scan_threaded_attrs(cls: type) -> tuple[str, ...]:
     from .helpers import _ThreadedAttr
 
-    names = tuple(
+    return tuple(
         sorted(
             {
                 name
@@ -224,8 +236,6 @@ def _threaded_attr_names(cls: type) -> tuple[str, ...]:
             }
         )
     )
-    type.__setattr__(cls, "_inverse_cache_names", names)
-    return names
 
 
 def _stats_owner(transform: Any) -> tuple[str, int]:
@@ -355,6 +365,7 @@ class FITSTransform:
     expects: frozenset[DataState] | None = None
     produces: DataState | None = None
     propagates_ivar: bool = False
+    _inverse_cache_names: tuple[str, ...] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         # Data-dependent transforms keep their inverse statistics in
@@ -364,6 +375,7 @@ class FITSTransform:
         # (``meta[INVERSE_STATS_META_KEY]``) and ``inverse()`` uses those;
         # tensors and dict payloads keep using the instance caches.
         super().__init_subclass__(**kwargs)
+        cls._inverse_cache_names = _scan_threaded_attrs(cls)
         for name, wrap in (("forward", _wrap_forward), ("inverse", _wrap_inverse)):
             fn = cls.__dict__.get(name)
             if callable(fn) and not getattr(fn, "_torchfits_inverse_stats", False):
@@ -503,6 +515,10 @@ class FITSTransform:
 
     def _warn_ivar_not_propagated(self) -> None:
         """Warn once per instance that ``ivar`` is passed through unchanged."""
+        if torch.compiler.is_compiling():
+            # warnings.warn graph-breaks a torch.compile trace; the eager
+            # call (or any uncompiled one) still warns once per instance.
+            return
         key = id(self)
         if key in _IVAR_WARNED:
             return

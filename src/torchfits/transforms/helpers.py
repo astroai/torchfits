@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import threading
 import weakref
 from typing import Any, Callable, Sequence, Tuple
@@ -895,7 +894,9 @@ def _zscale_iraf(
         dims = _normalize_dims(xf.ndim, dim)
         flat = _flatten_dims(xf, dims)
         n = int(flat.shape[-1])
-        groups = math.prod(int(s) for s in flat.shape[:-1])
+        groups = 1
+        for size in flat.shape[:-1]:
+            groups *= int(size)
         sample = flat.reshape(groups, n)
         valid = _finite(sample)
         if mask is not None:
