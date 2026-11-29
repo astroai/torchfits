@@ -254,6 +254,15 @@ Runnable examples for each feature:
 
 ### Behaviour changes
 
+- Remote reads and caches: a URL served with neither a strong `ETag` nor a
+  `Last-Modified` is no longer read partially (a same-size change could
+  not be detected): it is downloaded whole. `TORCHFITS_OFFLINE=1` now also
+  stops the byte-range requests of partial reads. A process waits at most
+  `TORCHFITS_LOCK_TIMEOUT` seconds (default 3600) for a cache lock, then
+  raises `TimeoutError` naming the lock file; on filesystems without
+  `flock` (Lustre `noflock`, NFSv3 without `lockd`) the cache logs one
+  warning and works without cross-process locks instead of failing.
+
 - `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
   contiguous heaps is now the only VLA read path, for every heap layout.
 
