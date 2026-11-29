@@ -109,6 +109,11 @@ without loading them, and compress images with fpack's controls.
   or the reverse), `KeywordNotFoundError` (`read_keys`, `header[key]`). A
   write into a missing or read-only directory names the directory, and an
   image dtype FITS cannot store names the conversion.
+- **Progress and cancellation.** `table.write(..., progress=)` reports rows
+  written as a stream is consumed (a `torchfits.Progress` event; raising from
+  it cancels the write with nothing published), and the multi-file CLI
+  commands take `--progress` (`[k/N] INPUT` on stderr). A Ctrl-C anywhere in
+  a write or a CLI batch leaves only complete outputs and no temp files.
 - **Notebook reprs.** A header prints as FITS cards (the `torchfits header`
   layout; `repr` stops after 40 cards, `print(header)` shows all), a
   `TableHDURef` always shows its column count, and a tile-compressed image

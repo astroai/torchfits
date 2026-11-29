@@ -456,7 +456,8 @@ def configure_torch_jobs(jobs: int) -> int:
 
 
 def add_file_jobs_arg(parser: Any) -> None:
-    """Add ``-J`` / ``--file-jobs`` for multi-file ThreadPool fan-out."""
+    """Add ``-J`` / ``--file-jobs`` for multi-file ThreadPool fan-out, and
+    ``--progress`` (one ``[k/N] input`` line on stderr per finished input)."""
     parser.add_argument(
         "-J",
         "--file-jobs",
@@ -465,6 +466,30 @@ def add_file_jobs_arg(parser: Any) -> None:
         metavar="N",
         help=_FILE_JOBS_HELP,
     )
+    parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="print '[k/N] INPUT' to stderr as each input finishes",
+    )
+
+
+class _ProgressSetting:
+    """Whether :func:`run_file_jobs` reports each finished input (``--progress``).
+
+    Set by ``main`` from the parsed arguments of every invocation.
+    """
+
+    enabled = False
+
+
+PROGRESS = _ProgressSetting()
+
+
+def _report_progress(done: int, total: int, item: Any) -> None:
+    if not PROGRESS.enabled:
+        return
+    label = item[0] if isinstance(item, tuple) and item else item
+    print(f"[{done}/{total}] {label}", file=sys.stderr, flush=True)
 
 
 def resolve_file_jobs(jobs: int, n_paths: int) -> int:
@@ -506,7 +531,11 @@ def run_file_jobs(
             # leave torch's thread count exactly as the caller configured it.
             import torch  # noqa: F401
 
-        return [fn(item) for item in items]
+        results = []
+        for done, item in enumerate(items, start=1):
+            results.append(fn(item))
+            _report_progress(done, len(items), item)
+        return results
 
     def _worker(item: T) -> R:
         if torch_runtime:
@@ -522,8 +551,9 @@ def run_file_jobs(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_worker, item): idx for idx, item in enumerate(items)}
         try:
-            for fut in as_completed(futures):
+            for done, fut in enumerate(as_completed(futures), start=1):
                 ordered[futures[fut]] = fut.result()
+                _report_progress(done, len(items), items[futures[fut]])
         except BaseException:
             for pending in futures:
                 pending.cancel()

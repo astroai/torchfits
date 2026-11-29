@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
@@ -761,9 +761,11 @@ def write_batches(
     table_type: str = "binary",
     quantize: Any = None,
     append: bool = False,
+    progress: Optional[Callable[[int], None]] = None,
 ) -> int:
     """Stream ``batches`` into a new FITS table at ``path`` (or a new table HDU
-    of it, with ``append=True``); returns rows written."""
+    of it, with ``append=True``); returns rows written. ``progress`` gets the
+    row count after each batch; an exception it raises abandons the file."""
     arrow_schema = (
         getattr(batches, "schema", None)
         if hasattr(batches, "read_next_batch")
@@ -782,6 +784,8 @@ def write_batches(
     ) as writer:
         for batch in batches:
             writer.write(batch)
+            if progress is not None:
+                progress(writer.num_rows)
         if (
             writer._native is None
             and writer._pending_empty is None

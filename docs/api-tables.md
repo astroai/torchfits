@@ -450,7 +450,7 @@ binary or ASCII table.
 torchfits.table.write(path, data, *, schema=None, header=None,
                       overwrite=False, extname=None, table_type="binary",
                       quantize=None, checksum=False, compress=False,
-                      tile_rows=None)
+                      tile_rows=None, progress=None)
 ```
 
 | Parameter | Type | Default | Description |
@@ -466,6 +466,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
 | `compress` | `bool`, `str` or `dict` | `False` | Write a [tile-compressed table](#tile-compressed-tables) (`ZTABLE`, what `fpack -table` writes): `True` picks fpack's codec per column, `"GZIP_1"` / `"GZIP_2"` / `"RICE_1"` applies one codec wherever the column type allows it, `{"FLUX": "GZIP_2"}` sets columns one by one. Binary tables only. |
 | `tile_rows` | `int` or `None` | `None` | Rows per tile with `compress=` (default: about 10 MB of rows, as fpack) |
+| `progress` | callable or `None` | `None` | Called with a [`torchfits.Progress`](api-core-io.md#progress-and-cancellation) (`done` = rows written, `unit="rows"`) after each batch of a stream (`total=None`), or once after a single table is written (`total` set). Raising from it cancels a stream: nothing is published and no temp file remains |
 
 `schema` scaling and nulls describe **stored** values:
 

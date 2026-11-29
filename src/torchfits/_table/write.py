@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-from typing import Any
+from dataclasses import replace
+from typing import Any, Callable
 
 from .._errors import HDUNotFoundError
 from .._io_engine._hdu_lookup import call_with_lookup
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
+from .._progress import Progress
 
 # Internal write/mutation helpers re-exported on torchfits.io (not a public API).
 # Crossing _table → io → _io_engine is intentional package-internal wiring.
@@ -31,6 +33,7 @@ def write(
     checksum: bool = False,
     compress: Any = False,
     tile_rows: int | None = None,
+    progress: Callable[[Progress], None] | None = None,
 ) -> None:
     """Write a columnar dict, table/dataframe, or stream of batches as a FITS table.
 
@@ -54,8 +57,13 @@ def write(
     applies to every column that supports it, and a ``{column: codec}`` dict
     sets columns one by one (the others keep the default). ``tile_rows`` is
     the rows per tile (default: about 10 MB of rows, as fpack).
+
+    ``progress`` is called with a :class:`torchfits.Progress` (``unit="rows"``,
+    ``total=None``) after each batch of a stream, and once (``total`` set)
+    after a single table is written. An exception it raises during a stream
+    (``KeyboardInterrupt`` included) cancels the write: ``path`` is left
+    untouched and no temp file remains.
     """
-    from .._io_engine._write_helpers import _normalize_table_input
     from .._io_engine.paths import guard_write_path
     from .write_stream import is_batch_stream, write_batches
 
@@ -77,6 +85,9 @@ def write(
                 table_type=table_type,
                 quantize=quantize,
                 checksum=checksum,
+                progress=None
+                if progress is None
+                else lambda event: progress(replace(event, path=os.fspath(path))),
             ),
         )
         return
@@ -93,8 +104,44 @@ def write(
             checksum=checksum,
             table_type=table_type,
             quantize=quantize,
+            progress=None
+            if progress is None
+            else lambda rows: progress(Progress(rows, None, "rows", os.fspath(path))),
         )
         return
+    _write_single_table(
+        path,
+        data,
+        schema=schema,
+        header=header,
+        overwrite=overwrite,
+        extname=extname,
+        table_type=table_type,
+        quantize=quantize,
+        checksum=checksum,
+    )
+    if progress is not None:
+        from .._io_engine.hdu_api import read_nrows
+
+        rows = int(read_nrows(path, 1))
+        progress(Progress(rows, rows, "rows", os.fspath(path)))
+
+
+def _write_single_table(
+    path: str,
+    data: Any,
+    *,
+    schema: dict[str, dict[str, Any]] | None,
+    header: dict[str, Any] | None,
+    overwrite: bool,
+    extname: str | None,
+    table_type: str,
+    quantize: Any,
+    checksum: bool,
+) -> None:
+    """:func:`write` of one in-memory table (not a stream, not compressed)."""
+    from .._io_engine._write_helpers import _normalize_table_input
+
     if str(path).lower().endswith(".bz2"):
         # CFITSIO would create a plain, uncompressed FITS under this name.
         raise ValueError(

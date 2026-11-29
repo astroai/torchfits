@@ -26,7 +26,14 @@ from .cmds_stats import add_parser as add_stats
 from .cmds_table import add_parser as add_table
 from .cmds_transform import add_parser as add_transform
 from .cmds_verify import add_parser as add_verify
-from .common import CliError, EXIT_INTERNAL, EXIT_INTERRUPT, EXIT_IO, EXIT_OK
+from .common import (
+    PROGRESS,
+    CliError,
+    EXIT_INTERNAL,
+    EXIT_INTERRUPT,
+    EXIT_IO,
+    EXIT_OK,
+)
 
 _SUBCOMMANDS: tuple[tuple[str, Callable[..., None], str], ...] = (
     ("info", add_info, "HDU inventory"),
@@ -81,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         parser = build_parser()
         args = parser.parse_args(argv)
+        PROGRESS.enabled = bool(getattr(args, "progress", False))
         code = int(args.func(args))
     except CliError as exc:
         print(exc, file=sys.stderr)

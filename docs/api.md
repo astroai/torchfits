@@ -176,6 +176,8 @@ The root `torchfits.__all__` (public surface; see `__all__`):
   keyword the HDU does not carry), `FITSFormatError` (not a FITS file) and its
   subclass `TruncatedFITSError` (a file shorter than its headers declare); see
   [Errors](api-core-io.md#errors)
+- **Progress:** `Progress`, the event a `progress=` callback receives; see
+  [Progress and cancellation](api-core-io.md#progress-and-cancellation)
 - **Namespaces:** `table`, `cache`, `transforms`, `data`, `where`, `hdu`
 
 Each entry has a reference on the pages above; common calls also have a

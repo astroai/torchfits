@@ -83,6 +83,41 @@ and the conversion to use.
 
 ---
 
+## Progress and cancellation
+
+Long operations take an optional `progress=` callable. It is called on the
+calling thread after each unit of work with an event whose `done` and
+`total` (`None` when unknown) count that work, and it may raise to cancel:
+
+| Operation | Event | `done` counts |
+|---|---|---|
+| [`table.write(..., progress=)`](api-tables.md#tablewrite) | `torchfits.Progress` (`done`, `total`, `unit`, `path`) | rows written |
+| [`stage(..., progress=)`](api-remote.md#stage) | `torchfits.staging.StageProgress` | sources staged (`bytes_done`: bytes) |
+| CLI `--progress` (`compress`, `decompress`, `verify`, ...) | one `[k/N] INPUT` line on stderr | inputs finished |
+
+An exception raised from the callback -- `KeyboardInterrupt` (Ctrl-C)
+included -- and a Ctrl-C anywhere in a write leave no partial output and no
+temp file: every writer (`write`, `write_tensor`, `table.write`,
+`table.writer`, `image.writer`, the CLI) writes a temp file next to the
+target and renames it into place only when it is complete, so an existing
+file is kept as it was. A streaming writer (`image.writer`, `table.writer`)
+is its own progress loop: the caller writes each section and can stop
+between them (leaving the `with` block by an exception discards the file).
+
+```python
+import torchfits
+
+
+def report(p: torchfits.Progress) -> None:
+    print(f"{p.done:,} rows -> {p.path}")
+
+
+batches = torchfits.table.reader("big.fits", where="MAG < 18")
+torchfits.table.write("bright.fits", batches, progress=report)
+```
+
+---
+
 ## `read()`
 
 Unified FITS reader. Auto-detects image or table HDUs.

@@ -111,6 +111,7 @@ _ROOT_OBJECTS: dict[str, tuple[str, str]] = {
     "HDUTypeError": ("torchfits._errors", "HDUTypeError"),
     "FITSFormatError": ("torchfits._errors", "FITSFormatError"),
     "TruncatedFITSError": ("torchfits._errors", "TruncatedFITSError"),
+    "Progress": ("torchfits._progress", "Progress"),
 }
 
 __all__ = tuple(
@@ -146,6 +147,7 @@ __all__ = tuple(
         "HDUTypeError",
         "FITSFormatError",
         "TruncatedFITSError",
+        "Progress",
         "read_batch",
         "read_batch_info",
         "get_cache_performance",
@@ -267,6 +269,7 @@ if TYPE_CHECKING:
     from ._errors import HDUTypeError as HDUTypeError
     from ._errors import KeywordNotFoundError as KeywordNotFoundError
     from ._errors import TruncatedFITSError as TruncatedFITSError
+    from ._progress import Progress as Progress
     from .cache import clear_all_caches as clear_all_caches
     from .io import clear_file_cache as clear_file_cache
     from .io import delete_hdu as delete_hdu

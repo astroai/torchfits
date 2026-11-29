@@ -97,6 +97,10 @@ each failed source to its exception and `stage_result` holds what did stage.
 `StageProgress` fields: `done`, `total`, `source` (redacted), `path` (`None`
 on failure), `fetched`, `bytes_done` (bytes this call transferred so far),
 `error`.
+The callback runs after each source finishes. Raising from it (or Ctrl-C)
+stops the call: sources already staged stay as complete cache entries, and a
+transfer in progress never leaves a partial entry (see
+[Progress and cancellation](api-core-io.md#progress-and-cancellation)).
 
 ```python
 def report(p):
