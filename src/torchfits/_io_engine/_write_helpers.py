@@ -813,6 +813,46 @@ def _image_hdu_dict_for_fits_write(
     return hdu_dict
 
 
+def _is_header_only_image_hdu(hdu: Any) -> bool:
+    """True for a ``TensorHDU(header=...)`` built without data or a file.
+
+    Such an HDU has no pixels to read; it is written as ``NAXIS = 0``. A
+    header that declares axes (``NAXIS`` > 0) with no data is refused rather
+    than written without the data it describes.
+    """
+    if getattr(hdu, "_data", None) is not None:
+        return False
+    for attr in ("_source_path", "_file_handle", "_lazy_handle"):
+        if getattr(hdu, attr, None):
+            return False
+    if not hasattr(hdu, "_read_native"):
+        return False
+    header = getattr(hdu, "header", None) or {}
+    try:
+        naxis = int(header.get("NAXIS", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        naxis = 0
+    if naxis > 0:
+        raise ValueError(
+            f"TensorHDU has no data but its header declares NAXIS = {naxis}; "
+            "pass the pixels as data=, or drop the NAXIS cards to write a "
+            "header-only HDU"
+        )
+    return True
+
+
+def _header_only_hdu_dict(header: Any, *, native: bool = False) -> Dict[str, Any]:
+    """The payload dict for an image HDU with no data (``NAXIS = 0``)."""
+    full = _write_boundary_header(header or {})
+    hdu_dict: Dict[str, Any] = {}
+    if full.cards:
+        hdu_dict["header"] = _cpp_header_mapping(full)
+        hdu_dict["_replay"] = full
+        if native:
+            hdu_dict["_cards"] = _replay_cards(full)
+    return hdu_dict
+
+
 def _payload_replay_header(payload: Any) -> Optional[Header]:
     """Full replay header stashed on a write payload (see _replay)."""
     if isinstance(payload, dict):
@@ -899,7 +939,7 @@ def _is_skippable_empty_primary(idx: int, hdu: Any) -> bool:
         naxis = int(hdr.get("NAXIS", -1))
     except (TypeError, ValueError, OverflowError):
         naxis = -1
-    if naxis == 0:
+    if naxis == 0 or _is_header_only_image_hdu(hdu):
         return True
     data = getattr(hdu, "_data", None)
     if data is None or not hasattr(data, "dtype") or numel(data) != 0:

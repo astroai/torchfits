@@ -60,7 +60,9 @@ from ._write_helpers import (
     _cpp_header_mapping,
     _filter_header_cards,
     _hdu_with_header,
+    _header_only_hdu_dict,
     _image_hdu_dict_for_fits_write,
+    _is_header_only_image_hdu,
     _is_skippable_empty_primary,
     _merge_fits_write_header,
     _normalize_cpp_table_data,
@@ -315,6 +317,11 @@ def _write_hdus_uncompressed(
                 f"Unsupported HDU type for write at index {idx}: {type(hdu).__name__}"
             )
 
+        if _is_header_only_image_hdu(hdu):
+            payload.append(
+                _header_only_hdu_dict(getattr(hdu, "header", None), native=True)
+            )
+            continue
         payload.append(
             _image_hdu_dict_for_fits_write(
                 _image_pixels(hdu), getattr(hdu, "header", None), native=True
@@ -423,6 +430,12 @@ def _write_hdus_with_optional_compression(
             primary_header = getattr(hdu, "header", None)
             continue
 
+        if _is_header_only_image_hdu(hdu):
+            raise ValueError(
+                f"HDU {idx} has a header but no data: a header-only HDU "
+                "cannot be tile-compressed; give it data or write it "
+                "without compress="
+            )
         hdu_dict = _image_hdu_dict_for_fits_write(
             _image_pixels(hdu), getattr(hdu, "header", None)
         )

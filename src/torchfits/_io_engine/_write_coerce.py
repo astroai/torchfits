@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 from .._native_arrays import is_tensor
 from ..hdu import HDUList, Header, TensorHDU
 from ._write_helpers import (
+    _header_only_hdu_dict,
+    _is_header_only_image_hdu,
     QuantizeError,
     _TableHDUWriteProxy,
     _apply_image_quantize,
@@ -185,6 +187,22 @@ def image_hdu_dicts_for_write(
                         native=True,
                     )
                 )
+            elif isinstance(item, TensorHDU):
+                base = (
+                    _merged_write_header(item.header, overlay)
+                    if overlay
+                    else item.header
+                )
+                if _is_header_only_image_hdu(item):
+                    hdus_to_write.append(_header_only_hdu_dict(base, native=True))
+                else:
+                    from ._hdu_rewrite import _image_pixels
+
+                    hdus_to_write.append(
+                        _image_hdu_dict_for_fits_write(
+                            _image_pixels(item), base, native=True
+                        )
+                    )
             elif hasattr(item, "data") and is_tensor(item.data):
                 base = (
                     _merged_write_header(getattr(item, "header", None), overlay)

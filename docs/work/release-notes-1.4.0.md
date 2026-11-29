@@ -459,6 +459,11 @@ Runnable examples for each feature:
   `flock` (Lustre `noflock`, NFSv3 without `lockd`) the cache logs one
   warning and works without cross-process locks instead of failing.
 
+- `TensorHDU(header=...)` without data writes a header-only (`NAXIS = 0`)
+  HDU, in an `HDUList` or in a list passed to `write()` (it failed with "No
+  file handle available"); a list passed to `write()` may now hold
+  `TensorHDU`s with data too.
+
 - `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
   contiguous heaps is now the only VLA read path, for every heap layout.
 

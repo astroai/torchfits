@@ -49,3 +49,60 @@ def test_rewrite_open_file_onto_itself(tmp_path):
     with torchfits.open(str(target)) as hdul:
         hdul.write(str(target), overwrite=True)
     assert torch.equal(torchfits.read(str(target)), torch.arange(4.0))
+
+
+def _header_only(**cards):
+    return torchfits.TensorHDU(header=torchfits.Header(cards))
+
+
+def test_header_only_hdus_write_as_naxis_zero(tmp_path):
+    # TensorHDU(header=...) with no data used to fail with "No file handle
+    # available": the writer tried to read pixels from a file it never had.
+    target = str(tmp_path / "meta.fits")
+    hdul = torchfits.HDUList(
+        [
+            _header_only(OBJECT="M31"),
+            torchfits.TensorHDU(torch.ones(2, 3)),
+            _header_only(EXTNAME="META", NFRAMES=4),
+        ]
+    )
+    torchfits.write(target, hdul, overwrite=True, checksum=True)
+    primary = torchfits.read_header(target, 0)
+    assert primary["NAXIS"] == 0 and primary["OBJECT"] == "M31"
+    meta = torchfits.read_header(target, "META")
+    assert meta["XTENSION"] == "IMAGE" and meta["NAXIS"] == 0
+    assert meta["NFRAMES"] == 4
+    assert torchfits.read_num_hdus(target) == 3
+    assert torchfits.verify_checksums(target)
+    assert torch.equal(torchfits.read(target, hdu=1), torch.ones(2, 3))
+
+
+def test_header_only_hdu_in_a_plain_list_and_compressed_write(tmp_path):
+    target = str(tmp_path / "list.fits")
+    torchfits.write(
+        target,
+        [_header_only(OBJECT="M31"), torchfits.TensorHDU(torch.ones(2, 2))],
+        overwrite=True,
+    )
+    assert torchfits.read_header(target, 0)["OBJECT"] == "M31"
+    assert torch.equal(torchfits.read(target, hdu=1), torch.ones(2, 2))
+
+    packed = str(tmp_path / "packed.fits")
+    torchfits.write(
+        packed,
+        torchfits.HDUList(
+            [_header_only(OBJECT="M31"), torchfits.TensorHDU(torch.ones(64, 64))]
+        ),
+        overwrite=True,
+        compress=True,
+    )
+    assert torchfits.read_header(packed, 0)["OBJECT"] == "M31"
+    assert torch.equal(torchfits.read(packed, hdu=1), torch.ones(64, 64))
+
+
+def test_header_only_hdu_declaring_axes_is_refused(tmp_path):
+    target = tmp_path / "bad.fits"
+    hdul = torchfits.HDUList([_header_only(NAXIS=2, NAXIS1=3, NAXIS2=3)])
+    with pytest.raises(ValueError, match="no data but its header declares NAXIS"):
+        torchfits.write(str(target), hdul)
+    assert not target.exists()

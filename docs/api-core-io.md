@@ -555,6 +555,20 @@ torchfits `open` surface yet.
     `flush()` method or in-place write protocol. To create a modified file,
     construct the desired HDUs and call `hdul.write(output_path, overwrite=...)`.
 
+A `TensorHDU` built with a header and no data writes a header-only HDU
+(`NAXIS = 0`), for example a primary that carries only metadata. A header
+that declares axes (`NAXIS` > 0) without data raises `ValueError`.
+
+```python
+hdul = torchfits.HDUList(
+    [
+        torchfits.TensorHDU(header=torchfits.Header({"OBJECT": "M31"})),
+        torchfits.TensorHDU(image, header=torchfits.Header({"EXTNAME": "SCI"})),
+    ]
+)
+hdul.write("m31.fits", overwrite=True)
+```
+
 !!! info "EXTNAME lookup returns first match"
     When indexing by EXTNAME (`hdul["SCI"]`), only the **first** HDU with
     that name is returned. The match follows `read(path, hdu="SCI")`:
