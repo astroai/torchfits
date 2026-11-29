@@ -940,6 +940,68 @@ static std::string big_int_literal(nb::handle value, const std::string& key) {
     return text;
 }
 
+void write_header_card_list(fitsfile* fptr, nb::handle cards) {
+    int status = 0;
+    for (nb::handle card_h : cards) {
+        nb::object card = nb::borrow<nb::object>(card_h);
+        std::string key;
+        nb::object value = nb::none();
+        std::string comment;
+
+        if (nb::hasattr(card, "key")) {
+            key = nb::cast<std::string>(card.attr("key"));
+            value = nb::borrow<nb::object>(card.attr("value"));
+            if (nb::hasattr(card, "comment")) {
+                comment = nb::cast<std::string>(card.attr("comment"));
+            }
+        } else {
+            nb::tuple tup = nb::cast<nb::tuple>(card);
+            if (tup.size() < 2) {
+                throw std::runtime_error(
+                    "header card tuples must be (key, value[, comment])");
+            }
+            key = nb::cast<std::string>(tup[0]);
+            value = nb::borrow<nb::object>(tup[1]);
+            if (tup.size() >= 3) {
+                comment = nb::cast<std::string>(tup[2]);
+            }
+        }
+
+        key = d::sanitize_fits_key(key);
+        std::string key_upper = key;
+        std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (is_structural_header_key(key_upper)) {
+            continue;
+        }
+
+        int key_status = 0;
+        std::string sanitized_comment =
+            d::require_fits_ascii(comment, "header comment");
+        char* comment_ptr = sanitized_comment.empty() ? nullptr : sanitized_comment.data();
+
+        if (key_upper == "HISTORY") {
+            std::string text = commentary_text(value, comment, "HISTORY");
+            text = d::require_fits_ascii(text, "HISTORY text");
+            fits_write_history(fptr, text.c_str(), &key_status);
+        } else if (key_upper == "COMMENT") {
+            std::string text = commentary_text(value, comment, "COMMENT");
+            text = d::require_fits_ascii(text, "COMMENT text");
+            fits_write_comment(fptr, text.c_str(), &key_status);
+        } else {
+            update_header_value(fptr, key, value, comment_ptr, &key_status);
+        }
+        if (key_status != 0) {
+            status = key_status;
+            break;
+        }
+    }
+
+    if (status != 0) {
+        throw std::runtime_error("Failed to write FITS header cards");
+    }
+}
+
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
                          const char* comment, int* status) {
     switch (fits_header_value_type(value)) {
@@ -1953,7 +2015,8 @@ void bind_fits(nb::module_& m) {
 #endif
     }, nb::arg("a"), nb::arg("b"));
 
-    m.def("write_fits_file", [](const std::string& path, nb::list hdus, bool overwrite) {
+    m.def("write_fits_file", [](const std::string& path, nb::list hdus, bool overwrite,
+                                bool checksum) {
         std::string final_path = path;
         if (overwrite) {
             final_path = "!" + path;
@@ -1968,10 +2031,10 @@ void bind_fits(nb::module_& m) {
             nb::gil_scoped_release release;
             file.emplace(final_path.c_str(), 1);
         }
-        file->write_hdus(hdus, overwrite);
+        file->write_hdu_list(hdus, checksum);
         nb::gil_scoped_release release;
         file->close();
-    });
+    }, nb::arg("path"), nb::arg("hdus"), nb::arg("overwrite"), nb::arg("checksum") = false);
 
     m.def("write_fits_file_compressed_images",
           [](const std::string& path, nb::list hdus, bool overwrite, const std::string& algorithm) {
@@ -2118,64 +2181,7 @@ void bind_fits(nb::module_& m) {
         };
         move_to_hdu(fptr, hdu_num);
 
-        for (nb::handle card_h : cards) {
-            nb::object card = nb::borrow<nb::object>(card_h);
-            std::string key;
-            nb::object value = nb::none();
-            std::string comment;
-
-            if (nb::hasattr(card, "key")) {
-                key = nb::cast<std::string>(card.attr("key"));
-                value = nb::borrow<nb::object>(card.attr("value"));
-                if (nb::hasattr(card, "comment")) {
-                    comment = nb::cast<std::string>(card.attr("comment"));
-                }
-            } else {
-                nb::tuple tup = nb::cast<nb::tuple>(card);
-                if (tup.size() < 2) {
-                    throw std::runtime_error(
-                        "header card tuples must be (key, value[, comment])");
-                }
-                key = nb::cast<std::string>(tup[0]);
-                value = nb::borrow<nb::object>(tup[1]);
-                if (tup.size() >= 3) {
-                    comment = nb::cast<std::string>(tup[2]);
-                }
-            }
-
-            key = d::sanitize_fits_key(key);
-            std::string key_upper = key;
-            std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            if (is_structural_header_key(key_upper)) {
-                continue;
-            }
-
-            int key_status = 0;
-            std::string sanitized_comment =
-                d::require_fits_ascii(comment, "header comment");
-            char* comment_ptr = sanitized_comment.empty() ? nullptr : sanitized_comment.data();
-
-            if (key_upper == "HISTORY") {
-                std::string text = commentary_text(value, comment, "HISTORY");
-                text = d::require_fits_ascii(text, "HISTORY text");
-                fits_write_history(fptr, text.c_str(), &key_status);
-            } else if (key_upper == "COMMENT") {
-                std::string text = commentary_text(value, comment, "COMMENT");
-                text = d::require_fits_ascii(text, "COMMENT text");
-                fits_write_comment(fptr, text.c_str(), &key_status);
-            } else {
-                update_header_value(fptr, key, value, comment_ptr, &key_status);
-            }
-            if (key_status != 0) {
-                status = key_status;
-                break;
-            }
-        }
-
-        if (status != 0) {
-            throw std::runtime_error("Failed to write FITS header cards");
-        }
+        write_header_card_list(fptr, cards);
         guard.close_checked("writing FITS header cards");
     }, nb::arg("path"), nb::arg("hdu_num"), nb::arg("cards"));
 

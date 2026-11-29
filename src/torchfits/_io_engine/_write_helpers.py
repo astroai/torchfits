@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import numpy as np
@@ -555,20 +555,27 @@ def _unsigned_image_storage_for_fits_write(
     libraries read back as unsigned data.
     """
     tensor = _host_tensor_for_fits_write(tensor)
+    cards = _UNSIGNED_OFFSET_CARDS.get(tensor.dtype)
+    if cards is None:
+        return tensor, {}
     if tensor.dtype == torch.uint64:
-        # FITS 4.0 unsigned 64-bit convention: int64 storage, BZERO = 2**63.
         # Subtracting 2**63 modulo 2**64 is flipping the sign bit.
-        raw64 = tensor.contiguous().view(torch.int64) ^ torch.iinfo(torch.int64).min
-        # The exact integer card (not a float spelling) is what FITS 4.0
-        # §5.3 and other readers write; the native card writer takes big ints.
-        return raw64, {"BSCALE": 1.0, "BZERO": 2**63}
-    if tensor.dtype == torch.uint16:
-        raw: Tensor = (tensor.to(torch.int32) - 32768).to(torch.int16)
-        return raw, {"BSCALE": 1.0, "BZERO": 32768.0}
-    if tensor.dtype == torch.uint32:
+        raw: Tensor = tensor.view(torch.int64) ^ torch.iinfo(torch.int64).min
+    elif tensor.dtype == torch.uint16:
+        raw = (tensor.to(torch.int32) - 32768).to(torch.int16)
+    else:
         raw = (tensor.to(torch.int64) - 2147483648).to(torch.int32)
-        return raw, {"BSCALE": 1.0, "BZERO": 2147483648.0}
-    return tensor, {}
+    return raw, dict(cards)
+
+
+# FITS stores unsigned images as signed storage offset by BZERO. The exact
+# integer 2**63 card (not a float spelling) is what FITS 4.0 §5.3 and other
+# readers write; the native card writer takes big ints.
+_UNSIGNED_OFFSET_CARDS: Dict[Any, Dict[str, Any]] = {
+    torch.uint16: {"BSCALE": 1.0, "BZERO": 32768.0},
+    torch.uint32: {"BSCALE": 1.0, "BZERO": 2147483648.0},
+    torch.uint64: {"BSCALE": 1.0, "BZERO": 2**63},
+}
 
 
 _INTEGER_STORAGE_SCALE_KEYS = ("BSCALE", "BZERO", "BLANK")
@@ -662,17 +669,33 @@ def _image_hdu_dict_for_fits_write(
     header: Optional[Dict[str, Any]] = None,
     *,
     quantize: Any = None,
+    native: bool = False,
 ) -> Dict[str, Any]:
+    """The payload dict for one image HDU.
+
+    ``native=True`` is for the uncompressed writer (``write_fits_file``): it
+    stores unsigned tensors with their BZERO offset itself (no signed copy of
+    the image) and writes ``_cards`` -- the full card list -- in the same
+    handle, so the caller must not replay ``_replay`` again. Without it the
+    payload holds signed storage and the caller replays ``_replay``.
+    """
     tensor, header = _apply_image_quantize(tensor, header, quantize)
     header = _drop_stale_integer_scale_cards(header, tensor)
-    data, extra_header = _unsigned_image_storage_for_fits_write(tensor)
+    if native:
+        data = _host_tensor_for_fits_write(tensor)
+        extra_header = dict(_UNSIGNED_OFFSET_CARDS.get(data.dtype, {}))
+    else:
+        data, extra_header = _unsigned_image_storage_for_fits_write(tensor)
     full = _merge_fits_write_header(_write_boundary_header(header), extra_header)
     hdu_dict: Dict[str, Any] = {"data": data}
     if full.cards:
-        # C++ dict writers see the mapping (no HISTORY/COMMENT); the replay
-        # step writes the full card list faithfully afterwards.
+        # C++ dict writers see the mapping (no HISTORY/COMMENT); the full
+        # card list goes after it, faithfully (``_cards`` in-handle, or the
+        # caller's replay of ``_replay``).
         hdu_dict["header"] = _cpp_header_mapping(full)
         hdu_dict["_replay"] = full
+        if native:
+            hdu_dict["_cards"] = _replay_cards(full)
     return hdu_dict
 
 
@@ -775,6 +798,24 @@ def _is_skippable_empty_primary(idx: int, hdu: Any) -> bool:
     return not callable(dim) or dim() <= 1
 
 
+def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
+    """The cards of ``header`` to write after the payload, or None."""
+    if not header:
+        return None
+    header_obj = header if isinstance(header, Header) else Header(header)
+    # CFITSIO writes its standard COMMENT block into every primary it
+    # creates; replaying the source copy appended one more per rewrite.
+    cards = [
+        card
+        for card in header_obj.cards
+        if not (
+            str(card.key).upper() == "COMMENT"
+            and str(card.value).strip() in _CFITSIO_STANDARD_COMMENTS
+        )
+    ]
+    return cards or None
+
+
 def _write_header_cards_if_supported(
     path: str,
     hdu: int,
@@ -788,19 +829,7 @@ def _write_header_cards_if_supported(
     writers batch the (process-global) flush once after their loop instead of
     paying two full invalidations per HDU.
     """
-    if not header:
-        return
-    header_obj = header if isinstance(header, Header) else Header(header)
-    # CFITSIO writes its standard COMMENT block into every primary it
-    # creates; replaying the source copy appended one more per rewrite.
-    cards = [
-        card
-        for card in header_obj.cards
-        if not (
-            str(card.key).upper() == "COMMENT"
-            and str(card.value).strip() in _CFITSIO_STANDARD_COMMENTS
-        )
-    ]
+    cards = _replay_cards(header)
     if not cards:
         return
     import torchfits._C as cpp

@@ -126,6 +126,14 @@ public:
     int get_num_hdus();
     std::string get_hdu_type(int hdu_num);
     bool write_hdus(nb::list hdus, bool overwrite);
+    // write_hdus, optionally stamping DATASUM/CHECKSUM on every HDU in the
+    // same handle (no second open and read of the file).
+    bool write_hdu_list(nb::list hdus, bool checksum);
+    // One image HDU: create it, write `header_obj` (a mapping) and `cards_obj`
+    // (a card list), the pixels and, with `checksum`, the checksum cards.
+    // Either handle may be invalid/None.
+    void write_image_hdu(nb::ndarray<> tensor, nb::handle header_obj,
+                         nb::handle cards_obj, bool checksum);
     bool write_hdus_compressed_images(nb::list hdus, int compression_type);
     std::string read_header_to_string(int hdu_num);
 

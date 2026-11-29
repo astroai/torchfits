@@ -31,7 +31,6 @@ from ._write_helpers import (
     _cpp_header_mapping,
     _normalize_cpp_table_data,
     _normalize_table_input,
-    _payload_replay_header,
     _prepare_quantized_table_data_for_write,
     _prepare_unsigned_table_data_for_write,
     _write_boundary_header,
@@ -237,10 +236,11 @@ def _write_new_file(
 
     if isinstance(data, HDUList):
         _write_hdus_uncompressed(
-            path, hdulist_hdus_for_write(data, header, quantize), overwrite
+            path,
+            hdulist_hdus_for_write(data, header, quantize),
+            overwrite,
+            checksum=checksum,
         )
-        if checksum:
-            _write_all_checksums(path)
         return
 
     if isinstance(data, dict) and "data" not in data:
@@ -249,12 +249,8 @@ def _write_new_file(
             _write_all_checksums(path)
         return
 
-    hdus_to_write = image_hdu_dicts_for_write(data, header, quantize)
-    cpp.write_fits_file(path, hdus_to_write, overwrite)
-    for idx, item in enumerate(hdus_to_write):
-        _write_header_cards_if_supported(
-            path, idx, _payload_replay_header(item), invalidate=False
-        )
-    if checksum:
-        _write_all_checksums(path)
-    _invalidate_path_caches(path)
+    # One native call writes every HDU's cards, pixels and checksums. ``path``
+    # is a fresh temp name nothing has read, so there is no cache to drop.
+    cpp.write_fits_file(
+        path, image_hdu_dicts_for_write(data, header, quantize), overwrite, checksum
+    )

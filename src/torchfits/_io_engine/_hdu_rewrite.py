@@ -55,6 +55,7 @@ from ._write_helpers import (
     _payload_replay_header,
     _prepare_unsigned_table_data_for_write,
     _preserved_table_tform_cards,
+    _replay_cards,
     _table_schema_scale_header_cards,
     _write_boundary_header,
     _write_header_cards_if_supported,
@@ -157,7 +158,7 @@ def _sanitize_table_header_for_write(
 
 
 class _TableWriteProxy:
-    __slots__ = ("_raw_data", "header", "_schema", "_replay")
+    __slots__ = ("_raw_data", "header", "_schema", "_replay", "_cards")
 
     def __init__(
         self,
@@ -171,6 +172,10 @@ class _TableWriteProxy:
         self._replay = header
         self.header = _cpp_header_mapping(header)
         self._schema = schema
+        # The uncompressed writer replays these in-handle (see
+        # _image_hdu_dict_for_fits_write); the compressed one ignores them
+        # and its caller replays ``_replay``.
+        self._cards = _replay_cards(header)
 
 
 def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
@@ -227,12 +232,14 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
     return None
 
 
-def _write_hdus_uncompressed(path: str, hdus: List[Any], overwrite: bool) -> None:
+def _write_hdus_uncompressed(
+    path: str, hdus: List[Any], overwrite: bool, *, checksum: bool = False
+) -> None:
     """Write an HDU sequence through the uncompressed C++ writer.
 
-    The C++ dict writers receive commentary-free header mappings; the full
-    card list (HISTORY/COMMENT included) is replayed once per HDU afterwards
-    via fits_write_history/fits_write_comment.
+    The C++ dict writers receive commentary-free header mappings plus the
+    full card list (HISTORY/COMMENT included, ``_cards``), which they write
+    in the same handle; ``checksum`` stamps DATASUM/CHECKSUM there too.
     """
     import torchfits._C as cpp
 
@@ -253,7 +260,9 @@ def _write_hdus_uncompressed(path: str, hdus: List[Any], overwrite: bool) -> Non
         raise ValueError("At least one writable HDU is required")
     if overwrite and os.path.isfile(path):
         with _atomic_replace_target(path) as temp_path:
-            _write_hdus_uncompressed(temp_path, hdus, overwrite=False)
+            _write_hdus_uncompressed(
+                temp_path, hdus, overwrite=False, checksum=checksum
+            )
         # After the block: that is when the new bytes become visible.
         _invalidate_written_target(path)
         return
@@ -272,16 +281,12 @@ def _write_hdus_uncompressed(path: str, hdus: List[Any], overwrite: bool) -> Non
 
         payload.append(
             _image_hdu_dict_for_fits_write(
-                hdu.to_tensor("cpu"), getattr(hdu, "header", None)
+                hdu.to_tensor("cpu"), getattr(hdu, "header", None), native=True
             )
         )
 
     _invalidate_path_caches(path)
-    cpp.write_fits_file(path, payload, overwrite)
-    for idx, item in enumerate(payload):
-        _write_header_cards_if_supported(
-            path, idx, _payload_replay_header(item), invalidate=False
-        )
+    cpp.write_fits_file(path, payload, overwrite, checksum)
     _invalidate_path_caches(path)
 
 
