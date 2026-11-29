@@ -1096,7 +1096,8 @@ class _FixedWidthStrings:
         return int(self._array.shape[0])
 
     def tolist(self) -> list[str]:
-        return self._array.astype(str).tolist()
+        values: list[str] = self._array.astype(str).tolist()
+        return values
 
     def str_lengths(self) -> np.ndarray:
         import numpy as np
