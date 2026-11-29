@@ -13,10 +13,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Final, Mapping
+from typing import TYPE_CHECKING, Any, Final, Mapping
 
-import torch
-from torch import Tensor
+from .._native_arrays import LazyModule, is_tensor
+
+if TYPE_CHECKING:
+    import torch
+    from torch import Tensor
+else:
+    # The write path imports the option parsers; torch loads only when
+    # something is actually quantized.
+    torch = LazyModule("torch")
 
 # Match poloka's ±2 margin from hard int16 limits (overflow safety).
 _SHRT_MIN_EFF = -32766
@@ -90,7 +97,7 @@ def parse_image_quantize_spec(spec: Any) -> QuantizeOptions | None:
 
 
 def _is_floating_column(value: Any) -> bool:
-    if isinstance(value, Tensor):
+    if is_tensor(value):
         return bool(value.is_floating_point())
     try:
         tensor = torch.as_tensor(value)
@@ -162,7 +169,7 @@ def _as_work_flat(values: Tensor | Any) -> tuple[Tensor, tuple[int, ...], torch.
     bfloat16 promote to float32; float64 stays float64. Array-likes are accepted
     via ``torch.as_tensor`` (no numpy import).
     """
-    if isinstance(values, Tensor):
+    if is_tensor(values):
         tensor = values
     else:
         try:
@@ -398,10 +405,15 @@ def dequantize_int16(
     scale: float,
     zero: float,
     *,
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype | None = None,
     blank: int | None = None,
 ) -> Tensor:
-    """Apply physical = scale * code + zero; ``blank`` codes decode to NaN."""
+    """Apply physical = scale * code + zero; ``blank`` codes decode to NaN.
+
+    ``dtype`` defaults to ``torch.float32``.
+    """
+    if dtype is None:
+        dtype = torch.float32
     out = codes.to(dtype=dtype) * float(scale) + float(zero)
     if blank is not None:
         out = torch.where(codes == blank, torch.nan, out)

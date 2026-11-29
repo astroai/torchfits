@@ -7,12 +7,18 @@ import math
 import warnings
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
+from .._native_arrays import LazyModule, dtype_name, is_floating, is_tensor, numel
+
 if TYPE_CHECKING:
     import numpy as np
-import torch
-from torch import Tensor
+    import torch
+    from torch import Tensor
+else:
+    # Torch-free at import: rewriting file-backed images moves numpy arrays
+    # (``_native_arrays``); torch loads only for tensor payloads.
+    torch = LazyModule("torch")
 
-from ..hdu import Header, TableHDU, TableHDURef, TensorHDU
+from ..hdu import Header
 from ._file_ops import (
     _invalidate_path_caches,
 )
@@ -149,7 +155,7 @@ def _prepared_tform_code(value: Any) -> Optional[str]:
     storage is not a plain numeric/bool cell (strings, VLA, bits)."""
     import numpy as np
 
-    if isinstance(value, Tensor):
+    if is_tensor(value):
         mapping: Dict[Any, str] = {
             torch.int8: "B",
             torch.uint8: "B",
@@ -255,11 +261,7 @@ def _derived_column_layout(value: Any) -> Optional[tuple[str, int, str]]:
                 return None
             if s == ("none",):
                 continue
-            n = (
-                int(np.asarray(item).size)
-                if not isinstance(item, Tensor)
-                else item.numel()
-            )
+            n = int(np.asarray(item).size) if not is_tensor(item) else item.numel()
             max_len = max(max_len, n)
             if n and sig is None:
                 sig = s
@@ -415,13 +417,63 @@ def _ndarray_to_tensor(arr: Any) -> Tensor:
     return torch.as_tensor(arr)
 
 
+# The numpy image dtypes the writers take: the ones torch.as_tensor accepts
+# (numpy images used to be converted with it), so both routes refuse alike.
+_NUMPY_IMAGE_DTYPES = frozenset(
+    {
+        "bool",
+        "uint8",
+        "int8",
+        "int16",
+        "uint16",
+        "int32",
+        "uint32",
+        "int64",
+        "uint64",
+        "float16",
+        "float32",
+        "float64",
+        "complex64",
+        "complex128",
+    }
+)
+
+
+def _ndarray_for_write(arr: Any) -> Any:
+    """A numpy image as the native writer takes it, without importing torch.
+
+    Same acceptance as the former ``torch.as_tensor`` conversion: native byte
+    order and the dtypes in ``_NUMPY_IMAGE_DTYPES``; the payload is then made
+    C-contiguous by ``_host_tensor_for_fits_write``.
+    """
+    name = dtype_name(arr)
+    if arr.dtype.kind == "O" or name not in _NUMPY_IMAGE_DTYPES:
+        raise TypeError(
+            f"can't convert np.ndarray of type numpy.{arr.dtype.type.__name__}. "
+            "The only supported types are: float64, float32, float16, complex64, "
+            "complex128, int64, int32, int16, int8, uint64, uint32, uint16, "
+            "uint8, and bool."
+        )
+    if not arr.dtype.isnative:
+        raise ValueError(
+            "given numpy array has byte order different from the native byte "
+            "order. Conversion between byte orders is currently not supported."
+        )
+    return arr
+
+
 def _host_tensor_for_fits_write(tensor: Tensor) -> Tensor:
     """Move image tensors to CPU and make them contiguous for CFITSIO writes.
 
     ``fits_write_img`` consumes ``nelements`` contiguous elements, so a sliced,
     transposed, or negative-stride view must be materialized first (torch handles
     any ndim, unlike the C++ 1D/2D copy helper). GPU tensors are unsupported.
+    A numpy image (a file-backed HDU read without torch) is made C-contiguous.
     """
+    if not is_tensor(tensor):
+        import numpy as np
+
+        return np.ascontiguousarray(tensor)  # type: ignore[return-value]
     if tensor.device.type != "cpu":
         tensor = tensor.detach().cpu()
     return tensor.contiguous()
@@ -561,9 +613,18 @@ def _unsigned_image_storage_for_fits_write(
     libraries read back as unsigned data.
     """
     tensor = _host_tensor_for_fits_write(tensor)
-    cards = _UNSIGNED_OFFSET_CARDS.get(tensor.dtype)
+    name = dtype_name(tensor)
+    cards = _UNSIGNED_OFFSET_CARDS.get(name)
     if cards is None:
         return tensor, {}
+    if not is_tensor(tensor):
+        import numpy as np
+
+        # Same sign-bit flip on a numpy image: uint64 -> int64 ^ -2**63, ...
+        array: Any = tensor
+        signed: Any = {"uint16": np.int16, "uint32": np.int32, "uint64": np.int64}
+        storage = signed[name]
+        return array.view(storage) ^ storage(np.iinfo(storage).min), dict(cards)
     if tensor.dtype == torch.uint64:
         # Subtracting 2**63 modulo 2**64 is flipping the sign bit.
         raw: Tensor = tensor.view(torch.int64) ^ torch.iinfo(torch.int64).min
@@ -577,28 +638,29 @@ def _unsigned_image_storage_for_fits_write(
 # FITS stores unsigned images as signed storage offset by BZERO. The exact
 # integer 2**63 card (not a float spelling) is what FITS 4.0 §5.3 and other
 # readers write; the native card writer takes big ints.
-_UNSIGNED_OFFSET_CARDS: Dict[Any, Dict[str, Any]] = {
-    torch.uint16: {"BSCALE": 1.0, "BZERO": 32768.0},
-    torch.uint32: {"BSCALE": 1.0, "BZERO": 2147483648.0},
-    torch.uint64: {"BSCALE": 1.0, "BZERO": 2**63},
+# Keyed by dtype name (``_native_arrays.dtype_name``): tensor or numpy image.
+_UNSIGNED_OFFSET_CARDS: Dict[str, Dict[str, Any]] = {
+    "uint16": {"BSCALE": 1.0, "BZERO": 32768.0},
+    "uint32": {"BSCALE": 1.0, "BZERO": 2147483648.0},
+    "uint64": {"BSCALE": 1.0, "BZERO": 2**63},
 }
 
 
 _INTEGER_STORAGE_SCALE_KEYS = ("BSCALE", "BZERO", "BLANK")
 
 # BITPIX each tensor dtype is stored with (unsigned/int8 via their BZERO
-# conventions).
+# conventions), keyed by dtype name.
 _STORAGE_BITPIX = {
-    torch.uint8: 8,
-    torch.int8: 8,
-    torch.int16: 16,
-    torch.uint16: 16,
-    torch.int32: 32,
-    torch.uint32: 32,
-    torch.int64: 64,
-    torch.uint64: 64,
-    torch.float32: -32,
-    torch.float64: -64,
+    "uint8": 8,
+    "int8": 8,
+    "int16": 16,
+    "uint16": 16,
+    "int32": 32,
+    "uint32": 32,
+    "int64": 64,
+    "uint64": 64,
+    "float32": -32,
+    "float64": -64,
 }
 
 
@@ -661,9 +723,11 @@ def _drop_stale_integer_scale_cards(
     """
     if header is None:
         return header
-    if tensor.dtype == torch.int8 and header:
+    name = dtype_name(tensor)
+    floating = is_floating(tensor)
+    if name == "int8" and header:
         header = _without_cards(header, ("BSCALE", "BZERO"))
-    if tensor.is_floating_point() and header:
+    if floating and header:
         header = _without_float_blank(header)
     getter = getattr(header, "get", None)
     bitpix = getter("BITPIX") if getter is not None else None
@@ -673,10 +737,10 @@ def _drop_stale_integer_scale_cards(
         bp = None
     if bp is None:
         return header
-    if tensor.is_floating_point():
+    if floating:
         if bp < 0:
             return header
-    elif _STORAGE_BITPIX.get(tensor.dtype, bp) == bp:
+    elif _STORAGE_BITPIX.get(name, bp) == bp:
         return header
     out = Header(header)
     # BITPIX goes too: it no longer describes this payload, and a later pass
@@ -701,7 +765,7 @@ def _apply_image_quantize(
     opts = parse_image_quantize_spec(quantize)
     if opts is None:
         return tensor, header
-    if not isinstance(tensor, Tensor):
+    if not is_tensor(tensor):
         raise QuantizeError("quantize= requires a torch.Tensor image")
     if not tensor.is_floating_point():
         raise QuantizeError(
@@ -735,7 +799,7 @@ def _image_hdu_dict_for_fits_write(
     header = _drop_stale_integer_scale_cards(header, tensor)
     if native:
         data = _host_tensor_for_fits_write(tensor)
-        extra_header = dict(_UNSIGNED_OFFSET_CARDS.get(data.dtype, {}))
+        extra_header = dict(_UNSIGNED_OFFSET_CARDS.get(dtype_name(data), {}))
     else:
         data, extra_header = _unsigned_image_storage_for_fits_write(tensor)
     full = _merge_fits_write_header(_write_boundary_header(header), extra_header)
@@ -780,7 +844,7 @@ def _prepare_quantized_table_data_for_write(
 
     for name, opts in per_col.items():
         value = out[name]
-        if isinstance(value, Tensor):
+        if is_tensor(value):
             tensor = value
         else:
             import numpy as np
@@ -840,14 +904,12 @@ def _is_skippable_empty_primary(idx: int, hdu: Any) -> bool:
     if naxis == 0:
         return True
     data = getattr(hdu, "_data", None)
-    numel = getattr(data, "numel", None)
-    if not (callable(numel) and numel() == 0):
+    if data is None or not hasattr(data, "dtype") or numel(data) != 0:
         return False
     # Only a shapeless placeholder (``torch.empty(0)``): an image that
     # declares more axes, such as ``torch.zeros(3, 0, 12)``, is data whose
     # shape must survive (it is stored uncompressed, like fpack does).
-    dim = getattr(data, "dim", None)
-    return not callable(dim) or dim() <= 1
+    return len(data.shape) <= 1
 
 
 def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
@@ -923,7 +985,7 @@ def _vla_item_signature(item: Any) -> tuple[Any, ...] | None:
         return ("none",)
     if isinstance(item, (str, bytes, np.str_, np.bytes_)):
         return ("str",)
-    if isinstance(item, Tensor):
+    if is_tensor(item):
         mapping = {
             torch.bool: ("b", 1),
             torch.uint8: ("u", 1),
@@ -1013,7 +1075,7 @@ def _can_use_cpp_table_writer(table_dict: Dict[str, Any]) -> bool:
         return False
 
     for value in table_dict.values():
-        if isinstance(value, torch.Tensor):
+        if is_tensor(value):
             if value.dim() > 2:
                 return False
             if value.is_complex():
@@ -1078,7 +1140,7 @@ def _normalize_vla_item(item: Any) -> np.ndarray:
     """Normalize a single VLA item."""
     import numpy as np
 
-    if isinstance(item, Tensor):
+    if is_tensor(item):
         t = item.detach()
         if t.device.type != "cpu":
             t = t.cpu()
@@ -1112,7 +1174,7 @@ def _normalize_list_sequence(items: list[Any]) -> Any:
         return np.asarray(items)
     has_str = any(isinstance(item, (str, bytes, np.str_, np.bytes_)) for item in items)
     has_array = any(
-        isinstance(item, (list, tuple, np.ndarray, Tensor)) for item in items
+        isinstance(item, (list, tuple, np.ndarray)) or is_tensor(item) for item in items
     )
     if has_str and has_array:
         raise ValueError(
@@ -1203,7 +1265,7 @@ def _unsigned_table_storage_for_fits_write(value: Any) -> tuple[Any, str, float]
     (FITS has no signed-byte TFORM; storage is value XOR 0x80, TZERO=-128)."""
     import numpy as np
 
-    if isinstance(value, torch.Tensor):
+    if is_tensor(value):
         if value.dtype == torch.int8:
             raw = value.detach().contiguous().view(torch.uint8) ^ 0x80
             return raw, "B", -128.0
@@ -1245,7 +1307,7 @@ def _unsigned_table_tform(value: Any, code: str) -> str:
     """Infer a TFORM repeat for an unsigned column that was converted to signed storage."""
     import numpy as np
 
-    if isinstance(value, torch.Tensor):
+    if is_tensor(value):
         if value.dim() <= 1:
             repeat = 1
         else:
@@ -1443,7 +1505,7 @@ def _check_ascii_table_columns(
                 f"column {name!r}: ASCII tables hold one value per cell, got "
                 f"cells of shape {tuple(shape[1:])}{hint}"
             )
-        if isinstance(value, Tensor):
+        if is_tensor(value):
             bad = value.is_floating_point() and not bool(torch.isfinite(value).all())
         elif isinstance(value, np.ndarray):
             bad = value.dtype.kind == "f" and not bool(np.isfinite(value).all())
@@ -1596,7 +1658,7 @@ def _normalize_cpp_table_data(
     for name, value in table_dict.items():
         if isinstance(value, (list, tuple)):
             out[name] = _normalize_list_sequence(list(value))
-        elif isinstance(value, torch.Tensor):
+        elif is_tensor(value):
             if value.device.type != "cpu":
                 value = value.detach().cpu()
             out[name] = value
@@ -1651,6 +1713,8 @@ def _hdu_with_header(hdu: Any, header: Any) -> Any:
     User HDU objects are never mutated; internal write proxies copy by
     value.
     """
+    from ..hdu import TableHDU, TableHDURef, TensorHDU
+
     if isinstance(hdu, TensorHDU):
         return TensorHDU(data=hdu.to_tensor("cpu"), header=header)
     if isinstance(hdu, TableHDU):
@@ -1669,18 +1733,20 @@ def _hdu_with_header(hdu: Any, header: Any) -> Any:
 
 def _coerce_compressed_hdu_item(item: Any) -> Any:
     """Normalize compressed-write inputs to TensorHDU/TableHDU objects."""
+    from ..hdu import TableHDU, TableHDURef, TensorHDU
+
     if isinstance(item, (TensorHDU, TableHDU)):
         return item
     if isinstance(item, TableHDURef):
         return item.materialize(device="cpu")
-    if isinstance(item, Tensor):
+    if is_tensor(item):
         img, img_header = _unsigned_image_storage_for_fits_write(item)
         return TensorHDU(data=img, header=Header(img_header))
     if isinstance(item, dict):
         if "data" in item:
             _require_image_hdu_dict_keys(item)
             img = item["data"]
-            if not isinstance(img, Tensor):
+            if not is_tensor(img):
                 try:
                     import numpy as np
 

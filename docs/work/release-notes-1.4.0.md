@@ -400,6 +400,17 @@ without loading them, and compress images with fpack's controls.
   keyword placement, table column consistency, fill bytes, bytes after the
   last HDU), with the same verdict as fitsverify on the harness corpus and on
   every deliberately broken fixture.
+- **CLI commands start without PyTorch.** `compress`, `decompress`,
+  `cutout`, `diff`, `stats` and `convert` (table to FITS) move pixels as
+  NumPy arrays and no longer import `torch` (~1 s), like `info`, `header`,
+  `verify`, `copy` and `setkey` already did; their output files are
+  unchanged. On a 4k x 4k `int16` image `compress` takes 0.27 s instead of
+  1.22 s (fpack 0.16 s), `decompress` 0.22 s instead of 1.12 s (funpack
+  0.15 s), a 2000 x 2000 `cutout` 0.21 s instead of 1.14 s, `diff` of two
+  64 MB images 0.29 s instead of 1.34 s (fitsdiff 0.54 s) and a 100k-row
+  `convert --row-slice` 0.19 s instead of 1.39 s. In Python, `write()` of
+  an HDU list opened from a file, or of NumPy images, no longer imports
+  `torch` either.
 
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,

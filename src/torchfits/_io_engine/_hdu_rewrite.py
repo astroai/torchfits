@@ -5,15 +5,27 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import sys
 import tempfile
 from collections.abc import Iterator
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
-
-import torch
-from torch import Tensor
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .._errors import HDUNotFoundError
-from ..hdu import Header, TableHDU, TableHDURef, TensorHDU
+from .._native_arrays import (
+    LazyModule,
+    dtype_name,
+    is_floating,
+    is_tensor,
+    numel,
+    numpy_export,
+)
+from ..hdu import Header, TableHDURef, TensorHDU
+
+if TYPE_CHECKING:
+    import torch
+else:
+    # Torch-free at import: rewriting file-backed images moves numpy arrays.
+    torch = LazyModule("torch")
 from ._hdu_edit import (
     _CHECKSUM_KEYS,
     _file_hdus,
@@ -178,6 +190,30 @@ class _TableWriteProxy:
         self._cards = _replay_cards(header)
 
 
+def _is_table_hdu_instance(hdu: Any) -> bool:
+    """``isinstance(hdu, TableHDU)`` without importing its module (and with
+    it torch): nothing is a ``TableHDU`` before that module is loaded."""
+    module = sys.modules.get("torchfits._hdu.table_hdu")
+    table_hdu = getattr(module, "TableHDU", None)
+    return table_hdu is not None and isinstance(hdu, table_hdu)
+
+
+def _image_pixels(hdu: Any) -> Any:
+    """Pixels of an image HDU for a write payload.
+
+    In-memory data is used as given (a tensor, moved to the CPU). A
+    file-backed HDU that was never loaded is read as a numpy array: the
+    write only moves its bytes, so it does not need (or import) torch.
+    """
+    data = getattr(hdu, "_data", None)
+    if data is None and hasattr(hdu, "_read_native"):
+        with numpy_export():
+            return hdu._read_native()
+    if data is not None and hasattr(data, "dtype") and not is_tensor(data):
+        return data  # a numpy image (written as given; see _write_coerce)
+    return hdu.to_tensor("cpu")
+
+
 def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
     """Normalize a table HDU into a ``_TableWriteProxy`` for the C++ writer.
 
@@ -198,7 +234,7 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         # its raw data would drop those cards.
         return _TableWriteProxy(hdu._raw_data, hdu._replay, hdu._schema)
 
-    if isinstance(hdu, TableHDU) or (
+    if _is_table_hdu_instance(hdu) or (
         hasattr(hdu, "_raw_data") and hasattr(hdu, "header")
     ):
         raw_data = dict(getattr(hdu, "_raw_data", {}))
@@ -281,7 +317,7 @@ def _write_hdus_uncompressed(
 
         payload.append(
             _image_hdu_dict_for_fits_write(
-                hdu.to_tensor("cpu"), getattr(hdu, "header", None), native=True
+                _image_pixels(hdu), getattr(hdu, "header", None), native=True
             )
         )
 
@@ -314,10 +350,11 @@ def _reject_64bit_integer_tile_compression(data: Any, algorithm: str, idx: int) 
     "error compressing image" (status 413). Say what is wrong up front."""
     if algorithm.strip().upper() == "NONE":
         return
-    if isinstance(data, Tensor) and data.dtype in (torch.int64, torch.uint64):
+    name = dtype_name(data) if hasattr(data, "dtype") else ""
+    if name in ("int64", "uint64"):
         raise ValueError(
             "tile compression does not support 64-bit integer images "
-            f"(HDU {idx} is {str(data.dtype).removeprefix('torch.')}); "
+            f"(HDU {idx} is {name}); "
             "write uncompressed or convert to int32/float64"
         )
 
@@ -329,7 +366,7 @@ def _reject_small_default_hcompress_tile(data: Any, algorithm: str, idx: int) ->
     an explicit ``tile_shape`` is checked by ``resolve_tile_dims``."""
     if algorithm.strip().upper() not in {"H", "HCOMPRESS", "HCOMPRESS_1"}:
         return
-    if not isinstance(data, Tensor) or data.numel() == 0:
+    if not hasattr(data, "dtype") or numel(data) == 0:
         return  # an empty image is stored uncompressed
     shape = tuple(data.shape)
     if len(shape) < 2 or min(shape[-1], shape[-2]) < 4:
@@ -387,7 +424,7 @@ def _write_hdus_with_optional_compression(
             continue
 
         hdu_dict = _image_hdu_dict_for_fits_write(
-            hdu.to_tensor("cpu"), getattr(hdu, "header", None)
+            _image_pixels(hdu), getattr(hdu, "header", None)
         )
         _reject_64bit_integer_tile_compression(hdu_dict.get("data"), algorithm, idx)
         if options is None or options.tile_shape is None:
@@ -401,28 +438,33 @@ def _write_hdus_with_optional_compression(
         if replay_header is not None:
             hdu_dict["header"] = _sanitize_header_for_compressed_write(replay_header)
         if algorithm and algorithm.upper() in {"P", "PLIO", "PLIO_1"}:
-            d = hdu_dict.get("data")
-            if isinstance(d, Tensor) and d.is_floating_point():
+            d: Any = hdu_dict.get("data")
+            if hasattr(d, "dtype") and is_floating(d):
                 raise RuntimeError(
                     "PLIO_1 compression algorithm does not support floating-point image data"
                 )
             scale = replay_header if replay_header is not None else {}
             if (
-                isinstance(d, Tensor)
-                and d.dtype == torch.int16
+                hasattr(d, "dtype")
+                and dtype_name(d) == "int16"
                 and scale.get("BZERO") == 32768
                 and scale.get("BSCALE", 1) == 1
             ):
                 # PLIO only stores values in [0, 2**24): hand CFITSIO the
                 # physical uint16 pixels instead of the signed -32768 codes.
-                hdu_dict["data"] = (d ^ -32768).view(torch.uint16)
-            stored = hdu_dict.get("data")
+                if is_tensor(d):
+                    hdu_dict["data"] = (d ^ -32768).view(torch.uint16)
+                else:
+                    import numpy as np
+
+                    hdu_dict["data"] = (d ^ np.int16(-32768)).view(np.uint16)
+            stored: Any = hdu_dict.get("data")
             # int8 and uint8/uint16 pixels always land in range (CFITSIO
             # offsets signed bytes itself); int16/int32 storage may not.
             if (
-                isinstance(stored, Tensor)
-                and stored.dtype in (torch.int16, torch.int32)
-                and stored.numel()
+                hasattr(stored, "dtype")
+                and dtype_name(stored) in ("int16", "int32")
+                and numel(stored)
             ):
                 lo, hi = int(stored.min()), int(stored.max())
                 if lo < 0 or hi >= 2**24:
@@ -436,7 +478,7 @@ def _write_hdus_with_optional_compression(
                     )
         if options is not None:
             data = hdu_dict["data"]
-            any_float = any_float or data.is_floating_point()
+            any_float = any_float or is_floating(data)
             hdu_dict["_compression"] = options.image_options(
                 data, idx, converted=converted
             )
@@ -455,18 +497,24 @@ def _write_hdus_with_optional_compression(
 
 
 def _new_hdu_from_args(data: Any, header: Optional[Dict[str, Any]]) -> Any:
+    from ..hdu import TableHDU
+
     if isinstance(data, (TableHDU, TensorHDU)):
         # Never mutate the caller's HDU: build a header-replaced copy.
         return _hdu_with_header(data, Header(header)) if header is not None else data
     if isinstance(data, dict) and "data" not in data:
         return TableHDU(data, header=Header(header or {}))
-    if isinstance(data, Tensor):
+    if is_tensor(data):
         return TensorHDU(data=data, header=Header(header or {}))
     raise ValueError(f"Unsupported HDU data type: {type(data)}")
 
 
 def _is_table_hdu(hdu: Any) -> bool:
-    return isinstance(hdu, (TableHDU, TableHDURef)) or hasattr(hdu, "_raw_data")
+    return (
+        _is_table_hdu_instance(hdu)
+        or isinstance(hdu, TableHDURef)
+        or hasattr(hdu, "_raw_data")
+    )
 
 
 def _require_primary_capable(new_hdu: Any, compress: Union[bool, str]) -> None:
@@ -608,7 +656,9 @@ def replace_hdu(
         dither_seed=dither_seed,
         int_to_float=int_to_float,
     )
-    preserve_header = header is None and not isinstance(data, (TableHDU, TensorHDU))
+    preserve_header = header is None and not (
+        isinstance(data, TensorHDU) or _is_table_hdu_instance(data)
+    )
     new_hdu = _new_hdu_from_args(data, header)
     headers = _file_headers(path)
     target = _resolve_target(path, headers, hdu)

@@ -114,6 +114,7 @@ boundary instead of misreading data.
 | Arrow table destinations without Python torch | done (`table.read` never imports `torch`) |
 | Zero-copy Arrow assembly | done (the extension exports column storage through a read-only buffer view; `Array.from_buffers` wraps it, and clean columns never touch NumPy) |
 | `torchfits.open()` handle on the torch-free path | done (the handle is opened lazily by the first data access) |
+| Image rewrites without Python torch | done (`write` of an HDU list opened from a file, or of NumPy images, moves the decoded pixels as NumPy arrays; the CLI's `compress`, `decompress`, `cutout`, `diff`, `stats` and table `convert` never import `torch`, pinned by `tests/test_cli_startup.py`) |
 | `torchfits.table` without numpy | mostly done (clean numeric and fixed-width byte columns go buffer → Arrow directly; TNULL masks, unsigned widening, string decoding, and bit packing still stage through NumPy, and pyarrow imports it) |
 
 ---

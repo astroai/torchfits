@@ -436,23 +436,46 @@ def add_jobs_arg(parser: Any) -> None:
     )
 
 
+# ``-j`` for PyTorch, applied when torch is imported (see load_torch):
+# commands that only move pixels never import it.
+_TORCH_THREADS: int | None = None
+
+
 def configure_torch_jobs(jobs: int) -> int:
     """Resolve ``0`` → CPU count and apply it to PyTorch and the native pool.
 
     ``torch.set_num_threads`` covers tensor arithmetic; the native cap covers
     torchfits' own parallel loops (tile-compressed image decode and encode,
-    table decode), which PyTorch's setting does not reach.
+    table decode), which PyTorch's setting does not reach. PyTorch itself is
+    not imported here: the setting applies once ``load_torch()`` imports it
+    (or now, if it already is).
     """
+    global _TORCH_THREADS
     if jobs < 0:
         raise UsageError("--jobs must be >= 0 (0 = CPU count)")
     resolved = max(1, os.cpu_count() or 1) if jobs == 0 else jobs
-    import torch
-
     from torchfits import _core
 
-    torch.set_num_threads(resolved)
     _core.set_thread_limit(resolved)
+    _TORCH_THREADS = resolved
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        torch.set_num_threads(resolved)
     return resolved
+
+
+def load_torch() -> Any:
+    """Import PyTorch for a command that computes on tensors.
+
+    Applies the ``-j`` thread count ``configure_torch_jobs`` resolved. Only
+    commands that do tensor arithmetic (``arith``, ``transform``) call it;
+    the others move pixels as numpy arrays and start without torch (~1 s).
+    """
+    import torch
+
+    if _TORCH_THREADS is not None:
+        torch.set_num_threads(_TORCH_THREADS)
+    return torch
 
 
 def add_file_jobs_arg(parser: Any) -> None:
@@ -525,12 +548,11 @@ def run_file_jobs(
     if not items:
         return []
     workers = max(1, min(jobs, len(items)))
+    if torch_runtime:
+        # Imported here, once, for the tensor runtime the callee needs (with
+        # the -j thread count the caller configured).
+        torch_module = load_torch()
     if workers == 1:
-        if torch_runtime:
-            # Import for its side effect (the tensor runtime the callee needs);
-            # leave torch's thread count exactly as the caller configured it.
-            import torch  # noqa: F401
-
         results = []
         for done, item in enumerate(items, start=1):
             results.append(fn(item))
@@ -539,9 +561,7 @@ def run_file_jobs(
 
     def _worker(item: T) -> R:
         if torch_runtime:
-            import torch
-
-            torch.set_num_threads(1)
+            torch_module.set_num_threads(1)
         return fn(item)
 
     # torchfits' native pool (tile decode/encode) is not capped here: it is

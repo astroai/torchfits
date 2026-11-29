@@ -33,6 +33,11 @@ HAS_CURL: bool
 
 __core_build_id__: str
 
+def set_numpy_export(enabled: bool) -> bool:
+    """
+    Return results on this thread as numpy arrays (True) or torch tensors (False); returns the previous setting.
+    """
+
 class FITSFile:
     def __init__(self, filename: str, mode: int = 0) -> None: ...
 

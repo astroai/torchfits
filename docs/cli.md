@@ -67,20 +67,27 @@ Shared flags (availability varies by subcommand):
 
 The CLI provides two orthogonal parallelism knobs:
 
-1. **`-j` / `--jobs` (Intra-file parallelism):** Controls the number of PyTorch internal threads used for array computations (e.g. image arithmetic reductions, statistics calculations) and the number of threads torchfits uses to compress or decompress the tiles of one image (`compress`, `decompress`, and every command that reads a tile-compressed image). This is the setting that applies whenever a single file (or `-J 1`) is processed. The output of `compress` does not depend on it: tiles are encoded concurrently but stored in order, byte-identical to a one-thread run for a fixed `--dither-seed`.
+1. **`-j` / `--jobs` (Intra-file parallelism):** Controls the number of PyTorch internal threads used for tensor computations (`arith`, `transform`) and the number of threads torchfits uses to compress or decompress the tiles of one image (`compress`, `decompress`, and every command that reads a tile-compressed image). This is the setting that applies whenever a single file (or `-J 1`) is processed. The output of `compress` does not depend on it: tiles are encoded concurrently but stored in order, byte-identical to a one-thread run for a fixed `--dither-seed`.
 2. **`-J` / `--file-jobs` (Inter-file batch parallelism):** Spawns a thread pool to process multiple independent FITS files concurrently. When batching files with `-J`, each worker automatically sets PyTorch intra-op threads to 1 to prevent CPU oversubscription — under fan-out the `-j` value yields to that cap, because `-J` alone already occupies the cores. Tile compression is not capped per worker: all workers share torchfits' single native thread pool (at most `-j` threads), so it cannot oversubscribe.
 
 So `-j 8 one.fits out.fits` runs with 8 intra-op threads, while `-j 8 -J 4 a.fits b.fits c.fits d.fits --out-dir out/` runs 4 workers of 1 thread each.
 
 ### Performance: Shell CLI vs Python API
 
-Metadata commands (`info`, `header`, `probe`, `verify`, `table`, `copy`, and
-`setkey`) start without importing Python `torch`. Commands that read or write
-pixel/tensor payloads initialize the tensor runtime when they need it, so
-startup cost is intentionally paid only by the operation that uses tensors.
-For shell automation, scripting, and file management, this distinction keeps
-metadata checks lightweight; for tight computational loops (such as dataset
-iterators and deep learning training pipelines), use the in-process Python API
+Importing PyTorch takes about a second, more than the whole job of a typical
+`fpack`-style command. Every command whose work does not compute on tensors
+therefore starts without importing Python `torch`: `info`, `header`, `probe`,
+`verify`, `table`, `copy`, `setkey`, `diff`, `stats`, `cutout`, `compress`,
+`decompress` and `convert` (to FITS, Parquet, CSV/TSV and Arrow). Their pixels
+move as NumPy arrays over the same decoded buffers, and the tile codecs run
+natively, so the files they write are byte-identical to what a tensor round
+trip produces. Only `arith`, `transform` and `convert --to png` load PyTorch,
+and pay its import once per process. One exception: `compress`/`decompress`
+of a file whose *uncompressed* binary tables are rewritten (not `--table`/
+`--table-only`, not tile-compressed tables) still loads PyTorch to decode them.
+For shell automation, scripting, and file management, this keeps commands
+lightweight; for tight computational loops (such as dataset iterators and
+deep learning training pipelines), use the in-process Python API
 ([Python workflows](python-workflows.md)).
 
 ---

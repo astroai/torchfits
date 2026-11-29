@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Any, Callable, Optional, Tuple, Type, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple, Type, cast
 
-from torch import Tensor
+if TYPE_CHECKING:
+    from torch import Tensor
 
 from .device import to_device, validate_device
 from ._hdu_lookup import (
@@ -62,7 +63,7 @@ def read_subset(
     try:
         file_handle, cached = get_cached_handle(path)
         try:
-            return cast(Tensor, file_handle.read_subset(hdu, x1, y1, x2, y2))
+            return cast("Tensor", file_handle.read_subset(hdu, x1, y1, x2, y2))
         finally:
             if not cached:
                 try:
@@ -190,7 +191,7 @@ class _RemoteSubset:
             self.close()
             self._native = _open_cached_copy(self.url, self.local.path, self.index)
             self._generation = entry.generation
-        return cast(Tensor, self._native.read(x1, y1, x2, y2))
+        return cast("Tensor", self._native.read(x1, y1, x2, y2))
 
     def close(self) -> None:
         if self._native is not None:
@@ -252,7 +253,7 @@ class SubsetReader:
         if self._remote is not None:
             out = self._remote.read(int(x1), int(y1), int(x2), int(y2))
         else:
-            out = cast(Tensor, self._reader.read(int(x1), int(y1), int(x2), int(y2)))
+            out = cast("Tensor", self._reader.read(int(x1), int(y1), int(x2), int(y2)))
         if str(self._device) != "cpu":
             out = to_device(out, self._device)
         return out

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import torchfits
+import torchfits.io
 from torchfits._io_engine._tile_compression import (
     QUANTIZE_METHODS,
     compression_options,
@@ -350,7 +351,7 @@ def _compress_to(
             for index in range(len(hdul))
             if "CHECKSUM" in hdul[index].header or "DATASUM" in hdul[index].header
         }
-        torchfits.write(
+        torchfits.io.write(
             output_path, hdul, overwrite=True, compress=algorithm, **options
         )
     moved = _mark_moved_primary(output_path) if primary_image else False
@@ -494,7 +495,7 @@ def _decompress_to(input_path: str, output_path: str) -> None:
             )
             for hdu, comp in zip(hdus, compressed)
         ]
-        torchfits.write(
+        torchfits.io.write(
             output_path, torchfits.HDUList(hdus), overwrite=True, compress=False
         )
     for index, was_compressed in enumerate(compressed):
@@ -549,7 +550,7 @@ def _options_for_image(options: dict[str, Any], tensor: Any) -> dict[str, Any]:
     per-file check already made sure the quantize options reach a
     floating-point image.
     """
-    if tensor.is_floating_point() or options.get("int_to_float"):
+    if tensor.dtype.kind == "f" or options.get("int_to_float"):
         return options
     return {k: v for k, v in options.items() if k not in _QUANTIZE_OPTIONS}
 
@@ -571,7 +572,7 @@ def _rewrite_one_input_split_hdu(
     batch_inputs: tuple[str, ...] = (),
 ) -> int:
     """Compress/decompress image HDUs from one input; return count written."""
-    import torch
+    from torchfits._native_arrays import numpy_export
 
     try:
         with torchfits.open(input_path) as hdul:
@@ -590,11 +591,9 @@ def _rewrite_one_input_split_hdu(
     written = 0
     for index in image_indices:
         try:
-            tensor = torchfits.read_tensor(input_path, hdu=index)
-            if not isinstance(tensor, torch.Tensor):
-                raise IoError(
-                    f"{input_path}:{index} read_tensor did not return a tensor"
-                )
+            # The pixels only move between files: numpy, no torch import.
+            with numpy_export():
+                tensor = torchfits.io.read_tensor(input_path, hdu=index)
             header = torchfits.read_header(input_path, index)
             output_path = _hdu_output_path(out_dir, input_path, index, width=width)
             # A generated split name may coincide with another input of the
@@ -602,7 +601,7 @@ def _rewrite_one_input_split_hdu(
             # silently clobbering an unrelated input.
             for other in batch_inputs:
                 reject_same_path(other, output_path)
-            torchfits.write(
+            torchfits.io.write(
                 output_path,
                 tensor,
                 header=header,
@@ -646,7 +645,6 @@ def _rewrite_split_hdu(
             batch_inputs=tuple(inputs),
         ),
         file_jobs,
-        torch_runtime=True,
     )
     if sum(counts) == 0:
         raise IoError("no image HDUs to process")
@@ -752,55 +750,16 @@ def _run_rewrite(
             [pair[0] for pair in pairs], compress, None, options
         )
     file_jobs = resolve_file_jobs(int(args.file_jobs), len(pairs))
-    tensors = _needs_tensors([pair[0] for pair in pairs], compress, tables)
-    if tensors:
-        configure_torch_jobs(int(args.jobs))
-    else:
-        _configure_native_jobs(int(args.jobs))
+    # Pixels move as numpy arrays and tile codecs run natively: no PyTorch.
+    configure_torch_jobs(int(args.jobs))
     run_file_jobs(
         pairs,
         lambda pair: _rewrite_file(
             pair[0], pair[1], compress=compress, options=options, tables=tables
         ),
         file_jobs,
-        torch_runtime=tensors,
     )
     return EXIT_OK
-
-
-def _needs_tensors(
-    inputs: list[str], compress: bool | str, tables: dict[str, Any] | None
-) -> bool:
-    """Whether the rewrite touches images (PyTorch) or only tables.
-
-    Table compression and expansion run natively without PyTorch, so
-    ``compress --table-only`` and ``decompress`` of files whose only
-    compressed HDUs are tables skip its ~1 s import.
-    """
-    if isinstance(compress, str):
-        return not (tables and tables.get("mode") == "table-only")
-    from torchfits import _core_api as core
-
-    for path in inputs:
-        try:
-            listing = core.read_hdu_listing(path, int(core.read_num_hdus(path)))
-        except Exception:  # noqa: BLE001 - the rewrite reports the error
-            return True
-        cards = [ztable._cards(text) for _kind, text in listing]
-        if not any(ztable.is_ztable_cards(c) for c in cards):
-            return True  # the image/generic path
-        if any(ztable._logical_value(c, "ZIMAGE") for c in cards):
-            return True
-    return False
-
-
-def _configure_native_jobs(jobs: int) -> None:
-    """``-j`` for the native pool only (no PyTorch import)."""
-    if jobs < 0:
-        raise UsageError("--jobs must be >= 0 (0 = CPU count)")
-    from torchfits import _core
-
-    _core.set_thread_limit(max(1, os.cpu_count() or 1) if jobs == 0 else jobs)
 
 
 def run_compress(args: argparse.Namespace) -> int:
