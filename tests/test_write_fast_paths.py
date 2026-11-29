@@ -283,3 +283,39 @@ def test_table_cards_and_checksums_in_one_handle(tmp_path, monkeypatch, schema):
     assert hdr["OBJECT"] == "M31" and "built" in str(hdr.get("HISTORY"))
     for hdu in (0, 1):
         assert torchfits.verify_checksums(str(path), hdu=hdu)["ok"]
+
+
+def test_stream_batches_and_appends_round_trip(tmp_path):
+    """Later stream batches and appends go row-packed when every column is
+    written in its stored type; scaled and partial writes keep per-column."""
+    first, second = _mixed_table(40_000), _mixed_table(30_000)
+    for batch in (first, second):
+        batch.pop("vla")
+        batch.pop("c8")  # read_torch below; complex is covered elsewhere
+    path = tmp_path / "s.fits"
+    with torchfits.table.writer(str(path)) as writer:
+        writer.write(first)
+        writer.write(second)
+    torchfits.table.append_rows(str(path), first)
+    back = torchfits.table.read_torch(str(path))
+    for name in first:
+        want = np.concatenate([first[name], second[name], first[name]])
+        got = back[name]
+        if name in {"name", "uname"}:
+            assert _strings(got) == [str(v) for v in want.astype(str)], name
+        else:
+            assert np.array_equal(got.numpy(), want), name
+
+    scaled = tmp_path / "scaled.fits"
+    torchfits.table.write(
+        str(scaled),
+        {"x": np.arange(4.0), "k": np.arange(4, dtype=np.int16)},
+        schema={"x": {"format": "J", "bscale": 0.5, "bzero": 3.0}},
+    )
+    torchfits.table.append_rows(
+        str(scaled), {"x": np.array([5.5, 7.0]), "k": np.array([9, 8], np.int16)}
+    )
+    back = torchfits.table.read_torch(str(scaled))
+    # table.write stores the payload as given; append_rows takes physical values.
+    assert back["x"].tolist() == [3.0, 3.5, 4.0, 4.5, 5.5, 7.0]
+    assert back["k"].tolist() == [0, 1, 2, 3, 9, 8]

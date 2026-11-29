@@ -21,6 +21,7 @@
 #include "security.h"
 #include "fits_rw.h"
 #include "table_ops.h"
+#include "table_pack.h"
 
 namespace nb = nanobind;
 
@@ -791,6 +792,74 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
     return plan;
 }
 
+// The plan as one row-packed write, when it is one: every column of a
+// binary table, each a single write of the same rows in its stored type
+// (no TSCAL/TZERO conversion unless `stored`), strings 'wA'. Returns false,
+// having written nothing, for any other plan.
+bool commit_planned_rows_packed(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
+                                bool stored, int* status) {
+    if (fptr == nullptr || fptr->Fptr == nullptr || plan.empty()) return false;
+    FITSfile* f = fptr->Fptr;
+    if (fptr->HDUposition != f->curhdu || f->hdutype != BINARY_TBL ||
+        f->tableptr == nullptr || static_cast<size_t>(f->tfield) != plan.size()) {
+        return false;
+    }
+    std::vector<char> seen(plan.size(), 0);
+    std::vector<torchfits::table_pack::PackedColumn> pack;
+    pack.reserve(plan.size());
+    long first_row = -1;
+    LONGLONG nrows = -1;
+    for (const PlannedColumn& col : plan) {
+        if (col.is_null || col.writes.size() != 1) return false;
+        const PlannedWrite& w = col.writes[0];
+        if (w.colnum < 1 || w.colnum > f->tfield || seen[w.colnum - 1]) return false;
+        seen[w.colnum - 1] = 1;
+        const tcolumn& tc = f->tableptr[w.colnum - 1];
+        if (tc.trepeat <= 0) return false;
+        LONGLONG rows = 0;
+        torchfits::table_pack::PackedColumn pc;
+        pc.offset = tc.tbcol;
+        pc.repeat = tc.trepeat;
+        if (col.is_string) {
+            if (tc.tdatatype != TSTRING || tc.twidth != tc.trepeat) return false;
+            rows = static_cast<LONGLONG>(col.strings.size());
+            if (w.nelements != rows) return false;
+            pc.strings = &col.strings;
+        } else {
+            int esize = 0, unit = 0;
+            switch (w.typecode) {
+                case TLOGICAL: if (tc.tdatatype == TLOGICAL) { esize = unit = 1; pc.logical = true; } break;
+                case TBYTE: if (tc.tdatatype == TBYTE) esize = unit = 1; break;
+                case TSHORT: if (tc.tdatatype == TSHORT) esize = unit = 2; break;
+                case TINT: if (tc.tdatatype == TLONG && sizeof(int) == 4) esize = unit = 4; break;
+                case TLONGLONG: if (tc.tdatatype == TLONGLONG) esize = unit = 8; break;
+                case TFLOAT: if (tc.tdatatype == TFLOAT) esize = unit = 4; break;
+                case TDOUBLE: if (tc.tdatatype == TDOUBLE) esize = unit = 8; break;
+                case TCOMPLEX: if (tc.tdatatype == TCOMPLEX) { esize = 8; unit = 4; } break;
+                case TDBLCOMPLEX: if (tc.tdatatype == TDBLCOMPLEX) { esize = 16; unit = 8; } break;
+                default: break;
+            }
+            if (esize == 0 || w.data == nullptr) return false;
+            if (!stored && !pc.logical && (tc.tscale != 1.0 || tc.tzero != 0.0)) return false;
+            if (w.nelements % tc.trepeat != 0) return false;
+            rows = w.nelements / tc.trepeat;
+            pc.src = static_cast<const uint8_t*>(w.data);
+            pc.elem_size = esize;
+            pc.swap_unit = unit;
+        }
+        if (nrows < 0) {
+            nrows = rows;
+            first_row = w.first_row;
+        } else if (rows != nrows || w.first_row != first_row) {
+            return false;
+        }
+        pack.push_back(pc);
+    }
+    if (nrows <= 0 || first_row < 1) return false;
+    torchfits::table_pack::write_packed_rows(fptr, pack, first_row, nrows, f->rowlength, status);
+    return true;
+}
+
 void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
                          const std::string& op, bool stored) {
     // Commit. Every column is resolved and converted by now, so nothing below
@@ -803,7 +872,9 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
     // write_table_hdu's payload follows, since it writes before the scaling
     // cards exist).
     int commit_status = 0;
+    const bool packed = commit_planned_rows_packed(fptr, plan, stored, &commit_status);
     for (const PlannedColumn& col : plan) {
+        if (packed) break;
         if (commit_status != 0) {
             // Stop at the first failure: CFITSIO returns at once on a
             // poisoned status, so later columns would only be skipped
