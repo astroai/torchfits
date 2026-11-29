@@ -641,16 +641,55 @@ def _run_rewrite(
             [pair[0] for pair in pairs], compress, None, options
         )
     file_jobs = resolve_file_jobs(int(args.file_jobs), len(pairs))
-    configure_torch_jobs(int(args.jobs))
+    tensors = _needs_tensors([pair[0] for pair in pairs], compress, tables)
+    if tensors:
+        configure_torch_jobs(int(args.jobs))
+    else:
+        _configure_native_jobs(int(args.jobs))
     run_file_jobs(
         pairs,
         lambda pair: _rewrite_file(
             pair[0], pair[1], compress=compress, options=options, tables=tables
         ),
         file_jobs,
-        torch_runtime=True,
+        torch_runtime=tensors,
     )
     return EXIT_OK
+
+
+def _needs_tensors(
+    inputs: list[str], compress: bool | str, tables: dict[str, Any] | None
+) -> bool:
+    """Whether the rewrite touches images (PyTorch) or only tables.
+
+    Table compression and expansion run natively without PyTorch, so
+    ``compress --table-only`` and ``decompress`` of files whose only
+    compressed HDUs are tables skip its ~1 s import.
+    """
+    if isinstance(compress, str):
+        return not (tables and tables.get("mode") == "table-only")
+    from torchfits import _core_api as core
+
+    for path in inputs:
+        try:
+            listing = core.read_hdu_listing(path, int(core.read_num_hdus(path)))
+        except Exception:  # noqa: BLE001 - the rewrite reports the error
+            return True
+        cards = [ztable._cards(text) for _kind, text in listing]
+        if not any(ztable.is_ztable_cards(c) for c in cards):
+            return True  # the image/generic path
+        if any(ztable._logical_value(c, "ZIMAGE") for c in cards):
+            return True
+    return False
+
+
+def _configure_native_jobs(jobs: int) -> None:
+    """``-j`` for the native pool only (no PyTorch import)."""
+    if jobs < 0:
+        raise UsageError("--jobs must be >= 0 (0 = CPU count)")
+    from torchfits import _core
+
+    _core.set_thread_limit(max(1, os.cpu_count() or 1) if jobs == 0 else jobs)
 
 
 def run_compress(args: argparse.Namespace) -> int:

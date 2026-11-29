@@ -38,7 +38,6 @@
 #include <zlib.h>
 
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,6 +46,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -480,23 +480,58 @@ struct Block {
 
 // --- output ---------------------------------------------------------------
 
-struct MappedFile {
-    int fd = -1;
-    uint8_t* base = nullptr;
-    size_t size = 0;
-    ~MappedFile() {
-        if (base) munmap(base, size);
-        if (fd >= 0) ::close(fd);
-    }
-};
 
 // --- decoding a (tile, column) block --------------------------------------
 
+void pwrite_all(int fd, const uint8_t* p, size_t n, int64_t pos) {
+    while (n > 0) {
+        const ssize_t w = ::pwrite(fd, p, n, static_cast<off_t>(pos));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("cannot write the decoded table: ") + std::strerror(errno));
+        }
+        p += w;
+        n -= static_cast<size_t>(w);
+        pos += w;
+    }
+}
+
 struct DecodeTarget {
-    uint8_t* data = nullptr;       // first byte of the uncompressed data unit
-    uint8_t* heap = nullptr;       // first byte of the uncompressed heap
+    uint8_t* rows = nullptr;   // the tile's rows (a buffer of trows * naxis1 bytes)
+    int fd = -1;               // output file: heap arrays are written there
+    int64_t heap_pos = 0;      // file offset of the uncompressed heap
     int64_t heap_size = 0;
     int64_t naxis1 = 0;
+};
+
+// Contiguous heap arrays batched into one pwrite.
+class HeapRun {
+  public:
+    explicit HeapRun(const DecodeTarget& t) : t_(t) {}
+    uint8_t* reserve(int64_t off, int64_t n) {
+        if (!buf_.empty() && off != start_ + static_cast<int64_t>(buf_.size())) flush();
+        if (buf_.empty()) start_ = off;
+        const size_t at = buf_.size();
+        buf_.resize(at + static_cast<size_t>(n));
+        uint8_t* p = buf_.data() + at;
+        if (buf_.size() >= (size_t(8) << 20)) pending_flush_ = true;
+        return p;
+    }
+    void done() {
+        if (pending_flush_) flush();
+    }
+    void flush() {
+        pending_flush_ = false;
+        if (buf_.empty()) return;
+        pwrite_all(t_.fd, buf_.data(), buf_.size(), t_.heap_pos + start_);
+        buf_.clear();
+    }
+
+  private:
+    const DecodeTarget& t_;
+    std::vector<uint8_t> buf_;
+    int64_t start_ = 0;
+    bool pending_flush_ = false;
 };
 
 void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_t* src, const Block& blk,
@@ -513,7 +548,7 @@ void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_
     } else {
         gunzip_exact(src, static_cast<size_t>(blk.len), cm.data(), static_cast<size_t>(full), what.c_str());
     }
-    uint8_t* rows = out.data + first_row * out.naxis1 + col.row_offset;
+    uint8_t* rows = out.rows + col.row_offset;
     const int sw = (!col.vla && col.codec == kGzip2) ? shuffle_width(col.elem) : 0;
     if (sw > 0) {
         const int64_t n = col.repeat * trows;  // elements in the tile
@@ -534,6 +569,7 @@ void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_
     // the compressed arrays in the compressed heap.
     const int dw = static_cast<int>(col.width) / 2;  // 4 (P) or 8 (Q)
     const uint8_t* pairs = cm.data() + fixed;
+    HeapRun run(out);
     for (int64_t r = 0; r < trows; ++r) {
         const int64_t clen = load_be_signed(pairs + 16 * r, 8);
         const int64_t coff = load_be_signed(pairs + 16 * r + 8, 8);
@@ -547,23 +583,23 @@ void decode_block(const Layout& L, const Column& col, int64_t tile, const uint8_
         const int64_t vbytes = col.elem == 'X' ? (vlen + 7) / 8 : checked_mul(vlen, col.vla_elem_bytes, "array size");
         if (voff > out.heap_size || vbytes > out.heap_size - voff) corrupt("array of " + rw + " lies outside the heap");
         const uint8_t* csrc = cheap + coff;
-        uint8_t* vdst = out.heap + voff;
+        uint8_t* vdst = run.reserve(voff, vbytes);
         if (clen == vbytes) {
             std::memcpy(vdst, csrc, static_cast<size_t>(vbytes));  // stored uncompressed
-            continue;
-        }
-        if (col.codec == kRice1) {
+        } else if (col.codec == kRice1) {
             rice_decode(csrc, static_cast<size_t>(clen), vdst, vlen, static_cast<int>(col.vla_elem_bytes), rw.c_str());
-            continue;
+        } else {
+            gunzip_exact(csrc, static_cast<size_t>(clen), vdst, static_cast<size_t>(vbytes), rw.c_str());
+            const int64_t eb = col.vla_elem_bytes;
+            if (col.codec == kGzip2 && (eb == 2 || eb == 4 || eb == 8)) {
+                std::vector<uint8_t> tmp(vdst, vdst + vbytes);
+                for (int64_t e = 0; e < vlen; ++e)
+                    for (int64_t b = 0; b < eb; ++b) vdst[e * eb + b] = tmp[static_cast<size_t>(b * vlen + e)];
+            }
         }
-        gunzip_exact(csrc, static_cast<size_t>(clen), vdst, static_cast<size_t>(vbytes), rw.c_str());
-        const int64_t eb = col.vla_elem_bytes;
-        if (col.codec == kGzip2 && (eb == 2 || eb == 4 || eb == 8)) {
-            std::vector<uint8_t> tmp(vdst, vdst + vbytes);
-            for (int64_t e = 0; e < vlen; ++e)
-                for (int64_t b = 0; b < eb; ++b) vdst[e * eb + b] = tmp[static_cast<size_t>(b * vlen + e)];
-        }
+        run.done();
     }
+    run.flush();
 }
 
 void decode_impl(const std::string& src_path, int hdu, const std::string& out_path, int64_t out_data_offset,
@@ -597,22 +633,21 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
         }
     }
 
-    // Output: the caller laid the file out (header written, size set).
-    MappedFile out;
-    out.fd = ::open(out_path.c_str(), O_RDWR | O_CLOEXEC);
-    if (out.fd < 0) throw std::runtime_error("cannot open " + out_path + ": " + std::strerror(errno));
+    // Output: the caller laid the file out (header written, size set);
+    // decoded tiles are written into it (holes elsewhere).
+    const int fd = ::open(out_path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) throw std::runtime_error("cannot open " + out_path + ": " + std::strerror(errno));
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { ::close(fd); }
+    } fd_guard{fd};
     struct stat st;
-    if (fstat(out.fd, &st) != 0) throw std::runtime_error("cannot stat " + out_path);
-    out.size = static_cast<size_t>(st.st_size);
+    if (fstat(fd, &st) != 0) throw std::runtime_error("cannot stat " + out_path);
     const int64_t data_bytes = checked_mul(L.naxis1, L.naxis2, "table size");
     if (out_data_offset < 0 || out_heap_offset < out_data_offset + data_bytes || out_heap_size < 0 ||
-        out_heap_offset + out_heap_size > static_cast<int64_t>(out.size))
+        out_heap_offset + out_heap_size > static_cast<int64_t>(st.st_size))
         throw std::invalid_argument("output layout does not fit the decoded table");
-    if (tiles.empty() || cols.empty() || out.size == 0) return;
-    void* m = mmap(nullptr, out.size, PROT_READ | PROT_WRITE, MAP_SHARED, out.fd, 0);
-    if (m == MAP_FAILED) throw std::runtime_error("cannot map " + out_path + ": " + std::strerror(errno));
-    out.base = static_cast<uint8_t*>(m);
-    DecodeTarget target{out.base + out_data_offset, out.base + out_heap_offset, out_heap_size, L.naxis1};
+    if (tiles.empty() || cols.empty() || L.naxis1 == 0) return;
 
     // The compressed rows of the wanted tiles (one row per tile).
     const int64_t ctable_bytes = checked_mul(L.c_naxis1, L.ntiles, "compressed table size");
@@ -684,12 +719,52 @@ void decode_impl(const std::string& src_path, int hdu, const std::string& out_pa
     }
     h.release();
 
-    core::parallel_for(0, static_cast<int64_t>(jobs.size()), 1, [&](int64_t b, int64_t e) {
-        for (int64_t i = b; i < e; ++i) {
-            const Job& j = jobs[static_cast<size_t>(i)];
-            decode_block(L, L.cols[j.col], j.tile, buf.data() + j.src, j.blk, buf.data(), target);
+    // Tiles in batches of row buffers (about 256 MB at most); the (tile,
+    // column) blocks of a batch decode in parallel into them, then each
+    // tile is written with one pwrite.
+    const int64_t tile_bytes = std::max<int64_t>(1, checked_mul(L.tile_rows, L.naxis1, "tile size"));
+    const size_t per_batch = static_cast<size_t>(std::max<int64_t>(1, (int64_t(256) << 20) / tile_bytes));
+    size_t first = 0;
+    while (first < jobs.size()) {
+        // jobs are grouped by tile (tile-major order)
+        std::vector<int64_t> batch_tiles;
+        size_t last = first;
+        while (last < jobs.size()) {
+            if (batch_tiles.empty() || batch_tiles.back() != jobs[last].tile) {
+                if (batch_tiles.size() == per_batch) break;
+                batch_tiles.push_back(jobs[last].tile);
+            }
+            ++last;
         }
-    });
+        // calloc: large blocks come zeroed from the kernel (no memset), and
+        // the bytes of columns not decoded stay zero.
+        struct Rows {
+            uint8_t* p = nullptr;
+            size_t n = 0;
+            ~Rows() { std::free(p); }
+        };
+        std::vector<Rows> rows(batch_tiles.size());
+        for (size_t k = 0; k < batch_tiles.size(); ++k) {
+            const int64_t fr = batch_tiles[k] * L.tile_rows;
+            rows[k].n = static_cast<size_t>(std::min(L.tile_rows, L.naxis2 - fr) * L.naxis1);
+            rows[k].p = static_cast<uint8_t*>(std::calloc(std::max<size_t>(1, rows[k].n), 1));
+            if (rows[k].p == nullptr) throw std::bad_alloc();
+        }
+        core::parallel_for(static_cast<int64_t>(first), static_cast<int64_t>(last), 1, [&](int64_t b, int64_t e) {
+            for (int64_t i = b; i < e; ++i) {
+                const Job& j = jobs[static_cast<size_t>(i)];
+                const size_t k = static_cast<size_t>(
+                    std::find(batch_tiles.begin(), batch_tiles.end(), j.tile) - batch_tiles.begin());
+                DecodeTarget target{rows[k].p, fd, out_heap_offset, out_heap_size, L.naxis1};
+                decode_block(L, L.cols[j.col], j.tile, buf.data() + j.src, j.blk, buf.data(), target);
+            }
+        });
+        for (size_t k = 0; k < batch_tiles.size(); ++k) {
+            const int64_t fr = batch_tiles[k] * L.tile_rows;
+            pwrite_all(fd, rows[k].p, rows[k].n, out_data_offset + fr * L.naxis1);
+        }
+        first = last;
+    }
 }
 
 // --- encoding --------------------------------------------------------------
