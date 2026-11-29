@@ -325,7 +325,8 @@ without loading them, and compress images with fpack's controls.
   `torchfits convert --row-slice START:STOP` (fitscopy `[#row ...]`, STILTS
   `head`/`rowrange`), several input tables appended into one output
   (`ftmerge`, STILTS `tcat`), `torchfits copy -e` to extract HDUs into a
-  new file (`imcopy 'mef.fits[3]'`), and `torchfits diff --ignore-keyword`,
+  new file (`imcopy 'mef.fits[3]'`), `torchfits setkey --checksum`
+  (`fitscheck --write`), and `torchfits diff --ignore-keyword`,
   `--ignore-comment`, `--rtol` / `--atol` (fitsdiff `-k`, `-c`, `-r`, `-a`).
 
 Runnable examples for each feature:

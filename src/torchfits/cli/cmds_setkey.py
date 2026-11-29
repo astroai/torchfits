@@ -76,6 +76,14 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
         default=None,
         help="delete keyword(s); repeatable",
     )
+    parser.add_argument(
+        "--checksum",
+        action="store_true",
+        help=(
+            "write (or update) CHECKSUM/DATASUM on the selected HDUs, after "
+            "any other edit (fitscheck --write; use -e all for every HDU)"
+        ),
+    )
     add_hdu_arg(
         parser,
         default="0",
@@ -241,8 +249,13 @@ def _plan_edits(
     set_value: Any,
     rename_pair: tuple[str, str] | None,
     del_keys: list[str],
+    stamp: bool = False,
 ) -> _Plan:
-    """Validate the edit against ``path``'s headers; read-only."""
+    """Validate the edit against ``path``'s headers; read-only.
+
+    ``stamp`` (``--checksum``) adds a checksum op to every selected HDU, so
+    its CHECKSUM/DATASUM are written whether or not it had them.
+    """
     with torchfits.open(path) as hdul:
         n_hdus = len(hdul)
     hdus = _parse_hdus(hdu_spec, n_hdus, path)
@@ -262,7 +275,11 @@ def _plan_edits(
         if set_key is not None:
             touched.add(set_key)
         refresh.append(
-            any(k in header for k in _CHECKSUM_KEYS) and not touched & _CHECKSUM_KEYS
+            stamp
+            or (
+                any(k in header for k in _CHECKSUM_KEYS)
+                and not touched & _CHECKSUM_KEYS
+            )
         )
         if is_compressed_image_header(header):
             edited_keys = [*del_keys, *(rename_pair or ())]
@@ -295,6 +312,8 @@ def _plan_edits(
         if set_key is not None:
             ops.append(("set", set_key, set_value, ""))
             header[set_key] = set_value
+        if stamp:
+            ops.append(("checksum",))
         plans.append(ops)
     return list(zip(hdus, plans, refresh))
 
@@ -325,6 +344,8 @@ def _apply_plan(path: str, plan: _Plan) -> None:
     # append a second copy of the file's HISTORY/COMMENT cards.
     for hdu, ops, refresh_sums in plan:
         for op in ops:
+            if op[0] == "checksum":
+                continue  # stamped below, after the card edits
             if op[0] == "delete":
                 torchfits.io._delete_header_key_if_supported(path, hdu, op[1])
             else:
@@ -346,7 +367,7 @@ def _same_file(src: str, dest: str) -> bool:
 
 
 def _edit_one(job: tuple[str, str, str, tuple[Any, ...]]) -> None:
-    src, dest, hdu_spec, (set_key, set_value, rename_pair, del_keys) = job
+    src, dest, hdu_spec, (set_key, set_value, rename_pair, del_keys, stamp) = job
     try:
         # Validate against the source first: a rejected edit must not leave
         # an unedited copy behind at the destination.
@@ -357,6 +378,7 @@ def _edit_one(job: tuple[str, str, str, tuple[Any, ...]]) -> None:
             set_value=set_value,
             rename_pair=rename_pair,
             del_keys=del_keys,
+            stamp=stamp,
         )
         if os.path.realpath(src) == os.path.realpath(dest) or _same_file(src, dest):
             # dest resolves to src (e.g. --out-dir reaching the input's
@@ -380,18 +402,28 @@ def _edit_one(job: tuple[str, str, str, tuple[Any, ...]]) -> None:
 
 def run(args: argparse.Namespace) -> int:
     delete_keys = list(args.delete or [])
-    if not args.key and not args.rename and not delete_keys:
-        raise UsageError("provide --key/--value, --rename OLD=NEW, and/or --delete KEY")
+    if not args.key and not args.rename and not delete_keys and not args.checksum:
+        raise UsageError(
+            "provide --key/--value, --rename OLD=NEW, --delete KEY, and/or --checksum"
+        )
     if args.key and args.value is None:
         raise UsageError("--value is required with --key")
     if args.value is not None and not args.key:
         raise UsageError("--value requires --key")
-    edits = _prepare_edits(
+    prepared = _prepare_edits(
         key=args.key,
         value=args.value,
         rename=args.rename,
         delete_keys=delete_keys,
     )
+    if args.checksum:
+        set_key, _value, rename_pair, del_keys = prepared
+        named = {*del_keys, *(rename_pair or ()), *([set_key] if set_key else [])}
+        if named & _CHECKSUM_KEYS:
+            raise UsageError(
+                "--checksum computes CHECKSUM/DATASUM; do not also edit them"
+            )
+    edits: tuple[Any, ...] = (*prepared, bool(args.checksum))
 
     paths = expand_at_list_paths(resolve_paths(args.inputs, use_stdin=args.stdin))
     if args.out and len(paths) != 1:

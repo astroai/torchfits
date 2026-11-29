@@ -148,3 +148,51 @@ def test_setkey_key_requires_value_even_with_rename(tmp_path):
     result = _run_cli("setkey", str(img), "-k", "NEWKEY", "--rename", "AKEY=RENAMED")
     assert result.returncode == 2, result.stderr
     assert img.read_bytes() == before
+
+
+def _sums(path: str, hdu: int) -> tuple[str, bool]:
+    result = torchfits.verify_checksums(path, hdu=hdu)
+    return result["status"], "CHECKSUM" in torchfits.read_header(path, hdu)
+
+
+def test_setkey_checksum_stamps_selected_hdus(tmp_path):
+    """``--checksum`` is fitscheck --write: add or update CHECKSUM/DATASUM."""
+    from torchfits.cli.main import main
+
+    img = tmp_path / "img.fits"
+    torchfits.write(str(img), torch.arange(6.0).reshape(2, 3), overwrite=True)
+    torchfits.insert_hdu(str(img), torch.ones(3, 3), index=1)
+    assert _sums(str(img), 0) == ("no_checksums", False)
+    assert main(["setkey", str(img), "--checksum"]) == 0
+    assert _sums(str(img), 0) == ("ok", True)
+    assert _sums(str(img), 1) == ("no_checksums", False)
+    assert main(["setkey", str(img), "--checksum", "-e", "all"]) == 0
+    assert _sums(str(img), 1) == ("ok", True)
+    # With another edit: the edit lands first, then the sums are stamped.
+    out = tmp_path / "out.fits"
+    code = main(
+        [
+            "setkey",
+            str(img),
+            "-k",
+            "OBJECT",
+            "--value",
+            "M31",
+            "--checksum",
+            "-o",
+            str(out),
+        ]
+    )
+    assert code == 0
+    assert torchfits.read_header(str(out), 0)["OBJECT"] == "M31"
+    assert _sums(str(out), 0) == ("ok", True)
+
+
+def test_setkey_checksum_refuses_editing_the_sums(tmp_path):
+    img = tmp_path / "img.fits"
+    torchfits.write(str(img), torch.zeros(2, 2), overwrite=True)
+    before = img.read_bytes()
+    result = _run_cli("setkey", str(img), "--checksum", "--delete", "CHECKSUM")
+    assert result.returncode == 2, result.stderr
+    assert "--checksum" in result.stderr
+    assert img.read_bytes() == before

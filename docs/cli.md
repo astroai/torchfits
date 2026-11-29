@@ -639,6 +639,12 @@ after the edit, so `torchfits verify` keeps passing; HDUs without them do not
 gain them. An edit that names `CHECKSUM` or `DATASUM` itself is applied as
 written.
 
+`--checksum` writes (or updates) `CHECKSUM` and `DATASUM` on every selected
+HDU, whether or not it had them, after any other edit in the same command;
+it may be the only edit. Combined with an edit of `CHECKSUM` or `DATASUM`
+itself it is a usage error (exit `2`). The default `-e 0` stamps the primary
+HDU only; pass `-e all` for every HDU, as `fitscheck --write` does.
+
 With `-o` / `--out-dir` the edit is validated against the input before the
 copy is made, so a rejected edit (missing keyword, structural keyword, …)
 leaves no output file behind.
@@ -676,6 +682,9 @@ torchfits setkey science.fits --rename OBJECT=TARGET
 
 # Delete a keyword card
 torchfits setkey science.fits --delete TEMPKEY
+
+# Add or update CHECKSUM/DATASUM on every HDU (fitscheck --write)
+torchfits setkey science.fits --checksum -e all
 
 # Batch update files from a text file list (@list syntax)
 torchfits setkey @file_list.txt -k PROCESSED --value "TRUE" --out-dir /tmp/updated -J 0
