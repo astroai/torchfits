@@ -235,6 +235,8 @@ def hdu_spans(raw: bytes) -> list[tuple[int, int, int]]:
             break
         try:
             naxis = int(keys.get("NAXIS", 0))
+            if not 0 <= naxis <= 999:  # a hostile NAXIS: stop parsing here
+                break
             nbytes = 0
             if naxis:
                 nbytes = 1
@@ -537,7 +539,8 @@ def mutants(
 # A hostile file must be refused with one of these (the documented error
 # classes in torchfits._errors derive from them). Anything else -- a
 # TypeError, AttributeError, ZeroDivisionError or SystemError escaping from a
-# parser -- is a bug, as is a crash or a hang.
+# parser, or a MemoryError: a few-kB file must not make a reader allocate
+# gigabytes -- is a bug, as is a crash or a hang.
 ALLOWED = (
     ValueError,
     OSError,
@@ -545,8 +548,24 @@ ALLOWED = (
     LookupError,
     OverflowError,
     EOFError,
-    MemoryError,
 )
+
+# The child's address-space cap (Linux): a runaway allocation then fails as
+# a MemoryError against its input instead of drawing the OOM killer onto the
+# host. A child imports torch in about 1.1 GB of address space.
+MAX_GB = _env_float("TORCHFITS_FUZZ_MAX_GB", 4.0) or 4.0
+
+
+def _cap_address_space() -> None:
+    preload = os.environ.get("LD_PRELOAD", "") + os.environ.get(
+        "DYLD_INSERT_LIBRARIES", ""
+    )
+    if not sys.platform.startswith("linux") or "asan" in preload:
+        return  # ASan reserves terabytes of shadow address space
+    import resource
+
+    limit = int(MAX_GB * (1 << 30))
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
 
 def _ops(path: str):
@@ -607,6 +626,8 @@ def child(listing: str, start: int) -> None:
 
     warnings.simplefilter("ignore")
     import torchfits
+
+    _cap_address_space()
 
     paths = [ln.strip() for ln in open(listing) if ln.strip()]
     only = os.environ.get("TORCHFITS_FUZZ_OPS")
