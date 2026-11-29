@@ -508,6 +508,11 @@ def test_stage_decode_derives_beside_staged_files(shared, tmp_path):
             return_label=False,
         )
         assert _same(ds[0][0], torchfits.read(srcs[0], hdu=1))
+        # ... and so does one over the original paths, read in place.
+        ds = FitsImageDataset(
+            srcs, hdu=1, cache_layout="blocks", cache_dir=out, return_label=False
+        )
+        assert _same(ds[2][0], torchfits.read(srcs[2], hdu=1))
         assert store.stats()["decoded_derivations"] == before
     assert not any(Path(staged.decoded[s]).exists() for s in srcs)
 

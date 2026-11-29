@@ -154,6 +154,12 @@ def _cache_entry_key(path: Path) -> tuple[str, dict[str, Any]] | None:
     uri = meta.get("uri")
     if not isinstance(uri, str) or store.entry_name(uri) != path.name:
         return None
+    if uri.startswith("file://"):
+        # A filesystem version (device, inode, size, mtime) names the content:
+        # the same token as reading the original path in place.
+        return uri, {"version": meta.get("version")}
+    # Remote validators can be missing: the fetch time tells two downloads
+    # apart.
     return uri, {"version": meta.get("version"), "fetched": meta.get("fetched")}
 
 
