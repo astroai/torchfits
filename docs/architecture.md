@@ -380,6 +380,26 @@ the node-local and shared tiers, the size budget and offline mode;
 `torchfits.stage()` drives it in parallel. See
 [Remote sources and caching](api-remote.md).
 
+Decoded cache entries (`torchfits._decoded`) are derived from a raw entry or
+a local file and live beside it as ordinary cache entries (lock, sidecar,
+atomic promotion, budget, LRU), keyed by the source's cache key and stamped
+with the version they were derived from. The `fits` layout is written at the
+byte level: untouched HDUs are copied, each tile-compressed image is read
+once with `raw_scale=True` (the native parallel tile decoder) and written
+back big-endian under a header translated from the compressed one. The
+`blocks` layout writes, per image HDU, the tensor `read()` returns as a
+page-aligned native-endian array with a CRC-32 per row band and a JSON index
+at the end; readers `mmap` it copy-on-write (`torch.frombuffer`, zero copy)
+or `pread` it into pinned memory, so the hot path is page cache → (pinned)
+host tensor → device with no decode, scaling or byte swap. This file layout
+is what a 1.5 GPU-direct (`cuFile`) reader will consume: arrays are
+contiguous at 4 KiB (2 MiB for large ones) offsets with their shapes and
+checksums in the index. A dataset resolves an item's entry once per process
+and re-checks it on later reads with two `stat` calls (the entry and the file
+it was derived from). Workers forked from a process with prefetch threads
+start with fresh in-process entry locks (`os.register_at_fork`); the
+cross-process `flock` still makes one process per node derive an entry.
+
 HTTP(S), vos/vault and object-store paths on Dataset classes download into
 the remote cache (`TORCHFITS_CACHE_DIR` / `TORCHFITS_REMOTE_CACHE`, or
 `cache_dir=` on the Dataset). Remote-capable datasets materialize URLs in the configured cache on

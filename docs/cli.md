@@ -639,11 +639,12 @@ act on every managed tier (`--tier local` or `--tier shared` picks one).
 
 | Action | Purpose |
 |---|---|
-| `ls [PATTERN...] [--json]` | List entries: tier, size, last use, pin flag, source URI |
-| `du [--json]` | Bytes, entries, pinned bytes and budget per tier, and which node-local tier was detected |
-| `stage SOURCE... [--to DIR] [-j N] [--pin] [--refresh] [--manifest PATH]` | Fetch URLs and copy filesystem paths in parallel; prints `SOURCE<TAB>LOCAL-PATH` per source. `@FILE` reads sources from a file |
-| `verify [PATTERN...] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM`; exit code 4 when any fails |
-| `prune [PATTERN...] [--max-bytes SIZE] [--older-than AGE] [--all] [-n]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. Stale partial transfers and orphan sidecars are always cleaned |
+| `ls [PATTERN...] [--layout L] [--json]` | List entries: tier, layout (`raw`, `fits`, `blocks`), size, last use, pin flag, source URI |
+| `du [--json]` | Bytes, entries, pinned bytes, decoded-entry bytes and budget per tier, and which node-local tier was detected |
+| `stage SOURCE... [--to DIR] [-j N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT]` | Fetch URLs and copy filesystem paths in parallel; prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
+| `derive LAYOUT [PATTERN...] [--pin]` | Derive the [decoded layout](api-remote.md#decoded-cache-layouts) `fits` or `blocks` from each cached raw entry; prints `SOURCE<TAB>DECODED-PATH`; current entries are reused; exit code 4 when any fails |
+| `verify [PATTERN...] [--layout L] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM` (`blocks` entries: every block's CRC-32); exit code 4 when any fails |
+| `prune [PATTERN...] [--layout L] [--max-bytes SIZE] [--older-than AGE] [--all] [-n]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. `--layout` alone removes every unpinned entry of that layout (`raw` drops downloads whose decoded entries stay usable). Stale partial transfers and orphan sidecars are always cleaned |
 | `pin PATTERN...` / `unpin PATTERN...` | Protect entries from eviction (or release them) |
 
 ```bash
@@ -660,6 +661,11 @@ torchfits cache prune --older-than 2w
 
 # Re-check every entry (exit code 4 on a corrupt one) and drop the bad ones
 torchfits cache verify --remove
+
+# Decode once so warm epochs skip tile decompression; drop the downloads
+torchfits cache stage @files.txt --decode blocks --pin
+torchfits cache derive fits '*legacysurvey*'
+torchfits cache prune --layout raw
 ```
 
 ---

@@ -158,6 +158,26 @@ without loading them, and compress images with fpack's controls.
   )
   ```
 
+- **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
+  byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on the
+  image, tensor and cube datasets, derived on first use) keeps a decoded copy
+  of each file in the cache as native-endian, page-aligned arrays with a
+  checksum per block, and a read maps its pages with no copy; with
+  `make_loader(..., device="cuda")` a batch goes from the page cache into
+  pinned memory and on to the GPU. `decode="fits"` keeps an uncompressed FITS
+  copy any tool reads instead. Decoded entries follow the source's version,
+  count in the cache budget and serve offline without the raw download;
+  `torchfits cache derive`, `stage --decode` and `--layout` on `ls`,
+  `verify` and `prune` manage them. On a CPU, an epoch over 48
+  RICE-compressed 1024 x 1024 images takes 55 ms instead of 303 ms (the speed
+  of an in-memory list of tensors).
+
+  ```python
+  urls = [f"s3://survey/cutouts/{i:06d}.fits.fz" for i in range(100_000)]
+  torchfits.stage(urls, decode="blocks", pin=True)
+  ds = FitsImageDataset(urls, hdu=1, cache_layout="blocks")
+  ```
+
 - **Partial remote reads.** Reading an `http(s)://` URL fetches only the
   bytes the call needs, by concurrent HTTP Range requests over keep-alive
   connections: the headers up to the HDU read, then that HDU's data, the rows a cutout covers
