@@ -506,13 +506,61 @@ def _native_torch_where_filters(
     return filters
 
 
+class _WherePlan(NamedTuple):
+    """What read_torch(where=) derives from one file version's header."""
+
+    version: Any
+    header: Any
+    tnull_map: dict[str, Any]
+    native_cols: list[str]
+    native_filters: Optional[list[tuple[str, str, Any]]]
+
+
+# Plans of recent read_torch(where=) calls, keyed by request and validated
+# against the file version (size, mtime, ctime, inode): a repeated small
+# filtered read (a training loop's catalog cut) skips the header parse and
+# the planner, which cost more than the scan itself.
+_WHERE_PLANS: dict[Any, _WherePlan] = {}
+_WHERE_PLANS_MAX = 64
+
+
+def _where_plan(
+    path: str, hdu: int, columns: Optional[list[str]], where: str
+) -> _WherePlan:
+    import torchfits
+    from torchfits.fits_schema import column_null_sentinel_map
+    from torchfits._table._read_where import _native_where_output_columns
+
+    from .caches import path_version
+
+    key = (path, hdu, where, tuple(columns) if columns is not None else None)
+    version = path_version(path)
+    plan = _WHERE_PLANS.get(key)
+    if plan is not None and version is not None and plan.version == version:
+        return plan
+    header = torchfits.read_header(path, hdu=hdu)
+    out_cols = _native_where_output_columns(header, columns)
+    plan = _WherePlan(
+        version=version,
+        header=header,
+        tnull_map=column_null_sentinel_map(header),
+        native_cols=out_cols,
+        native_filters=(
+            _native_torch_where_filters(header, where, out_cols) if out_cols else None
+        ),
+    )
+    if version is not None:
+        if len(_WHERE_PLANS) >= _WHERE_PLANS_MAX:
+            _WHERE_PLANS.pop(next(iter(_WHERE_PLANS)), None)
+        _WHERE_PLANS[key] = plan
+    return plan
+
+
 def _read_where_native(
     path: str,
     *,
     hdu: int,
-    columns: Optional[list[str]],
-    where: str,
-    header: Any,
+    plan: _WherePlan,
     start_row: int,
     num_rows: int,
 ) -> dict[str, Any] | None:
@@ -526,18 +574,13 @@ def _read_where_native(
     which returns the same rows.
     """
     import torchfits._C as cpp
-    from torchfits._table._read_where import (
-        _native_read_failed,
-        _native_where_output_columns,
-    )
+    from torchfits._table._read_where import _native_read_failed
 
-    out_cols = _native_where_output_columns(header, columns)
-    if not out_cols:
+    out_cols = plan.native_cols
+    filters = plan.native_filters
+    if not out_cols or filters is None:
         return None
-    filters = _native_torch_where_filters(header, where, out_cols)
-    if filters is None:
-        return None
-    bounds = _where_window_rows(header, start_row, num_rows)
+    bounds = _where_window_rows(plan.header, start_row, num_rows)
     if bounds is None:
         return None
     first, last, window = bounds
@@ -630,10 +673,11 @@ def read_table(
         window_requested = start_row > 1 or num_rows != -1
 
         import torchfits
-        from torchfits.fits_schema import column_null_sentinel_map
 
-        header = torchfits.read_header(path, hdu=hdu)
-        tnull_map = column_null_sentinel_map(header)
+        plan = _where_plan(path, hdu, columns, str(where))
+        tnull_map = plan.tnull_map
+        # The caller owns a returned header: never hand out the cached one.
+        header = torchfits.read_header(path, hdu=hdu) if return_header else plan.header
         data = None
         if _resolve_mmap(mmap):
             # Native windowed scan where it evaluates the predicate exactly
@@ -641,9 +685,7 @@ def read_table(
             data = _read_where_native(
                 path,
                 hdu=hdu,
-                columns=columns,
-                where=str(where),
-                header=header,
+                plan=plan,
                 start_row=start_row,
                 num_rows=num_rows,
             )

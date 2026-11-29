@@ -287,3 +287,20 @@ def test_vla_outputs_gather_only_matching_rows(monkeypatch, tmp_path):
         _assert_same(got, want)
         for name in ("J", "E", "B"):
             assert [t.dtype for t in got[name]] == [t.dtype for t in want[name]]
+
+
+def test_plan_cache_follows_file_rewrites(tmp_path):
+    """The cached where= plan is reused only for the same file version."""
+    path = str(tmp_path / "rewrite.fits")
+    torchfits.table.write(path, {"A": np.arange(10, dtype=np.int32)}, overwrite=True)
+    first = torchfits.table.read_torch(path, 1, columns=["A"], where="A > 6")
+    assert first["A"].tolist() == [7, 8, 9]
+    # Same size, new layout: the column is scaled now (the plan must change).
+    torchfits.table.write(
+        path,
+        {"A": np.arange(10, dtype=np.int32)},
+        schema={"A": {"bscale": 2.0, "bzero": 0.0}},
+        overwrite=True,
+    )
+    second = torchfits.table.read_torch(path, 1, columns=["A"], where="A > 6")
+    assert second["A"].tolist() == [8.0, 10.0, 12.0, 14.0, 16.0, 18.0]
