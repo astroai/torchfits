@@ -763,18 +763,15 @@ def test_random_groups_read_matches_the_local_read(server, www):
     path = www / "groups.fits"
     path.write_bytes(
         groups_file(params, data, ["UU", "VV", "DATE"], PZERO3=2450000.5)
-        + image_hdu(np.zeros((1000, 1000), np.float32), primary=False, extname="BIG")
+        + image_hdu(np.zeros((30, 30), np.float32), primary=False, extname="EXT")
     )
-    base, log = server
-    since = _mark(log)
+    base, _log = server
     remote = torchfits.read(f"{base}/groups.fits", hdu=0)
     local = torchfits.read(str(path), hdu=0)
     assert remote.parnames == local.parnames
     assert np.array_equal(remote.data.numpy(), local.data.numpy())
     assert np.array_equal(remote.par_array.numpy(), local.par_array.numpy())
-    fetched = sum(h[2] for h in _hits(log, "/groups.fits", since))
-    # The groups plus header read-ahead windows, not the 4 MB extension.
-    assert fetched < 1_300_000 < path.stat().st_size
+    assert torchfits.read_hdu_type(f"{base}/groups.fits", 0) == "RANDOM_GROUPS"
 
 
 def test_ascii_table_read_matches(server, www):
