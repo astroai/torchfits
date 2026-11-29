@@ -45,8 +45,16 @@ def read_batch(
     for path in file_paths:
         guard_fits_path(path)
 
+    from .paths import is_remote_read_url
+
     try:
-        if isinstance(hdu, int) and hdu >= 0:
+        # URLs are read one by one below, each partially (headers and the
+        # HDU's bytes only) instead of downloaded whole by CFITSIO.
+        if (
+            isinstance(hdu, int)
+            and hdu >= 0
+            and not any(is_remote_read_url(p) for p in file_paths)
+        ):
             import torchfits._C as cpp
 
             tensors = cpp.read_images_batch(list(file_paths), hdu)

@@ -17,7 +17,6 @@ from torchfits._io_engine.paths import (
     guard_fits_path,
     has_cfitsio_filter,
 )
-from torchfits.http_util import HttpBlockedError, http_open
 
 from .common import (
     EXIT_OK,
@@ -71,6 +70,9 @@ def _copy_remote(src: str, output_path: str) -> None:
     lowered = src.lower()
     if lowered.startswith(("vos:", "vault:")):
         raise IoError(f"{src}: vos/vault remote copy is not supported")
+    # Imported here: the HTTP stack costs every CLI start ~25 ms otherwise.
+    from torchfits.http_util import http_open
+
     with http_open(src) as response, open(output_path, "wb") as dest:
         shutil.copyfileobj(response, dest)
 
@@ -160,9 +162,11 @@ def _copy_one(pair: tuple[str, str], hdu: str | None = None) -> None:
                 shutil.copy2(src, temp_path)
     except (UsageError, IoError):
         raise
-    except HttpBlockedError as exc:
-        raise IoError(str(exc)) from exc
     except Exception as exc:
+        from torchfits.http_util import HttpBlockedError
+
+        if isinstance(exc, HttpBlockedError):
+            raise IoError(str(exc)) from exc
         raise IoError(f"{input_path}: {exc}") from exc
 
 

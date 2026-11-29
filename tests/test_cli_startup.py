@@ -259,3 +259,46 @@ def test_numpy_write_refuses_what_torch_refused(
     """Numpy images skip the torch conversion but keep its refusals."""
     with pytest.raises(error):
         torchfits.write(str(tmp_path / "x.fits"), array)
+
+
+_NO_HTTP = """
+import sys
+
+from torchfits.cli.main import main
+
+code = main(sys.argv[1:])
+loaded = sorted(
+    m for m in ("torchfits.http_util", "http.client", "ssl", "urllib.request")
+    if m in sys.modules
+)
+assert not loaded, loaded
+raise SystemExit(code)
+"""
+
+
+@pytest.mark.parametrize(
+    "name", ["info", "header", "verify", "compress-image", "cutout-box", "diff-image"]
+)
+def test_local_commands_do_not_import_the_http_stack(
+    files: dict[str, str], name: str
+) -> None:
+    # http.client, ssl, urllib.request and email cost every CLI start ~25 ms;
+    # they load only when a command reaches a URL.
+    argv = _argv(_CASES[name], files)
+    result = subprocess.run(
+        [sys.executable, "-c", _NO_HTTP, *argv],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_cli_import_does_not_load_the_http_stack() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", _NO_HTTP.replace("main(sys.argv[1:])", "0")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

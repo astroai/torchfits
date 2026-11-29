@@ -542,7 +542,13 @@ def _read_batch_paths(
     plain_image_read = (
         not force_table and not return_header and options == ReadOptions()
     )
-    if plain_image_read and mmap is True:
+    # URLs take the per-file loop: each is then read partially (only its
+    # headers and the HDU's bytes) instead of downloaded whole by CFITSIO.
+    if (
+        plain_image_read
+        and mmap is True
+        and not any(is_remote_read_url(item) for item in path)
+    ):
         for item_path in path:
             require_bz2_support(item_path)
         try:

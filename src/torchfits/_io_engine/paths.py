@@ -7,7 +7,6 @@ import re
 from typing import Any
 
 from torchfits._errors import UnsupportedURLSchemeError
-from torchfits.http_util import guard_cfitsio_remote_path, is_cfitsio_network_url
 
 __all__ = [
     "cfitsio_base_path",
@@ -19,6 +18,33 @@ __all__ = [
     "has_cfitsio_filter",
     "is_cfitsio_network_url",
 ]
+
+# Every CFITSIO driver that dials a remote host (cfileio.c fits_init_cfitsio):
+# the plain schemes and their file/mem/compress variants, which a caller can
+# name directly (``httpmem://host/x.fits``), plus ROOT and GridFTP. Defined
+# here rather than in ``http_util`` so that checking a local path does not
+# import the HTTP stack (http.client, ssl, urllib.request: ~25 ms of every
+# CLI start).
+_CFITSIO_NETWORK_SCHEMES = tuple(
+    f"{base}{variant}://"
+    for base in ("http", "https", "ftp", "ftps")
+    for variant in ("", "file", "mem", "compress")
+) + ("root://", "gsiftp://")
+
+
+def _strip_leading_cfitsio_bang(path: str) -> str:
+    """Strip CFITSIO forced-overwrite ``!`` prefixes (and interstitial whitespace)."""
+    s = path.lstrip()
+    while s.startswith("!"):
+        s = s[1:].lstrip()
+    return s
+
+
+def is_cfitsio_network_url(path: str) -> bool:
+    """True when *path* names a CFITSIO network driver (``http``, ``httpmem``, ...)."""
+    return (
+        _strip_leading_cfitsio_bang(path).lower().startswith(_CFITSIO_NETWORK_SCHEMES)
+    )
 
 
 # URLs torchfits reads through its own remote machinery: partial reads for
@@ -205,7 +231,10 @@ def guard_fits_path(path: str, *, cfitsio_opens: bool = True) -> str:
     fetches pin instead — see ``http_util.guard_cfitsio_remote_path``.
     """
     reject_unknown_url_scheme(path)
-    guard_cfitsio_remote_path(path)
+    if is_cfitsio_network_url(str(path)):
+        from torchfits.http_util import guard_cfitsio_remote_path
+
+        guard_cfitsio_remote_path(path)
     if cfitsio_opens:
         require_curl_support(path)
     return path

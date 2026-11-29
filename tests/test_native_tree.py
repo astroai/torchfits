@@ -242,3 +242,26 @@ def test_native_cfitsio_bracket_detector_probe_runs(tmp_path: Path):
         [str(executable)], check=True, capture_output=True, text=True
     )
     assert "all checks passed" in result.stdout
+
+
+def test_file_size_limited_children_lift_the_limit_before_exit() -> None:
+    """A child that lowers RLIMIT_FSIZE must raise it again at exit.
+
+    An instrumented build (TORCHFITS_COVERAGE=ON) writes its .gcda files when
+    the process exits; under a lowered limit they were cut short, and every
+    later process then failed to merge into them ("Merge mismatch"), dropping
+    the native coverage of table_ops.cpp, table_bindings.cpp, metadata_api.cpp
+    and more to 0 %.
+    """
+    tests = Path(__file__).parent
+    offenders = [
+        path.name
+        for path in sorted(tests.glob("test_*.py"))
+        if path.name != Path(__file__).name
+        and "RLIMIT_FSIZE, (" in (text := path.read_text(encoding="utf-8"))
+        and not (
+            "atexit.register" in text
+            and "(resource.RLIM_INFINITY, resource.RLIM_INFINITY)" in text
+        )
+    ]
+    assert offenders == []

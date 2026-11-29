@@ -84,13 +84,20 @@ def test_widening_mutators_publish_a_widened_copy(tmp_path, monkeypatch, op):
 
 
 _FAIL_SCRIPT = """
-import os, resource, signal, sys
+import atexit, os, resource, signal, sys
 import numpy as np
 import torchfits.table as T
 
 path, limit = sys.argv[1], int(sys.argv[2])
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, resource.RLIM_INFINITY))
+# Lift the limit again before exit: a coverage build dumps its .gcda
+# files then, and a file cut short at the limit corrupts them.
+atexit.register(
+    resource.setrlimit,
+    resource.RLIMIT_FSIZE,
+    (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+)
 try:
     T.append_rows(path, {"ID": np.array([0]), "V": [np.array([1, 2, 3])]})
 except Exception as exc:

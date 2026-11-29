@@ -380,6 +380,28 @@ per-attempt partial file, so concurrent processes may fetch the same object
 twice but never share or corrupt a partial, and the byte-range cache of
 partial reads keeps its atomic index updates.
 
+## Partial reads and whole downloads
+
+Single reads fetch only the bytes they need (see
+[Remote files](api-core-io.md#remote-files)); the calls that hand a whole
+file to a reader, or to a training loop, download it:
+
+| Call | `http(s)://` | `s3://`, `gs://`, `az://` | `vos:`, `vault:` |
+|---|---|---|---|
+| `read()`, `read_tensor()`, `read_hdus()`, `read_subset()`, `open_subset_reader()`, `read_header()` and the other header readers, `table.read()` / `scan()` / `reader()`, `torchfits cutout` | Partial | Partial | Whole, into the cache |
+| `read([url, ...])`, `read_batch([url, ...])` | Partial, per URL | Partial, per URL | Whole, into the cache |
+| `torchfits.open()` (`HDUList`) | Whole, by CFITSIO's network driver, into memory (not cached) | Whole, into the cache | Whole, into the cache |
+| Datasets, `stage()`, `make_loader(stage=...)`, `torchfits cache stage` | Whole, into the cache | Whole, into the cache | Whole, into the cache |
+
+A file partial reads cannot serve -- gzip-wrapped (`.fits.gz`), from a
+server without `Range` support, a URL with CFITSIO extended syntax
+(`url[1][1:10,1:10]`), or any URL with `TORCHFITS_HTTP_PARTIAL=0` -- is
+downloaded whole: an `http(s)://` URL by CFITSIO's network driver, any other
+into the cache. `torchfits.open()` downloads because an `HDUList` reads every
+HDU through one open file handle, which cannot fetch byte ranges on demand;
+to read one HDU, a cutout or some rows of a large remote file, call the
+single-read functions above instead.
+
 ## Object stores
 
 Install the extra and configure the store the way its own tools are

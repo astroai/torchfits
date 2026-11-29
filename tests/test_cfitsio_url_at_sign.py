@@ -14,7 +14,6 @@ import pytest
 
 import torchfits
 from torchfits import http_util
-from torchfits._io_engine import paths
 
 import _loopback_http_server as fixture_server
 
@@ -54,7 +53,7 @@ def two_servers(tmp_path, monkeypatch):
     proc_a, port_a, log_a = fixture_server.start(tmp_path / "a")
     proc_b, port_b, log_b = fixture_server.start(tmp_path / "b")
     # Bypass the guard entirely so only the patched CFITSIO parser decides.
-    monkeypatch.setattr(paths, "guard_cfitsio_remote_path", lambda path: None)
+    monkeypatch.setattr(http_util, "guard_cfitsio_remote_path", lambda path: None)
     try:
         yield (port_a, log_a), (port_b, log_b)
     finally:

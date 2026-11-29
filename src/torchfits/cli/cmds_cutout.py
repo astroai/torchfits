@@ -224,8 +224,11 @@ def _cutout_one(
         # decoded buffer a tensor would wrap), so cutout never imports torch.
         with numpy_export():
             if sectioned:
-                header = torchfits.read_header(input_path, hdu)
-                pixels = torchfits.io.read_tensor(input_path, hdu=hdu)
+                # One open: CFITSIO extracts the section into memory on every
+                # open, so a separate read_header paid for it twice.
+                pixels, header = torchfits.io.read_tensor(
+                    input_path, hdu=hdu, return_header=True
+                )
             else:
                 assert box is not None  # guarded above
                 x1, y1, x2, y2 = _parse_box(box)

@@ -17,7 +17,14 @@ from ._hdu_lookup import (
     resolve_hdu_name,
 )
 from .paths import is_remote_read_url, require_bz2_support
-from torchfits._sources.base import redact_uri
+
+
+def redact_uri(uri: str) -> str:
+    # Imported on use: torchfits._sources pulls in the HTTP stack, which a
+    # local cutout (CLI included) does not need.
+    from torchfits._sources.base import redact_uri as redact
+
+    return redact(uri)
 
 
 def _remote_helpers() -> tuple[Callable[[str], bool], Callable[..., str]]:

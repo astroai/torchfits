@@ -1337,9 +1337,14 @@ def fetch_small_locked(
         started = time.perf_counter()
         try:
             body = source.fetch_small(limit)
-        except Exception:
-            body = None  # the regular transfer retries and reports it
+        except Exception as exc:
             source.release()
+            if not is_transient(exc):
+                # A 404, a blocked address, ...: the regular transfer would
+                # only send the same request again and fail the same way.
+                count("remote_errors")
+                raise
+            body = None  # the regular transfer retries and reports it
         if body is not None:
             # The whole small body: its arrival bounds the first byte's.
             out = SmallFetch(

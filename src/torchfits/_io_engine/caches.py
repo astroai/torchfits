@@ -505,6 +505,7 @@ def _register_open_hdulist(path: str, handle: Any, hdulist: Any) -> None:
     # torchfits.open() returned (and its file descriptor) for the life of
     # the process unless the caller closed it explicitly.
     with cache_lock:
+        _prune_dead_hdulists_locked()
         _open_hdulist_registry.setdefault(real, []).append(
             (_weak(handle), _weak(hdulist))
         )
@@ -512,6 +513,18 @@ def _register_open_hdulist(path: str, handle: Any, hdulist: Any) -> None:
         hdulist._registry_key = real
     except AttributeError:  # an object with __slots__ / read-only attributes
         pass
+
+
+def _prune_dead_hdulists_locked() -> None:
+    """Drop entries whose HDUList and handle were both collected without a
+    ``close()``, so an empty registry lets writes skip the path lookup in
+    :func:`_close_hdulist_for_path`. Caller holds ``cache_lock``."""
+    for key, entries in list(_open_hdulist_registry.items()):
+        alive = [e for e in entries if e[0]() is not None or e[1]() is not None]
+        if not alive:
+            del _open_hdulist_registry[key]
+        elif len(alive) != len(entries):
+            _open_hdulist_registry[key] = alive
 
 
 def _weak(obj: Any) -> Any:
@@ -557,12 +570,18 @@ def _close_hdulist_for_path(path: str) -> None:
     Called by :func:`invalidate_path_caches` before file mutations so that
     the C++ CFITSIO backend can open the file for writing.
     """
+    if not _open_hdulist_registry:
+        # Nothing is open (the common case for a write): skip the realpath,
+        # a stat per path component. An HDUList registering concurrently
+        # opens the file after this point and so sees the new contents.
+        return
     try:
         real = os.path.realpath(path)
     except (OSError, ValueError):
         real = os.path.abspath(path)
     with cache_lock:
         entries = _open_hdulist_registry.pop(real, [])
+        _prune_dead_hdulists_locked()
     if not entries:
         return
     for handle_ref, hdulist_ref in entries:

@@ -489,6 +489,7 @@ class ImageWriter:
 
         from ._hdu_rewrite import (
             _reject_64bit_integer_tile_compression,
+            _reject_plio_float,
             _reject_small_default_hcompress_tile,
             _sanitize_header_for_compressed_write,
         )
@@ -508,6 +509,8 @@ class ImageWriter:
         if options is None or options.tile_shape is None:
             _reject_small_default_hcompress_tile(proto, algorithm, 1)
         require_quantizable_image(options, proto.is_floating_point())
+        if algorithm == "PLIO_1" and proto.is_floating_point():
+            _reject_plio_float(1)
         name = str(self._dtype).removeprefix("torch.")
         # Storage exactly as write(compress=) hands it to CFITSIO: unsigned
         # images as signed storage plus replayed BSCALE/BZERO, except uint16

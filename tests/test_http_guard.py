@@ -164,7 +164,7 @@ def test_copy_remote_uses_guarded_helper_not_urlretrieve(monkeypatch, tmp_path):
         opened.append(url)
         return _Resp(b"fits-bytes")
 
-    monkeypatch.setattr(cmds_copy, "http_open", fake_open)
+    monkeypatch.setattr(http_util, "http_open", fake_open)
     out = tmp_path / "out.fits"
     cmds_copy._copy_remote("ftp://example.invalid/x.fits", str(out))
     assert opened == ["ftp://example.invalid/x.fits"]

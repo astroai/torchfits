@@ -298,8 +298,10 @@ Failed requests are retried like [remote fetches](api-remote.md#integrity-and-fa
 A file partial reads cannot serve -- gzip-wrapped, or a server without
 Range support -- is downloaded whole as before (an object or a VOSpace
 `vos:`/`vault:` file through the [remote cache](api-remote.md)), and
-`TORCHFITS_HTTP_PARTIAL=0` forces that for every read. `torchfits.open()`
-(`HDUList`) and a list of URLs passed to `read()` still download whole files.
+`TORCHFITS_HTTP_PARTIAL=0` forces that for every read. A list of URLs
+passed to `read()` or `read_batch()` is read partially, URL by URL;
+`torchfits.open()` (`HDUList`) downloads the whole file (see
+[Partial reads and whole downloads](api-remote.md#partial-reads-and-whole-downloads)).
 The variables are listed in
 [Environment variables](architecture.md#environment-variables).
 
@@ -758,7 +760,7 @@ torchfits.write(
 | `data` | `Tensor`, numpy array, `dict`, or `HDUList` | *(required)* | Data to write. Numpy arrays and tensors write an image HDU; `dict` writes a table. |
 | `header` | `dict` or `Header` or `None` | `None` | FITS header key-value pairs. Cards that would contradict the data are not written: `BSCALE`/`BZERO` on an unsigned or `int8` image (its storage convention's own cards win) and `BLANK` on a float image (not allowed by FITS; dropped with a `UserWarning`). |
 | `overwrite` | `bool` | `False` | Overwrite an existing file. With `False`, a file that appears while writing is left untouched and `FileExistsError` is raised. A leading `!` (CFITSIO clobber syntax) in `path` raises `ValueError`. |
-| `compress` | `bool` or `str` | `False` | `True` (= `RICE_1`), `"gzip"` (= `GZIP_1`), `"rice"`, etc. Integer images are lossless with every algorithm. Float images are lossless only with `GZIP_1` (or `GZIP_2` with `quantize_level=0`); float `GZIP_2`, `BZIP2_1`, `RICE_1` and `HCOMPRESS_1` use CFITSIO default quantization (lossy, same as astropy/fitsio defaults) unless `quantize_level=` says otherwise. NaN pixels survive every codec (quantized codecs store them as `ZBLANK` nulls). 64-bit integer images (`int64`, `uint64`) cannot be tile-compressed: `compress=` raises `ValueError`. `PLIO_1` stores only pixel values `0..2**24-1`: an image whose stored values fall outside (negative pixels, or a `uint32` image, stored offset by `-2**31`) raises `ValueError`. |
+| `compress` | `bool` or `str` | `False` | `True` (= `RICE_1`), `"gzip"` (= `GZIP_1`), `"rice"`, etc. Integer images are lossless with every algorithm. Float images are lossless only with `GZIP_1` (or `GZIP_2` with `quantize_level=0`); float `GZIP_2`, `BZIP2_1`, `RICE_1` and `HCOMPRESS_1` use CFITSIO default quantization (lossy, same as astropy/fitsio defaults) unless `quantize_level=` says otherwise. NaN pixels survive every codec (quantized codecs store them as `ZBLANK` nulls). 64-bit integer images (`int64`, `uint64`) cannot be tile-compressed: `compress=` raises `ValueError`. `PLIO_1` stores integers only: a floating-point image raises `ValueError` (also a `RuntimeError`, as in 1.3). It stores only pixel values `0..2**24-1`: an image whose stored values fall outside (negative pixels, or a `uint32` image, stored offset by `-2**31`) raises `ValueError`. |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `BITPIX=16` pack for float images (`"robust"` or `{"lo_q", "hi_q", "keep_zero"}`). Default keeps native float. |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (see [Checksums](#checksums)) |
 | `tile_shape` | sequence of `int` or `None` | `None` | Compression tile size per image axis, in **tensor axis order** (`(rows, cols)` for a 2-D image), like `fpack -t`. It covers the trailing axes; leading axes it leaves out get size 1. `-1` (or a size past the axis length) means the whole axis. Default: one image row per tile (16 rows for `HCOMPRESS_1`). `HCOMPRESS_1` tiles must span exactly two axes of at least 4 pixels. Applies to every image HDU written; requires `compress=`. Keyword-only. |

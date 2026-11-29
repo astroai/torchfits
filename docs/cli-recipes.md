@@ -73,6 +73,7 @@ instead of copying the whole file.
 | Compare two files | `fitsdiff a.fits b.fits` | `torchfits diff a.fits b.fits` |
 | Ignore keywords / comments | `fitsdiff -k DATE,ORIGIN -c '*' a.fits b.fits` | `torchfits diff a.fits b.fits --ignore-keyword DATE,ORIGIN --ignore-comment '*'` |
 | Numerical tolerance | `fitsdiff -r 1e-6 -a 1e-9 a.fits b.fits` | `torchfits diff a.fits b.fits --rtol 1e-6 --atol 1e-9` |
+| Ignore HDUs / table columns | `fitsdiff -u WHT -f FLUX_ERR a.fits b.fits` | `torchfits diff a.fits b.fits --ignore-hdus WHT --ignore-fields FLUX_ERR` |
 
 `verify --strict` makes fitsverify's header and file-structure checks, not its
 data-content checks; [`verify`](cli.md#verify) lists both, and the verdict

@@ -265,9 +265,16 @@ def test_cache_disk_full_raises_cache_full_and_leaves_nothing(server, cache):
     base, _log = server
     url = f"{base}/big.fits?k=9&size=400000"
     code = """
-    import resource, signal
+    import atexit, resource, signal
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, 100_000))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, resource.RLIM_INFINITY))
+    # Lift the limit again before exit: a coverage build dumps its .gcda
+    # files then, and a file cut short at the limit corrupts them.
+    atexit.register(
+        resource.setrlimit,
+        resource.RLIMIT_FSIZE,
+        (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+    )
     from torchfits.cache import CacheFullError
     try:
         remote.resolve_local_path({url!r})
@@ -436,6 +443,23 @@ def test_s3_objects_reach_datasets_and_stage(s3, cache, monkeypatch):
     staged = torchfits.stage(urls, workers=6)
     for (key, body), u in zip(small.items(), urls):
         assert Path(staged.mapping[u]).read_bytes() == body
+    _assert_clean(cache)
+
+
+def test_open_of_an_object_store_url_reads_the_cached_copy(s3, cache):
+    # torchfits.open("s3://...") raised "FITS file not found": CFITSIO has no
+    # object-store driver. The HDUList now opens the whole-file cache entry.
+    import torchfits
+
+    body = fault.fits_bytes(5000)
+    url = s3("open/x.fits", body)
+    with torchfits.open(url) as hdul:
+        assert len(hdul) == 1
+        assert hdul[0].header["NAXIS1"] == 5000
+        pixels = hdul[0].to_tensor().numpy()
+    assert pixels.tobytes() == body[2880 : 2880 + 5000]
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == body
     _assert_clean(cache)
 
 

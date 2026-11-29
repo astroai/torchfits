@@ -12,12 +12,6 @@ from multiprocessing.connection import Connection
 from typing import Any, cast
 
 from ..header_parser import fast_parse_header_cards
-from ..http_util import (
-    HttpBlockedError,
-    ValidatingRedirectHandler,
-    http_open,
-    is_internal_url,
-)
 from ..vos_uri import is_vos_path, normalize_vos_uri
 from .cmds_info import run as info_run
 from .common import (
@@ -32,9 +26,21 @@ from .common import (
     resolve_paths,
 )
 
-# Re-exports for tests that import private names from this module.
-_is_internal_url = is_internal_url
-_ValidatingRedirectHandler = ValidatingRedirectHandler
+
+def __getattr__(name: str) -> Any:
+    # Re-exports for code that imports these private names from this module,
+    # resolved on first use: importing the HTTP stack (http.client, ssl,
+    # urllib.request) costs every CLI start ~25 ms.
+    if name == "_is_internal_url":
+        from ..http_util import is_internal_url
+
+        return is_internal_url
+    if name == "_ValidatingRedirectHandler":
+        from ..http_util import ValidatingRedirectHandler
+
+        return ValidatingRedirectHandler
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _DEFAULT_HEADER_BYTES = 2880 * 2
 _DEFAULT_TIMEOUT = 30.0
@@ -219,6 +225,8 @@ def _remote_record(path: str, cards: dict[str, Any], *, source: str) -> dict[str
 
 
 def _probe_http_now(url: str, *, header_bytes: int, timeout: float) -> dict[str, Any]:
+    from ..http_util import HttpBlockedError, http_open
+
     try:
         with http_open(
             url,

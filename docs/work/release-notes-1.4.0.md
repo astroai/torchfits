@@ -358,8 +358,9 @@ lists every FITS structure and convention with the tests that cover it.
   (`ftmerge`, STILTS `tcat`), `torchfits copy -e` to extract HDUs into a new
   file (`imcopy 'mef.fits[3]'`), `torchfits table -c` (ftlist `columns=`),
   `torchfits setkey --checksum` (`fitscheck --write`), and
-  `torchfits diff --ignore-keyword`, `--ignore-comment`, `--rtol` /
-  `--atol` (fitsdiff `-k`, `-c`, `-r`, `-a`).
+  `torchfits diff --ignore-keyword`, `--ignore-comment`, `--ignore-hdus`,
+  `--ignore-fields`, `--rtol` / `--atol` (fitsdiff `-k`, `-c`, `-u`, `-f`,
+  `-r`, `-a`).
 - **`verify` everywhere.** `torchfits verify` checks the structure of gzip,
   bzip2 and `http(s)://` files too, and `verify --strict` adds fitsverify's
   header and structure checks (mandatory keywords and their order,
@@ -493,6 +494,10 @@ The full list, with what to change, is in
   raises `TypeError` (was `RuntimeError`). `table.schema()` of an image HDU
   with pixels raises `HDUTypeError` instead of returning an empty schema.
   Messages changed wording; code that matched the old text needs updating.
+- `compress="PLIO_1"` on a floating-point image raises `ValueError` (still a
+  `RuntimeError`) before anything is written, like the other codec refusals,
+  from `write` and `image.writer`; `write` no longer wraps
+  it in "Failed to write FITS file".
 - `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged
   batch, naming the field and suggesting `pad=True`; it now collates
   `Payload` samples and payload dicts with `state` / `meta`.
@@ -525,6 +530,12 @@ The full list, with what to change, is in
   `flock` (Lustre `noflock`, NFSv3 without `lockd`) the cache logs one
   warning and works without cross-process locks instead of failing.
 
+- A list of URLs given to `read(..., mmap=True)` or `read_batch()` is read
+  partially, URL by URL (CFITSIO's batch reader downloaded every file
+  whole), and `torchfits.open()` of an object-store or VOSpace URL opens its
+  whole-file cache entry (it raised "file not found"). Which remote calls
+  read partially and which download is tabulated in
+  [Remote sources](https://astroai.github.io/torchfits/api-remote/#partial-reads-and-whole-downloads).
 - A URL with a scheme torchfits cannot read (`sftp://`, a misspelled
   scheme) raises a `ValueError` (also `OSError` / `RuntimeError`) naming the
   scheme and the supported ones, instead of CFITSIO's "could not find
