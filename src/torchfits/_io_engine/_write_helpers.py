@@ -449,7 +449,7 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
     try:
         import pyarrow as pa
 
-        cells = arrow_cell_values(pa, column)
+        cells = arrow_cell_values(pa, column, field)
         if cells is not None:
             return cells
         column = arrow_unnest(pa, column)

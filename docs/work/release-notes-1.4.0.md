@@ -57,7 +57,10 @@ without loading them, and compress images with fpack's controls.
 
 - **N-D table cells.** A `(N, d1, d2, ...)` column is written with `TDIM`;
   `shape_cells=True` reads such columns back with their cell shape (tensors,
-  nested Arrow lists, Polars `Array`).
+  nested Arrow lists, Polars `Array`). String arrays too: an `(N, d1, ...)`
+  array of strings is written as `nA` with `TDIM = '(w,...)'` and reads back
+  as nested lists of strings (or a `(N, ..., w)` `uint8` tensor), and the
+  `TDIM` survives an Arrow round trip.
 - **Typed column errors.** `torchfits.UnknownColumnError` and
   `torchfits.ColumnExistsError` (both `KeyError` and `ValueError`).
 - **Faster buffered reads.** `mmap=False` column projections read the table

@@ -171,6 +171,47 @@ def _cell_shapes(
     return header_cell_shapes(header, set(columns) if columns else None)
 
 
+def _raw_shaped_strings(
+    path: str,
+    hdu: Any,
+    header: Any,
+    shapes: dict[str, tuple[int, ...]],
+    where: Optional[str],
+    decode_bytes: bool,
+) -> bool:
+    """Whether a ``shape_cells`` read takes its string columns raw.
+
+    A shaped string column is cut into elements from its raw bytes (a plain
+    decode stops at the first ASCII NUL, which pads astropy's elements), and
+    decoded after the cut. ``where=`` compares decoded strings, so a
+    predicate on a string column keeps the decoded read.
+    """
+    from .. import fits_schema
+
+    if not decode_bytes or not shapes:
+        return False
+    if header is None:
+        import torchfits
+
+        header = torchfits.read_header(path, hdu)
+    strings = {
+        col.name
+        for col in fits_schema.iter_table_columns(header)
+        if col.tform_info.code == "A" and not col.tform_info.vla
+    }
+    if not strings & set(shapes):
+        return False
+    if where is None:
+        return True
+    from .._where import parse_where_expression, where_columns_from_ast
+
+    try:
+        referenced = set(where_columns_from_ast(parse_where_expression(where)))
+    except ValueError:
+        return False
+    return not referenced & strings
+
+
 def _read_prelude(
     path: str,
     hdu: int | str,
@@ -257,6 +298,7 @@ def scan(
             from ._cell_shape import shape_arrow_data
 
             pa = _require_pyarrow()
+            raw = _raw_shaped_strings(path, hdu, header, shapes, where, decode_bytes)
             batches = scan(
                 path,
                 hdu=hdu,
@@ -265,7 +307,7 @@ def scan(
                 where=where,
                 batch_size=batch_size,
                 mmap=mmap,
-                decode_bytes=decode_bytes,
+                decode_bytes=decode_bytes and not raw,
                 encoding=encoding,
                 strip=strip,
                 include_fits_metadata=include_fits_metadata,
@@ -273,7 +315,17 @@ def scan(
                 backend=backend,
                 decode_errors=decode_errors,
             )
-            return (shape_arrow_data(pa, batch, shapes) for batch in batches)
+            return (
+                shape_arrow_data(
+                    pa,
+                    batch,
+                    shapes,
+                    encoding=encoding,
+                    strip=strip,
+                    decode_bytes=decode_bytes,
+                )
+                for batch in batches
+            )
 
     def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[Any]:
         return _scan_iter(
@@ -332,6 +384,7 @@ def read(
         from ._cell_shape import shape_arrow_data
 
         shapes = _cell_shapes(path, hdu, header, columns)
+        raw = _raw_shaped_strings(path, hdu, header, shapes, where, decode_bytes)
         return shape_arrow_data(
             pa,
             read(
@@ -343,7 +396,7 @@ def read(
                 where=where,
                 batch_size=batch_size,
                 mmap=mmap,
-                decode_bytes=decode_bytes,
+                decode_bytes=decode_bytes and not raw,
                 encoding=encoding,
                 strip=strip,
                 include_fits_metadata=include_fits_metadata,
@@ -352,6 +405,9 @@ def read(
                 decode_errors=decode_errors,
             ),
             shapes,
+            encoding=encoding,
+            strip=strip,
+            decode_bytes=decode_bytes,
         )
 
     # rows= is a scatter selection only the C++ range engine can honor —
