@@ -405,7 +405,48 @@ one-call-per-column pattern of a table decode does not pay a thread wake-up per
 column. Threshold for taking the XOR parallel branch at all: 256 KB
 (`TORCHFITS_XOR_PARALLEL_MIN_BYTES`); its grain is 1 MiB.
 `TORCHFITS_NUM_THREADS` sizes the core pool; `torch.set_num_threads` does not
-affect it.
+affect it. `torchfits._core.set_thread_limit(n)` caps how many of its threads one
+call may use at run time (the CLI's `-j` sets it; `0` removes the cap).
+
+### Tile-compressed images
+
+CFITSIO decodes and encodes the tiles of one compressed HDU one after another,
+and a `fitsfile*` cannot be shared between threads. `core/tile_parallel.cpp`
+spreads both directions over the core pool without changing a pixel or a byte:
+
+- **Reads** (`read`, the read cache, `raw_scale=True`, `read_subset`,
+  `open_subset_reader`, HDU objects) split the requested box into bands of
+  whole tiles along its slowest axis that spans more than one pixel, so each
+  band is one contiguous slice of the output. Each band is decoded by
+  `fits_read_subset` on a read-only *sibling* handle: a second open of the
+  same file, used only when its descriptor has the same file version (device,
+  inode, size, mtime, ctime) as the caller's handle, seeded with the caller's
+  HDU offsets and moved to the same HDU with the same pixel scaling. Every
+  pixel is therefore produced by the same CFITSIO code as a serial read,
+  including ZBLANK/NaN handling, dithered unquantization and lossless tiles.
+  A band that gets no sibling (the path now names another file, a non-disk
+  driver) is decoded on the caller's handle after the others.
+- **Writes** (`write(compress=...)`, `write_tensor`, HDU edits, `torchfits
+  compress`) run the compute half of CFITSIO's `imcomp_compress_tile`
+  (quantization with the tile-indexed dither offset, NaN to ZBLANK, the codec)
+  on pool threads and store the compressed tiles strictly in tile order on the
+  caller's handle, so the heap layout and output are byte-identical to the
+  serial write. Tile 1 runs first on the live handle, where a clock- or
+  data-derived `ZDITHER0` is chosen and recorded exactly as before; the other
+  tiles read a private copy of the settled compression parameters. This path
+  mirrors CFITSIO 4.7.0 and is compiled only against the vendored CFITSIO;
+  BZIP2 and NOCOMPRESS stay serial.
+
+A request fans out only when it decodes or encodes at least 64 Ki pixels and
+spans two or more tile bands; smaller reads, single-tile reads and calls made
+from a pool thread stay on the calling thread, exactly as before.
+`_core.set_tile_parallel_min_pixels()` and `_core.tile_parallel_stats()`
+exist for tests and benchmarks. On a 4-core host, full reads and large cutouts
+of RICE / GZIP / PLIO images run 2.5-3.5x faster and compressed writes
+2-3.5x; HCOMPRESS gains little (1.1-1.4x reads), because CFITSIO's HCOMPRESS
+bit coder keeps its state in statics and holds the global CFITSIO lock while
+it runs. In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
+small number) so workers do not each fan out over every core.
 
 ### Handle / metadata thread safety
 
@@ -577,7 +618,7 @@ profiling or working around a specific bottleneck.
 | `TORCHFITS_MAX_CACHED_FDS` | `32` | Raw descriptors SharedReadMeta keeps open across reads, LRU-evicted. The table is per-process, so an unbounded cache starves every other library in it (measured: 90 reads at `RLIMIT_NOFILE=64` left 64/64 descriptors held and 199/200 further opens failing with EMFILE). `0` restores unbounded retention |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` (64 MiB) | Process-wide budget for the HDU header offsets read-only handles learn (8 bytes per HDU, one table per path); a table that does not fit is not recorded. `0` disables the cache, so reaching HDU *n* always walks the *n*-1 headers before it |
 | `TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS` | `3000` | A file version's HDU offsets are recorded only once its ctime and mtime are this old, so a later same-size rewrite always changes its ctime even on filesystems with coarse timestamps (FAT: 2 s). Lowering it is only safe on filesystems with fine-grained timestamps |
-| `TORCHFITS_NUM_THREADS` | hardware concurrency (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR). `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
+| `TORCHFITS_NUM_THREADS` | hardware concurrency (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
 | `TORCHFITS_VLA_HEAP_PREAD` | `0` (off) | Contiguous-heap single-`pread` fast path for VLA table columns; off by default until THEAP/offset edge cases are fully proven vs CFITSIO |
 
 ### Debug / bench-only

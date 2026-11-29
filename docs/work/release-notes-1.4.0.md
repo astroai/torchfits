@@ -99,6 +99,15 @@ without loading them, and compress images with fpack's controls.
   Files are byte-identical to before. Set `TORCHFITS_FSYNC=1` to make each
   write durable against a power loss (`fsync` of the file and its
   directory); without it, as in 1.3, a write is atomic but not synced.
+- **Parallel tile compression.** Reads of RICE, GZIP, PLIO and HCOMPRESS
+  images (full and large cutouts) decode their tiles on several threads, and
+  compressed writes (`write(compress=...)`, `torchfits compress`) encode them
+  on several threads: on 4 cores a 4096x4096 RICE `int16` read takes 38 ms
+  (was 115 ms; fitsio 246 ms) and a `float32` RICE write 195 ms (was 611 ms;
+  fitsio 1007 ms). Pixels are identical and compressed files byte-identical
+  to a one-thread run for a fixed `dither_seed`. `torchfits compress -j N`
+  now sets the thread count; `TORCHFITS_NUM_THREADS` caps it everywhere.
+  HCOMPRESS gains little (CFITSIO's coder holds a global lock).
 - **Correctness.** A sweep of silent-wrong-result and partial-output bugs:
   NaN pixels survive quantized compression, repeated `TTYPE` names no longer
   drop columns, every CLI output is written atomically, 64-bit `arith` is
