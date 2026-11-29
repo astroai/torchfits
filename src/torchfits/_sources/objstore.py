@@ -86,24 +86,53 @@ def obstore_module() -> Any:
         ) from exc
 
 
+# The environment a store's configuration and credentials come from.
+_STORE_ENV = (
+    *SECRET_ENV_VARS,
+    "AWS_ENDPOINT",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ALLOW_HTTP",
+    "AWS_SKIP_SIGNATURE",
+    "AWS_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_SERVICE_ACCOUNT",
+    "GOOGLE_SERVICE_ACCOUNT_PATH",
+    "GOOGLE_ALLOW_HTTP",
+    "AZURE_STORAGE_ACCOUNT_NAME",
+    "AZURE_STORAGE_ACCOUNT",
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_ALLOW_HTTP",
+    "AZURE_STORAGE_USE_EMULATOR",
+    "AZURE_ENDPOINT",
+)
+
+
 def _credential_fingerprint() -> str:
     """Digest of the environment a store was built from.
 
     A store caches its static credentials; rebuilding it when they change
     (rotated or refreshed keys) keeps a long-lived process from failing
-    with the old ones. Only a digest is kept, never the values.
+    with the old ones. Only a digest is kept, never the values; reading a
+    fixed list of variables keeps this cheap enough to run per object.
     """
-    names = sorted(
-        n
-        for n in os.environ
-        if n.startswith(("AWS_", "GOOGLE_", "AZURE_")) or n in SECRET_ENV_VARS
-    )
     h = hashlib.sha256()
-    for name in names:
-        h.update(name.encode())
-        h.update(b"\0")
-        h.update(os.environ.get(name, "").encode())
-        h.update(b"\0")
+    for name in _STORE_ENV:
+        value = os.environ.get(name)
+        if value is not None:
+            h.update(name.encode())
+            h.update(b"\0")
+            h.update(value.encode())
+            h.update(b"\0")
     return h.hexdigest()
 
 
@@ -331,7 +360,10 @@ class ObjectStoreSource(Source):
         version = _version_from_meta(first.meta)
         size = version.size or 0
         etag = version.tag
-        meta_path.write_text(json.dumps({"etag": etag}))
+        if size > PARALLEL_MIN_BYTES:
+            # Resume state only where a retry would otherwise refetch parts;
+            # a one-request object simply restarts.
+            meta_path.write_text(json.dumps({"etag": etag}))
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT, 0o644)
         try:
             os.ftruncate(fd, start)
