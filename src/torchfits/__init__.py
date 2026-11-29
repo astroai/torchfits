@@ -317,6 +317,7 @@ if TYPE_CHECKING:
     from .io import write as write
     from .io import update_header as update_header
     from .io import write_checksums as write_checksums
+    from .io import write_subset as write_subset
     from .io import write_tensor as write_tensor
     from .interop import to_arrow as to_arrow
     from .interop import to_astropy as to_astropy

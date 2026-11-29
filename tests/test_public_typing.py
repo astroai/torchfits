@@ -86,3 +86,26 @@ def test_user_script_passes_mypy_strict(tmp_path: Path) -> None:
         ]
     )
     assert status == 0, stdout + stderr
+
+
+def test_every_root_export_is_visible_to_type_checkers() -> None:
+    """Root names resolve through a lazy ``__getattr__`` that returns ``Any``,
+    so a name missing from the ``TYPE_CHECKING`` imports silently loses its
+    signature for mypy instead of failing: list every ``__all__`` entry there."""
+    import ast
+
+    import torchfits
+
+    tree = ast.parse(Path(torchfits.__file__).read_text())
+    typed: set[str] = set()
+    for node in tree.body:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+            for stmt in node.body:
+                if isinstance(stmt, ast.ImportFrom):
+                    typed.update(alias.asname or alias.name for alias in stmt.names)
+    missing = sorted(set(torchfits.__all__) - typed)
+    assert not missing, f"not imported under TYPE_CHECKING: {missing}"
