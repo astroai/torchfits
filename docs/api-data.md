@@ -506,7 +506,7 @@ ds = FitsTableDataset(
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `path` | `str` | *(required)* | FITS file path |
-| `hdu` | `int` | `1` | Table HDU index |
+| `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Column names (None = all) |
 | `where` | `str` or `None` | `None` | SQL-like predicate for row filtering |
 | `labels` | `list[int]` or `None` | `None` | Per-row integer labels (default 0 when omitted) |
@@ -608,7 +608,7 @@ ds = FitsTableIterableDataset(
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `path` | `str` | *(required)* | FITS file path |
-| `hdu` | `int` | `1` | Table HDU index |
+| `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Column projection |
 | `where` | `str` or `None` | `None` | SQL-like predicate |
 | `batch_size` | `int` | `65536` | Rows per internal scan batch |

@@ -109,7 +109,7 @@ class FitsTableDataset(Dataset[Any]):
     def __init__(
         self,
         path: str,
-        hdu: int = 1,
+        hdu: int | str = 1,
         columns: list[str] | None = None,
         where: str | None = None,
         labels: list[int] | None = None,
@@ -421,7 +421,7 @@ class _TableBlockCache:
         self,
         path: str,
         *,
-        hdu: int,
+        hdu: int | str,
         columns: list[str] | None,
         where: str | None,
         device: str,
@@ -435,6 +435,11 @@ class _TableBlockCache:
         import torchfits
 
         self.path = path
+        if isinstance(hdu, str):
+            # The native block reader takes an HDU index.
+            from .._io_engine._hdu_lookup import resolve_hdu_name
+
+            hdu = resolve_hdu_name(path, hdu)
         self.hdu = hdu
         self.columns = list(columns) if columns else []
         self.device = device
@@ -883,7 +888,7 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
     def __init__(
         self,
         path: str,
-        hdu: int = 1,
+        hdu: int | str = 1,
         columns: list[str] | None = None,
         where: str | None = None,
         batch_size: int = 65536,

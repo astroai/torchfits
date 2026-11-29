@@ -186,3 +186,17 @@ def test_lazy_rejects_bad_block_settings(catalog, bad):
 def test_lazy_where_unknown_column(catalog):
     with pytest.raises(KeyError, match="NOPE"):
         FitsTableDataset(catalog, where="NOPE > 1", lazy=True)
+
+
+def test_lazy_mode_takes_an_extname_like_eager_mode(tmp_path: Path) -> None:
+    """``hdu="EVENTS"`` works in lazy mode too (the native block reader takes
+    an index, so the name is resolved first; it raised a binding TypeError)."""
+    path = str(tmp_path / "ev.fits")
+    torchfits.table.write(path, {"A": np.arange(N, dtype=np.int32)}, extname="EVENTS")
+    eager = FitsTableDataset(path, hdu="EVENTS")
+    lazy = FitsTableDataset(path, hdu="EVENTS", lazy=True, block_rows=4)
+    assert len(lazy) == len(eager) == N
+    for i in (0, 5, N - 1):
+        _assert_same_row(lazy[i][0], eager[i][0])
+    filtered = FitsTableDataset(path, hdu="EVENTS", lazy=True, where="A > 10")
+    assert len(filtered) == N - 11 and int(filtered[0][0]["A"]) == 11

@@ -654,7 +654,7 @@ def read_torch(
 
 def scan_torch(
     path: str,
-    hdu: int = 1,
+    hdu: int | str = 1,
     columns: Optional[list[str]] = None,
     row_slice: Optional[slice | tuple[int, int]] = None,
     batch_size: int = 65536,
@@ -719,7 +719,7 @@ def scan_torch(
 
 def reader(
     path: str,
-    hdu: int = 1,
+    hdu: int | str = 1,
     columns: Optional[list[str]] = None,
     row_slice: Optional[slice | tuple[int, int]] = None,
     where: Optional[str] = None,
