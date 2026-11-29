@@ -42,8 +42,9 @@ def write(
     dicts) to select columns. Default keeps native float ``TFORM``.  When
     ``quantize`` is set but no column qualifies (e.g. an integer-only table),
     a ``QuantizeError`` is raised rather than silently writing unpacked.
-    ``quantize`` is not supported for streams. ``checksum=True`` stamps
-    DATASUM/CHECKSUM on every HDU of the new file.
+    For a stream, the first batch with rows fixes each column's scale (see
+    :func:`writer`). ``checksum=True`` stamps DATASUM/CHECKSUM on every HDU of
+    the new file.
     """
     from .._io_engine._write_helpers import _normalize_table_input
     from .._io_engine.paths import guard_write_path
@@ -51,10 +52,6 @@ def write(
 
     guard_write_path(path)
     if is_batch_stream(data):
-        if quantize is not None:
-            raise ValueError(
-                "quantize= is not supported when writing a stream of batches"
-            )
         write_batches(
             path,
             data,
@@ -64,6 +61,7 @@ def write(
             overwrite=overwrite,
             checksum=checksum,
             table_type=table_type,
+            quantize=quantize,
         )
         return
     if str(path).lower().endswith(".bz2"):
@@ -169,6 +167,8 @@ def writer(
     extname: str | None = None,
     table_type: str = "binary",
     checksum: bool = False,
+    quantize: Any = None,
+    append: bool = False,
 ) -> Any:
     """Open an incremental FITS table writer (the write-side ``reader()``).
 
@@ -177,6 +177,13 @@ def writer(
     manager. The table is built in a temp file next to ``path`` and published
     atomically on a clean close; an exception or ``abort()`` leaves ``path``
     untouched. The first batch with rows (or ``schema=``) fixes the layout.
+
+    ``append=True`` adds the table as a new HDU after the last HDU of an
+    existing ``path`` (atomically: the file is replaced by its old bytes plus
+    the new HDU at close; a missing ``path`` is created). ``quantize=`` packs
+    float columns to int16 like ``write(quantize=)``, with the scale fixed by
+    the first batch. An integer column with nulls in the first batch gets a
+    TNULL chosen automatically (see the Tables reference).
     """
     from .write_stream import TableWriter
 
@@ -188,6 +195,8 @@ def writer(
         overwrite=overwrite,
         checksum=checksum,
         table_type=table_type,
+        quantize=quantize,
+        append=append,
     )
 
 

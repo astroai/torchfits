@@ -426,7 +426,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`) |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
 | `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector or N-D cells and `schema=` `tdim` raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
-| `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. Not supported for batch streams (`ValueError`). |
+| `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. For a batch stream the first batch with rows fixes each column's scale (see [`table.writer()`](#tablewriter)). |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
 
 `schema` scaling and nulls describe **stored** values:
@@ -490,11 +490,13 @@ Open an incremental writer: the write-side counterpart of `table.reader()`.
 
 ```python
 torchfits.table.writer(path, *, schema=None, header=None, overwrite=False,
-                       extname=None, table_type="binary", checksum=False)
+                       extname=None, table_type="binary", checksum=False,
+                       quantize=None, append=False)
 ```
 
 **Returns:** a `TableWriter` with `write(batch)`, `close()`, `abort()`,
-`num_rows` and `closed`; it is a context manager (`close()` on a clean exit,
+`num_rows`, `hdu` (the table's HDU index in the published file) and
+`closed`; it is a context manager (`close()` on a clean exit,
 `abort()` on an exception). A batch is anything `table.write()` accepts as a
 single table: a `pyarrow.RecordBatch` or `Table`, a column dict, or a
 pandas/polars/astropy table.
@@ -502,6 +504,13 @@ pandas/polars/astropy table.
 ```python
 with torchfits.table.writer("out.fits", extname="CAT", checksum=True) as w:
     for batch in torchfits.table.scan("big.fits", columns=["ID", "FLUX"]):
+        w.write(batch)
+
+# Add a second, quantized table HDU to the same file
+with torchfits.table.writer(
+    "out.fits", append=True, extname="BRIGHT", quantize={"FLUX": "robust"}
+) as w:
+    for batch in torchfits.table.scan("big.fits", where="MAG < 18"):
         w.write(batch)
 ```
 
@@ -525,9 +534,31 @@ with torchfits.table.writer("out.fits", extname="CAT", checksum=True) as w:
   up front.
 - **Nulls.** As `table.write()`: float nulls become NaN, string nulls
   blanks. An integer column cannot widen to float mid-stream the way the
-  one-shot writer widens a nullable integer column, so nulls in an integer
-  column need a sentinel: `schema={"ID": {"tnull": -1}}` (else `ValueError`).
-  Boolean nulls raise `ValueError`.
+  one-shot writer widens a nullable integer column, so its nulls are stored
+  as a `TNULL` sentinel and read back as nulls. `schema={"ID": {"tnull": -1}}`
+  sets it (values equal to it then read as null too). Otherwise, when the
+  first batch with rows has nulls in the column, the writer picks one: the
+  type's most negative value (`-2**31` for `int32`; the largest value for
+  unsigned types), else the other extreme, else a value just outside the
+  batch's range -- the first one no value of that batch uses (`ValueError`
+  if an 8- or 16-bit column uses every value). A later batch holding that
+  value raises `ValueError` (it would read back as null), and so does a null
+  in a column whose first batch had none (the column was laid out without a
+  `TNULL`; pass `schema=` for it). Boolean nulls raise `ValueError`.
+- **Quantize.** `quantize=` packs float columns to `TFORM=I` with
+  `TSCAL`/`TZERO` as in `table.write()`: the first batch with rows gets
+  exactly the robust range `table.write(quantize=)` would give it, and that
+  scale is fixed for the stream -- later values outside the first batch's
+  range are clipped to it. Every quantized column declares `TNULL = -32767`
+  up front so NaN in any batch reads back as null. A selected column whose
+  later batch is not floating-point raises `TypeError`; binary tables only.
+- **Append.** `append=True` adds the table as a new HDU after the last HDU of
+  an existing `path` (a missing `path` is created as with `append=False`).
+  The new HDU is built in a scratch file next to `path`; at `close()` the file
+  is replaced atomically by its old bytes -- byte-identical -- followed by
+  the new HDU (an extra copy of the existing file, once). `checksum=True`
+  stamps the new HDU only. A failed stream leaves `path` untouched.
+  `append=True` with `overwrite=True` raises `ValueError`.
 - **Empty streams.** A stream with no rows writes a zero-row table when a
   schema is known (a `RecordBatchReader`'s, or a zero-row batch); with no
   batches at all `close()` raises `ValueError` and nothing is written.
@@ -537,9 +568,6 @@ with torchfits.table.writer("out.fits", extname="CAT", checksum=True) as w:
   rows and the heap written so far), so a stream is not limited to a 2 GiB
   heap. `append_rows`, `insert_rows` and `update_rows` widen an existing
   table the same way.
-- Streams always create a new file (`overwrite=` as for `write()`); appending
-  a table HDU to an existing file is not supported -- use
-  `torchfits.insert_hdu` -- and `quantize=` is not available.
 
 Runnable: [`example_table_streaming_write.py`](published-examples/example_table_streaming_write.py)
 (Parquet → FITS out of core, filtered FITS → FITS, and a failed stream).

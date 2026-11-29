@@ -57,6 +57,15 @@ without loading them, and compress images with fpack's controls.
   replaced, and cached copies are dropped. In place (not atomic) by default;
   `atomic=True` publishes an edited copy instead.
 
+- **Streaming table writes: append, quantize, integer nulls.**
+  `table.writer(path, append=True)` adds the table as a new HDU of an
+  existing file (published atomically on close, the file's HDUs
+  byte-identical); `quantize=` works on streams (`table.writer` and
+  `table.write` of batches), with the scale fixed by the first batch; and an
+  integer column with nulls no longer needs `schema={"col": {"tnull": ...}}`:
+  the writer picks a `TNULL` the first batch does not use (a later value equal
+  to it raises).
+
 - **Native `where=` without PyTorch.** `table.read`, `table.scan`,
   `table.scan_torch(where=...)` (new) and the table datasets evaluate a
   conjunction of numeric comparisons natively, one row window at a time, and
@@ -285,6 +294,10 @@ Runnable examples for each feature:
   not after the 1 s metadata validation window, and the read cache never
   serves a result read from a file version the path no longer names.
 - `append_rows` / `insert_rows` fill an omitted float column with NaN (was 0).
+- Streamed table writes (`table.writer`, `table.write` of batches): an
+  integer column with nulls in its first batch gets an automatic `TNULL`
+  (was `ValueError` without `schema=`), and `quantize=` is accepted (was
+  `ValueError`).
 - Quantized float compression keeps NaN pixels (1.3 wrote garbage values).
 - `fits_collate_fn` raises `ValueError` (not `RuntimeError`) for a ragged
   batch, naming the field and suggesting `pad=True`; it now collates
