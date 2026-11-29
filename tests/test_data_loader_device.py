@@ -381,11 +381,34 @@ def test_local_dataset_skips_remote_checks_per_item(tmp_path, monkeypatch):
     monkeypatch.setattr(datasets, "is_remote_url", lambda p: calls.append(p) or False)
     for i in range(3):
         ds[i]
-    assert calls == []
+    assert calls == ds.files  # only each item's own path, not the whole list
     # Replacing the file list is noticed.
+    calls.clear()
     ds.files = list(ds.files) + ["https://example.invalid/x.fits"]
     assert datasets._item_read_path(ds, 0) == ds.files[0]
-    assert calls  # re-checked against the new list
+    assert len(calls) > 1  # re-checked against the new list
+
+
+def test_item_edited_to_a_remote_url_in_place_is_fetched(tmp_path, monkeypatch):
+    """An entry changed in place after the first read (same list object,
+    same length) is still resolved as remote, not handed to CFITSIO raw."""
+    from torchfits.data import datasets
+
+    ds = FitsImageDataset(_images(tmp_path, 3))
+    ds[0]
+    resolved = []
+
+    def fake_resolve(path, *, prefetch_ahead=None, cache_dir=None, scope=None):
+        resolved.append(path)
+        return ds.files[0]
+
+    monkeypatch.setattr(datasets, "_local_read_path", fake_resolve)
+    ds.files[1] = "vos:project/x.fits"
+    ds[1]
+    assert resolved == ["vos:project/x.fits"]
+    ds.files[2] = "https://example.invalid/y.fits"
+    assert datasets._item_read_path(ds, 2) == ds.files[0]
+    assert resolved[-1] == "https://example.invalid/y.fits"
 
 
 def test_table_batched_fetch_behaves_like_a_list(tmp_path):

@@ -329,18 +329,24 @@ def _local_read_path(
 def _item_read_path(dataset: Any, idx: int) -> str:
     """Local path of map-style item *idx*, prefetching the next remote files.
 
-    A dataset whose files are all local (the usual case) skips the remote
-    checks on every item; the answer is computed once per dataset object.
+    Whether *this* item is remote is checked on every call (a prefix test),
+    so an entry edited in place (``ds.files[i] = "vos:..."``) is still
+    downloaded instead of reaching CFITSIO as a raw URL. Only the look-ahead
+    prefetch for a local item is skipped when every file was local, an
+    answer cached per file list (identity and length): a stale answer can
+    only cost a missed prefetch, never a wrong read.
     """
     files = dataset.files
-    cached = dataset.__dict__.get("_all_local_files")
-    if cached is None or cached[0] is not files or cached[1] != len(files):
-        cached = (files, len(files), not any(is_remote_url(f) for f in files))
-        dataset.__dict__["_all_local_files"] = cached
-    if cached[2]:
-        return files[idx]  # type: ignore[no-any-return]
+    path = files[idx]
+    if not is_remote_url(path):
+        cached = dataset.__dict__.get("_all_local_files")
+        if cached is None or cached[0] is not files or cached[1] != len(files):
+            cached = (files, len(files), not any(is_remote_url(f) for f in files))
+            dataset.__dict__["_all_local_files"] = cached
+        if cached[2]:
+            return path  # type: ignore[no-any-return]
     return _local_read_path(
-        files[idx], prefetch_ahead=files[idx + 1 : idx + 3], cache_dir=dataset.cache_dir
+        path, prefetch_ahead=files[idx + 1 : idx + 3], cache_dir=dataset.cache_dir
     )
 
 
