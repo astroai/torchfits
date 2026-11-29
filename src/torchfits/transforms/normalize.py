@@ -419,7 +419,7 @@ class MinMaxNormalize(FITSTransform):
                 flux,
                 self.dim,
                 mask=effective,
-                valid=None if effective is None else view.invalid,
+                valid=view.invalid,
             )
             # All-masked / all-NaN groups come back as +inf / -inf.
             invalid = ~(torch.isfinite(vmin) & torch.isfinite(vmax))

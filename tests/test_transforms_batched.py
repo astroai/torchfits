@@ -380,11 +380,10 @@ def _check(
     # (1) no data in -> NaN out
     if not bool(out[invalid].isnan().all()):
         failures.append(f"{tag}: invalid pixel came back finite")
-    # (2) data in -> a finite value out (clips may NaN what they reject)
+    # (2) data in -> a finite value out (the clips here fill what they
+    # reject with a mean or median, never NaN)
     valid_out = out[~invalid]
-    if not name.startswith("SigmaClip") and not bool(
-        torch.isfinite(valid_out.float()).all()
-    ):
+    if not bool(torch.isfinite(valid_out.float()).all()):
         failures.append(f"{tag}: valid pixel came back non-finite")
     # (3) inverses
     if name in INVERTIBLE and x.dtype in (torch.float32, torch.float64):

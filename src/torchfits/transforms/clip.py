@@ -18,6 +18,17 @@ from .helpers import (
 )
 
 
+def _unflatten_full(
+    flat: torch.Tensor, shape: torch.Size, dims: Tuple[int, ...]
+) -> torch.Tensor:
+    """Inverse of ``_flatten_dims``: ``(*kept, n)`` back to *shape*."""
+    keep_dims = [d for d in range(len(shape)) if d not in dims]
+    order = keep_dims + list(dims)
+    moved = flat.reshape([shape[d] for d in order])
+    inverse = [order.index(d) for d in range(len(shape))]
+    return moved.permute(*inverse)
+
+
 class SigmaClip(FITSTransform):
     """Iterative sigma-clipping outlier rejection.
 
@@ -116,39 +127,53 @@ class SigmaClip(FITSTransform):
             # Seed with the valid-element mask: excludes user-masked
             # positions AND non-finite values even without an explicit mask,
             # so a single NaN cannot poison mean/std into wiping the frame.
-            internal_mask = _get_valid_mask(data, effective)
-            if internal_mask.shape != data.shape:
-                internal_mask = internal_mask.expand(data.shape)
-            masked_buf = torch.empty_like(data)
-            zero = data.new_zeros(())
-            for _ in range(self.max_iter):
-                # Zero out masked-out positions, sum, and count.
-                torch.where(internal_mask, data, zero, out=masked_buf)
-                x_flat = _flatten_dims(masked_buf, dims)
-                total_cnt = _flatten_dims(internal_mask, dims).sum(
-                    dim=-1, keepdim=True, dtype=data.dtype
-                )
-                mean_v = x_flat.sum(dim=-1, keepdim=True) / torch.clamp_min(
-                    total_cnt, 1.0
-                )
-                mean_v_full = _unflatten_result(mean_v, data.shape, dims)
-                # Population variance about the mean, from the same buffer.
-                masked_buf.sub_(mean_v_full).pow_(2)
-                torch.where(internal_mask, masked_buf, zero, out=masked_buf)
-                var = _flatten_dims(masked_buf, dims).sum(
-                    dim=-1, keepdim=True
-                ) / torch.clamp_min(total_cnt, 1.0)
-                std_v_full = _unflatten_result(
-                    torch.sqrt(torch.clamp_min(var, 0.0)), data.shape, dims
-                )
-                new_mask = (data >= mean_v_full - self.n_sigma * std_v_full) & (
-                    data <= mean_v_full + self.n_sigma * std_v_full
-                )
-                new_mask = new_mask & internal_mask
-                if _can_sync(data) and torch.equal(new_mask, internal_mask):
-                    break
-                internal_mask = new_mask
+            # (the view already built exactly this mask for the output)
+            valid = (
+                view.invalid
+                if view.invalid is not None
+                else _get_valid_mask(data, effective)
+            )
+            if valid.shape != data.shape:
+                valid = valid.expand(data.shape)
+            # Work on every group's pixels along one trailing axis (views for
+            # the usual trailing dims), in buffers allocated once: each pass
+            # is a handful of in-place elementwise ops and float reductions.
+            x_flat = _flatten_dims(data, dims)
+            clean = torch.where(_flatten_dims(valid, dims), x_flat, 0.0)
+            # (own buffers: the loop writes into them, valid must survive)
+            keep = _flatten_dims(valid, dims).clone(
+                memory_format=torch.contiguous_format
+            )
+            spare = torch.empty_like(keep)
+            above = torch.empty_like(keep)
+            weight = keep.to(data.dtype)
+            dev = torch.empty_like(clean)
+            # Sum and sum of squares about a per-group point near the mean
+            # (a sampled median) are well conditioned in one pass.
+            center = _flatten_dims(
+                _median(data, dims, mask=valid, max_samples=4096), dims
+            )
+            center = torch.where(torch.isfinite(center), center, 0.0)
 
+            def moments(c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                n = torch.clamp_min(weight.sum(dim=-1, keepdim=True), 1.0)
+                torch.sub(clean, c, out=dev).mul_(weight)
+                m1 = dev.sum(dim=-1, keepdim=True) / n
+                m2 = torch.linalg.vector_norm(dev, dim=-1, keepdim=True).square() / n
+                return c + m1, torch.clamp_min(m2 - m1 * m1, 0.0)
+
+            for _ in range(self.max_iter):
+                center, var = moments(center)
+                std = torch.sqrt(var)
+                torch.ge(x_flat, center - self.n_sigma * std, out=spare)
+                torch.le(x_flat, center + self.n_sigma * std, out=above)
+                spare.logical_and_(above).logical_and_(keep)
+                if _can_sync(data) and torch.equal(spare, keep):
+                    break
+                keep, spare = spare, keep
+                weight.copy_(keep)
+
+            internal_mask = _unflatten_full(keep, data.shape, dims)
             self._last_mask = internal_mask
 
             # Keep the rejection visible: clipped/masked positions become NaN
@@ -156,17 +181,13 @@ class SigmaClip(FITSTransform):
             if self.fill == "nan":
                 fill_val = data.new_full((), float("nan"))
             elif self.fill == "mean":
-                # Fill clipped values with the per-group mean of kept pixels.
-                torch.where(internal_mask, data, zero, out=masked_buf)
-                cnt = _flatten_dims(internal_mask, dims).sum(
-                    dim=-1, keepdim=True, dtype=data.dtype
-                )
-                fill_val = _unflatten_result(
-                    _flatten_dims(masked_buf, dims).sum(dim=-1, keepdim=True)
-                    / torch.clamp_min(cnt, 1.0),
-                    data.shape,
-                    dims,
-                )
+                # Fill clipped values with the per-group mean of kept pixels
+                # (0 for a group with none).
+                weight.copy_(keep)
+                fill_mean, _ = moments(center)
+                kept_any = weight.sum(dim=-1, keepdim=True) > 0
+                fill_mean = torch.where(kept_any, fill_mean, 0.0)
+                fill_val = _unflatten_result(fill_mean, data.shape, dims)
             else:
                 # Median fill over the same groups the thresholds used
                 # (dim=() fills globally); masked positions are excluded by

@@ -124,6 +124,18 @@ def _mask_fill(x: torch.Tensor, mode: str) -> torch.Tensor:
     )
 
 
+def _finite(x: torch.Tensor) -> torch.Tensor:
+    """``torch.isfinite`` in two elementwise passes instead of four.
+
+    ``|x| < inf`` is False for NaN and for +-inf, True otherwise -- the same
+    mask as ``torch.isfinite`` (which ATen composes from ``x == x`` and
+    ``|x| != inf``). Non-float tensors are all finite.
+    """
+    if not (x.dtype.is_floating_point or x.dtype.is_complex):
+        return torch.ones_like(x, dtype=torch.bool)
+    return x.abs() < float("inf")
+
+
 def _get_valid_mask(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
     """Combine an optional explicit mask with an implicit non-finite mask.
 
@@ -133,7 +145,7 @@ def _get_valid_mask(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
     poisons mean/std into wiping the frame (and matches the ``isfinite``
     convention already used by the weighted stats and IRAF zscale paths).
     """
-    valid = torch.isfinite(x)
+    valid = _finite(x)
     if mask is not None:
         valid = valid & mask.to(torch.bool)
     return valid
@@ -274,7 +286,7 @@ def _group_values(
         flat = flat.index_select(-1, idx)
         mflat = None if mflat is None else mflat.index_select(-1, idx)
     flat = _stats_upcast(flat)
-    valid = torch.isfinite(flat)
+    valid = _finite(flat)
     if mflat is not None:
         valid = valid & mflat
     return torch.where(valid, flat, _mask_fill(flat, "nan")), shape_out
@@ -864,7 +876,7 @@ def _zscale_iraf(
         n = int(flat.shape[-1])
         groups = math.prod(int(s) for s in flat.shape[:-1])
         sample = flat.reshape(groups, n)
-        valid = torch.isfinite(sample)
+        valid = _finite(sample)
         if mask is not None:
             valid = valid & _flatten_dims(
                 mask.to(torch.bool).expand_as(xf), dims

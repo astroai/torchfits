@@ -9,6 +9,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 import torch
 
+from .helpers import _finite
 from .state import (
     DataState,
     check_state,
@@ -431,7 +432,7 @@ class FITSTransform:
         declared = mask if mask is not None else own
         invalid = declared
         if invalid is not None or flux.is_floating_point():
-            finite = torch.isfinite(flux)
+            finite = _finite(flux)
             invalid = finite if invalid is None else (invalid.to(torch.bool) & finite)
         return PayloadView(
             original=x,
