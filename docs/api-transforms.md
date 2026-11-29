@@ -145,6 +145,141 @@ The exception is a transform that is a *declared* identity for its input:
 statistic to exclude the pixel from and nothing was amplified, so they do not
 invent one.
 
+### Batches, axes and devices
+
+Every transform and helper takes a single image `(H, W)`, a cube `(C, H, W)`
+or a batch `(B, C, H, W)` — the batch is processed in the same tensor passes,
+never one sample at a time in Python. One rule fixes which pixels share a
+statistic:
+
+- Statistics are computed over `dim` — the trailing spatial dims `(-2, -1)`
+  by default — and **every other dim indexes its own group**. A
+  `(B, C, H, W)` batch therefore gets one median (min, quantile, zscale
+  limit, …) per image and band; each image comes back exactly as if it had
+  been passed alone.
+- `dim=(-3, -2, -1)` makes the group one whole sample (all bands together:
+  one scale per image, colour ratios preserved).
+- `GlobalScalarNorm` and `InterquantileScale` default to `dim=None`, which
+  reduces over **every** dim, the batch included. On a batch, pass
+  `dim=(-3, -2, -1)` (or `(-2, -1)`) so samples do not share a statistic.
+- `MeshBackgroundSubtract` always tiles the two trailing dims; `rgb()` takes
+  a `(B, C, H, W)` batch and returns `(B, H, W, 3)`.
+
+```python
+from torchfits.transforms import (
+    ArcsinhStretch,
+    Compose,
+    InterquantileScale,
+    MeshBackgroundSubtract,
+    rgb,
+)
+
+batch = 100.0 + torch.randn(16, 3, 64, 64)  # (B, C, H, W); .to("cuda") works the same
+batch_pipeline = Compose(
+    [
+        MeshBackgroundSubtract(mesh=(4, 4)),  # a sky map per image and band
+        ArcsinhStretch(a=0.1),
+        InterquantileScale(dim=(-3, -2, -1)),  # one scale per image
+    ]
+)
+model_input = batch_pipeline(batch)
+previews = rgb(batch)  # (16, 64, 64, 3)
+```
+
+Transforms run on whatever device the input lives on (CPU, CUDA, MPS) and
+never read a value back to the host on the way: no `.item()`, no
+`.cpu()`, no Python branch on a tensor value and no output whose shape depends
+on the data, so a pipeline never stalls the device queue. Iterative clips
+(`SigmaClip`, the per-tile clip of `MeshBackgroundSubtract`, IRAF zscale)
+stop early once nothing changes only for CPU tensors, where checking is free;
+on an accelerator they run their fixed number of passes, which gives the
+same result. Sampled statistics (below) use a fixed seed, so every transform
+is deterministic: the same input gives the same output on every call and
+every device.
+
+### Missing data, NaN and dtypes
+
+One table covers every transform (identity transforms excepted, see
+[Masks](#masks)):
+
+| Input | In the statistics | Output flux | Output `ivar` |
+|---|---|---|---|
+| `mask` `False` (argument or payload field) | excluded | `NaN` | `0` |
+| `NaN`, `+inf` or `-inf` | excluded | `NaN` | `0` |
+| `ivar` `0`, negative or non-finite | used as usual; weight 0 with `weighted=True` | transformed as usual | propagated (stays `0`) |
+| A group (image, band, tile) with no valid pixel | `NaN` | `NaN` | `0` |
+| A constant group (spread 0) | spread 0 | `0` for every centring or `[0, 1]` normalizer; `1` for `GlobalScalarNorm`; `x / eps` for zero-preserving `SigmaNormalize` / `InterquantileScale` | scaled like the flux |
+| Saturated pixels (many equal values) | ordinary ties: medians and quantiles interpolate exactly as `numpy` does | transformed as usual | as usual |
+| An empty tensor (any zero-size dim) | — | empty, same shape, output dtype as below | empty |
+| A pixel `SigmaClip` / `AsymmetricSigmaClip` rejects | excluded from later passes | the `fill` value (`NaN` with `fill="nan"`) | passed through (with a warning) |
+
+Mask a pixel whose `ivar` you do not trust with
+`combine_masks(mask, mask_from_ivar(ivar))`; transforms never drop a pixel
+for its `ivar` alone.
+
+Dtypes:
+
+| Input dtype | Output dtype |
+|---|---|
+| `float32`, `float64` | the same |
+| `float16`, `bfloat16` | the same; statistics and arithmetic run in `float32`, and a `float16` result too large for `float16` saturates at ±65504 instead of becoming `inf` |
+| integer | `float` (never truncated): `float32`; `int64` through a statistics transform gives `float64` |
+
+A floating `ivar` companion keeps its own dtype the same way.
+
+### Accuracy of the robust statistics
+
+Medians, MADs, percentiles and quantiles (every transform built on them:
+`RobustNormalize`, `SigmaNormalize`, `BackgroundSubtract`, `ZScaleNormalize`,
+`PercentileClipNormalize`, `GlobalScalarNorm(stat="median")`,
+`InterquantileScale`, `AsymmetricSigmaClip`, `estimate_background`,
+`zscale_limits`) take an `exact` flag:
+
+- **Groups of up to 131,072 pixels are always exact** — every cutout up to
+  362 × 362 — and match `numpy.nanmedian` / `numpy.nanpercentile` (linear
+  interpolation).
+- A larger group with `exact=False` (the **default**) reads a fixed, seeded,
+  stratified subsample of 131,072 of its pixels — one pixel drawn at random
+  from each of 131,072 equal runs of the frame, the same pixels on every call
+  and every device. The result is the exact quantile of a rank within about
+  `sqrt(q (1 - q) / 131072)` of `q`: ±0.14 % in rank for the median, ±0.03 %
+  for the 1st/99th percentile (one standard error).
+- `exact=True` uses every pixel: the full-frame result of earlier releases,
+  bit for bit.
+
+Minima and maxima (`MinMaxNormalize`, the zscale clamps) are always exact,
+`SigmaClip` (mean/std) always reads every pixel, and weighted statistics
+(`weighted=True`) are always exact. `MeshBackgroundSubtract(exact=False)`
+reads 4,096 stratified pixels per tile (tiles up to 4,096 pixels are exact);
+`exact=True` reads them all.
+
+Measured on a 2048 × 2048 `float32` sky frame (σ ≈ 11.3, gradient, sources,
+cosmic rays, NaN holes), CPU, against astropy 8.0 / photutils 3.1 / numpy:
+
+| Statistic | Reference | Fast (default) vs reference | `exact=True` vs reference |
+|---|---|---|---|
+| median + MAD std (`estimate_background`) | `np.nanmedian`, `astropy.stats.mad_std` | median 0.001 σ, std 0.12 % | equal (to float32 rounding) |
+| 1st / 99th percentile | `np.nanpercentile` | 0.65 % of the p1–p99 span | equal |
+| `zscale_limits(algorithm="iraf")` | `ZScaleInterval().get_limits` | relative 3e-8 (always exact) | — |
+| `SigmaClip(fill="nan")` mask | `sigma_clip(cenfunc="mean", stdfunc="std", maxiters=5)` | 9 of 4.2 M pixels differ (float32 rounding at the threshold; identical in float64) | — |
+| `AsymmetricSigmaClip` mask | `sigma_clip(cenfunc="median", stdfunc="mad_std", maxiters=1)` | 147 of 4.2 M pixels differ (threshold ties) | identical |
+| `MeshBackgroundSubtract` tile grid (8×8, unfiltered) | `Background2D(MedianBackground, SigmaClip(median, mad_std, maxiters=5))` | max 0.038 σ | identical |
+
+At 128 × 128 every row is exact. Time for that one 2048 × 2048 frame on a
+shared 4-core CPU (best of 3; the same calls run unchanged on CUDA/MPS):
+
+| Statistic | astropy / photutils / numpy | torchfits default | torchfits `exact=True` |
+|---|---:|---:|---:|
+| median + MAD std | 163 ms | 8 ms | 198 ms |
+| 1st / 99th percentile | 64 ms | 4 ms | 122 ms |
+| zscale (`"iraf"`) | 6 ms | 34 ms | — |
+| sigma clip (mean, std) | 196 ms | 65 ms | — |
+| one-pass median/MAD clip | 204 ms | 15 ms | 185 ms |
+| 8 × 8 mesh background | 92 ms | 34 ms | 216 ms |
+
+On a batch the per-image cost drops further: every image and band shares the
+same tensor passes.
+
 ### Invertibility
 
 | Kind | `inverse()` |
@@ -239,7 +374,7 @@ $$\text{output} = \sqrt{\max(x, 0)}$$
 Data-dependent — compute statistics from the image and cache them for
 inverse transforms. Require float input; see [Invertibility](#invertibility).
 
-### `ZScaleNormalize(contrast=0.25, dim=(-2, -1))`
+### `ZScaleNormalize(contrast=0.25, dim=(-2, -1), *, algorithm="proxy", weighted=False, exact=False)`
 
 IRAF zscale auto-contrast algorithm. Maps the display range `[z1, z2]` to
 `[0, 1]` — pixels outside `[z1, z2]` land outside `[0, 1]` (no clamp on the
@@ -261,6 +396,7 @@ $$\text{output} = \frac{x - z_1}{z_2 - z_1}$$
 | `dim` | `(-2, -1)` | Dimensions for statistics |
 | `algorithm` | `"proxy"` | `"proxy"` = `median ± MAD/contrast` (fast). `"iraf"` = the iterative line-fit IRAF algorithm, matching `astropy.visualization.ZScaleInterval` |
 | `weighted` | `False` | Use inverse-variance weighted limits when the payload carries `ivar` |
+| `exact` | `False` | `"proxy"`: `True` takes the median and MAD from every pixel of groups larger than 131,072 (see [Accuracy](#accuracy-of-the-robust-statistics)); `"iraf"` samples like astropy either way |
 
 !!! info "When to use"
     The standard choice for astronomical image display. Automatically adapts to
@@ -274,7 +410,7 @@ $$\text{output} = \frac{x - z_1}{z_2 - z_1}$$
     runs on GPU, just slower. `zscale_limits(x, algorithm="iraf")` exposes the
     raw limits.
 
-### `RobustNormalize(dim=(-2, -1))`
+### `RobustNormalize(dim=(-2, -1), *, weighted=False, exact=False)`
 
 Subtract median, divide by MAD-derived standard deviation.
 
@@ -288,13 +424,14 @@ where $\text{MAD} = \text{median}(|x - \text{median}(x)|)$.
 |---|---|---|
 | `dim` | `(-2, -1)` | Dimensions for statistics |
 | `weighted` | `False` | Inverse-variance weighted median/MAD when `ivar` is present |
+| `exact` | `False` | `True` reads every pixel of groups larger than 131,072; see [Accuracy](#accuracy-of-the-robust-statistics) |
 
 !!! info "When to use"
     Universal ML preprocessing. Produces zero-mean, unit-variance-like data
     robust to outliers. Use as the last step before feeding to a neural
     network.
 
-### `SigmaNormalize(dim=(-2, -1), stat="mad", zero_preserving=True, eps=1e-12, weighted=False)`
+### `SigmaNormalize(dim=(-2, -1), *, stat="mad", zero_preserving=True, eps=1e-12, weighted=False, exact=False)`
 
 Rescale so the sky noise is unit variance. This is the normalization the
 image foundation-model papers actually use (AstroCLIP / AstroPT style
@@ -320,13 +457,14 @@ $$\text{output} = \frac{x - \text{median}(x)}{\max(\sigma,\ \text{eps})}$$
 | `zero_preserving` | `True` | Divide without subtracting an offset, so zero flux and band ratios survive exactly |
 | `eps` | `1e-12` | Divisor floor for constant groups |
 | `weighted` | `False` | Inverse-variance weighted dispersion |
+| `exact` | `False` | `True` takes the median and MAD from every pixel of groups larger than 131,072; `stat="std"` is always an exact RMS about that median |
 
 !!! info "When to use"
     The default image normalization for survey ML. Keep `zero_preserving=True`
     when colour ratios matter (photometric redshift, multiband classification);
     switch to centered mode when the downstream model expects zero-mean input.
 
-### `BackgroundSubtract(dim=(-2, -1))`
+### `BackgroundSubtract(dim=(-2, -1), *, weighted=False, exact=False)`
 
 Subtract median background level.
 
@@ -338,13 +476,14 @@ $$\text{output} = x - \text{median}(x)$$
 |---|---|---|
 | `dim` | `(-2, -1)` | Dimensions for background estimation |
 | `weighted` | `False` | Use inverse-variance weighted statistics when the payload carries `ivar` |
+| `exact` | `False` | `True` reads every pixel of groups larger than 131,072; see [Accuracy](#accuracy-of-the-robust-statistics) |
 
 !!! info "When to use"
     First step in most image pipelines. Removes the constant sky background
     before stretching or normalization. If the sky is not flat across the
     frame, use `MeshBackgroundSubtract` instead.
 
-### `MeshBackgroundSubtract(mesh=(8, 8), *, n_sigma=3.0, max_iter=5, filter_mesh=True, min_tile_pixels=4, weighted=False)`
+### `MeshBackgroundSubtract(mesh=(8, 8), *, n_sigma=3.0, max_iter=5, filter_mesh=True, min_tile_pixels=4, weighted=False, exact=False)`
 
 SExtractor-style tile-mesh background: estimate the sky independently in each
 of `mesh` tiles (sigma-clipped median), optionally median-filter the tile
@@ -368,13 +507,22 @@ cached from `forward`).
 | `filter_mesh` | `True` | 3×3 median filter the tile grid (stops bright sources imprinting on the sky map) |
 | `min_tile_pixels` | `4` | Below this, a tile falls back to the frame background |
 | `weighted` | `False` | Inverse-variance weighted tile statistics when `ivar` is present |
+| `exact` | `False` | `False` reads a fixed, seeded stratified sample of 4,096 pixels per tile (and checks `min_tile_pixels` against the valid count that sample implies); `True` reads every pixel |
+
+Every tile of every image in a batch is estimated in one pass: one sort per
+tile, after which the sigma clip is index arithmetic on the sorted tile (the
+same result as re-selecting the median and MAD on every pass). The tile grid
+matches photutils `Background2D` with `MedianBackground` and
+`SigmaClip(cenfunc="median", stdfunc="mad_std")` exactly with `exact=True`
+(see [Accuracy](#accuracy-of-the-robust-statistics)); the interpolation is
+bilinear rather than photutils' spline.
 
 !!! info "When to use"
     Wide-field images, mosaics and any frame with real sky gradients. It is
     the difference between a science-ready frame and one with a bright
     gradient baked in. It only *subtracts*, so `ivar` is unchanged.
 
-### `PercentileClipNormalize(lower_pct=1, upper_pct=99, dim=(-2, -1), *, weighted=False)`
+### `PercentileClipNormalize(lower_pct=1, upper_pct=99, dim=(-2, -1), *, weighted=False, exact=False)`
 
 Clip to percentile range, scale to [0, 1]. `inverse()` is **approximate** —
 values clipped by the clamp cannot be recovered exactly.
@@ -391,6 +539,7 @@ $$\text{output} = \frac{\text{clamp}(x,\ \text{lower},\ \text{upper}) - \text{lo
 | `upper_pct` | `99.0` | Upper percentile (same constraint; equal to `lower_pct` gives a constant frame) |
 | `dim` | `(-2, -1)` | Dimensions for quantile computation |
 | `weighted` | `False` | Inverse-variance weighted percentiles when the payload carries `ivar` |
+| `exact` | `False` | `True` reads every pixel of groups larger than 131,072; see [Accuracy](#accuracy-of-the-robust-statistics) |
 
 !!! info "When to use"
     More aggressive than zscale — hard-clips outliers. Good for display when
@@ -412,7 +561,7 @@ $$\text{output} = \frac{x - \min(x)}{\max(x) - \min(x)}$$
     Simple normalization when you know the data has no outliers. Avoid for
     astronomical images — a single bright star dominates the range.
 
-### `GlobalScalarNorm(stat="median", dim=None, *, weighted=False)`
+### `GlobalScalarNorm(stat="median", dim=None, *, weighted=False, exact=False)`
 
 Divide by a single scalar statistic. Minimal linear prep.
 
@@ -426,14 +575,15 @@ $\sqrt{\text{mean}(x^2)}$ (RMS).
 | Param | Default | Description |
 |---|---|---|
 | `stat` | `"median"` | `"median"`, `"max"`, `"mean"`, or `"rms"` |
-| `dim` | `None` | Dimensions (None = all) |
+| `dim` | `None` | Dimensions (None = all, **including a batch dim**: pass `(-3, -2, -1)` for one scalar per sample) |
 | `weighted` | `False` | Inverse-variance weighted statistic when the payload carries `ivar` |
+| `exact` | `False` | `stat="median"` only: `True` reads every pixel of groups larger than 131,072; `max`, `mean` and `rms` are always exact |
 
 !!! info "When to use"
     When you want the simplest possible normalization — just scale by the
     typical value. Good for quick per-image scaling before comparison.
 
-### `InterquantileScale(q_low=0.05, q_high=0.95, dim=None, zero_preserving=True, eps=1e-9, *, weighted=False)`
+### `InterquantileScale(q_low=0.05, q_high=0.95, dim=None, zero_preserving=True, eps=1e-9, *, weighted=False, exact=False)`
 
 Zero-preserving or centered interquantile scale normalization.
 
@@ -456,10 +606,11 @@ $$\text{output} = \frac{x - \text{median}(x)}{s}$$
 |---|---|---|
 | `q_low` | `0.05` | Lower quantile (0.0 to 1.0) |
 | `q_high` | `0.95` | Upper quantile (0.0 to 1.0) |
-| `dim` | `None` | Dimensions for joint quantiles (None = all dims) |
+| `dim` | `None` | Dimensions for joint quantiles (None = all dims, **including a batch dim**: pass `(-3, -2, -1)` for one scale per sample) |
 | `zero_preserving` | `True` | Scale without subtracting offset (preserves colours and zero-point) |
 | `eps` | `1e-9` | Positive, finite divisor floor |
 | `weighted` | `False` | Use inverse-variance weighted quantiles when a payload provides `ivar` |
+| `exact` | `False` | `True` reads every pixel of groups larger than 131,072; see [Accuracy](#accuracy-of-the-robust-statistics) |
 
 `compute_scale(x, mask=None)` returns $s$ for the same tensor, payload, mask,
 weighting, and dimensions as `forward()`. It does not change the cached
@@ -515,14 +666,19 @@ Iterative sigma-clipping with mean or median fill.
 | `n_sigma` | `3.0` | Clipping threshold; must be > 0 |
 | `max_iter` | `5` | Max iterations; must be >= 1 |
 | `dim` | `(-2, -1)` | Dimensions for statistics |
-| `fill` | `"mean"` | `"mean"` or `"median"` replacement |
+| `fill` | `"mean"` | `"mean"`, `"median"`, or `"nan"` (keeps the rejection visible) |
+
+The kept/rejected mask is the one `astropy.stats.sigma_clip(data, sigma=n_sigma,
+maxiters=max_iter, cenfunc="mean", stdfunc="std")` computes, up to float32
+rounding at the threshold (see [Accuracy](#accuracy-of-the-robust-statistics)).
+`dim=()` clips over every dim at once.
 
 !!! info "When to use"
     Standard for cleaning cosmic rays and hot pixels from images. Use
     `fill="median"` for more robust replacement in the presence of many
     outliers.
 
-### `AsymmetricSigmaClip(n_low=3.0, n_high=3.0, dim=(-2,-1), fill="median", *, weighted=False)`
+### `AsymmetricSigmaClip(n_low=3.0, n_high=3.0, dim=(-2,-1), fill="median", *, weighted=False, exact=False)`
 
 One-pass asymmetric sigma-clip via `estimate_background` (median + MAD).
 
@@ -539,6 +695,7 @@ Outliers replaced with the median (`fill="median"`) or NaN (`fill="nan"`).
 | `dim` | `(-2, -1)` | Dimensions for statistics |
 | `fill` | `"median"` | `"median"` or `"nan"` (keeps the rejection visible) |
 | `weighted` | `False` | Inverse-variance weighted median/MAD when `ivar` is present |
+| `exact` | `False` | `True` takes the median and MAD from every pixel of groups larger than 131,072 (the clip itself always applies to every pixel) |
 
 !!! info "When to use"
     Faster than iterative sigma-clip. Use different `n_low`/`n_high` when
@@ -602,8 +759,8 @@ clean = SigmaNormalize(weighted=True)({"flux": flux, "ivar": ivar, "mask": valid
 | Function | Role |
 |---|---|
 | `safe_arcsinh`, `safe_log` | Numerically stable stretch primitives |
-| `estimate_background(x, dim, mask=None, ivar=None, weighted=False)` | Shared robust median/MAD estimator for normalizers and clippers |
-| `zscale_limits(x, contrast=0.25, algorithm="proxy")` | IRAF-style zscale limit finder used by `ZScaleNormalize` |
+| `estimate_background(x, dim=(-2, -1), mask=None, *, ivar=None, weighted=False, exact=False)` | Shared robust median/MAD estimator for normalizers and clippers; returns `(median, 1.4826 × MAD)` with the reduced dims kept |
+| `zscale_limits(x, contrast=0.25, dim=(-2, -1), mask=None, *, ivar=None, weighted=False, algorithm="proxy", n_samples=1000, exact=False)` | IRAF-style zscale limit finder used by `ZScaleNormalize`; `algorithm="iraf"` matches `astropy.visualization.ZScaleInterval` |
 
 ---
 
@@ -624,6 +781,10 @@ $$\text{output} = \text{BSCALE} \cdot x + \text{BZERO}$$
 
 Factory: `FITSHeaderScale.from_header(header)` — extracts BSCALE/BZERO from
 a FITS header dict.
+
+A bare tensor follows the same missing-data rule as a payload: a `mask=`
+blanks its pixels and non-finite input comes back `NaN` (the identity
+`bscale=1, bzero=0` returns its input untouched).
 
 ### `FITSScaleColumns(scales)`
 
@@ -666,7 +827,7 @@ Auto-normalize from BITPIX/BSCALE/BZERO. Integer types mapped to [0, 1].
 | Param | Default | Description |
 |---|---|---|
 | `header` | *(required)* | FITS header dict |
-| `scale_floats` | `False` | Also normalize float data |
+| `scale_floats` | `False` | Also normalize float data (min/max over the whole tensor, every dim) |
 
 ---
 
@@ -714,7 +875,9 @@ Auto RGB from 1–7 aligned images (or one `(C, H, W)` cube). Band order is
 **shortest wavelength first**: `rgb(g, r, i)` or `rgb(u, g, r, i, z)`.
 Returns a `[H, W, 3]` `float32` tensor in `[0, 1]` after sRGB encoding;
 `dtype=` casts the result to another floating dtype (integer dtypes raise
-`TypeError`).
+`TypeError`). A batch — one `(B, C, H, W)` tensor or separate `(B, H, W)`
+bands — returns `[B, H, W, 3]`; each image is scaled (sky, MAD, scene choice,
+stretch) on its own statistics, exactly as if it were passed alone.
 
 Uncalibrated (default) subtracts each band's sky median and divides by MAD
 so ADU scale and sky pedestals do not paint the colour. `calibrated=True`
