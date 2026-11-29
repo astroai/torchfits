@@ -809,3 +809,61 @@ def test_datasets_serve_compressed_tables(pair):
     assert len(a) == len(b)
     for x, y in zip(a, b):
         _same_torch(x, y)
+
+
+def test_rewritten_file_is_not_read_stale(tmp_path):
+    path = str(tmp_path / "re.fits")
+    for value in (1, 2, 3):  # same size, rewritten within one timestamp tick
+        torchfits.table.write(
+            path,
+            {"a": np.full(500, value, dtype=np.int32)},
+            compress=True,
+            overwrite=True,
+        )
+        assert torchfits.table.read(path, 1).column("a").to_pylist() == [value] * 500
+        assert torchfits.table.read_torch(path, 1)["a"][0].item() == value
+
+
+_WORKER_SCRIPT = textwrap.dedent(
+    """
+    import sys
+    import numpy as np
+    import torch
+    import torchfits
+    from torchfits._table import ztable
+    from torchfits.data import FitsTableIterableDataset
+
+    ztable._MIN_AGE_NS = 0  # trust the just-written file's version
+    path = sys.argv[1]
+    ds = FitsTableIterableDataset(path, hdu=1, columns=["a"], batch_size=100)
+    loader = torch.utils.data.DataLoader(
+        ds, batch_size=None, num_workers=2, multiprocessing_context="fork"
+    )
+    total = sum(int(batch["a"].sum()) for batch in loader)
+    assert total == int(np.arange(1000).sum()), total
+    print("ok")
+    """
+)
+
+
+def test_worker_processes_remove_their_decoded_copies(tmp_path):
+    path = str(tmp_path / "w.fits")
+    torchfits.table.write(
+        path, {"a": np.arange(1000, dtype=np.int64)}, compress=True, tile_rows=128
+    )
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    script = tmp_path / "workers.py"
+    script.write_text(_WORKER_SCRIPT)
+    proc = subprocess.run(
+        [sys.executable, str(script), path],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env={**os.environ, "TMPDIR": str(tmp)},
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert proc.stdout.strip().endswith("ok")
+    assert [
+        p.name for p in tmp.iterdir() if p.name.startswith("torchfits-ztable")
+    ] == []

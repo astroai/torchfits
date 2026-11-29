@@ -41,6 +41,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Sequence
@@ -231,7 +232,10 @@ def uncompressed_header_text(text: str) -> str:
     cards = _cards(text)
     if not is_ztable_cards(cards):
         return text
-    return "".join(uncompressed_cards(cards)) + "END".ljust(80)
+    try:
+        return "".join(uncompressed_cards(cards)) + "END".ljust(80)
+    except ValueError:
+        return text  # a damaged ZTABLE header: its reads report the damage
 
 
 # ---------------------------------------------------------------------------
@@ -567,12 +571,30 @@ _key_locks: dict[tuple[Any, ...], threading.Lock] = {}
 _tmpdir: dict[int, str] = {}
 
 
+# A file version is only trusted for caching once its timestamps are this
+# old: a rewrite within one timestamp tick (2 s on FAT) keeps the same
+# (size, mtime, ctime), so a younger file is looked at again on every read
+# (the native metadata cache applies the same rule).
+_MIN_AGE_NS = 3_000_000_000
+
+
 def _identity(path: str) -> Optional[tuple[Any, ...]]:
+    """A cache key for the version of ``path``; None when it has none (a URL)
+    or is too young to be told from a same-tick rewrite."""
     try:
         st = os.stat(path)
     except (OSError, ValueError, TypeError):
         return None
-    return (os.path.abspath(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) < _MIN_AGE_NS:
+        return None
+    return (
+        os.path.abspath(path),
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
 
 
 def _resolve_index(path: str, hdu: Any) -> Optional[int]:
@@ -604,6 +626,8 @@ def _packed_cards(path: str, index: int) -> Optional[tuple[str, ...]]:
 def ztable_info(path: Any, hdu: Any) -> Optional[tuple[int, tuple[str, ...]]]:
     """``(index, compressed header cards)`` when ``hdu`` of ``path`` is a
     tile-compressed table, else ``None`` (cached per file version)."""
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
     if not isinstance(path, str):
         return None
     ident = _identity(path)
@@ -638,7 +662,22 @@ def _private_dir() -> str:
         if path is None or not os.path.isdir(path):
             path = tempfile.mkdtemp(prefix="torchfits-ztable-")
             _tmpdir[pid] = path
+            # multiprocessing children (DataLoader workers) leave through
+            # os._exit, which skips atexit but runs these finalizers.
+            from multiprocessing import util
+
+            util.Finalize(None, _cleanup, exitpriority=0)
         return path
+
+
+def _after_fork_in_child() -> None:
+    global _lock
+    _lock = threading.Lock()
+    _key_locks.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 @atexit.register
@@ -795,6 +834,7 @@ def localize(
         except (TypeError, ValueError):
             row_ranges = None  # the read reports its own argument error
     index, packed = info
+    path = os.fspath(path)
     plain = uncompressed_cards(packed)
     geom = _geometry(packed, plain)
     names: Optional[list[str]] = list(columns) if columns else None
@@ -805,7 +845,10 @@ def localize(
         names = None if extra is None else [*names, *extra]
     cols = _column_indices(plain, names)
     tiles = _tile_set(geom, row_ranges)
-    ident = _identity(path) or (path, os.getpid())
+    ident = _identity(path)
+    if ident is None:
+        # No trusted version: decode for this read only (dropped first).
+        ident = (path, os.getpid(), time.monotonic_ns())
     key = (ident, index)
     with _lock:
         for entry in _entries.get(key, []):
