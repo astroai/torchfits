@@ -415,9 +415,19 @@ def _decompress_to(input_path: str, output_path: str) -> None:
             continue
         header = torchfits.read_header(output_path, index)
         leaked = [key for key in _RESTORE_CARDS if key in header]
+        # fpack names an unnamed image 'COMPRESSED_IMAGE'; CFITSIO (funpack,
+        # imcopy) treats that EXTNAME as compression bookkeeping and drops it.
+        if str(header.get("EXTNAME", "")).strip() == "COMPRESSED_IMAGE":
+            leaked.append("EXTNAME")
+        # ZHECKSUM/ZDATASUM: the original HDU carried checksums. funpack
+        # writes fresh ones for the expanded HDU; so does decompress.
+        had_sums = "ZHECKSUM" in header or "ZDATASUM" in header
         for key in leaked:
             torchfits.io._delete_header_key_if_supported(output_path, index, key)
-        if leaked:
+        if had_sums:
+            torchfits.write_checksums(output_path, index)
+            torchfits.io._invalidate_path_caches(output_path)
+        elif leaked:
             _refresh_checksums(output_path, index)
 
 

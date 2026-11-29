@@ -319,6 +319,26 @@ def test_decompress_restores_primary_image_layout(tmp_path):
     assert "ZSIMPLE" not in header
 
 
+def test_decompress_drops_fpack_default_extname(tmp_path):
+    """fpack names an unnamed image EXTNAME = 'COMPRESSED_IMAGE'; funpack
+    drops that card on expansion, and so does ``decompress`` (a real
+    EXTNAME is kept)."""
+    src = tmp_path / "img.fits"
+    image = torch.arange(12, dtype=torch.int16).reshape(3, 4)
+    torchfits.write(str(src), [image, image + 1], header={"OBJECT": "M31"})
+    torchfits.io._write_header_cards_if_supported(str(src), 1, {"EXTNAME": "SCI"})
+    packed = tmp_path / "img.fits.fz"
+    assert main(["compress", str(src), str(packed), "--algorithm", "RICE_1"]) == 0
+    torchfits.io._write_header_cards_if_supported(
+        str(packed), 1, {"EXTNAME": "COMPRESSED_IMAGE"}
+    )
+    restored = tmp_path / "restored.fits"
+    assert main(["decompress", str(packed), str(restored)]) == 0
+    assert "EXTNAME" not in torchfits.read_header(str(restored), 0)
+    assert torchfits.read_header(str(restored), 1)["EXTNAME"] == "SCI"
+    assert torch.equal(torchfits.read_tensor(str(restored), hdu=0), image)
+
+
 def test_decompress_keeps_empty_primary_of_mef(tmp_path):
     # Hand-built: a data-less primary followed by two float32 image extensions.
     def block(cards, data=b""):
