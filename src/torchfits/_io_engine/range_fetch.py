@@ -25,6 +25,7 @@ import http.client
 import logging
 import os
 import queue
+import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -197,6 +198,27 @@ def close_connection_pools() -> None:
         _pools.clear()
     for pool in pools:
         pool.close()
+
+
+_TCP_QUICKACK = getattr(socket, "TCP_QUICKACK", None)
+
+
+def _quickack(conn: http.client.HTTPConnection) -> None:
+    """Ask Linux to ACK the response at once on a reused connection.
+
+    A keep-alive connection leaves TCP's quick-ACK start-up mode, and a
+    server that writes the status line and the body separately (Nagle on
+    its side) then waits for the client's delayed ACK -- 40 ms per ranged
+    GET, more than a WAN round trip. The flag is not sticky, so it is set
+    before every response.
+    """
+    sock = conn.sock
+    if _TCP_QUICKACK is None or sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, _TCP_QUICKACK, 1)
+    except OSError:
+        pass
 
 
 def _stat_from_headers(headers: Any, total: int | None) -> SourceStat | None:
@@ -392,6 +414,7 @@ class HttpRangeSource:
             conn, reused = pool.get(timeout)
             try:
                 conn.request("GET", target, headers=headers)
+                _quickack(conn)
                 response = conn.getresponse()
             except (http.client.HTTPException, ConnectionError, OSError) as exc:
                 conn.close()
