@@ -209,6 +209,11 @@ class HDUList:
                 lazy.close()
             except Exception:
                 pass  # cleanup only: never mask the open error
+            from .._io_engine._hdu_lookup import format_error
+
+            problem = format_error(path)
+            if problem is not None:
+                raise problem from e
             raise RuntimeError(f"Failed to open FITS file '{path}': {str(e)}") from e
 
     def __len__(self) -> int:

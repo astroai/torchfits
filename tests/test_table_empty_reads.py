@@ -148,7 +148,7 @@ def test_schema_with_where_on_zero_row_table_is_typed(tmp_path):
     assert table.schema(path, where="AA > 1") == table.read(path, where="AA > 1").schema
     assert table.schema(path, columns=["BB"], where="AA > 1").names == ["BB"]
     # A bad predicate fails the same way as the read it describes.
-    with pytest.raises(ValueError, match="unknown column"):
+    with pytest.raises(ValueError, match="'NOPE' not found"):
         table.schema(path, where="NOPE > 1")
 
 

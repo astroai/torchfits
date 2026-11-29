@@ -22,7 +22,12 @@ from ._read_scan import (
     _scan_torch_iter,
     _validate_scan_request,
 )
-from ._read_schema import _empty_table_with_schema, _validate_projection_columns, schema
+from ._read_schema import (
+    _empty_table_with_schema,
+    _validate_projection_columns,
+    _validate_where_columns,
+    schema,
+)
 from ._read_where import _read_table_with_where
 
 
@@ -259,7 +264,8 @@ def _read_prelude(
         raise
     except (ValueError, RuntimeError, TypeError):
         return None, columns
-    columns = _validate_projection_columns(header, columns)
+    columns = _validate_projection_columns(header, columns, path=path, hdu=hdu)
+    _validate_where_columns(header, where, path=path, hdu=hdu)
     if arrow_api:
         _reject_complex_columns(header, columns, where)
     return header, columns

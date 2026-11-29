@@ -8,6 +8,7 @@ error mapping for truncated inputs.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 
@@ -17,6 +18,10 @@ import torch
 
 import torchfits
 import torchfits.table as tf_table
+
+# The library's TruncatedFITSError says "is truncated (HDU n: ..."; other
+# routes get the CLI's "truncated or unreadable" note.
+_TRUNCATED = r"truncated or unreadable|is truncated \(HDU \d+: "
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
@@ -157,8 +162,9 @@ def test_stats_truncated_image_is_io_error(tmp_path):
     result = _run_cli("stats", str(path))
     assert result.returncode == 3, result.stderr
     assert "Traceback" not in result.stderr
-    # The raw CFITSIO status (108) is explained, not left bare.
-    assert "truncated or unreadable FITS file" in result.stderr
+    # The raw CFITSIO status (108) is explained, not left bare (the library's
+    # TruncatedFITSError says "is truncated"; other routes get the CLI note).
+    assert re.search(_TRUNCATED, result.stderr), result.stderr
 
 
 def test_truncated_file_errors_are_explained_exit_3(tmp_path, capsys):
@@ -178,7 +184,7 @@ def test_truncated_file_errors_are_explained_exit_3(tmp_path, capsys):
     scan_cut = tmp_path / "scan_cut.fits"
     scan_cut.write_bytes(raw[: 5760 + 1000])  # inside HDU 1's header
     cases = [
-        (["diff", str(data_cut), str(full)], "truncated or unreadable"),
+        (["diff", str(data_cut), str(full)], _TRUNCATED),
         (
             [
                 "arith",
@@ -190,15 +196,15 @@ def test_truncated_file_errors_are_explained_exit_3(tmp_path, capsys):
                 "-o",
                 str(tmp_path / "o.fits"),
             ],
-            "truncated or unreadable",
+            _TRUNCATED,
         ),
-        (["info", str(header_cut)], "truncated or unreadable"),
-        (["header", str(scan_cut)], "appears truncated or corrupt"),
+        (["info", str(header_cut)], _TRUNCATED),
+        (["header", str(scan_cut)], "appears truncated or corrupt|" + _TRUNCATED),
     ]
     for argv, message in cases:
         assert main(argv) == 3, argv
         err = capsys.readouterr().err
-        assert message in err, (argv, err)
+        assert re.search(message, err), (argv, err)
         assert "Traceback" not in err
 
 

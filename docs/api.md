@@ -171,7 +171,11 @@ The root `torchfits.__all__` (public surface; see `__all__`):
   range; see [Missing files and HDUs](api-core-io.md#missing-files-and-hdus)),
   `UnknownColumnError` (a table column name the table does not have) and
   `ColumnExistsError` (a new column name the table already has; both are
-  documented in [Table Reference](api-tables.md))
+  documented in [Table Reference](api-tables.md)), `HDUTypeError` (an image
+  HDU given to a table call, or the reverse), `KeywordNotFoundError` (a header
+  keyword the HDU does not carry), `FITSFormatError` (not a FITS file) and its
+  subclass `TruncatedFITSError` (a file shorter than its headers declare); see
+  [Errors](api-core-io.md#errors)
 - **Namespaces:** `table`, `cache`, `transforms`, `data`, `where`, `hdu`
 
 Each entry has a reference on the pages above; common calls also have a

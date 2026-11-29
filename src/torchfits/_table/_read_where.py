@@ -539,7 +539,11 @@ def _where_mask_for_table(
 
     def _get_predicate_column(column_name: str) -> Any:
         if column_name not in table.column_names:
-            raise ValueError(f"where references unknown column '{column_name}'")
+            from .._errors import UnknownColumnError
+
+            raise UnknownColumnError.for_names(
+                [column_name], table.column_names, prefix=f"where={where!r}: "
+            )
 
         column = table[column_name]
         if pa.types.is_list(column.type) or pa.types.is_large_list(column.type):

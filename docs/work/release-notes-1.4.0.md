@@ -100,6 +100,15 @@ without loading them, and compress images with fpack's controls.
   them as NaN (floats) or a `TNULL` sentinel (integers) in the fixed `TFORM`.
 - **Typed column errors.** `torchfits.UnknownColumnError` and
   `torchfits.ColumnExistsError` (both `KeyError` and `ValueError`).
+- **Errors that say what to do.** Every user mistake names the file, the HDU
+  and the column or keyword, and suggests the fix (`did you mean 'FLUX'?`,
+  the table's columns, the call that reads that HDU). New typed exceptions,
+  each also the built-in type 1.3 raised: `FITSFormatError` (not a FITS file,
+  empty, bad header), `TruncatedFITSError` (an interrupted download or copy,
+  naming the incomplete HDU), `HDUTypeError` (an image given to a table call,
+  or the reverse), `KeywordNotFoundError` (`read_keys`, `header[key]`). A
+  write into a missing or read-only directory names the directory, and an
+  image dtype FITS cannot store names the conversion.
 - **Faster buffered reads.** `mmap=False` column projections read the table
   in parallel tiles.
 - **Loader to device.** `make_loader(ds, device="cuda")` yields batches
@@ -325,6 +334,17 @@ Runnable examples for each feature:
 `example_tdim_cells.py`, `example_decode_errors.py`.
 
 ### Behaviour changes
+
+- Error types and messages (all still instances of the 1.3 types):
+  a non-FITS, empty or truncated file raises `FITSFormatError` /
+  `TruncatedFITSError` (`OSError` and `RuntimeError`); a table call on an
+  image HDU, or `read_shape` / `read(mode="image")` on a table, raises
+  `HDUTypeError` (`TypeError` and `RuntimeError`); `torchfits.read(...,
+  columns=[unknown])` and a `where=` naming an unknown column raise
+  `UnknownColumnError` (was `RuntimeError` / `ValueError`); `read(hdu=1.5)`
+  raises `TypeError` (was `RuntimeError`). `table.schema()` of an image HDU
+  with pixels raises `HDUTypeError` instead of returning an empty schema.
+  Messages changed wording; code that matched the old text needs updating.
 
 - A tile-compressed table (`ZTABLE`) reads as its uncompressed table instead
   of its raw tile columns; table mutations refuse it (`ValueError`), and

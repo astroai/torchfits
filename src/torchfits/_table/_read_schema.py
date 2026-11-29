@@ -420,8 +420,8 @@ def _column_arrow_type(
     return pa.list_(new_elem, arrow_type.list_size) if is_list else new_elem
 
 
-def _reader_column_names(header: Any) -> set[str]:
-    """All column names a reader can serve for this header (incl. ``COL<i>``)."""
+def _reader_column_list(header: Any) -> list[str]:
+    """All column names a reader can serve for this header (incl. ``COL<i>``), in order."""
     from ..fits_schema import _reader_column_name
 
     names: set[str] = set()
@@ -429,27 +429,86 @@ def _reader_column_names(header: Any) -> set[str]:
         tf_count = int(header.get("TFIELDS", 0))
     except (TypeError, ValueError):
         tf_count = 0
-    for i in range(1, tf_count + 1):
+    return [
         _reader_column_name(header.get("TTYPE" + str(i)), i, names)
-    return names
+        for i in range(1, tf_count + 1)
+    ]
+
+
+def _require_table_header(header: Any, path: Any, hdu: Any) -> None:
+    """Raise :class:`HDUTypeError` for an image HDU that holds data.
+
+    A table reader pointed at an image used to fail deep in the native
+    reader ("Failed to get table dimensions") or return an empty schema.
+    A data-less primary (``NAXIS = 0``) still reads as an empty table, and a
+    tile-compressed image (a ``BINTABLE``) still reads its raw columns.
+    """
+    xtension = str(header.get("XTENSION", "")).strip().upper()
+    if xtension in ("BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"):
+        return
+    try:
+        naxis = int(header.get("NAXIS", 0))
+    except (TypeError, ValueError):
+        return
+    if naxis == 0 or header.get("GROUPS") is True:
+        return
+    from .._errors import HDUTypeError
+
+    raise HDUTypeError.for_hdu(
+        path,
+        hdu,
+        "IMAGE",
+        "table",
+        hint=f"read it with torchfits.read(path, hdu={hdu!r}), or pass the index "
+        "or EXTNAME of a table HDU (torchfits info lists them)",
+    )
 
 
 def _validate_projection_columns(
-    header: Any, columns: Optional[list[str]]
+    header: Any,
+    columns: Optional[list[str]],
+    *,
+    path: Any = None,
+    hdu: Any = None,
 ) -> Optional[list[str]]:
     """Normalize and validate the projected column names (dict-like contract).
 
     ``columns=[]`` projects like ``columns=None`` (the engine convention:
-    an empty selection means all columns). Unknown names raise ``KeyError``
-    naming the column, identically for empty and non-empty results (r5a-03).
+    an empty selection means all columns). Unknown names raise
+    :class:`UnknownColumnError` naming the column, file and HDU, identically
+    for empty and non-empty results (r5a-03). With ``path`` given, an image
+    HDU raises :class:`HDUTypeError`.
     """
+    if path is not None:
+        _require_table_header(header, path, hdu)
     if not columns:
         return None
-    known = _reader_column_names(header)
-    for name in columns:
-        if name not in known:
-            raise UnknownColumnError(f"Column '{name}' not found")
+    ordered = _reader_column_list(header)
+    known = set(ordered)
+    missing = [name for name in columns if name not in known]
+    if missing:
+        raise UnknownColumnError.for_names(missing, ordered, path=path, hdu=hdu)
     return list(columns)
+
+
+def _validate_where_columns(header: Any, where: Any, *, path: Any, hdu: Any) -> None:
+    """Raise :class:`UnknownColumnError` for a ``where=`` column the table lacks.
+
+    An unparseable expression raises its ``ValueError`` here too, so both
+    mistakes surface before any row is read.
+    """
+    if not isinstance(where, str) or not where.strip():
+        return
+    from .._where import parse_where_expression, where_columns_from_ast
+
+    referenced = where_columns_from_ast(parse_where_expression(where))
+    ordered = _reader_column_list(header)
+    known = set(ordered)
+    missing = [name for name in referenced if name not in known]
+    if missing:
+        raise UnknownColumnError.for_names(
+            missing, ordered, path=path, hdu=hdu, prefix=f"where={where!r}: "
+        )
 
 
 def _schema_from_header(
@@ -475,7 +534,7 @@ def _schema_from_header(
         return None
 
     pa = _require_pyarrow()
-    columns = _validate_projection_columns(header, columns)
+    columns = _validate_projection_columns(header, columns, path=path, hdu=hdu)
     selected = set(columns) if columns else None
     fields = []
     any_vla = False

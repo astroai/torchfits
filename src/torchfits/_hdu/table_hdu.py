@@ -106,7 +106,7 @@ class TableDataAccessor:
             ):
                 return value.reshape(-1)
             return value
-        raise UnknownColumnError(f"Column '{key}' not found")
+        raise self._table._unknown([key])
 
     def __contains__(self, key: str) -> bool:
         return key in self._table._raw_data
@@ -333,7 +333,7 @@ class TableHDU:
         wanted = {str(c) for c in cols}
         missing = sorted(name for name in wanted if name not in self._raw_data)
         if missing:
-            raise UnknownColumnError(f"Columns not found: {missing}")
+            raise self._unknown(missing)
         selected_dict = {k: v for k, v in self._raw_data.items() if str(k) in wanted}
         return TableHDU(
             selected_dict,
@@ -546,7 +546,12 @@ class TableHDU:
 
         raw = dict(self._raw_data) if hasattr(self, "_raw_data") else {}
         if name in raw and not overwrite:
-            raise ColumnExistsError(f"Column '{name}' already exists")
+            raise ColumnExistsError.for_names(
+                [name],
+                path=self._source_path,
+                hdu=self._source_hdu,
+                hint="choose a new name, or pass overwrite=True to replace it",
+            )
 
         nrows = self.num_rows
         new_rows = self._value_num_rows(values)
@@ -567,7 +572,7 @@ class TableHDU:
         raw = dict(self._raw_data) if hasattr(self, "_raw_data") else {}
         missing = [name for name in to_drop if name not in raw]
         if missing:
-            raise UnknownColumnError(f"Columns not found: {missing}")
+            raise self._unknown(sorted(missing))
         kept = {k: v for k, v in raw.items() if k not in to_drop}
         return TableHDU(
             kept,
@@ -586,9 +591,14 @@ class TableHDU:
 
         raw = dict(self._raw_data) if hasattr(self, "_raw_data") else {}
         if old_name not in raw:
-            raise UnknownColumnError(f"Column '{old_name}' not found")
+            raise self._unknown([old_name])
         if new_name in raw:
-            raise ColumnExistsError(f"Column '{new_name}' already exists")
+            raise ColumnExistsError.for_names(
+                [new_name],
+                path=self._source_path,
+                hdu=self._source_hdu,
+                hint="choose a new name, or drop the existing column first",
+            )
 
         renamed: Dict[str, Any] = {}
         for key, value in raw.items():
@@ -666,7 +676,13 @@ class TableHDU:
                 # (see _io_engine.table_api._squeeze_scalar_columns).
                 return value.reshape(-1)
             return value
-        raise UnknownColumnError(f"Column '{col_name}' not found")
+        raise self._unknown([col_name])
+
+    def _unknown(self, names: List[str]) -> UnknownColumnError:
+        """The standard unknown-column error for this table (file and HDU if known)."""
+        return UnknownColumnError.for_names(
+            names, self.columns, path=self._source_path, hdu=self._source_hdu
+        )
 
     def materialize(self) -> "TableHDU":
         return self

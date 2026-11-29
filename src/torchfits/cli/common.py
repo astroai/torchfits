@@ -88,6 +88,11 @@ _TRUNCATION_NOTE = (
 
 def _clarify_io_message(message: str) -> str:
     text = str(message)
+    # "<path>: <path> is not a FITS file": the library's typed errors already
+    # name the file, so the per-file prefix the commands add is dropped.
+    head, sep, rest = text.partition(": ")
+    if sep and head and rest.startswith((head + " ", head + ":")):
+        text = rest
     if _TRUNCATION_NOTE in text:
         return text
     lowered = text.lower()

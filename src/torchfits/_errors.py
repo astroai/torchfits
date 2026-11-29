@@ -6,8 +6,9 @@ without loading the tensor runtime or the native extension.
 
 from __future__ import annotations
 
+import difflib
 import os
-from typing import Any
+from typing import Any, Iterable, TypeVar
 
 
 class HDUNotFoundError(KeyError, IndexError, ValueError, RuntimeError):
@@ -72,19 +73,62 @@ class FITSFileNotFoundError(FileNotFoundError, RuntimeError):
     """
 
 
+class FITSPermissionError(PermissionError, RuntimeError):
+    """A write refused because the target directory is not writable.
+
+    A ``PermissionError`` that is also a ``RuntimeError``, the type the
+    writers raised for it before, so ``except RuntimeError`` keeps working.
+    """
+
+
 class UnknownColumnError(KeyError, ValueError):
     """A column name the table does not have.
 
-    Raised by the table readers (``columns=``), the file mutation helpers
-    (``torchfits.table.update_rows`` and friends) and the ``TableHDU`` /
-    ``TableHDURef`` column accessors. It subclasses both ``KeyError`` and
-    ``ValueError``: earlier releases raised one or the other depending on the
-    call, and code written against either keeps catching it.
+    Raised by the table readers (``columns=``, ``where=``), the file mutation
+    helpers (``torchfits.table.update_rows`` and friends) and the
+    ``TableHDU`` / ``TableHDURef`` column accessors. It subclasses both
+    ``KeyError`` and ``ValueError``: earlier releases raised one or the other
+    depending on the call, and code written against either keeps catching it.
+
+    The message names the file and HDU when the route knows them, lists the
+    table's columns and suggests a close match (``did you mean 'FLUX'?``).
+    Attributes ``columns`` (the unknown names), ``path`` and ``hdu`` carry
+    the same values (``None`` when unknown).
     """
+
+    columns: tuple[str, ...] = ()
+    path: str | None = None
+    hdu: Any = None
 
     def __str__(self) -> str:
         # KeyError.__str__ repr-quotes its argument; this is a sentence.
         return str(self.args[0]) if self.args else ""
+
+    @classmethod
+    def for_names(
+        cls,
+        names: Iterable[Any],
+        available: Iterable[Any] | None = None,
+        *,
+        path: Any = None,
+        hdu: Any = None,
+        prefix: str = "",
+    ) -> UnknownColumnError:
+        """Build the standard message for ``names`` missing from a table."""
+        missing = tuple(str(n) for n in names)
+        known = None if available is None else [str(n) for n in available]
+        noun = "Column" if len(missing) == 1 else "Columns"
+        message = f"{prefix}{noun} {_quoted(missing)} not found{_location(path, hdu)}"
+        if known is not None:
+            message += f"; the table has {_listing(known, 'column')}"
+            hint = _close_match(missing, known)
+            if hint:
+                message += f"; did you mean {hint!r}?"
+        error = cls(message)
+        error.columns = missing
+        error.path = _path_text(path)
+        error.hdu = hdu
+        return error
 
 
 class ColumnExistsError(KeyError, ValueError):
@@ -99,9 +143,212 @@ class ColumnExistsError(KeyError, ValueError):
     against either keeps catching it.
     """
 
+    columns: tuple[str, ...] = ()
+    path: str | None = None
+    hdu: Any = None
+
     def __str__(self) -> str:
         # KeyError.__str__ repr-quotes its argument; this is a sentence.
         return str(self.args[0]) if self.args else ""
+
+    @classmethod
+    def for_names(
+        cls,
+        names: Iterable[Any],
+        *,
+        path: Any = None,
+        hdu: Any = None,
+        prefix: str = "",
+        hint: str = "",
+    ) -> ColumnExistsError:
+        """Build the standard message for new ``names`` the table already has."""
+        taken = tuple(str(n) for n in names)
+        verb = "already exists" if len(taken) == 1 else "already exist"
+        noun = "Column" if len(taken) == 1 else "Columns"
+        message = f"{prefix}{noun} {_quoted(taken)} {verb}{_location(path, hdu)}"
+        message += "; " + (hint or "choose a name the table does not use")
+        error = cls(message)
+        error.columns = taken
+        error.path = _path_text(path)
+        error.hdu = hdu
+        return error
+
+
+class KeywordNotFoundError(KeyError, RuntimeError):
+    """A header keyword that the HDU does not carry.
+
+    Raised by :func:`torchfits.read_keys` (which earlier releases reported as
+    ``RuntimeError``) and by ``Header[...]`` lookups (a ``KeyError``, as for
+    any mapping), so code written against either type keeps catching it.
+    Attributes ``keywords``, ``path`` and ``hdu`` carry the request
+    (``None`` when unknown).
+    """
+
+    keywords: tuple[str, ...] = ()
+    path: str | None = None
+    hdu: Any = None
+
+    def __str__(self) -> str:
+        # KeyError.__str__ repr-quotes its argument; this is a sentence.
+        return str(self.args[0]) if self.args else ""
+
+    @classmethod
+    def for_keys(
+        cls,
+        keys: Iterable[Any],
+        available: Iterable[Any] | None = None,
+        *,
+        path: Any = None,
+        hdu: Any = None,
+        hint: str = "use header.get(key) for an optional keyword",
+    ) -> KeywordNotFoundError:
+        """Build the standard message for ``keys`` missing from a header."""
+        missing = tuple(str(k) for k in keys)
+        noun = "Keyword" if len(missing) == 1 else "Keywords"
+        where = _location(path, hdu) or " in this header"
+        message = f"{noun} {_quoted(missing)} not found{where}"
+        close = _close_match(missing, available or ())
+        if close:
+            message += f"; did you mean {close!r}?"
+        if hint:
+            message += f"; {hint}"
+        error = cls(message)
+        error.keywords = missing
+        error.path = _path_text(path)
+        error.hdu = hdu
+        return error
+
+
+class HDUTypeError(TypeError, RuntimeError):
+    """The HDU exists but is the wrong kind for the call.
+
+    For example a table reader pointed at an image HDU, ``read_shape`` on a
+    table, or ``read(..., mode="image")`` on a binary table. The message names
+    the file, the HDU, what it is and which call reads it. It subclasses
+    ``RuntimeError`` (what earlier releases raised) and ``TypeError``.
+    Attributes ``path``, ``hdu``, ``actual`` and ``expected`` carry the
+    details.
+    """
+
+    path: str | None = None
+    hdu: Any = None
+    actual: str | None = None
+    expected: str | None = None
+
+    @classmethod
+    def for_hdu(
+        cls,
+        path: Any,
+        hdu: Any,
+        actual: str,
+        expected: str,
+        *,
+        hint: str = "",
+    ) -> HDUTypeError:
+        """Build the standard message for an HDU of the wrong kind."""
+        kind = _HDU_KIND_TEXT.get(actual.upper(), actual)
+        want = _HDU_KIND_TEXT.get(expected.upper(), expected)
+        message = f"HDU {hdu}{_location(path, None, sep=' of ')} is {kind}, not {want}"
+        if hint:
+            message += f"; {hint}"
+        error = cls(message)
+        error.path = _path_text(path)
+        error.hdu = hdu
+        error.actual = actual
+        error.expected = expected
+        return error
+
+
+_FormatT = TypeVar("_FormatT", bound="FITSFormatError")
+
+
+class FITSFormatError(OSError, RuntimeError):
+    """The file is not a readable FITS file.
+
+    Raised when a local file is empty, does not start with a ``SIMPLE`` card,
+    or has a header CFITSIO cannot parse. It subclasses ``OSError`` and
+    ``RuntimeError`` (the types the readers and the header calls raised
+    before), so code written against either keeps catching it. The ``path``
+    attribute names the file.
+    """
+
+    path: str | None = None
+
+    def __str__(self) -> str:
+        # OSError.__str__ formats (errno, strerror) pairs; this is a sentence.
+        return str(self.args[0]) if self.args else ""
+
+    @classmethod
+    def for_path(cls: type[_FormatT], path: Any, reason: str) -> _FormatT:
+        """``"<path> <reason>"``, with the ``path`` attribute set."""
+        error = cls(f"{_path_text(path)} {reason}")
+        error.path = _path_text(path)
+        return error
+
+
+class TruncatedFITSError(FITSFormatError):
+    """A FITS file that ends before the data or header its own cards declare.
+
+    Usually an interrupted download or copy: fetch or copy the file again.
+    Subclasses :class:`FITSFormatError`. The ``hdu`` attribute is the first
+    HDU that is incomplete (``None`` when unknown).
+    """
+
+    hdu: Any = None
+
+
+_HDU_KIND_TEXT = {
+    "IMAGE": "an image",
+    "IMAGE_HDU": "an image",
+    "COMPRESSED_IMAGE": "a tile-compressed image",
+    "BINARY_TABLE": "a binary table",
+    "BINTABLE": "a binary table",
+    "ASCII_TABLE": "an ASCII table",
+    "TABLE": "a table",
+    "RANDOM_GROUPS": "a random-groups array",
+}
+
+
+def _path_text(path: Any) -> str | None:
+    if path is None:
+        return None
+    return os.fspath(path) if isinstance(path, (str, os.PathLike)) else str(path)
+
+
+def _location(path: Any, hdu: Any, *, sep: str = " in ") -> str:
+    """`` in HDU 1 of x.fits`` / `` in x.fits`` / `` in HDU 1`` / ``""``."""
+    where = _path_text(path)
+    if hdu is None:
+        return f"{sep}{where}" if where else ""
+    label = f"HDU {hdu!r}" if isinstance(hdu, str) else f"HDU {hdu}"
+    return f"{sep}{label} of {where}" if where else f"{sep}{label}"
+
+
+def _quoted(names: tuple[str, ...]) -> str:
+    return ", ".join(repr(n) for n in names)
+
+
+def _listing(names: list[str], noun: str, limit: int = 12) -> str:
+    if not names:
+        return f"no {noun}s"
+    shown = ", ".join(names[:limit])
+    more = f", ... ({len(names) - limit} more)" if len(names) > limit else ""
+    return f"{len(names)} {noun}{'s' if len(names) != 1 else ''}: {shown}{more}"
+
+
+def _close_match(missing: tuple[str, ...], known: Iterable[Any]) -> str | None:
+    """A known name close to the first missing one (case first, then spelling)."""
+    if not missing:
+        return None
+    names = [str(n) for n in known]
+    wanted = missing[0]
+    for name in names:
+        if name.lower() == wanted.lower():
+            return name
+    if len(names) > 2000:
+        return None  # keep an error on a huge header cheap
+    found = difflib.get_close_matches(wanted, names, n=1, cutoff=0.75)
+    return found[0] if found else None
 
 
 def _rebuild_hdu_not_found(
@@ -110,4 +357,12 @@ def _rebuild_hdu_not_found(
     return HDUNotFoundError(message, hdu=hdu, path=path, n_hdus=n_hdus)
 
 
-__all__ = ["ColumnExistsError", "HDUNotFoundError", "UnknownColumnError"]
+__all__ = [
+    "ColumnExistsError",
+    "FITSFormatError",
+    "HDUNotFoundError",
+    "HDUTypeError",
+    "KeywordNotFoundError",
+    "TruncatedFITSError",
+    "UnknownColumnError",
+]

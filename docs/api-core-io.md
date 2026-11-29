@@ -45,6 +45,44 @@ errors of their transport.
 
 ---
 
+## Errors
+
+Every error a user can trigger names the file, the HDU and the column or
+keyword involved, and says what to do. Each typed exception also subclasses
+the built-in type earlier releases raised, so existing `except` clauses keep
+working:
+
+| Exception | Raised when | Also a |
+|---|---|---|
+| `FileNotFoundError` | a local path does not exist, or a write's directory does not | `OSError`, `RuntimeError` |
+| `PermissionError` | a write's directory is not writable | `OSError`, `RuntimeError` |
+| `torchfits.HDUNotFoundError` | an EXTNAME or index the file does not have | `KeyError`, `IndexError`, `ValueError`, `RuntimeError` |
+| `torchfits.HDUTypeError` | an image HDU given to a table call (`read_nrows`, `read_colnames`, `read_table_info`, `table.*`, `read(mode="table")`) or a table HDU given to an image call (`read_shape`, `read(mode="image")`) | `TypeError`, `RuntimeError` |
+| `torchfits.KeywordNotFoundError` | `read_keys` or `header[key]` asks for a keyword the HDU does not carry | `KeyError`, `RuntimeError` |
+| `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError` |
+| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
+| `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError` |
+
+```python
+import torchfits
+
+try:
+    torchfits.read("download.fits")
+except torchfits.TruncatedFITSError as exc:
+    print(exc)
+    # download.fits is truncated (HDU 1: data truncated (1000 of 40000 bytes);
+    # the file has 9640 bytes): it is shorter than its headers declare, usually
+    # an interrupted download or copy; fetch or copy it again
+```
+
+The format check runs only after a read failed, so it costs nothing on a
+good file; a whole-file compressed input (`.gz`, `.bz2`, `.Z`, `.zip`) is
+reported by CFITSIO as before. Writing an image whose dtype FITS cannot store
+(`complex64`, `bool`, `float16`, ...) raises `RuntimeError` naming the dtype
+and the conversion to use.
+
+---
+
 ## `read()`
 
 Unified FITS reader. Auto-detects image or table HDUs.

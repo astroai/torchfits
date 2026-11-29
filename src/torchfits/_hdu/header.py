@@ -150,6 +150,13 @@ class Header(dict[str, Any]):
         merged.update(self)
         return merged
 
+    def __missing__(self, key: str) -> Any:
+        # dict.__getitem__ calls this only for an absent key: the hit path
+        # pays nothing. A KeyError subclass with a sentence and a close match.
+        from .._errors import KeywordNotFoundError
+
+        raise KeywordNotFoundError.for_keys([key], self.keys())
+
     def __setitem__(self, key: str, value: Any) -> None:
         if (
             not isinstance(value, (str, bytes))

@@ -21,7 +21,12 @@ from .caches import (
     set_cached_hdu_type,
     signature_cached_get,
 )
-from .._errors import FITSFileNotFoundError, HDUNotFoundError
+from .._errors import (
+    FITSFileNotFoundError,
+    FITSFormatError,
+    HDUNotFoundError,
+    KeywordNotFoundError,
+)
 from ._hdu_lookup import (
     call_with_lookup,
     raise_hdu_index_error,
@@ -311,7 +316,7 @@ def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDULis
         return hdul
     except PermissionError:
         raise PermissionError(f"Permission denied accessing file: {path}")
-    except (ValueError, FileNotFoundError, KeyError):
+    except (ValueError, FileNotFoundError, KeyError, FITSFormatError):
         # Argument errors (unsupported mode=, bad path) keep their type.
         raise
     except Exception as exc:
@@ -396,7 +401,9 @@ def read_nrows(path: str, hdu: Union[int, str, None] = 1) -> int:
     path = coerce_fits_path(path)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    nrows = call_with_lookup(path, hdu_index, _core_api.read_nrows, path, hdu_index)
+    nrows = call_with_lookup(
+        path, hdu_index, _core_api.read_nrows, path, hdu_index, expect="table"
+    )
     packed = _compressed_table_cards(path, hdu_index)
     if packed is not None:
         # A tile-compressed table: the rows of the table it stores.
@@ -421,7 +428,8 @@ def read_keys(
 ) -> dict[str, Any]:
     """Read named header keywords via CFITSIO ``fits_read_keyword`` (no full dump).
 
-    Missing keys raise ``RuntimeError``. Default ``hdu=0`` matches ``read_header``.
+    Missing keys raise ``KeywordNotFoundError`` (also a ``RuntimeError``).
+    Default ``hdu=0`` matches ``read_header``.
     """
     from .. import _core_api
 
@@ -431,9 +439,43 @@ def read_keys(
     path, hdu = localize_metadata(path, hdu)
     key_list = [str(k) for k in keys]
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    return call_with_lookup(
-        path, hdu_index, _core_api.read_keys, path, hdu_index, key_list
+    try:
+        return call_with_lookup(
+            path, hdu_index, _core_api.read_keys, path, hdu_index, key_list
+        )
+    except RuntimeError as exc:
+        if isinstance(exc, (HDUNotFoundError, FITSFormatError)):
+            raise
+        missing_error = _missing_keywords_error(path, hdu_index, key_list)
+        if missing_error is None:
+            raise
+        raise missing_error from exc
+
+
+def _missing_keywords_error(
+    path: str, hdu_index: int, keys: list[str]
+) -> KeywordNotFoundError | None:
+    """Re-check a failed ``read_keys``: which of ``keys`` are absent, if any."""
+    from .. import _core_api
+
+    try:
+        found = _core_api.read_keys(path, hdu_index, keys, missing_ok=True)
+        cards = _core_api.read_header_dict(path, hdu_index)
+    except Exception:
+        return None  # diagnostic only: the caller re-raises its own error
+    present = {str(k).upper() for k in found}
+    missing = [k for k in keys if k.upper() not in present]
+    if not missing:
+        return None
+    error = KeywordNotFoundError.for_keys(
+        missing,
+        [card[0] for card in cards],
+        path=path,
+        hdu=hdu_index,
+        hint="read the header (torchfits.read_header) and use header.get(key) "
+        "for an optional keyword",
     )
+    return error
 
 
 def read_shape(
@@ -449,7 +491,9 @@ def read_shape(
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     try:
-        return call_with_lookup(path, hdu_index, _core_api.read_shape, path, hdu_index)
+        return call_with_lookup(
+            path, hdu_index, _core_api.read_shape, path, hdu_index, expect="image"
+        )
     except RuntimeError as exc:
         if hdu_index != 0 or "GROUPS=T" not in str(exc):
             raise
@@ -491,7 +535,9 @@ def read_colnames(path: str, hdu: Union[int, str, None] = 1) -> list[str]:
     path = coerce_fits_path(path)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    return call_with_lookup(path, hdu_index, _core_api.read_colnames, path, hdu_index)
+    return call_with_lookup(
+        path, hdu_index, _core_api.read_colnames, path, hdu_index, expect="table"
+    )
 
 
 def read_extname(path: str, hdu: Union[int, str, None] = 0) -> str | None:
@@ -516,7 +562,9 @@ def read_table_info(path: str, hdu: Union[int, str, None] = 1) -> dict[str, Any]
     path = coerce_fits_path(path)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    info = call_with_lookup(path, hdu_index, _core_api.read_table_info, path, hdu_index)
+    info = call_with_lookup(
+        path, hdu_index, _core_api.read_table_info, path, hdu_index, expect="table"
+    )
     info["nrows"] = int(info["nrows"])
     info["colnames"] = [str(n) for n in info["colnames"]]
     info["tforms"] = [str(t) for t in info["tforms"]]

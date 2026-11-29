@@ -390,7 +390,7 @@ def _normalize_mutation_rows(
     expected_columns = set(columns)
     extra = sorted(input_columns - expected_columns)
     if extra:
-        raise UnknownColumnError(f"Unknown columns for table mutation: extra={extra}")
+        raise UnknownColumnError.for_names(extra, columns)
     if not input_columns:
         raise ValueError("rows must include at least one column")
 

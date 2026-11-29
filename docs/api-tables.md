@@ -26,16 +26,26 @@ file and `torchfits.HDUNotFoundError` (a `KeyError`, `IndexError`,
 [Missing files and HDUs](api-core-io.md#missing-files-and-hdus).
 
 A column name the table does not have raises `torchfits.UnknownColumnError`
-(a `KeyError` and a `ValueError`) from every reader's `columns=`, every
-mutation helper, and the `TableHDU` / `TableHDURef` column accessors
-(`hdu[name]`, `select`, `drop_columns`, `rename_column`, `append_rows`):
+(a `KeyError` and a `ValueError`) from every reader's `columns=` and
+`where=`, every mutation helper, and the `TableHDU` / `TableHDURef` column
+accessors (`hdu[name]`, `select`, `drop_columns`, `rename_column`,
+`append_rows`). The message names the file and HDU, lists the table's
+columns and suggests a close match; the attributes `columns`, `path` and
+`hdu` carry the same values:
 
 ```python
 try:
-    torchfits.table.drop_columns("catalog.fits", ["NOPE"])
+    torchfits.table.drop_columns("catalog.fits", ["flux"])
 except torchfits.UnknownColumnError as exc:
-    print(exc)  # Column(s) not found for drop_columns: ['NOPE']
+    print(exc)
+    # drop_columns: Column 'flux' not found in HDU 1 of catalog.fits;
+    # the table has 3 columns: RA, DEC, FLUX; did you mean 'FLUX'?
 ```
+
+A table reader pointed at an image HDU (one with pixels) raises
+`torchfits.HDUTypeError` (a `TypeError` and a `RuntimeError`) naming the
+HDU and the call that reads it. An unparseable `where=` expression raises
+`ValueError` quoting the expression.
 
 A new column name the table already has raises `torchfits.ColumnExistsError`
 (also a `KeyError` and a `ValueError`) from `insert_column`, from
@@ -46,7 +56,9 @@ renamed, and from `TableHDU.add_column` / `TableHDU.rename_column`:
 try:
     torchfits.table.insert_column("catalog.fits", "RA", ra, hdu=1)
 except torchfits.ColumnExistsError as exc:
-    print(exc)  # Column 'RA' already exists
+    print(exc)
+    # Column 'RA' already exists in HDU 1 of catalog.fits; choose a new name,
+    # or use torchfits.table.replace_column() to overwrite it
 ```
 
 ### Column names
