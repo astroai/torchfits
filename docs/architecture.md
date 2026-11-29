@@ -376,10 +376,22 @@ access; `FitsCutoutDataset` prefers HTTP Range cutouts instead. Short forms
 `vos:<user>/...` and `vault:<user>/...` normalize to
 `vos://cadc.nrc.ca~vault/<user>/...` via the optional `vos` client.
 
-`read_subset` / CLI `cutout` on **uncompressed 2D** HTTP(S) images Range-fetch
-the header plus a contiguous row-band (no full download). Rice / compressed /
-scaled remotes still materialize the full file, then use CFITSIO. Remote table
-reads use the same full-file cache path (no Range row slices yet). Auth:
+Reads of an HTTP(S) URL are partial (`_io_engine/remote_partial.py`): the
+planner walks every header by Range requests, works out the bytes the read
+needs (an HDU's data unit, a window's image rows, the tiles a window of a
+tile-compressed image intersects and their heap spans, a table's row window
+narrowed to the projected columns plus their heap cells), and fetches them
+into the byte-range cache (`_io_engine/range_cache.py`): one sparse local
+file per remote file and version, plus an index of the ranges it holds.
+CFITSIO and the native table reader then read that sparse file like any
+local file, so results match a full download bit for bit. Fetches are
+coalesced, chunked and run on a bounded thread pool over keep-alive
+connections pinned by the SSRF guard (`_io_engine/range_fetch.py`, whose
+`RangeSource` -- `key`, `stat()`, `read_range()` -- is the seam another
+transport plugs into); `If-Range` and the stored size/`ETag`/`Last-Modified`
+keep bytes of two versions apart. gzip-wrapped files and servers without
+Range support fall back to a full download, as does
+`TORCHFITS_HTTP_PARTIAL=0`. Dataset classes still stage whole files. Auth:
 `TORCHFITS_HTTP_AUTHORIZATION` or `TORCHFITS_HTTP_TOKEN`. Credentials in the
 URL (`user:pass@host`) are not supported: a remote URL opened through CFITSIO
 that contains `@` anywhere after the scheme raises `HttpBlockedError`.

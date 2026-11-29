@@ -250,6 +250,20 @@ with torchfits.open_subset_reader("survey_mosaic.fits", hdu=0) as reader:
     stamp2 = reader.read_subset(200, 200, 328, 328)
 ```
 
+### Remote Files over HTTP(S) {#remote-files}
+
+Every reader above also takes an `http://` or `https://` URL and fetches
+only what the call needs, with HTTP Range requests: the headers, then the
+rows a cutout covers (only the tiles it intersects, for a tile-compressed
+image), the one HDU a `read` asks for, or the row window and columns of a
+table read (`row_slice=`, `columns=`, `where=`). A 256 x 256 cutout of a
+large compressed mosaic or a 1 % row window of a big catalog costs a few
+requests and a few MB instead of the whole file, with results identical to
+reading the downloaded file. Fetched bytes stay in a byte-range cache, so
+repeated cutouts from the same file reuse its headers and tiles. See
+[Remote files](api-core-io.md#remote-files) for the details, the cache
+settings, and `TORCHFITS_HTTP_PARTIAL=0` to download whole files instead.
+
 ---
 
 ## 5. Multi-Extension FITS (HDUList) {#mef}

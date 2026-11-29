@@ -119,6 +119,39 @@ data, hdr = torchfits.read("image.fits", hdu=0, return_header=True)
 columns = torchfits.read("catalog.fits", hdu=1)
 ```
 
+### Remote files (HTTP/HTTPS) {#remote-files}
+
+`path` may be an `http://` or `https://` URL. `read()`, `read_tensor()`,
+`read_hdus()`, `read_subset()`, `open_subset_reader()`, `read_header()` and
+the other header readers below, and the [table readers](api-tables.md)
+fetch only the bytes the call needs, with HTTP Range requests:
+
+- every HDU header (one request covers a run of small HDUs);
+- for an image read, that HDU's data unit only -- not the other HDUs;
+- for a cutout, only the image rows the window covers (only the row
+  segments when rows are wide), in every plane of a cube; for a
+  tile-compressed image only the tiles the window intersects;
+- for a table, only the requested rows of the requested columns (plus the
+  `where=` columns and the heap cells of variable-length columns).
+
+The result is identical to reading the downloaded file: the fetched bytes
+land in a sparse local copy (the byte-range cache, `TORCHFITS_RANGE_CACHE`,
+256 MiB budget by default) and the ordinary local reader reads it. Requests
+run concurrently over keep-alive connections; a file whose `ETag`,
+`Last-Modified` or size changed is fetched afresh, never mixed with the
+cached bytes. A file partial reads cannot serve -- gzip-wrapped, or a server
+without Range support -- is downloaded whole as before, and
+`TORCHFITS_HTTP_PARTIAL=0` forces that for every read. `torchfits.open()`
+(`HDUList`) and a list of URLs passed to `read()` still download whole files.
+The variables are listed in
+[Environment variables](architecture.md#environment-variables).
+
+```python
+url = "https://archive.example.org/survey/tile_0421.fits"
+hdr = torchfits.read_header(url, "SCI")  # headers only
+stamp = torchfits.read_subset(url, "SCI", 1000, 2000, 1064, 2064)  # a few tiles
+```
+
 ---
 
 ## `read_tensor()`
@@ -197,9 +230,11 @@ torchfits.read_subset(path, hdu, x1, y1, x2, y2)
 
 **Returns:** `torch.Tensor`
 
-HTTP(S) **uncompressed 2D** images Range-fetch a row-band (no full download).
-Compressed / scaled remotes and `vos:` / `vault:` paths materialize into the
-remote cache first, then cut out locally.
+An HTTP(S) URL is read partially (see [Remote files](#remote-files)): the
+headers, then only the rows the window covers -- or, for a tile-compressed
+image, only the tiles it intersects -- whatever the BITPIX, scaling or
+number of axes. `vos:` / `vault:` paths, and files partial reads cannot
+serve, download into the remote cache first, then cut out locally.
 
 ```python
 stamp = torchfits.read_subset("mosaic.fits", hdu=0, x1=0, y1=0, x2=256, y2=256)

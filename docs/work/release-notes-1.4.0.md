@@ -123,6 +123,27 @@ without loading them, and compress images with fpack's controls.
   x = pipeline(batch.to("cuda", non_blocking=True))  # (B, C, H, W)
   ```
 
+- **Partial remote reads.** Reading an `http(s)://` URL fetches only the
+  bytes the call needs, by concurrent HTTP Range requests over keep-alive
+  connections: every header, then one HDU's data, the rows a cutout covers
+  (any BITPIX, scaled, unsigned, cubes), only the tiles a cutout of a
+  tile-compressed image intersects, or a table's row window of the
+  projected and `where=` columns plus their variable-length heap cells.
+  `read`, `read_tensor`, `read_hdus`, `read_subset`, `open_subset_reader`,
+  the header readers, `table.read` / `read_torch` / `scan` / `scan_torch`
+  and `torchfits cutout` all do it, with results identical to a full
+  download; remote scans fetch window by window, one window ahead. Fetched
+  ranges stay in a byte-range cache (`TORCHFITS_RANGE_CACHE`, 256 MiB
+  budget) keyed by the file's version.
+
+  ```python
+  base = "https://archive.example.org/survey"
+  stamp = torchfits.read_subset(
+      f"{base}/tile_0421.fits.fz", "SCI", 1000, 2000, 1256, 2256
+  )
+  rows = torchfits.table.read(f"{base}/catalog.fits", row_slice=(10**6, 10**6 + 10**4))
+  ```
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,
@@ -165,6 +186,15 @@ Runnable examples for each feature:
   hid a directory under a temp name. Temp files a killed writer left
   behind (`.<name>.<16 hex>.tmp.fits`) are removed by the next write into
   that directory once they are a day old.
+
+- `read()`, `read_tensor()`, `read_hdus()`, the header readers and the table
+  readers no longer hand an `http(s)://` URL to CFITSIO's network driver: they
+  fetch byte ranges in Python (see Highlights). Errors name the URL and the
+  HTTP status instead of CFITSIO's error stack, and redirects are followed
+  the way remote downloads follow them (every hop re-checked by the SSRF
+  guard, credentials dropped off-origin). `TORCHFITS_HTTP_PARTIAL=0` restores
+  the whole-file path. Remote cutouts of compressed or scaled images no longer
+  download the whole file.
 
 - Transforms: robust statistics of images above 131,072 pixels are sampled
   by default (`exact=True` restores full-frame values); `float16` /
