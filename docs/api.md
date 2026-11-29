@@ -192,6 +192,122 @@ the static type matters.
 
 ---
 
+## Return types
+
+What every public function returns. Where the annotation is `Any` (the result
+depends on the HDU or on an optional package), the right-hand column says what
+comes back at run time. `tests/test_docs_integrity.py` checks this table
+against the live annotations, so it cannot drift.
+
+### `torchfits`
+
+| Function | Returns |
+|---|---|
+| `torchfits.read()` | `Any`: a `torch.Tensor` for an image HDU, a `dict[str, Tensor]` of columns for a table, `RandomGroups` for random groups; a `(data, Header)` pair with `return_header=True` |
+| `torchfits.read_tensor()` | `Tensor`, or `tuple[Tensor, Header]` with `return_header=True` |
+| `torchfits.read_subset()` | `Tensor` |
+| `torchfits.read_hdus()` | `list[Any]`: one `read()` result per requested HDU |
+| `torchfits.read_batch()` | `list[Tensor]` |
+| `torchfits.read_batch_info()` | `Any`: a `dict` (`num_files`, `existing_files`, ...) |
+| `torchfits.open_subset_reader()` | `SubsetReader` (reusable cutout reader) |
+| `torchfits.open_table_reader()` | `TableReaderHandle` (reusable table reader) |
+| `torchfits.open()` | `HDUList` |
+| `torchfits.read_header()` | `Header` |
+| `torchfits.read_keys()` | `dict[str, Any]` |
+| `torchfits.read_colnames()` | `list[str]` |
+| `torchfits.read_extname()` | `str \| None` |
+| `torchfits.read_hdu_type()` | `str` (`"IMAGE"`, `"BINARY_TABLE"`, `"ASCII_TABLE"`, `"RANDOM_GROUPS"`) |
+| `torchfits.read_nrows()` | `int` |
+| `torchfits.read_num_hdus()` | `int` |
+| `torchfits.read_shape()` | `tuple[int, tuple[int, ...]]`: `(bitpix, shape)` |
+| `torchfits.read_table_info()` | `dict[str, Any]` (`nrows`, `colnames`, `tforms`) |
+| `torchfits.write()` | `None` |
+| `torchfits.write_tensor()` | `None` |
+| `torchfits.write_subset()` | `None` |
+| `torchfits.insert_hdu()` | `None` |
+| `torchfits.replace_hdu()` | `None` |
+| `torchfits.delete_hdu()` | `None` |
+| `torchfits.write_checksums()` | `None` |
+| `torchfits.verify_checksums()` | `dict[str, Any]` (`ok`, `status`, `present`, `datastatus`, `hdustatus`) |
+| `torchfits.get_cache_performance()` | `dict[str, Any]` |
+| `torchfits.clear_all_caches()` | `None` |
+| `torchfits.clear_file_cache()` | `None` |
+| `torchfits.stage()` | `StageResult` |
+| `torchfits.to_arrow()` | `pa.Table` (`pyarrow.Table`) |
+| `torchfits.to_pandas()` | `pd.DataFrame` (`pandas.DataFrame`) |
+| `torchfits.to_polars()` | `pl.DataFrame` (`polars.DataFrame`) |
+| `torchfits.to_astropy()` | `Any`: an `astropy.table.Table` (astropy is optional) |
+
+### `torchfits.table`
+
+| Function | Returns |
+|---|---|
+| `table.read()` | `Any`: a `pyarrow.Table` |
+| `table.read_arrow()` | `Any`: a `pyarrow.Table` |
+| `table.read_torch()` | `Any`: a `dict[str, Tensor]` (VLA columns: lists of tensors) |
+| `table.read_polars()` | `FITSPolarsFrame` (a `polars.DataFrame` plus FITS metadata) |
+| `table.read_astropy()` | `Any`: an `astropy.table.Table` |
+| `table.scan()` | `Iterator[Any]`: `pyarrow.RecordBatch` batches |
+| `table.scan_torch()` | `Iterator[dict[str, Any]]`: one `dict[str, Tensor]` per batch |
+| `table.scan_polars()` | `Iterator[Any]`: `polars.DataFrame` batches |
+| `table.reader()` | `Any`: a `pyarrow.RecordBatchReader` |
+| `table.writer()` | `Any`: a `TableWriter` (context manager with `write()`, `close()`, `abort()`) |
+| `table.schema()` | `Any`: a `pyarrow.Schema` |
+| `table.dataset()` | `Any`: a `pyarrow.dataset.Dataset` |
+| `table.scanner()` | `Any`: a `pyarrow.dataset.Scanner` |
+| `table.to_pandas()` | `Any`: a `pandas.DataFrame` |
+| `table.to_polars()` | `Any`: a `polars.DataFrame` (an iterator of them with `stream=True`) |
+| `table.to_astropy()` | `Any`: an `astropy.table.Table` |
+| `table.to_duckdb()` | `Any`: a `duckdb.DuckDBPyRelation` |
+| `table.duckdb_query()` | `Any`: the query result as Arrow (`pyarrow.Table` or `RecordBatchReader`, by DuckDB version) |
+| `table.write()` | `None` |
+| `table.write_parquet()` | `None` |
+| `table.write_csv()` | `None` |
+| `table.write_ipc()` | `None` |
+| `table.append_rows()` | `None` |
+| `table.insert_rows()` | `None` |
+| `table.update_rows()` | `None` |
+| `table.delete_rows()` | `None` |
+| `table.insert_column()` | `None` |
+| `table.replace_column()` | `None` |
+| `table.rename_columns()` | `None` |
+| `table.drop_columns()` | `None` |
+| `table.clear_cache()` | `None` |
+
+### Other namespaces
+
+| Function | Returns |
+|---|---|
+| `image.writer()` | `ImageWriter` |
+| `cache.get_cache_stats()` | `Dict[str, Any]` |
+| `cache.set_cache_policy()` | `None` |
+| `cache.clear_cache()` | `None` |
+| `cache.clear_all_caches()` | `None` |
+| `data.make_loader()` | `DataLoader[Any] \| DevicePrefetcher` (a `DevicePrefetcher` when `device=` is given) |
+| `data.fits_collate_fn()` | `Any`: the batch, shaped like one sample (tensors stacked, dicts and payloads collated per field) |
+| `data.discover_bands()` | `list[BandInfo]` |
+| `transforms.as_module()` | `AsModule` |
+| `transforms.calibration_state()` | `DataState` |
+| `transforms.mask_from_dq()` | `torch.Tensor` |
+| `transforms.mask_from_ivar()` | `torch.Tensor` |
+| `transforms.mask_from_nan()` | `torch.Tensor` |
+| `transforms.combine_masks()` | `torch.Tensor \| None` |
+| `transforms.apply_mask()` | `torch.Tensor` |
+| `transforms.lupton_rgb()` | `torch.Tensor` |
+| `transforms.rgb()` | `torch.Tensor` |
+| `transforms.safe_arcsinh()` | `torch.Tensor` |
+| `transforms.safe_log()` | `torch.Tensor` |
+| `transforms.estimate_background()` | `Tuple[torch.Tensor, torch.Tensor]` |
+| `transforms.zscale_limits()` | `Tuple[torch.Tensor, torch.Tensor]` |
+| `where.parse_where_expression()` | `tuple[Any, ...]` (the parsed AST) |
+| `where.parse_where_literal()` | `Any`: the Python value of the literal |
+| `where.tokenize_where_expression()` | `List[Tuple[str, str]]` |
+| `where.normalize_where_syntax()` | `str` |
+| `where.where_columns_from_ast()` | `List[str]` |
+| `where.evaluate_where()` | `np.ndarray` (a boolean row mask) |
+
+---
+
 ## HDU Types
 
 | Class | Description |
