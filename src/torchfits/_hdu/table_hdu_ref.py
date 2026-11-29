@@ -595,8 +595,7 @@ class TableHDURef:
 
     def __repr__(self) -> str:
         name = self.header.get("EXTNAME", "TABLE")
-        proj = f", cols={len(self.columns)}" if self._columns is not None else ""
-        return f"TableHDURef(name='{name}', rows={self.num_rows}{proj})"
+        return f"TableHDURef(name='{name}', rows={self.num_rows}, cols={len(self.columns)})"
 
     def _repr_html_(self) -> str:
         return render_html_table(

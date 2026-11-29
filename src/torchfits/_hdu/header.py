@@ -409,6 +409,28 @@ class Header(dict[str, Any]):
         elif key in self:
             super().__delitem__(key)
 
+    # Cards shown by repr(); print(header) shows every card.
+    _REPR_CARDS = 40
+
+    def _card_lines(self, limit: int | None) -> list[str]:
+        # Same one-line card layout as ``torchfits header``.
+        from ..cli.cmds_header import _format_card_line
+
+        cards = self._cards if limit is None else self._cards[:limit]
+        return [_format_card_line(card) for card in cards]
+
+    def __repr__(self) -> str:
+        if not self._cards:
+            return "Header()"
+        lines = self._card_lines(self._REPR_CARDS)
+        hidden = len(self._cards) - len(lines)
+        if hidden > 0:
+            lines.append(f"... {hidden} more cards (print(header) shows all)")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return "\n".join(self._card_lines(None)) if self._cards else "Header()"
+
     def _repr_html_(self) -> str:
         return render_html_table(
             "FITS Header",

@@ -465,6 +465,26 @@ with torchfits.open("mef.fits") as hdul:
     header = sci.header  # Header (dict-like)
 ```
 
+In a notebook or REPL every object describes itself in one line or one
+table: `hdul` shows the `hdul.info()` listing, an HDU shows its kind,
+geometry and dtype, and a header shows its cards in the `torchfits header`
+layout (`repr` stops after 40 cards; `print(header)` shows all). A
+tile-compressed image shows the image's shape and dtype, not the binary table
+that stores its tiles, plus its codec:
+
+```text
+>>> hdul
+Filename: mef.fits
+No.    Name         Type       Cards   Dimensions   Format
+0      PRIMARY      PrimaryHDU 8       (4, 4)       float32
+1      CAT          TableHDU   13      (3R x 2C)    Table
+2      SCI          ImageHDU   31      (10, 30)     float32 (RICE_1)
+>>> hdul["SCI"]
+TensorHDU(name='SCI', shape=(10, 30), dtype=float32, compression='RICE_1')
+>>> hdul["CAT"]
+TableHDURef(name='CAT', rows=3, cols=2)
+```
+
 Paths may include a CFITSIO **image section** (`file.fits[10:100,20:200]`);
 existence checks use the base path before `[`. Prefer `hdu=` / EXTNAME
 indexing over path HDU selectors (`file.fits[1]`) — those are not a certified

@@ -90,6 +90,14 @@ class _LazyFileHandle:
             handle.close()
 
 
+def _image_format(hdu: Any) -> str:
+    """dtype, plus the codec of a tile-compressed image: ``float32 (RICE_1)``."""
+    dtype = str(hdu._get_dtype_str())
+    compression = getattr(hdu, "_compression", None)
+    codec = compression() if callable(compression) else None
+    return f"{dtype} ({codec})" if codec else dtype
+
+
 class HDUList:
     def __init__(
         self, hdus: Optional[List[Union[TensorHDU, TableHDU, TableHDURef]]] = None
@@ -432,7 +440,7 @@ class HDUList:
                 fmt = "Table"
             elif hasattr(hdu, "_get_shape_str"):
                 dims = getattr(hdu, "_get_shape_str")()
-                fmt = getattr(hdu, "_get_dtype_str")()
+                fmt = _image_format(hdu)
             else:
                 dims = ""
                 fmt = ""
@@ -462,7 +470,7 @@ class HDUList:
                     else "ImageHDU"
                 )
                 dims = getattr(hdu, "_get_shape_str")()
-                fmt = getattr(hdu, "_get_dtype_str")()
+                fmt = _image_format(hdu)
             else:
                 hdu_type, dims, fmt = "Unknown", "", ""
 

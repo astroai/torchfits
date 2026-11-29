@@ -109,6 +109,10 @@ without loading them, and compress images with fpack's controls.
   or the reverse), `KeywordNotFoundError` (`read_keys`, `header[key]`). A
   write into a missing or read-only directory names the directory, and an
   image dtype FITS cannot store names the conversion.
+- **Notebook reprs.** A header prints as FITS cards (the `torchfits header`
+  layout; `repr` stops after 40 cards, `print(header)` shows all), a
+  `TableHDURef` always shows its column count, and a tile-compressed image
+  shows its codec next to the image geometry (`float32 (RICE_1)`).
 - **Faster buffered reads.** `mmap=False` column projections read the table
   in parallel tiles.
 - **Loader to device.** `make_loader(ds, device="cuda")` yields batches
