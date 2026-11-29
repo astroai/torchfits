@@ -192,3 +192,23 @@ def test_vla_rows_to_device_splits_flat_values():
     rows = vla_rows_to_device(values, np.array([3, 5, 5, 9]), "cpu")
     assert [r.tolist() for r in rows] == [[0, 1], [], [2, 3, 4, 5]]
     assert vla_rows_to_device(values, np.array([0]), "cpu") == []
+
+
+@pytest.mark.parametrize("field", ["repeat", "offset"])
+def test_p_descriptor_fields_are_unsigned(tmp_path, field):
+    """'P' fields are unsigned 32-bit (CFITSIO ffgdessll/ffpdes): a field
+    with the top bit set is a count or heap offset past 2 GiB, which here
+    lies outside the tiny heap. Read as signed it was reported as negative.
+    (The real >2 GiB heap is read in test_scale_large.py.)"""
+    top = -(2**31) + 64  # packs as 0x80000040 under ">ii"
+    cell = (top, 0) if field == "repeat" else (1, top)
+    path = str(tmp_path / f"p_unsigned_{field}.fits")
+    _write(path, "J", [cell, (1, 0)], np.array([5], ">i4").tobytes())
+    for read in (
+        lambda: T.read_torch(path, hdu=1),
+        lambda: T.read(path, hdu=1),
+        lambda: T.read_torch(path, hdu=1, start_row=1, num_rows=1),
+    ):
+        with pytest.raises(RuntimeError, match="exceeds HDU extent") as info:
+            read()
+        assert "negative" not in str(info.value)

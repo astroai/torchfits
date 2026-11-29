@@ -409,3 +409,32 @@ def test_ten_thousand_files_keep_descriptors_bounded(tmp_path):
     assert fits_fds() <= 32  # TORCHFITS_MAX_CACHED_FDS default
     torchfits.clear_all_caches()
     assert fits_fds() == 0
+
+
+def test_p_descriptor_heap_between_2_and_4_gib(tmp_path):
+    """CFITSIO writes 'P' heap offsets up to UINT_MAX (ffpdes) and reads them
+    unsigned (ffgdessll): a row at heap offset 2^31 + 64 decodes (sparse)."""
+    offset = 2**31 + 64
+    values = np.array([1, 2, 3, 4], dtype=">i4")
+    pcount = offset + values.nbytes
+    header, nbytes = _bintable(8, 1, [("A", "1PJ(4)")])
+    header = header.replace(
+        _card("PCOUNT", 0).encode("ascii"), _card("PCOUNT", pcount).encode("ascii")
+    )
+    path = tmp_path / "p_heap_2g.fits"
+    _build_sparse(
+        path,
+        [
+            (*_image(8, (), True), None),
+            (
+                header,
+                nbytes + pcount,
+                {0: np.array([4, offset], ">u4").tobytes(), 8 + offset: values.tobytes()},
+            ),
+        ],
+    )
+    expected = [[1, 2, 3, 4]]
+    for mmap in (False, True):
+        got = T.read_torch(str(path), hdu=1, mmap=mmap)["A"]
+        assert [row.tolist() for row in got] == expected
+    assert T.read(str(path), hdu=1).column("A").to_pylist() == expected
