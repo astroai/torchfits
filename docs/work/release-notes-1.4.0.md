@@ -201,6 +201,13 @@ without loading them, and compress images with fpack's controls.
   names the file, HDU, band and plane in every error. The image datasets'
   shape errors now name the file too.
 
+- **Per-survey ML recipes.** `examples/example_ml_survey_recipes.py` and the
+  "Survey recipes" section of the ML guide show the dataset spec and a batched
+  augmentation pipeline for HST, JWST, Euclid, Rubin, Legacy Survey, SDSS and
+  DESI products, run on synthetic files with each archive's HDU layout, with
+  the measured loader throughput. `FitsSpectrumDataset(row=...)` now accepts a
+  1-D wavelength HDU shared by every row (DESI `B_WAVELENGTH`).
+
 - **Remote sources, staging and a managed cache.** Datasets and the new
   `torchfits.stage()` read from `s3://`, `gs://` and `az://` object stores
   (S3-compatible endpoints such as MinIO, Ceph and CANFAR/Arbutus included;

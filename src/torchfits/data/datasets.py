@@ -1517,8 +1517,12 @@ class FitsSpectrumDataset(Dataset[Any]):
     def __len__(self) -> int:
         return len(self.files)
 
-    def _to_1d(self, tensor: torch.Tensor) -> torch.Tensor:
+    def _to_1d(self, tensor: torch.Tensor, *, shared: bool = False) -> torch.Tensor:
         if self.row is not None:
+            if shared and tensor.ndim == 1:
+                # One wavelength grid for every row (DESI ``B_WAVELENGTH``):
+                # it already is this row's grid.
+                return tensor
             if tensor.ndim < 2:
                 raise ValueError(
                     f"row={self.row} needs a multi-row HDU/column of rank >= 2, "
@@ -1562,7 +1566,9 @@ class FitsSpectrumDataset(Dataset[Any]):
                 bad_bits=self.bad_bits,
             )
         if self.wavelength_column is not None:
-            out["wavelength"] = self._to_1d(cols[self.wavelength_column])
+            out["wavelength"] = self._to_1d(
+                cols[self.wavelength_column], shared=True
+            )
         return out
 
     def _read_image_arms(self, path: str) -> list[dict[str, torch.Tensor]]:
@@ -1581,7 +1587,7 @@ class FitsSpectrumDataset(Dataset[Any]):
         )
         arms: list[dict[str, torch.Tensor]] = [{} for _ in self.hdus]
         for (i, field, _), tensor in zip(wanted, tensors):
-            value = self._to_1d(tensor)
+            value = self._to_1d(tensor, shared=field == "wavelength")
             if field == "mask":
                 value = _as_validity_mask(
                     value, is_dq=self.mask_is_dq, bad_bits=self.bad_bits

@@ -356,6 +356,8 @@ bad.fits['SCI', 2] (band 'chip2' sci) has shape (6, 9), but band 'chip1' sci bad
 ```
 
 `EXTVER` lookups scan the file's headers once per file and dataset instance.
+See [per-survey recipes](examples-ml.md#survey-recipes) for HST, JWST,
+Euclid, Rubin, Legacy Survey and SDSS/DESI layouts.
 
 ---
 
@@ -388,7 +390,7 @@ ds = FitsSpectrumDataset(
 | `column` | `str` or `None` | `None` | Table flux column (mutually exclusive with `hdu` image path) |
 | `ivar_column` | `str` or `None` | `None` | Table ivar column |
 | `mask_column` | `str` or `None` | `None` | Table mask / DQ column |
-| `wavelength_hdu` / `wavelength_column` | same arity as `hdu`, or one shared HDU | `None` | Parallel wavelength array, attached as `payload["wavelength"]` |
+| `wavelength_hdu` / `wavelength_column` | same arity as `hdu`, or one shared HDU | `None` | Parallel wavelength array, attached as `payload["wavelength"]`; with `row=`, a 1-D wavelength HDU is the grid every row shares (DESI `B_WAVELENGTH`) |
 | `mask_is_dq` | `bool` | `False` | Read the mask extension/column as a FITS `DQ` bitfield and return a boolean validity mask |
 | `bad_bits` | `int` or `sequence` or `None` | `None` | Bit positions passed to `mask_from_dq` when `mask_is_dq=True` (default: any non-zero DQ value is invalid) |
 | `label_key` / `labels` | `str` / `list[int]` or `None` | `None` | Per-file classification labels |
