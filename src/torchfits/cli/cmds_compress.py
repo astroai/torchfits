@@ -345,8 +345,38 @@ def _compress_to(
         torchfits.io._write_header_cards_if_supported(
             output_path, 1, {"ZSIMPLE": (True, "file does conform to FITS standard")}
         )
+        _move_card_before(output_path, 1, "ZSIMPLE", "ZBITPIX")
         _refresh_checksums(output_path, 1)
     return moved
+
+
+def _move_card_before(path: str, hdu: int, key: str, anchor: str) -> None:
+    """Move header card *key* of HDU *hdu* to just before *anchor*, in place.
+
+    funpack (CFITSIO imcomp_copy_comp2img) rebuilds the primary header from
+    the compressed one in card order, so ZSIMPLE must come before ZBITPIX
+    (where CFITSIO itself writes it): appended after the other cards it
+    yields a header whose first card is BITPIX, which funpack rejects. Only
+    whole 80-byte cards change places, so the header keeps its size.
+    """
+    from torchfits._io_engine._hdu_splice import scan_hdus
+
+    with open(path, "rb") as handle:
+        if handle.read(2) == b"\x1f\x8b":
+            return  # offsets would be into the gunzipped stream
+    header_start, _data_start, _end, raw = scan_hdus(path)[hdu]
+    cards = [raw[i : i + 80] for i in range(0, len(raw), 80)]
+    keys = [card[:8].decode("ascii", "replace").rstrip() for card in cards]
+    if key not in keys or anchor not in keys:
+        return
+    src, dst = keys.index(key), keys.index(anchor)
+    if src < dst:
+        return
+    cards.insert(dst, cards.pop(src))
+    with open(path, "r+b") as handle:
+        handle.seek(header_start)
+        handle.write(b"".join(cards))
+    torchfits.io._invalidate_path_caches(path)
 
 
 def _decompress_file(input_path: str, output_path: str) -> None:
