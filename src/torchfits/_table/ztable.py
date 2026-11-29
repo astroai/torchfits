@@ -898,14 +898,6 @@ def localize(
         return out, index
 
 
-def logical_header_text(path: str, index: int, text: str) -> str:
-    """Header text of HDU ``index`` as a table read sees it (``funpack``'s)."""
-    del path, index
-    if "ZTABLE  =" not in text:
-        return text
-    return uncompressed_header_text(text)
-
-
 def reject_mutation(header_map: Any, path: str, hdu: Any, op: str) -> None:
     """Refuse an in-place table edit of a tile-compressed table."""
     if is_ztable_header(header_map):
@@ -1094,13 +1086,6 @@ def decompress_file(
             fout.seek(0, os.SEEK_END)
             _copy_range(fin, fout, hstart, end)
     return done
-
-
-def file_has_ztable(path: str) -> bool:
-    try:
-        return any(is_ztable_cards(_cards(raw)) for *_rest, raw in _walk(path))
-    except Exception:  # noqa: BLE001 - not a plain FITS file: callers fall back
-        return False
 
 
 __all__ = [
