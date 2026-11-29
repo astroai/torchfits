@@ -99,3 +99,16 @@ def test_recent_temp_files_are_kept(tmp_path):
     os.utime(live, (0, 0))  # backdated mtime (shutil.copy2) -- ctime is now
     torchfits.write(str(tmp_path / "img.fits"), torch.zeros(4), overwrite=True)
     assert live.read_bytes() == b"in flight"
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@pytest.mark.parametrize("compress", [False, "RICE_1"])
+def test_fsync_env_covers_the_image_stream_writer(tmp_path, monkeypatch, compress):
+    path = tmp_path / "stream.fits"
+    synced = _record_fsyncs(monkeypatch)
+    monkeypatch.setenv("TORCHFITS_FSYNC", "1")
+    with torchfits.image.writer(path, (4, 4), torch.int16, compress=compress) as w:
+        w.write(torch.ones(4, 4, dtype=torch.int16))
+    assert len(synced) == 2
+    assert os.path.basename(synced[0]).endswith(".tmp.fits")
+    assert synced[1] == str(tmp_path)
