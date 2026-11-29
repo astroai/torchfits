@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Docs
+- work: List the steps from 1.4.0rc1 to the final tag
+
 ## [1.4.0rc1] — 2026-11-29
 
 ### Highlights
