@@ -11,6 +11,7 @@ import torch
 
 import torchfits
 import torchfits.cli.cmds_probe as probe_module
+from torchfits import http_util
 from torchfits.cli.cmds_probe import (
     _call_with_deadline,
     _complete_header_text,
@@ -256,9 +257,7 @@ def _multi_block_header() -> bytes:
 
 def test_http_probe_parses_multi_block_header(monkeypatch) -> None:
     chunk = _multi_block_header()
-    monkeypatch.setattr(
-        probe_module, "http_open", lambda *args, **kwargs: BytesIO(chunk)
-    )
+    monkeypatch.setattr(http_util, "http_open", lambda *args, **kwargs: BytesIO(chunk))
     record = _probe_http_now(
         "https://public.example/a.fits", header_bytes=5760, timeout=1
     )

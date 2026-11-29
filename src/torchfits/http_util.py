@@ -542,28 +542,13 @@ def build_http_opener() -> urllib.request.OpenerDirector:
     )
 
 
-# Every CFITSIO driver that dials a remote host (cfileio.c fits_init_cfitsio):
-# the plain schemes and their file/mem/compress variants, which a caller can
-# name directly (``httpmem://host/x.fits``), plus ROOT and GridFTP.
-_CFITSIO_NETWORK_SCHEMES = tuple(
-    f"{base}{variant}://"
-    for base in ("http", "https", "ftp", "ftps")
-    for variant in ("", "file", "mem", "compress")
-) + ("root://", "gsiftp://")
-
-
-def _strip_leading_cfitsio_bang(path: str) -> str:
-    """Strip CFITSIO forced-overwrite ``!`` prefixes (and interstitial whitespace)."""
-    s = path.lstrip()
-    while s.startswith("!"):
-        s = s[1:].lstrip()
-    return s
-
-
-def is_cfitsio_network_url(path: str) -> bool:
-    """True when *path* names a CFITSIO network driver (``http``, ``httpmem``, ...)."""
-    lowered = _strip_leading_cfitsio_bang(path).lower()
-    return any(lowered.startswith(scheme) for scheme in _CFITSIO_NETWORK_SCHEMES)
+# Kept importable from here (the CLI and readers check them without loading
+# this module; see torchfits._io_engine.paths).
+from torchfits._io_engine.paths import (  # noqa: E402
+    _CFITSIO_NETWORK_SCHEMES,
+    _strip_leading_cfitsio_bang,
+    is_cfitsio_network_url as is_cfitsio_network_url,
+)
 
 
 def guard_cfitsio_remote_path(path: str) -> None:
