@@ -131,6 +131,7 @@ Benchmarks, parity, and migration notes are in [Evaluation](evaluation.md).
     - [Installation Guide](install.md) — Prebuilt wheels, CPU-only, CUDA builds, and source.
     - [Quick Start](quickstart.md) — 5-minute tour of core operations.
     - [Compatibility Matrix](compatibility.md) — Python, PyTorch, and platform support.
+    - [Coming from astropy](migrate-astropy.md) / [fitsio, CFITSIO and the FITS tools](migrate-fitsio.md) — Task-by-task migration guides.
 
 -   **User Guides**
 

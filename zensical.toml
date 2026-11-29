@@ -28,6 +28,8 @@ nav = [
     "install.md",
     "compatibility.md",
     "quickstart.md",
+    "migrate-astropy.md",
+    "migrate-fitsio.md",
   ]},
   {"User Guide" = [
     "cli.md",
