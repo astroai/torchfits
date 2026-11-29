@@ -405,7 +405,9 @@ def heap_spans(
             assert col.heap_code is not None
             if col.vla == "P":
                 cell = np.ascontiguousarray(rows[:, col.offset : col.offset + 8])
-                desc = cell.view(">i4").astype(np.int64)
+                # 'P' descriptors are unsigned 32-bit (count, offset): a heap
+                # offset past 2 GiB must not read as negative.
+                desc = cell.view(">u4").astype(np.int64)
             else:
                 cell = np.ascontiguousarray(rows[:, col.offset : col.offset + 16])
                 desc = cell.view(">i8").astype(np.int64)

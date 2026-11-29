@@ -1202,3 +1202,34 @@ def test_partial_read_errors_never_carry_url_signatures(server, fn):
     text = "".join(traceback.format_exception(info.value))
     assert "TOPSECRETSIG" not in text and "AKIDSECRET" not in text
     assert "missing.fits" in str(info.value)
+
+
+def test_p_descriptors_are_unsigned_heap_offsets():
+    """A 'P' descriptor's heap offset beyond 2**31 is unsigned (review LOW)."""
+    import struct
+
+    from torchfits._fits_structure import HduExtent
+    from torchfits._io_engine import remote_partial as rp
+
+    rowbytes, data_start = 8, 2880
+    rows = struct.pack(">II", 3, 0x8000_0000)  # 3 int32 at heap + 2 GiB
+
+    class _Entry:
+        size = 1 << 34
+
+        def read(self, offset, n):
+            assert offset == data_start
+            return rows[:n]
+
+    cards = {
+        "NAXIS1": b"8",
+        "NAXIS2": b"1",
+        "TFIELDS": b"1",
+        "TFORM1": b"'1PJ(3)  '",
+        "TTYPE1": b"'V       '",
+        "XTENSION": b"'BINTABLE'",
+    }
+    hdu = rp.Hdu(HduExtent(1, 0, data_start, rowbytes, cards))
+    spans = rp.heap_spans(_Entry(), hdu, rp.binary_columns(hdu), [(0, 1)])
+    heap = data_start + rowbytes
+    assert spans == [(heap + 0x8000_0000, heap + 0x8000_0000 + 12)]
