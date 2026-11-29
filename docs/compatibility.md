@@ -227,6 +227,24 @@ except for a `where=` predicate that compares a string column.
 
 ---
 
+## FITS format coverage
+
+FITS 4.0 structures and registered conventions beyond plain images and
+tables:
+
+| Feature | Status | Notes |
+|---|---|---|
+| Random groups (`GROUPS = T`, UVFITS) | Supported (read) | `read(path, hdu=0)` returns `RandomGroups` (data tensor, `PSCALn`/`PZEROn`-scaled parameters, same-named parameters summed); `open()`, `read_shape()`, `read_hdu_type()` (`"RANDOM_GROUPS"`) and `torchfits info` describe it. Writing is not supported. See [Random groups](api-core-io.md#random-groups) |
+| `XTENSION = 'A3DTABLE'` / `'3DTABLE'` | Supported | Read as a binary table on every path |
+| `INHERIT` convention | Supported (opt-in) | `read_header(..., inherit=True)`, `open(..., inherit=True)`, `torchfits header --inherit`; off by default. See [`read_header()`](api-core-io.md#read_header) |
+| String arrays (`TFORM = 'nA'` with `TDIM`) | Supported | `shape_cells=True` reads nested lists of strings / `uint8` cells; written from `(N, ...)` string arrays; `TDIM` survives an Arrow round trip. See [N-D cells](api-tables.md#n-d-cells-tdim) |
+| Nulls in vector / N-D cells | Supported | Written in the fixed `TFORM` as NaN (floats) or a `TNULL` sentinel (integers); nulls are per element |
+| `HIERARCH` keywords | Supported | Written for keywords longer than 8 characters or with spaces; read back under the bare name |
+| Long strings (`CONTINUE`, `LONGSTRN`) | Supported | Read and written; a write declares `LONGSTRN` |
+| In-place header edits | Supported | `write_checksums()` and `torchfits setkey` reuse header padding; a header that must grow is rewritten to a copy published atomically |
+
+---
+
 ## Scale limits
 
 Supported platforms are 64-bit Linux and macOS: file offsets, row counts and
