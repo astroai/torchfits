@@ -36,7 +36,9 @@ _UNSET: Any = object()
 _IVAR_WARNED: set[int] = set()
 
 
-def _blank_invalid(flux: torch.Tensor, invalid: torch.Tensor | None) -> torch.Tensor:
+def _blank_invalid(
+    flux: torch.Tensor, invalid: torch.Tensor | None, *, inplace: bool = False
+) -> torch.Tensor:
     """Return *flux* with every *invalid* position set to NaN.
 
     A mask means "there is no data here", so a transform must not hand back a
@@ -52,6 +54,10 @@ def _blank_invalid(flux: torch.Tensor, invalid: torch.Tensor | None) -> torch.Te
 
     Integer flux is promoted with the same rule :func:`transforms.apply_mask`
     uses (a NaN sentinel cannot be built in an integer dtype).
+
+    ``inplace=True`` lets the caller hand over a tensor it owns (a fresh
+    transform result) so the blanking writes into it instead of allocating a
+    second full-size output.
     """
     if invalid is None:
         return flux
@@ -62,7 +68,30 @@ def _blank_invalid(flux: torch.Tensor, invalid: torch.Tensor | None) -> torch.Te
             if flux.dtype.itemsize <= 2 or flux.device.type == "mps"
             else torch.float64
         )
-    return torch.where(keep, flux, torch.full_like(flux, float("nan")))
+    nan = torch.full((), float("nan"), dtype=flux.dtype, device=flux.device)
+    if (
+        inplace
+        and keep.shape == flux.shape
+        and not (flux.requires_grad and torch.is_grad_enabled())
+    ):
+        return torch.where(keep, flux, nan, out=flux)
+    return torch.where(keep, flux, nan)
+
+
+def _to_input_dtype(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Cast a float result back to the input's float *dtype*.
+
+    The statistics behind a float16/bfloat16 input are computed in float32;
+    the result returns in the input's dtype. Casting to float16 saturates at
+    its largest finite value instead of overflowing a finite float32 result
+    (a degenerate ``x / eps``) to ``inf``; NaN stays NaN.
+    """
+    if t.dtype == dtype or not t.dtype.is_floating_point:
+        return t
+    if dtype == torch.float16:
+        big = torch.finfo(torch.float16).max
+        t = t.clamp(-big, big)
+    return t.to(dtype)
 
 
 def _blank_ivar(
@@ -96,6 +125,17 @@ class PayloadView:
     def is_plain(self) -> bool:
         return torch.is_tensor(self.original)
 
+    def _input_storages(self) -> set[int]:
+        """Storage addresses of every tensor the caller handed in."""
+        tensors = [self.flux, self.ivar, self.mask]
+        if isinstance(self.original, dict):
+            tensors.extend(v for v in self.original.values() if torch.is_tensor(v))
+        return {
+            t.untyped_storage().data_ptr()
+            for t in tensors
+            if t is not None and t.numel() > 0
+        }
+
     def effective_mask(self, mask: torch.Tensor | None = None) -> torch.Tensor | None:
         """Explicit ``mask=`` argument wins over the payload's own mask."""
         return mask if mask is not None else self.mask
@@ -115,7 +155,20 @@ class PayloadView:
         implementation instead of a convention every transform has to remember.
         """
         new_ivar = self.ivar if ivar is _UNSET else ivar
-        flux = _blank_invalid(flux, self.invalid)
+        # Floating input keeps its dtype (integers promote to float: see
+        # _stats_upcast); same for a floating ivar companion.
+        if self.flux.dtype.is_floating_point:
+            flux = _to_input_dtype(flux, self.flux.dtype)
+        if (
+            new_ivar is not None
+            and self.ivar is not None
+            and self.ivar.dtype.is_floating_point
+        ):
+            new_ivar = _to_input_dtype(new_ivar, self.ivar.dtype)
+        # A result that shares no memory with the input is the transform's
+        # own: blank it in place rather than allocating another output.
+        fresh = flux.untyped_storage().data_ptr() not in self._input_storages()
+        flux = _blank_invalid(flux, self.invalid, inplace=fresh)
         new_ivar = _blank_ivar(new_ivar, self.invalid)
         if self.is_plain:
             return flux

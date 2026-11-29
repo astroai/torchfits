@@ -277,9 +277,11 @@ def _tile_index(
         return cached  # type: ignore[return-value]
     ys = _tile_edges(height, gh)
     xs = _tile_edges(width, gw)
-    hs = torch.tensor([ys[i + 1] - ys[i] for i in range(gh)], dtype=torch.int64)
-    ws = torch.tensor([xs[j + 1] - xs[j] for j in range(gw)], dtype=torch.int64)
-    hmax, wmax = int(max(hs)), int(max(ws))
+    h_list = [ys[i + 1] - ys[i] for i in range(gh)]
+    w_list = [xs[j + 1] - xs[j] for j in range(gw)]
+    hmax, wmax = max(h_list), max(w_list)
+    hs = torch.tensor(h_list, dtype=torch.int64)
+    ws = torch.tensor(w_list, dtype=torch.int64)
     positions = hmax * wmax
     if max_samples is not None and positions > max_samples:
         flat = _sample_index(positions, max_samples, torch.device("cpu"))
@@ -475,8 +477,12 @@ class MeshBackgroundSubtract(FITSTransform):
         if flux.numel() == 0 or flux.shape[-2] == 0 or flux.shape[-1] == 0:
             # No pixels: there is no background to measure or subtract, so
             # the (empty) flux passes through unchanged with defined shapes
-            # instead of dying inside the tile/interpolation kernels.
-            return view.replace(flux)
+            # instead of dying inside the tile/interpolation kernels. The
+            # (zero) background is still recorded so inverse() round-trips,
+            # and integer flux still promotes like a non-empty frame.
+            empty = _stats_upcast(flux)
+            self._last_bg = torch.zeros_like(empty)
+            return view.replace(empty - self._last_bg)
         effective = view.effective_mask(mask)
         grid = self._estimate_grid(flux, effective, view.ivar)
         height, width = int(flux.shape[-2]), int(flux.shape[-1])

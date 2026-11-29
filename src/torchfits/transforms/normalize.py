@@ -22,6 +22,12 @@ from .helpers import (
 from .state import SCALABLE, DataState
 
 
+def _half_up(x: torch.Tensor) -> torch.Tensor:
+    """float16/bfloat16 -> float32 for the arithmetic (returned in the input
+    dtype by ``PayloadView.replace``); anything else unchanged."""
+    return x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+
+
 def _nan_like(reference: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """A scalar NaN broadcastable against *reference*."""
     return torch.full((), float("nan"), dtype=dtype, device=reference.device)
@@ -52,12 +58,12 @@ class AffineTransform(FITSTransform):
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
-        out = view.flux * self.scale + self.offset
+        out = _half_up(view.flux) * self.scale + self.offset
         return view.replace(out, ivar=self.scale_ivar(view.ivar, self.scale))
 
     def inverse(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
-        out = (view.flux - self.offset) / self.scale
+        out = (_half_up(view.flux) - self.offset) / self.scale
         return view.replace(out, ivar=self.scale_ivar(view.ivar, 1.0 / self.scale))
 
     def __repr__(self) -> str:

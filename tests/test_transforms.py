@@ -2368,3 +2368,36 @@ def test_rgb_accepts_a_batch_and_scales_each_image_alone() -> None:
         torch.testing.assert_close(batched[i], rgb(cubes[i]), rtol=1e-6, atol=1e-6)
     # separate (B, H, W) bands are the same batch
     torch.testing.assert_close(rgb(*cubes.unbind(1)), batched, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: RobustNormalize(),
+        lambda: ZScaleNormalize(),
+        lambda: MinMaxNormalize(),
+        lambda: PercentileClipNormalize(),
+        lambda: SigmaNormalize(),
+        lambda: SigmaClip(),
+        lambda: AffineTransform(2.0, 1.0),
+    ],
+)
+def test_reduced_precision_input_keeps_its_dtype(make, dtype) -> None:
+    from torchfits.transforms import Payload
+
+    x = (torch.randn(2, 8, 8, generator=torch.Generator().manual_seed(0)) * 5 + 30).to(
+        dtype
+    )
+    out = make()(Payload(flux=x, ivar=torch.ones_like(x)))
+    assert out.flux.dtype == dtype and out.ivar.dtype == dtype
+
+
+def test_float16_saturates_instead_of_overflowing() -> None:
+    # Statistics run in float32; a degenerate x / eps that does not fit in
+    # float16 saturates at its largest finite value rather than becoming inf.
+    x = torch.ones(4, 4, dtype=torch.float16)
+    out = SigmaNormalize()(x)
+    assert out.dtype == torch.float16 and torch.isfinite(out).all()
+    big = AffineTransform(scale=10.0)(torch.full((2,), 60000.0, dtype=torch.float16))
+    assert big.dtype == torch.float16 and torch.isfinite(big).all()

@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import torch
 
-from .base import FITSTransform
+from .base import FITSTransform, _to_input_dtype
 from .helpers import (
     _ThreadedAttr,
     _amin,
@@ -34,7 +34,7 @@ def _linear_apply(x: torch.Tensor, scale: float, zero: float) -> torch.Tensor:
     dtype = x.dtype
     if dtype.is_floating_point:
         if dtype in (torch.float16, torch.bfloat16):
-            return (x.float() * scale + zero).to(dtype)
+            return _to_input_dtype(x.float() * scale + zero, dtype)
         return x * scale + zero
     up = x.double() if dtype == torch.int64 else x.float()
     return up * scale + zero
@@ -45,7 +45,7 @@ def _linear_remove(x: torch.Tensor, scale: float, zero: float) -> torch.Tensor:
     dtype = x.dtype
     if dtype.is_floating_point:
         if dtype in (torch.float16, torch.bfloat16):
-            return ((x.float() - zero) / scale).to(dtype)
+            return _to_input_dtype((x.float() - zero) / scale, dtype)
         return (x - zero) / scale
     up = x.double() if dtype == torch.int64 else x.float()
     return (up - zero) / scale
@@ -551,11 +551,12 @@ class FITSHeaderNormalize(FITSTransform):
                 return stamp_state(view.replace(torch.zeros_like(flux)), self.produces)
             # float32 mantissa is 24 bits: int32/int64 counts above 2**24
             # round, so the [0, 1] map collapses neighboring integers.
-            xf = (
-                flux.double()
-                if (not flux.dtype.is_floating_point and flux.element_size() >= 4)
-                else flux
-            )
+            if not flux.dtype.is_floating_point and flux.element_size() >= 4:
+                xf = flux.double()
+            elif flux.dtype in (torch.float16, torch.bfloat16):
+                xf = flux.float()  # returned in the input dtype by replace()
+            else:
+                xf = flux
             span = vmax - vmin
             out = (xf - vmin) / span
             return stamp_state(
