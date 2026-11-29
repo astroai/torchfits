@@ -110,8 +110,10 @@ def range_cache_root() -> Path:
 
 
 # Consecutive "replaced" refusals a handle reader of a range-cache data file
-# retries (see fill_race_on_cache_file) before it gives up.
-FILL_RACE_RETRIES = 3
+# retries (see fill_race_on_cache_file) before it gives up. Each refusal is
+# another reader's fill of new bytes, and a version has finitely many; a busy
+# neighbour on a loaded machine can land several in a row on one batch.
+FILL_RACE_RETRIES = 10
 
 
 def fill_race_on_cache_file(path: Any, exc: BaseException) -> bool:
