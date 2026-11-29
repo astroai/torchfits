@@ -717,6 +717,22 @@ def test_p_descriptors_past_2_gib_are_unsigned(tmp_path, monkeypatch):
     torchfits.table.clear_cache()
 
 
+def test_table_info_names_a_missing_zform(pair, tmp_path):
+    _plain, packed = pair
+    raw = bytearray(open(packed, "rb").read())
+    hstart, dstart = ztable._walk(packed)[2][:2]
+    head = raw[hstart:dstart]
+    at = next(i for i in range(0, len(head), 80) if head[i : i + 8] == b"ZFORM2  ")
+    head[at : at + 8] = b"XFORM2  "
+    raw[hstart:dstart] = head
+    bad = str(tmp_path / "nozform.fits")
+    with open(bad, "wb") as f:
+        f.write(raw)
+    name = torchfits.read_table_info(packed, 2)["colnames"][1]
+    with pytest.raises(ValueError, match=f"no ZFORM2 card .*{name}"):
+        torchfits.read_table_info(bad, 2)
+
+
 def test_a_copy_just_handed_out_survives_the_entry_budget(pair, monkeypatch):
     # Another thread's read sits between localize() and its open: evicting
     # (unlinking) the copy it was just given made that read fail with
