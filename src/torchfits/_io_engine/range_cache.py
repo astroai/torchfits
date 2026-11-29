@@ -1,0 +1,719 @@
+"""On-disk byte-range cache for partial remote reads (RC-5 / PF-3).
+
+Each remote object gets one **sparse local file** of the object's exact size:
+only the byte ranges that were fetched are written, everything else stays a
+hole. Ordinary local readers (CFITSIO, the native table reader) then read the
+sparse file as if it were the whole object -- they only ever touch bytes the
+partial-read planner fetched first. Next to it a small JSON index records
+which ranges are present and which version of the object they belong to::
+
+    {root}/{digest}.json             index: key, size, validators, ranges
+    {root}/{digest}-{version}.fits   sparse data file of that version
+    {root}/{digest}.lock             cross-process lock (flock)
+
+* **Coalescing**: requested ranges are merged with their neighbours (gaps up
+  to ``gap`` bytes are fetched too, to save round trips), cached ranges are
+  subtracted, and what is left is fetched by a bounded thread pool in chunks
+  of at most :data:`CHUNK_BYTES` over keep-alive connections.
+* **Versions**: the index stores the object's size, ``ETag`` and
+  ``Last-Modified``. Every ranged GET carries ``If-Range`` and is checked
+  against them, and an entry not checked for ``TORCHFITS_RANGE_CACHE_TTL``
+  seconds is re-validated before use. A changed object gets a fresh, empty
+  data file; bytes of two versions are never mixed.
+* **Integrity**: data is written with ``pwrite`` *before* the index (written
+  to a temporary and renamed) says it is there, so an interrupted fetch
+  leaves at worst unreferenced bytes. ``TORCHFITS_FSYNC=1`` also syncs the
+  data before the index is published.
+* **Budget**: ``TORCHFITS_RANGE_CACHE_BYTES`` (default 256 MiB) bounds the
+  disk the cache keeps; least-recently used entries are evicted after a read
+  (never the entry in use, nor one used in the last :data:`EVICT_GRACE_S`).
+  A single read larger than the budget still completes and is evicted later.
+
+The transport is any :class:`range_fetch.RangeSource`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Sequence
+
+from .range_fetch import RangeSource, RangeSourceChanged, SourceStat
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows: in-process locking only
+    _fcntl = None  # type: ignore[assignment]
+
+_log = logging.getLogger(__name__)
+
+Range = tuple[int, int]  # half-open [start, end)
+
+DEFAULT_BUDGET_BYTES = 256 * 1024 * 1024
+DEFAULT_TTL_S = 60.0
+DEFAULT_WORKERS = 8
+# Largest single ranged GET; bigger spans are split and fetched concurrently.
+CHUNK_BYTES = 8 * 1024 * 1024
+# Gaps up to this size between wanted ranges are fetched rather than paying a
+# round trip (a 30 ms RTT moves ~ 3 MB at 1 Gbit/s; 256 KiB keeps the
+# over-fetch small on slow links while still merging row-by-row requests).
+DEFAULT_GAP_BYTES = 256 * 1024
+# Upper bound on separate requests per ensure(); gaps widen to stay below it.
+MAX_REQUESTS = 256
+# Bytes fetched by the validating GET of a new entry (headers live there).
+OPEN_HEAD_BYTES = 64 * 1024
+# Entries used this recently are never evicted (another reader may be on them).
+EVICT_GRACE_S = 30.0
+_INDEX_VERSION = 1
+
+
+class PartialUnsupported(RuntimeError):
+    """This object cannot be read partially here; use a full download."""
+
+
+# ---------------------------------------------------------------------------
+# configuration
+# ---------------------------------------------------------------------------
+
+
+def _env_number(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        _log.warning("%s=%r is not a number; using %g", name, raw, default)
+        return default
+    if value != value or value < minimum:  # NaN or below range
+        _log.warning("%s=%r is out of range; using %g", name, raw, default)
+        return default
+    return value
+
+
+def range_cache_root() -> Path:
+    """Directory of the byte-range cache (``TORCHFITS_RANGE_CACHE``)."""
+    override = os.environ.get("TORCHFITS_RANGE_CACHE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    from torchfits.cache import cache_root
+
+    return cache_root() / "ranges"
+
+
+def range_cache_budget() -> int:
+    """Byte budget of the range cache (``TORCHFITS_RANGE_CACHE_BYTES``)."""
+    return int(_env_number("TORCHFITS_RANGE_CACHE_BYTES", DEFAULT_BUDGET_BYTES))
+
+
+def range_cache_ttl() -> float:
+    """Seconds an entry's version is trusted (``TORCHFITS_RANGE_CACHE_TTL``)."""
+    return _env_number("TORCHFITS_RANGE_CACHE_TTL", DEFAULT_TTL_S)
+
+
+def range_fetch_workers() -> int:
+    """Concurrent ranged GETs per read (``TORCHFITS_HTTP_RANGE_WORKERS``)."""
+    return max(
+        1, int(_env_number("TORCHFITS_HTTP_RANGE_WORKERS", DEFAULT_WORKERS, minimum=1))
+    )
+
+
+def _fsync_enabled() -> bool:
+    return os.environ.get("TORCHFITS_FSYNC", "").strip() == "1"
+
+
+# ---------------------------------------------------------------------------
+# interval arithmetic
+# ---------------------------------------------------------------------------
+
+
+def coalesce(ranges: Iterable[Range], gap: int = 0) -> list[Range]:
+    """Sort and merge half-open ranges; gaps of at most *gap* bytes merge too."""
+    items = sorted((int(s), int(e)) for s, e in ranges if e > s)
+    out: list[Range] = []
+    for start, end in items:
+        if out and start <= out[-1][1] + gap:
+            if end > out[-1][1]:
+                out[-1] = (out[-1][0], end)
+        else:
+            out.append((start, end))
+    return out
+
+
+def subtract(wanted: Sequence[Range], have: Sequence[Range]) -> list[Range]:
+    """Parts of the sorted, merged *wanted* not covered by sorted *have*."""
+    out: list[Range] = []
+    j = 0
+    for start, end in wanted:
+        cur = start
+        while j < len(have) and have[j][1] <= cur:
+            j += 1
+        k = j
+        while cur < end and k < len(have) and have[k][0] < end:
+            hs, he = have[k]
+            if hs > cur:
+                out.append((cur, hs))
+            cur = max(cur, he)
+            k += 1
+        if cur < end:
+            out.append((cur, end))
+    return out
+
+
+def _covered(have: Sequence[Range], start: int, end: int) -> bool:
+    return not subtract([(start, end)], have)
+
+
+def total_bytes(ranges: Iterable[Range]) -> int:
+    return sum(e - s for s, e in ranges)
+
+
+# ---------------------------------------------------------------------------
+# statistics (process-local; tests and benchmarks read them)
+# ---------------------------------------------------------------------------
+
+_stats_lock = threading.Lock()
+_stats = {"requests": 0, "bytes_fetched": 0, "ensure_calls": 0, "ensure_hits": 0}
+
+
+def range_cache_stats(reset: bool = False) -> dict[str, int]:
+    """Counters of this process: ranged GETs, bytes fetched, cache hits."""
+    with _stats_lock:
+        out = dict(_stats)
+        if reset:
+            for key in _stats:
+                _stats[key] = 0
+    return out
+
+
+def _count(**deltas: int) -> None:
+    with _stats_lock:
+        for key, value in deltas.items():
+            _stats[key] += value
+
+
+# ---------------------------------------------------------------------------
+# thread pool (per process: a forked DataLoader worker builds its own)
+# ---------------------------------------------------------------------------
+
+_executor_lock = threading.Lock()
+_executor: tuple[int, int, ThreadPoolExecutor] | None = None
+
+
+def _pool() -> ThreadPoolExecutor:
+    global _executor
+    workers = range_fetch_workers()
+    with _executor_lock:
+        if _executor is None or _executor[0] != os.getpid() or _executor[1] != workers:
+            _executor = (
+                os.getpid(),
+                workers,
+                ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="torchfits-range"
+                ),
+            )
+        return _executor[2]
+
+
+# ---------------------------------------------------------------------------
+# entries
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _flock(path: Path) -> Iterator[None]:
+    if _fcntl is None:
+        yield
+        return
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _digest(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def _version_tag(stat: SourceStat) -> str:
+    return hashlib.sha256(stat.version.encode("utf-8")).hexdigest()[:12]
+
+
+class RangeEntry:
+    """One remote object in the cache: a sparse file plus its range index."""
+
+    def __init__(self, cache: RangeCache, source: RangeSource) -> None:
+        self._cache = cache
+        self.source = source
+        self.digest = _digest(source.key)
+        self.index_path = cache.root / f"{self.digest}.json"
+        self.lock_path = cache.root / f"{self.digest}.lock"
+        self._lock = threading.RLock()
+        self._fd: int | None = None
+        self._fd_path: Path | None = None
+        self.stat: SourceStat | None = None
+        self.data_path: Path | None = None
+        self.ranges: list[Range] = []
+        self._validated_at = 0.0
+        #: Bumped whenever new bytes land in the data file (readers holding
+        #: buffered handles on it reopen when it changes).
+        self.generation = 0
+
+    # -- index ------------------------------------------------------------
+
+    def _load_index(self) -> dict[str, Any] | None:
+        try:
+            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict) or raw.get("version") != _INDEX_VERSION:
+            return None
+        if raw.get("key") != self.source.key:
+            return None
+        return raw
+
+    def _write_index(
+        self, stat: SourceStat, data_name: str, ranges: list[Range]
+    ) -> None:
+        payload = {
+            "version": _INDEX_VERSION,
+            "key": self.source.key,
+            "size": stat.size,
+            "etag": stat.etag,
+            "last_modified": stat.last_modified,
+            "data": data_name,
+            "ranges": [[s, e] for s, e in ranges],
+            "validated": time.time(),
+        }
+        tmp = self.index_path.with_name(
+            f"{self.index_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, self.index_path)
+
+    def _adopt(self, raw: dict[str, Any]) -> None:
+        stat = SourceStat(
+            size=int(raw["size"]),
+            etag=raw.get("etag"),
+            last_modified=raw.get("last_modified"),
+        )
+        self.stat = stat
+        self.data_path = self._cache.root / str(raw["data"])
+        self.ranges = coalesce(
+            (int(s), int(e)) for s, e in raw.get("ranges", []) if 0 <= s < e
+        )
+
+    # -- data file --------------------------------------------------------
+
+    def _data_name(self, stat: SourceStat) -> str:
+        return f"{self.digest}-{_version_tag(stat)}.fits"
+
+    def _create_data_file(self, path: Path, size: int) -> None:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if os.fstat(fd).st_size != size:
+                os.ftruncate(fd, size)
+            st = os.fstat(fd)
+            allocated = getattr(st, "st_blocks", 0) * 512
+            if size > (4 << 20) and allocated >= min(size, 4 << 20):
+                raise PartialUnsupported(
+                    f"{path.parent}: filesystem does not keep sparse files; "
+                    "partial remote reads need one (set TORCHFITS_RANGE_CACHE)"
+                )
+        except BaseException:
+            os.close(fd)
+            path.unlink(missing_ok=True)
+            raise
+        os.close(fd)
+
+    def _open_fd(self) -> int:
+        assert self.data_path is not None
+        if self._fd is not None and self._fd_path == self.data_path:
+            return self._fd
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+        self._fd = os.open(self.data_path, os.O_RDWR)
+        self._fd_path = self.data_path
+        return self._fd
+
+    def _reset_to(self, stat: SourceStat) -> None:
+        """Start a fresh, empty data file for *stat* (caller holds the flock)."""
+        old = self.data_path
+        name = self._data_name(stat)
+        path = self._cache.root / name
+        if old is not None and old != path:
+            old.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        self._create_data_file(path, stat.size)
+        self._write_index(stat, name, [])
+        self.stat = stat
+        self.data_path = path
+        self.ranges = []
+        self._validated_at = time.monotonic()
+        self.generation += 1
+
+    # -- public -----------------------------------------------------------
+
+    @property
+    def size(self) -> int:
+        assert self.stat is not None
+        return self.stat.size
+
+    def open(self) -> None:
+        """Load (or create) the entry and make sure its version is current.
+
+        Validation costs one small ranged GET; when the leading bytes of the
+        object are not cached yet that GET fetches :data:`OPEN_HEAD_BYTES`
+        of them (the primary header, usually more), so it is not wasted.
+        """
+        with self._lock:
+            self._cache.root.mkdir(parents=True, exist_ok=True)
+            ttl = range_cache_ttl()
+            with _flock(self.lock_path):
+                raw = self._load_index()
+                if raw is not None:
+                    self._adopt(raw)
+                    fresh = ttl > 0 and (
+                        time.monotonic() - self._validated_at < ttl
+                        or time.time() - float(raw.get("validated", 0)) < ttl
+                    )
+                    if self.data_path is None or not self.data_path.is_file():
+                        raw = None
+                    elif fresh:
+                        self._touch()
+                        return
+            # Validate (or learn) the version: one small ranged GET.
+            head: bytes | None = None
+            if raw is None or not self.ranges or self.ranges[0][0] != 0:
+                head, current = self.source.read_range(0, OPEN_HEAD_BYTES)
+                _count(requests=1, bytes_fetched=len(head))
+            else:
+                current = self.source.stat()
+                _count(requests=1)
+            with _flock(self.lock_path):
+                raw = self._load_index()
+                if raw is not None:
+                    self._adopt(raw)
+                if (
+                    raw is None
+                    or self.stat is None
+                    or not self.stat.same_version(current)
+                    or self.data_path is None
+                    or not self.data_path.is_file()
+                ):
+                    self._reset_to(current)
+                else:
+                    self._write_index(self.stat, self.data_path.name, self.ranges)
+                    self._validated_at = time.monotonic()
+                self._touch()
+            if head:
+                fd = self._open_fd()
+                os.pwrite(fd, head, 0)
+                self._record([(0, len(head))])
+
+    def invalidate(self) -> None:
+        """Forget every cached byte of this object (it changed remotely)."""
+        with self._lock, _flock(self.lock_path):
+            if self.data_path is not None:
+                self.data_path.unlink(missing_ok=True)
+            self.index_path.unlink(missing_ok=True)
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+            self.stat = None
+            self.data_path = None
+            self.ranges = []
+            self._validated_at = 0.0
+            self.generation += 1
+
+    def _touch(self) -> None:
+        try:
+            os.utime(self.index_path)
+        except OSError:
+            pass
+
+    def missing(self, ranges: Iterable[Range], gap: int = 0) -> list[Range]:
+        size = self.size
+        wanted = coalesce(((max(0, s), min(size, e)) for s, e in ranges), gap=gap)
+        return subtract(wanted, self.ranges)
+
+    def ensure(self, ranges: Iterable[Range], *, gap: int = DEFAULT_GAP_BYTES) -> int:
+        """Fetch whatever part of *ranges* is not cached; return bytes fetched.
+
+        Raises :class:`RangeSourceChanged` (after dropping the entry) when
+        the remote object changed under the cached version.
+        """
+        with self._lock:
+            assert self.stat is not None and self.data_path is not None
+            _count(ensure_calls=1)
+            wanted = list(ranges)
+            # Refresh from the index first: another process may have fetched.
+            raw = self._load_index()
+            if raw is not None and raw.get("data") == self.data_path.name:
+                self._adopt(raw)
+            missing = self.missing(wanted)
+            if not missing:
+                _count(ensure_hits=1)
+                return 0
+            # Coalesce the missing spans: small gaps are cheaper fetched than
+            # paid for with a round trip; bound the number of requests.
+            g = gap
+            missing = coalesce(missing, gap=g)
+            while len(missing) > MAX_REQUESTS:
+                g = max(g * 2, 4096)
+                missing = coalesce(missing, gap=g)
+            jobs: list[Range] = []
+            for start, end in missing:
+                pos = start
+                while pos < end:
+                    stop = min(end, pos + CHUNK_BYTES)
+                    jobs.append((pos, stop))
+                    pos = stop
+            fd = self._open_fd()
+            stat = self.stat
+            source = self.source
+
+            def fetch(job: Range) -> Range:
+                data, _st = source.read_range(job[0], job[1], expect=stat)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    written += os.pwrite(fd, view[written:], job[0] + written)
+                _count(requests=1, bytes_fetched=len(data))
+                return job
+
+            done: list[Range] = []
+            error: BaseException | None = None
+            if len(jobs) == 1:
+                try:
+                    done.append(fetch(jobs[0]))
+                except BaseException as exc:  # noqa: BLE001 - re-raised below
+                    error = exc
+            else:
+                futures = [_pool().submit(fetch, job) for job in jobs]
+                for future in futures:
+                    try:
+                        done.append(future.result())
+                    except BaseException as exc:  # noqa: BLE001 - re-raised below
+                        if error is None or isinstance(exc, RangeSourceChanged):
+                            error = exc
+            if isinstance(error, RangeSourceChanged):
+                self.invalidate()
+                raise error
+            if done:
+                self._record(done)
+            if error is not None:
+                raise error
+            fetched = total_bytes(done)
+        self._cache.enforce_budget(keep=self.digest)
+        return fetched
+
+    def _record(self, done: list[Range]) -> None:
+        assert self.stat is not None and self.data_path is not None
+        if _fsync_enabled() and self._fd is not None:
+            os.fsync(self._fd)
+        with _flock(self.lock_path):
+            raw = self._load_index()
+            have = self.ranges
+            if raw is not None and raw.get("data") == self.data_path.name:
+                have = coalesce(
+                    (int(s), int(e)) for s, e in raw.get("ranges", []) if s < e
+                )
+            elif raw is not None:
+                # Another process moved the entry to a new version; the bytes
+                # just written belong to a file it already unlinked.
+                self._adopt(raw)
+                raise RangeSourceChanged(
+                    f"{self.source.key}: remote file changed during the read"
+                )
+            self.ranges = coalesce([*have, *done])
+            self._write_index(self.stat, self.data_path.name, self.ranges)
+        self.generation += 1
+        self._bump_mtime()
+        hook = self._cache.on_new_bytes
+        if hook is not None:
+            hook(str(self.data_path))
+
+    def _bump_mtime(self) -> None:
+        """Give the data file a new, strictly larger mtime.
+
+        Native readers key cached handles by (inode, size, mtime_ns); file
+        timestamps come from a coarse clock, so two writes a few
+        milliseconds apart can otherwise share one mtime.
+        """
+        assert self.data_path is not None
+        try:
+            st = os.stat(self.data_path)
+            now = time.time_ns()
+            stamp = max(now, st.st_mtime_ns + 1000)
+            os.utime(self.data_path, ns=(stamp, stamp))
+        except OSError:
+            pass
+
+    def read(self, offset: int, n: int, *, readahead: int = 0) -> bytes:
+        """Bytes ``[offset, offset+n)`` (clamped to the size), fetched if needed."""
+        size = self.size
+        end = min(size, offset + n)
+        if end <= offset:
+            return b""
+        with self._lock:
+            if not _covered(self.ranges, offset, end):
+                self.ensure([(offset, min(size, offset + max(n, readahead)))], gap=0)
+            fd = self._open_fd()
+            return os.pread(fd, end - offset, offset)
+
+    def reader(self, *, readahead: int = 64 * 1024) -> RangeReader:
+        return RangeReader(self, readahead=readahead)
+
+
+class RangeReader:
+    """Read-only, seekable file object over a :class:`RangeEntry`."""
+
+    def __init__(self, entry: RangeEntry, *, readahead: int) -> None:
+        self._entry = entry
+        self._pos = 0
+        self._readahead = readahead
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            n = self._entry.size - self._pos
+        data = self._entry.read(self._pos, n, readahead=self._readahead)
+        self._pos += len(data)
+        return data
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 1:
+            offset += self._pos
+        elif whence == 2:
+            offset += self._entry.size
+        self._pos = max(0, offset)
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+
+class RangeCache:
+    """The directory of sparse entries, with its byte budget."""
+
+    def __init__(self, root: Path, *, budget: int | None = None) -> None:
+        self.root = root
+        self._budget = budget
+        self._entries: dict[tuple[int, str], RangeEntry] = {}
+        self._lock = threading.Lock()
+        #: Called with the data-file path after new bytes land in it.
+        self.on_new_bytes: Callable[[str], None] | None = None
+
+    @property
+    def budget(self) -> int:
+        return self._budget if self._budget is not None else range_cache_budget()
+
+    def entry(self, source: RangeSource) -> RangeEntry:
+        key = (os.getpid(), source.key)
+        with self._lock:
+            found = self._entries.get(key)
+            if found is None:
+                found = RangeEntry(self, source)
+                self._entries[key] = found
+            return found
+
+    def enforce_budget(self, *, keep: str | None = None) -> None:
+        """Evict least-recently used entries until the cache fits its budget."""
+        budget = self.budget
+        try:
+            names = os.listdir(self.root)
+        except OSError:
+            return
+        usage: dict[str, int] = {}
+        for name in names:
+            if not name.endswith(".fits"):
+                continue
+            digest = name.split("-", 1)[0]
+            try:
+                st = os.stat(self.root / name)
+            except OSError:
+                continue
+            usage[digest] = usage.get(digest, 0) + getattr(st, "st_blocks", 0) * 512
+        total = sum(usage.values())
+        if total <= budget:
+            return
+        now = time.time()
+        candidates: list[tuple[float, str]] = []
+        for digest in usage:
+            if digest == keep:
+                continue
+            try:
+                used = os.stat(self.root / f"{digest}.json").st_mtime
+            except OSError:
+                used = 0.0
+            if now - used < EVICT_GRACE_S:
+                continue
+            candidates.append((used, digest))
+        for _used, digest in sorted(candidates):
+            if total <= budget:
+                break
+            self._evict(digest)
+            total -= usage[digest]
+
+    def _evict(self, digest: str) -> None:
+        lock = self.root / f"{digest}.lock"
+        with _flock(lock):
+            for name in os.listdir(self.root):
+                if name.startswith(digest) and (
+                    name.endswith(".fits") or name.endswith(".json")
+                ):
+                    (self.root / name).unlink(missing_ok=True)
+        with self._lock:
+            for key, entry in list(self._entries.items()):
+                if entry.digest == digest:
+                    entry.stat = None
+                    entry.data_path = None
+                    entry.ranges = []
+                    del self._entries[key]
+
+    def clear(self) -> None:
+        """Remove every entry (tests; ``torchfits cache`` will build on it)."""
+        with self._lock:
+            self._entries.clear()
+        try:
+            names = os.listdir(self.root)
+        except OSError:
+            return
+        for name in names:
+            (self.root / name).unlink(missing_ok=True)
+
+
+_default_lock = threading.Lock()
+_default: tuple[Path, RangeCache] | None = None
+
+
+def default_range_cache() -> RangeCache:
+    """The process-wide cache at :func:`range_cache_root` (re-read per call)."""
+    global _default
+    root = range_cache_root()
+    with _default_lock:
+        if _default is None or _default[0] != root:
+            cache = RangeCache(root)
+            cache.on_new_bytes = _invalidate_local_caches
+            _default = (root, cache)
+        return _default[1]
+
+
+def _invalidate_local_caches(path: str) -> None:
+    """Drop torchfits' handle/metadata caches for a data file that grew."""
+    try:
+        from .caches import invalidate_path_caches
+
+        invalidate_path_caches(path)
+    except Exception:  # noqa: BLE001 - best effort; mtime bump covers natives
+        _log.debug("cache invalidation for %s failed", path, exc_info=True)
