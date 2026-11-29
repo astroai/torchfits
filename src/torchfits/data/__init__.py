@@ -215,12 +215,88 @@ class FitsTableDataset(Dataset[Any]):
         label = torch.tensor(label_val, dtype=torch.long)
         return row, label
 
+    def __getitems__(self, indices: Sequence[int]) -> list[Any]:
+        """Rows *indices* as one batch, for ``DataLoader``'s batched fetch.
+
+        An eager, untransformed dataset gathers each column once for the
+        whole batch: :func:`fits_collate_fn` takes the gathered columns as
+        they are, and any other ``collate_fn`` still sees an ordinary list
+        of per-row items.
+        """
+        if self._lazy_blocks is not None or self.transform is not None:
+            return [self[i] for i in indices]
+        n = self._n_rows
+        for i in indices:
+            if not -n <= i < n:
+                raise IndexError(f"index {i} out of range for {n} rows")
+        if any(not isinstance(v, torch.Tensor) for v in self._data.values()):
+            return [self[i] for i in indices]  # VLA / string columns
+        return _TableRowBatch(self, list(indices))
+
     def __repr__(self) -> str:
         lazy = ", lazy=True" if self.lazy else ""
         return (
             f"FitsTableDataset(path={self.path!r}, hdu={self.hdu}, "
             f"n_rows={self._n_rows}{lazy})"
         )
+
+
+class _TableRowBatch(list):  # type: ignore[type-arg]
+    """A batch of ``FitsTableDataset`` rows, gathered per column on demand.
+
+    It is a ``list`` of the dataset's items (``row`` or ``(row, label)``) for
+    any consumer, materialised on first access; :func:`fits_collate_fn`
+    instead asks it for the batch's columns directly (one index per column
+    instead of one dict per row and one stack per column).
+    """
+
+    def __init__(self, dataset: FitsTableDataset, indices: list[int]) -> None:
+        super().__init__()
+        self._dataset = dataset
+        self._indices = indices
+        self._materialized = False
+
+    def _materialize(self) -> None:
+        if not self._materialized:
+            self._materialized = True
+            list.extend(self, (self._dataset[i] for i in self._indices))
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def __iter__(self) -> Iterator[Any]:
+        self._materialize()
+        return list.__iter__(self)
+
+    def __getitem__(self, item: Any) -> Any:
+        self._materialize()
+        return list.__getitem__(self, item)
+
+    def __bool__(self) -> bool:
+        return bool(self._indices)
+
+    def __reduce__(self) -> Any:
+        self._materialize()
+        return (list, (list(list.__iter__(self)),))
+
+    def _torchfits_collate(self) -> Any:
+        """The collated batch ``fits_collate_fn`` would build from the rows."""
+        ds = self._dataset
+        index = torch.tensor(self._indices, dtype=torch.int64)
+        cols: dict[str, Any] = {}
+        for name, column in ds._data.items():
+            # Advanced indexing, not index_select: torch < 2.14 has no
+            # index_select kernel for uint16/uint32/uint64 columns.
+            cols[name] = column[index.to(column.device)]
+        if not ds._return_label:
+            return cols
+        if ds._labels is None:
+            labels = torch.zeros(len(self._indices), dtype=torch.long)
+        else:
+            labels = torch.tensor(
+                [ds._labels[i] for i in self._indices], dtype=torch.long
+            )
+        return cols, labels
 
 
 class _TableBlockCache:

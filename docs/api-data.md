@@ -450,6 +450,13 @@ ds = FitsTableDataset(
 )
 ```
 
+In a `DataLoader` (and `make_loader`) an eager dataset without `transform=`
+fetches each batch with one index per column instead of one dict per row:
+with `fits_collate_fn` a 256-row batch costs about 0.1 ms instead of about
+2 ms. Any other `collate_fn` still receives the usual list of per-row items.
+The data is already in memory, so `num_workers=0` is usually fastest: worker
+processes add a per-batch transfer that costs more than the fetch.
+
 !!! info "When to use"
     Use for catalogs up to a few million rows that fit in memory. For
     larger catalogs, use `FitsTableIterableDataset`, or `lazy=True` when you

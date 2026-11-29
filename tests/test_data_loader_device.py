@@ -292,3 +292,81 @@ def test_cuda_prefetcher_overlaps_and_matches(tmp_path):  # pragma: no cover - G
     assert loader.loader.pin_memory is True
     out = list(loader)
     assert out[0][0].is_cuda and out[0][0][1, 0, 0, 0].item() == 2.0
+
+
+# ---------------------------------------------------------------------------
+# batched table fetch
+# ---------------------------------------------------------------------------
+
+
+def _catalog(tmp_path, n=40):
+    path = str(tmp_path / "cat.fits")
+    torchfits.table.write(
+        path,
+        {
+            "A": torch.arange(n, dtype=torch.float32).numpy(),
+            "B": torch.arange(n, dtype=torch.int16).numpy(),
+            "V": torch.arange(3 * n, dtype=torch.float64).reshape(n, 3).numpy(),
+        },
+        overwrite=True,
+    )
+    return path
+
+
+@pytest.mark.parametrize("return_label", [True, False])
+def test_table_batched_fetch_matches_per_row_collation(tmp_path, return_label):
+    from torchfits.data import FitsTableDataset
+
+    path = _catalog(tmp_path)
+    labels = list(range(100, 137)) if return_label else None
+    ds = FitsTableDataset(
+        path, where="A >= 3", labels=labels, return_label=return_label
+    )
+    indices = [5, 0, -1, 17]
+    fast = fits_collate_fn(ds.__getitems__(indices))
+    slow = fits_collate_fn([ds[i] for i in indices])
+    if return_label:
+        (fast_cols, fast_y), (slow_cols, slow_y) = fast, slow
+        assert torch.equal(fast_y, slow_y) and fast_y.dtype == torch.long
+    else:
+        fast_cols, slow_cols = fast, slow
+    assert fast_cols.keys() == slow_cols.keys()
+    for key in fast_cols:
+        assert fast_cols[key].dtype == slow_cols[key].dtype
+        assert torch.equal(fast_cols[key], slow_cols[key])
+
+
+def test_table_batched_fetch_is_a_list_for_other_collates(tmp_path):
+    import pickle
+
+    from torch.utils.data import default_collate
+
+    from torchfits.data import FitsTableDataset
+
+    ds = FitsTableDataset(_catalog(tmp_path), return_label=False)
+    batch = ds.__getitems__([1, 2, 3])
+    assert len(batch) == 3 and batch[0]["A"].item() == 1.0
+    assert [row["B"].item() for row in batch] == [1, 2, 3]
+    assert torch.equal(
+        default_collate(ds.__getitems__([1, 2]))["A"], torch.tensor([1.0, 2.0])
+    )
+    assert pickle.loads(pickle.dumps(ds.__getitems__([4])))[0]["A"].item() == 4.0
+    with pytest.raises(IndexError):
+        ds.__getitems__([0, 40])
+
+
+def test_table_batched_fetch_through_make_loader(tmp_path):
+    from torchfits.data import FitsTableDataset
+
+    path = _catalog(tmp_path)
+    ds = FitsTableDataset(path)
+    got = list(make_loader(ds, batch_size=16, seed=0))
+    cols = torch.cat([c["A"] for c, _ in got])
+    assert sorted(cols.tolist()) == [float(i) for i in range(40)]
+    assert got[0][0]["V"].shape == (16, 3)
+    # Transforms and lazy mode keep the per-row path.
+    lazy = FitsTableDataset(path, lazy=True, block_rows=8)
+    assert isinstance(lazy.__getitems__([1, 2]), list)
+    tds = FitsTableDataset(path, transform=lambda r: {"A": r["A"] * 2})
+    rows = tds.__getitems__([3])
+    assert rows[0][0]["A"].item() == 6.0
