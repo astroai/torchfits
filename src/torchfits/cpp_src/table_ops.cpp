@@ -607,8 +607,24 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
                     planned_ptr = col.owned.back().data();
                 }
                 int write_type = base_type;
-                if (base_type != TLOGICAL && base_type != TBIT && base_type != TSTRING &&
-                    nelements > 0) {
+                if (base_type == TSTRING) {
+                    // A 'PA'/'QA' cell arrives as its bytes. fits_write_col
+                    // (TSTRING) reads a char** array, so handing it the byte
+                    // buffer made CFITSIO dereference text as pointers
+                    // (SIGSEGV on table.writer's second batch and on
+                    // append/insert/update_rows). Write the bytes as TBYTE,
+                    // as write_fits_table does for the first batch.
+                    const nb::dlpack::dtype dt = arr.dtype();
+                    if (nelements > 0 &&
+                        !(dt.bits == 8 && (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt ||
+                                           dt.code == (uint8_t)nb::dlpack::dtype_code::Int))) {
+                        throw std::runtime_error(
+                            op + " variable-length character rows must be uint8 bytes "
+                                 "for " + col_name);
+                    }
+                    write_type = TBYTE;
+                } else if (base_type != TLOGICAL && base_type != TBIT &&
+                           nelements > 0) {
                     write_type = vla_payload_fits_type(arr.dtype(), base_type);
                     if (write_type == 0) {
                         throw std::runtime_error(

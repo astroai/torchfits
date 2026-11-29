@@ -651,9 +651,11 @@ class TableWriter:
             _warn_clipped_string_columns,
             _write_header_cards_if_supported,
         )
-        from .write import _resolve_table_hdu_index_and_columns
+        from .write import _encode_text_vla_cells, _resolve_table_hdu_index_and_columns
 
         from ._cell_shape import shape_cells_for_write
+
+        cols = _encode_text_vla_cells(cols, self._schema)
 
         if self._auto_tnull:
             merged = {str(k): dict(v or {}) for k, v in (self._schema or {}).items()}
@@ -709,6 +711,9 @@ class TableWriter:
             _normalize_cpp_table_data,
             _prepare_unsigned_table_data_for_write,
         )
+        from .write import _encode_text_vla_cells
+
+        cols = _encode_text_vla_cells(cols, self._schema)
 
         for name, value in cols.items():
             want = self._kinds[name]

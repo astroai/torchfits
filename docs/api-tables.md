@@ -537,7 +537,10 @@ variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are
 elements): then every variable-length column of the table is written with
 64-bit `Q` descriptors (`1QX`). `schema={"V": {"format": "1QJ"}}` asks for
 `Q` up front; a `P` in `schema=` is widened when the heap needs it, and a
-`TFORMn` card in `header=` never relabels the descriptors.
+`TFORMn` card in `header=` never relabels the descriptors. A
+variable-length character column (`schema={"S": {"format": "PA"}}`, or
+`"QA"`) takes `str` or `bytes` cells (ASCII) as well as `uint8` arrays;
+`str` cells for any other variable-length format raise `TypeError`.
 
 ---
 
