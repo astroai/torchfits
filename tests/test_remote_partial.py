@@ -1082,6 +1082,79 @@ def test_remote_scan_never_reads_a_window_its_prefetch_only_staged(
     _same_table(pa.Table.from_batches(got), pa.Table.from_batches(want))
 
 
+def test_remote_scan_is_exact_with_a_fill_between_every_batch(
+    server, catalog, monkeypatch
+):
+    # Deterministic form of the concurrent-fill test: between two batches of
+    # a window another read of the same URL fills other ranges of the cache
+    # file under the scan's open native reader (and its staged prefetch).
+    import pyarrow as pa
+    import torchfits.table as T
+    from torchfits._io_engine import remote_partial
+
+    base, _log = server
+    url = f"{base}/catalog.fits"
+    monkeypatch.setattr(remote_partial, "SCAN_WINDOW_BYTES", 400 * 1024)
+    kwargs = {
+        "columns": ["INT", "NAME", "VJ", "QD"],
+        "row_slice": (0, 6000),
+        "batch_size": 500,
+    }
+    got = []
+    fill = 20_000
+    for batch in T.scan(url, hdu=1, **kwargs):
+        got.append(batch)
+        T.read(url, hdu=1, columns=["SHORT", "VE"], row_slice=(fill, fill + 40))
+        fill += 211
+    want = list(T.scan(str(catalog), hdu=1, **kwargs))
+    assert [b.num_rows for b in got] == [b.num_rows for b in want]
+    _same_table(pa.Table.from_batches(got), pa.Table.from_batches(want))
+
+
+@pytest.mark.parametrize("backend", ["auto", "torch"])
+@pytest.mark.parametrize("where", [None, "INT > 300"])
+def test_eager_remote_scans_survive_a_fill_between_batches(
+    server, catalog, backend, where
+):
+    # where= scans (and backend="torch") localize their rows up front and run
+    # the handle readers over the cache file: a fill by another read of the
+    # URL between two batches must be retried there, not raised.
+    import pyarrow as pa
+    import torchfits.table as T
+
+    base, _log = server
+    url = f"{base}/catalog.fits"
+    kwargs = {
+        "columns": ["INT", "NAME", "VJ", "QD"],
+        "row_slice": (0, 6000),
+        "batch_size": 500,
+        "where": where,
+        "backend": backend,
+    }
+    got = []
+    fill = 20_000
+    for batch in T.scan(url, hdu=1, **kwargs):
+        got.append(batch)
+        T.read(url, hdu=1, columns=["SHORT", "VE"], row_slice=(fill, fill + 40))
+        fill += 211
+    want = list(T.scan(str(catalog), hdu=1, **kwargs))
+    assert len(got) == len(want) > 1
+    _same_table(pa.Table.from_batches(got), pa.Table.from_batches(want))
+
+
+def test_only_range_cache_files_retry_a_replaced_refusal(tmp_path, monkeypatch):
+    from torchfits._io_engine.range_cache import fill_race_on_cache_file
+
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "rc"))
+    exc = RuntimeError("FITS file was replaced on disk after this handle was opened")
+    data = tmp_path / "rc" / f"{'a' * 32}-{'b' * 12}.fits"
+    assert fill_race_on_cache_file(data, exc)
+    assert not fill_race_on_cache_file(data, RuntimeError("read error"))
+    # A user's own file really was replaced: never retried.
+    assert not fill_race_on_cache_file(tmp_path / "user.fits", exc)
+    assert not fill_race_on_cache_file(tmp_path / "rc" / f"{'a' * 32}.json", exc)
+
+
 def test_remote_scan_resumes_a_window_after_a_fill_race(server, catalog):
     from torchfits._io_engine import remote_partial
 

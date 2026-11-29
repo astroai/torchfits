@@ -155,22 +155,42 @@ def stream_table(
             if max_chunks is not None and emitted >= max_chunks:
                 return
     elif mmap:
-        file_handle = cpp.open_fits_file(file_path, "r")
+        from .range_cache import FILL_RACE_RETRIES, fill_race_on_cache_file
+
+        file_handle = None
+        reader = None
+        races = 0
         try:
-            reader = cpp.TableReader(file_handle, hdu)
             while row <= total_rows:
                 remaining = total_rows - row + 1
                 size = min(chunk_rows, remaining)
-                yield cast(
-                    Dict[str, Any],
-                    _squeeze_scalar_columns(reader.read_rows(col_list, row, size)),
-                )
+                try:
+                    if reader is None:
+                        file_handle = cpp.open_fits_file(file_path, "r")
+                        reader = cpp.TableReader(file_handle, hdu)
+                    chunk = reader.read_rows(col_list, row, size)
+                except RuntimeError as exc:
+                    # A remote file's range-cache copy filled under the handle
+                    # by another reader: same bytes, read them again.
+                    if races == FILL_RACE_RETRIES or not fill_race_on_cache_file(
+                        file_path, exc
+                    ):
+                        raise
+                    races += 1
+                    reader = None
+                    if file_handle is not None:
+                        file_handle.close()
+                        file_handle = None
+                    continue
+                races = 0
+                yield cast(Dict[str, Any], _squeeze_scalar_columns(chunk))
                 row += size
                 emitted += 1
                 if max_chunks is not None and emitted >= max_chunks:
                     return
         finally:
-            file_handle.close()
+            if file_handle is not None:
+                file_handle.close()
     else:
         # The raw mmap route is closed here (ASCII table, scaled columns, or a
         # failed route probe) or the handle reader is unavailable: always read

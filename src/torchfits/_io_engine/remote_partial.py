@@ -48,6 +48,7 @@ from torchfits.http_util import HttpBlockedError, HttpRangeNotSatisfied
 
 from .range_cache import (
     DEFAULT_GAP_BYTES,
+    FILL_RACE_RETRIES,
     PartialUnsupported,
     Range,
     RangeEntry,
@@ -890,7 +891,7 @@ def localize_read(
 SCAN_WINDOW_BYTES = 8 * 1024 * 1024
 
 
-_FILL_RACE_RETRIES = 3
+_FILL_RACE_RETRIES = FILL_RACE_RETRIES
 
 
 def is_fill_race(exc: BaseException) -> bool:
@@ -971,20 +972,25 @@ class RemoteScan:
             # runs); an error there is raised here, by the read's own fetch.
             self._ensure(a, b)
             pos = a
-            for attempt in range(_FILL_RACE_RETRIES + 1):
+            races = 0
+            while True:
                 try:
                     for batch in run((pos, b)):
                         yield batch
                         pos += _batch_rows(batch)
+                        races = 0  # progress: the budget is per stall
                     break
                 except RuntimeError as exc:
                     # Another reader of this URL (thread or process) filled
                     # other ranges of the cache file under the scan's open
                     # handle, which then reports the file as replaced. The
                     # bytes this scan reads never change: resume where it was
-                    # (batches stay aligned to the batch size).
-                    if attempt == _FILL_RACE_RETRIES or not is_fill_race(exc):
+                    # (batches stay aligned to the batch size). A busy
+                    # neighbour can do that between any two batches, so only
+                    # refusals without progress in between count.
+                    if races == _FILL_RACE_RETRIES or not is_fill_race(exc):
                         raise
+                    races += 1
         if ahead is not None:
             ahead.join()
 

@@ -44,6 +44,8 @@ def _iter_chunks_cpp_table(
     import torchfits
     import torchfits._C as cpp
 
+    from .._io_engine.range_cache import FILL_RACE_RETRIES, fill_race_on_cache_file
+
     if header is None:
         header = torchfits.read_header(path, hdu)
     total_rows = header.get("NAXIS2", 0)
@@ -67,6 +69,7 @@ def _iter_chunks_cpp_table(
         )
         file_handle = None
         mmap_reader = None
+        races = 0
         try:
             if can_mmap_rows:
                 try:
@@ -98,9 +101,23 @@ def _iter_chunks_cpp_table(
 
                 if file_handle is None:
                     file_handle = cpp.open_fits_file(path, "r")
-                yield cpp.read_fits_table_rows_raw_from_handle(
-                    file_handle, hdu, col_list, row, size
-                )
+                try:
+                    chunk = cpp.read_fits_table_rows_raw_from_handle(
+                        file_handle, hdu, col_list, row, size
+                    )
+                except RuntimeError as exc:
+                    # A remote file's range-cache copy filled under the handle
+                    # by another reader: same bytes, read them again.
+                    if races == FILL_RACE_RETRIES or not fill_race_on_cache_file(
+                        path, exc
+                    ):
+                        raise
+                    races += 1
+                    file_handle.close()
+                    file_handle = None
+                    continue
+                races = 0
+                yield chunk
                 row += size
         finally:
             if file_handle is not None:
