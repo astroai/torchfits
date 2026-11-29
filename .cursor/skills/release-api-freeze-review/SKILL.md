@@ -39,7 +39,7 @@ Read and cross-check:
 |---|---|
 | `README.md` | No out-of-scope claims; performance claims link to `docs/benchmarks.md` rather than restating numbers |
 | `docs/api.md` | Every Quick Path entry resolves; env vars documented |
-| `docs/parity.md` | Each **Supported** row has test evidence |
+| `docs/compatibility.md` | The format coverage table is generated (`scripts/format_coverage.py --check`) and each **Supported** row names passing tests |
 | `docs/examples.md` | Every example path exists and runs |
 | `docs/changelog.md` | Unreleased section matches diff |
 | `docs/release.md` | Version triplet matches `pyproject.toml`, `pixi.toml`, `__init__.py` |
@@ -53,7 +53,7 @@ Audit high-impact defaults (breaking if changed post-freeze):
 - `read(..., scale_on_device=True)`, `mmap="auto"`, `device="cpu"`
 - `table.read(..., where=)` pushdown policy env vars
 - GPU integer paths (signed-byte, unsigned convention)
-- Deprecations: `read_image` → `read_tensor`
+- Deprecations: any alias kept for compatibility is documented with its replacement
 
 ## Phase 4 — Release gates
 
