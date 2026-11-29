@@ -522,6 +522,45 @@ HCOMPRESS read takes 120 ms (was 360 ms with the lock) and a write 90 ms (was
 255 ms). In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
 small number) so workers do not each fan out over every core.
 
+### Tile-compressed tables
+
+A tile-compressed table (`ZTABLE`, `fpack -table`) is not decoded by CFITSIO:
+`fits_uncompress_table` expands the whole table in one thread and trusts every
+length in the file (an oversized gzip stream reallocs a pointer into the
+middle of its tile buffer), and `fits_compress_table` labels complex columns
+`GZIP_2` without shuffling them, so funpack cannot expand its own output.
+`cpp_src/ztable.cpp` implements the layout itself, with the same codecs
+(zlib, and CFITSIO's `fits_rdecomp*` / `fits_rcomp*` for `RICE_1`):
+
+- **Reads** go through `_table/ztable.py`: every table entry point (and
+  `torchfits.read`, `TableHDURef`, the datasets, the CLI) first turns a
+  `(path, hdu)` naming a compressed table into a *decoded copy* -- an
+  uncompressed FITS file with the table at the same HDU index behind empty
+  placeholder HDUs, under the header `funpack` restores -- and then runs the
+  ordinary reader on it, so every column convention behaves as for the
+  uncompressed table. `ztable_decode` expands only the row tiles the read's
+  window touches and the columns it projects (plus its `where=` columns): the
+  compressed blocks are read serially through CFITSIO, decoded per (tile,
+  column) on the core pool into calloc'd tile buffers and written with
+  `pwrite` (holes elsewhere, so a window or a projection of a large table
+  costs its own tiles; `ENOSPC` is an error, never a `SIGBUS`). Every
+  descriptor, length and decoded size is checked against the heap and the
+  declared geometry, and a header whose geometry no codec ratio explains is
+  refused before anything is allocated. Copies are cached per file version
+  (16 entries / 4 GiB, least recently used dropped first; datasets pin
+  theirs) and removed at exit. Remote partial reads fetch a compressed HDU
+  whole.
+- **Writes** (`table.write(compress=)`, `table.writer(compress=)`,
+  `torchfits compress --table`) write the uncompressed table first, then
+  `ztable_encode` compresses it into a new file whose other HDUs are copied
+  byte for byte: tiles are read a batch at a time (about 256 MB), each (tile,
+  column) block is transposed, shuffled and compressed on the pool, and the
+  blocks are stored in tile order. `decompress` is the byte-exact inverse.
+
+On a 4-core host a 1 M-row, 59 MB catalog compresses in about 0.35 s
+(`fpack -table`: 0.85 s, same output size) and expands in 0.11 s (`funpack`:
+0.3 s).
+
 ### Handle / metadata thread safety
 
 Each concurrent read owns a private `fitsfile*`. `SharedReadMeta` uses

@@ -236,12 +236,31 @@ without loading them, and compress images with fpack's controls.
   of every column 406 -> 287 ms. VLA output columns are split into row
   tensors only for the matching rows.
 
+- **Tile-compressed tables.** Tables compressed with `fpack -table`
+  (`ZTABLE`, FITS 4.0 section 10.3) read as the table they store on every
+  table path, decoding only the row tiles and columns a read needs, on all
+  cores; `table.write(..., compress=True)` (or a codec, or a per-column
+  dict) and `table.writer(..., compress=...)` write them, and
+  `torchfits compress --table` / `--table-only` and `decompress` replace
+  `fpack -table` / `funpack` (byte-exact round trip, same file size). On a
+  1M-row, 59 MB catalog: compress 0.35 s (fpack 0.85 s), expand 0.11 s
+  (funpack 0.3 s), a full cold `table.read` 0.12 s (funpack + fitsio 0.41 s).
+
+  ```python
+  torchfits.table.write("cat.fits.fz", columns, compress=True)
+  torchfits.table.read("cat.fits.fz", columns=["RA", "DEC"], row_slice=(0, 1000))
+  ```
+
 Runnable examples for each feature:
 `example_table_streaming_write.py`, `example_table_where_streaming.py`,
 `example_lazy_table_dataset.py`, `example_fpack_compression.py`,
 `example_tdim_cells.py`, `example_decode_errors.py`.
 
 ### Behaviour changes
+
+- A tile-compressed table (`ZTABLE`) reads as its uncompressed table instead
+  of its raw tile columns; table mutations refuse it (`ValueError`), and
+  `torchfits header` keeps showing its stored cards.
 
 - `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
   contiguous heaps is now the only VLA read path, for every heap layout.

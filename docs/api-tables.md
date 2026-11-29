@@ -414,7 +414,8 @@ binary or ASCII table.
 ```python
 torchfits.table.write(path, data, *, schema=None, header=None,
                       overwrite=False, extname=None, table_type="binary",
-                      quantize=None, checksum=False)
+                      quantize=None, checksum=False, compress=False,
+                      tile_rows=None)
 ```
 
 | Parameter | Type | Default | Description |
@@ -428,6 +429,8 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector or N-D cells and `schema=` `tdim` raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. Not supported for batch streams (`ValueError`). |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
+| `compress` | `bool`, `str` or `dict` | `False` | Write a [tile-compressed table](#tile-compressed-tables) (`ZTABLE`, what `fpack -table` writes): `True` picks fpack's codec per column, `"GZIP_1"` / `"GZIP_2"` / `"RICE_1"` applies one codec wherever the column type allows it, `{"FLUX": "GZIP_2"}` sets columns one by one. Binary tables only. |
+| `tile_rows` | `int` or `None` | `None` | Rows per tile with `compress=` (default: about 10 MB of rows, as fpack) |
 
 `schema` scaling and nulls describe **stored** values:
 
@@ -490,7 +493,8 @@ Open an incremental writer: the write-side counterpart of `table.reader()`.
 
 ```python
 torchfits.table.writer(path, *, schema=None, header=None, overwrite=False,
-                       extname=None, table_type="binary", checksum=False)
+                       extname=None, table_type="binary", checksum=False,
+                       compress=False, tile_rows=None)
 ```
 
 **Returns:** a `TableWriter` with `write(batch)`, `close()`, `abort()`,
@@ -537,12 +541,74 @@ with torchfits.table.writer("out.fits", extname="CAT", checksum=True) as w:
   rows and the heap written so far), so a stream is not limited to a 2 GiB
   heap. `append_rows`, `insert_rows` and `update_rows` widen an existing
   table the same way.
+- **Compression.** `compress=` / `tile_rows=` (as for `write()`) write a
+  [tile-compressed table](#tile-compressed-tables): the rows stream into an
+  uncompressed temp file next to `path`, which is compressed on `close()`
+  (tiles and columns in parallel) and then published.
 - Streams always create a new file (`overwrite=` as for `write()`); appending
   a table HDU to an existing file is not supported -- use
   `torchfits.insert_hdu` -- and `quantize=` is not available.
 
 Runnable: [`example_table_streaming_write.py`](published-examples/example_table_streaming_write.py)
 (Parquet → FITS out of core, filtered FITS → FITS, and a failed stream).
+
+---
+
+## Tile-compressed tables
+
+A tile-compressed table (`ZTABLE = T`, FITS 4.0 section 10.3) stores a binary
+table as tiles of `ZTILELEN` rows, each column of a tile transposed to
+column-major order and compressed on its own with `ZCTYPn`: `GZIP_1`,
+`GZIP_2` (bytes shuffled by significance first) or `RICE_1`. It is what
+`fpack -table` writes and `funpack` expands.
+
+**Reading.** Every table reader -- `read`, `read_torch`, `scan`,
+`scan_torch`, `reader`, `schema`, `dataset`, `torchfits.read`, `open()`'s
+`TableHDURef`, `FitsTableDataset`, the interop readers and the CLI -- reads a
+compressed table exactly as the table it stores, including scaled, unsigned,
+`TNULL`, logical, bit, string, `TDIM`, complex and variable-length columns.
+`HDUList` and `read_nrows` / `read_table_info` describe the stored table
+(`NAXIS2` rows, the original `TFORMn`), while `read_header` returns the
+cards as stored (`ZTABLE`, `ZFORMn`, `ZCTYPn`, ...), as for compressed images.
+
+A read decodes only the row tiles its `row_slice` / `rows` /
+`start_row`–`num_rows` window touches and the columns it projects (plus its
+`where=` columns), natively and on all cores, into an uncompressed temporary
+copy (a sparse file under the system temp directory, `TMPDIR`); later reads
+that need no more than a copy holds reuse it, so a scan decodes once. Copies
+are dropped least recently used first and removed at exit. Mutations
+(`append_rows`, `insert_column`, ...) refuse a compressed table with
+`ValueError`: expand it with `torchfits decompress` first. Corrupt tiles
+raise `ValueError` naming the tile and column.
+
+**Writing.** `table.write(..., compress=...)` and
+`table.writer(..., compress=...)`:
+
+```python
+torchfits.table.write("cat.fits", columns, compress=True)  # fpack's codecs
+torchfits.table.write("cat.fits", columns, compress="GZIP_2", tile_rows=50_000)
+torchfits.table.write("cat.fits", columns, compress={"ID": "RICE_1"})
+```
+
+| Column type (`TFORM`) | `compress=True` (fpack) | Allowed |
+|---|---|---|
+| `J` (32-bit integer) | `RICE_1` | all three |
+| `I`, `K`, `E`, `D` | `GZIP_2` | `GZIP_1`, `GZIP_2`; `RICE_1` also for `I` |
+| `B` | `GZIP_1` | `GZIP_1`, `RICE_1` |
+| `L`, `X`, `A` | `GZIP_1` | `GZIP_1` |
+| `C`, `M` (complex) | `GZIP_1` | `GZIP_1` |
+| variable-length `P`/`Q` | by element type (`GZIP_2` for complex) | as their element type, plus `GZIP_2` |
+
+A codec name applies where the column type allows it and falls back to the
+default elsewhere (`GZIP_2` on a 1-byte or complex column is stored as
+`GZIP_1`, the same bytes); in a dict, `RICE_1` on a column it cannot
+compress raises `ValueError`. Complex columns differ from fpack, which labels
+them `GZIP_2` without shuffling them and then cannot expand its own output
+(torchfits reads such files). A table with no rows is written uncompressed;
+variable-length bit columns (`PX`) cannot be compressed (`ValueError`; fpack
+would drop their bits). The output expands with `funpack` byte for byte to
+the uncompressed table, and with the default codecs and tiles it is as large
+as `fpack -table`'s.
 
 ---
 
