@@ -29,6 +29,17 @@ needs_pool = pytest.mark.skipif(
 
 
 @pytest.fixture
+def default_threads():
+    """The default thresholds at no thread cap (an earlier CLI -j may set one)."""
+    limit = _core.thread_limit()
+    _core.set_thread_limit(0)
+    try:
+        yield
+    finally:
+        _core.set_thread_limit(limit)
+
+
+@pytest.fixture
 def tile_parallel():
     """Parallel even for tiny test images; restore the process settings after."""
     min_pixels = _core.tile_parallel_min_pixels()
@@ -281,7 +292,7 @@ def test_parallel_write_is_deterministic(tmp_path, tile_parallel):
 
 
 @needs_pool
-def test_single_tile_and_small_reads_stay_serial(tmp_path):
+def test_single_tile_and_small_reads_stay_serial(tmp_path, default_threads):
     # Default threshold: a whole-image tile, or a cutout touching one band of
     # tiles, never fans out.
     img = _image("i16", shape=(512, 512))
@@ -379,3 +390,22 @@ def test_thread_limit_round_trip():
         assert _core.thread_limit() == 0
     finally:
         _core.set_thread_limit(limit)
+
+
+@needs_pool
+def test_cli_compress_jobs_sets_tile_threads_and_keeps_bytes(tmp_path, tile_parallel):
+    from torchfits.cli.main import main
+
+    src = tmp_path / "src.fits"
+    torchfits.write(str(src), _image("f32"))
+    digests = {}
+    for jobs in (1, 2, 4):
+        out = tmp_path / f"j{jobs}.fits.fz"
+        before = _stats()[1]
+        argv = ["compress", str(src), str(out), "-j", str(jobs)]
+        argv += ["--algorithm", "RICE_1", "--dither-seed", "42", "-t", "260,4"]
+        assert main(argv) == 0
+        assert _core.thread_limit() == jobs
+        assert (_stats()[1] > before) == (jobs > 1)
+        digests[jobs] = _sha(out)
+    assert digests[1] == digests[2] == digests[4]

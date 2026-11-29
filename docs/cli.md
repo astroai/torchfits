@@ -59,15 +59,15 @@ Shared flags (availability varies by subcommand):
 | `-o` | `--out` | Output path (alias of the positional `OUTPUT`) | positional `OUTPUT` | `convert`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 | `--out-dir` | `--out-dir` | Output directory for batch file processing | unset (required for multi-input batches) | `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 | `--stdin` | `--stdin` | Read input file paths from standard input (stdin is also read implicitly when no paths are given and stdin is not a terminal) | `False` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `setkey` |
-| `-j` | `--jobs` | PyTorch intra-op CPU threads (`torch.set_num_threads`) | `0` (all CPU cores) | `stats`, `arith`, `compress`, `decompress`, `transform` |
+| `-j` | `--jobs` | CPU threads for PyTorch ops (`torch.set_num_threads`) and for torchfits' tile compression/decompression | `0` (all CPU cores) | `stats`, `arith`, `compress`, `decompress`, `transform` |
 | `-J` | `--file-jobs` | Parallel worker thread pool across multiple files | `0` (all CPU cores if $\ge 2$ files, else 1) | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 
 ### Parallelism & Multi-Core Execution
 
 The CLI provides two orthogonal parallelism knobs:
 
-1. **`-j` / `--jobs` (Intra-file parallelism):** Controls the number of PyTorch internal threads used for array computations (e.g. image arithmetic reductions, statistics calculations). This is the setting that applies whenever a single file (or `-J 1`) is processed.
-2. **`-J` / `--file-jobs` (Inter-file batch parallelism):** Spawns a thread pool to process multiple independent FITS files concurrently. When batching files with `-J`, each worker automatically sets intra-op threads to 1 to prevent CPU oversubscription — under fan-out the `-j` value yields to that cap, because `-J` alone already occupies the cores.
+1. **`-j` / `--jobs` (Intra-file parallelism):** Controls the number of PyTorch internal threads used for array computations (e.g. image arithmetic reductions, statistics calculations) and the number of threads torchfits uses to compress or decompress the tiles of one image (`compress`, `decompress`, and every command that reads a tile-compressed image). This is the setting that applies whenever a single file (or `-J 1`) is processed. The output of `compress` does not depend on it: tiles are encoded concurrently but stored in order, byte-identical to a one-thread run for a fixed `--dither-seed`.
+2. **`-J` / `--file-jobs` (Inter-file batch parallelism):** Spawns a thread pool to process multiple independent FITS files concurrently. When batching files with `-J`, each worker automatically sets PyTorch intra-op threads to 1 to prevent CPU oversubscription — under fan-out the `-j` value yields to that cap, because `-J` alone already occupies the cores. Tile compression is not capped per worker: all workers share torchfits' single native thread pool (at most `-j` threads), so it cannot oversubscribe.
 
 So `-j 8 one.fits out.fits` runs with 8 intra-op threads, while `-j 8 -J 4 a.fits b.fits c.fits d.fits --out-dir out/` runs 4 workers of 1 thread each.
 

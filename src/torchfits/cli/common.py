@@ -26,8 +26,8 @@ _REMOTE_PREFIXES = ("http://", "https://", "ftp://", "vos://", "vos:", "vault:")
 _EMIT_FORMATS = ("text", "json", "jsonl")
 _SPLIT_MODES = ("file", "hdu")
 _JOBS_HELP = (
-    "PyTorch intra-op threads (default: 0 = CPU count). "
-    "Use -J/--file-jobs for multi-file fan-out."
+    "threads for PyTorch ops and for tile compression/decompression "
+    "(default: 0 = CPU count). Use -J/--file-jobs for multi-file fan-out."
 )
 _FILE_JOBS_HELP = (
     "parallel file workers via a Python thread pool (default: 0 = CPU count "
@@ -427,13 +427,21 @@ def add_jobs_arg(parser: Any) -> None:
 
 
 def configure_torch_jobs(jobs: int) -> int:
-    """Resolve ``0`` → CPU count and apply ``torch.set_num_threads``."""
+    """Resolve ``0`` → CPU count and apply it to PyTorch and the native pool.
+
+    ``torch.set_num_threads`` covers tensor arithmetic; the native cap covers
+    torchfits' own parallel loops (tile-compressed image decode and encode,
+    table decode), which PyTorch's setting does not reach.
+    """
     if jobs < 0:
         raise UsageError("--jobs must be >= 0 (0 = CPU count)")
     resolved = max(1, os.cpu_count() or 1) if jobs == 0 else jobs
     import torch
 
+    from torchfits import _core
+
     torch.set_num_threads(resolved)
+    _core.set_thread_limit(resolved)
     return resolved
 
 
@@ -497,6 +505,9 @@ def run_file_jobs(
             torch.set_num_threads(1)
         return fn(item)
 
+    # torchfits' native pool (tile decode/encode) is not capped here: it is
+    # one process-wide pool, so the workers share its threads instead of
+    # multiplying them the way per-thread PyTorch intra-op pools would.
     ordered: dict[int, R] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_worker, item): idx for idx, item in enumerate(items)}
