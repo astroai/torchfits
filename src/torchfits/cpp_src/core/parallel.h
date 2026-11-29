@@ -32,6 +32,19 @@ namespace core {
 // Effective worker count (>= 1). Resolved once per process.
 TORCHFITS_CORE_API int thread_count();
 
+// Cap on the threads one parallel_for may use, settable at run time (the CLI's
+// `-j N`; tests that compare thread counts in one process). 0 or less removes
+// the cap. The pool itself keeps the size thread_count() gave it: the cap only
+// limits how many of its workers a call recruits, so it never exceeds that.
+TORCHFITS_CORE_API void set_thread_limit(int threads);
+TORCHFITS_CORE_API int thread_limit();
+
+// Threads a parallel_for issued from the calling thread can actually use right
+// now: min(thread_count(), thread_limit()), and 1 on a pool worker (a nested
+// call runs inline there). Callers that prepare per-thread state (one CFITSIO
+// handle per thread for tile decoding) size it with this.
+TORCHFITS_CORE_API int available_threads();
+
 namespace detail {
 
 // Type-erased chunk runner. The template wrapper below adapts a lambda to this

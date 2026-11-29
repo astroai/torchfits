@@ -605,7 +605,7 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
         fptr_, bitpix, datatype, tensor.data_ptr(), nelements,
         [&](void* nulval, void* out, int* st) {
             int anynul = 0;
-            fits_read_img(fptr_, datatype, 1, nelements, nulval, out, &anynul, st);
+            detail::read_image_pixels(fptr_, datatype, 1, nelements, nulval, out, &anynul, st);
         },
         &status);
     if (status != 0) {
@@ -895,7 +895,7 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     shape.push_back(height);
     shape.push_back(width);
     auto tensor = native::empty(shape, native::TensorOptions().dtype(dtype));
-    std::vector<long> fpixel(naxis, 1), lpixel(naxis, 1), inc(naxis, 1);
+    std::vector<long> fpixel(naxis, 1), lpixel(naxis, 1);
     fpixel[0] = x1 + 1; fpixel[1] = y1 + 1;
     lpixel[0] = x2; lpixel[1] = y2;
     for (int i = 2; i < naxis; ++i) {
@@ -905,8 +905,8 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
         fptr_, bitpix, datatype, tensor.data_ptr(), tensor.numel(),
         [&](void* nulval, void* out, int* st) {
             int anynul = 0;
-            fits_read_subset(fptr_, datatype, fpixel.data(), lpixel.data(), inc.data(),
-                             nulval, out, &anynul, st);
+            detail::read_image_subset(fptr_, datatype, naxis, fpixel.data(), lpixel.data(),
+                                      nulval, out, &anynul, st);
         },
         &status);
     if (status != 0) {
@@ -1255,7 +1255,8 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
                 return false;
             std::vector<T> nulled(src, src + nelements);
             for (T& v : nulled) if (std::isnan(v)) v = null_value;
-            fits_write_imgnull(fptr, ctype, 1, nelements, nulled.data(), &null_value, &status);
+            detail::write_image_pixels(fptr, ctype, 1, nelements, nulled.data(), &null_value,
+                                       &status);
             return true;
         };
         bool wrote = nelements == 0;
@@ -1265,7 +1266,7 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
             wrote = write_nan_as_null(static_cast<const float*>(data_ptr), FLOATNULLVALUE, TFLOAT);
         else if (quantize_level != 0.0f && datatype == TDOUBLE)
             wrote = write_nan_as_null(static_cast<const double*>(data_ptr), DOUBLENULLVALUE, TDOUBLE);
-        if (!wrote) fits_write_img(fptr, datatype, 1, nelements, data_ptr, &status);
+        if (!wrote) detail::write_image_pixels(fptr, datatype, 1, nelements, data_ptr, nullptr, &status);
         if (status != 0) {
             char err_text[31];
             fits_get_errstatus(status, err_text);
@@ -1582,7 +1583,6 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
     }
     std::vector<long> fpixel(naxis_, 1);
     std::vector<long> lpixel(naxis_, 1);
-    std::vector<long> inc(naxis_, 1);
     fpixel[0] = x1 + 1;
     fpixel[1] = y1 + 1;
     lpixel[0] = x2;
@@ -1596,8 +1596,8 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
         fptr, bitpix_, datatype_, tensor.data_ptr(), tensor.numel(),
         [&](void* nulval, void* out, int* st) {
             int anynul = 0;
-            fits_read_subset(fptr, datatype_, fpixel.data(), lpixel.data(), inc.data(),
-                             nulval, out, &anynul, st);
+            detail::read_image_subset(fptr, datatype_, naxis_, fpixel.data(), lpixel.data(),
+                                      nulval, out, &anynul, st);
         },
         &status);
     if (status != 0) {

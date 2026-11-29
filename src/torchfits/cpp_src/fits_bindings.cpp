@@ -749,7 +749,7 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
                 fptr, bitpix, datatype, tensor.data_ptr(), nelements,
                 [&](void* nulval, void* out, int* st) {
                     int anynul = 0;
-                    fits_read_img(fptr, datatype, 1, nelements, nulval, out, &anynul, st);
+                    d::read_image_pixels(fptr, datatype, 1, nelements, nulval, out, &anynul, st);
                 },
                 &status);
             if (status != 0) {

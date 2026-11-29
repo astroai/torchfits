@@ -241,11 +241,27 @@ Pool& pool() {
     return *current;
 }
 
+// 0 = no cap (see set_thread_limit).
+std::atomic<int> g_thread_limit{0};
+
 }  // namespace
 
 int thread_count() {
     static const int count = resolve_thread_count();
     return count;
+}
+
+void set_thread_limit(int threads) {
+    g_thread_limit.store(threads > 0 ? threads : 0, std::memory_order_relaxed);
+}
+
+int thread_limit() { return g_thread_limit.load(std::memory_order_relaxed); }
+
+int available_threads() {
+    if (t_is_pool_worker) return 1;
+    const int limit = thread_limit();
+    const int count = thread_count();
+    return limit > 0 && limit < count ? limit : count;
 }
 
 namespace detail {
@@ -285,7 +301,7 @@ void run_chunks(
     // One chunk, or no workers to hand it to: stay on the calling thread.
     // Metadata scans are routinely smaller than one grain, and waking the
     // pool for those would cost more than the work itself.
-    if (chunks < 2 || workers.worker_count() == 0) {
+    if (chunks < 2 || workers.worker_count() == 0 || thread_limit() == 1) {
         thunk(ctx, begin, end);
         return;
     }
@@ -303,8 +319,12 @@ void run_chunks(
     batch->end = end;
     batch->grain = grain_size;
     batch->chunks = chunks;
-    const std::int64_t helpers = std::min<std::int64_t>(
+    std::int64_t helpers = std::min<std::int64_t>(
         chunks - 1, static_cast<std::int64_t>(workers.worker_count()));
+    // A run-time cap (set_thread_limit) bounds the helpers; the caller is the
+    // remaining thread.
+    const int limit = thread_limit();
+    if (limit > 0) helpers = std::min<std::int64_t>(helpers, limit - 1);
     workers.submit(batch, static_cast<int>(helpers));
 
     batch->drain();

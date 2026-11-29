@@ -22,6 +22,7 @@
 #include "core/fits_core.h"
 #include "core/metadata_api.h"
 #include "core/parallel.h"
+#include "core/tile_parallel.h"
 
 #ifndef TORCHFITS_CORE_BUILD_ID
 #define TORCHFITS_CORE_BUILD_ID "unknown"
@@ -94,6 +95,20 @@ NB_MODULE(_core, m) {
     // differ from the identity the module itself was compiled with.
     m.def("core_library_build_id", []() { return std::string(d::core_library_build_id()); });
     m.def("thread_count", []() { return c::thread_count(); });
+    // Run-time cap on the threads one native parallel loop may use (CLI -j;
+    // 0 removes it). Process-wide; the pool keeps its size.
+    m.def("set_thread_limit", [](int threads) { c::set_thread_limit(threads); },
+          nb::arg("threads"));
+    m.def("thread_limit", []() { return c::thread_limit(); });
+    // Tile-parallel compressed image I/O (PF-1/PF-2): the pixel count a request
+    // must reach before it is split across threads, and how many requests took
+    // the parallel path. For tests and benchmarks.
+    m.def("set_tile_parallel_min_pixels",
+          [](int64_t pixels) { d::set_tile_parallel_min_pixels(pixels); }, nb::arg("pixels"));
+    m.def("tile_parallel_min_pixels", []() { return d::tile_parallel_min_pixels(); });
+    m.def("tile_parallel_stats", []() {
+        return std::make_pair(d::tile_parallel_reads(), d::tile_parallel_writes());
+    });
 
     nb::class_<c::FitsReader>(m, "Metadata",
         "Read-only FITS handle for metadata queries. Holds no tensor state.\n\n"

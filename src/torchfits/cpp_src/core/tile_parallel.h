@@ -1,0 +1,80 @@
+#pragma once
+
+// Parallel tile decoding and encoding for tile-compressed images (plan IDs
+// PF-1 and PF-2).
+//
+// CFITSIO decodes and encodes the tiles of one compressed HDU one after the
+// other, and a fitsfile handle is not safe to share between threads. Both
+// directions are spread over the core pool (core/parallel.h) here:
+//
+// * Reads split the requested box into bands of whole tiles along its slowest
+//   axis that spans more than one pixel, so each band is one contiguous slice
+//   of the output. Each band is read by fits_read_subset() on a read-only
+//   "sibling" handle of its own (a second open of the same file, checked to be
+//   the same version as the caller's handle, and positioned on the same HDU),
+//   so every pixel is produced by exactly the CFITSIO code a serial read runs.
+//
+// * Writes run CFITSIO's per-tile pipeline (imcomp_compress_tile, split at the
+//   point where it hands the compressed bytes to the file) on pool threads and
+//   store the tiles strictly in tile order on the caller's handle, so the heap
+//   layout and every byte of the output match the serial write.
+//
+// Small requests stay serial on the caller's handle: below a measured minimum
+// of decoded/encoded pixels, or with fewer than two tile bands, the functions
+// are exactly the CFITSIO call they stand in for.
+
+#include <cstdint>
+#include <functional>
+
+#include <fitsio.h>
+
+#include "core/core_export.h"
+
+namespace torchfits {
+namespace detail {
+
+// Opens another read-only handle on the bytes `primary` reads (in any HDU
+// position; the caller moves it). Returns nullptr when that is not possible:
+// the band then falls back to the caller's handle, serially. The default opener
+// (open_sibling_handle) handles plain local files; a caller reading through
+// another driver -- a memory buffer, a sparse local copy -- can pass its own.
+using SiblingOpener = std::function<fitsfile*(fitsfile* primary)>;
+
+// Default opener: reopen the disk file `primary` reads, accept it only when it
+// is the same file version (dev, inode, size, mtime, ctime of the descriptors),
+// seed its HDU offsets from `primary` and move it to `primary`'s HDU with the
+// same pixel scaling. nullptr for any other driver, a write handle, or a file
+// that changed.
+TORCHFITS_CORE_API fitsfile* open_sibling_handle(fitsfile* primary);
+
+// fits_read_subset(fptr, datatype, fpixel, lpixel, inc = 1, nulval, out,
+// anynul, status) with tile bands decoded concurrently when worthwhile.
+// `naxis` is the length of fpixel / lpixel.
+TORCHFITS_CORE_API int read_image_subset(fitsfile* fptr, int datatype, int naxis, long* fpixel,
+                                         long* lpixel, void* nulval, void* out, int* anynul,
+                                         int* status, const SiblingOpener& opener = {});
+
+// fits_read_img(fptr, datatype, first, nelements, nulval, out, anynul,
+// status), parallel when the range is whole planes of the slowest axis of a
+// 1-3 D compressed image (a full read always is).
+TORCHFITS_CORE_API int read_image_pixels(fitsfile* fptr, int datatype, LONGLONG first,
+                                         LONGLONG nelements, void* nulval, void* out,
+                                         int* anynul, int* status);
+
+// fits_write_img (nulval == nullptr) or fits_write_imgnull, with the tiles of
+// a whole-image write to a freshly created compressed HDU encoded
+// concurrently. Byte-identical to the serial call.
+TORCHFITS_CORE_API int write_image_pixels(fitsfile* fptr, int datatype, LONGLONG first,
+                                          LONGLONG nelements, void* array, void* nulval,
+                                          int* status);
+
+// Tuning and observability (tests, benchmarks). The minimum is the number of
+// pixels a request must decode or encode before it is split across threads.
+TORCHFITS_CORE_API void set_tile_parallel_min_pixels(int64_t pixels);
+TORCHFITS_CORE_API int64_t tile_parallel_min_pixels();
+// Requests that took the parallel path so far (reads, writes).
+TORCHFITS_CORE_API uint64_t tile_parallel_reads();
+TORCHFITS_CORE_API uint64_t tile_parallel_writes();
+
+}  // namespace detail
+}  // namespace torchfits

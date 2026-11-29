@@ -529,6 +529,7 @@ add_library(torchfits_core SHARED
     core/fits_core.cpp
     core/metadata_api.cpp
     core/parallel.cpp
+    core/tile_parallel.cpp
     hardware.cpp
 )
 

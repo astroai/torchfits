@@ -34,6 +34,7 @@
 // in libtorchfits_core. They are declared in the same namespace, so every call
 // site below is unchanged.
 #include "core/fits_core.h"
+#include "core/tile_parallel.h"
 #include "internal_utils.h"
 #include "hardware.h"
 #include "security.h"
@@ -505,7 +506,7 @@ inline native::Tensor read_tensor_canonical(
             fptr, bitpix, datatype, dst, count,
             [&](void* nulval, void* out, int* s) {
                 int anynul = 0;
-                fits_read_img(fptr, datatype, first, count, nulval, out, &anynul, s);
+                read_image_pixels(fptr, datatype, first, count, nulval, out, &anynul, s);
             },
             st);
     };
