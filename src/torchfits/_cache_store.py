@@ -364,9 +364,10 @@ def partial_path(entry: Path) -> Path:
     Shared canonical name under the cross-process lock so later processes
     can resume an interrupted transfer (host-qualified on the shared tier,
     whose filesystem may not carry ``flock`` between nodes); unique
-    per-attempt names where no lock primitive exists.
+    per-attempt names where no lock primitive exists (no ``fcntl``, or a
+    filesystem that refuses ``flock``).
     """
-    if _fcntl is not None:
+    if _fcntl is not None and str(entry.parent) not in _lockless_dirs:
         tier = tier_of(entry)
         if tier is not None and tier.kind == "shared" and _HOST_TOKEN:
             return entry.with_suffix(entry.suffix + f".{_HOST_TOKEN}.partial")
@@ -386,6 +387,15 @@ def is_entry_name(name: str) -> bool:
 
 # --------------------------------------------------------------------------
 # Locks.
+
+# Directories whose filesystem refused flock (see _sources.base.
+# flock_unsupported): entries there use per-attempt partial names.
+_lockless_dirs: set[str] = set()
+
+
+def _lockless(entry: Path) -> bool:
+    return _fcntl is None or str(entry.parent) in _lockless_dirs
+
 
 _LOCK_FLAGS = os.O_CREAT | os.O_RDWR | _base.O_NOFOLLOW | _base.O_CLOEXEC
 _thread_locks: dict[str, threading.Lock] = {}
@@ -425,12 +435,18 @@ def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock
         lock = _thread_locks.setdefault(str(entry), threading.Lock())
     lock.acquire()
     try:
-        if _fcntl is None:
+        if _lockless(entry):
             return HeldLock(lock, None)
         _ensure_dir(entry.parent, make_dir)
         fd = os.open(lock_path(entry), _LOCK_FLAGS, 0o644)
         try:
             _fcntl.flock(fd, _fcntl.LOCK_EX)
+        except OSError as exc:
+            os.close(fd)
+            if _base.flock_unsupported(exc, entry.parent):
+                _lockless_dirs.add(str(entry.parent))
+                return HeldLock(lock, None)
+            raise
         except BaseException:
             os.close(fd)
             raise
@@ -472,7 +488,7 @@ if hasattr(os, "register_at_fork"):
 
 def _try_entry_lock(entry: Path) -> int | None:
     """Non-blocking flock for eviction; ``None`` when someone holds it."""
-    if _fcntl is None:
+    if _lockless(entry):
         return -1
     try:
         fd = os.open(lock_path(entry), _LOCK_FLAGS, 0o644)
@@ -480,8 +496,11 @@ def _try_entry_lock(entry: Path) -> int | None:
         return None
     try:
         _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         os.close(fd)
+        if _base.flock_unsupported(exc, entry.parent):
+            _lockless_dirs.add(str(entry.parent))
+            return -1
         return None
     return fd
 
@@ -999,7 +1018,8 @@ def fetch_once(
     *dest*. With *prefetched* (a body :meth:`Source.fetch_small` already
     holds in memory) the partial is written from it instead of downloaded.
     """
-    if _fcntl is None:
+    lockless = _lockless(dest)
+    if lockless:
         # Elsewhere the caller's entry lock already made the directory.
         _ensure_dir(dest.parent, make_dir)
     tmp = partial_path(dest)
@@ -1092,7 +1112,7 @@ def fetch_once(
             _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
         return dest
     finally:
-        if _fcntl is None:
+        if lockless:
             # Token-named temporaries are unique per attempt and cannot be
             # resumed: never leave them behind on failure (on success they
             # were already promoted/removed, so this is a no-op).

@@ -54,7 +54,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from torchfits._sources.base import O_CLOEXEC, O_NOFOLLOW, check_cache_dir
+from torchfits._sources.base import (
+    O_CLOEXEC,
+    O_NOFOLLOW,
+    check_cache_dir,
+    flock_unsupported,
+)
 
 from .range_fetch import RangeSource, RangeSourceChanged, SourceStat
 
@@ -300,7 +305,15 @@ def _flock(path: Path) -> Iterator[None]:
         return
     fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
     try:
-        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+        except OSError as exc:
+            # No flock on this filesystem: index updates are still atomic
+            # renames and data only ever goes from hole to fetched, so the
+            # worst case is ranges another process recorded being lost
+            # (fetched again later), never wrong bytes.
+            if not flock_unsupported(exc, path.parent):
+                raise
         yield
     finally:
         os.close(fd)

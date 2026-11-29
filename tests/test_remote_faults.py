@@ -524,3 +524,39 @@ def test_manifest_of_a_mixed_stage_carries_no_secrets(s3, server, cache, tmp_pat
         assert "supersecretsig" not in path.name
         if path.is_file() and path.name.endswith(".json"):
             assert "supersecretsig" not in path.read_text()
+
+
+def test_filesystems_without_flock_degrade_to_lock_free_fetches(
+    server, cache, tmp_path, monkeypatch
+):
+    """Lustre ``noflock`` / NFSv3 without lockd answer flock with ENOLCK or
+    ENOSYS: fetches and range reads must still work (review M6)."""
+    import errno
+    import fcntl
+
+    from torchfits._io_engine.range_cache import RangeCache
+    from torchfits._io_engine.range_fetch import HttpRangeSource
+
+    real = fcntl.flock
+
+    def no_flock(fd, op):
+        if op & fcntl.LOCK_UN:
+            return real(fd, op)
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_flock)
+    monkeypatch.setattr(store, "_lockless_dirs", set())
+    base, _log = server
+    url = f"{base}/noflock.fits?k=40&size=50000"
+    local = Path(remote.resolve_local_path(url))
+    assert local.read_bytes() == fault.fits_bytes(50000)
+    assert str(local.parent) in store._lockless_dirs
+    assert ".partial" in store.partial_path(local).name
+    assert store.partial_path(local) != store.partial_path(local.with_name("x"))
+    _assert_clean(cache)
+    entry = RangeCache(tmp_path / "rc", budget=1 << 30).entry(
+        HttpRangeSource(f"{base}/noflock2.fits?k=41&size=50000")
+    )
+    entry.open(stream=True)  # this server answers open-ended ranges only
+    assert entry.read(0, 9) == b"SIMPLE  ="
+    entry.close_stream()

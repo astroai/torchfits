@@ -389,6 +389,41 @@ O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 _checked_dirs: set[str] = set()
 
+# flock() errors meaning "this filesystem has no flock" (Lustre mounted with
+# noflock, NFSv3 without lockd, some FUSE mounts): callers degrade to their
+# lock-free mode instead of failing every fetch.
+_FLOCK_UNSUPPORTED = frozenset(
+    e
+    for e in (
+        errno.ENOSYS,
+        errno.ENOLCK,
+        errno.EOPNOTSUPP,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        errno.EINVAL,
+    )
+)
+_flock_warned: set[str] = set()
+
+
+def flock_unsupported(exc: BaseException, where: str | os.PathLike[str]) -> bool:
+    """True (and a one-time warning per directory) when *exc* says the
+    filesystem of *where* does not support ``flock``."""
+    if not (isinstance(exc, OSError) and exc.errno in _FLOCK_UNSUPPORTED):
+        return False
+    key = os.fspath(where)
+    if key not in _flock_warned:
+        _flock_warned.add(key)
+        import logging
+
+        logging.getLogger("torchfits.cache").warning(
+            "%s: the filesystem does not support flock (%s); torchfits uses "
+            "per-attempt file names there instead of cross-process locks "
+            "(concurrent processes may fetch the same file twice)",
+            key,
+            os.strerror(exc.errno or 0),
+        )
+    return True
+
 
 def check_cache_dir(path: str | os.PathLike[str]) -> None:
     """Warn (once per directory) when a cache directory is group- or

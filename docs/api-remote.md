@@ -310,6 +310,13 @@ so a changed source restarts instead of mixing versions). Missing objects,
 `401`/`403` (including expired credentials) and other client errors fail at
 once with `FileNotFoundError` or `PermissionError`.
 
+On a filesystem that refuses `flock` (Lustre mounted with `noflock`, NFSv3
+without `lockd`, some FUSE mounts) torchfits logs one warning per directory
+and carries on without cross-process locks: each transfer writes its own
+per-attempt partial file, so concurrent processes may fetch the same object
+twice but never share or corrupt a partial, and the byte-range cache of
+partial reads keeps its atomic index updates.
+
 ## Object stores
 
 Install the extra and configure the store the way its own tools are
