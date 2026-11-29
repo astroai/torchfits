@@ -1178,6 +1178,10 @@ def fetch_small_locked(
                 touch(dest)
                 return SmallFetch(dest, False)
             remove_entry_locked(dest)
+        if upstream_for(source.cache_key, dest) is not None:
+            # A node-local entry fills the shared tier first (one fetch per
+            # cluster, see fill()): the regular transfer does that.
+            return SmallFetch(fallback(), True)
         require_online(source.display)
         try:
             body = source.fetch_small(limit)

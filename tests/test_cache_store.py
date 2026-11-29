@@ -205,6 +205,21 @@ def test_local_tier_fetches_once_into_shared_then_copies(tmp_path, monkeypatch):
     assert hits == [url]
 
 
+def test_small_object_prefetch_fills_the_shared_tier_too(tmp_path, monkeypatch):
+    """The batched small-object prefetch must not bypass the shared tier
+    (one fetch per cluster, then node-local copies; review LOW)."""
+    shared_root, local_root = tmp_path / "shared", tmp_path / "local"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(shared_root))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", str(local_root))
+    body = _fits_bytes(5000)
+    url = "https://example.test/small.fits"
+    with _serve({"small.fits": body}):
+        remote._prefetch_one(remote._cache_key(url), url, remote.cache_path_for_url(url))
+    local = remote.cache_path_for_url(url)
+    assert local.parent == local_root and local.read_bytes() == body
+    assert store.entry_path(url, shared_root).read_bytes() == body
+
+
 def test_offline_serves_shared_tier_into_empty_local_tier(tmp_path, monkeypatch):
     shared_root, local_root = tmp_path / "shared", tmp_path / "local"
     monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(shared_root))
