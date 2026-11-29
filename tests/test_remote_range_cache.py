@@ -459,7 +459,9 @@ def test_a_same_second_last_modified_is_not_trusted_after_the_ttl(
 ):
     import email.utils
 
-    now = email.utils.formatdate(time.time(), usegmt=True)
+    # "Within the second of the caching": a little ahead of the clock, so a
+    # slow (loaded) run cannot push the caching more than a second past it.
+    now = email.utils.formatdate(time.time() + 2, usegmt=True)
     old = email.utils.formatdate(time.time() - 3600, usegmt=True)
     for last_modified, kept in ((now, False), (old, True)):
         root = tmp_path / ("lm-" + str(kept))
