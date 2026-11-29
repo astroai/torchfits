@@ -97,6 +97,15 @@ except for a `where=` predicate that compares a string column.
   parse back), for vector or N-D cells (1.3 wrote their elements as extra
   rows) and for a `tdim` in `schema=`; a `TDIMn` card in `header=` is
   dropped with a `UserWarning`. Use a binary table for such data.
+- Variable-length columns past a 2 GiB heap are written with 64-bit `Q`
+  descriptors (1.3 stopped with a CFITSIO overflow error), and a `P` table
+  that grows past it through `append_rows` / `insert_rows` / `update_rows` or
+  a streamed batch is widened to `Q` in place; every FITS 4.0 reader
+  (astropy, fitsio, CFITSIO) reads `Q`. A `TFORMn` card in `header=` that
+  would change a column's layout is no longer written over it.
+- `read_torch` row tensors of a variable-length column are views of one
+  buffer per column (1.3 gave each row its own), so a kept row keeps the
+  whole column's values alive; `.clone()` it to keep only the row.
 
 **Images and compression**
 
@@ -186,6 +195,7 @@ on a shared 4-core Linux host; treat them as orders of magnitude.
 | Table with more than 2^31 rows | 2^31 + 1000 one-byte rows | `row_slice` / `rows=` / `start_row` at the end: < 0.2 s; `where=` over every row 4.7 s; `scan(where=)` 4.6 s at 0.3 GB RSS |
 | Table larger than 4 GiB | 600 M rows × 12 bytes (7.2 GB) | last-row reads < 1 ms; full `scan` / `scan_torch` 3–4 s at 0.2–0.3 GB RSS |
 | Streaming write across 2^31 rows | `table.writer()` in 16 Mi-row batches, then `append_rows`, checksums | peak RSS 0.3 GB |
+| Variable-length heap past 2 GiB | 17 × 128 MiB `PJ` cells: `table.write`; `table.writer()` and `append_rows` crossing 2 GiB | written with `Q` descriptors; widening a 2 GiB `P` table to `Q` mid-stream or on append rewrites its heap once; reads of the last rows < 0.1 s |
 | Many HDUs | 10,000-extension file | `torchfits.open` 0.34 s; read of any HDU after the first visit ~0.04 ms; `torchfits info` 0.7 s, `verify` 1.1 s, `stats` 3.7 s; `insert_hdu` / `replace_hdu` / `delete_hdu` rewrite the file: ~0.8 s |
 | Many files | 10,000 files under `ulimit -n 256` | `read`, `read_batch`, datasets and a 4-worker `DataLoader` keep a handful of descriptors open |
 | Repeated calls | 10,000 reads / writes / `where=` / `scan` / streaming writes / compressed reads | no RSS or descriptor growth |
@@ -197,7 +207,9 @@ materialized:
   `table.writer()` hold one batch at a time; use them for tables larger
   than RAM.
 - `table.read(where=)` and `table.read_torch(where=)` keep the matching rows
-  only. `read_torch` reads and masks one row window (about 64 MB) at a time:
+  only. `read_torch` scans one row window (about 64 MB) at a time, natively
+  where it can (only the matching rows are gathered), else reading and
+  masking the window:
   `where=` over a 2.1 GB one-byte column peaks at 0.26 GB RSS, and a 10%
   match on a 1.2 GB table at 0.5 GB.
 - `FitsTableDataset` loads the table at construction; `lazy=True` keeps
