@@ -69,6 +69,13 @@ jobs:
           - os: macos-15
             python-version: "3.13"
             torch: min
+          # Linux aarch64 is a published wheel platform; without this cell
+          # its native code (the NEON byte-swap branch on Linux, the arm64
+          # build of CFITSIO) was first exercised by build_wheels.yml at tag
+          # time.
+          - os: ubuntu-24.04-arm
+            python-version: "3.13"
+            torch: tested
         # macOS + py3.15 needs PyTorch 2.15 or newer: torch 2.12-2.14's cp315 macOS
         # wheels were built against CPython 3.15.0b3 and segfault on the first
         # tensor op outside the main thread (pytorch/pytorch#200779). That cell
