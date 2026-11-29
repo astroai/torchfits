@@ -409,3 +409,32 @@ def test_cli_compress_jobs_sets_tile_threads_and_keeps_bytes(tmp_path, tile_para
         assert (_stats()[1] > before) == (jobs > 1)
         digests[jobs] = _sha(out)
     assert digests[1] == digests[2] == digests[4]
+
+
+@needs_pool
+def test_in_place_rewrite_keeps_band_handles_on_the_opened_version(
+    tmp_path, tile_parallel
+):
+    # A rewrite in place keeps the inode, so the descriptors of the caller's
+    # handle and of a band handle fstat alike. Band handles used to be checked
+    # against that current version and took the new header (here a new dither
+    # seed) while the caller's handle decoded its bands with the one it opened:
+    # one read mixed two versions. They are now checked against the version
+    # the caller's handle opened, refused, and its bands decoded serially.
+    path = tmp_path / "img.fits"
+    torchfits.write(
+        str(path), _image("f32", shape=(1200, 260)), compress="RICE_1", dither_seed=4321
+    )
+    _core.set_thread_limit(4)
+    with torchfits.open_subset_reader(str(path), hdu=1) as reader:
+        data = path.read_bytes()
+        at = data.index(b"ZDITHER0=")
+        card = data[at : at + 80]
+        with open(path, "r+b") as fh:
+            fh.seek(at)
+            fh.write(card.replace(b"4321", b"4999"))
+        parallel = [reader.read_subset(0, 0, 260, 1200) for _ in range(5)]
+        _core.set_thread_limit(1)
+        serial = reader.read_subset(0, 0, 260, 1200)
+    for got in parallel:
+        assert _same(got, serial)

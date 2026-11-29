@@ -131,14 +131,13 @@ void copy_hdu_offsets(fitsfile* primary, fitsfile* sibling) {
     to->maxhdu = from->maxhdu;
 }
 
-bool same_descriptor_file(fitsfile* a, fitsfile* b) {
-    const int fa = handle_file_descriptor(a);
-    const int fb = handle_file_descriptor(b);
-    struct stat sa {};
-    struct stat sb {};
-    if (fa < 0 || fb < 0 || ::fstat(fa, &sa) != 0 || ::fstat(fb, &sb) != 0) return false;
-    if (!S_ISREG(sa.st_mode) || !S_ISREG(sb.st_mode)) return false;
-    return file_version_of(sa) == file_version_of(sb);
+// The version of the regular file `fptr`'s descriptor reads, or false.
+bool current_descriptor_version(fitsfile* fptr, FileVersion* out) {
+    const int fd = handle_file_descriptor(fptr);
+    struct stat st {};
+    if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    *out = file_version_of(st);
+    return true;
 }
 
 void close_quietly(fitsfile* fptr) {
@@ -911,6 +910,13 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
 }  // namespace
 
 fitsfile* open_sibling_handle(fitsfile* primary) {
+    // Without a recorded open version: the primary's descriptor as it is now.
+    FileVersion now;
+    if (primary == nullptr || !current_descriptor_version(primary, &now)) return nullptr;
+    return open_sibling_handle(primary, now);
+}
+
+fitsfile* open_sibling_handle(fitsfile* primary, const FileVersion& opened) {
     if (primary == nullptr || primary->Fptr == nullptr) return nullptr;
     FITSfile* f = primary->Fptr;
     if (f->writemode != READONLY || handle_file_descriptor(primary) < 0) return nullptr;
@@ -921,7 +927,8 @@ fitsfile* open_sibling_handle(fitsfile* primary) {
         close_quietly(sibling);
         return nullptr;
     }
-    if (!same_descriptor_file(primary, sibling)) {
+    FileVersion sibling_version;
+    if (!current_descriptor_version(sibling, &sibling_version) || sibling_version != opened) {
         close_quietly(sibling);
         return nullptr;
     }
@@ -959,7 +966,8 @@ int read_image_subset(fitsfile* fptr, int datatype, int naxis, long* fpixel, lon
 }
 
 int read_image_pixels(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nelements,
-                      void* nulval, void* out, int* anynul, int* status) {
+                      void* nulval, void* out, int* anynul, int* status,
+                      const SiblingOpener& opener) {
     if (*status > 0) return *status;
     // A range of whole planes along the slowest axis is a box; fits_read_img
     // decodes it as one (fits_read_compressed_pixels), so the same pixels come
@@ -982,7 +990,7 @@ int read_image_pixels(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nel
             fpix[ndim - 1] = static_cast<long>(start / plane + 1);
             lpix[ndim - 1] = static_cast<long>((start + nelements) / plane);
             if (try_parallel_read(fptr, datatype, ndim, fpix, lpix, nulval, out, anynul, status,
-                                  SiblingOpener{})) {
+                                  opener)) {
                 return *status;
             }
         }
