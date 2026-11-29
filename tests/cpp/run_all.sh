@@ -30,6 +30,13 @@ CXX="${CXX:-clang++}"
 # still works.
 # shellcheck disable=SC2206
 eval "CXX_CMD=($CXX)"
+# The interpreter that writes the fixture and runs each check under its
+# timeout. TORCHFITS_CPP_PYTHON overrides it, like CXX (it may carry a prefix):
+# the sanitizer workflow passes "env LD_PRELOAD=<asan runtime> python", since
+# an instrumented extension imported into an uninstrumented python needs the
+# ASan runtime loaded first, and the checks inherit it from there.
+# shellcheck disable=SC2206
+eval "PY_CMD=(${TORCHFITS_CPP_PYTHON:-pixi run -q python})"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/torchfits-cpp-tests.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -62,7 +69,7 @@ RPATHS=(-Wl,-rpath,"$REPO/$(dirname "$CORE_LIB")" -Wl,-rpath,"$ENV_PREFIX/lib")
 # and test_raw_fd_retry require any readable FITS file. One multi-extension MEF
 # satisfies all three, written with torchfits itself.
 FIXTURE="$WORK/mef.fits"
-if ! pixi run -q python - "$FIXTURE" <<'PY'
+if ! "${PY_CMD[@]}" - "$FIXTURE" <<'PY'
 import sys
 
 import numpy as np
@@ -124,7 +131,7 @@ TIMEOUT_S="${TORCHFITS_CPP_CHECK_TIMEOUT:-180}"
 run_check() {  # run_check <binary> [args...]
   local bin="$1"; shift
   # shellcheck disable=SC2086
-  pixi run -q python - "$TIMEOUT_S" "$bin" "$@" <<'PY'
+  "${PY_CMD[@]}" - "$TIMEOUT_S" "$bin" "$@" <<'PY'
 import subprocess
 import sys
 

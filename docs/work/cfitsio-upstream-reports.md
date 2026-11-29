@@ -45,6 +45,8 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 18 | PCOUNT does not count a `THEAP` gap (writer and `fpack -table`) | none (reader tolerates it) | invalid output |
 | 19 | `fpack -table` labels complex columns `GZIP_2` without shuffling | none (documented limit) | unreadable output |
 | 20 | `ZNAXISn = 0` with `ZTILEn = 1` divides by zero on open | `cfitsio-4.7.0-znaxis-zero-tiles.patch` | crash (SIGFPE) |
+| 21 | Undefined behaviour in the RICE and HCOMPRESS coders (UBSan) | none (suppressed in the sanitizer lane) | undefined behaviour |
+| 22 | `ffgttb` returns 0 for a non-integer NAXIS1/NAXIS2: `ffbinit` uses uninitialised TFIELDS | `cfitsio-4.7.0-getkey-naxes-status.patch` | huge allocation, uninitialised read |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -954,3 +956,61 @@ fitsverify img.fits.fz
 
 **Suggested fix.** Refuse `rowFactor < 1` and `ZTILEn < 0` with
 `DATA_DECOMPRESSION_ERR`.
+
+## 21. Undefined behaviour in the RICE_1 and HCOMPRESS_1 coders
+
+**No torchfits patch**; `tests/sanitizer/ubsan.supp` suppresses exactly
+these checks in exactly these files for the sanitizer workflow.
+
+**Symptom** (UndefinedBehaviorSanitizer, GCC and Clang):
+
+- `ricecomp.c:207: runtime error: signed integer overflow: 1345485432 - -1394716357 cannot be represented in type 'int'`
+  -- `fits_rcomp` takes pixel differences in `int` (`pdiff = nextpix -
+  lastpix`), which overflows for full-range `int32` images; the format needs
+  the modulo-2^32 difference the decoder undoes.
+- `ricecomp.c:436: runtime error: left shift of negative value -1081` and
+  `fits_hcompress.c:225: runtime error: left shift of negative value -2`
+  -- the coders zigzag-map signed values with `(x << 1)` on negative ints.
+
+Both rely on two's-complement wrapping that C leaves undefined; an
+optimiser is entitled to miscompile them.
+
+**Reproducer.** Build with `-fsanitize=undefined` and compress a random
+full-range `int32` image with RICE_1 (or any image with negative pixel
+differences with HCOMPRESS_1), e.g. `fpack -r` / `fpack -h` of such a file.
+
+**Suggested fix.** Compute differences and shifts in `unsigned int` /
+`unsigned long long` and convert back, which produces the same bytes.
+
+## 22. `ffgttb()` returns 0 for a bad NAXIS1/NAXIS2, and `ffbinit()` carries on
+
+**Patch:** `extern/patches/cfitsio-4.7.0-getkey-naxes-status.patch` (the bug
+is still in `develop` 6b69524). Found by torchfits' fuzz lane under
+AddressSanitizer.
+
+**Symptom.** In `ffgttb()` (`getkey.c`), a NAXIS1 or NAXIS2 that is not a
+non-negative integer is meant to fail with `BAD_NAXES`, but the code
+compares instead of assigning:
+
+```c
+    else if (*status == NOT_POS_INT)
+        return(*status == BAD_NAXES); /* bad NAXIS1 value */
+```
+
+so it returns 0 with `*status` left at `NOT_POS_INT`. `ffbinit()` and
+`ffainit()` test the return value (`if (ffgttb(...) > 0) return`), so they
+continue with `tfield`, `pcount` and `nrows` never assigned -- uninitialised
+stack values -- and `calloc(tfield, sizeof(tcolumn))`. Depending on the stack
+contents that is a refused petabyte request, a multi-gigabyte allocation the
+following loop then initialises (an out-of-memory kill from a 8 kB file), or
+a table built from garbage. The same typo on the TFIELDS line was fixed
+upstream in 97f255f.
+
+**Reproducer.** A binary table whose header has `NAXIS2 = '-1J'` (a string),
+opened with `fits_open_file(&f, "bad.fits[1]", READONLY, &status)` in a
+`-fsanitize=address` build:
+
+- 4.7.0: `AddressSanitizer: requested allocation size 0x35b5b9c08f1a00 ... in calloc ... in ffbinit` (the size varies with the stack).
+- patched: `fits_open_file` fails with `BAD_NAXES` (212).
+
+**Suggested fix.** `return(*status = BAD_NAXES);` on both lines.
