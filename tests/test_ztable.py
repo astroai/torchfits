@@ -591,6 +591,32 @@ def _fpack_theap_layout(tmp_path, truncate=0):
     return plain, out
 
 
+def test_row_window_reads_only_its_tiles_variable_length_arrays(tmp_path):
+    # A read of some tiles with a VLA column reads the heap ranges of their
+    # arrays, not the whole heap: a file cut short in the last tile's bytes
+    # still serves the first tiles (the whole-heap read refused it).
+    data = {"k": np.arange(400, dtype=np.int32)}
+    data["v"] = [np.arange(i % 7, dtype=np.float64) * i for i in range(400)]
+    packed = str(tmp_path / "vla.fits")
+    torchfits.table.write(packed, data, compress=True, tile_rows=50)
+    _hstart, dstart, _end, raw = ztable._walk(packed)[1]
+    cards = ztable._cards(raw)
+    used = dstart + ztable._int_value(cards, "NAXIS1") * ztable._int_value(
+        cards, "NAXIS2"
+    )
+    used += ztable._int_value(cards, "PCOUNT")
+    cut = str(tmp_path / "cut.fits")
+    with open(packed, "rb") as f:
+        blob = f.read()
+    with open(cut, "wb") as f:
+        f.write(blob[: used - 8])
+    got = torchfits.table.read_torch(cut, 1, start_row=1, num_rows=60)
+    want = torchfits.table.read_torch(packed, 1, start_row=1, num_rows=60)
+    _same_torch(got, want)
+    with pytest.raises(ValueError):
+        torchfits.table.read_torch(cut, 1)
+
+
 def test_fpack_theap_gap_layout_reads(tmp_path):
     # Not counting the gap in PCOUNT is not standard, but it is what CFITSIO
     # writes and funpack reads; the heap is bounded by the file instead.

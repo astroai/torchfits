@@ -654,7 +654,8 @@ cards as stored (`ZTABLE`, `ZFORMn`, `ZCTYPn`, ...), as for compressed images.
 
 A read decodes only the row tiles its `row_slice` / `rows` /
 `start_row`–`num_rows` window touches and the columns it projects (plus its
-`where=` columns), natively and on all cores, into an uncompressed temporary
+`where=` columns) -- reading only those tiles' compressed bytes, their
+variable-length arrays included -- natively and on all cores, into an uncompressed temporary
 copy (a sparse file under the system temp directory, `TMPDIR`); later reads
 that need no more than a copy holds reuse it, so a scan decodes once. A row
 window costs the whole tiles it touches: write with a smaller `tile_rows`
