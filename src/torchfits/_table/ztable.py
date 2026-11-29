@@ -43,7 +43,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 
 FITS_BLOCK = 2880
@@ -466,14 +466,39 @@ def _geometry(packed: Sequence[str], plain: Sequence[str]) -> _TableGeometry:
     )
 
 
-def _check_plausible(packed: Sequence[str], geom: _TableGeometry) -> None:
+def _stored_limit(src: str) -> Optional[int]:
+    """Upper bound of the bytes ``src`` can hold (None: unknown)."""
+    try:
+        size = os.path.getsize(src)
+        with open(src, "rb") as f:
+            magic = f.read(2)
+    except (OSError, TypeError, ValueError):
+        return None
+    # CFITSIO expands a wrapped file in memory: its FITS bytes exceed the
+    # file size by up to the wrapper's ratio (deflate: 1032:1; compress and
+    # bzip2 have no useful bound).
+    if magic == b"\x1f\x8b":
+        return size * 1032
+    if magic in (b"\x1f\x9d", b"BZ"):
+        return None
+    return size
+
+
+def _check_plausible(
+    packed: Sequence[str], geom: _TableGeometry, src: Optional[str] = None
+) -> None:
     """Refuse a decoded size no compression ratio could explain.
 
     zlib's ratio is at most about 1032:1 and RICE_1 about 200:1; a header
     claiming more is corrupt (and would otherwise reserve a huge file).
+    The compressed size is the header's, capped by what the file can hold
+    (a header may claim a heap the file does not have).
     """
     stored = _int_value(packed, "NAXIS1", 0) * _int_value(packed, "NAXIS2", 0)
     stored += _int_value(packed, "PCOUNT", 0)
+    limit = _stored_limit(src) if src is not None else None
+    if limit is not None:
+        stored = min(stored, limit)
     if geom.data_size > 4096 * stored + (1 << 20):
         raise ValueError(
             f"corrupt tile-compressed table: ZNAXIS1 x ZNAXIS2 + ZPCOUNT = "
@@ -504,7 +529,7 @@ def _write_decoded(
     """
     plain = uncompressed_cards(packed)
     geom = _geometry(packed, plain)
-    _check_plausible(packed, geom)
+    _check_plausible(packed, geom, src)
     mode = "wb" if placeholders else "r+b"
     with open(out_path, mode) as f:
         if placeholders:
@@ -544,6 +569,7 @@ class _Entry:
     pid: int
     nbytes: int = 0  # allocated (a partial copy is sparse)
     pinned: bool = False  # kept until exit (datasets hand it to workers)
+    used_ns: int = field(default_factory=time.monotonic_ns)  # last handed out
 
     def covers(
         self, columns: Optional[frozenset[int]], tiles: Optional[frozenset[int]]
@@ -562,6 +588,9 @@ class _Entry:
 # so copies are never dropped just because a newer one covers them.
 _MAX_ENTRIES = 16
 _MAX_BYTES = 4 << 30
+# A copy handed out this recently may not be open yet (another thread's
+# read is between localize() and its open): it outlives the budgets.
+_GRACE_NS = 10_000_000_000
 _lock = threading.Lock()
 _flags: "OrderedDict[tuple[Any, ...], Optional[tuple[int, tuple[str, ...]]]]" = (
     OrderedDict()
@@ -753,7 +782,11 @@ def _evict_locked(newest: _Entry) -> list[_Entry]:
         total = sum(e.nbytes for e in live)
         if len(live) <= _MAX_ENTRIES and total <= _MAX_BYTES:
             return dropped
-        victim = next((e for e in live if e is not newest), None)
+        now = time.monotonic_ns()
+        victim = next(
+            (e for e in live if e is not newest and now - e.used_ns >= _GRACE_NS),
+            None,
+        )
         if victim is None:
             return dropped
         for key, entries in list(_entries.items()):
@@ -855,6 +888,7 @@ def localize(
             if entry.covers(cols, tiles) and os.path.exists(entry.path):
                 _entries.move_to_end(key)
                 entry.pinned = entry.pinned or pin
+                entry.used_ns = time.monotonic_ns()
                 return entry.path, index
         key_lock = _key_locks.setdefault(key, threading.Lock())
     with key_lock:
@@ -862,6 +896,7 @@ def localize(
             for entry in _entries.get(key, []):
                 if entry.covers(cols, tiles) and os.path.exists(entry.path):
                     entry.pinned = entry.pinned or pin
+                    entry.used_ns = time.monotonic_ns()
                     return entry.path, index
         fd, out = tempfile.mkstemp(suffix=".fits", dir=_private_dir())
         os.close(fd)

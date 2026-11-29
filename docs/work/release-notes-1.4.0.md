@@ -331,7 +331,13 @@ Runnable examples for each feature:
 
 - A tile-compressed table (`ZTABLE`) reads as its uncompressed table instead
   of its raw tile columns; table mutations refuse it (`ValueError`), and
-  `torchfits header` keeps showing its stored cards.
+  `torchfits header` keeps showing its stored cards. A compressed table whose
+  header claims more decoded bytes than its file (or a tile more than its
+  compressed bytes) can expand to is refused as corrupt before anything is
+  allocated.
+- `torchfits compress` writes `ZSIMPLE` just before `ZBITPIX`, where CFITSIO
+  puts it: funpack can now expand a file whose primary image was compressed
+  (it refused torchfits output with "1st key not SIMPLE or XTENSION").
 - Remote reads and caches: a URL served with neither a strong `ETag` nor a
   `Last-Modified` is no longer read partially (a same-size change could
   not be detected): it is downloaded whole. `TORCHFITS_OFFLINE=1` now also
