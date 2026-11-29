@@ -11,7 +11,16 @@ Every request appends one line to the log: ``GET <path> <status> <bytes>
 <client port> <Range header or ->``, so tests can count requests, bytes and
 connections.
 
-Paths starting with ``/norange/`` ignore ``Range`` (always 200, whole file).
+Paths starting with ``/norange/`` ignore ``Range`` (always 200, whole file);
+``/redirect/<path>`` answers 302 to ``/<path>``.
+
+Fault injection (RC-7), counted per request path *with* its query string,
+so each test picks its own counter with an extra ``k=`` parameter:
+
+* ``status=C&times=K[&retry_after=S]`` -- answer HTTP C to the first K
+  requests (``times=-1``: always);
+* ``drop=B&times=K`` -- send the headers, then close after B body bytes;
+* ``stall=S&times=K`` -- send the headers, then sleep S seconds.
 
 Run: ``python _range_http_server.py ROOT PORT_FILE LOG [LATENCY_S] [BYTES_PER_S]``.
 """
@@ -32,6 +41,10 @@ from pathlib import Path
 
 _link_lock = threading.Lock()
 _link_free = 0.0
+
+
+_fault_lock = threading.Lock()
+_fault_counts: dict[str, int] = {}
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -71,6 +84,28 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         if self.latency > 0:
             time.sleep(self.latency)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+        with _fault_lock:
+            n = _fault_counts.get(self.path, 0) + 1
+            _fault_counts[self.path] = n
+        times = int(query.get("times", "1"))
+        failing = times < 0 or n <= times
+        if "status" in query and failing:
+            code = int(query["status"])
+            self.send_response(code)
+            if "retry_after" in query:
+                self.send_header("Retry-After", query["retry_after"])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self._log(code, 0)
+            return
+        if self.path.startswith("/redirect/"):
+            self.send_response(302)
+            self.send_header("Location", self.path[len("/redirect") :])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self._log(302, 0)
+            return
         path = urllib.parse.unquote(self.path.split("?", 1)[0])
         honor_range = True
         if path.startswith("/norange/"):
@@ -133,6 +168,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Last-Modified", last_modified)
         self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
+        if "stall" in query and failing:
+            time.sleep(float(query["stall"]))
+        if "drop" in query and failing:
+            body = body[: int(query["drop"])]
+            self.close_connection = True
         self._write(body)
         self._log(status, len(body))
 
@@ -183,6 +223,37 @@ def read_log(log_path: Path) -> list[tuple[str, int, int, int, str]]:
         _method, path, status, nbytes, port, rng = line.split(" ", 5)
         out.append((path, int(status), int(nbytes), int(port), rng))
     return out
+
+
+def wait_log(
+    log_path: Path, count: int, *, timeout: float = 10.0
+) -> list[tuple[str, int, int, int, str]]:
+    """The log once it holds at least *count* requests.
+
+    The server writes a request's line after sending the response, so a
+    client can see its answer before the line lands: tests that count or
+    inspect requests wait for them here instead of reading at once.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        hits = read_log(log_path)
+        if len(hits) >= count or time.monotonic() > deadline:
+            return hits
+        time.sleep(0.01)
+
+
+def settled_log(
+    log_path: Path, *, quiet: float = 0.05
+) -> list[tuple[str, int, int, int, str]]:
+    """The log once no line arrived for *quiet* seconds (see :func:`wait_log`):
+    a baseline before asserting that something sends no request."""
+    hits = read_log(log_path)
+    while True:
+        time.sleep(quiet)
+        again = read_log(log_path)
+        if len(again) == len(hits):
+            return again
+        hits = again
 
 
 def main() -> None:

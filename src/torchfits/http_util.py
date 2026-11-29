@@ -769,9 +769,15 @@ def _pool_for(url: str) -> _ConnectionPool:
     key = (os.getpid(), scheme, host, port, allow)
     with _pools_lock:
         pool = _pools.get(key)
+    if pool is not None:
+        return pool
+    # Resolve (and SSRF-validate) once per origin and process -- outside the
+    # lock, so a slow DNS answer for one host never stalls the others.
+    addrs = _resolve_public_addrs(url)
+    with _pools_lock:
+        pool = _pools.get(key)
         if pool is None:
-            # Resolve (and SSRF-validate) once per origin and process.
-            pool = _ConnectionPool(scheme, host, port, _resolve_public_addrs(url))
+            pool = _ConnectionPool(scheme, host, port, addrs)
             _pools[key] = pool
         return pool
 

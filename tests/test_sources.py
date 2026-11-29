@@ -105,6 +105,19 @@ def test_presigned_url_key_and_display_drop_the_signature():
     assert canonical_cache_key(sas) == "https://acct.blob.core.windows.net/c/a.fits"
 
 
+def test_content_selecting_query_parameters_stay_in_the_cache_key(monkeypatch):
+    """``/download?token=<id>`` services name different objects by token:
+    only URL-signing parameters are dropped from keys (review, LOW)."""
+    a = "https://svc.example/download?token=obj-1"
+    b = "https://svc.example/download?token=obj-2"
+    assert canonical_cache_key(a) != canonical_cache_key(b)
+    assert canonical_cache_key(a) == a
+    assert "obj-1" not in redact_uri(a)  # still masked wherever it is shown
+    monkeypatch.setenv("TORCHFITS_CACHE_KEY_IGNORE_PARAMS", "Token, other")
+    assert canonical_cache_key(a) == canonical_cache_key(b)
+    assert canonical_cache_key(a) == "https://svc.example/download"
+
+
 def test_scrub_secrets_removes_env_credentials(monkeypatch):
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake-secret-value-123")
     monkeypatch.setenv("TORCHFITS_HTTP_TOKEN", "tok-abcdef")

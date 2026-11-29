@@ -232,8 +232,9 @@ without loading them, and compress images with fpack's controls.
   ds = FitsImageDataset(urls, hdu=1, cache_layout="blocks")
   ```
 
-- **Partial remote reads.** Reading an `http(s)://` URL fetches only the
-  bytes the call needs, by concurrent HTTP Range requests over keep-alive
+- **Partial remote reads.** Reading an `http(s)://` URL or an object-store
+  URL (`s3://`, `gs://`, `az://` with `torchfits[cloud]`) fetches only the
+  bytes the call needs, by concurrent Range requests over keep-alive
   connections: the headers up to the HDU read, then that HDU's data, the rows a cutout covers
   (any BITPIX, scaled, unsigned, cubes), only the tiles a cutout of a
   tile-compressed image intersects, or a table's row window of the
@@ -248,7 +249,9 @@ without loading them, and compress images with fpack's controls.
   warm (a full download: 0.9 s; astropy + fsspec `.section`: 0.57 s and
   4.2 MB); a 1 % row window of a 184 MB table is 76 ms and 1.9 MB (astropy +
   fsspec: 2.7 s and the whole table). A cold whole-image or MEF-extension
-  read is one to three requests, where 1.3 sent about forty.
+  read is one to three requests, where 1.3 sent about forty. Transient
+  failures of those requests (dropped or stalled connections, truncated
+  bodies, `429`, `5xx`) are retried with backoff like whole-file fetches.
 
   ```python
   base = "https://archive.example.org/survey"
@@ -329,6 +332,14 @@ Runnable examples for each feature:
 - A tile-compressed table (`ZTABLE`) reads as its uncompressed table instead
   of its raw tile columns; table mutations refuse it (`ValueError`), and
   `torchfits header` keeps showing its stored cards.
+- Remote reads and caches: a URL served with neither a strong `ETag` nor a
+  `Last-Modified` is no longer read partially (a same-size change could
+  not be detected): it is downloaded whole. `TORCHFITS_OFFLINE=1` now also
+  stops the byte-range requests of partial reads. A process waits at most
+  `TORCHFITS_LOCK_TIMEOUT` seconds (default 3600) for a cache lock, then
+  raises `TimeoutError` naming the lock file; on filesystems without
+  `flock` (Lustre `noflock`, NFSv3 without `lockd`) the cache logs one
+  warning and works without cross-process locks instead of failing.
 
 - `TORCHFITS_VLA_HEAP_PREAD` is gone: the bulk heap read it enabled for
   contiguous heaps is now the only VLA read path, for every heap layout.
@@ -398,7 +409,10 @@ Runnable examples for each feature:
   429, 5xx) are retried 3 times with backoff (`TORCHFITS_FETCH_RETRIES`); a
   fetched FITS file whose `DATASUM` does not match is not cached and raises
   `torchfits.cache.IntegrityError` (`TORCHFITS_CACHE_VERIFY=0` to skip); a
-  presigned URL's cache entry no longer depends on its signature; in a Slurm
+  presigned URL's cache entry no longer depends on its signature (only the
+  AWS/GCS/Azure signing parameters are ignored: `token=` and other query
+  parameters still name distinct entries unless listed in
+  `TORCHFITS_CACHE_KEY_IGNORE_PARAMS`); in a Slurm
   job (or CANFAR session) remote files are also copied to node-local storage
   (`TORCHFITS_LOCAL_CACHE=off` to keep 1.3's single cache). Datasets now
   prefetch up to 64 files ahead (16 until the files turn out to be 1 MiB or

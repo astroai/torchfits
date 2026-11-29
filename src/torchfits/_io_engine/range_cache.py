@@ -7,19 +7,26 @@ sparse file as if it were the whole object -- they only ever touch bytes the
 partial-read planner fetched first. Next to it a small JSON index records
 which ranges are present and which version of the object they belong to::
 
-    {root}/{digest}.json             index: key digest, size, validators, ranges
-    {root}/{digest}-{version}.fits   sparse data file of that version
+    {root}/{digest}.json                   index: key digest, size, validators, ranges
+    {root}/{digest}-{version}-{nonce}.fits sparse data file of that version
     {root}/{digest}.lock             cross-process lock (flock)
 
 * **Coalescing**: requested ranges are merged with their neighbours (gaps up
   to ``gap`` bytes are fetched too, to save round trips), cached ranges are
   subtracted, and what is left is fetched by a bounded thread pool in chunks
   of at most :data:`CHUNK_BYTES` over keep-alive connections.
+* **File identity**: every data file gets a random nonce in its name, so a
+  file evicted and re-created by another process (same object, same version)
+  is a different file; a warm entry checks that the file it trusts is still
+  the one at its path (device and inode) before answering from memory.
 * **Versions**: the index stores the object's size, ``ETag`` and
   ``Last-Modified``. Every ranged GET carries ``If-Range`` and is checked
   against them, and an entry not checked for ``TORCHFITS_RANGE_CACHE_TTL``
   seconds is re-validated before use. A changed object gets a fresh, empty
-  data file; bytes of two versions are never mixed.
+  data file; bytes of two versions are never mixed. An object served with
+  neither a strong ETag nor a Last-Modified is not read partially (its
+  change could not be seen), and an entry whose only validator is a
+  Last-Modified within a second of the caching is not reused after its TTL.
 * **Integrity**: data is written with ``pwrite`` *before* the index (written
   to a temporary and renamed) says it is there, so an interrupted fetch
   leaves at worst unreferenced bytes. ``TORCHFITS_FSYNC=1`` also syncs the
@@ -34,16 +41,30 @@ The transport is any :class:`range_fetch.RangeSource`.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import os
+import re
+import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence, TypeVar
+
+from torchfits._sources import base as _base
+from torchfits._sources.base import (
+    O_CLOEXEC,
+    TransientFetchError,
+    scrub_secrets,
+    O_NOFOLLOW,
+    check_cache_dir,
+    flock_exclusive,
+    flock_released,
+)
 
 from .range_fetch import RangeSource, RangeSourceChanged, SourceStat
 
@@ -55,6 +76,7 @@ except ImportError:  # Windows: in-process locking only
 _log = logging.getLogger(__name__)
 
 Range = tuple[int, int]  # half-open [start, end)
+_T = TypeVar("_T")
 
 DEFAULT_BUDGET_BYTES = 256 * 1024 * 1024
 DEFAULT_TTL_S = 60.0
@@ -77,6 +99,11 @@ _INDEX_VERSION = 1  # bump when the index layout changes
 
 class PartialUnsupported(RuntimeError):
     """This object cannot be read partially here; use a full download."""
+
+
+class _DataFileReplaced(RangeSourceChanged):
+    """The data file was evicted or replaced while bytes were written to it:
+    they landed in an unlinked file and must not be recorded."""
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +182,13 @@ def range_fetch_workers() -> int:
     )
 
 
+def _offline() -> bool:
+    """``TORCHFITS_OFFLINE``: cached ranges are served without revalidation
+    and a missing range is an :class:`OfflineError` (no request goes out)."""
+    flag = os.environ.get("TORCHFITS_OFFLINE", "").strip().lower()
+    return flag not in ("", "0", "off", "no", "false", "none", "disable", "disabled")
+
+
 def _fsync_enabled() -> bool:
     return os.environ.get("TORCHFITS_FSYNC", "").strip() == "1"
 
@@ -223,7 +257,13 @@ def total_bytes(ranges: Iterable[Range]) -> int:
 # ---------------------------------------------------------------------------
 
 _stats_lock = threading.Lock()
-_stats = {"requests": 0, "bytes_fetched": 0, "ensure_calls": 0, "ensure_hits": 0}
+_stats = {
+    "requests": 0,
+    "bytes_fetched": 0,
+    "ensure_calls": 0,
+    "ensure_hits": 0,
+    "retries": 0,
+}
 
 
 def range_cache_stats(reset: bool = False) -> dict[str, int]:
@@ -275,12 +315,79 @@ def _flock(path: Path) -> Iterator[None]:
     if _fcntl is None:
         yield
         return
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    locked = False
     try:
-        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        # False: no flock on this filesystem. Index updates are still atomic
+        # renames and data only ever goes from hole to fetched, so the worst
+        # case is ranges another process recorded being lost (fetched again
+        # later), never wrong bytes.
+        locked = flock_exclusive(_fcntl, fd, path)
         yield
     finally:
+        if locked:
+            flock_released(fd)
         os.close(fd)
+
+
+def _with_retries(call: Callable[[], _T], source: RangeSource) -> _T:
+    """*call()* with the fetch retry policy of whole-file downloads (RC-7).
+
+    Dropped connections, timeouts, throttling (429, honouring
+    ``Retry-After``) and 5xx are retried ``TORCHFITS_FETCH_RETRIES`` times
+    with full-jitter exponential backoff; anything else (404, 401/403, a
+    changed object, Range not supported) is raised at once.
+    """
+    budget = _base.fetch_retries()
+    attempt = 0
+    while True:
+        try:
+            return call()
+        except Exception as exc:
+            if attempt >= budget or not _base.is_transient(exc):
+                raise
+            delay = _base.backoff_delay(attempt, _base.retry_after_of(exc))
+            attempt += 1
+            _count(retries=1)
+            _log.warning(
+                "transient failure reading %s (%s); retry %d/%d in %.1fs",
+                _shown(source),
+                scrub_secrets(str(exc)),
+                attempt,
+                budget,
+                delay,
+            )
+            _base.sleep(delay)
+
+
+def _shown(source: RangeSource) -> str:
+    """*source* for messages: redacted, never a signed URL's secrets."""
+    shown = getattr(source, "display", None)
+    if isinstance(shown, str):
+        return shown
+    from torchfits._sources.base import redact_uri
+
+    return redact_uri(source.key)
+
+
+def _http_date(value: str | None) -> float | None:
+    if not value:
+        return None
+    import email.utils
+
+    try:
+        return email.utils.parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _file_ident(path: Path) -> tuple[int, int] | None:
+    """``(st_dev, st_ino)`` of *path*, or ``None`` when it is not a file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def _version_tag(stat: SourceStat) -> str:
@@ -300,6 +407,10 @@ class RangeEntry:
         self._lock = threading.RLock()
         self._fd: int | None = None
         self._fd_path: Path | None = None
+        # (st_dev, st_ino) of the data file this entry trusts, once known.
+        self._ident: tuple[int, int] | None = None
+        # Wall time the data file was started (weak-validator check).
+        self._created = 0.0
         self.stat: SourceStat | None = None
         self.data_path: Path | None = None
         self.ranges: list[Range] = []
@@ -325,6 +436,13 @@ class RangeEntry:
             return None
         if raw.get("key_sha256") != self.key_sha256:
             return None
+        data = raw.get("data")
+        # Only a data file of this entry, in this directory: the index of a
+        # shared cache directory must not steer writes or unlinks elsewhere.
+        if not isinstance(data, str) or not re.fullmatch(
+            rf"{self.digest}-[0-9a-f]{{12}}(?:-[0-9a-f]{{16}})?\.fits", data
+        ):
+            return None
         return raw
 
     def _write_index(
@@ -340,11 +458,18 @@ class RangeEntry:
             "data": data_name,
             "ranges": [[s, e] for s, e in ranges],
             "validated": time.time(),
+            "created": self._created,
         }
         tmp = self.index_path.with_name(
-            f"{self.index_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            f"{self.index_path.name}.{secrets.token_hex(8)}.tmp"
         )
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600
+        )
+        try:
+            os.write(fd, json.dumps(payload).encode("utf-8"))
+        finally:
+            os.close(fd)
         os.replace(tmp, self.index_path)
 
     def _adopt(self, raw: dict[str, Any]) -> None:
@@ -357,11 +482,17 @@ class RangeEntry:
         ranges = coalesce(
             (int(s), int(e)) for s, e in raw.get("ranges", []) if 0 <= s < e
         )
-        if ranges != self.ranges or data_path != self.data_path:
+        ident = _file_ident(data_path)
+        if ranges != self.ranges or data_path != self.data_path or ident != self._ident:
             # Bytes another process (or another entry object) fetched:
             # buffered readers of the data file must reopen, exactly as for
             # this entry's own fetches.
             self.generation += 1
+        if ident != self._ident or data_path != self.data_path:
+            # Another file (evicted and re-created elsewhere): the open
+            # descriptor names the old one.
+            self._close_fd()
+        self._ident = ident
         if data_path != self.data_path:
             # Another version's file: bytes staged for the old one must
             # never be committed into it.
@@ -369,14 +500,22 @@ class RangeEntry:
         self.stat = stat
         self.data_path = data_path
         self.ranges = ranges
+        try:
+            self._created = float(raw.get("created", 0.0))
+        except (TypeError, ValueError):
+            self._created = 0.0
 
     # -- data file --------------------------------------------------------
 
     def _data_name(self, stat: SourceStat) -> str:
-        return f"{self.digest}-{_version_tag(stat)}.fits"
+        # The nonce makes every created file a new name: a reader holding the
+        # old one never mistakes a re-created (empty) file for its own.
+        return f"{self.digest}-{_version_tag(stat)}-{secrets.token_hex(8)}.fits"
 
     def _create_data_file(self, path: Path, size: int) -> None:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(
+            path, os.O_RDWR | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600
+        )
         try:
             if os.fstat(fd).st_size != size:
                 os.ftruncate(fd, size)
@@ -393,34 +532,103 @@ class RangeEntry:
             raise
         os.close(fd)
 
+    def _close_fd(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+            self._fd_path = None
+
     def _open_fd(self) -> int:
         assert self.data_path is not None
         if self._fd is not None and self._fd_path == self.data_path:
             return self._fd
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
-        self._fd = os.open(self.data_path, os.O_RDWR)
+        self._close_fd()
+        fd = os.open(self.data_path, os.O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        st = os.fstat(fd)
+        self._fd = fd
         self._fd_path = self.data_path
-        return self._fd
+        self._ident = (st.st_dev, st.st_ino)
+        return fd
 
-    def _reset_to(self, stat: SourceStat) -> None:
-        """Start a fresh, empty data file for *stat* (caller holds the flock)."""
+    def _validators_trusted(self, stat: SourceStat) -> bool:
+        """Whether *stat*'s validators can prove the cached bytes current.
+
+        A strong ETag can. Otherwise only a ``Last-Modified`` at least one
+        second older than the data file: an object rewritten within the
+        second the caching started keeps its (one-second) Last-Modified,
+        so such an entry is not reused once its TTL has passed.
+        """
+        if stat.strong_etag:
+            return True
+        modified = _http_date(stat.last_modified)
+        return modified is not None and modified < self._created - 1.0
+
+    def _file_is_current(self) -> bool:
+        """The data file at :attr:`data_path` is still the one this entry
+        trusts (not evicted, not replaced by a re-created file)."""
+        if self.data_path is None:
+            return False
+        ident = _file_ident(self.data_path)
+        if ident is None:
+            return False
+        return self._ident is None or ident == self._ident
+
+    def _resync(self) -> None:
+        """Follow the index after the data file was evicted or replaced by
+        another process: adopt the file it names now (its ranges, not ours),
+        or start a fresh one for the same version."""
+        assert self.stat is not None
+        stat = self.stat
+        self._close_fd()
+        self._staged = []
+        with _flock(self.lock_path):
+            raw = self._load_index()
+            if raw is not None:
+                self._ident = None
+                self._adopt(raw)
+                self.generation += 1
+            if raw is None or self.data_path is None or not self.data_path.is_file():
+                self._reset_to(stat)
+            elif self.stat is None or not self.stat.same_version(stat):
+                raise RangeSourceChanged(
+                    f"{_shown(self.source)}: remote file changed during the read"
+                )
+
+    def _reset_to(self, stat: SourceStat, head: bytes | None = None) -> None:
+        """Start a fresh data file for *stat* (caller holds the flock),
+        holding *head* (the object's leading bytes) when given: one index
+        write for a new entry instead of two."""
         old = self.data_path
-        if self._fd is not None:
-            # The descriptor may name an unlinked file of the same name.
-            os.close(self._fd)
-            self._fd = None
+        # The descriptor may name an unlinked file.
+        self._close_fd()
         name = self._data_name(stat)
         path = self._cache.root / name
         if old is not None and old != path:
             old.unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
         self._create_data_file(path, stat.size)
-        self._write_index(stat, name, [])
+        self._ident = _file_ident(path)
+        self._created = time.time()
+        ranges: list[Range] = []
+        if head:
+            head = head[: stat.size]
+            fd = os.open(path, os.O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            try:
+                view = memoryview(head)
+                written = 0
+                while written < len(view):
+                    written += os.pwrite(fd, view[written:], written)
+                if _fsync_enabled():
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            ranges = [(0, len(head))]
+        self._write_index(stat, name, ranges)
         self.stat = stat
         self.data_path = path
-        self.ranges = []
+        self.ranges = ranges
         self._staged = []  # fetched for the old version
         self._validated_at = time.monotonic()
         self.generation += 1
@@ -432,7 +640,7 @@ class RangeEntry:
         assert self.stat is not None
         return self.stat.size
 
-    def open(self, *, stream: bool = False) -> None:
+    def open(self, *, stream: bool = False, head_bytes: int = 0) -> None:
         """Load (or create) the entry and make sure its version is current.
 
         Validation costs one small ranged GET; when the leading bytes of the
@@ -452,20 +660,24 @@ class RangeEntry:
                 and self.stat is not None
                 and self.data_path is not None
                 and time.monotonic() - self._checked_at < ttl
-                and self.data_path.is_file()
+                and self._file_is_current()
             ):
                 # Checked recently in this process: the warm path costs no
                 # request and no index read.
                 self._touch()
                 return
             self._cache.root.mkdir(parents=True, exist_ok=True)
+            check_cache_dir(self._cache.root)
             with _flock(self.lock_path):
                 raw = self._load_index()
                 if raw is not None:
                     self._adopt(raw)
-                    fresh = ttl > 0 and (
-                        time.monotonic() - self._validated_at < ttl
-                        or time.time() - float(raw.get("validated", 0)) < ttl
+                    fresh = _offline() or (
+                        ttl > 0
+                        and (
+                            time.monotonic() - self._validated_at < ttl
+                            or time.time() - float(raw.get("validated", 0)) < ttl
+                        )
                     )
                     if self.data_path is None or not self.data_path.is_file():
                         raw = None
@@ -475,22 +687,41 @@ class RangeEntry:
                         return
             # Validate (or learn) the version: one small ranged GET.
             head: bytes | None = None
+            head_written = False
             body: Any = None
             if raw is None or not self.ranges or self.ranges[0][0] != 0:
                 opener = getattr(self.source, "open_stream", None)
-                if stream and opener is not None:
-                    body, current = opener(0)
-                    try:
-                        head = _read_exactly(body, min(OPEN_HEAD_BYTES, current.size))
-                    except BaseException:
-                        body.close()
-                        raise
-                else:
-                    head, current = self.source.read_range(0, OPEN_HEAD_BYTES)
+
+                def probe() -> tuple[bytes, SourceStat, Any]:
+                    if stream and opener is not None:
+                        got, current = opener(0)
+                        try:
+                            head = _read_exactly(
+                                got, min(OPEN_HEAD_BYTES, current.size)
+                            )
+                        except BaseException:
+                            got.close()
+                            raise
+                        return head, current, got
+                    head, current = self.source.read_range(
+                        0, head_bytes or OPEN_HEAD_BYTES
+                    )
+                    return head, current, None
+
+                head, current, body = _with_retries(probe, self.source)
                 _count(requests=1, bytes_fetched=len(head))
             else:
-                current = self.source.stat()
+                current = _with_retries(self.source.stat, self.source)
                 _count(requests=1)
+            if not (current.strong_etag or current.last_modified):
+                # Without a validator a change of the object cannot be seen
+                # (same size = "same version"): never mix two versions' bytes.
+                if body is not None:
+                    body.close()
+                raise PartialUnsupported(
+                    f"{_shown(self.source)}: no ETag or Last-Modified to pin "
+                    "the version of cached ranges"
+                )
             with _flock(self.lock_path):
                 raw = self._load_index()
                 if raw is not None:
@@ -499,19 +730,24 @@ class RangeEntry:
                     raw is None
                     or self.stat is None
                     or not self.stat.same_version(current)
+                    or not self._validators_trusted(self.stat)
                     or self.data_path is None
                     or not self.data_path.is_file()
                 ):
-                    self._reset_to(current)
+                    self._reset_to(current, head)
+                    head_written = True  # in the new file and its index
                 else:
                     self._write_index(self.stat, self.data_path.name, self.ranges)
                     self._validated_at = time.monotonic()
                 self._touch()
                 self._checked_at = time.monotonic()
-            if head:
+            if head and not head_written:
                 fd = self._open_fd()
                 os.pwrite(fd, head, 0)
-                self._record([(0, len(head))])
+                try:
+                    self._record([(0, len(head))])
+                except _DataFileReplaced:
+                    self._resync()  # the head is fetched again when needed
             if body is not None:
                 self.close_stream()
                 if head is not None and len(head) < self.size:
@@ -536,9 +772,8 @@ class RangeEntry:
             if self.data_path is not None:
                 self.data_path.unlink(missing_ok=True)
             self.index_path.unlink(missing_ok=True)
-            if self._fd is not None:
-                os.close(self._fd)
-                self._fd = None
+            self._close_fd()
+            self._ident = None
             self.stat = None
             self.data_path = None
             self.ranges = []
@@ -589,7 +824,12 @@ class RangeEntry:
                 written = 0
                 while written < len(view):
                     written += os.pwrite(fd, view[written:], offset + written)
-            self._record([(o, o + len(b)) for o, b in staged])
+            try:
+                self._record([(o, o + len(b)) for o, b in staged])
+            except _DataFileReplaced:
+                # Prefetched into a file that is gone: drop them (the read
+                # fetches what it still needs).
+                self._resync()
 
     def ensure(
         self,
@@ -605,16 +845,33 @@ class RangeEntry:
         (after dropping the entry) when the remote object changed under the
         cached version.
         """
+        wanted = list(ranges)
+        try:
+            return self._ensure_once(wanted, gap, defer)
+        except _DataFileReplaced:
+            # Evicted (and maybe re-created) by another process while this
+            # fetch wrote: follow the index and fetch again, once.
+            with self._lock:
+                self._resync()
+            try:
+                return self._ensure_once(wanted, gap, defer)
+            except _DataFileReplaced as exc:
+                raise RangeSourceChanged(str(exc)) from exc
+
+    def _ensure_once(self, wanted: list[Range], gap: int, defer: bool) -> int:
         with self._lock:
             assert self.stat is not None and self.data_path is not None
             _count(ensure_calls=1)
-            wanted = list(ranges)
             if not defer and self._staged:
                 # missing() counts staged bytes as cached, but the caller
                 # reads the data file next: a background prefetch may have
                 # staged these ranges after the caller's commit_staged().
                 # Write them now, or they read back as holes (zeros).
                 self.commit_staged(within=wanted)
+            if not self._file_is_current():
+                # Evicted (or evicted and re-created) by another process:
+                # the in-memory ranges describe a file that is gone.
+                self._resync()
             if not self.missing(wanted):
                 # Ranges only grow within a version: nothing to fetch, and no
                 # index read either (the warm path).
@@ -671,18 +928,49 @@ class RangeEntry:
                 while written < len(view):
                     written += os.pwrite(fd, view[written:], at + written)
 
+            stream_broken = False
+
             def fetch(job: Range) -> Range:
+                nonlocal stream_broken
                 if job is stream_job and stream is not None:
                     pos = job[0]
-                    while pos < job[1]:
-                        piece = _read_exactly(stream[0], min(1 << 20, job[1] - pos))
-                        if not piece:
-                            raise OSError(f"{source.key}: body ended at offset {pos}")
-                        write(piece, pos)
-                        pos += len(piece)
+                    try:
+                        while pos < job[1]:
+                            piece = _read_exactly(stream[0], min(1 << 20, job[1] - pos))
+                            if not piece:
+                                raise TransientFetchError(
+                                    f"{_shown(source)}: body ended at offset {pos}"
+                                )
+                            write(piece, pos)
+                            pos += len(piece)
+                    except Exception as exc:  # noqa: BLE001 - continued below
+                        # A dropped, truncated or stalled stream: the rest of
+                        # the span comes from ranged requests (retried, and
+                        # pinned to the version) from where it stopped.
+                        stream_broken = True
+                        _log.debug(
+                            "stream of %s broke at %d (%s); continuing with "
+                            "ranged requests",
+                            _shown(source),
+                            pos,
+                            scrub_secrets(str(exc)),
+                        )
+                        while pos < job[1]:
+                            stop = min(job[1], pos + CHUNK_BYTES)
+                            data, _st = _with_retries(
+                                functools.partial(
+                                    source.read_range, pos, stop, expect=stat
+                                ),
+                                source,
+                            )
+                            write(data, pos)
+                            _count(requests=1)
+                            pos = stop
                     _count(bytes_fetched=job[1] - job[0])
                     return job
-                data, _st = source.read_range(job[0], job[1], expect=stat)
+                data, _st = _with_retries(
+                    lambda: source.read_range(job[0], job[1], expect=stat), source
+                )
                 if defer:
                     with staged_lock:
                         staged.append((job[0], data))
@@ -707,7 +995,11 @@ class RangeEntry:
                         if error is None or isinstance(exc, RangeSourceChanged):
                             error = exc
             if stream_job is not None:
-                if stream_job in done and stream_job[1] < self.size:
+                if (
+                    stream_job in done
+                    and stream_job[1] < self.size
+                    and not stream_broken
+                ):
                     self._stream = (stream[0], stream_job[1]) if stream else None
                 else:
                     self.close_stream()
@@ -729,6 +1021,17 @@ class RangeEntry:
         if _fsync_enabled() and self._fd is not None:
             os.fsync(self._fd)
         with _flock(self.lock_path):
+            if self._fd is not None:
+                # The bytes went through the descriptor: they are only in
+                # the cache if it still names the file at data_path (another
+                # process may have evicted it, or evicted and re-created it,
+                # meanwhile; NFS/Lustre can also serve a stale name).
+                held = os.fstat(self._fd)
+                ident = _file_ident(self.data_path)
+                if held.st_nlink == 0 or ident != (held.st_dev, held.st_ino):
+                    raise _DataFileReplaced(
+                        f"{_shown(self.source)}: cache file replaced during the read"
+                    )
             raw = self._load_index()
             have = self.ranges
             if raw is not None and raw.get("data") == self.data_path.name:
@@ -736,11 +1039,12 @@ class RangeEntry:
                     (int(s), int(e)) for s, e in raw.get("ranges", []) if s < e
                 )
             elif raw is not None:
-                # Another process moved the entry to a new version; the bytes
-                # just written belong to a file it already unlinked.
+                # Another process moved the entry to another file (a new
+                # version, or the same one re-created); the bytes just
+                # written belong to a file it already unlinked.
                 self._adopt(raw)
-                raise RangeSourceChanged(
-                    f"{self.source.key}: remote file changed during the read"
+                raise _DataFileReplaced(
+                    f"{_shown(self.source)}: cache file replaced during the read"
                 )
             self.ranges = coalesce([*have, *done])
             self._write_index(self.stat, self.data_path.name, self.ranges)
@@ -917,6 +1221,22 @@ def default_range_cache() -> RangeCache:
             cache.on_new_bytes = _invalidate_local_caches
             _default = (root, cache)
         return _default[1]
+
+
+def _reset_locks_in_child() -> None:
+    # A forked child (a DataLoader worker) inherits these locks in whatever
+    # state the parent's threads held them -- a held one would block it
+    # forever -- and the parent's cache object with its entries' locks: it
+    # starts over with fresh ones (pools and entries are per pid anyway).
+    global _stats_lock, _executor_lock, _default_lock, _default
+    _stats_lock = threading.Lock()
+    _executor_lock = threading.Lock()
+    _default_lock = threading.Lock()
+    _default = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_locks_in_child)
 
 
 def _invalidate_local_caches(path: str) -> None:

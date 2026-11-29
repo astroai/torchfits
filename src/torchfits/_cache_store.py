@@ -43,6 +43,7 @@ import io
 import json
 import logging
 import os
+import secrets
 import socket
 import threading
 import time
@@ -363,9 +364,10 @@ def partial_path(entry: Path) -> Path:
     Shared canonical name under the cross-process lock so later processes
     can resume an interrupted transfer (host-qualified on the shared tier,
     whose filesystem may not carry ``flock`` between nodes); unique
-    per-attempt names where no lock primitive exists.
+    per-attempt names where no lock primitive exists (no ``fcntl``, or a
+    filesystem that refuses ``flock``).
     """
-    if _fcntl is not None:
+    if _fcntl is not None and str(entry.parent) not in _lockless_dirs:
         tier = tier_of(entry)
         if tier is not None and tier.kind == "shared" and _HOST_TOKEN:
             return entry.with_suffix(entry.suffix + f".{_HOST_TOKEN}.partial")
@@ -386,6 +388,16 @@ def is_entry_name(name: str) -> bool:
 # --------------------------------------------------------------------------
 # Locks.
 
+# Directories whose filesystem refused flock (see _sources.base.
+# flock_unsupported): entries there use per-attempt partial names.
+_lockless_dirs: set[str] = set()
+
+
+def _lockless(entry: Path) -> bool:
+    return _fcntl is None or str(entry.parent) in _lockless_dirs
+
+
+_LOCK_FLAGS = os.O_CREAT | os.O_RDWR | _base.O_NOFOLLOW | _base.O_CLOEXEC
 _thread_locks: dict[str, threading.Lock] = {}
 _thread_locks_guard = threading.Lock()
 
@@ -407,6 +419,7 @@ class HeldLock:
     def release(self) -> None:
         fd, self._fd = self._fd, None
         if fd is not None and _fcntl is not None:
+            _base.flock_released(fd)
             try:
                 _fcntl.flock(fd, _fcntl.LOCK_UN)
             except OSError:
@@ -423,15 +436,20 @@ def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock
         lock = _thread_locks.setdefault(str(entry), threading.Lock())
     lock.acquire()
     try:
-        if _fcntl is None:
+        if _lockless(entry):
             return HeldLock(lock, None)
         _ensure_dir(entry.parent, make_dir)
-        fd = os.open(lock_path(entry), os.O_CREAT | os.O_RDWR, 0o644)
+        path = lock_path(entry)
+        fd = os.open(path, _LOCK_FLAGS, 0o644)
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            locked = _base.flock_exclusive(_fcntl, fd, path)
         except BaseException:
             os.close(fd)
             raise
+        if not locked:
+            os.close(fd)
+            _lockless_dirs.add(str(entry.parent))
+            return HeldLock(lock, None)
         return HeldLock(lock, fd)
     except BaseException:
         lock.release()
@@ -470,17 +488,21 @@ if hasattr(os, "register_at_fork"):
 
 def _try_entry_lock(entry: Path) -> int | None:
     """Non-blocking flock for eviction; ``None`` when someone holds it."""
-    if _fcntl is None:
+    if _lockless(entry):
         return -1
     try:
-        fd = os.open(lock_path(entry), os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(lock_path(entry), _LOCK_FLAGS, 0o644)
     except OSError:
         return None
     try:
         _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         os.close(fd)
+        if _base.flock_unsupported(exc, entry.parent):
+            _lockless_dirs.add(str(entry.parent))
+            return -1
         return None
+    _base.flock_noted(fd)
     return fd
 
 
@@ -488,6 +510,7 @@ def _release(fd: int | None) -> None:
     if fd is None or fd < 0:
         return
     try:
+        _base.flock_released(fd)
         if _fcntl is not None:
             _fcntl.flock(fd, _fcntl.LOCK_UN)
     finally:
@@ -509,6 +532,7 @@ def _ensure_dir(directory: Path, make_dir: MakeDir | None) -> None:
     if key in _known_dirs and os.path.isdir(key):
         return
     _mkdir(directory)
+    _base.check_cache_dir(directory)
     if len(_known_dirs) > 4096:
         _known_dirs.clear()
     _known_dirs.add(key)
@@ -696,17 +720,74 @@ _verified: dict[str, tuple[int, int]] = {}
 _verified_lock = threading.Lock()
 
 
-def is_verified(dest: Path) -> bool:
+# Entries are only ever created, replaced (rename) or removed -- never
+# rewritten in place -- so while a tier directory's own (inode, mtime) is
+# unchanged, no entry in it changed either. Warm epochs check that once per
+# directory and second instead of stat-ing every file.
+_DIR_RECHECK_S = 1.0
+_dir_sigs: dict[str, tuple[tuple[int, int] | None, float]] = {}
+# Entry -> the directory signature under which it was last found unchanged.
+_quiet_since: dict[str, tuple[int, int]] = {}
+
+
+def _dir_sig(directory: str) -> tuple[int, int] | None:
+    """``(st_ino, st_mtime_ns)`` of *directory*, re-read at most once a second."""
+    now = time.monotonic()
+    hit = _dir_sigs.get(directory)
+    if hit is not None and now - hit[1] < _DIR_RECHECK_S:
+        return hit[0]
+    try:
+        st = os.stat(directory)
+        sig: tuple[int, int] | None = (st.st_ino, st.st_mtime_ns)
+    except OSError:
+        sig = None
+    if len(_dir_sigs) > 1024:
+        _dir_sigs.clear()
+    _dir_sigs[directory] = (sig, now)
+    return sig
+
+
+def is_verified(dest: Path | str) -> bool:
     """*dest* was proven complete by this process and is unchanged since
     (same size and mtime): one ``stat``, no read."""
-    stamp = _verified.get(str(dest))
+    key = os.fspath(dest)
+    stamp = _verified.get(key)
     if stamp is None:
         return False
     try:
-        st = os.stat(dest)
+        st = os.stat(key)
     except OSError:
         return False
     return stamp == (st.st_size, st.st_mtime_ns)
+
+
+def probably_cached(dest: Path | str) -> bool:
+    """Cheap hint that *dest* is a complete entry, for look-ahead prefetch
+    (a wrong answer only costs a missed prefetch): an entry this process
+    verified, with no ``stat`` while its directory has not changed (see
+    :func:`_dir_sig`), else a ``stat`` of the file."""
+    key = os.fspath(dest)
+    stamp = _verified.get(key)
+    if stamp is not None:
+        sig = _dir_sig(os.path.dirname(key))
+        if sig is not None and _quiet_since.get(key) == sig:
+            return True
+        if is_verified(key):
+            if sig is not None:
+                if len(_quiet_since) > 65536:
+                    _quiet_since.clear()
+                _quiet_since[key] = sig
+            return True
+    return os.path.isfile(key)
+
+
+def forget_verified(dest: Path | str) -> None:
+    """Drop *dest* from this process's verified entries (it vanished)."""
+    key = os.fspath(dest)
+    with _verified_lock:
+        _verified.pop(key, None)
+        _quiet_since.pop(key, None)
+    _dir_sigs.pop(os.path.dirname(key), None)
 
 
 def entry_is_complete(dest: Path) -> bool:
@@ -774,15 +855,32 @@ def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> 
     before it existed -- saving a rename per fetched file.
     """
     target = str(sidecar_path(entry))
-    tmp = target if fresh else f"{target}.{os.getpid()}.{threading.get_ident():x}"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    body = json.dumps(data, sort_keys=True).encode()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _base.O_NOFOLLOW | _base.O_CLOEXEC
+    if fresh:
+        # In place only when nothing is there yet: never truncate (or follow)
+        # a file planted at the sidecar's name in a shared directory.
         try:
-            os.write(fd, json.dumps(data, sort_keys=True).encode())
+            fd = os.open(target, flags, 0o644)
+        except FileExistsError:
+            fresh = False
+        except OSError as exc:
+            _log.debug("could not write cache sidecar for %s: %s", entry, exc)
+            return
+        else:
+            try:
+                os.write(fd, body)
+            finally:
+                os.close(fd)
+            return
+    tmp = f"{target}.{secrets.token_hex(8)}.tmp"
+    try:
+        fd = os.open(tmp, flags, 0o644)
+        try:
+            os.write(fd, body)
         finally:
             os.close(fd)
-        if not fresh:
-            os.replace(tmp, target)
+        os.replace(tmp, target)
     except OSError as exc:
         # The sidecar is bookkeeping: an entry without one is still valid.
         _log.debug("could not write cache sidecar for %s: %s", entry, exc)
@@ -890,6 +988,7 @@ def remove_entry(entry: Path) -> bool:
         sidecar_path(entry).unlink(missing_ok=True)
         with _verified_lock:
             _verified.pop(str(entry), None)
+            _quiet_since.pop(str(entry), None)
         return True
     except OSError:
         return False
@@ -979,7 +1078,8 @@ def fetch_once(
     *dest*. With *prefetched* (a body :meth:`Source.fetch_small` already
     holds in memory) the partial is written from it instead of downloaded.
     """
-    if _fcntl is None:
+    lockless = _lockless(dest)
+    if lockless:
         # Elsewhere the caller's entry lock already made the directory.
         _ensure_dir(dest.parent, make_dir)
     tmp = partial_path(dest)
@@ -1072,7 +1172,7 @@ def fetch_once(
             _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
         return dest
     finally:
-        if _fcntl is None:
+        if lockless:
             # Token-named temporaries are unique per attempt and cannot be
             # resumed: never leave them behind on failure (on success they
             # were already promoted/removed, so this is a no-op).
@@ -1080,7 +1180,11 @@ def fetch_once(
 
 
 def _write_file(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _base.O_NOFOLLOW | _base.O_CLOEXEC,
+        0o644,
+    )
     try:
         view = memoryview(data)
         while view:
@@ -1134,6 +1238,10 @@ def fetch_small_locked(
                 touch(dest)
                 return SmallFetch(dest, False)
             remove_entry_locked(dest)
+        if upstream_for(source.cache_key, dest) is not None:
+            # A node-local entry fills the shared tier first (one fetch per
+            # cluster, see fill()): the regular transfer does that.
+            return SmallFetch(fallback(), True)
         require_online(source.display)
         try:
             body = source.fetch_small(limit)
@@ -1415,6 +1523,7 @@ def remove_entry_locked(entry: Path) -> None:
     sidecar_path(entry).unlink(missing_ok=True)
     with _verified_lock:
         _verified.pop(str(entry), None)
+        _quiet_since.pop(str(entry), None)
 
 
 def find_cached(key: str) -> Path | None:

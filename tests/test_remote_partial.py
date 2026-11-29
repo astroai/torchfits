@@ -1222,3 +1222,166 @@ def test_remote_scan_resumes_a_window_after_a_fill_race(server, catalog):
     assert [b["rows"][0] for b in batches] == [0, 1000, 2000]
     # Resumed after the two batches already yielded, not from the start.
     assert calls == [(0, 3000), (2000, 3000)]
+
+
+@pytest.mark.parametrize("fn", ["read", "read_subset", "read_header", "table"])
+def test_partial_read_errors_never_carry_url_signatures(server, fn):
+    """Errors of partial reads name the URL redacted (review M1)."""
+    import traceback
+
+    base, _log = server
+    url = (
+        f"{base}/missing.fits?X-Amz-Credential=AKIDSECRET&X-Amz-Signature=TOPSECRETSIG"
+    )
+    calls = {
+        "read": lambda: torchfits.read(url),
+        "read_subset": lambda: torchfits.read_subset(url, 0, 0, 0, 2, 2),
+        "read_header": lambda: torchfits.read_header(url),
+        "table": lambda: torchfits.table.read(url, hdu=1),
+    }
+    with pytest.raises(OSError) as info:
+        calls[fn]()
+    text = "".join(traceback.format_exception(info.value))
+    assert "TOPSECRETSIG" not in text and "AKIDSECRET" not in text
+    assert "missing.fits" in str(info.value)
+
+
+def test_p_descriptors_are_unsigned_heap_offsets():
+    """A 'P' descriptor's heap offset beyond 2**31 is unsigned (review LOW)."""
+    import struct
+
+    from torchfits._fits_structure import HduExtent
+    from torchfits._io_engine import remote_partial as rp
+
+    rowbytes, data_start = 8, 2880
+    rows = struct.pack(">II", 3, 0x8000_0000)  # 3 int32 at heap + 2 GiB
+
+    class _Entry:
+        size = 1 << 34
+
+        def read(self, offset, n):
+            assert offset == data_start
+            return rows[:n]
+
+    cards = {
+        "NAXIS1": b"8",
+        "NAXIS2": b"1",
+        "TFIELDS": b"1",
+        "TFORM1": b"'1PJ(3)  '",
+        "TTYPE1": b"'V       '",
+        "XTENSION": b"'BINTABLE'",
+    }
+    hdu = rp.Hdu(HduExtent(1, 0, data_start, rowbytes, cards))
+    spans = rp.heap_spans(_Entry(), hdu, rp.binary_columns(hdu), [(0, 1)])
+    heap = data_start + rowbytes
+    assert spans == [(heap + 0x8000_0000, heap + 0x8000_0000 + 12)]
+
+
+# ---------------------------------------------------------------------------
+# RC-7 on the read path: retries with backoff, typed errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def faulty(www) -> tuple[Path, np.ndarray]:
+    data = np.random.default_rng(11).standard_normal((512, 1024)).astype(np.float32)
+    path = www / "faulty.fits"
+    path.write_bytes(image_hdu(data, primary=True))
+    return path, data
+
+
+@pytest.fixture
+def no_backoff(monkeypatch):
+    from torchfits._sources import base as source_base
+
+    delays: list[float] = []
+    monkeypatch.setattr(source_base, "sleep", delays.append)
+    return delays
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "status=503&times=1",
+        "status=429&retry_after=0.2&times=1",
+        "status=503&times=2",
+        "drop=100000&times=1",
+        "drop=1000&times=1",
+    ],
+)
+@pytest.mark.parametrize("op", ["read", "cutout"])
+def test_transient_failures_of_partial_reads_are_retried(
+    server, faulty, no_backoff, fault, op
+):
+    base, log = server
+    path, data = faulty
+    url = f"{base}/faulty.fits?k={op}-{fault}&{fault}"
+    if op == "read":
+        got = torchfits.read(url)
+        np.testing.assert_array_equal(np.asarray(got), data)
+    else:
+        got = torchfits.read_subset(url, 0, 100, 50, 300, 250)
+        np.testing.assert_array_equal(np.asarray(got), data[50:250, 100:300])
+    if "retry_after" in fault:
+        assert no_backoff[:1] == [0.2]  # the server's Retry-After wins
+    if "status" in fault:
+        assert len(no_backoff) == int(fault.rsplit("times=", 1)[1])
+    # Never a fallback to the whole-file path: every request was ranged.
+    assert all(h[4] != "-" for h in _hits(log, "faulty.fits") if "k=" + op in h[0])
+
+
+def test_a_stalled_partial_read_times_out_and_is_retried(
+    server, faulty, no_backoff, monkeypatch
+):
+    base, _log = server
+    path, data = faulty
+    monkeypatch.setenv("TORCHFITS_HTTP_TIMEOUT", "1")
+    url = f"{base}/faulty.fits?k=stall&stall=3&times=1"
+    np.testing.assert_array_equal(np.asarray(torchfits.read(url)), data)
+    assert len(no_backoff) == 1
+
+
+def test_persistent_partial_read_failures_are_typed_errors(server, faulty, no_backoff):
+    from torchfits._sources.base import TransientFetchError
+
+    base, log = server
+    url = f"{base}/faulty.fits?k=always&status=500&times=-1"
+    with pytest.raises(TransientFetchError, match="HTTP 500"):
+        torchfits.read(url)
+    assert len(no_backoff) == 3  # TORCHFITS_FETCH_RETRIES default
+    with pytest.raises(FileNotFoundError, match="404"):
+        torchfits.read(f"{base}/absent.fits")
+    for code in (401, 403):
+        with pytest.raises(PermissionError, match=str(code)):
+            torchfits.read_subset(
+                f"{base}/faulty.fits?k=auth{code}&status={code}&times=-1",
+                0,
+                0,
+                0,
+                2,
+                2,
+            )
+
+
+def test_cold_primary_header_is_one_small_pooled_request(server, faulty, monkeypatch):
+    """A header-only read of HDU 0 is one ranged GET of at most eight blocks,
+    sent on a keep-alive connection (no urllib opener), and a redirected
+    URL is still followed (item 5)."""
+    from torchfits._io_engine import remote_partial
+
+    base, log = server
+
+    def no_opener():
+        raise AssertionError("the first ranged GET went through urllib")
+
+    monkeypatch.setattr(range_fetch, "build_http_opener", no_opener)
+    mark = _mark(log)
+    header = torchfits.read_header(f"{base}/faulty.fits?k=hdr", 0)
+    assert header["NAXIS1"] == 1024
+    hits = _hits(log, "faulty.fits?k=hdr", mark)
+    assert len(hits) == 1 and hits[0][2] <= remote_partial.HEADER_PROBE_BYTES
+    monkeypatch.undo()
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    path, data = faulty
+    got = torchfits.read_subset(f"{base}/redirect/faulty.fits?k=redir", 0, 0, 0, 4, 4)
+    np.testing.assert_array_equal(np.asarray(got), data[:4, :4])

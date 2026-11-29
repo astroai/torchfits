@@ -21,6 +21,7 @@ the same three members.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import logging
 import threading
@@ -36,6 +37,7 @@ from torchfits.http_util import (
     ValidatingRedirectHandler,
     _parse_http_content_range,
     _pool_for,
+    _refuse_when_offline,
     _quickack,
     _uses_proxy,
     auth_headers,
@@ -44,6 +46,15 @@ from torchfits.http_util import (
     http_timeout,
 )
 from torchfits.http_util import close_connection_pools as close_connection_pools
+from torchfits._sources.base import (
+    _TRANSIENT_HTTP,
+    SourceAuthError,
+    TransientFetchError,
+    is_transient,
+    parse_retry_after,
+    redact_uri,
+    scrub_secrets,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -105,6 +116,46 @@ class RangeSource(Protocol):
     ) -> tuple[bytes, SourceStat]: ...
 
 
+def _status_error(shown: str, status: int, headers: Any = None) -> OSError:
+    """The typed error of an HTTP error status (as for whole-file fetches):
+    408/429/5xx are :class:`TransientFetchError` (with ``Retry-After``),
+    401/403 :class:`SourceAuthError`, 404/410 :class:`FileNotFoundError`."""
+    message = f"{shown}: HTTP {status}"
+    err: OSError
+    if status in _TRANSIENT_HTTP:
+        retry_after = None
+        if headers is not None:
+            retry_after = parse_retry_after(headers.get("Retry-After"))
+        err = TransientFetchError(message, retry_after=retry_after)
+    elif status in (401, 403):
+        err = SourceAuthError(message)
+    elif status in (404, 410):
+        err = FileNotFoundError(errno.ENOENT, message)
+        err.args = (message,)
+    else:
+        err = OSError(message)
+    err.http_status = status  # type: ignore[attr-defined]
+    return err
+
+
+_TYPED = (
+    HttpBlockedError,
+    HttpRangeNotSatisfied,
+    TransientFetchError,
+    FileNotFoundError,
+    PermissionError,
+)
+
+
+def _io_error(shown: str, exc: BaseException) -> OSError:
+    """*exc* (a transport failure) as an OSError naming the redacted URL;
+    transient ones (dropped connection, timeout) as TransientFetchError."""
+    message = f"{shown}: {scrub_secrets(str(exc)) or type(exc).__name__}"
+    if is_transient(exc):
+        return TransientFetchError(message)
+    return OSError(message)
+
+
 def _stat_from_headers(headers: Any, total: int | None) -> SourceStat | None:
     if total is None:
         return None
@@ -143,12 +194,16 @@ class HttpRangeSource:
     and re-validates redirects; later ranged GETs go straight to the final
     URL over a pooled connection (or through urllib again when a proxy is
     configured for the scheme, or when a pooled request is redirected).
+    Ranged GETs go out on a pooled connection from the first one; only a
+    redirect (or a proxy) takes the urllib path.
     Credentials from ``TORCHFITS_HTTP_AUTHORIZATION`` / ``_TOKEN`` are sent to
     the final URL only when the redirect policy would have kept them.
     """
 
     def __init__(self, url: str) -> None:
         self._url = url
+        # Error messages and logs name the URL without signatures/tokens.
+        self._shown = redact_uri(url)
         self._request_url = _iri_to_uri(url)
         self._final_url: str | None = None
         self._send_auth = True
@@ -161,6 +216,11 @@ class HttpRangeSource:
     @property
     def url(self) -> str:
         return self._url
+
+    @property
+    def display(self) -> str:
+        """The URL with credentials and signatures redacted."""
+        return self._shown
 
     def stat(self) -> SourceStat:
         _data, st = self.read_range(0, 1)
@@ -192,38 +252,39 @@ class HttpRangeSource:
             if sent_if_range:
                 # If-Range answered with the whole object: it changed.
                 raise RangeSourceChanged(
-                    f"{self._url}: remote file changed (If-Range answered 200)"
+                    f"{self._shown}: remote file changed (If-Range answered 200)"
                 )
             raise HttpRangeNotSatisfied(
-                f"{self._url}: server ignored the Range request (HTTP 200)"
+                f"{self._shown}: server ignored the Range request (HTTP 200)"
             )
         if status >= 400:
-            raise OSError(f"{self._url}: HTTP {status}")
+            raise _status_error(self._shown, status, headers)
         if status != 206:
             raise HttpRangeNotSatisfied(
-                f"{self._url}: Range not satisfied (HTTP {status}, start={start})"
+                f"{self._shown}: Range not satisfied (HTTP {status}, start={start})"
             )
         parsed = _parse_http_content_range(headers.get("Content-Range"))
         if parsed is None or parsed[0] != start:
             raise HttpRangeNotSatisfied(
-                f"{self._url}: invalid Content-Range "
+                f"{self._shown}: invalid Content-Range "
                 f"{headers.get('Content-Range')!r} for start={start}"
             )
         _rs, range_end, total = parsed
         st = _stat_from_headers(headers, total)
         if st is None:
             raise HttpRangeNotSatisfied(
-                f"{self._url}: Content-Range without a total size"
+                f"{self._shown}: Content-Range without a total size"
             )
         if expect is not None and not expect.same_version(st):
             raise RangeSourceChanged(
-                f"{self._url}: remote file changed (now {st.version!r}, "
+                f"{self._shown}: remote file changed (now {st.version!r}, "
                 f"cached {expect.version!r})"
             )
         want = min(end, st.size) - start
         if len(data) != want or range_end + 1 != start + want:
-            raise OSError(
-                f"{self._url}: short Range body ({len(data)} bytes, "
+            # A connection dropped mid-body: worth another request.
+            raise TransientFetchError(
+                f"{self._shown}: short Range body ({len(data)} bytes, "
                 f"expected {want} at offset {start})"
             )
         return data, st
@@ -257,18 +318,16 @@ class HttpRangeSource:
                     expect,
                     "If-Range" in headers,
                 )
-        except (HttpBlockedError, HttpRangeNotSatisfied, RangeSourceChanged):
+        except (*_TYPED, RangeSourceChanged):
             raise
         except urllib.error.HTTPError as exc:
             if exc.code == 416:
                 raise HttpRangeNotSatisfied(
-                    f"{self._url}: Range not satisfied (HTTP 416, start={start})"
+                    f"{self._shown}: Range not satisfied (HTTP 416, start={start})"
                 ) from exc
-            raise OSError(f"{self._url}: HTTP {exc.code}") from exc
-        except OSError:
-            raise
+            raise _status_error(self._shown, exc.code, exc.headers) from exc
         except Exception as exc:
-            raise OSError(f"{self._url}: {exc}") from exc
+            raise _io_error(self._shown, exc) from exc
         with self._lock:
             if self._final_url is None:
                 self._final_url = final or self._request_url
@@ -305,7 +364,7 @@ class HttpRangeSource:
                 if reused and attempt == 0:
                     # A keep-alive connection the server already closed.
                     continue
-                raise OSError(f"{self._url}: {exc}") from exc
+                raise _io_error(self._shown, exc) from exc
             try:
                 status = response.status
                 if status in (301, 302, 303, 307, 308):
@@ -319,7 +378,7 @@ class HttpRangeSource:
                     else:
                         pool.put(conn)
                     raise HttpRangeNotSatisfied(
-                        f"{self._url}: Range not satisfied (HTTP 416, start={start})"
+                        f"{self._shown}: Range not satisfied (HTTP 416, start={start})"
                     )
                 if status == 206:
                     data = response.read()
@@ -337,11 +396,11 @@ class HttpRangeSource:
                         expect,
                         "If-Range" in headers,
                     )
-            except (HttpRangeNotSatisfied, RangeSourceChanged):
+            except (*_TYPED, RangeSourceChanged):
                 raise
             except (http.client.HTTPException, OSError) as exc:
                 conn.close()
-                raise OSError(f"{self._url}: {exc}") from exc
+                raise _io_error(self._shown, exc) from exc
             if response.will_close:
                 conn.close()
             else:
@@ -355,7 +414,7 @@ class HttpRangeSource:
                 expect,
                 "If-Range" in headers,
             )
-        raise OSError(f"{self._url}: connection failed")  # pragma: no cover
+        raise OSError(f"{self._shown}: connection failed")  # pragma: no cover
 
     def open_stream(self, start: int = 0) -> tuple[Any, SourceStat]:
         """An open-ended ranged GET (``bytes=start-``), unread; and the stat.
@@ -364,6 +423,7 @@ class HttpRangeSource:
         closes it. Used for a read that will consume the object from the
         start, so that its first round trip also carries the data.
         """
+        _refuse_when_offline(self._url)
         url = self._final_url or self._request_url
         headers = {"Range": f"bytes={start}-"}
         try:
@@ -372,27 +432,25 @@ class HttpRangeSource:
                 for name in auth_headers():
                     request.remove_header(name.capitalize())
             response = build_http_opener().open(request, timeout=http_timeout())
-        except (HttpBlockedError, HttpRangeNotSatisfied):
+        except _TYPED:
             raise
         except urllib.error.HTTPError as exc:
             if exc.code == 416:
                 raise HttpRangeNotSatisfied(
-                    f"{self._url}: Range not satisfied (HTTP 416, start={start})"
+                    f"{self._shown}: Range not satisfied (HTTP 416, start={start})"
                 ) from exc
-            raise OSError(f"{self._url}: HTTP {exc.code}") from exc
-        except OSError:
-            raise
+            raise _status_error(self._shown, exc.code, exc.headers) from exc
         except Exception as exc:
-            raise OSError(f"{self._url}: {exc}") from exc
+            raise _io_error(self._shown, exc) from exc
         status = getattr(response, "status", None) or response.getcode()
         parsed = _parse_http_content_range(response.headers.get("Content-Range"))
         st = _stat_from_headers(response.headers, None if parsed is None else parsed[2])
         if status != 206 or parsed is None or parsed[0] != start or st is None:
             response.close()
             if status >= 400:
-                raise OSError(f"{self._url}: HTTP {status}")
+                raise _status_error(self._shown, status, response.headers)
             raise HttpRangeNotSatisfied(
-                f"{self._url}: Range not satisfied (HTTP {status}, start={start})"
+                f"{self._shown}: Range not satisfied (HTTP {status}, start={start})"
             )
         final = response.geturl() if hasattr(response, "geturl") else url
         with self._lock:
@@ -410,9 +468,174 @@ class HttpRangeSource:
         """Bytes ``[start, end)`` (clamped to the object size) and its stat."""
         if start < 0 or end <= start:
             raise ValueError(f"invalid byte range [{start}, {end})")
-        if self._final_url is None or _uses_proxy(self._final_url):
+        # Pooled keep-alive requests bypass http_open: check here.
+        _refuse_when_offline(self._url)
+        target = self._final_url or self._request_url
+        if _uses_proxy(target):
             return self._read_via_urllib(start, end, expect)
+        # Pooled keep-alive first, the very first request too (no urllib
+        # opener to build, and its connection serves the next ranges); a
+        # redirect answers None and urllib follows (and re-checks) it.
         result = self._read_pooled(start, end, expect)
         if result is None:
             return self._read_via_urllib(start, end, expect)
+        if self._final_url is None:
+            with self._lock:
+                if self._final_url is None:
+                    self._final_url = self._request_url
         return result
+
+
+# ---------------------------------------------------------------------------
+# object stores (s3://, gs://, az://) through the optional obstore package
+# ---------------------------------------------------------------------------
+
+
+def _object_stat(meta: Any) -> SourceStat:
+    size = meta.get("size") if hasattr(meta, "get") else None
+    if size is None:
+        raise HttpRangeNotSatisfied("object store did not report the object size")
+    etag = meta.get("e_tag") or None
+    modified = meta.get("last_modified")
+    if modified is not None and hasattr(modified, "isoformat"):
+        modified = modified.isoformat()
+    return SourceStat(
+        size=int(size),
+        etag=str(etag) if etag else None,
+        last_modified=str(modified) if modified else None,
+    )
+
+
+class _ObjectStream:
+    """``read(n)`` / ``close()`` over an obstore streamed GET body."""
+
+    def __init__(self, result: Any, shown: str) -> None:
+        self._chunks = iter(result.stream(min_chunk_size=1 << 20))
+        self._buf = bytearray()
+        self._shown = shown
+
+    def read(self, n: int) -> bytes:
+        while len(self._buf) < n and self._chunks is not None:
+            try:
+                chunk = next(self._chunks)
+            except StopIteration:
+                self._chunks = None
+                break
+            except Exception as exc:
+                from torchfits._sources.objstore import _map_error
+
+                self._chunks = None
+                raise _map_error(exc, self._shown) from None
+            self._buf += memoryview(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def close(self) -> None:
+        self._chunks = None
+        self._buf = bytearray()
+
+
+class ObjectStoreRangeSource:
+    """:class:`RangeSource` over an object store (RC-1 + RC-5).
+
+    Ranged GETs pinned to the cached version with ``If-Match`` on the
+    object's ETag (a changed object answers 412: :class:`RangeSourceChanged`),
+    through the same obstore client, credentials chain and error mapping as
+    whole-object fetches (:class:`torchfits._sources.ObjectStoreSource`).
+    """
+
+    def __init__(self, url: str) -> None:
+        from torchfits._sources.objstore import ObjectStoreSource
+
+        self._source = ObjectStoreSource(url)
+
+    @property
+    def key(self) -> str:
+        return self._source.cache_key
+
+    @property
+    def display(self) -> str:
+        return self._source.display
+
+    def _call(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        from torchfits._sources.objstore import _map_error, obstore_module
+
+        _refuse_when_offline(self.display)
+        obs = obstore_module()
+        try:
+            return getattr(obs, fn)(
+                self._source._store(), self._source.key, *args, **kwargs
+            )
+        except Exception as exc:
+            try:
+                from obstore.exceptions import PreconditionError
+            except ImportError:  # pragma: no cover
+                PreconditionError = ()  # type: ignore[assignment,misc]
+            if isinstance(exc, PreconditionError):
+                raise RangeSourceChanged(
+                    f"{self.display}: object changed (ETag no longer matches)"
+                ) from None
+            raise _map_error(exc, self.display) from None
+
+    def stat(self) -> SourceStat:
+        return _object_stat(self._call("head"))
+
+    def read_range(
+        self, start: int, end: int, *, expect: SourceStat | None = None
+    ) -> tuple[bytes, SourceStat]:
+        if start < 0 or end <= start:
+            raise ValueError(f"invalid byte range [{start}, {end})")
+        if expect is not None:
+            end = min(end, expect.size)
+            if start >= end:
+                raise HttpRangeNotSatisfied(
+                    f"{self.display}: range starts at {start}, past the end"
+                )
+        options: dict[str, Any] = {"range": (start, end)}
+        if expect is not None and expect.etag:
+            options["if_match"] = expect.etag
+        result = self._call("get", options=options)
+        st = _object_stat(result.meta)
+        if expect is not None and not expect.same_version(st):
+            raise RangeSourceChanged(
+                f"{self.display}: object changed (now {st.version!r}, "
+                f"cached {expect.version!r})"
+            )
+        try:
+            data = bytes(result.bytes())
+        except Exception as exc:
+            from torchfits._sources.objstore import _map_error
+
+            raise _map_error(exc, self.display) from None
+        want = min(end, st.size) - start
+        if len(data) != want:
+            raise TransientFetchError(
+                f"{self.display}: short range ({len(data)} bytes, expected "
+                f"{want} at offset {start})"
+            )
+        return data, st
+
+    def open_stream(self, start: int = 0) -> tuple[Any, SourceStat]:
+        """An open-ended GET from *start*, unread (see HttpRangeSource)."""
+        result = self._call("get", options={"range": {"offset": start}})
+        return _ObjectStream(result, self.display), _object_stat(result.meta)
+
+
+def is_range_url(path: Any) -> bool:
+    """True for a URL partial reads can serve: ``http(s)://`` or an object
+    store (``s3://``, ``gs://``, ``az://``, ...)."""
+    if not isinstance(path, str):
+        return False
+    if path[:8].lower().startswith(("http://", "https://")):
+        return True
+    from torchfits._sources.objstore import is_object_store_url
+
+    return is_object_store_url(path)
+
+
+def range_source_for(url: str) -> RangeSource:
+    """The :class:`RangeSource` of *url* (HTTP(S) or object store)."""
+    if url[:8].lower().startswith(("http://", "https://")):
+        return HttpRangeSource(url)
+    return ObjectStoreRangeSource(url)

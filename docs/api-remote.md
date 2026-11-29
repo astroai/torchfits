@@ -309,6 +309,20 @@ transfers resume from the partial file (`If-Range` / `If-Match` on the ETag,
 so a changed source restarts instead of mixing versions). Missing objects,
 `401`/`403` (including expired credentials) and other client errors fail at
 once with `FileNotFoundError` or `PermissionError`.
+The byte-range requests of partial reads (`torchfits.read(url)`,
+`read_subset`, the header readers, table reads and scans) follow the same
+policy: a dropped connection, a truncated or stalled body, `429` and `5xx`
+are retried (an interrupted streamed body continues with ranged requests
+from where it stopped), and what remains raises
+`torchfits._sources.base.TransientFetchError` (an `OSError`),
+`FileNotFoundError` or `PermissionError` naming the redacted URL.
+
+On a filesystem that refuses `flock` (Lustre mounted with `noflock`, NFSv3
+without `lockd`, some FUSE mounts) torchfits logs one warning per directory
+and carries on without cross-process locks: each transfer writes its own
+per-attempt partial file, so concurrent processes may fetch the same object
+twice but never share or corrupt a partial, and the byte-range cache of
+partial reads keeps its atomic index updates.
 
 ## Object stores
 
@@ -332,6 +346,20 @@ export AWS_ALLOW_HTTP=true
 export GOOGLE_APPLICATION_CREDENTIALS=$HOME/key.json
 export AZURE_STORAGE_ACCOUNT_NAME=...  AZURE_STORAGE_ACCOUNT_KEY=...
 ```
+
+Every read API also accepts these URLs and reads them partially -- only
+the headers, HDU, rows, columns or compressed tiles a call needs, by ranged
+GETs pinned to the object's ETag -- exactly as for
+[HTTP(S) URLs](api-core-io.md#remote-files):
+
+```python
+stamp = torchfits.read_subset("s3://survey/deep/tile-042.fits.fz", 1, 0, 0, 256, 256)
+cat = torchfits.table.read("s3://survey/cat.fits", columns=["RA", "DEC"])
+```
+
+VOSpace (`vos:` / `vault:`) files are fetched whole into the cache by the
+read APIs (the `vos` client negotiates a transfer per request, so ranged
+reads would cost more round trips than they save).
 
 Objects of 32 MiB or more are fetched as concurrent 16 MiB Range GETs pinned
 to the object's ETag; smaller ones stream, and one of 1 MiB or less is read

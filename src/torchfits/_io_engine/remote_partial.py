@@ -1,7 +1,7 @@
 """Partial remote reads: fetch only the bytes a read needs (RC-5 / PF-3).
 
-A read of an ``http(s)://`` URL is turned into a read of a *sparse local
-copy* (:mod:`.range_cache`): this module plans which byte ranges the local
+A read of an ``http(s)://`` or object-store (``s3://``, ``gs://``,
+``az://``) URL is turned into a read of a *sparse local copy* (:mod:`.range_cache`): this module plans which byte ranges the local
 reader will touch, makes sure they are cached, and hands back the local path.
 Everything after that -- CFITSIO, the native table reader, scaling, null
 handling, ``where=`` evaluation -- is the ordinary local read, so results are
@@ -21,7 +21,9 @@ What is fetched:
 
 Anything the planner does not understand (gzip-compressed files, servers
 without Range support, filesystems without sparse files) makes the hook
-return ``None`` and the caller takes its full-download path, unchanged.
+return ``None`` and the caller takes its full-download path, unchanged
+(CFITSIO's driver for http(s), the remote cache for object stores and
+VOSpace: see :func:`whole_file`).
 ``TORCHFITS_HTTP_PARTIAL=0`` forces that path for every read.
 """
 
@@ -49,6 +51,7 @@ from torchfits._fits_structure import (
     HduExtent,
     iter_fits_hdus,
 )
+from torchfits._sources.base import redact_uri, scrub_secrets
 from torchfits.http_util import HttpBlockedError, HttpRangeNotSatisfied
 
 from .range_cache import (
@@ -60,7 +63,7 @@ from .range_cache import (
     coalesce,
     default_range_cache,
 )
-from .range_fetch import HttpRangeSource, RangeSourceChanged
+from .range_fetch import RangeSourceChanged, is_range_url, range_source_for
 
 _log = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -88,14 +91,29 @@ def partial_enabled() -> bool:
 
 
 def is_partial_url(path: Any) -> bool:
-    """True for an ``http(s)://`` URL that partial reads may serve."""
-    if not isinstance(path, str):
-        return False
-    lowered = path.lower()
-    if not lowered.startswith(("http://", "https://")):
+    """True for a URL partial reads may serve: ``http(s)://`` or an object
+    store (``s3://``, ``gs://``, ``az://``, ...)."""
+    if not is_range_url(path):
         return False
     # CFITSIO extended syntax (``url[1][1:10,1:10]``) is CFITSIO's to parse.
     return not path.rstrip().endswith("]")
+
+
+def whole_file(url: str) -> str:
+    """Where a read of *url* goes when partial reads cannot serve it.
+
+    ``http(s)://`` URLs stay URLs (CFITSIO's network drivers download them);
+    every other remote URL -- object stores, VOSpace -- is fetched whole
+    into the remote cache (retries, tiers, integrity checks) and read from
+    there.
+    """
+    if url[:8].lower().startswith(("http://", "https://")):
+        return url
+    from torchfits.data.remote import is_remote_url, resolve_local_path
+
+    if is_remote_url(url):
+        return resolve_local_path(url)
+    return url
 
 
 # ---------------------------------------------------------------------------
@@ -206,14 +224,30 @@ _index_lock = threading.Lock()
 _index_memo: dict[tuple[str, str], _Walk] = {}
 
 
-def open_entry(url: str, *, stream: bool = False) -> RangeEntry:
+def _reset_index_lock_in_child() -> None:
+    # A forked worker must not inherit the lock held by a parent thread.
+    global _index_lock
+    _index_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_index_lock_in_child)
+
+
+# Validating probe of a header-only read of the primary HDU: eight FITS
+# blocks (288 cards) instead of the general 64 KiB read-ahead.
+HEADER_PROBE_BYTES = 8 * 2880
+
+
+def open_entry(url: str, *, stream: bool = False, head_bytes: int = 0) -> RangeEntry:
     """The range-cache entry of *url*, opened and version-checked.
 
     ``stream=True`` keeps the opening request's body open for a read that
-    will want the file from its start (see :meth:`RangeEntry.open`).
+    will want the file from its start (see :meth:`RangeEntry.open`);
+    *head_bytes* sizes the validating probe of a new entry.
     """
-    entry = default_range_cache().entry(HttpRangeSource(url))
-    entry.open(stream=stream)
+    entry = default_range_cache().entry(range_source_for(url))
+    entry.open(stream=stream, head_bytes=head_bytes)
     return entry
 
 
@@ -419,7 +453,9 @@ def heap_spans(
             assert col.heap_code is not None
             if col.vla == "P":
                 cell = np.ascontiguousarray(rows[:, col.offset : col.offset + 8])
-                desc = cell.view(">i4").astype(np.int64)
+                # 'P' descriptors are unsigned 32-bit (count, offset): a heap
+                # offset past 2 GiB must not read as negative.
+                desc = cell.view(">u4").astype(np.int64)
             else:
                 cell = np.ascontiguousarray(rows[:, col.offset : col.offset + 16])
                 desc = cell.view(">i8").astype(np.int64)
@@ -624,6 +660,13 @@ class Localized:
         return hdus[index]
 
     @property
+    def shown(self) -> str:
+        """The URL for messages (credentials and signatures redacted)."""
+        from torchfits._sources.base import redact_uri
+
+        return redact_uri(self.url)
+
+    @property
     def path(self) -> str:
         assert self.entry.data_path is not None
         return str(self.entry.data_path)
@@ -641,7 +684,7 @@ class Localized:
                     return hdu
                 except IndexError:
                     pass
-            raise HDUNotFoundError.for_request(self.url, hdu, len(self.hdus))
+            raise HDUNotFoundError.for_request(self.shown, hdu, len(self.hdus))
         if isinstance(hdu, str):
             import torchfits._C as cpp
 
@@ -650,7 +693,7 @@ class Localized:
                 return int(cpp.resolve_hdu_name_cached(self.path, hdu))
             except Exception as exc:  # noqa: BLE001 - re-raised typed
                 raise HDUNotFoundError.for_request(
-                    self.url, hdu, len(self.hdus)
+                    self.shown, hdu, len(self.hdus)
                 ) from exc
         raise PartialUnsupported(f"HDU selector {hdu!r}")
 
@@ -659,7 +702,7 @@ class Localized:
         if stat is None or stat.version != self.version:
             # The entry moved to another version (a change seen by another
             # reader of the same URL): what was planned is for the old one.
-            raise RangeSourceChanged(f"{self.url}: remote file changed")
+            raise RangeSourceChanged(f"{self.shown}: remote file changed")
 
     def ensure(self, ranges: Iterable[Range], *, defer: bool = False) -> None:
         self._check_version()
@@ -667,7 +710,11 @@ class Localized:
 
 
 def _run(
-    url: str, plan: Callable[[Localized], _T], *, stream: bool = False
+    url: str,
+    plan: Callable[[Localized], _T],
+    *,
+    stream: bool = False,
+    head_bytes: int = 0,
 ) -> _T | None:
     """Open *url*'s entry, walk its headers and run *plan*; ``None`` = fall back.
 
@@ -676,7 +723,7 @@ def _run(
     for attempt in (0, 1):
         entry: RangeEntry | None = None
         try:
-            entry = open_entry(url, stream=stream)
+            entry = open_entry(url, stream=stream, head_bytes=head_bytes)
             local = Localized(url, entry)
             local.get(0)  # a plain FITS file at all? (gzip etc. fall back)
             return plan(local)
@@ -685,7 +732,11 @@ def _run(
                 continue
             raise
         except (PartialUnsupported, HttpRangeNotSatisfied) as exc:
-            _log.debug("partial read of %s not possible: %s", url, exc)
+            _log.debug(
+                "partial read of %s not possible: %s",
+                redact_uri(url),
+                scrub_secrets(str(exc)),
+            )
             return None
         except HttpBlockedError:
             raise
@@ -695,9 +746,9 @@ def _run(
     return None  # pragma: no cover
 
 
-def localize_headers(url: str) -> Localized | None:
+def localize_headers(url: str, *, head_bytes: int = 0) -> Localized | None:
     """Cache every header of *url* (metadata reads); ``None`` = fall back."""
-    return _run(url, lambda local: local)
+    return _run(url, lambda local: local, head_bytes=head_bytes)
 
 
 def localize_subset(
@@ -830,15 +881,16 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
     partial reads disabled or impossible -- comes back unchanged.
     """
     if not (partial_enabled() and is_partial_url(path)):
-        return path, hdu
+        return whole_file(path), hdu
     from .paths import guard_fits_path
 
     # Same contract as read(): https needs a libcurl build here, because a
     # file partial reads cannot serve falls back to CFITSIO's driver.
     guard_fits_path(path)
-    local = localize_headers(path)
+    primary = isinstance(hdu, int) and not isinstance(hdu, bool) and hdu == 0
+    local = localize_headers(path, head_bytes=HEADER_PROBE_BYTES if primary else 0)
     if local is None:
-        return path, hdu
+        return whole_file(path), hdu
     if isinstance(hdu, int) and not isinstance(hdu, bool):
         if hdu >= 0:
             local.resolve(hdu)  # walks HDUs 0..hdu only
@@ -867,7 +919,7 @@ def localize_read(
     sparse local copy. Unchanged when partial reads are off or impossible.
     """
     if not (partial_enabled() and is_partial_url(path)):
-        return path, hdu
+        return whole_file(path), hdu
     whole = start_row == 1 and (num_rows is None or num_rows < 0)
 
     def plan(local: Localized) -> tuple[str, Any]:
@@ -898,7 +950,7 @@ def localize_read(
         return local.path, index
 
     found = _run(path, plan, stream=whole and _reads_from_front(hdu))
-    return (path, hdu) if found is None else found
+    return (whole_file(path), hdu) if found is None else found
 
 
 # Rows a lazy remote scan fetches per window: whole batches, about this many

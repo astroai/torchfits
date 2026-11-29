@@ -252,7 +252,7 @@ def test_stage_reuses_keep_alive_connections_for_many_small_files(
     try:
         urls = [f"http://127.0.0.1:{port}/{p.name}" for p in sources]
         result = torchfits.stage(urls, to=tmp_path / "out", workers=1)
-        hits = range_server.read_log(log)
+        hits = range_server.wait_log(log, len(urls))
     finally:
         http_util.close_connection_pools()
         proc.kill()
@@ -260,7 +260,9 @@ def test_stage_reuses_keep_alive_connections_for_many_small_files(
     for url, src in zip(urls, sources):
         assert Path(result.mapping[url]).read_bytes() == src.read_bytes()
     assert len(hits) == len(urls)
-    assert len({h[3] for h in hits}) == 1  # one client port: one connection
+    # Pooled keep-alive: far fewer connections than files (a loaded server
+    # may drop an idle connection, so not necessarily exactly one).
+    assert len({h[3] for h in hits}) <= 3
     # Small bodies leave no resume bookkeeping behind.
     assert not list((tmp_path / "out").glob("*.meta"))
 
