@@ -447,6 +447,31 @@ def read_subset(
         return reader.read_subset(x1, y1, x2, y2)
 
 
+def write_subset(
+    path: str | os.PathLike[str],
+    data: Any,
+    start: Sequence[int],
+    hdu: int | str = 0,
+    *,
+    atomic: bool = False,
+) -> None:
+    """Overwrite a box of an uncompressed image HDU of an existing file in place.
+
+    ``data`` (a tensor or array of physical values, as ``read`` returns them)
+    goes at ``start`` -- one index per axis, tensor axis order, so
+    ``write_subset(path, cut, (y1, x1), hdu)`` puts back
+    ``cut = read_subset(path, hdu, x1, y1, x2, y2)``. Values are stored through
+    the HDU's ``BSCALE``/``BZERO`` (rounded; NaN -> ``BLANK``) and unsigned /
+    signed-byte conventions; ``DATASUM``/``CHECKSUM`` are refreshed when
+    present. The update is in place and not atomic; ``atomic=True`` copies
+    the file and publishes the edited copy instead. Tile-compressed HDUs,
+    tables and gzip-wrapped files raise ``ValueError``.
+    """
+    from ._io_engine.subset_write import write_subset as _write_subset_impl
+
+    _write_subset_impl(path, data, start, hdu, atomic=atomic)
+
+
 def open_subset_reader(path: str, hdu: int | str = 0, device: str = "cpu") -> Any:
     """Open a reusable subset reader for repeated cutout access on an image HDU."""
     from ._io_engine.subset import open_subset_reader as _open_subset_reader_impl

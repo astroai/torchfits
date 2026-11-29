@@ -852,6 +852,62 @@ with torchfits.image.writer(
   `checksum=True` stamps `DATASUM`/`CHECKSUM` at `close()`, which reads the
   data unit once.
 
+To change part of an image that is already on disk, use
+[`write_subset()`](#write_subset).
+
+### `write_subset()`
+
+Overwrite a box of an uncompressed image HDU in an existing file, in place:
+the write-side counterpart of [`read_subset()`](#read_subset).
+
+```python
+torchfits.write_subset(path, data, start, hdu=0, *, atomic=False)
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `path` | `str` or `os.PathLike` | *(required)* | Local FITS file (not gzip-wrapped, not a URL) |
+| `data` | `torch.Tensor` or array | *(required)* | New physical values, as `read()` returns them; fewer axes than the image get leading axes of length 1 |
+| `start` | sequence of `int` | *(required)* | First pixel of the box, one index per axis in tensor order (`(y, x)`, `(z, y, x)`) |
+| `hdu` | `int` or `str` | `0` | HDU index or EXTNAME |
+| `atomic` | `bool` | `False` | Copy the file, update the copy and publish it atomically instead of writing in place |
+
+```python
+# Mask a satellite trail in HDU "SCI" of an existing exposure
+cut = torchfits.read_subset("exp.fits", "SCI", x1=1000, y1=200, x2=1200, y2=260)
+cut[:] = float("nan")
+torchfits.write_subset("exp.fits", cut, (200, 1000), hdu="SCI")
+```
+
+`write_subset(path, cut, (y1, x1), hdu)` puts back
+`cut = read_subset(path, hdu, x1, y1, x2, y2)` (note the tensor order of
+`start`).
+
+- **Values.** The pixels are stored the way the HDU stores them: through
+  `BSCALE`/`BZERO` (rounded to the nearest stored integer, ties to even, as
+  `write(quantize=)` rounds; NaN becomes `BLANK`, and NaN in an integer image
+  without `BLANK` raises `ValueError`), the unsigned (`BZERO = 2**(n-1)`) and
+  signed-byte (`BZERO = -128`) conventions, big-endian. A value that does not
+  fit the stored type raises `ValueError` and nothing is written. Integer
+  values in an integer image with an integral `BZERO` are converted exactly;
+  other values go through `float64`.
+- **Checksums.** When the HDU has `DATASUM`, it is updated from the bytes the
+  box replaced (the rest of the data unit is not read again), and `CHECKSUM`
+  is re-derived from the header. An HDU with only `CHECKSUM` gets both
+  recomputed by CFITSIO (one pass over its data).
+- **Caches.** Every in-process cache of the file (headers, read plans, cached
+  data, native metadata) is dropped, and so are cached and decoded copies of
+  it in the managed cache tiers.
+- **Not atomic.** The bytes are written in place: a reader of the same file
+  during the update (or after a crash mid-update) can see some new and some
+  old pixels, and `DATASUM`/`CHECKSUM` are only valid once the call returns.
+  `atomic=True` copies the whole file to a temp file next to it, updates and
+  publishes that (a new inode; costs a full copy, so it suits small files).
+- **Refused.** Tile-compressed image HDUs (rewrite them with
+  [`replace_hdu(..., compress=...)`](#hdu-mutation) or stream a new file with
+  [`image.writer(compress=...)`](#imagewriter)), tables, random groups,
+  gzip/bzip2-wrapped files and URLs raise `ValueError`.
+
 ---
 
 ## HDU Mutation

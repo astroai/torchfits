@@ -49,6 +49,7 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Inspect a batch before reading | `read_batch_info(file_paths, hdu=0)` | [Core I/O](api-core-io.md#read_batch_info) |
 | Write images, tables, or HDU lists | `write(path, data, overwrite=False)` | [Core I/O](api-core-io.md#write) |
 | Write an image larger than memory | `image.writer(path, shape, dtype)` | [Core I/O](api-core-io.md#imagewriter) |
+| Update a box of an image in place | `write_subset(path, data, start, hdu=0)` | [Core I/O](api-core-io.md#write_subset) |
 | Insert an HDU | `insert_hdu(path, data, index=1)` | [Core I/O](api-core-io.md#hdu-mutation) |
 | Replace an HDU | `replace_hdu(path, hdu, data)` | [Core I/O](api-core-io.md#hdu-mutation) |
 | Delete an HDU | `delete_hdu(path, hdu)` | [Core I/O](api-core-io.md#hdu-mutation) |
@@ -155,7 +156,7 @@ The root `torchfits.__all__` (public surface; see `__all__`):
 
 - **Image / table I/O:** `read`, `write`, `open`, `read_tensor`, `read_subset`,
   `read_hdus`, `read_batch`, `read_batch_info`, `open_subset_reader`,
-  `open_table_reader`, `write_tensor`
+  `open_table_reader`, `write_tensor`, `write_subset`
 - **Skinny metadata:** `read_header`, `read_colnames`, `read_extname`,
   `read_hdu_type`, `read_keys`, `read_nrows`, `read_num_hdus`, `read_shape`,
   `read_table_info`

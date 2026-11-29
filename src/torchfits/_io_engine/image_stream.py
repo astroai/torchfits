@@ -25,10 +25,10 @@ from __future__ import annotations
 import math
 import os
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Optional
 
-__all__ = ["ImageWriter", "writer"]
+__all__ = ["ImageWriter", "box_runs", "writer"]
 
 _BLOCK = 2880
 
@@ -184,6 +184,30 @@ def _stored_be(arr: Any, stored: str, flip: Optional[int]) -> Any:
         mask = np.array(flip, dtype=np.dtype(f"u{size}")).view(signed)
         arr = arr.view(signed) ^ mask
     return np.ascontiguousarray(arr, dtype=np.dtype(stored))
+
+
+def box_runs(
+    full: Sequence[int], shape: Sequence[int], start: Sequence[int]
+) -> Iterator[tuple[tuple[int, ...], int]]:
+    """``(index, element offset)`` of the contiguous runs of a box.
+
+    A box of ``shape`` at ``start`` in a C-ordered array of shape ``full``:
+    axes ``k..`` of the box are contiguous in the array when every axis after
+    ``k`` spans it, so the box is one run per index of the axes before ``k``
+    (``block[index]`` is the run, of ``prod(shape[k:])`` elements).
+    """
+    import numpy as np
+
+    ndim = len(full)
+    k = ndim - 1
+    while k > 0 and shape[k] == full[k]:
+        k -= 1
+    strides = [1] * ndim
+    for axis in range(ndim - 2, -1, -1):
+        strides[axis] = strides[axis + 1] * full[axis + 1]
+    base = sum(start[a] * strides[a] for a in range(ndim))
+    for index in np.ndindex(*shape[:k]):
+        yield index, base + sum(i * st for i, st in zip(index, strides))
 
 
 def _pwrite_all(fd: int, data: Any, offset: int) -> None:
@@ -572,27 +596,12 @@ class ImageWriter:
                 self._next_row += shape[0]
 
     def _write_box(self, arr: Any, start: tuple[int, ...]) -> None:
-        import numpy as np
-
         data = _stored_be(arr, self._stored, self._flip)
-        shape = data.shape
-        full = self._shape
-        ndim = len(full)
-        itemsize = data.dtype.itemsize
-        # Axes k.. of the box are contiguous in the file when every axis
-        # after k spans the image: one pwrite per index of the axes before k.
-        k = ndim - 1
-        while k > 0 and shape[k] == full[k]:
-            k -= 1
-        strides = [1] * ndim
-        for axis in range(ndim - 2, -1, -1):
-            strides[axis] = strides[axis + 1] * full[axis + 1]
-        base = self._data_offset
         assert self._fd is not None
-        for index in np.ndindex(*shape[:k]):
-            element = sum((i + s) * st for i, s, st in zip(index, start, strides))
-            element += sum(start[a] * strides[a] for a in range(k, ndim))
-            _pwrite_all(self._fd, data[index], base + element * itemsize)
+        for index, offset in box_runs(self._shape, data.shape, start):
+            _pwrite_all(
+                self._fd, data[index], self._data_offset + offset * data.itemsize
+            )
 
     def _write_band(self, arr: Any, start: tuple[int, ...]) -> None:
         import numpy as np

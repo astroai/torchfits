@@ -50,6 +50,13 @@ without loading them, and compress images with fpack's controls.
           w.write(make_band(y))  # (512, 8192)
   ```
 
+- **In-place image updates.** `torchfits.write_subset(path, data, start,
+  hdu=...)` overwrites a box of an uncompressed image in an existing file
+  without rewriting it: values go through the HDU's `BSCALE`/`BZERO`/`BLANK`
+  and unsigned conventions, `DATASUM`/`CHECKSUM` are updated from the bytes
+  replaced, and cached copies are dropped. In place (not atomic) by default;
+  `atomic=True` publishes an edited copy instead.
+
 - **Native `where=` without PyTorch.** `table.read`, `table.scan`,
   `table.scan_torch(where=...)` (new) and the table datasets evaluate a
   conjunction of numeric comparisons natively, one row window at a time, and
