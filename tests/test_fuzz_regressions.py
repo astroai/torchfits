@@ -11,7 +11,10 @@ the input here.
 The ``wave6-*`` inputs are the hostile-file crashes and hangs found by the
 wave-6 bug hunt (CFITSIO aborts in RICE/PLIO/HCOMPRESS/GZIP tile decoding,
 table and ASCII-table parsing, a ``read_table_info`` and a dataset hang), all
-fixed before 1.4.0.
+fixed before 1.4.0. The ``fuzz-*`` inputs come from this lane's own runs
+(``fuzz-hostile-s1060-15-comp_rice-num_hdus-sigfpe``: ZNAXIS1 = 0 with
+ZTILE1 = 1 divided by zero in CFITSIO, extern/patches/
+cfitsio-4.7.0-znaxis-zero-tiles.patch).
 """
 
 from __future__ import annotations

@@ -203,6 +203,36 @@ def test_truncated_gzip_tile_raises(tmp_path: Path, algorithm: str) -> None:
     _assert_read_raises(str(path), hdu=1)
 
 
+_EXPECT_NUM_HDUS_ERROR = """
+import sys
+import torchfits
+try:
+    n = torchfits.read_num_hdus(sys.argv[1])
+except (RuntimeError, OSError, ValueError) as exc:
+    print("RAISED", type(exc).__name__, exc)
+else:
+    print("COUNTED", n)
+"""
+
+
+@pytest.mark.parametrize(("znaxis1", "ztile1"), [(0, 1), (-5, 1), (48, -16)])
+def test_compressed_image_without_tiles_raises(
+    tmp_path: Path, znaxis1: int, ztile1: int
+) -> None:
+    """znaxis-zero-tiles: ZNAXIS1 = 0 with ZTILE1 = 1 made the tile count 0 and
+    imcomp_get_compressed_image_par divided LONG_MAX by it (SIGFPE) as soon as
+    the HDU was opened -- even counting HDUs crashed (found by the fuzz lane)."""
+    path = _write_compressed(tmp_path / "ztiles.fits", torch.int16, "RICE_1")
+    buf = bytearray(path.read_bytes())
+    for key, value in (("ZNAXIS1", znaxis1), ("ZTILE1", ztile1)):
+        at = buf.index(f"{key:<8}=".encode())
+        buf[at : at + 80] = _card(key, value).ljust(80)
+    path.write_bytes(bytes(buf))
+    out = _run_child(_EXPECT_NUM_HDUS_ERROR, str(path))
+    assert out.startswith("RAISED"), out
+    _assert_read_raises(str(path), hdu=1)
+
+
 def test_intact_compressed_tiles_still_read(tmp_path: Path) -> None:
     """The decoder checks must not reject valid tiles."""
     for algorithm in ("RICE_1", "HCOMPRESS_1", "GZIP_1", "GZIP_2"):

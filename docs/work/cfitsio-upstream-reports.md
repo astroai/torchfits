@@ -44,6 +44,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 17 | `funpack` corrupts the heap on a compressed `PA` column | none (documented limit) | heap overflow |
 | 18 | PCOUNT does not count a `THEAP` gap (writer and `fpack -table`) | none (reader tolerates it) | invalid output |
 | 19 | `fpack -table` labels complex columns `GZIP_2` without shuffling | none (documented limit) | unreadable output |
+| 20 | `ZNAXISn = 0` with `ZTILEn = 1` divides by zero on open | `cfitsio-4.7.0-znaxis-zero-tiles.patch` | crash (SIGFPE) |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -56,7 +57,7 @@ first release that contains its commits (listed in each patch header):
 ## 1. NAXIS >= 100 overflows `FITSfile.imgnaxis[]` in `ffpinit()`
 
 **Patch:** `extern/patches/cfitsio-4.7.0-image-naxis-cache.patch`
-(also in `develop` 6b69524).
+(the bug is still in `develop` 6b69524).
 
 **Symptom.** `ffpinit()` accepts up to 999 NAXISn values (the FITS limit) and
 caches every one in `FITSfile.imgnaxis[]`, which holds 99. An image HDU with
@@ -114,7 +115,7 @@ patch), or size `imgnaxis[]` for 999 axes.
 ## 2. A truncated gzip stream makes `uncompress2mem_from_mem()` loop forever
 
 **Patch:** `extern/patches/cfitsio-4.7.0-zcompress-truncated-input.patch`
-(also in `develop` 6b69524).
+(the bug is still in `develop` 6b69524).
 
 **Symptom.** `uncompress2mem_from_mem()` treats `Z_BUF_ERROR` as "output
 buffer full" and grows the buffer by `BUFFINCR`, but zlib also returns it when
@@ -300,7 +301,7 @@ CMake/configure option) instead of comments, as the patch does.
 ## 7. An IRAF `.imh` path of 66 characters or more crashes `iraftofits()`
 
 **Patch:** `extern/patches/cfitsio-4.7.0-iraffits-header-limits.patch`
-(also in `develop` 6b69524).
+(the bug is still in `develop` 6b69524).
 
 **Symptom.** `hputcom()` puts a keyword comment after the quoted value. When
 the value reaches column 78 or 79 (`hputs` truncates strings to 67
@@ -637,7 +638,8 @@ while True:
 **Patches:** `cfitsio-4.7.0-pthread-status.patch`,
 `cfitsio-4.7.0-file-close-lock.patch`, `cfitsio-4.7.0-mem-close-lock.patch`,
 `cfitsio-4.7.0-randoms-publish.patch`,
-`cfitsio-4.7.0-thread-safe-lazy-init.patch` (all still in `develop` 6b69524).
+`cfitsio-4.7.0-thread-safe-lazy-init.patch` (the bugs are still in
+`develop` 6b69524).
 
 **Symptoms** (each reported by ThreadSanitizer):
 
@@ -924,3 +926,31 @@ funpack -O cplx.un.fits cplx.fz
 
 **Suggested fix.** Either shuffle complex columns as their component type
 (4- or 8-byte) and keep `GZIP_2`, or label them `GZIP_1`.
+
+## 20. `ZNAXISn = 0` with `ZTILEn = 1` divides by zero when the HDU is opened
+
+**Patch:** `extern/patches/cfitsio-4.7.0-znaxis-zero-tiles.patch` (the bug
+is still in `develop` 6b69524). Found by torchfits' fuzz lane.
+
+**Symptom.** `imcomp_get_compressed_image_par()` (called by `ffbinit` on every
+move to a tile-compressed image HDU) computes the tiles along an axis as
+`rowFactor = (ZNAXISn - 1) / ZTILEn + 1` and then tests
+`expect_nrows > LONG_MAX / rowFactor`. `ZNAXISn = 0` with `ZTILEn = 1` (or a
+negative `ZNAXISn`) gives `rowFactor = 0`: SIGFPE on x86 as soon as the HDU
+is reached, so even `fits_get_num_hdus` or `fitsverify` crash. A negative
+`ZTILEn` is accepted too (only 0 is refused).
+
+**Reproducer.** Take any RICE_1 tile-compressed image (`fpack img.fits`) and
+change two cards of its compressed HDU to `ZNAXIS1 = 0` and `ZTILE1 = 1`
+(same width, 80-column cards), then:
+
+```bash
+fitsverify img.fits.fz
+```
+
+- 4.6.4 (conda-forge `fitsverify`) and 4.7.0: `Floating point exception` (exit 136).
+- patched: `fits_movabs_hdu` fails with `DATA_DECOMPRESSION_ERR` (414),
+  "invalid ZNAXISn or ZTILEn in compressed image".
+
+**Suggested fix.** Refuse `rowFactor < 1` and `ZTILEn < 0` with
+`DATA_DECOMPRESSION_ERR`.
