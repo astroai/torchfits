@@ -634,6 +634,52 @@ def test_corrupt_compressed_tables_raise_typed_errors(tmp_path):
         assert any(o != "ok" for o in outcomes)
 
 
+def _lying_header(tmp_path, nbytes, pcount):
+    """A tiny compressed table whose header claims one ``nbytes``-byte row."""
+    src = str(tmp_path / "small.fits")
+    torchfits.table.write(
+        src, {"b": np.zeros(10, np.uint8)}, compress="GZIP_1", tile_rows=10
+    )
+    raw = bytearray(open(src, "rb").read())
+    hstart, dstart = ztable._walk(src)[1][:2]
+    cards = ztable._cards(raw[hstart:dstart])
+    values = {
+        "ZNAXIS1": str(nbytes),
+        "ZNAXIS2": "1",
+        "ZTILELEN": "1",
+        "ZFORM1": f"'{nbytes}B'",
+        "PCOUNT": str(pcount),
+    }
+    cards = [
+        ztable._card(ztable._key(c), values[ztable._key(c)])
+        if ztable._key(c) in values
+        else c
+        for c in cards
+    ]
+    block = ztable.header_block(cards)
+    assert len(block) == dstart - hstart
+    raw[hstart:dstart] = block
+    bad = str(tmp_path / "lying.fits")
+    with open(bad, "wb") as f:
+        f.write(raw)
+    return bad
+
+
+def test_header_sizes_the_file_cannot_hold_are_refused(tmp_path):
+    # A heap (PCOUNT) larger than the file must not vouch for a 1 GB row.
+    bad = _lying_header(tmp_path, 10**9, 10**9)
+    with pytest.raises(ValueError, match="cannot come from"):
+        torchfits.table.read_torch(bad, 1)
+
+
+def test_block_expanding_past_any_codec_ratio_is_refused(tmp_path):
+    # Plausible for the file size, but a ~30-byte gzip block cannot expand
+    # to 20 MB: refused before the tile buffers are allocated.
+    bad = _lying_header(tmp_path, 20_000_000, 5000)
+    with pytest.raises(ValueError, match="more bytes than its compressed size"):
+        torchfits.table.read_torch(bad, 1)
+
+
 # --- CLI -----------------------------------------------------------------------
 
 
