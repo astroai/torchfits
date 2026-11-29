@@ -53,6 +53,7 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Insert an HDU | `insert_hdu(path, data, index=1)` | [Core I/O](api-core-io.md#hdu-mutation) |
 | Replace an HDU | `replace_hdu(path, hdu, data)` | [Core I/O](api-core-io.md#hdu-mutation) |
 | Delete an HDU | `delete_hdu(path, hdu)` | [Core I/O](api-core-io.md#hdu-mutation) |
+| Edit header keywords in place | `update_header(path, {"KEY": value}, hdu=0)` | [Core I/O](api-core-io.md#update_header) |
 | Write FITS checksums | `write_checksums(path, hdu=0)` | [Core I/O](api-core-io.md#checksums) |
 | Verify FITS checksums | `verify_checksums(path, hdu=0)` | [Core I/O](api-core-io.md#checksums) |
 
@@ -65,6 +66,7 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Dataframe columns as tensors | `table.read_torch(path, hdu=1, columns=None)` | [Tables](api-tables.md#tableread_torch) |
 | Stream tensor-column chunks | `table.scan_torch(path, hdu=1, batch_size=65536, where=None)` | [Tables](api-tables.md#tablescan_torch) |
 | Write a table | `table.write(path, data, overwrite=False)` | [Tables](api-tables.md#tablewrite) |
+| Convert a table to Parquet / CSV / Arrow | `table.write_parquet(dest, path)` / `write_csv` / `write_ipc` | [Tables](api-tables.md#convert-to-parquet-csv-or-arrow) |
 | Stream batches into a new table | `table.writer(path)` / `table.write(path, batches)` | [Tables](api-tables.md#tablewriter) |
 | N-D cells (`TDIM`) | `table.read_torch(path, shape_cells=True)` | [Tables](api-tables.md#n-d-cells-tdim) |
 | Astropy Table | `table.read_astropy(path, hdu=1)` | [Tables](api-tables.md#astropy) |
@@ -160,8 +162,8 @@ The root `torchfits.__all__` (public surface; see `__all__`):
 - **Skinny metadata:** `read_header`, `read_colnames`, `read_extname`,
   `read_hdu_type`, `read_keys`, `read_nrows`, `read_num_hdus`, `read_shape`,
   `read_table_info`
-- **Checksums / HDU mutation:** `verify_checksums`, `write_checksums`,
-  `insert_hdu`, `replace_hdu`, `delete_hdu`
+- **Checksums / header and HDU mutation:** `verify_checksums`,
+  `write_checksums`, `update_header`, `insert_hdu`, `replace_hdu`, `delete_hdu`
 - **Cache:** `get_cache_performance`, `clear_all_caches`, `clear_file_cache`
 - **Remote:** `stage` (see [Remote sources and caching](api-remote.md))
 - **Interop:** `to_astropy`, `to_pandas`, `to_arrow`, `to_polars`
@@ -336,7 +338,7 @@ Row windows, projections and batching share one contract:
 | `TableHDU.num_rows` | Derived from the column data when the table has columns, else from the header's `NAXIS2`; the header-derived form tracks `Header` edits |
 | Long header string values | A value over 68 chars is stored as a `LONGSTRN` `&`+`CONTINUE` chain. `read_header(path, hdu)[key]`, `open(path)[hdu].header[key]` and the matching `Card` in `Header.cards` return the **same** characters for every content — including a chain that looks numeric (`'1234…'`) or complex (`'(1.5,2.5)…'`). A `&` with no CONTINUE after it stays literal content. `HIERARCH` keywords chain the same way. A CONTINUE card that does not directly follow a string value (after a number or a `COMMENT` card, say) is kept as its own `CONTINUE` card. A comment on a CONTINUE card is the keyword's comment. Writes add `LONGSTRN = 'OGIP 1.0'` once to a header that holds such a chain |
 | `HIERARCH` keywords | A keyword longer than 8 characters or containing spaces (`"ESO DET CHIP NAME"`, or spelled `"HIERARCH ESO DET CHIP NAME"`) is written as an ESO `HIERARCH` card, upper-cased, and read back under its bare name (`header["ESO DET CHIP NAME"]`); writing a header read back reproduces the same cards |
-| In-place header edits | `write_checksums()` and `torchfits setkey` write cards into the header's blank padding when they fit, changing no other byte of the file. An edit that needs another 2880-byte header block is made on a copy that replaces the file atomically (the file gets a new inode; hard links keep the old content) instead of shifting the data inside the file |
+| In-place header edits | `write_checksums()`, `update_header()` and `torchfits setkey` write cards into the header's blank padding when they fit, changing no other byte of the file. An edit that needs another 2880-byte header block is made on a copy that replaces the file atomically (the file gets a new inode; hard links keep the old content) instead of shifting the data inside the file |
 | `to_arrow` / `to_polars` `vla_policy` | `"list"` or `"drop"`, checked before the data is walked (so a typo is refused even for a table with no VLA column). `to_pandas` spells its own `"object"` / `"drop"` |
 
 ---

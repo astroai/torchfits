@@ -384,6 +384,21 @@ lists every FITS structure and convention with the tests that cover it.
 
 #### Usability
 
+- **Header edits in one call.** `torchfits.update_header(path, {"OBJECT":
+  "NGC 1234"}, hdu=0)` sets, deletes (`delete=`), renames (`rename=`) and
+  appends `HISTORY`/`COMMENT` lines in place, on the same code path as
+  `torchfits setkey`: the cards go into the header padding when they fit
+  (same inode, no other byte moves), else the file is replaced atomically;
+  `CHECKSUM`/`DATASUM` stay valid; structural keywords are refused before
+  anything is written. Converting a table is one call too:
+  `torchfits.table.write_parquet("cat.parquet", "cat.fits", where=...)`.
+
+  ```python
+  import torchfits
+
+  torchfits.update_header("science.fits", {"OBJECT": ("NGC 1234", "target")})
+  ```
+
 - **Errors that say what to do.** Every user mistake names the file, the
   HDU and the column or keyword, and suggests the fix (`did you mean
   'FLUX'?`, the table's columns, the call that reads that HDU). New typed
@@ -549,6 +564,11 @@ The full list, with what to change, is in
 
 #### CLI
 
+- `torchfits setkey` refuses a keyword CFITSIO would rewrite (`-k BAD=K`
+  used to set `BADK`) and finds a `HIERARCH` keyword in any case
+  (`--delete "eso det dit"`); deleting or renaming `CHECKSUM`/`DATASUM` is a
+  usage error before any edit (it failed midway before), and a
+  whole-file-compressed input (`.gz`) is refused with a message saying so.
 - Atomic outputs; `convert --to fits` keeps the stored table layout and
   cards; exact, saturating 64-bit `arith` (a NaN into an integer image is
   exit 2); `BUNIT` / `DATAMIN` / `DATAMAX` dropped or checked when stale;

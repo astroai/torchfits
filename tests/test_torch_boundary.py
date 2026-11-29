@@ -87,6 +87,7 @@ PHASE_CORE_MODULE = (
     "import torchfits; torchfits.read_shape(__IMG__, 0)",
     "import torchfits; torchfits.read_table_info(__FITS__, 1)",
     "import torchfits; torchfits.verify_checksums(__CHK__, hdu=0)",
+    "import torchfits; torchfits.update_header(__CHK__, {'TESTKEY': 1})",
     "import torchfits; torchfits.read_batch_info([__FITS__])",
     "import torchfits; hdul = torchfits.open(__FITS__); hdul[1].header",
 )

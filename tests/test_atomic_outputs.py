@@ -278,13 +278,13 @@ def test_setkey_out_failure_keeps_existing_destination(tmp_path, monkeypatch):
     _image(src)
     dest = tmp_path / "dest.fits"
     _seed(dest)
-    real_write_plan = cmds_setkey._write_plan
+    real_apply_plan = cmds_setkey.apply_plan
 
-    def failing_write_plan(path, plan):
-        real_write_plan(path, plan)
+    def failing_apply_plan(path, plan):
+        real_apply_plan(path, plan)
         raise _Boom("injected failure")
 
-    monkeypatch.setattr(cmds_setkey, "_write_plan", failing_write_plan)
+    monkeypatch.setattr(cmds_setkey, "apply_plan", failing_apply_plan)
     code = main(["setkey", str(src), "-k", "OBSERVER", "--value", "x", "-o", str(dest)])
     assert code == 3
     _assert_intact(dest)

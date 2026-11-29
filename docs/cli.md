@@ -730,8 +730,16 @@ and leaves the file untouched.
 
 An edited HDU that already carries `CHECKSUM`/`DATASUM` has both recomputed
 after the edit, so `torchfits verify` keeps passing; HDUs without them do not
-gain them. An edit that names `CHECKSUM` or `DATASUM` itself is applied as
-written.
+gain them. Setting `CHECKSUM` or `DATASUM` itself is applied as written;
+deleting or renaming them is a usage error (exit `2`).
+
+A keyword of up to 8 characters uses `A-Z`, `0-9`, `-` and `_`; a longer one,
+or one with spaces, is written as an upper-cased `HIERARCH` card. Other
+characters (`-k BAD=K`) are a usage error rather than being dropped. A
+whole-file-compressed input (`.gz`, `.bz2`, ...) cannot be edited in place
+(exit `3`). The Python form is
+[`torchfits.update_header()`](api-core-io.md#update_header), on the same code
+path.
 
 `--checksum` writes (or updates) `CHECKSUM` and `DATASUM` on every selected
 HDU, whether or not it had them, after any other edit in the same command;

@@ -238,10 +238,11 @@ FEATURES: tuple[Feature, ...] = (
     Feature(
         "In-place header edits",
         "Supported",
-        "`write_checksums()` and `torchfits setkey` reuse header padding; a header that must grow is rewritten to a copy published atomically",
+        "`write_checksums()`, `update_header()` and `torchfits setkey` reuse header padding; a header that must grow is rewritten to a copy published atomically",
         (
             "tests/test_header_conventions.py::test_setkey_reuses_padding_in_place",
             "tests/test_header_conventions.py::test_setkey_republishes_when_the_header_must_grow",
+            "tests/test_update_header.py::test_one_call_sets_a_keyword_in_place",
         ),
     ),
     # -- integrity and containers -------------------------------------------
