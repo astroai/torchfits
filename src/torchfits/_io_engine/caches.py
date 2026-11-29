@@ -39,12 +39,14 @@ auto_mmap_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
 auto_hdu_cache: OrderedDict[Any, Any] = OrderedDict()
 _HEADER_CARDS_CACHE_MAX = 128
 # Resolved plans for repeated plain image reads (PF-4):
-# (path, hdu, mmap, mode) -> (native metadata generation, effective mmap).
+# (path, hdu, mmap, mode) -> (native metadata generation, HDU index or tuple
+# of indices, effective mmap); hdu is the caller's int index, EXTNAME or tuple
+# of them. An index of None marks a generation whose replay failed.
 # A plan is only served while the native shared-metadata generation it was
 # recorded under is still current, so a rewrite (or any invalidation) of the
 # file retires it without a Python-side stat. Plain dict: single get/set/pop
 # operations are atomic, and a lost race only costs one slow-path read.
-small_read_plans: dict[tuple[str, int, Any, str], tuple[int, bool]] = {}
+small_read_plans: dict[tuple[str, Any, Any, str], tuple[int, Any, bool]] = {}
 SMALL_READ_PLANS_MAX = 4096
 
 # Registry of open HDUList file handles, keyed by real path.

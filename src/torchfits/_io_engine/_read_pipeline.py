@@ -187,8 +187,9 @@ def _read_unified(
     """Unified root FITS read dispatcher implementation (see read_unified).
 
     *plan_sink*, when given, receives ``{"mmap": effective_mmap}`` if the read
-    was served by the plain CPU image fast path, so the caller can replay the
-    same native call for repeated reads of the file (see ``io.read``).
+    was served by the plain CPU image fast path (or, for a list of HDU
+    indices, by the native multi-HDU read), so the caller can replay the same
+    native call for repeated reads of the file (see ``io.read``).
     """
     # --- parse options ---
     opts = _parse_read_options(options, kwargs)
@@ -301,6 +302,7 @@ def _read_unified(
             debug_scale=debug_scale,
             read_exc_types=read_exc_types,
             logger=logger,
+            plan_sink=plan_sink,
         )
 
     if (
@@ -556,6 +558,7 @@ def _read_batch_hdus(
     debug_scale: bool,
     read_exc_types: tuple[type[BaseException], ...],
     logger: Any,
+    plan_sink: dict[str, Any] | None = None,
 ) -> Any:
     """Dispatch multiple HDUs from one FITS path."""
     # The native batch reads integer-indexed images only. EXTNAMEs, tables and
@@ -590,6 +593,8 @@ def _read_batch_hdus(
                     len(hdu),
                 )
             else:
+                if plan_sink is not None:
+                    plan_sink["mmap"] = use_mmap
                 if device != "cpu":
                     data = batch_to_device(data, device)
                 return data

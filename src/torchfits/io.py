@@ -182,14 +182,13 @@ def read(
     :func:`torchfits.table.read` or :func:`torchfits.table.read_polars`.
     For explicit image tensors, prefer :func:`read_tensor`.
     """
-    # PF-4 small-call fast path: a plain CPU read of an integer HDU replays the
-    # native call a previous identical read resolved, while the file's native
-    # metadata generation is unchanged. Option parsing, path guards, HDU-type
-    # dispatch and the mmap policy were all settled by that first read.
+    # PF-4 small-call fast path: a plain CPU image read replays the native call
+    # a previous identical read resolved, while the file's native metadata
+    # generation is unchanged. Option parsing, path guards, EXTNAME lookup,
+    # HDU-type dispatch and the mmap policy were all settled by that read.
     plan_key: Any = None
     if (
         type(path) is str
-        and type(hdu) is int
         and device == "cpu"
         and (mode == "auto" or mode == "image")
         and (mmap is True or mmap is False or mmap == "auto")
@@ -204,26 +203,51 @@ def read(
         and num_rows == -1
         and cache_capacity == 10
         and fast_header is True
-        and hdu >= 0
+        and (
+            (type(hdu) is int and hdu >= 0)
+            or (type(hdu) is str and hdu.strip().lower() not in ("", "auto"))
+            or (
+                (type(hdu) is list or type(hdu) is tuple)
+                and type(mmap) is bool
+                and 0 < len(hdu) <= 64
+                and all(
+                    (type(h) is int and h >= 0) or (type(h) is str and h) for h in hdu
+                )
+            )
+        )
     ):
-        plan_key = (path, hdu, mmap, mode)
+        plan_key = (path, hdu if type(hdu) is not list else tuple(hdu), mmap, mode)
         native: Any = cpp
         if type(native) is _LazyNativeModule:
             native = sys.modules.get("torchfits._C") or _import_native_module()
         plan = _small_read_plans.get(plan_key)
-        if plan is not None:
-            try:
-                if native.shared_meta_generation(path) == plan[0]:
-                    data = native.read_full(path, hdu, plan[1])
-                    _count_plain_read()
-                    return data
-            except _READ_EXC_TYPES:
-                pass  # the full dispatcher below raises the typed error
-            _small_read_plans.pop(plan_key, None)
         try:
             generation = native.shared_meta_generation(path)
         except _READ_EXC_TYPES:
-            plan_key = None
+            plan, plan_key = None, None
+        if plan is not None and plan[0] == generation:
+            index = plan[1]
+            if index is None:
+                # This file generation already failed a replay: read it the
+                # long way without trying to plan it again.
+                plan_key = None
+            else:
+                try:
+                    if type(index) is tuple:
+                        data = native.read_hdus_batch(path, list(index), plan[2])
+                        if len(data) != len(index):
+                            raise RuntimeError("short multi-HDU read")
+                        data = list(data)
+                    else:
+                        data = native.read_full(path, index, plan[2])
+                    _count_plain_read()
+                    return data
+                except _READ_EXC_TYPES:
+                    # The full dispatcher below raises the typed error (or
+                    # serves what the replay could not); remember not to
+                    # replay this generation again.
+                    _small_read_plans[plan_key] = (generation, None, False)
+                    plan_key = None
 
     from ._io_engine._read_pipeline import read_unified as _read_unified_impl
     from ._io_engine.image import batch_to_device as _batch_to_device_impl
@@ -260,11 +284,60 @@ def read(
         logger=_log,
         plan_sink=plan_sink,
     )
-    if plan_sink:
-        if len(_small_read_plans) >= _SMALL_READ_PLANS_MAX:
-            _small_read_plans.clear()
-        _small_read_plans[plan_key] = (generation, plan_sink["mmap"])
+    if plan_key is not None:
+        _record_small_read_plan(plan_key, generation, plan_sink, result)
     return result
+
+
+def _record_small_read_plan(
+    plan_key: tuple[str, Any, Any, str],
+    generation: int,
+    plan_sink: dict[str, Any] | None,
+    result: Any,
+) -> None:
+    path, hdu, mmap, _mode = plan_key
+    torch_mod = sys.modules.get("torch")
+    if type(hdu) is tuple:
+        # Several HDUs of one file: replay them as one native multi-HDU read
+        # of the resolved indices (one open instead of one per HDU).
+        if (
+            torch_mod is None
+            or type(result) is not list
+            or len(result) != len(hdu)
+            or any(type(t) is not torch_mod.Tensor for t in result)
+        ):
+            return
+        if all(type(h) is int for h in hdu) and not plan_sink:
+            return  # indices the native multi-HDU read did not serve
+        try:
+            native = sys.modules.get("torchfits._C") or _import_native_module()
+            indices = tuple(
+                h if type(h) is int else int(native.resolve_hdu_name_cached(path, h))
+                for h in hdu
+            )
+        except (*_READ_EXC_TYPES, TypeError):
+            return
+        plan: tuple[int, Any, bool] = (generation, indices, bool(mmap))
+    elif type(hdu) is int:
+        # Served by the dispatcher's plain CPU image path, which reported the
+        # mmap it used; any other route leaves the sink empty.
+        if not plan_sink:
+            return
+        plan = (generation, hdu, plan_sink["mmap"])
+    else:
+        # An EXTNAME goes through the generic image route; only a plain image
+        # tensor result may be replayed, as a read of the resolved index.
+        if torch_mod is None or type(result) is not torch_mod.Tensor:
+            return
+        try:
+            native = sys.modules.get("torchfits._C") or _import_native_module()
+            index = int(native.resolve_hdu_name_cached(path, hdu))
+            plan = (generation, index, bool(_resolve_image_mmap(path, index, mmap, 10)))
+        except (*_READ_EXC_TYPES, TypeError):
+            return
+    if len(_small_read_plans) >= _SMALL_READ_PLANS_MAX:
+        _small_read_plans.clear()
+    _small_read_plans[plan_key] = plan
 
 
 def _count_plain_read() -> None:

@@ -72,7 +72,8 @@ def test_plan_retired_when_generation_changes(tmp_path, monkeypatch):
     path = str(tmp_path / "img.fits")
     _write(path, torch.zeros(4, 4))
     torchfits.read(path)
-    (generation, _mmap) = caches.small_read_plans[(path, 0, "auto", "auto")]
+    generation, index, _mmap = caches.small_read_plans[(path, 0, "auto", "auto")]
+    assert index == 0
 
     calls = []
     real = _read_pipeline.read_unified
@@ -93,9 +94,110 @@ def test_plan_falls_back_to_typed_errors(tmp_path):
     _write(path, torch.zeros(4, 4))
     torchfits.read(path)
     os.unlink(path)
-    with pytest.raises(FileNotFoundError):
-        torchfits.read(path)
-    assert (path, 0, "auto", "auto") not in caches.small_read_plans
+    for _ in range(2):  # the failed replay is remembered, not retried
+        with pytest.raises(FileNotFoundError):
+            torchfits.read(path)
+    plan = caches.small_read_plans.get((path, 0, "auto", "auto"))
+    assert plan is None or plan[1] is None
+
+
+def _mef(path, n=3):
+    from torchfits.hdu import HDUList, TensorHDU
+
+    hdus = [TensorHDU(torch.empty(0))]
+    for i in range(n):
+        hdus.append(TensorHDU(torch.full((5,), float(i + 1)), {"EXTNAME": f"E{i + 1}"}))
+    HDUList(hdus).write(str(path), overwrite=True)
+
+
+def test_extname_read_is_planned_by_index(tmp_path, monkeypatch):
+    path = str(tmp_path / "mef.fits")
+    _mef(path)
+    assert torchfits.read(path, hdu="E2")[0] == 2.0
+    assert caches.small_read_plans[(path, "E2", "auto", "auto")][1] == 2
+    _forbid_dispatch(monkeypatch)
+    assert torch.equal(torchfits.read(path, hdu="E2"), torch.full((5,), 2.0))
+
+
+def test_extname_plan_follows_a_rewrite_that_moves_the_name(tmp_path):
+    from torchfits.hdu import HDUList, TensorHDU
+
+    path = str(tmp_path / "mef.fits")
+    _mef(path)
+    torchfits.read(path, hdu="E3")
+    torchfits.read(path, hdu="E3")
+    HDUList(
+        [
+            TensorHDU(torch.empty(0)),
+            TensorHDU(torch.full((2,), 9.0), {"EXTNAME": "E3"}),
+        ]
+    ).write(path, overwrite=True)
+    assert torch.equal(torchfits.read(path, hdu="E3"), torch.full((2,), 9.0))
+
+
+@pytest.mark.parametrize("hdus", [[1, 2, 3], ["E1", "E3"], (3, "E1")])
+def test_multi_hdu_read_is_planned(tmp_path, monkeypatch, hdus):
+    path = str(tmp_path / "mef.fits")
+    _mef(path)
+    first = torchfits.read(path, hdu=hdus, mode="image", mmap=True)
+    key = (path, tuple(hdus), True, "image")
+    assert caches.small_read_plans[key][1] is not None
+    _forbid_dispatch(monkeypatch)
+    again = torchfits.read(path, hdu=hdus, mode="image", mmap=True)
+    assert isinstance(again, list) and len(again) == len(hdus)
+    for a, b in zip(first, again):
+        assert torch.equal(a, b)
+
+
+def test_multi_hdu_read_with_a_table_is_not_planned(tmp_path):
+    from torchfits.hdu import HDUList, TableHDU, TensorHDU
+
+    path = str(tmp_path / "mixed.fits")
+    HDUList(
+        [
+            TensorHDU(torch.zeros(3)),
+            TableHDU({"A": torch.arange(3)}),
+        ]
+    ).write(path, overwrite=True)
+    for _ in range(2):
+        out = torchfits.read(path, hdu=[0, 1], mmap=True)
+        assert torch.equal(out[0], torch.zeros(3))
+        assert torch.equal(out[1]["A"], torch.arange(3))
+    plan = caches.small_read_plans.get((path, (0, 1), True, "auto"))
+    assert plan is None or plan[1] is None
+
+
+def test_spectrum_dataset_reads_companions_in_one_call(tmp_path, monkeypatch):
+    from torchfits.data import FitsSpectrumDataset
+    from torchfits.hdu import HDUList, TensorHDU
+
+    path = str(tmp_path / "spec.fits")
+    HDUList(
+        [
+            TensorHDU(torch.empty(0)),
+            TensorHDU(torch.arange(6.0), {"EXTNAME": "FLUX"}),
+            TensorHDU(torch.full((6,), 4.0), {"EXTNAME": "IVAR"}),
+            TensorHDU(
+                torch.tensor([1, 1, 0, 1, 1, 1], dtype=torch.uint8), {"EXTNAME": "MASK"}
+            ),
+        ]
+    ).write(path, overwrite=True)
+    ds = FitsSpectrumDataset([path], hdu="FLUX", ivar_hdu="IVAR", mask_hdu="MASK")
+    expected = ds[0]
+    _forbid_dispatch(monkeypatch)
+    item = ds[0]
+    assert set(item) == {"flux", "ivar", "mask"}
+    assert torch.equal(item["flux"], torch.arange(6.0))
+    assert item["mask"].dtype == torch.bool and item["mask"].tolist() == [
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+    ]
+    for key in expected:
+        assert torch.equal(expected[key], item[key])
 
 
 def test_table_hdu_is_never_planned(tmp_path):
@@ -104,7 +206,10 @@ def test_table_hdu_is_never_planned(tmp_path):
     for _ in range(2):
         out = torchfits.read(path, hdu=1)
         assert torch.equal(out["A"], torch.arange(5))
-    assert not any(key[0] == path for key in caches.small_read_plans)
+    assert not any(
+        key[0] == path and plan[1] is not None
+        for key, plan in caches.small_read_plans.items()
+    )
 
 
 def test_non_default_options_take_full_dispatch(tmp_path, monkeypatch):
