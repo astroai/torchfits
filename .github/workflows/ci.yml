@@ -182,7 +182,10 @@ jobs:
           mkdir -p reports
           # --gcov-ignore-errors=all: CFITSIO's generated lexer and parser
           # name .l/.y sources that no longer exist after generation.
+          # --gcov-ignore-parse-errors: counters that forked children also bumped
+          # can still read as negative or huge; line hit/miss is what counts.
           gcovr --root . --gcov-ignore-errors=all \
+            --gcov-ignore-parse-errors=all \
             --filter src/torchfits/cpp_src/ --filter extern/cfitsio/ \
             --txt reports/cpp-coverage.txt --print-summary \
             > reports/cpp-coverage-summary.txt
