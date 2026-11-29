@@ -383,6 +383,18 @@ def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
         return load(_item_read_path(dataset, idx))
 
 
+def _label_tensor(value: Any) -> torch.Tensor:
+    """``torch.tensor(value, dtype=torch.long)``, at half the cost for an int.
+
+    ``torch.scalar_tensor`` builds the same 0-d int64 tensor (exact over the
+    whole int64 range) without ``torch.tensor``'s type inference; any other
+    label type keeps the general constructor and its conversion rules.
+    """
+    if type(value) is int:
+        return torch.scalar_tensor(value, dtype=torch.long)
+    return torch.tensor(value, dtype=torch.long)
+
+
 def _store_forget(path: str) -> None:
     from torchfits._cache_store import forget_verified
 
@@ -883,6 +895,18 @@ def _load_image_payload(
     layout: str | None = None,
     fallback: Callable[[], str] | None = None,
 ) -> torch.Tensor | dict[str, torch.Tensor]:
+    if (
+        ivar_hdus is None
+        and mask_hdus is None
+        and len(hdus) == 1
+        and (layout is None or fallback is None)
+    ):
+        # One flux HDU, no companions (the common image dataset): the same
+        # tensor the general path below builds, without its bookkeeping.
+        flux = _read_image(path, hdus[0], device=device, mmap=mmap)
+        if add_channel_dim and flux.ndim == 2:
+            flux = flux.unsqueeze(0)
+        return flux if transform is None else transform(flux)
     wanted = [*hdus, *(ivar_hdus or ()), *(mask_hdus or ())]
     if layout is not None and fallback is not None:
         tensors = _read_decoded_images(
@@ -1049,8 +1073,58 @@ class FitsTensorDataset(Dataset[Any]):
             payload = _read_item(self, idx, self._load)
         if not self._return_label:
             return payload
-        label = torch.tensor(self._labels[idx], dtype=torch.long)
+        label = _label_tensor(self._labels[idx])
         return payload, label
+
+    def __getitems__(self, indices: Sequence[int]) -> list[Any]:
+        """``[self[i] for i in indices]``, for ``DataLoader``'s batched fetch.
+
+        The common case -- local files, one flux HDU, no companions, no
+        decoded cache layout -- reads each item without the per-item
+        dispatch of ``__getitem__`` (remote resolution, layout, payload
+        assembly); every other case, and a subclass that changes how an item
+        is read, goes through ``__getitem__``. The items are the same.
+        """
+        files = self.files
+        local = self.__dict__.get("_all_local_files")
+        if (
+            local is None
+            or local[0] is not files
+            or local[1] != len(files)
+            or not local[2]
+            or self.__dict__.get("cache_layout") is not None
+            or self.ivar_hdus is not None
+            or self.mask_hdus is not None
+            or len(self.hdus) != 1
+            or type(self).__getitem__ is not FitsTensorDataset.__getitem__
+            or type(self)._load is not FitsTensorDataset._load
+        ):
+            # The first item through __getitem__ records whether every file
+            # is local; later batches can then take the fast path.
+            return [self[i] for i in indices]
+        from torchfits import read
+
+        hdu, device, mmap = self.hdus[0], self.device, self.mmap
+        add_channel_dim, transform = self.add_channel_dim, self.transform
+        labels = self._labels if self._return_label else None
+        out: list[Any] = []
+        for i in indices:
+            path = files[i]
+            if is_remote_url(path):  # an entry edited in place since
+                out.append(self[i])
+                continue
+            flux = read(path, hdu=hdu, mode="image", device=device, mmap=mmap)
+            if not isinstance(flux, torch.Tensor):
+                raise TypeError(
+                    f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(flux)}"
+                )
+            if add_channel_dim and flux.ndim == 2:
+                flux = flux.unsqueeze(0)
+            payload = flux if transform is None else transform(flux)
+            out.append(
+                payload if labels is None else (payload, _label_tensor(labels[i]))
+            )
+        return out
 
     def __repr__(self) -> str:
         return (
@@ -1341,7 +1415,7 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
             if sharded_labels is None:
                 yield payload
             else:
-                yield payload, torch.tensor(sharded_labels[idx], dtype=torch.long)
+                yield payload, _label_tensor(sharded_labels[idx])
 
     def __repr__(self) -> str:
         return (
@@ -1566,9 +1640,7 @@ class FitsSpectrumDataset(Dataset[Any]):
                 bad_bits=self.bad_bits,
             )
         if self.wavelength_column is not None:
-            out["wavelength"] = self._to_1d(
-                cols[self.wavelength_column], shared=True
-            )
+            out["wavelength"] = self._to_1d(cols[self.wavelength_column], shared=True)
         return out
 
     def _read_image_arms(self, path: str) -> list[dict[str, torch.Tensor]]:
@@ -1634,7 +1706,7 @@ class FitsSpectrumDataset(Dataset[Any]):
             payload = self.transform(payload)
         if self.labels is None:
             return payload
-        return payload, torch.tensor(self.labels[idx], dtype=torch.long)
+        return payload, _label_tensor(self.labels[idx])
 
     def __repr__(self) -> str:
         return (
@@ -1754,7 +1826,7 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
             if sharded_labels is None:
                 yield payload
             else:
-                yield payload, torch.tensor(sharded_labels[idx], dtype=torch.long)
+                yield payload, _label_tensor(sharded_labels[idx])
 
     def __repr__(self) -> str:
         return (

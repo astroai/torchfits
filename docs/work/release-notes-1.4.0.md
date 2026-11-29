@@ -122,7 +122,10 @@ without loading them, and compress images with fpack's controls.
   native read: about 12 µs for a 10×10 image, was about 27 µs, where
   `fitsio.read` takes about 22 µs. Dataset items read flux and companion HDUs
   in one call (a FLUX/IVAR/MASK spectrum item is about 5× faster), and a
-  `FitsTableDataset` batch is gathered per column (about 25× faster).
+  `FitsTableDataset` batch is gathered per column (about 25× faster). An
+  image dataset's `DataLoader` batch is fetched without per-item dispatch
+  (`__getitems__`): a warm epoch over 64 × 64 stamps spends about 3 µs per
+  item in the dataset and collation on top of the read, was about 6 µs.
 - **"GPU never idle" benchmark.** `examples/bench_training_loop.py` times a
   training step fed by `make_loader(device=...)` against a perfect in-memory
   loader on four reference workloads (cutouts/ResNet-18, MEF tiles/U-Net,

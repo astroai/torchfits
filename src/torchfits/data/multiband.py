@@ -23,6 +23,7 @@ from torch.utils.data import Dataset
 from .._errors import HDUNotFoundError
 from .datasets import (
     _item_read_path,
+    _label_tensor,
     _local_read_path,
     _read_image,
     _read_images,
@@ -477,7 +478,7 @@ class FitsMultiBandDataset(Dataset[Any]):
         if not self._return_label:
             return payload
         assert self._labels is not None
-        return payload, torch.tensor(self._labels[idx], dtype=torch.long)
+        return payload, _label_tensor(self._labels[idx])
 
     def __repr__(self) -> str:
         return (
