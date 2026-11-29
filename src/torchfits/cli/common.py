@@ -588,8 +588,13 @@ def resolve_batch_io_pairs(
     out_dir: str | None,
     positional_output: str | None = None,
     refuse_same_path: bool = False,
+    out_name: Callable[[str], str] | None = None,
 ) -> list[tuple[str, str]]:
-    """Resolve ``INPUT [OUTPUT]``, ``-o``, or multi-input ``--out-dir`` pairs."""
+    """Resolve ``INPUT [OUTPUT]``, ``-o``, or multi-input ``--out-dir`` pairs.
+
+    ``out_name`` maps an input basename to its ``--out-dir`` file name
+    (``compress`` adds ``.fz``, ``decompress`` drops it, as fpack/funpack do).
+    """
     if out and positional_output and out != positional_output:
         raise UsageError("conflicting output paths: use either -o/--out or positional")
     out_flag = out or positional_output
@@ -599,11 +604,16 @@ def resolve_batch_io_pairs(
 
     if out_dir:
         directory = Path(out_dir)
-        ensure_unique_basenames(paths, directory=directory)
-        pairs = [
-            (path, str(directory / Path(cfitsio_base_path(path)).name))
-            for path in paths
-        ]
+        names = [Path(cfitsio_base_path(path)).name for path in paths]
+        if out_name is not None:
+            names = [out_name(name) for name in names]
+        ensure_unique_basenames(
+            [str(Path(path).with_name(name)) for path, name in zip(paths, names)]
+            if out_name is not None
+            else paths,
+            directory=directory,
+        )
+        pairs = [(path, str(directory / name)) for path, name in zip(paths, names)]
     elif out_flag:
         if len(paths) != 1:
             raise UsageError("-o/--out requires exactly one input path")

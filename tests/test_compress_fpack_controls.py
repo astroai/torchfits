@@ -667,3 +667,43 @@ def test_hdu_edit_compression_control_validation_leaves_file(
         else:
             torchfits.replace_hdu(str(path), 1, _image((8, 8)), **kwargs)
     assert path.read_bytes() == before
+
+
+# --- batch naming (fpack / funpack) ----------------------------------------
+
+
+def test_out_dir_names_follow_fpack_and_funpack(tmp_path):
+    """``compress --out-dir`` adds ``.fz`` and ``decompress --out-dir`` drops
+    it, as ``fpack *.fits`` / ``funpack *.fz`` name their outputs (they used
+    to keep the input name: a compressed ``x.fits``, an expanded ``x.fits.fz``)."""
+    data = _image((8, 8), torch.int16)
+    inputs = []
+    for name in ("a.fits", "b.fit", "c.fits.fz"):
+        path = tmp_path / name
+        torchfits.write(str(path), data)
+        inputs.append(str(path))
+    packed = tmp_path / "packed"
+    assert main(["compress", *inputs, "--out-dir", str(packed)]) == 0
+    assert sorted(p.name for p in packed.iterdir()) == [
+        "a.fits.fz",
+        "b.fit.fz",
+        "c.fits.fz",
+    ]
+    unpacked = tmp_path / "unpacked"
+    names = sorted(str(p) for p in packed.iterdir())
+    assert main(["decompress", *names, "--out-dir", str(unpacked)]) == 0
+    assert sorted(p.name for p in unpacked.iterdir()) == ["a.fits", "b.fit", "c.fits"]
+    for path in unpacked.iterdir():
+        assert torch.equal(torchfits.read(str(path)), data)
+
+
+def test_out_dir_renamed_collision_is_usage_error(tmp_path):
+    data = _image((4, 4), torch.int16)
+    (tmp_path / "x").mkdir()
+    one = tmp_path / "x.fits.fz"
+    two = tmp_path / "x" / "x.fits"
+    torchfits.write(str(one), data, compress="RICE_1")
+    torchfits.write(str(two), data)
+    out = tmp_path / "out"
+    # Both would expand to out/x.fits.
+    assert main(["decompress", str(one), str(two), "--out-dir", str(out)]) == 2

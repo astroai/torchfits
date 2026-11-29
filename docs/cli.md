@@ -607,9 +607,14 @@ torchfits compress --table-only catalog.fits catalog.fits.fz --table-rows 100000
 # Split MEF file into individual compressed HDU files
 torchfits compress mef.fits --split hdu --out-dir /tmp/compressed_hdus
 
-# Batch compress all files in a directory in parallel
+# Batch compress all files in a directory in parallel (writes NAME.fz)
 torchfits compress *.fits --out-dir /tmp/compressed -J 0
 ```
+
+With `--out-dir`, each output is named like `fpack` names it: the input's file
+name with `.fz` appended (`science.fits` -> `science.fits.fz`; a name that
+already ends in `.fz` is kept). Two inputs whose output names would collide are
+a usage error (exit `2`).
 
 The same controls are keyword arguments of [`torchfits.write()`](api-core-io.md#write)
 (`tile_shape=`, `quantize_level=`, `quantize_method=`, `dither_seed=`,
@@ -639,9 +644,12 @@ are not copied into the uncompressed output.
 # Decompress single file
 torchfits decompress science.fits.fz science.fits
 
-# Batch decompress in parallel
+# Batch decompress in parallel (writes NAME without .fz)
 torchfits decompress *.fits.fz --out-dir /tmp/uncompressed -J 0
 ```
+
+With `--out-dir`, a trailing `.fz` is dropped from each output name, as
+`funpack` does (`science.fits.fz` -> `science.fits`; other names are kept).
 
 ---
 

@@ -384,7 +384,10 @@ Runnable examples for each feature:
   exits 3 on a truncated file (now also a truncated `.gz` / `.bz2` file or
   URL, which 1.3 passed); strict-JSON `table` previews; `copy` refuses
   an INPUT with a CFITSIO `[...]` filter (exit 2) instead of silently copying
-  the whole file.
+  the whole file; `compress --out-dir` names its outputs `NAME.fz` and
+  `decompress --out-dir` drops a trailing `.fz`, as fpack / funpack do (1.3
+  kept the input name, so a compressed file could be called `x.fits` and an
+  expanded one `x.fits.fz`).
 
 - Header cards that contradicted the data are no longer written: a
   `BZERO`/`BSCALE` in `header=` no longer shifts an `int8` image by 128,

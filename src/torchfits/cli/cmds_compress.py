@@ -179,14 +179,29 @@ def add_decompress_parser(
     parser.set_defaults(func=run_decompress)
 
 
-def _resolve_file_pairs(args: argparse.Namespace) -> list[tuple[str, str]]:
+def _fz_name(name: str) -> str:
+    """``--out-dir`` name of a compressed output: ``x.fits`` -> ``x.fits.fz``."""
+    return name if name.lower().endswith(".fz") else f"{name}.fz"
+
+
+def _unfz_name(name: str) -> str:
+    """``--out-dir`` name of an expanded output: ``x.fits.fz`` -> ``x.fits``."""
+    return name[:-3] if name.lower().endswith(".fz") and len(name) > 3 else name
+
+
+def _resolve_file_pairs(
+    args: argparse.Namespace, *, compress: bool
+) -> list[tuple[str, str]]:
     # Shared resolver in common.py owns the INPUT [OUTPUT] / -o / --out-dir
     # matrix (including basename collision checks and CFITSIO-section naming).
+    # --out-dir names follow fpack / funpack: compress adds ".fz", decompress
+    # drops it.
     return resolve_batch_io_pairs(
         [str(p) for p in args.paths],
         out=args.out,
         out_dir=args.out_dir,
         refuse_same_path=True,
+        out_name=_fz_name if compress else _unfz_name,
     )
 
 
@@ -635,7 +650,7 @@ def _run_rewrite(
         _rewrite_split_hdu(args, compress=compress, options=options)
         return EXIT_OK
 
-    pairs = _resolve_file_pairs(args)
+    pairs = _resolve_file_pairs(args, compress=isinstance(compress, str))
     if isinstance(compress, str):
         _validate_compression_inputs(
             [pair[0] for pair in pairs], compress, None, options
