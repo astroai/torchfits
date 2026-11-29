@@ -230,6 +230,7 @@ against the live annotations, so it cannot drift.
 | `torchfits.replace_hdu()` | `None` |
 | `torchfits.delete_hdu()` | `None` |
 | `torchfits.write_checksums()` | `None` |
+| `torchfits.update_header()` | `None` |
 | `torchfits.verify_checksums()` | `dict[str, Any]` (`ok`, `status`, `present`, `datastatus`, `hdustatus`) |
 | `torchfits.get_cache_performance()` | `dict[str, Any]` |
 | `torchfits.clear_all_caches()` | `None` |
