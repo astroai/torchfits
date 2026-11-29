@@ -506,7 +506,8 @@ def test_ztable_stream_past_2_31_rows(tmp_path):
 
 def test_remote_cutout_of_a_4_gib_image_fetches_only_its_rows(tmp_path, monkeypatch):
     """A 64 x 64 cutout at the far corner of a 4.46 GB image over HTTP fetches
-    the header and those 64 row segments (about 74 kB), not the file."""
+    the header and the 64 rows it crosses as one coalesced range (about
+    6 MB: the 95 kB skipped per row costs less than a request), not the file."""
     sys.path.insert(0, os.path.dirname(__file__))
     import _range_http_server as range_server
     from torchfits import http_util
@@ -527,8 +528,10 @@ def test_remote_cutout_of_a_4_gib_image_fetches_only_its_rows(tmp_path, monkeypa
         url = f"http://127.0.0.1:{port}/big.fits"
         stamp = torchfits.read_subset(url, 0, nx - 64, ny - 64, nx, ny)
         assert stamp.shape == (64, 64) and stamp[-1, -1].item() == 1234
-        fetched = sum(hit[2] for hit in range_server.read_log(log))
-        assert fetched < 1 << 20, f"fetched {fetched} bytes of a 4.46 GB file"
+        hits = range_server.read_log(log)
+        fetched = sum(hit[2] for hit in hits)
+        assert fetched < 8 << 20, f"fetched {fetched} bytes of a 4.46 GB file"
+        assert len(hits) <= 4, f"{len(hits)} requests for one cutout"
     finally:
         range_fetch.close_connection_pools()
         proc.kill()
