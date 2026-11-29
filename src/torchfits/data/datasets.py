@@ -400,7 +400,9 @@ def _read_image(
 
     tensor = read(path, hdu=hdu, mode="image", device=device, mmap=mmap)
     if not isinstance(tensor, torch.Tensor):
-        raise TypeError(f"expected IMAGE tensor from hdu={hdu!r}, got {type(tensor)}")
+        raise TypeError(
+            f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(tensor)}"
+        )
     return tensor
 
 
@@ -424,7 +426,7 @@ def _read_images(
     for hdu, tensor in zip(hdus, tensors):
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(
-                f"expected IMAGE tensor from hdu={hdu!r}, got {type(tensor)}"
+                f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(tensor)}"
             )
     return list(tensors)
 
@@ -506,13 +508,24 @@ def _decoded_entry(
         return None
 
 
-def _stack_flux(tensors: list[torch.Tensor]) -> torch.Tensor:
+def _stack_flux(
+    tensors: list[torch.Tensor],
+    hdus: Sequence[Any] | None = None,
+    path: str | None = None,
+) -> torch.Tensor:
     if len(tensors) == 1:
         return tensors[0]
     shapes = {tuple(t.shape) for t in tensors}
     if len(shapes) != 1:
+        where = ""
+        if path is not None:
+            per_hdu = ", ".join(
+                f"{hdu!r}: {tuple(t.shape)}" for hdu, t in zip(hdus or (), tensors)
+            )
+            where = f" in {path} ({per_hdu})"
         raise ValueError(
-            f"multi-HDU flux channels require identical shapes; got {sorted(shapes)}"
+            f"multi-HDU flux channels require identical shapes; got "
+            f"{sorted(shapes)}{where}"
         )
     return torch.stack(tensors, dim=0)
 
@@ -828,7 +841,11 @@ def _as_validity_mask(
 
 
 def _check_companion_shape(
-    flux: torch.Tensor, companion: torch.Tensor, kind: str, hdus: list[Any]
+    flux: torch.Tensor,
+    companion: torch.Tensor,
+    kind: str,
+    hdus: list[Any],
+    path: str | None = None,
 ) -> None:
     """Reject a companion that is not pixel-aligned with *flux*.
 
@@ -843,9 +860,10 @@ def _check_companion_shape(
         or companion.shape == flux.shape[-companion.ndim :]
     ):
         return
+    where = "" if path is None else f" of {path}"
     raise ValueError(
-        f"{kind} companion {hdus} has shape {tuple(companion.shape)} but the flux "
-        f"has {tuple(flux.shape)}; a companion must be pixel-aligned with its flux "
+        f"{kind} companion {hdus}{where} has shape {tuple(companion.shape)} but the "
+        f"flux has {tuple(flux.shape)}; a companion must be pixel-aligned with its flux "
         f"image (the same shape, or the same shape without a leading channel axis)"
     )
 
@@ -873,15 +891,23 @@ def _load_image_payload(
     else:
         tensors = _read_images(path, wanted, device=device, mmap=mmap)
     n_flux, n_ivar = len(hdus), len(ivar_hdus or ())
-    flux = _stack_flux(tensors[:n_flux])
+    flux = _stack_flux(tensors[:n_flux], hdus, path)
     if add_channel_dim and flux.ndim == 2:
         flux = flux.unsqueeze(0)
-    ivar = None if ivar_hdus is None else _stack_flux(tensors[n_flux : n_flux + n_ivar])
-    mask = None if mask_hdus is None else _stack_flux(tensors[n_flux + n_ivar :])
+    ivar = (
+        None
+        if ivar_hdus is None
+        else _stack_flux(tensors[n_flux : n_flux + n_ivar], ivar_hdus, path)
+    )
+    mask = (
+        None
+        if mask_hdus is None
+        else _stack_flux(tensors[n_flux + n_ivar :], mask_hdus, path)
+    )
     if ivar is not None:
-        _check_companion_shape(flux, ivar, "ivar", ivar_hdus or [])
+        _check_companion_shape(flux, ivar, "ivar", ivar_hdus or [], path)
     if mask is not None:
-        _check_companion_shape(flux, mask, "mask", mask_hdus or [])
+        _check_companion_shape(flux, mask, "mask", mask_hdus or [], path)
     if add_channel_dim:
         # A single companion HDU has no channel axis, so give it the same one
         # the flux got.  Without this ``payload["mask"][0]`` on a one-band

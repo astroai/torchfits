@@ -28,6 +28,7 @@ Typical stack: `read_tensor` / `table.read` → optional
 | One table HDU | Streaming catalog | `FitsTableIterableDataset` |
 | Fixed cutouts `(path, hdu, x, y, size)` | Map-style | `FitsCutoutDataset` |
 | Survey mosaics (remote/local) | Async staged cutouts | `FitsStagedCutoutIterableDataset` |
+| SCI/IVAR/MASK/DQ per band, one MEF or several files per sample | Map-style | `FitsMultiBandDataset` |
 
 **Recommended entry points.** For images and cubes, start from
 `FitsTensorDataset` (map-style) or `FitsTensorIterableDataset` (streaming):
@@ -272,6 +273,89 @@ ds.band_zeropoints()  # {'G': 25.3, 'R': 25.1, 'Z': 24.8}
 `BandInfo.flux_scale(exptime_normalized=False)` returns that factor divided by
 `EXPTIME` for flux per second. Feed it to
 [`AffineTransform`](api-transforms.md) to apply it inside a pipeline.
+
+---
+
+## `FitsMultiBandDataset`
+
+Map-style samples assembled from several image HDUs per band: science,
+uncertainty, validity mask and DQ bitfield, from one multi-extension file per
+sample or from several files per sample. Bands are registered by HDU name,
+including `EXTVER` (HST/JWST chips share `EXTNAME="SCI"`), every plane is
+checked to be pixel-aligned with the first band's science image, and every
+error names the file, the HDU, the band and the plane.
+
+```python
+from torchfits.data import Band, Ext, FitsMultiBandDataset
+
+# One MEF per sample: HST/JWST-style SCI/ERR/DQ, two chips by EXTVER.
+chips = [
+    Band(f"chip{v}", sci=("SCI", v), sigma=("ERR", v), dq=("DQ", v)) for v in (1, 2)
+]
+ds = FitsMultiBandDataset(
+    "exposures/*_flt.fits",
+    chips,
+    transform=None,  # optional callable on each payload
+    labels=None,  # one int per sample -> (payload, label) items
+    return_label=None,  # None: pair a label exactly when labels= is given
+    keep_dq=False,  # True: also return the raw (C, H, W) bitfields
+    device="cpu",
+    mmap=True,
+    cache_dir=None,
+)
+
+# Several files per sample: name them, then point each plane at its file.
+samples = [
+    {"image-g": "cut1-image-g.fits", "invvar-g": "cut1-invvar-g.fits"},
+    {"image-g": "cut2-image-g.fits", "invvar-g": "cut2-invvar-g.fits"},
+]
+g = Band("g", sci=Ext(0, file="image-g"), ivar=Ext(0, file="invvar-g"))
+legacy = FitsMultiBandDataset(samples, [g])
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `samples` | `str`, or a list of paths or `{key: path}` mappings | *(required)* | One entry per sample: a multi-extension file (path, glob or URL), or a mapping of the sample's files by key |
+| `bands` | `list[Band]` | *(required)* | One `Band` per output channel, in order |
+| `transform` | `callable` or `None` | `None` | Applied to each assembled payload |
+| `labels` | `list[int]` or `None` | `None` | One label per sample |
+| `return_label` | `bool` or `None` | `None` | `None`: items are `(payload, label)` exactly when `labels=` is given |
+| `keep_dq` | `bool` | `False` | Also return the raw DQ bitfields under `"dq"` (zeros for a band without one), e.g. for augmentations that carry them |
+| `device` | `str` | `"cpu"` | Torch device |
+| `mmap` | `bool` or `str` | `True` | Memory-mapped reads |
+| `cache_dir` | `str` or `Path` or `None` | `None` | Override remote prefetch directory |
+
+**`Band(name, sci, *, ivar=None, variance=None, sigma=None, mask=None,
+dq=None, file=None, bad_bits=None)`.** Each plane is an HDU index, an
+`EXTNAME`, an `(EXTNAME, EXTVER)` tuple or an `Ext`. Give the uncertainty as
+**one** of `ivar` (inverse variance), `variance` (Rubin `VARIANCE`) or
+`sigma` (HST/JWST `ERR`, Euclid `RMS`); the payload always carries `ivar`
+(`0` where the variance is not positive and finite). `mask` is a validity
+plane (non-zero = valid); `dq` an integer bitfield decoded with
+`mask_from_dq(dq, bad_bits=bad_bits)` (`None`: any set bit is bad). `file`
+is the key of the file holding this band's planes in a multi-file sample.
+
+**`Ext(hdu=0, ver=None, file=None)`** names one plane: `hdu` is an index or
+an `EXTNAME`, `ver` the `EXTVER` among HDUs sharing that name (`None`: the
+first, as `read()` does), `file` the sample's file key (`None`: the band's
+`file`, or the sample's only file).
+
+**Returns per item** a dict payload: `"flux"` `(C, H, W)` (floating point;
+integer images are promoted, never truncated), `"ivar"` when the bands give an
+uncertainty (all of them must, or none), `"mask"` (boolean, `True` = valid:
+the `mask` plane AND the decoded `dq`) when any band has either, and `"dq"`
+with `keep_dq=True`. Band names are `ds.band_names`. Mistakes in the spec — two
+uncertainty planes on one band, an uncertainty on some bands only, a file key
+a sample lacks — raise at construction; a missing HDU raises
+`HDUNotFoundError` and a misaligned plane `ValueError` when the sample is
+read, naming the file, HDU, band and plane:
+
+```text
+HDU ['SCI', 3] not found in hst.fits (band 'chip3' sci); EXTNAME/EXTVER present: ('DQ', 1), ('DQ', 2), ('ERR', 1), ('ERR', 2), ('SCI', 1), ('SCI', 2)
+bad.fits['SCI', 2] (band 'chip2' sci) has shape (6, 9), but band 'chip1' sci bad.fits['SCI', 1] has (6, 8); every band and companion of a sample must be pixel-aligned
+```
+
+`EXTVER` lookups scan the file's headers once per file and dataset instance.
 
 ---
 

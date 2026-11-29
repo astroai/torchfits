@@ -193,6 +193,14 @@ without loading them, and compress images with fpack's controls.
   batch = augment({"flux": flux, "ivar": ivar, "mask": mask})
   ```
 
+- **Multi-band, multi-HDU samples.** `FitsMultiBandDataset` assembles
+  science, uncertainty (`ivar`, `variance` or `sigma`), validity mask and DQ
+  planes per band from one multi-extension file or several files per sample,
+  registers bands by `EXTNAME` and `EXTVER` (`Band("chip2", sci=("SCI", 2),
+  sigma=("ERR", 2), dq=("DQ", 2))`), checks every plane is pixel-aligned, and
+  names the file, HDU, band and plane in every error. The image datasets'
+  shape errors now name the file too.
+
 - **Remote sources, staging and a managed cache.** Datasets and the new
   `torchfits.stage()` read from `s3://`, `gs://` and `az://` object stores
   (S3-compatible endpoints such as MinIO, Ceph and CANFAR/Arbutus included;

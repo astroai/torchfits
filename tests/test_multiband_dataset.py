@@ -1,0 +1,205 @@
+"""Multi-band / multi-HDU samples (plan ML-7): FitsMultiBandDataset.
+
+SCI/IVAR/MASK/DQ planes assembled per sample from one MEF (bands registered by
+EXTNAME/EXTVER) or from several files per sample, with shape validation and
+errors that name the file, the HDU, the band and the plane.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from torchfits._errors import HDUNotFoundError
+from torchfits.data import (
+    Band,
+    Ext,
+    FitsImageDataset,
+    FitsMultiBandDataset,
+    make_loader,
+)
+from torchfits.hdu import HDUList, TensorHDU
+from torchfits.transforms import RandomDihedral
+
+H, W = 6, 8
+
+
+def _hst_like(path: Path, seed: int, *, chip2_shape: tuple[int, int] = (H, W)) -> Path:
+    """Two chips of SCI/ERR/DQ distinguished only by EXTVER."""
+    g = torch.Generator().manual_seed(seed)
+    hdus = [TensorHDU(torch.empty(0))]
+    for ver, shape in ((1, (H, W)), (2, chip2_shape)):
+        sci = torch.rand(shape, generator=g) * 100 + ver
+        err = torch.rand(shape, generator=g) + 0.5
+        err[0, 0] = 0.0  # no information
+        dq = torch.zeros(shape, dtype=torch.int16)
+        dq[1, 1], dq[2, 2] = 4, 16
+        hdus += [
+            TensorHDU(sci, {"EXTNAME": "SCI", "EXTVER": ver}),
+            TensorHDU(err, {"EXTNAME": "ERR", "EXTVER": ver}),
+            TensorHDU(dq, {"EXTNAME": "DQ", "EXTVER": ver}),
+        ]
+    HDUList(hdus).write(str(path), overwrite=True)
+    return path
+
+
+def _chips() -> list[Band]:
+    return [
+        Band(
+            f"chip{v}", sci=("SCI", v), sigma=("ERR", v), dq=Ext("DQ", v), bad_bits=[2]
+        )
+        for v in (1, 2)
+    ]
+
+
+def test_mef_bands_by_extname_and_extver(tmp_path: Path) -> None:
+    import torchfits
+
+    path = str(_hst_like(tmp_path / "hst.fits", 0))
+    ds = FitsMultiBandDataset([path], _chips(), keep_dq=True)
+    assert ds.band_names == ["chip1", "chip2"]
+    item = ds[0]
+    assert set(item) == {"flux", "ivar", "mask", "dq"}
+    for c, (sci, err, dq) in enumerate(((1, 2, 3), (4, 5, 6))):
+        assert torch.equal(item["flux"][c], torchfits.read(path, hdu=sci).float())
+        e = torchfits.read(path, hdu=err).float()
+        expect = torch.where(e > 0, 1 / (e * e), torch.zeros_like(e))
+        torch.testing.assert_close(item["ivar"][c], expect)
+        assert item["ivar"][c, 0, 0] == 0
+        assert torch.equal(item["dq"][c], torchfits.read(path, hdu=dq))
+    # bad_bits=[2] (value 4) is fatal, bit 4 (value 16) is not.
+    assert not item["mask"][:, 1, 1].any() and item["mask"][:, 2, 2].all()
+    assert item["mask"].sum() == 2 * (H * W - 1)
+
+
+def test_multi_file_samples(tmp_path: Path) -> None:
+    import torchfits
+
+    samples = []
+    for i in range(3):
+        files = {}
+        for band in "gr":
+            img = tmp_path / f"img-{band}-{i}.fits"
+            ivar = tmp_path / f"ivar-{band}-{i}.fits"
+            torchfits.write(
+                str(img), torch.full((H, W), float(i * 10 + ord(band))), overwrite=True
+            )
+            torchfits.write(str(ivar), torch.full((H, W), 2.0), overwrite=True)
+            files[f"image-{band}"] = str(img)
+            files[f"invvar-{band}"] = str(ivar)
+        samples.append(files)
+    bands = [
+        Band(b, sci=0, file=f"image-{b}", ivar=Ext(0, file=f"invvar-{b}")) for b in "gr"
+    ]
+    ds = FitsMultiBandDataset(samples, bands, labels=[0, 1, 2])
+    payload, label = ds[2]
+    assert label == 2 and "mask" not in payload
+    assert payload["flux"][:, 0, 0].tolist() == [20.0 + ord("g"), 20.0 + ord("r")]
+    assert torch.equal(payload["ivar"], torch.full((2, H, W), 2.0))
+    loader = make_loader(ds, batch_size=3, num_workers=0, shuffle=False)
+    flux, labels = next(iter(loader))
+    assert flux["flux"].shape == (3, 2, H, W) and labels.tolist() == [0, 1, 2]
+
+
+def test_shape_mismatch_names_file_hdu_band_and_plane(tmp_path: Path) -> None:
+    path = str(_hst_like(tmp_path / "bad.fits", 1, chip2_shape=(H, W + 1)))
+    ds = FitsMultiBandDataset([path], _chips())
+    with pytest.raises(ValueError) as info:
+        ds[0]
+    msg = str(info.value)
+    assert path in msg and "['SCI', 2]" in msg and "chip2" in msg and "sci" in msg
+    assert "pixel-aligned" in msg
+
+
+def test_missing_extver_and_extname_name_the_file_and_band(tmp_path: Path) -> None:
+    path = str(_hst_like(tmp_path / "hst.fits", 2))
+    ds = FitsMultiBandDataset([path], [Band("chip3", sci=("SCI", 3))])
+    with pytest.raises(HDUNotFoundError) as info:
+        ds[0]
+    msg = str(info.value)
+    assert path in msg and "chip3" in msg and "('SCI', 2)" in msg
+    ds = FitsMultiBandDataset([path], [Band("x", sci="SCI", sigma="NOPE")])
+    with pytest.raises(HDUNotFoundError) as info:
+        ds[0]
+    assert "NOPE" in str(info.value) and "'x' sigma" in str(info.value)
+    assert path in str(info.value)
+
+
+def test_spec_errors_are_raised_at_construction(tmp_path: Path) -> None:
+    path = str(_hst_like(tmp_path / "hst.fits", 3))
+    with pytest.raises(ValueError, match="one of ivar=, variance= or sigma="):
+        FitsMultiBandDataset([path], [Band("a", sci=1, ivar=2, sigma=2)])
+    with pytest.raises(ValueError, match=r"give an uncertainty plane but \['b'\]"):
+        FitsMultiBandDataset([path], [Band("a", sci=1, ivar=2), Band("b", sci=4)])
+    with pytest.raises(ValueError, match="unique"):
+        FitsMultiBandDataset([path], [Band("a", sci=1), Band("a", sci=4)])
+    with pytest.raises(ValueError, match=r"sample 1 has no file for the keys \['r'\]"):
+        FitsMultiBandDataset(
+            [{"g": path, "r": path}, {"g": path}],
+            [Band("g", sci=1, file="g"), Band("r", sci=4, file="r")],
+        )
+    with pytest.raises(ValueError, match="single file"):
+        FitsMultiBandDataset([path], [Band("g", sci=1, file="g")])
+    with pytest.raises(TypeError, match="EXTVER"):
+        Band("g", sci=("SCI", 1.5)).planes()
+    with pytest.raises(ValueError, match="needs an EXTNAME"):
+        Ext(1, ver=2)
+    with pytest.raises(ValueError, match="return_label=True needs labels"):
+        FitsMultiBandDataset([path], _chips(), return_label=True)
+
+
+def test_variance_plane_and_plain_mask(tmp_path: Path) -> None:
+    var = torch.full((H, W), 4.0)
+    var[0, :] = 0.0
+    var[1, 0] = float("nan")
+    mask = torch.ones((H, W), dtype=torch.uint8)
+    mask[5, 5] = 0
+    path = tmp_path / "rubin.fits"
+    HDUList(
+        [
+            TensorHDU(torch.empty(0)),
+            TensorHDU(torch.ones((H, W), dtype=torch.int16), {"EXTNAME": "IMAGE"}),
+            TensorHDU(mask, {"EXTNAME": "MASK"}),
+            TensorHDU(var, {"EXTNAME": "VARIANCE"}),
+        ]
+    ).write(str(path), overwrite=True)
+    item = FitsMultiBandDataset(
+        str(path), [Band("i", sci="IMAGE", variance="VARIANCE", mask="MASK")]
+    )[0]
+    assert item["flux"].dtype == torch.float32  # int16 promoted
+    assert item["ivar"][0, 0].eq(0).all() and item["ivar"][0, 1, 0] == 0
+    assert item["ivar"][0, 2, 2] == 0.25
+    assert item["mask"].sum() == H * W - 1 and not item["mask"][0, 5, 5]
+
+
+def test_dq_travels_with_augmentation(tmp_path: Path) -> None:
+    path = str(_hst_like(tmp_path / "hst.fits", 4))
+    square = [
+        Band("chip1", sci=("SCI", 1), dq=("DQ", 1)),
+    ]
+    ds = FitsMultiBandDataset([path], square, keep_dq=True)
+    item = ds[0]
+    crop = {k: v[..., :H, :H] for k, v in item.items()}
+    out = RandomDihedral(generator=0)(crop)
+    flipped_dq_bad = out["dq"] != 0
+    assert torch.equal(~out["mask"], flipped_dq_bad)
+
+
+def test_existing_dataset_shape_errors_name_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "mef.fits"
+    HDUList(
+        [
+            TensorHDU(torch.zeros(4, 4)),
+            TensorHDU(torch.zeros(4, 5), {"EXTNAME": "B"}),
+        ]
+    ).write(str(path), overwrite=True)
+    with pytest.raises(
+        ValueError, match=r"identical shapes.*mef\.fits \(0: \(4, 4\), 'B': \(4, 5\)\)"
+    ):
+        FitsImageDataset(str(path), hdu=[0, "B"], return_label=False)[0]
+    with pytest.raises(
+        ValueError, match=r"ivar companion \['B'\] of .*mef\.fits has shape"
+    ):
+        FitsImageDataset(str(path), hdu=0, ivar_hdu="B", return_label=False)[0]

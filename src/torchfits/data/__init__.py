@@ -47,6 +47,7 @@ from .datasets import (
     discover_bands,
 )
 from .collate import ShapeBucketBatchSampler, fits_collate_fn
+from .multiband import Band, Ext, FitsMultiBandDataset
 from .prefetch import DevicePrefetcher
 from .remote import resolve_local_path
 
@@ -1366,6 +1367,9 @@ __all__ = [
     "FitsTableIterableDataset",
     "FitsCutoutDataset",
     "FitsStagedCutoutIterableDataset",
+    "FitsMultiBandDataset",
+    "Band",
+    "Ext",
     "fits_collate_fn",
     "make_loader",
     "DevicePrefetcher",
