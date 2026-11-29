@@ -155,8 +155,18 @@ class TestGuard:
 # ---------------------------------------------------------------------------
 
 
+# Accelerators present on this host: the same parity runs there too (the
+# CPU run already exercises their code path under no_host_sync).
+DEVICES = ["cpu"]
+if torch.cuda.is_available():
+    DEVICES.append("cuda")
+if torch.backends.mps.is_available():
+    DEVICES.append("mps")
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("name", list(TRANSFORMS))
-def test_batched_equals_per_sample_without_host_sync(name: str) -> None:
+def test_batched_equals_per_sample_without_host_sync(name: str, device: str) -> None:
     x = _batch()
     x[0, 1, 2:5, 3] = float("nan")
     x[2, 0, 7, 7] = float("inf")
@@ -164,11 +174,17 @@ def test_batched_equals_per_sample_without_host_sync(name: str) -> None:
     mask[1] = False  # one fully masked sample
     t = TRANSFORMS[name]()
     with no_host_sync():
-        batched = t(x, mask=mask)
-    assert batched.shape == x.shape
+        batched = t(x.to(device), mask=mask.to(device))
+    assert batched.shape == x.shape and batched.device.type == device
+    batched = batched.cpu()
     for i in range(x.shape[0]):
         alone = TRANSFORMS[name]()(x[i], mask=mask[i])
-        _assert_same(batched[i], alone)
+        if device == "cpu":
+            _assert_same(batched[i], alone)
+        else:  # another device's math library and reduction order
+            torch.testing.assert_close(
+                batched[i], alone, rtol=1e-4, atol=1e-4, equal_nan=True
+            )
 
 
 @pytest.mark.parametrize("name", sorted(INVERTIBLE))
