@@ -572,7 +572,8 @@ class RangeEntry:
                 staged, self._staged = self._staged, []
             else:
                 spans = list(within)
-                staged, keep = [], []
+                staged = []
+                keep: list[tuple[int, bytes]] = []
                 for piece in self._staged:
                     lo, hi = piece[0], piece[0] + len(piece[1])
                     hit = any(s < hi and lo < e for s, e in spans)
