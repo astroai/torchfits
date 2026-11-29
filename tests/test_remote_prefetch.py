@@ -80,6 +80,9 @@ def test_same_url_into_two_cache_dirs_is_two_transfers(
         return dest
 
     monkeypatch.setattr(remote, "_download_http", fake_download_http)
+    # Every object takes the regular (mocked) transfer, not the in-memory
+    # small-object fetch, which would reach the network.
+    monkeypatch.setattr(_http_source.HttpSource, "fetch_small", lambda self, n: None)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         remote.prefetch_urls([url], cache_dir=cache_a)

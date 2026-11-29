@@ -313,6 +313,41 @@ def test_permanent_errors_are_not_retried(shared, no_sleep):
     assert fetch.call_count == 1 and no_sleep == []
 
 
+def test_failed_prefetch_of_a_missing_object_sends_one_request(shared, no_sleep):
+    # The small-object prefetch fell back to the regular transfer on any
+    # error, so a 404 was requested twice (resolve_local_path asks once).
+    url = "https://example.test/missing.fits"
+    dest = remote.cache_path_for_url(url)
+
+    def gone(u, *, headers=None, timeout=None):
+        raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
+
+    with mock.patch("torchfits._sources.http.http_open", side_effect=gone) as fetch:
+        with pytest.raises(FileNotFoundError, match="HTTP 404"):
+            remote._prefetch_one(remote._cache_key(url), url, dest)
+    assert fetch.call_count == 1 and no_sleep == []
+    assert not dest.exists()
+
+
+def test_transient_small_prefetch_failure_still_takes_the_retrying_path(
+    shared, no_sleep
+):
+    body = _fits_bytes(3000)
+    url = "https://example.test/flaky-small.fits"
+    calls = []
+
+    def flaky(u, *, headers=None, timeout=None):
+        calls.append(u)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(u, 503, "Unavailable", {}, None)
+        return _Resp(body)
+
+    dest = remote.cache_path_for_url(url)
+    with mock.patch("torchfits._sources.http.http_open", side_effect=flaky):
+        remote._prefetch_one(remote._cache_key(url), url, dest)
+    assert dest.read_bytes() == body and len(calls) == 2
+
+
 def test_retries_give_up_with_the_last_error(shared, no_sleep, monkeypatch):
     monkeypatch.setenv("TORCHFITS_FETCH_RETRIES", "2")
 
