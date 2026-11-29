@@ -390,7 +390,12 @@ coalesced, chunked and run on a bounded thread pool over keep-alive
 connections pinned by the SSRF guard (`_io_engine/range_fetch.py`, whose
 `RangeSource` -- `key`, `stat()`, `read_range()` -- is the seam another
 transport plugs into); `If-Range` and the stored size/`ETag`/`Last-Modified`
-keep bytes of two versions apart. gzip-wrapped files and servers without
+keep bytes of two versions apart. To save round trips, a whole-HDU read
+of the primary HDU (or of HDU 1 behind an empty primary) opens with an
+open-ended Range request and reads on from it, and the last header hop of a
+whole-extension read reads ahead by the previous extension's size. An entry
+checked within `TORCHFITS_RANGE_CACHE_TTL` serves a warm read with no
+request at all. gzip-wrapped files and servers without
 Range support fall back to a full download, as does
 `TORCHFITS_HTTP_PARTIAL=0`. Dataset classes still stage whole files. Auth:
 `TORCHFITS_HTTP_AUTHORIZATION` or `TORCHFITS_HTTP_TOKEN`. Credentials in the
