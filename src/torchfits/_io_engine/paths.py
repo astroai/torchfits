@@ -42,8 +42,9 @@ def _strip_leading_cfitsio_bang(path: str) -> str:
 
 def is_cfitsio_network_url(path: str) -> bool:
     """True when *path* names a CFITSIO network driver (``http``, ``httpmem``, ...)."""
-    lowered = _strip_leading_cfitsio_bang(path).lower()
-    return any(lowered.startswith(scheme) for scheme in _CFITSIO_NETWORK_SCHEMES)
+    return (
+        _strip_leading_cfitsio_bang(path).lower().startswith(_CFITSIO_NETWORK_SCHEMES)
+    )
 
 
 # URLs torchfits reads through its own remote machinery: partial reads for

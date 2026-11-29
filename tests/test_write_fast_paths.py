@@ -465,3 +465,31 @@ def test_cli_output_directory_is_left_alone(tmp_path):
     assert rc != 0
     assert out.is_dir() and (out / "keep").read_bytes() == b"keep"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["in.fits", "outdir"]
+
+
+def test_cache_invalidation_skips_realpath_with_no_open_hdulist(tmp_path, monkeypatch):
+    """A write's cache invalidation resolved the path once per spelling just
+    to look up open HDULists (~7 us each, a third of a tiny write's
+    overhead); with none open it does no path resolution, and an open one is
+    still closed before the file is replaced."""
+    from torchfits._io_engine import caches
+
+    path = tmp_path / "img.fits"
+    torchfits.write(str(path), torch.zeros(2, 2), overwrite=True)
+    assert not caches._open_hdulist_registry
+    calls = []
+    real = os.path.realpath
+    monkeypatch.setattr(
+        caches.os.path, "realpath", lambda p, **k: calls.append(p) or real(p, **k)
+    )
+    caches._close_hdulist_for_path(str(path))
+    assert calls == []
+    monkeypatch.undo()
+
+    hdul = torchfits.open(str(path))
+    _ = hdul[0].to_tensor()  # opens the shared native handle
+    assert caches._open_hdulist_registry
+    torchfits.write(str(path), torch.ones(2, 2), overwrite=True)
+    assert hdul._lazy_handle is None  # closed and unregistered by the write
+    hdul.close()
+    assert torch.equal(torchfits.read_tensor(str(path)), torch.ones(2, 2))
