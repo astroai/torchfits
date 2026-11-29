@@ -177,3 +177,22 @@ def test_large_header_does_not_move_written_data(tmp_path):
     stored = np.frombuffer(raw[data_start : data_start + image.numel() * 4], ">f4")
     assert np.array_equal(stored.reshape(256, 256), image.numpy())
     assert torchfits.verify_checksums(str(path))["ok"]
+
+
+def test_temp_name_is_not_precreated(tmp_path, monkeypatch):
+    """The temp file is created once, by CFITSIO: no mkstemp create+unlink
+    (an inode allocation per write, more than a small image's write)."""
+    import tempfile
+
+    def no_mkstemp(*args, **kwargs):
+        raise AssertionError("mkstemp used for the write temp file")
+
+    monkeypatch.setattr(tempfile, "mkstemp", no_mkstemp)
+    path = tmp_path / "small.fits"
+    torchfits.write(str(path), torch.ones(2, 2))
+    torchfits.write(str(path), torch.zeros(2, 2), overwrite=True)
+    temp = _file_ops._sibling_temp_path(str(path))
+    assert os.path.dirname(temp) == str(tmp_path)
+    assert os.path.basename(temp).startswith(".small.fits.")
+    assert temp.endswith(".tmp.fits") and not os.path.lexists(temp)
+    assert sorted(os.listdir(tmp_path)) == ["small.fits"]

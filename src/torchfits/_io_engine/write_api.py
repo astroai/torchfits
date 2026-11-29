@@ -143,7 +143,8 @@ def write(
     # then never creates or deletes anything at ``path`` (the old error path
     # removed whatever was there, including a file another writer created
     # after the existence check), and overwrite=False never clobbers it.
-    with atomic_write_target(path, overwrite) as temp_path:
+    target = os.path.realpath(path)
+    with atomic_write_target(path, overwrite, target=target) as temp_path:
         try:
             _write_new_file(
                 temp_path,
@@ -164,7 +165,7 @@ def write(
             # write (atomic_write_target has already removed the temp file).
             raise RuntimeError(f"Failed to write FITS file '{path}': {e}") from e
     # After the rename, never before: see atomic_write_target.
-    _invalidate_written_target(path)
+    _invalidate_written_target(path, target)
 
 
 def _write_dict_table(
