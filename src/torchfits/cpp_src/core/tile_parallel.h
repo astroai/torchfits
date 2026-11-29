@@ -85,6 +85,9 @@ TORCHFITS_CORE_API int64_t tile_parallel_min_pixels();
 // Requests that took the parallel path so far (reads, writes).
 TORCHFITS_CORE_API uint64_t tile_parallel_reads();
 TORCHFITS_CORE_API uint64_t tile_parallel_writes();
+// The most encoded-but-not-yet-stored tile bytes the last parallel write held
+// at once (tiles are stored in order, so faster encoders' tiles wait).
+TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();
 
 }  // namespace detail
 }  // namespace torchfits

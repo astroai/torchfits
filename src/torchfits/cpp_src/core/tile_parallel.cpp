@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -87,6 +89,7 @@ bool host_is_byteswapped() {
 std::atomic<int64_t> g_min_pixels{int64_t{1} << 16};
 std::atomic<uint64_t> g_parallel_reads{0};
 std::atomic<uint64_t> g_parallel_writes{0};
+std::atomic<int64_t> g_last_write_pending_peak{0};
 
 size_t datatype_bytes(int datatype) {
     switch (datatype) {
@@ -343,7 +346,20 @@ struct EncodedTile {
     double bscale = 1.0;
     double bzero = 0.0;
     std::unique_ptr<unsigned char, FreeDeleter> data;
+    size_t bytes = 0;  // size of `data`
     std::atomic<bool> ready{false};
+
+    // Take `buf`, cut down to the `nbytes` the encoder produced. The encoders
+    // write into a buffer sized for the worst case (about the tile's raw
+    // size), and a tile can wait for its turn to be stored: without the cut
+    // every waiting tile kept a raw-sized buffer.
+    void keep(unsigned char* buf, size_t nbytes) {
+        if (buf != nullptr && nbytes > 0) {
+            if (void* small = realloc(buf, nbytes)) buf = static_cast<unsigned char*>(small);
+        }
+        data.reset(buf);
+        bytes = buf != nullptr ? nbytes : 0;
+    }
 };
 
 void float2nan(float* indata, long tilelen, int* outdata, float nullflagval) {
@@ -586,7 +602,7 @@ void encode_tile(fitsfile* outfptr, long row, int datatype, void* tiledata, long
         out->bscale = bscale[0];
         out->bzero = bzero[0];
         out->nelem = nelem;
-        out->data.reset(cbuf);
+        out->keep(cbuf, static_cast<size_t>(std::max<long>(nelem, 0)) * (out->shorts ? 2 : 1));
         return;
     }
 
@@ -627,7 +643,7 @@ void encode_tile(fitsfile* outfptr, long row, int datatype, void* tiledata, long
     compress2mem_from_mem(static_cast<char*>(tiledata), nbytes, &cptr, &clen, realloc, &gzip_nelem,
                           status);
     out->nelem = static_cast<long>(gzip_nelem);
-    out->data.reset(reinterpret_cast<unsigned char*>(cptr));
+    out->keep(reinterpret_cast<unsigned char*>(cptr), gzip_nelem);
 }
 
 // The write half of imcomp_compress_tile(), on the caller's handle, in tile
@@ -843,8 +859,28 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
     fitsfile encoder_view{fptr->HDUposition, &snapshot};
 
     std::mutex store_mutex;
-    int64_t next_store = 1;  // index into `tiles` (row - 1); guarded by store_mutex
+    std::condition_variable stored_cv;
+    // Index into `tiles` (row - 1) of the next tile to store; written under
+    // store_mutex, read without it as a hint.
+    std::atomic<int64_t> next_store{1};
     std::atomic<bool> failed{false};
+    // Encoded bytes waiting to be stored, and their peak (observability).
+    std::atomic<int64_t> pending{0};
+    std::atomic<int64_t> pending_peak{0};
+    auto drain_locked = [&]() {
+        int64_t next = next_store.load(std::memory_order_relaxed);
+        const int64_t first = next;
+        while (next < grid.ntiles &&
+               tiles[static_cast<size_t>(next)].ready.load(std::memory_order_acquire)) {
+            pending.fetch_sub(static_cast<int64_t>(tiles[static_cast<size_t>(next)].bytes),
+                              std::memory_order_relaxed);
+            store_tile(fptr, static_cast<long>(next + 1), tiles[static_cast<size_t>(next)],
+                       status);
+            if (*status > 0) failed.store(true, std::memory_order_relaxed);
+            next_store.store(++next, std::memory_order_release);
+        }
+        if (next != first) stored_cv.notify_all();
+    };
     auto drain = [&](bool wait) {
         std::unique_lock<std::mutex> lock(store_mutex, std::defer_lock);
         if (wait) {
@@ -852,22 +888,35 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
         } else if (!lock.try_lock()) {
             return;  // another thread is storing; it will reach our tiles
         }
-        while (next_store < grid.ntiles &&
-               tiles[static_cast<size_t>(next_store)].ready.load(std::memory_order_acquire)) {
-            store_tile(fptr, static_cast<long>(next_store + 1),
-                       tiles[static_cast<size_t>(next_store)], status);
-            if (*status > 0) failed.store(true, std::memory_order_relaxed);
-            ++next_store;
-        }
+        drain_locked();
     };
 
     const int64_t remaining = grid.ntiles - 1;
     const int64_t target_chunks = std::min<int64_t>(remaining, static_cast<int64_t>(threads) * 16);
     const int64_t grain = (remaining + target_chunks - 1) / target_chunks;
+    // Tiles are stored strictly in order, so an encoder that runs ahead
+    // leaves its tiles waiting in memory. Bound how far: before encoding tile
+    // i, wait (storing whatever is ready) until i is within `window` tiles of
+    // the next one to store. Chunks are claimed in increasing order and run
+    // to completion, so the thread owning the next tile to store is never the
+    // one waiting: the wait cannot deadlock.
+    const int64_t window = std::max<int64_t>(4 * grain, static_cast<int64_t>(threads) * 4);
+    auto wait_for_window = [&](int64_t i) {
+        if (i - next_store.load(std::memory_order_acquire) < window) return;
+        std::unique_lock<std::mutex> lock(store_mutex);
+        while (!failed.load(std::memory_order_relaxed)) {
+            drain_locked();
+            if (i - next_store.load(std::memory_order_relaxed) < window) return;
+            // A tile marked ready while another thread held the lock may wait
+            // for the next drain: poll instead of relying on a notify only.
+            stored_cv.wait_for(lock, std::chrono::milliseconds(1));
+        }
+    };
     core::parallel_for(1, grid.ntiles, grain, [&](int64_t b, int64_t e) {
         auto scratch = new_scratch();
         for (int64_t i = b; i < e; ++i) {
             EncodedTile& tile = tiles[static_cast<size_t>(i)];
+            wait_for_window(i);
             if (failed.load(std::memory_order_relaxed)) {
                 tile.status = DATA_COMPRESSION_ERR;  // never stored: an earlier tile failed
             } else if (!scratch) {
@@ -876,12 +925,21 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
             } else {
                 prepare_and_encode(&encoder_view, grid, i + 1, datatype, pixlen, scratch.get(),
                                    array, nullcheck, nullval, &tile);
+                const int64_t now =
+                    pending.fetch_add(static_cast<int64_t>(tile.bytes), std::memory_order_relaxed) +
+                    static_cast<int64_t>(tile.bytes);
+                int64_t peak = pending_peak.load(std::memory_order_relaxed);
+                while (now > peak &&
+                       !pending_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+                }
             }
             tile.ready.store(true, std::memory_order_release);
+            drain(false);
         }
-        drain(false);
     });
     drain(true);
+    g_last_write_pending_peak.store(pending_peak.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
     if (*status > 0) return true;
 
     // fits_write_compressed_img()'s epilogue: a float image written with a
@@ -1019,6 +1077,10 @@ int64_t tile_parallel_min_pixels() { return g_min_pixels.load(std::memory_order_
 uint64_t tile_parallel_reads() { return g_parallel_reads.load(std::memory_order_relaxed); }
 
 uint64_t tile_parallel_writes() { return g_parallel_writes.load(std::memory_order_relaxed); }
+
+int64_t tile_parallel_last_write_pending_peak() {
+    return g_last_write_pending_peak.load(std::memory_order_relaxed);
+}
 
 }  // namespace detail
 }  // namespace torchfits

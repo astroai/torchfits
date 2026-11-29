@@ -438,3 +438,21 @@ def test_in_place_rewrite_keeps_band_handles_on_the_opened_version(
         serial = reader.read_subset(0, 0, 260, 1200)
     for got in parallel:
         assert _same(got, serial)
+
+
+@needs_pool
+def test_parallel_write_holds_few_encoded_tiles(tmp_path, tile_parallel):
+    # Tiles are stored in tile order, so tiles encoded ahead wait in memory.
+    # Each used to keep its worst-case (about raw-sized) encode buffer, and
+    # nothing bounded how many waited; now each is cut to its encoded size
+    # and encoders stay within a window of the next tile to store.
+    rng = np.random.default_rng(3)
+    img = torch.from_numpy(rng.integers(1000, 1004, (2048, 2048), dtype=np.int32))
+    path = tmp_path / "rows.fits"
+    before = _stats()[1]
+    torchfits.write(str(path), img, compress="RICE_1")  # 2048 one-row tiles
+    assert _stats()[1] == before + 1
+    peak = _core.tile_parallel_last_write_pending_peak()
+    raw = img.numel() * img.element_size()
+    assert 0 < peak <= raw // 32, (peak, raw)
+    assert torch.equal(torchfits.read(str(path), hdu=1, use_cache=False), img)
