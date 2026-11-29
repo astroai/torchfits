@@ -957,3 +957,38 @@ def test_early_hdu_reads_do_not_walk_the_whole_file(server, www):
     assert torchfits.read_num_hdus(url) == 13
     _same(torchfits.read(url, hdu="E11"), torchfits.read(str(path), hdu="E11"))
     assert len(_hits(log, "/many.fits", since)) > early
+
+
+def test_cold_primary_read_is_one_request(server, www):
+    import torchfits.table as T
+
+    base, log = server
+    array = (np.arange(1200 * 1500) % 9973).astype(np.float32).reshape(1200, 1500)
+    path = www / "primary_big.fits"
+    path.write_bytes(image_hdu(array, primary=True))
+    url = f"{base}/primary_big.fits"
+    since = _mark(log)
+    _same(torchfits.read(url), torchfits.read(str(path)))
+    hits = _hits(log, "/primary_big.fits", since)
+    # The opening request streams the whole HDU: one round trip.
+    assert len(hits) == 1
+    assert hits[0][4] == "bytes=0-"
+    # A table behind an empty primary, read whole, streams too.
+    n = 50_000
+    cols: list[tuple[str, str, object]] = [
+        ("A", "1D", np.arange(n, dtype=">f8")),
+        ("B", "1J", np.arange(n, dtype=">i4")),
+    ]
+    tpath = www / "stream_table.fits"
+    tpath.write_bytes(
+        image_hdu(np.zeros((0,), np.int16), primary=True) + bintable_hdu(n, cols)
+    )
+    since = _mark(log)
+    _same_table(T.read(f"{base}/stream_table.fits", hdu=1), T.read(str(tpath), hdu=1))
+    assert len(_hits(log, "/stream_table.fits", since)) == 1
+    # A cutout does not stream: it never reads past what it needs.
+    since = _mark(log)
+    _same(
+        torchfits.read_subset(url, 0, 0, 0, 5, 5),
+        torchfits.read_subset(str(path), 0, 0, 0, 5, 5),
+    )

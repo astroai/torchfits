@@ -172,6 +172,19 @@ def _covered(have: Sequence[Range], start: int, end: int) -> bool:
     return not subtract([(start, end)], have)
 
 
+def _read_exactly(body: Any, n: int) -> bytes:
+    """Read *n* bytes from a response (fewer only at the end of the body)."""
+    parts: list[bytes] = []
+    got = 0
+    while got < n:
+        piece = body.read(n - got)
+        if not piece:
+            break
+        parts.append(piece)
+        got += len(piece)
+    return b"".join(parts)
+
+
 def total_bytes(ranges: Iterable[Range]) -> int:
     return sum(e - s for s, e in ranges)
 
@@ -262,6 +275,8 @@ class RangeEntry:
         self.data_path: Path | None = None
         self.ranges: list[Range] = []
         self._validated_at = 0.0
+        # An open-ended response positioned at an offset (see open()).
+        self._stream: tuple[Any, int] | None = None
         # When open() last found the entry current (monotonic seconds).
         self._checked_at = float("-inf")
         #: Bumped whenever new bytes land in the data file (readers holding
@@ -381,12 +396,18 @@ class RangeEntry:
         assert self.stat is not None
         return self.stat.size
 
-    def open(self) -> None:
+    def open(self, *, stream: bool = False) -> None:
         """Load (or create) the entry and make sure its version is current.
 
         Validation costs one small ranged GET; when the leading bytes of the
         object are not cached yet that GET fetches :data:`OPEN_HEAD_BYTES`
         of them (the primary header, usually more), so it is not wasted.
+
+        With ``stream=True`` (a read that will want the object from its
+        start, e.g. the primary HDU) that GET is open-ended: after the head
+        the body stays open, and the next :meth:`ensure` that needs the
+        bytes right after it reads them from the same response instead of
+        paying another round trip. :meth:`close_stream` drops it.
         """
         with self._lock:
             ttl = range_cache_ttl()
@@ -418,8 +439,18 @@ class RangeEntry:
                         return
             # Validate (or learn) the version: one small ranged GET.
             head: bytes | None = None
+            body: Any = None
             if raw is None or not self.ranges or self.ranges[0][0] != 0:
-                head, current = self.source.read_range(0, OPEN_HEAD_BYTES)
+                opener = getattr(self.source, "open_stream", None)
+                if stream and opener is not None:
+                    body, current = opener(0)
+                    try:
+                        head = _read_exactly(body, min(OPEN_HEAD_BYTES, current.size))
+                    except BaseException:
+                        body.close()
+                        raise
+                else:
+                    head, current = self.source.read_range(0, OPEN_HEAD_BYTES)
                 _count(requests=1, bytes_fetched=len(head))
             else:
                 current = self.source.stat()
@@ -445,10 +476,26 @@ class RangeEntry:
                 fd = self._open_fd()
                 os.pwrite(fd, head, 0)
                 self._record([(0, len(head))])
+            if body is not None:
+                self.close_stream()
+                if head is not None and len(head) < self.size:
+                    self._stream = (body, len(head))
+                else:
+                    body.close()
+
+    def close_stream(self) -> None:
+        """Close the open-ended response :meth:`open` kept, if any."""
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream[0].close()
+            except Exception:  # noqa: BLE001 - closing a socket we abandon
+                pass
 
     def invalidate(self) -> None:
         """Forget every cached byte of this object (it changed remotely)."""
         with self._lock, _flock(self.lock_path):
+            self.close_stream()
             if self.data_path is not None:
                 self.data_path.unlink(missing_ok=True)
             self.index_path.unlink(missing_ok=True)
@@ -503,7 +550,21 @@ class RangeEntry:
             while len(missing) > MAX_REQUESTS:
                 g = max(g * 2, 4096)
                 missing = coalesce(missing, gap=g)
-            jobs: list[Range] = []
+            # The open-ended response of open(), if the first span it can
+            # serve starts at (or just past) its position: read it there.
+            stream_job: Range | None = None
+            if self._stream is not None:
+                at = self._stream[1]
+                for i, (start, end) in enumerate(missing):
+                    if end > at and start - at <= g:
+                        stream_job = (at, end)
+                        del missing[i]
+                        break
+                    if start > at:
+                        break
+                if stream_job is None:
+                    self.close_stream()
+            jobs: list[Range] = [] if stream_job is None else [stream_job]
             for start, end in missing:
                 pos = start
                 while pos < end:
@@ -513,13 +574,27 @@ class RangeEntry:
             fd = self._open_fd()
             stat = self.stat
             source = self.source
+            stream = self._stream
 
-            def fetch(job: Range) -> Range:
-                data, _st = source.read_range(job[0], job[1], expect=stat)
+            def write(data: bytes | memoryview, at: int) -> None:
                 view = memoryview(data)
                 written = 0
                 while written < len(view):
-                    written += os.pwrite(fd, view[written:], job[0] + written)
+                    written += os.pwrite(fd, view[written:], at + written)
+
+            def fetch(job: Range) -> Range:
+                if job is stream_job and stream is not None:
+                    pos = job[0]
+                    while pos < job[1]:
+                        piece = _read_exactly(stream[0], min(1 << 20, job[1] - pos))
+                        if not piece:
+                            raise OSError(f"{source.key}: body ended at offset {pos}")
+                        write(piece, pos)
+                        pos += len(piece)
+                    _count(bytes_fetched=job[1] - job[0])
+                    return job
+                data, _st = source.read_range(job[0], job[1], expect=stat)
+                write(data, job[0])
                 _count(requests=1, bytes_fetched=len(data))
                 return job
 
@@ -538,6 +613,11 @@ class RangeEntry:
                     except BaseException as exc:  # noqa: BLE001 - re-raised below
                         if error is None or isinstance(exc, RangeSourceChanged):
                             error = exc
+            if stream_job is not None:
+                if stream_job in done and stream_job[1] < self.size:
+                    self._stream = (stream[0], stream_job[1]) if stream else None
+                else:
+                    self.close_stream()
             if isinstance(error, RangeSourceChanged):
                 self.invalidate()
                 raise error

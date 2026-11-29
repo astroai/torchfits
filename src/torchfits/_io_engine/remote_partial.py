@@ -190,11 +190,23 @@ _index_lock = threading.Lock()
 _index_memo: dict[tuple[str, str], _Walk] = {}
 
 
-def open_entry(url: str) -> RangeEntry:
-    """The range-cache entry of *url*, opened and version-checked."""
+def open_entry(url: str, *, stream: bool = False) -> RangeEntry:
+    """The range-cache entry of *url*, opened and version-checked.
+
+    ``stream=True`` keeps the opening request's body open for a read that
+    will want the file from its start (see :meth:`RangeEntry.open`).
+    """
     entry = default_range_cache().entry(HttpRangeSource(url))
-    entry.open()
+    entry.open(stream=stream)
     return entry
+
+
+def _reads_from_front(hdu: Any) -> bool:
+    """True when a whole-HDU read of *hdu* likely starts right after HDU 0's
+    header: the primary HDU, or HDU 1 (a table behind an empty primary)."""
+    if hdu is None or (isinstance(hdu, str) and hdu.strip().lower() == "auto"):
+        return True
+    return isinstance(hdu, int) and not isinstance(hdu, bool) and hdu in (0, 1)
 
 
 @dataclass
@@ -607,14 +619,17 @@ class Localized:
         self.entry.ensure(ranges)
 
 
-def _run(url: str, plan: Callable[[Localized], _T]) -> _T | None:
+def _run(
+    url: str, plan: Callable[[Localized], _T], *, stream: bool = False
+) -> _T | None:
     """Open *url*'s entry, walk its headers and run *plan*; ``None`` = fall back.
 
     A remote change detected mid-read drops the entry and starts over once.
     """
     for attempt in (0, 1):
+        entry: RangeEntry | None = None
         try:
-            entry = open_entry(url)
+            entry = open_entry(url, stream=stream)
             local = Localized(url, entry)
             local.get(0)  # a plain FITS file at all? (gzip etc. fall back)
             return plan(local)
@@ -627,6 +642,9 @@ def _run(url: str, plan: Callable[[Localized], _T]) -> _T | None:
             return None
         except HttpBlockedError:
             raise
+        finally:
+            if entry is not None:
+                entry.close_stream()
     return None  # pragma: no cover
 
 
@@ -718,7 +736,7 @@ def localize_table(
         )
         return local, index
 
-    return _run(url, plan)
+    return _run(url, plan, stream=row_ranges is None and _reads_from_front(hdu))
 
 
 def row_ranges_for(
@@ -823,7 +841,8 @@ def localize_read(
             local.ensure([(h.data_start, h.data_end)])
         return local.path, index
 
-    found = _run(path, plan)
+    whole = start_row == 1 and (num_rows is None or num_rows < 0)
+    found = _run(path, plan, stream=whole and _reads_from_front(hdu))
     return (path, hdu) if found is None else found
 
 

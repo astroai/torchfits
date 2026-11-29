@@ -450,6 +450,53 @@ class HttpRangeSource:
             )
         raise OSError(f"{self._url}: connection failed")  # pragma: no cover
 
+    def open_stream(self, start: int = 0) -> tuple[Any, SourceStat]:
+        """An open-ended ranged GET (``bytes=start-``), unread; and the stat.
+
+        The caller reads as much of the body as it wants (``.read(n)``) and
+        closes it. Used for a read that will consume the object from the
+        start, so that its first round trip also carries the data.
+        """
+        url = self._final_url or self._request_url
+        headers = {"Range": f"bytes={start}-"}
+        try:
+            request = http_request(url, headers=headers)
+            if not self._send_auth:
+                for name in auth_headers():
+                    request.remove_header(name.capitalize())
+            response = build_http_opener().open(request, timeout=http_timeout())
+        except (HttpBlockedError, HttpRangeNotSatisfied):
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416:
+                raise HttpRangeNotSatisfied(
+                    f"{self._url}: Range not satisfied (HTTP 416, start={start})"
+                ) from exc
+            raise OSError(f"{self._url}: HTTP {exc.code}") from exc
+        except OSError:
+            raise
+        except Exception as exc:
+            raise OSError(f"{self._url}: {exc}") from exc
+        status = getattr(response, "status", None) or response.getcode()
+        parsed = _parse_http_content_range(response.headers.get("Content-Range"))
+        st = _stat_from_headers(response.headers, None if parsed is None else parsed[2])
+        if status != 206 or parsed is None or parsed[0] != start or st is None:
+            response.close()
+            if status >= 400:
+                raise OSError(f"{self._url}: HTTP {status}")
+            raise HttpRangeNotSatisfied(
+                f"{self._url}: Range not satisfied (HTTP {status}, start={start})"
+            )
+        final = response.geturl() if hasattr(response, "geturl") else url
+        with self._lock:
+            if self._final_url is None:
+                self._final_url = final or self._request_url
+                if self._final_url != self._request_url:
+                    self._send_auth = ValidatingRedirectHandler()._keep_credentials(
+                        self._request_url, self._final_url
+                    )
+        return response, st
+
     def read_range(
         self, start: int, end: int, *, expect: SourceStat | None = None
     ) -> tuple[bytes, SourceStat]:
