@@ -421,7 +421,7 @@ page-aligned native-endian array with a CRC-32 per row band and a JSON index
 at the end; readers `mmap` it copy-on-write (`torch.frombuffer`, zero copy)
 or `pread` it into pinned memory, so the hot path is page cache → (pinned)
 host tensor → device with no decode, scaling or byte swap. This file layout
-is what a 1.5 GPU-direct (`cuFile`) reader will consume: arrays are
+is what a 2.0 GPU-direct (`cuFile`) reader will consume: arrays are
 contiguous at 4 KiB (2 MiB for large ones) offsets with their shapes and
 checksums in the index. A dataset resolves an item's entry once per process
 and re-checks it on later reads with two `stat` calls (the entry and the file

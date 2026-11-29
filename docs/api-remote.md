@@ -179,7 +179,7 @@ cache warm, `make_loader(batch_size=32)`): 48 RICE-compressed 1024 × 1024
 list of tensors); 512 RICE `int16` 128 × 128 cutouts scaled to `float32`
 took 91 ms, 34 ms and 25 ms.
 
-**The `blocks` format** (version 1), for tools that read it directly (1.5's
+**The `blocks` format** (version 1), for tools that read it directly (2.0's
 GPU-direct path reads this layout):
 
 | Bytes | Field |

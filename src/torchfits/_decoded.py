@@ -12,7 +12,7 @@ read does no tile decompression, scaling or byte swapping. Two layouts:
     mmaps. A gzip-wrapped source becomes its plain FITS body.
 
 ``blocks``
-    A torchfits-specific file of native-endian arrays (the layout 1.5's
+    A torchfits-specific file of native-endian arrays (the layout 2.0's
     GPU-direct path reads)::
 
         0   b"TFBLOCKS"            magic

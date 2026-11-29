@@ -16,7 +16,7 @@ patch dropped once upstream carries it). No dependency floor is raised
 unless a fix or a CFITSIO update needs it. The changelog section of every
 1.4.x release lists its fixes and names the bundled CFITSIO version and
 local patch count (`extern/VERSIONS.txt`, `extern/patches/`). New features
-wait for 1.5.
+wait for 2.0 (direct-to-GPU reads); there is no 1.5.
 
 ## 0. Supported PyTorch range
 

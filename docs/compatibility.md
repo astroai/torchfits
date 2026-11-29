@@ -425,11 +425,10 @@ variables are listed with their effect under
 
 ### Platforms
 
-**Decision: Windows is not supported in 1.4.0** (no wheels, no CI lane, and
-the native code has not been audited for Windows' LLP64 integer model). It
-is out of scope for this release
-and will be revisited for 1.5 or later; astropy and fitsio remain the options
-on Windows.
+**Windows is not supported in 1.4.0rc1** (no wheels, no CI lane, and
+the native code has not been audited for Windows' LLP64 integer model). Windows
+support is planned before the final 1.4.0; until then astropy and fitsio
+remain the options on Windows.
 
 ---
 

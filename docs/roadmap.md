@@ -56,9 +56,9 @@ benchmark case, and complete on the FITS 4.0 format. The
 ## Next
 
 Later **1.4.x** releases carry only bug fixes (each with a regression test)
-and newer bundled CFITSIO. New features wait for **1.5**, which starts the
-work toward reading straight into GPU memory and toward the other formats
-astronomy uses alongside FITS.
+and newer bundled CFITSIO. There is no 1.5: everything incremental lands in
+1.4.0, and the next series, **2.0**, is only about reading FITS data straight
+from storage into GPU memory.
 
 Every step is measured in
 [torchfits-harness](https://github.com/astroai/torchfits-harness) against
@@ -68,4 +68,4 @@ Out of scope: world coordinates, units, catalog cross-matching and source
 finding stay in other packages, and so do spectroscopy and continuum
 transforms.
 
-A later major version may read tiles with its own codecs and move bytes from storage into GPU memory without a host copy. The 1.x read and write calls stay as they are.
+2.0 moves bytes from storage into GPU memory without a host copy and decodes compressed tiles on the GPU with its own codecs. The 1.x read and write calls stay as they are.

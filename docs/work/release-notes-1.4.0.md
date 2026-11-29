@@ -687,11 +687,12 @@ The full list, with what to change, is in
   in `extern/patches/` and will be dropped as upstream releases carry them.
 - **Platforms.** Linux (`x86_64`, `aarch64`) and macOS 14+ (`arm64`), as
   before.
-  Windows is not supported in 1.4.0 (no wheels or CI lane; revisit for 1.5);
+  Windows is not supported in this release candidate (no wheels or CI lane;
+  planned before the final 1.4.0);
   use astropy or fitsio there.
 - **Decisions kept for 1.x.** `shape_cells=False` stays the default through
-  1.x (revisit for 2.0), and `NOT (...)` in `where=` keeps SQL three-valued
+  1.x, and `NOT (...)` in `where=` keeps SQL three-valued
   logic with nulls.
 - **Patch releases.** 1.4.1 and later carry only bug fixes (each with a
   regression test) and newer bundled CFITSIO; every patch release lists its
-  fixes and its CFITSIO version. New features wait for 1.5.
+  fixes and its CFITSIO version. There is no 1.5; 2.0 is direct-to-GPU reads.
