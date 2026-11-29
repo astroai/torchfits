@@ -474,3 +474,24 @@ def test_a_same_second_last_modified_is_not_trusted_after_the_ttl(
         if not kept:
             assert again.read(200_000, 100) == source.data[200_000:200_100]
         monkeypatch.undo()
+
+
+def test_offline_mode_refuses_pooled_range_requests(server, tmp_path, monkeypatch):
+    """TORCHFITS_OFFLINE: keep-alive ranged GETs go out no more than any
+    other request; cached ranges are still served (review M4)."""
+    from torchfits.cache import OfflineError
+
+    root, base, log = server
+    blob = _blob(2_100_000, seed=5)
+    (root / "o.bin").write_bytes(blob)
+    cache = RangeCache(tmp_path / "off", budget=1 << 30)
+    entry = _entry(cache, f"{base}/o.bin")
+    entry.ensure([(100_000, 100_100)], gap=0)
+    monkeypatch.setenv("TORCHFITS_OFFLINE", "1")
+    before = len(range_server.read_log(log))
+    with pytest.raises(OfflineError):
+        entry.ensure([(2_000_000, 2_000_100)], gap=0)
+    monkeypatch.setattr(range_cache, "range_cache_ttl", lambda: 0.0)
+    again = _entry(RangeCache(tmp_path / "off", budget=1 << 30), f"{base}/o.bin")
+    assert again.read(100_000, 100) == blob[100_000:100_100]
+    assert len(range_server.read_log(log)) == before

@@ -171,6 +171,13 @@ def range_fetch_workers() -> int:
     )
 
 
+def _offline() -> bool:
+    """``TORCHFITS_OFFLINE``: cached ranges are served without revalidation
+    and a missing range is an :class:`OfflineError` (no request goes out)."""
+    flag = os.environ.get("TORCHFITS_OFFLINE", "").strip().lower()
+    return flag not in ("", "0", "off", "no", "false", "none", "disable", "disabled")
+
+
 def _fsync_enabled() -> bool:
     return os.environ.get("TORCHFITS_FSYNC", "").strip() == "1"
 
@@ -603,9 +610,12 @@ class RangeEntry:
                 raw = self._load_index()
                 if raw is not None:
                     self._adopt(raw)
-                    fresh = ttl > 0 and (
-                        time.monotonic() - self._validated_at < ttl
-                        or time.time() - float(raw.get("validated", 0)) < ttl
+                    fresh = _offline() or (
+                        ttl > 0
+                        and (
+                            time.monotonic() - self._validated_at < ttl
+                            or time.time() - float(raw.get("validated", 0)) < ttl
+                        )
                     )
                     if self.data_path is None or not self.data_path.is_file():
                         raw = None

@@ -36,6 +36,7 @@ from torchfits.http_util import (
     ValidatingRedirectHandler,
     _parse_http_content_range,
     _pool_for,
+    _refuse_when_offline,
     _quickack,
     _uses_proxy,
     auth_headers,
@@ -372,6 +373,7 @@ class HttpRangeSource:
         closes it. Used for a read that will consume the object from the
         start, so that its first round trip also carries the data.
         """
+        _refuse_when_offline(self._url)
         url = self._final_url or self._request_url
         headers = {"Range": f"bytes={start}-"}
         try:
@@ -418,6 +420,8 @@ class HttpRangeSource:
         """Bytes ``[start, end)`` (clamped to the object size) and its stat."""
         if start < 0 or end <= start:
             raise ValueError(f"invalid byte range [{start}, {end})")
+        # Pooled keep-alive requests bypass http_open: check here.
+        _refuse_when_offline(self._url)
         if self._final_url is None or _uses_proxy(self._final_url):
             return self._read_via_urllib(start, end, expect)
         result = self._read_pooled(start, end, expect)
