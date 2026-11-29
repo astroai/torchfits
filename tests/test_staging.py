@@ -264,6 +264,72 @@ def test_stage_reuses_keep_alive_connections_for_many_small_files(
     assert not list((tmp_path / "out").glob("*.meta"))
 
 
+def test_stage_batches_small_objects_and_continues_large_ones(
+    tmp_path, caches, monkeypatch
+):
+    """Small objects are fetched into memory by the pool and promoted by the
+    calling thread; a large one continues the response that told its size.
+    Either way each URL is requested once and lands byte-identical."""
+    import _range_http_server as range_server
+    from torchfits import http_util, staging
+
+    www = tmp_path / "www"
+    small = _write_images(www, 6)
+    big = www / "big.fits"
+    torchfits.write(str(big), torch.ones(64, 64), overwrite=True)
+    monkeypatch.setattr(staging, "SMALL_OBJECT_BYTES", 8000)
+    assert small[0].stat().st_size <= 8000 < big.stat().st_size
+    proc, port, log = range_server.start(www, tmp_path)
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    http_util.close_connection_pools()
+    try:
+        sources = [*small, big]
+        urls = [f"http://127.0.0.1:{port}/{p.name}" for p in sources]
+        events: list[StageProgress] = []
+        result = torchfits.stage(
+            urls, to=tmp_path / "out", workers=4, progress=events.append
+        )
+        hits = range_server.read_log(log)
+    finally:
+        http_util.close_connection_pools()
+        proc.kill()
+        proc.wait()
+    assert sorted(h[0] for h in hits) == sorted(f"/{p.name}" for p in sources)
+    for url, src in zip(urls, sources):
+        assert Path(result.mapping[url]).read_bytes() == src.read_bytes()
+    assert sorted(result.fetched) == sorted(urls)
+    assert result.bytes_fetched == sum(p.stat().st_size for p in sources)
+    assert sorted(e.done for e in events) == list(range(1, len(urls) + 1))
+    leftovers = [p.name for p in (tmp_path / "out").iterdir()]
+    assert not [n for n in leftovers if ".partial" in n or n.endswith(".meta")]
+
+
+def test_stage_batch_never_caches_a_corrupt_small_body(tmp_path, caches):
+    """A small body promoted by the batch is checked like any download: a
+    DATASUM mismatch is a typed error and leaves no entry behind."""
+    from torchfits._sources import IntegrityError
+
+    path = tmp_path / "sum.fits"
+    torchfits.write(str(path), torch.arange(500, dtype=torch.float32), overwrite=True)
+    torchfits.write_checksums(str(path))
+    corrupt = bytearray(path.read_bytes())
+    corrupt[2880 + 100] ^= 0xFF
+    sources = _write_images(tmp_path / "srv", 3)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    blobs["bad.fits"] = bytes(corrupt)
+    urls = [f"https://example.test/{n}" for n in blobs]
+    out = tmp_path / "out"
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        with pytest.raises(IntegrityError, match="DATASUM mismatch") as info:
+            torchfits.stage(urls, to=out, workers=4)
+    staged = info.value.stage_result  # type: ignore[attr-defined]
+    assert sorted(staged.mapping) == sorted(u for u in urls if "bad" not in u)
+    assert not list(out.glob("*.partial*"))
+    bad = store.entry_path("https://example.test/bad.fits", out)
+    assert not bad.exists()
+
+
 def test_stage_copies_large_filesystem_files_side_by_side(
     tmp_path, caches, monkeypatch
 ):

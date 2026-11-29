@@ -38,6 +38,7 @@ from .base import (
     SourceVersion,
     TransientFetchError,
     durable,
+    env_snapshot,
     scrub_secrets,
 )
 
@@ -126,12 +127,11 @@ def _credential_fingerprint() -> str:
     fixed list of variables keeps this cheap enough to run per object.
     """
     h = hashlib.sha256()
-    for name in _STORE_ENV:
-        value = os.environ.get(name)
+    for name, value in zip(_STORE_ENV, env_snapshot(_STORE_ENV)):
         if value is not None:
             h.update(name.encode())
             h.update(b"\0")
-            h.update(value.encode())
+            h.update(value if isinstance(value, bytes) else value.encode())
             h.update(b"\0")
     return h.hexdigest()
 
@@ -291,8 +291,42 @@ class ObjectStoreSource(Source):
     def display(self) -> str:
         return self.cache_key
 
+    # The first ranged response fetch_small opened for a large object.
+    _primed: Any = None
+
     def _store(self) -> Any:
         return _store_for(self.scheme, self.bucket)
+
+    def fetch_small(self, limit: int) -> FetchResult | None:
+        obs = obstore_module()
+        try:
+            first = obs.get(
+                self._store(),
+                self.key,
+                options=self._options(None, (0, PARALLEL_MIN_BYTES)),
+            )
+        except Exception as exc:
+            raise _map_error(exc, self.display) from None
+        version = _version_from_meta(first.meta)
+        if version.size is None or version.size > limit:
+            # download() streams this response and adds the other parts.
+            self._primed = first
+            return None
+        try:
+            body = bytes(first.bytes())
+        except Exception as exc:
+            raise _map_error(exc, self.display) from None
+        if len(body) != version.size:
+            raise TransientFetchError(
+                f"{self.display}: short download ({len(body)} bytes, "
+                f"expected {version.size})"
+            )
+        return FetchResult(
+            framed=True, version=version, payload=body, resume_state=False
+        )
+
+    def release(self) -> None:
+        self._primed = None
 
     def stat(self) -> SourceVersion:
         obs = obstore_module()
@@ -337,12 +371,16 @@ class ObjectStoreSource(Source):
                 start, pinned = tmp.stat().st_size, stored["etag"]
         if start == 0:
             pinned = None
+        primed, self._primed = self._primed, None
         try:
-            first = obs.get(
-                store,
-                self.key,
-                options=self._options(pinned, (start, start + PARALLEL_MIN_BYTES)),
-            )
+            if primed is not None and start == 0:
+                first = primed
+            else:
+                first = obs.get(
+                    store,
+                    self.key,
+                    options=self._options(pinned, (start, start + PARALLEL_MIN_BYTES)),
+                )
         except Exception as exc:
             if start == 0:
                 raise _map_error(exc, self.display) from None

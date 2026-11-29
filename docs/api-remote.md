@@ -73,7 +73,7 @@ failures, proven complete and `DATASUM`-checked before it becomes visible.
 |---|---|---|---|
 | `sources` | `str`, path, or iterable of them | *(required)* | URLs (`http(s)://`, `vos:`, `vault:`, `s3://`, `gs://`, `az://`) or filesystem paths; a directory stages every file under it |
 | `to` | `str`, path or `None` | `None` | Staging directory. `None` uses the cache: the node-local tier when one is detected, else the shared cache, so datasets over the same URLs hit the staged copies. With a directory, pass it as the dataset's `cache_dir` too, or use the returned paths |
-| `workers` | `int` | `32` | Concurrent remote transfers (small remote files are latency-bound); large objects are also split into parallel parts, at most 32 in flight per process. Filesystem copies of 4 MiB or more run up to four side by side, smaller ones one at a time (a very large file as parallel in-kernel streams) |
+| `workers` | `int` | `32` | Concurrent remote transfers (small remote files are latency-bound); large objects are also split into parallel parts, at most 32 in flight per process. A remote file of 1 MiB or less is fetched into memory under its entry lock and promoted by the calling thread. Filesystem copies of 4 MiB or more run up to four side by side, smaller ones one at a time (a very large file as parallel in-kernel streams) |
 | `pin` | `bool` | `False` | Pin the entries: the cache budget never evicts them |
 | `refresh` | `bool` | `False` | Revalidate cache hits against the source version (one metadata request each) and fetch changed sources again. Filesystem sources are always revalidated |
 | `manifest` | path, `True` or `None` | `None` | Write a JSON manifest (source with credentials redacted, local path, size, version, `DATASUM` result, fetched or cached, pinned); `True` writes `torchfits-manifest.json` in the staging directory |
@@ -234,7 +234,8 @@ export AZURE_STORAGE_ACCOUNT_NAME=...  AZURE_STORAGE_ACCOUNT_KEY=...
 ```
 
 Objects of 32 MiB or more are fetched as concurrent 16 MiB Range GETs pinned
-to the object's ETag; smaller ones stream. Credentials changed in the
+to the object's ETag; smaller ones stream, and one of 1 MiB or less is read
+in a single request. Credentials changed in the
 environment (rotated keys, a refreshed session token) are picked up on the
 next fetch.
 

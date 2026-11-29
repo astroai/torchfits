@@ -65,6 +65,7 @@ from torchfits._fits_structure import walk_fits_hdus as _walk_fits_hdus
 from torchfits._sources import base as _base
 from torchfits._sources.base import (
     CacheFullError,
+    FetchResult,
     IntegrityError,
     OfflineError,
     Source,
@@ -178,7 +179,7 @@ def local_tier_root() -> tuple[Path | None, str]:
     and the probe stats a few directories.
     """
     snapshot = (
-        tuple(os.environ.get(name) for name in _LOCAL_ENV),
+        _base.env_snapshot(_LOCAL_ENV),
         str(_CANFAR_ARC),
         str(_CANFAR_SCRATCH),
     )
@@ -240,7 +241,7 @@ def tiers() -> list[Tier]:
     a dozen environment lookups and path constructions.
     """
     snapshot = (
-        tuple(os.environ.get(name) for name in _TIER_ENV),
+        _base.env_snapshot(_TIER_ENV),
         str(_CANFAR_ARC),
         str(_CANFAR_SCRATCH),
     )
@@ -250,6 +251,7 @@ def tiers() -> list[Tier]:
     budget = max_bytes()
     shared = Tier(remote_cache_root(), "shared", budget)
     local_root, _why = local_tier_root()
+    out: tuple[Tier, ...]
     if local_root is not None and not _same_dir(local_root, shared.root):
         out = (Tier(local_root, "local", budget), shared)
     else:
@@ -381,6 +383,54 @@ _thread_locks: dict[str, threading.Lock] = {}
 _thread_locks_guard = threading.Lock()
 
 
+class HeldLock:
+    """An acquired :func:`entry_lock`, releasable from any thread.
+
+    A batch fetches a small object under the entry lock on a transfer thread
+    and hands the body -- lock still held -- to the one thread that promotes
+    it (:func:`promote_small`).
+    """
+
+    __slots__ = ("_lock", "_fd")
+
+    def __init__(self, lock: threading.Lock, fd: int | None) -> None:
+        self._lock: threading.Lock | None = lock
+        self._fd = fd
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None and _fcntl is not None:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.release()
+
+
+def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock:
+    """Take :func:`entry_lock` without a ``with`` block (see :class:`HeldLock`)."""
+    with _thread_locks_guard:
+        lock = _thread_locks.setdefault(str(entry), threading.Lock())
+    lock.acquire()
+    try:
+        if _fcntl is None:
+            return HeldLock(lock, None)
+        _ensure_dir(entry.parent, make_dir)
+        fd = os.open(lock_path(entry), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        return HeldLock(lock, fd)
+    except BaseException:
+        lock.release()
+        raise
+
+
 @contextmanager
 def entry_lock(entry: Path, make_dir: MakeDir | None = None) -> Iterator[None]:
     """Exclusive in-process and cross-process lock on *entry* (``flock``).
@@ -390,23 +440,11 @@ def entry_lock(entry: Path, make_dir: MakeDir | None = None) -> Iterator[None]:
     the in-flight transfer. On platforms without ``fcntl`` (Windows) only the
     thread lock applies and writer isolation comes from unique temp names.
     """
-    with _thread_locks_guard:
-        lock = _thread_locks.setdefault(str(entry), threading.Lock())
-    with lock:
-        if _fcntl is None:
-            yield
-            return
-        _ensure_dir(entry.parent, make_dir)
-        fd = os.open(lock_path(entry), os.O_CREAT | os.O_RDWR, 0o644)
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(fd)
+    held = acquire_entry_lock(entry, make_dir)
+    try:
+        yield
+    finally:
+        held.release()
 
 
 def _try_entry_lock(entry: Path) -> int | None:
@@ -637,6 +675,19 @@ _verified: dict[str, tuple[int, int]] = {}
 _verified_lock = threading.Lock()
 
 
+def is_verified(dest: Path) -> bool:
+    """*dest* was proven complete by this process and is unchanged since
+    (same size and mtime): one ``stat``, no read."""
+    stamp = _verified.get(str(dest))
+    if stamp is None:
+        return False
+    try:
+        st = os.stat(dest)
+    except OSError:
+        return False
+    return stamp == (st.st_size, st.st_mtime_ns)
+
+
 def entry_is_complete(dest: Path) -> bool:
     """Cheap re-check of an existing entry (plain FITS header walk).
 
@@ -679,16 +730,38 @@ def read_sidecar(entry: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def write_sidecar(entry: Path, data: dict[str, Any]) -> None:
+# The sidecar this thread last wrote for a fetched entry (fresh_sidecar).
+_fresh = threading.local()
+
+
+def fresh_sidecar(entry: Path) -> dict[str, Any] | None:
+    """The sidecar this thread just wrote for *entry* when it fetched it, so
+    a caller recording the fetch need not read it back; else ``None``."""
+    last = getattr(_fresh, "entry", None)
+    _fresh.entry = None
+    if last is not None and last[0] == str(entry):
+        return dict(last[1])
+    return None
+
+
+def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> None:
+    """Write *entry*'s sidecar atomically (temporary file and rename).
+
+    *fresh*: the entry was just promoted under its lock and has no sidecar
+    yet, so it is written in place -- a reader racing the write sees no
+    sidecar or an unparsable one, both read as "no metadata", exactly as
+    before it existed -- saving a rename per fetched file.
+    """
     target = str(sidecar_path(entry))
-    tmp = f"{target}.{os.getpid()}.{threading.get_ident():x}"
+    tmp = target if fresh else f"{target}.{os.getpid()}.{threading.get_ident():x}"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
             os.write(fd, json.dumps(data, sort_keys=True).encode())
         finally:
             os.close(fd)
-        os.replace(tmp, target)
+        if not fresh:
+            os.replace(tmp, target)
     except OSError as exc:
         # The sidecar is bookkeeping: an entry without one is still valid.
         _log.debug("could not write cache sidecar for %s: %s", entry, exc)
@@ -877,17 +950,27 @@ def fetch_once(
     check: CancelCheck | None = None,
     make_dir: MakeDir | None = None,
     progress: Progress | None = None,
+    prefetched: FetchResult | None = None,
 ) -> Path:
     """One attempt: download into the partial, prove it complete, promote.
 
     The caller holds the entry lock. Raises on any failure without touching
-    *dest*.
+    *dest*. With *prefetched* (a body :meth:`Source.fetch_small` already
+    holds in memory) the partial is written from it instead of downloaded.
     """
-    _ensure_dir(dest.parent, make_dir)
+    if _fcntl is None:
+        # Elsewhere the caller's entry lock already made the directory.
+        _ensure_dir(dest.parent, make_dir)
     tmp = partial_path(dest)
     shown = source.display
     try:
-        result = source.download(tmp, check=check, progress=progress)
+        if prefetched is not None and prefetched.payload is not None:
+            _write_file(tmp, prefetched.payload)
+            if progress is not None:
+                progress(len(prefetched.payload))
+            result = prefetched
+        else:
+            result = source.download(tmp, check=check, progress=progress)
         datasum: str | None = None
         payload = result.payload
         try:
@@ -934,7 +1017,9 @@ def fetch_once(
                         else " (server sent no usable Content-Length)"
                     )
                 ) from exc
-            if plain and verify_datasum_enabled():
+            if plain and payload is not None and b"DATASUM" not in payload:
+                datasum = "absent"  # no HDU can carry one: nothing to sum
+            elif plain and verify_datasum_enabled():
                 try:
                     datasum = _check_datasums_handle(handle, size)
                 except IntegrityError as exc:
@@ -951,17 +1036,16 @@ def fetch_once(
         os.replace(tmp, dest)
         if result.resume_state:
             _unlink(str(tmp) + ".meta")
-        write_sidecar(
-            dest,
-            {
-                "uri": redact_uri(source.cache_key),
-                "version": result.version.to_json() if result.version else None,
-                "size": size,
-                "fetched": time.time(),
-                "pinned": False,
-                "datasum": datasum,
-            },
-        )
+        meta = {
+            "uri": redact_uri(source.cache_key),
+            "version": result.version.to_json() if result.version else None,
+            "size": size,
+            "fetched": time.time(),
+            "pinned": False,
+            "datasum": datasum,
+        }
+        write_sidecar(dest, meta, fresh=True)
+        _fresh.entry = (str(dest), meta)
         st = os.stat(dest)
         with _verified_lock:
             _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
@@ -972,6 +1056,109 @@ def fetch_once(
             # resumed: never leave them behind on failure (on success they
             # were already promoted/removed, so this is a no-op).
             _cleanup_partial(tmp)
+
+
+def _write_file(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        if _base.durable():
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@dataclass
+class SmallFetch:
+    """Outcome of :func:`fetch_small_locked`.
+
+    ``path`` is set when the entry is final (a hit, or a regular transfer
+    ran); otherwise ``body`` holds the object and ``held`` its entry lock,
+    both for :func:`promote_small`.
+    """
+
+    path: Path | None
+    fetched: bool
+    held: HeldLock | None = None
+    body: FetchResult | None = None
+
+
+def fetch_small_locked(
+    source: Source,
+    dest: Path,
+    *,
+    limit: int,
+    fallback: Callable[[], Path],
+    make_dir: MakeDir | None = None,
+) -> SmallFetch:
+    """Transfer-thread half of a batched fetch of *source* into *dest*.
+
+    A complete entry is a hit. Otherwise, under the entry lock (one fetch
+    per node, as for :func:`ensure`), an object of at most *limit* bytes is
+    fetched into memory and returned with the lock still held, for the
+    caller's promoting thread; anything else -- a larger object, a failed
+    small fetch -- runs *fallback* (the regular locked transfer, with
+    retries) right here.
+    """
+    if dest.is_file() and entry_is_complete_for(source, dest):
+        touch(dest)
+        count("remote_hits")
+        return SmallFetch(dest, False)
+    held: HeldLock | None = acquire_entry_lock(dest, make_dir)
+    try:
+        if dest.is_file():
+            if entry_is_complete_for(source, dest):
+                touch(dest)
+                return SmallFetch(dest, False)
+            remove_entry_locked(dest)
+        require_online(source.display)
+        try:
+            body = source.fetch_small(limit)
+        except Exception:
+            body = None  # the regular transfer retries and reports it
+            source.release()
+        if body is not None:
+            out = SmallFetch(None, True, held, body)
+            held = None
+            return out
+        return SmallFetch(fallback(), True)
+    finally:
+        if held is not None:
+            held.release()
+
+
+def promote_small(
+    source: Source,
+    dest: Path,
+    pending: SmallFetch,
+    *,
+    make_dir: MakeDir | None = None,
+    progress: Progress | None = None,
+) -> Path:
+    """Promoting-thread half: validate and promote a :func:`fetch_small_locked`
+    body like a download (one attempt), then release its entry lock.
+
+    Raises on failure (the caller falls back to a regular transfer).
+    """
+    try:
+        return fetch_with_retries(
+            source,
+            dest,
+            make_dir=make_dir,
+            retries=0,
+            attempt_fn=lambda target: fetch_once(
+                source,
+                target,
+                make_dir=make_dir,
+                progress=progress,
+                prefetched=pending.body,
+            ),
+        )
+    finally:
+        if pending.held is not None:
+            pending.held.release()
 
 
 def fetch_with_retries(

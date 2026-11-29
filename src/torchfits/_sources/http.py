@@ -65,6 +65,48 @@ class HttpSource(Source):
     """``http://`` / ``https://`` URL."""
 
     require_fits_magic = True
+    # A response fetch_small opened for a body too large to keep in memory.
+    _primed: Any = None
+
+    def fetch_small(self, limit: int) -> FetchResult | None:
+        try:
+            response = http_open(self.uri, timeout=http_timeout())
+        except HttpBlockedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise _http_error(self.display, exc) from None
+        status = getattr(response, "status", None) or response.getcode()
+        raw = response.headers.get("Content-Length")
+        expected = int(raw) if raw and raw.isdigit() else None
+        if status != 200 or expected is None or expected > limit:
+            # Large, unframed or unusual: the regular download continues
+            # this response under the entry lock.
+            self.release()
+            self._primed = response
+            return None
+        with response:
+            body = response.read(expected) if expected else b""
+        if len(body) != expected:
+            raise TransientFetchError(
+                f"{self.display}: short download ({len(body)} bytes, "
+                f"expected {expected})"
+            )
+        if not body:
+            raise OSError(f"{self.display}: empty download")
+        return FetchResult(
+            framed=True,
+            version=_version_from_headers(response.headers, expected),
+            payload=body,
+            resume_state=False,
+        )
+
+    def release(self) -> None:
+        primed, self._primed = self._primed, None
+        if primed is not None:
+            try:
+                primed.close()
+            except Exception:
+                pass
 
     def stat(self) -> SourceVersion:
         try:
@@ -118,9 +160,16 @@ class HttpSource(Source):
                 headers["If-Range"] = (
                     validators.get("etag") or validators["last_modified"]
                 )
+        primed, self._primed = self._primed, None
+        if primed is not None and headers:
+            # A partial to resume: the primed whole-body response is unused.
+            primed.close()
+            primed = None
         try:
-            with http_open(
-                url, headers=headers or None, timeout=http_timeout()
+            with (
+                primed
+                if primed is not None
+                else http_open(url, headers=headers or None, timeout=http_timeout())
             ) as response:
                 return self._consume(
                     response, tmp, meta_path, existing, check, progress, shown, leftover

@@ -649,7 +649,7 @@ def http_open(
 
 # Idle keep-alive connections kept per origin (one per concurrent transfer of
 # the default stage/prefetch pools).
-_POOL_IDLE_MAX = 32
+_POOL_IDLE_MAX = 64
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -667,6 +667,13 @@ _PROXY_ENV = tuple(
 _proxy_memo: dict[tuple[Any, ...], bool] = {}
 
 
+def _env_values(names: tuple[str, ...]) -> tuple[Any, ...]:
+    # Lazy: torchfits._sources imports this module.
+    from torchfits._sources.base import env_snapshot
+
+    return env_snapshot(names)
+
+
 def _uses_proxy(url: str) -> bool:
     """True when urllib would route *url* through an HTTP proxy.
 
@@ -680,7 +687,7 @@ def _uses_proxy(url: str) -> bool:
         key = (
             parts.scheme.lower(),
             parts.hostname,
-            tuple(os.environ.get(name) for name in _PROXY_ENV),
+            _env_values(_PROXY_ENV),
         )
         hit = _proxy_memo.get(key)
         if hit is not None:

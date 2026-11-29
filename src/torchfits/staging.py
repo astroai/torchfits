@@ -19,13 +19,16 @@ import os
 import threading
 import time
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 __all__ = ["StageProgress", "StageResult", "stage"]
 
+#: Remote objects up to this size are fetched into memory by the transfer
+#: pool and promoted by the calling thread (see :func:`stage`).
+SMALL_OBJECT_BYTES = 1024 * 1024
 #: Filesystem files at least this large are copied side by side, up to
 #: LOCAL_STREAMS at a time; smaller ones one after another.
 LOCAL_PARALLEL_BYTES = 4 * 1024 * 1024
@@ -184,9 +187,12 @@ def stage(
     workers
         Concurrent remote transfers (large objects are additionally split
         into parallel streams). Small remote files are latency-bound, so the
-        default keeps many requests in flight. Filesystem copies of 4 MiB or
-        more run up to four side by side, the smaller ones one after another
-        (a very large file as parallel in-kernel streams).
+        default keeps many requests in flight; one of 1 MiB or less is
+        fetched into memory under its entry lock and promoted by the calling
+        thread, which does the filesystem bookkeeping of every small file.
+        Filesystem copies of 4 MiB or more run up to four side by side, the
+        smaller ones one after another (a very large file as parallel
+        in-kernel streams).
     pin
         Pin the staged entries so the cache budget never evicts them.
     refresh
@@ -246,32 +252,32 @@ def stage(
         with lock:
             counters["bytes"] += n
 
-    def one(item: str) -> None:
+    def finish(
+        item: str, path: Path | None, fetched: bool, error: BaseException | None
+    ) -> None:
         shown = redact_uri(item)
-        path: Path | None = None
-        fetched = False
-        error: BaseException | None = None
-        try:
-            source = open_source(item)
-            path, fetched = store.ensure(
-                source, cache_dir=root, refresh=refresh, progress=add_bytes
-            )
-            if pin:
-                store.set_pinned(path, True)
-            elif not fetched:
-                store.touch(path)  # a fresh entry's sidecar is already new
-            meta = store.read_sidecar(path)
-            record = {
-                "source": shown,
-                "path": str(path),
-                "size": path.stat().st_size,
-                "version": meta.get("version"),
-                "datasum": meta.get("datasum"),
-                "fetched": fetched,
-                "pinned": bool(meta.get("pinned")),
-            }
-        except Exception as exc:  # collected; raised after all transfers
-            error = exc
+        record: dict[str, Any] = {}
+        if error is None:
+            assert path is not None
+            try:
+                if pin:
+                    store.set_pinned(path, True)
+                elif not fetched:
+                    store.touch(path)  # a fresh entry's sidecar is already new
+                fresh = store.fresh_sidecar(path) if fetched and not pin else None
+                meta = fresh if fresh is not None else store.read_sidecar(path)
+                size = meta.get("size")
+                record = {
+                    "source": shown,
+                    "path": str(path),
+                    "size": size if isinstance(size, int) else path.stat().st_size,
+                    "version": meta.get("version"),
+                    "datasum": meta.get("datasum"),
+                    "fetched": fetched,
+                    "pinned": bool(meta.get("pinned")),
+                }
+            except Exception as exc:  # collected; raised after all transfers
+                error = exc
         with lock:
             counters["done"] += 1
             if error is not None:
@@ -287,13 +293,50 @@ def stage(
                 done=counters["done"],
                 total=len(unique),
                 source=shown,
-                path=None if path is None else str(path),
+                path=None if error is not None or path is None else str(path),
                 fetched=fetched,
                 bytes_done=counters["bytes"],
                 error=error,
             )
         if progress is not None:
             progress(event)
+
+    def one(item: str, source: Any = None) -> None:
+        """The regular transfer: lock, fetch (with retries), promote."""
+        path: Path | None = None
+        fetched = False
+        error: BaseException | None = None
+        try:
+            if source is None:
+                source = open_source(item)
+            path, fetched = store.ensure(
+                source, cache_dir=root, refresh=refresh, progress=add_bytes
+            )
+        except Exception as exc:  # collected; raised after all transfers
+            error = exc
+        finally:
+            if source is not None:
+                source.release()
+        finish(item, path, fetched, error)
+
+    def fetch_ahead(item: str) -> tuple[Any, Any]:
+        """Transfer thread: a hit, a regular transfer, or a small body to
+        promote on the calling thread (lock held), or the error."""
+        source: Any = None
+        try:
+            source = open_source(item)
+            dest = store.entry_path(source.cache_key, fast_root)
+            return source, store.fetch_small_locked(
+                source,
+                dest,
+                limit=SMALL_OBJECT_BYTES,
+                fallback=lambda: store.fill(source, dest, progress=add_bytes),
+            )
+        except Exception as exc:  # collected; raised after all transfers
+            return source, exc
+        finally:
+            if source is not None:
+                source.release()
 
     from torchfits._sources import is_fetchable_url
 
@@ -324,6 +367,18 @@ def stage(
         [local_pool.submit(one, item) for item in large_local] if local_pool else []
     )
     pool_size = min(workers, len(remote_items))
+    # Small objects: the pool only moves bytes, and this thread promotes
+    # each body under its entry lock as it lands -- one thread doing the
+    # filesystem bookkeeping of many small files instead of every worker
+    # contending for the interpreter and the directory. Two-tier caches,
+    # refreshes and offline runs take the regular path.
+    fast_root = root if root is not None else target_root
+    batch = (
+        pool_size > 1
+        and not refresh
+        and not store.offline()
+        and (root is not None or len(store.tiers()) == 1)
+    )
     if pool_size <= 1:
         for item in remote_items + local_items:
             one(item)
@@ -331,11 +386,45 @@ def stage(
         with ThreadPoolExecutor(
             pool_size, thread_name_prefix="torchfits-stage"
         ) as pool:
-            futures = [pool.submit(one, item) for item in remote_items]
-            for item in local_items:
-                one(item)
-            for future in futures:
-                future.result()
+            if batch:
+                ahead = {pool.submit(fetch_ahead, item): item for item in remote_items}
+                followups: list[Future[None]] = []
+                queue = list(local_items)
+                while ahead:
+                    done, _ = wait(
+                        ahead,
+                        timeout=0 if queue else None,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    for landed in done:
+                        item = ahead.pop(landed)
+                        source, got = landed.result()
+                        if isinstance(got, BaseException):
+                            finish(item, None, False, got)
+                        elif got.held is None:
+                            finish(item, got.path, got.fetched, None)
+                        else:
+                            dest = store.entry_path(source.cache_key, fast_root)
+                            try:
+                                path = store.promote_small(
+                                    source, dest, got, progress=add_bytes
+                                )
+                            except Exception:
+                                followups.append(pool.submit(one, item))
+                            else:
+                                finish(item, path, True, None)
+                    if not done and queue:
+                        one(queue.pop(0))
+                for item in queue:
+                    one(item)
+                for followup in followups:
+                    followup.result()
+            else:
+                futures = [pool.submit(one, item) for item in remote_items]
+                for item in local_items:
+                    one(item)
+                for future in futures:
+                    future.result()
     if local_pool is not None:
         for future in local_futures:
             future.result()
