@@ -741,7 +741,7 @@ Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
 | `prefetch_factor` | `int` | `2` | Prefetch per worker |
 | `drop_last` | `bool` | `False` | Drop incomplete batches |
 | `device` | `str`, `torch.device` or `None` | `None` | Keyword-only. Return a [`DevicePrefetcher`](#deviceprefetcher) yielding batches on this device |
-| `device_transform` | `callable` or `None` | `None` | Keyword-only. Applied to each batch on the device after the copy (needs `device`); a `(payload, label)` batch passes only the payload |
+| `device_transform` | `callable` or `None` | `None` | Keyword-only. Applied to each batch on the device after the copy (needs `device`); a `(payload, label)` batch (a tuple, or the two-item list a default-collating `DataLoader` yields) passes only the payload |
 | `non_blocking` | `bool` | `True` | Keyword-only. Asynchronous host-to-device copies |
 | `prefetch_depth` | `int` | `1` | Keyword-only. Batches copied ahead of the one in use |
 | `pad` | `bool` | `False` | Keyword-only. Pad variable-shape samples and add a validity mask (see [`fits_collate_fn`](#fits_collate_fn)) |

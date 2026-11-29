@@ -252,6 +252,19 @@ def test_cpu_prefetcher_applies_device_transform_to_payload_only(tmp_path):
     assert images[1, 0, 0, 0].item() == 2.0 and labels.tolist() == [0, 0, 0, 0]
 
 
+def test_prefetcher_transform_sees_the_payload_of_a_default_collated_batch(tmp_path):
+    from torch.utils.data import DataLoader
+
+    ds = FitsImageDataset(_images(tmp_path, 4))
+    batches = list(
+        DevicePrefetcher(DataLoader(ds, batch_size=4), "cpu", transform=lambda x: x * 2)
+    )
+    assert len(batches) == 1 and isinstance(batches[0], list)
+    images, labels = batches[0]
+    assert images.shape[0] == 4 and images[1, 0, 0, 0].item() == 2.0
+    assert labels.tolist() == [0, 0, 0, 0]
+
+
 def test_prefetcher_iterates_all_batches_at_any_depth():
     data = [torch.full((2,), float(i)) for i in range(5)]
     for depth in (1, 3, 8):

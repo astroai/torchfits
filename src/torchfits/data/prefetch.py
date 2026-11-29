@@ -77,9 +77,16 @@ def batch_to(
 
 def _apply_transform(batch: Any, transform: Callable[[Any], Any]) -> Any:
     # (payload, label) batches: the transform sees the payload, as a dataset
-    # transform= does; the label passes through.
-    if isinstance(batch, tuple) and len(batch) == 2 and not hasattr(batch, "_fields"):
-        return transform(batch[0]), batch[1]
+    # transform= does; the label passes through. A plain DataLoader's default
+    # collate turns each sample's (payload, label) tuple into a two-item list,
+    # so a list is the same batch shape and keeps its type.
+    if (
+        isinstance(batch, (tuple, list))
+        and len(batch) == 2
+        and not hasattr(batch, "_fields")
+    ):
+        out = (transform(batch[0]), batch[1])
+        return list(out) if isinstance(batch, list) else out
     return transform(batch)
 
 
