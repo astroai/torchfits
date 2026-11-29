@@ -63,6 +63,19 @@ def _parse_http_content_range(value: str | None) -> tuple[int, int, int | None] 
     return start, end, total
 
 
+def _shown(url: object) -> str:
+    """*url* with credentials and signatures redacted, for messages."""
+    from torchfits._sources.base import redact_uri  # lazy: it imports us
+
+    return redact_uri(str(url))
+
+
+def _scrub(exc: BaseException) -> str:
+    from torchfits._sources.base import scrub_secrets
+
+    return scrub_secrets(str(exc))
+
+
 def _warn_unusable_timeout(raw: str, default: float, problem: str) -> None:
     """Name the variable, the bad value and the fallback, in one line.
 
@@ -241,7 +254,7 @@ def _resolve_public_addrs(url: str) -> tuple[str, ...]:
     :class:`HttpBlockedError` saying the host could not be resolved.
     """
     blocked = HttpBlockedError(
-        f"{url}: access to internal or private networks is blocked for security reasons"
+        f"{_shown(url)}: access to internal or private networks is blocked for security reasons"
     )
     try:
         hostname = urllib.parse.urlparse(url).hostname
@@ -251,11 +264,15 @@ def _resolve_public_addrs(url: str) -> tuple[str, ...]:
         raise blocked
     ambiguity = _numeric_ipv4_ambiguity(hostname)
     if ambiguity is not None:
-        raise HttpBlockedError(f"{url}: {ambiguity}; blocked for security reasons")
+        raise HttpBlockedError(
+            f"{_shown(url)}: {ambiguity}; blocked for security reasons"
+        )
     try:
         infos = socket.getaddrinfo(hostname, None)
     except (OSError, ValueError) as exc:  # gaierror; IDNA UnicodeError
-        raise HttpBlockedError(f"{url}: could not resolve host {hostname!r}") from exc
+        raise HttpBlockedError(
+            f"{_shown(url)}: could not resolve host {hostname!r}"
+        ) from exc
     addrs: list[str] = []
     for info in infos:
         ip = str(info[4][0]).split("%", 1)[0]
@@ -477,7 +494,7 @@ class ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
             if isinstance(exc.__cause__, OSError):  # DNS failure, not a block
                 raise HttpBlockedError(f"redirect target {exc}") from exc.__cause__
             raise HttpBlockedError(
-                f"{newurl}: redirect to internal or private networks is blocked "
+                f"{_shown(newurl)}: redirect to internal or private networks is blocked "
                 "for security reasons"
             ) from None
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -549,7 +566,7 @@ def guard_cfitsio_remote_path(path: str) -> None:
     # (use the auth environment variables), so any '@' is refused.
     if "@" in candidate.split("://", 1)[1]:
         raise HttpBlockedError(
-            f"{path}: '@' is not allowed in remote FITS URLs (credentials in the "
+            f"{_shown(path)}: '@' is not allowed in remote FITS URLs (credentials in the "
             "URL are unsupported); blocked for security reasons"
         )
     # Hostname checks ignore a trailing CFITSIO ``[...]`` section.
@@ -635,14 +652,14 @@ def http_read_range(
                     or len(data) > parsed[1] - parsed[0] + 1
                 ):
                     raise HttpRangeNotSatisfied(
-                        f"{url}: invalid Content-Range {content_range!r} "
+                        f"{_shown(url)}: invalid Content-Range {content_range!r} "
                         f"for requested start={start}"
                     )
                 return data
             if status == 200 and start == 0:
                 return data
             raise HttpRangeNotSatisfied(
-                f"{url}: Range not satisfied (HTTP {status}, start={start})"
+                f"{_shown(url)}: Range not satisfied (HTTP {status}, start={start})"
             )
     except HttpBlockedError:
         raise
@@ -651,9 +668,9 @@ def http_read_range(
     except urllib.error.HTTPError as exc:
         if exc.code == 416:
             raise HttpRangeNotSatisfied(
-                f"{url}: Range not satisfied (HTTP 416, start={start})"
+                f"{_shown(url)}: Range not satisfied (HTTP 416, start={start})"
             ) from exc
-        raise OSError(f"{url}: HTTP {exc.code}") from exc
+        raise OSError(f"{_shown(url)}: HTTP {exc.code}") from exc
     except Exception as exc:
         # Translation boundary: remote reads report every failure as OSError.
-        raise OSError(f"{url}: {exc}") from exc
+        raise OSError(f"{_shown(url)}: {_scrub(exc)}") from exc
