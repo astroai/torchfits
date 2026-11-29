@@ -97,7 +97,11 @@ class TensorHDU:
     def to_tensor(self, device: str = "cpu") -> Tensor:
         if self._data is not None:
             return to_device(self._data, device)
+        return to_device(self._read_native(), device)
 
+    def _read_native(self) -> Any:
+        """Decode the file-backed image (a CPU tensor, or a numpy array
+        inside ``_native_arrays.numpy_export()``)."""
         with self._io_lock:
             if self._closed:
                 raise RuntimeError(
@@ -122,13 +126,13 @@ class TensorHDU:
                 guard_fits_path(source)
                 handle = cpp.open_fits_file(source, "r")
                 try:
-                    return to_device(cpp.read_full(handle, self._hdu_index), device)
+                    return cpp.read_full(handle, self._hdu_index)
                 finally:
                     handle.close()
 
             handle = self._file_handle
             hdu_index = self._hdu_index
-            return to_device(cpp.read_full(handle, hdu_index), device)
+            return cpp.read_full(handle, hdu_index)
 
     def chunks(self, chunk_size: Tuple[int, ...]) -> Iterator[Tensor]:
         """Yield row-band slabs of the image lazily (bounded memory).

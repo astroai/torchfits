@@ -191,8 +191,24 @@ inline nb::object to_numpy(const Tensor& t) {
 }  // namespace native
 }  // namespace torchfits
 
+namespace torchfits {
+namespace native {
+
+// Per-thread switch: results leave as numpy arrays instead of torch tensors.
+// Callers that only move pixels between files (the CLI's compress, cutout,
+// diff, ...) turn it on around a read so the process never imports torch
+// (~1 s). Thread-local because a read runs on the thread that asked for it
+// and holds the GIL here; the default (off) keeps every other caller on torch.
+inline thread_local bool tl_numpy_export = false;
+
+}  // namespace native
+}  // namespace torchfits
+
 // Historical spellings used throughout the bindings.
 inline nb::object tensor_to_python(const torchfits::native::Tensor& tensor) {
+    if (torchfits::native::tl_numpy_export) {
+        return torchfits::native::to_numpy(tensor);
+    }
     return torchfits::native::to_torch(tensor);
 }
 

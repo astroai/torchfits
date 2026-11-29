@@ -102,7 +102,9 @@ class CompressionOptions:
             out["tile_dims"] = resolve_tile_dims(
                 self.tile_shape, tuple(data.shape), self.algorithm, idx
             )
-        if data.is_floating_point():
+        from .._native_arrays import is_floating
+
+        if is_floating(data):
             # Integer images are always compressed losslessly: CFITSIO ignores
             # these settings for them.
             level = self.quantize_level
@@ -349,15 +351,21 @@ def integer_image_as_float(hdu_dict: Dict[str, Any]) -> bool:
     ``BLANK`` pixels, and loses those cards. Returns False (and changes
     nothing) for a floating-point image.
     """
-    import torch
-    from torch import Tensor
-
+    from .._native_arrays import is_tensor
     from ..hdu import Header
     from ._write_helpers import _cpp_header_mapping, _filter_header_cards
 
-    data = hdu_dict.get("data")
-    if not isinstance(data, Tensor) or data.is_floating_point() or data.is_complex():
+    data: Any = hdu_dict.get("data")
+    if getattr(getattr(data, "dtype", None), "kind", None) in ("i", "u", "b"):
+        # A file-backed image read as numpy: convert it with torch, like an
+        # in-memory tensor (int-to-float is the one rewrite that computes).
+        import torch
+
+        data = torch.as_tensor(data)
+    if not is_tensor(data) or data.is_floating_point() or data.is_complex():
         return False
+    import torch
+
     replay = hdu_dict.get("_replay")
     cards = replay if replay is not None else Header()
 

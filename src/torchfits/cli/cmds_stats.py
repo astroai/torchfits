@@ -6,6 +6,7 @@ import argparse
 from typing import Any
 
 import torchfits
+import torchfits.io
 
 from .common import (
     EXIT_OK,
@@ -72,7 +73,7 @@ def _pixel_stats(tensor: Any) -> dict[str, Any]:
     """
     import numpy as np
 
-    pixels = tensor.reshape(-1).numpy()
+    pixels = np.asarray(tensor).reshape(-1)
     is_float = pixels.dtype.kind in "fc"
     total = int(pixels.size)
     chunks = range(0, total, _STATS_CHUNK)
@@ -132,7 +133,9 @@ def _pixel_stats(tensor: Any) -> dict[str, Any]:
 
 
 def _stats_one(path: str, hdu: str | None) -> list[dict[str, Any]]:
-    import torch
+    import numpy as np
+
+    from torchfits._native_arrays import numpy_export
 
     try:
         with torchfits.open(path) as hdul:
@@ -150,13 +153,15 @@ def _stats_one(path: str, hdu: str | None) -> list[dict[str, Any]]:
         if types[index] != "IMAGE":
             continue
         try:
-            tensor = torchfits.read_tensor(path, hdu=index)
+            # numpy computes the statistics: read without importing torch.
+            with numpy_export():
+                tensor = torchfits.io.read_tensor(path, hdu=index)
         except CliError:
             raise
         except Exception as exc:
             raise IoError(f"{path}:{index} {exc}") from exc
-        if not isinstance(tensor, torch.Tensor):
-            raise IoError(f"{path}:{index} read_tensor did not return a tensor")
+        if not isinstance(tensor, np.ndarray):
+            raise IoError(f"{path}:{index} read_tensor did not return an array")
         header = headers[index]
         records.append(
             {
@@ -179,7 +184,6 @@ def run(args: argparse.Namespace) -> int:
         paths,
         lambda path: _stats_one(path, args.hdu),
         file_jobs,
-        torch_runtime=True,
     )
     records = [record for chunk in chunks for record in chunk]
     emit_records(records, format=resolve_emit_format(args))

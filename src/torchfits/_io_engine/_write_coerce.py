@@ -10,8 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from torch import Tensor
-
+from .._native_arrays import is_tensor
 from ..hdu import HDUList, Header, TensorHDU
 from ._write_helpers import (
     QuantizeError,
@@ -23,6 +22,7 @@ from ._write_helpers import (
     _image_hdu_dict_for_fits_write,
     _merge_fits_write_header,
     _merged_write_header,
+    _ndarray_for_write,
     _ndarray_to_tensor,
     _require_image_hdu_dict_keys,
     _unsigned_image_storage_for_fits_write,
@@ -63,9 +63,9 @@ def compressed_hdus_for_write(data: Any, header: HeaderArg, quantize: Any) -> Li
     """HDUs for a tile-compressed write of a tensor, table, dict or HDU list."""
     import numpy as np
 
-    if isinstance(data, (Tensor, np.ndarray)):
+    if is_tensor(data) or isinstance(data, np.ndarray):
         if isinstance(data, np.ndarray):
-            data = _ndarray_to_tensor(data)
+            data = _image_payload(data, quantize)
         data, header = _apply_image_quantize(data, header, quantize)
         header = _drop_stale_integer_scale_cards(header, data)
         img, img_header = _unsigned_image_storage_for_fits_write(data)
@@ -101,6 +101,14 @@ def compressed_hdus_for_write(data: Any, header: HeaderArg, quantize: Any) -> Li
     )
 
 
+def _image_payload(arr: Any, quantize: Any = None) -> Any:
+    """A numpy image for the native writer: as is (no torch import), or as
+    a tensor when ``quantize=`` must pack it (the quantizer is torch code)."""
+    if quantize is not None:
+        return _ndarray_to_tensor(arr)
+    return _ndarray_for_write(arr)
+
+
 def image_hdu_dicts_for_write(
     data: Any, header: HeaderArg, quantize: Any
 ) -> List[Dict[str, Any]]:
@@ -108,12 +116,13 @@ def image_hdu_dicts_for_write(
 
     ``data`` is a tensor, an ndarray, an image dict ``{"data", "header"}``
     or an iterable of those (or of objects with a tensor ``.data``); dict
-    tables and :class:`HDUList` take their own writers.
+    tables and :class:`HDUList` take their own writers. Numpy images go to
+    the native writer as they are, so writing one never imports torch.
     """
     import numpy as np
 
     hdus_to_write: List[Dict[str, Any]] = []
-    if isinstance(data, Tensor):
+    if is_tensor(data):
         hdus_to_write.append(
             _image_hdu_dict_for_fits_write(data, header, quantize=quantize, native=True)
         )
@@ -121,7 +130,7 @@ def image_hdu_dicts_for_write(
     elif isinstance(data, np.ndarray):
         hdus_to_write.append(
             _image_hdu_dict_for_fits_write(
-                _ndarray_to_tensor(data), header, quantize=quantize, native=True
+                _image_payload(data, quantize), header, quantize=quantize, native=True
             )
         )
 
@@ -130,8 +139,8 @@ def image_hdu_dicts_for_write(
         _require_image_hdu_dict_keys(data)
         payload = data["data"]
         if isinstance(payload, np.ndarray):
-            payload = _ndarray_to_tensor(payload)
-        if not isinstance(payload, Tensor):
+            payload = _image_payload(payload, quantize)
+        elif not is_tensor(payload):
             raise TypeError("HDU dictionary 'data' must be a torch.Tensor")
         base = (
             _merged_write_header(data.get("header"), header)
@@ -144,7 +153,7 @@ def image_hdu_dicts_for_write(
             )
         )
 
-    elif hasattr(data, "__iter__") and not isinstance(data, (str, Tensor)):
+    elif hasattr(data, "__iter__") and not isinstance(data, str):
         if quantize is not None:
             raise QuantizeError(_MULTI_HDU_QUANTIZE)
         for n, item in enumerate(data):
@@ -154,8 +163,8 @@ def image_hdu_dicts_for_write(
                     _require_image_hdu_dict_keys(item)
                     payload = item["data"]
                     if isinstance(payload, np.ndarray):
-                        payload = _ndarray_to_tensor(payload)
-                    if isinstance(payload, Tensor):
+                        payload = _ndarray_for_write(payload)
+                    if is_tensor(payload) or isinstance(payload, np.ndarray):
                         base = (
                             _merged_write_header(item.get("header"), overlay)
                             if overlay
@@ -168,7 +177,7 @@ def image_hdu_dicts_for_write(
                         raise TypeError("HDU dictionary 'data' must be a torch.Tensor")
                 else:
                     raise ValueError("HDU dictionaries must contain a 'data' tensor")
-            elif isinstance(item, Tensor):
+            elif is_tensor(item):
                 hdus_to_write.append(
                     _image_hdu_dict_for_fits_write(
                         item,
@@ -176,7 +185,7 @@ def image_hdu_dicts_for_write(
                         native=True,
                     )
                 )
-            elif hasattr(item, "data") and isinstance(item.data, Tensor):
+            elif hasattr(item, "data") and is_tensor(item.data):
                 base = (
                     _merged_write_header(getattr(item, "header", None), overlay)
                     if overlay

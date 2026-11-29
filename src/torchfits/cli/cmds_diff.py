@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torchfits
+import torchfits.io
 
 from .common import EXIT_DIFF, EXIT_OK, IoError, UsageError, hdu_type_name
 
@@ -119,12 +120,16 @@ def _header_cards(
 
 
 def _read_image(path: str, index: int) -> Any:
-    import torch
+    """Pixels of one image HDU as a numpy array (no torch import)."""
+    import numpy as np
 
-    tensor = torchfits.read_tensor(path, hdu=index)
-    if not isinstance(tensor, torch.Tensor):
-        raise IoError(f"{path}:{index} read_tensor did not return a tensor")
-    return tensor
+    from torchfits._native_arrays import numpy_export
+
+    with numpy_export():
+        pixels = torchfits.io.read_tensor(path, hdu=index)
+    if not isinstance(pixels, np.ndarray):
+        raise IoError(f"{path}:{index} read_tensor did not return an array")
+    return pixels
 
 
 def _image_diffs(
@@ -150,8 +155,8 @@ def _image_diffs(
             f"HDU {index} image dtype: {str(tensor_a.dtype).replace('torch.', '')}"
             f" vs {str(tensor_b.dtype).replace('torch.', '')}"
         )
-    array_a = tensor_a.numpy()
-    array_b = tensor_b.numpy()
+    array_a = tensor_a
+    array_b = tensor_b
     if np.array_equal(array_a, array_b, equal_nan=True):
         return diffs
     floating = array_a.dtype.kind in "fc" or array_b.dtype.kind in "fc"

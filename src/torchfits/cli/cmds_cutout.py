@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 import torchfits
+import torchfits.io
 from torchfits._errors import HDUNotFoundError
 from torchfits._io_engine.paths import has_cfitsio_filter
 
@@ -155,6 +156,15 @@ def _read_box(path: str, hdu: int, box: tuple[int, int, int, int]) -> tuple[Any,
     that cannot be read that way (gzip, no Range support, VOSpace) is
     downloaded once and read locally.
     """
+    from torchfits._io_engine.paths import is_remote_read_url
+
+    # Cheap prefix test first: torchfits.data (the remote helpers' package)
+    # imports torch, which a local cutout never needs.
+    if not is_remote_read_url(path):
+        header = torchfits.read_header(path, hdu)
+        _check_box_intersects_image(box, header, path=path, hdu=hdu)
+        return header, torchfits.io.read_subset(path, hdu, *box)
+
     from torchfits.data.remote import is_remote_url, resolve_local_path
 
     if is_remote_url(path):
@@ -177,10 +187,10 @@ def _read_box(path: str, hdu: int, box: tuple[int, int, int, int]) -> tuple[Any,
             header = torchfits.read_header(local.path, index)
             _check_box_intersects_image(box, header, path=path, hdu=hdu)
             ensure_subset(local, index, *box)
-            return header, torchfits.read_subset(local.path, index, *box)
+            return header, torchfits.io.read_subset(local.path, index, *box)
     header = torchfits.read_header(path, hdu)
     _check_box_intersects_image(box, header, path=path, hdu=hdu)
-    return header, torchfits.read_subset(path, hdu, *box)
+    return header, torchfits.io.read_subset(path, hdu, *box)
 
 
 def _cutout_one(
@@ -207,18 +217,23 @@ def _cutout_one(
             "cutout needs a CFITSIO section "
             "(e.g. image.fits[10:100,20:200]) or --box x1,y1,x2,y2"
         )
+    from torchfits._native_arrays import numpy_export
+
     try:
-        if sectioned:
-            header = torchfits.read_header(input_path, hdu)
-            tensor = torchfits.read_tensor(input_path, hdu=hdu)
-        else:
-            assert box is not None  # guarded above
-            x1, y1, x2, y2 = _parse_box(box)
-            header, tensor = _read_box(input_path, hdu, (x1, y1, x2, y2))
-            # Keep the stamp on the sky, as CFITSIO does for a section.
-            _shift_crpix(header, x1, y1)
+        # The pixels only move between files: read them as numpy (the same
+        # decoded buffer a tensor would wrap), so cutout never imports torch.
+        with numpy_export():
+            if sectioned:
+                header = torchfits.read_header(input_path, hdu)
+                pixels = torchfits.io.read_tensor(input_path, hdu=hdu)
+            else:
+                assert box is not None  # guarded above
+                x1, y1, x2, y2 = _parse_box(box)
+                header, pixels = _read_box(input_path, hdu, (x1, y1, x2, y2))
+                # Keep the stamp on the sky, as CFITSIO does for a section.
+                _shift_crpix(header, x1, y1)
         drop_data_range_cards(header)
-        torchfits.write_tensor(output_path, tensor, header=header, overwrite=True)
+        torchfits.io.write(output_path, pixels, header=header, overwrite=True)
     except UsageError:
         raise
     except HDUNotFoundError as exc:
@@ -241,6 +256,5 @@ def run(args: argparse.Namespace) -> int:
         pairs,
         lambda pair: _cutout_one(pair, hdu=int(args.hdu), box=args.box),
         file_jobs,
-        torch_runtime=True,
     )
     return EXIT_OK

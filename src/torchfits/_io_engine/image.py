@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Sequence, Tuple, Union, cast
-
-import torch
-from torch import Tensor
+from typing import TYPE_CHECKING, Any, Callable, Sequence, Tuple, Union, cast
 
 import torchfits._C as _cpp
+
+from .._native_arrays import LazyModule
+
+if TYPE_CHECKING:
+    import torch
+    from torch import Tensor
+else:
+    # Torch-free at import: inside ``_native_arrays.numpy_export()`` a read
+    # returns numpy (the CLI's pixel-moving commands never load torch).
+    torch = LazyModule("torch")
 
 from ..hdu import Header
 from .device import (
@@ -58,9 +65,9 @@ def dispatch_read_image_cpp(
     """Dispatch the correct C++ function for low-level image reading."""
     if raw_scale:
         if not mmap:
-            return cast(Tensor, cpp.read_full_unmapped_raw(path, hdu))
-        return cast(Tensor, cpp.read_full_raw(path, hdu, mmap))
-    return cast(Tensor, cpp.read_full(path, hdu, mmap))
+            return cast("Tensor", cpp.read_full_unmapped_raw(path, hdu))
+        return cast("Tensor", cpp.read_full_raw(path, hdu, mmap))
+    return cast("Tensor", cpp.read_full(path, hdu, mmap))
 
 
 def read_image(
