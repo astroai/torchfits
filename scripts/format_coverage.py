@@ -287,12 +287,17 @@ FEATURES: tuple[Feature, ...] = (
             "tests/test_remote_partial.py::test_compressed_cutout_fetches_only_the_tiles_it_needs",
         ),
     ),
-    # -- not in 1.4.0 ---------------------------------------------------------
     Feature(
         "Time columns (`TIMESYS`, `MJDREF`, `TIMEUNIT`) as timestamps",
-        "Not supported",
-        "Time columns read as their stored numbers; convert with astropy `Time` or pandas",
+        "Supported (opt-in)",
+        "`time_columns=` on `table.read` / `scan` / `to_pandas` / `to_polars` and the root `to_arrow`: Arrow timestamps from the FITS 4.0 time keywords (metadata only, no WCS); UTC is `tz=\"UTC\"` with leap seconds counted, other uniform scales are naive with the scale in the field metadata; `UT1` and `LOCAL` are refused. See [Time columns](api-tables.md#time-columns)",
+        (
+            "tests/test_table_time_columns.py::test_relative_tt_times_use_the_split_reference_and_timezero",
+            "tests/test_table_time_columns.py::test_utc_offsets_count_leap_seconds",
+            "tests/test_table_time_columns.py::test_matches_astropy_fits_time_reader",
+        ),
     ),
+    # -- not in 1.4.0 ---------------------------------------------------------
     Feature(
         "Grouping tables (`GROUPING` convention)",
         "Not supported",
