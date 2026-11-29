@@ -97,6 +97,40 @@ jobs:
       - name: Pytest
         run: pytest tests/ -q -m "not performance"
 
+  # Every write path's output must pass fitsverify with zero errors and read
+  # back identically in astropy and fitsio (plan RE-4). The lane also runs in
+  # the matrix above, where those checkers are absent and skip; here they
+  # are installed and TORCHFITS_WRITE_VALIDITY_STRICT makes a missing one
+  # fail instead.
+  write-validity:
+    name: Write validity (fitsverify, astropy, fitsio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Resolve supported torch range
+        run: python scripts/release_lane.py --print-pins | tee -a "$GITHUB_ENV"
+      - name: Vendor CFITSIO
+        run: bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fitsverify
+          python -m pip install --upgrade pip wheel setuptools
+          pip install "torch$TORCH_TESTED_PIN" --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pytest nanobind scikit-build-core psutil pyarrow astropy fitsio
+          pip install -e . --no-build-isolation
+      - name: Write validity
+        env:
+          KMP_DUPLICATE_LIB_OK: "TRUE"
+          TORCHFITS_WRITE_VALIDITY_STRICT: "1"
+        run: |
+          fitsverify 2>&1 | head -3 || true
+          pytest tests/test_write_validity.py -q -rs
+
   # Wheels are otherwise built only on a `v*` tag, so a packaging regression
   # (dropped py.typed, missing native stub, absent vendored-CFITSIO licence,
   # stale metadata version) would first appear during a release. Build one
