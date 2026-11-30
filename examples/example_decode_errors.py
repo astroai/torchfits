@@ -73,8 +73,12 @@ def main() -> None:
         # Streaming readers and converters take the same keywords.
         batch = next(iter(torchfits.table.scan(path, decode_errors="replace")))
         assert batch.column("NAME")[1].as_py() == "Caf�#"
-        frame = torchfits.table.to_pandas(path, encoding="latin-1")
-        assert frame["NAME"].tolist()[1] == "Café#"
+        try:
+            frame = torchfits.table.to_pandas(path, encoding="latin-1")
+        except ImportError:
+            print("to_pandas: skipped (pandas is not installed)")
+        else:
+            assert frame["NAME"].tolist()[1] == "Café#"
 
         # Tensor readers return the raw bytes (uint8), so they never decode.
         raw = torchfits.table.read_torch(path, columns=["NAME"])["NAME"]
