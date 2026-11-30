@@ -30,6 +30,7 @@ from ._table.interop import (
     write_csv,
     write_ipc,
     write_parquet,
+    write_votable,
 )
 from ._table.read import (
     dataset,
@@ -133,4 +134,5 @@ __all__ = [
     "write_csv",
     "write_ipc",
     "write_parquet",
+    "write_votable",
 ]

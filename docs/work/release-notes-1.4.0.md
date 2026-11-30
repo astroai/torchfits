@@ -413,6 +413,10 @@ lists every FITS structure and convention with the tests that cover it.
   `convert --row-slice` 0.19 s instead of 1.39 s. In Python, `write()` of
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
+- **VOTable output.** `torchfits convert cat.fits cat.vot` (or `--to
+  votable`) and `torchfits.table.write_votable()` write a VOTable 1.4
+  document, streamed batch by batch, with exact datatypes, `TUNITn` units,
+  `TDIMn` array shapes and null cells (STILTS `tcopy ofmt=votable`).
 - **Header templates.** `torchfits setkey --template FILE` applies a
   batch of edits in `fthedit @file` / CFITSIO template syntax (`KEY = value
   / comment`, `-KEY`, `-OLD NEW`, `HISTORY` and `COMMENT` lines), validated

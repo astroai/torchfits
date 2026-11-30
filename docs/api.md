@@ -66,7 +66,7 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Dataframe columns as tensors | `table.read_torch(path, hdu=1, columns=None)` | [Tables](api-tables.md#tableread_torch) |
 | Stream tensor-column chunks | `table.scan_torch(path, hdu=1, batch_size=65536, where=None)` | [Tables](api-tables.md#tablescan_torch) |
 | Write a table | `table.write(path, data, overwrite=False)` | [Tables](api-tables.md#tablewrite) |
-| Convert a table to Parquet / CSV / Arrow | `table.write_parquet(dest, path)` / `write_csv` / `write_ipc` | [Tables](api-tables.md#convert-to-parquet-csv-or-arrow) |
+| Convert a table to Parquet / CSV / Arrow / VOTable | `table.write_parquet(dest, path)` / `write_csv` / `write_ipc` / `write_votable` | [Tables](api-tables.md#convert-to-parquet-csv-or-arrow) |
 | Stream batches into a new table | `table.writer(path)` / `table.write(path, batches)` | [Tables](api-tables.md#tablewriter) |
 | N-D cells (`TDIM`) | `table.read_torch(path, shape_cells=True)` | [Tables](api-tables.md#n-d-cells-tdim) |
 | Astropy Table | `table.read_astropy(path, hdu=1)` | [Tables](api-tables.md#astropy) |
@@ -275,6 +275,7 @@ against the live annotations, so it cannot drift.
 | `table.write_parquet()` | `None` |
 | `table.write_csv()` | `None` |
 | `table.write_ipc()` | `None` |
+| `table.write_votable()` | `None` |
 | `table.append_rows()` | `None` |
 | `table.insert_rows()` | `None` |
 | `table.update_rows()` | `None` |

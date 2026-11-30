@@ -381,7 +381,7 @@ torchfits cutout *.fits --box 100,100,256,256 --out-dir /tmp/cutouts -J 0
 
 ### `convert`
 
-Converts FITS binary/ASCII tables to modern data science formats (Parquet, CSV, TSV, Arrow IPC) with optional in-engine row filtering, or renders 1–7 band RGB PNG images.
+Converts FITS binary/ASCII tables to modern data science formats (Parquet, CSV, TSV, Arrow IPC) or VOTable with optional in-engine row filtering, or renders 1–7 band RGB PNG images.
 
 #### Table Conversion & Filtering
 ```bash
@@ -400,7 +400,19 @@ torchfits convert catalog.fits part.csv --row-slice 1000:2000
 
 # Append the rows of several tables into one (ftmerge / STILTS tcat)
 torchfits convert tile1.fits tile2.fits tile3.fits merged.fits -e 1
+
+# VOTable for Virtual Observatory tools (TOPCAT, Aladin, TAP uploads)
+torchfits convert catalog.fits catalog.vot -c RA,DEC,MAG_G
 ```
+
+`--to votable` (or a `.vot`, `.votable` or `.xml` OUTPUT) writes a VOTable 1.4
+document with `TABLEDATA` rows, streamed batch by batch: each column's
+`datatype` holds its values exactly (`boolean`, `unsignedByte`, `short`,
+`int`, `long`, `float`, `double`, `char`), `TUNITn` becomes `unit`, vector
+cells get `arraysize` (their `TDIMn` shape when they have one), nulls are
+empty cells and the table is named after the HDU's `EXTNAME`. A column
+VOTable cannot hold (an array of strings, say) is a usage error (exit `2`)
+naming it.
 
 `--row-slice START:STOP` exports the 0-based, half-open row range
 `[START, STOP)`; either end may be left out (`:100` is the first 100 rows,

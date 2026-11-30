@@ -1030,8 +1030,8 @@ is clipped with a `RuntimeWarning`.
 
 ### Convert to Parquet, CSV or Arrow
 
-One call converts a FITS table: `write_parquet`, `write_csv` and `write_ipc`
-take the FITS path as their data argument and forward `hdu=`, `columns=` and
+One call converts a FITS table: `write_parquet`, `write_csv`, `write_ipc` and
+`write_votable` take the FITS path as their data argument and forward `hdu=`, `columns=` and
 `where=` to the read (the same path as `torchfits convert`). `stream=True`
 converts batch by batch for a table larger than memory.
 
@@ -1208,6 +1208,7 @@ torchfits.table.write_parquet("out.parquet", "catalog.fits", hdu=1)
 torchfits.table.write_parquet("bright.parquet", "catalog.fits", where="MAG < 20")
 torchfits.table.write_csv("bright.csv", "catalog.fits", where="MAG < 20")
 torchfits.table.write_ipc("bright.arrow", "catalog.fits", where="MAG < 20")
+torchfits.table.write_votable("bright.vot", "catalog.fits", where="MAG < 20")
 torchfits.table.write_parquet("cols.parquet", {"RA": [10.0, 11.0], "ID": [1, 2]})
 
 # Cache cleanup
@@ -1225,7 +1226,19 @@ such as `hdu`, `columns`, and `where` are forwarded to `table.read` or
 `table.reader`; keywords are rejected for already-materialized input. Set
 `stream=True` to write batches without materializing the full table.
 
-`write_parquet`, `write_csv`, and `write_ipc` write a local `dest` to a
+`torchfits.table.write_votable(dest, data, *, stream=False, name=None,
+**read_kwargs)` writes a VOTable 1.4 document (`TABLEDATA`) from the same
+inputs, to a path or a text file object. Each column is declared with the
+VOTable `datatype` that holds it exactly (`boolean`, `unsignedByte`, `short`,
+`int`, `long`, `float`, `double`, `char`; timestamps as ISO 8601 `char` with
+`xtype="timestamp"`), with `unit` from `TUNITn` and `arraysize` from vector
+cells (their `TDIMn` shape when they have one); nulls are empty cells and
+float NaN is `NaN`. `name` sets `<TABLE name=>` (default: a FITS input's
+`EXTNAME`). A column VOTable cannot hold (a decimal, an array of strings)
+raises `TypeError` naming it, and a `uint64` value past `2**63 - 1` raises
+`ValueError`, before anything is published.
+
+`write_parquet`, `write_csv`, `write_ipc` and `write_votable` write a local `dest` to a
 hidden temp file beside it and rename it into place only once the write
 finishes, so a failed export leaves an existing `dest` unchanged. The bytes
 are published as written (a `.gz` name is not gzip-wrapped).

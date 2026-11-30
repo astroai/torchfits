@@ -1,0 +1,128 @@
+"""``table.write_votable`` and ``torchfits convert ... out.vot`` (VOTable 1.4)."""
+
+from __future__ import annotations
+
+import io
+import math
+import xml.etree.ElementTree as ET
+
+import numpy as np
+import pyarrow as pa
+import pytest
+
+import torchfits
+from torchfits.cli.main import main
+
+NS = {"v": "http://www.ivoa.net/xml/VOTable/v1.3"}
+
+
+@pytest.fixture
+def catalog(tmp_path):
+    path = tmp_path / "cat.fits"
+    torchfits.table.write(
+        str(path),
+        {
+            "ID": np.arange(5, dtype=np.int64),
+            "RA": np.linspace(10.0, 11.0, 5),
+            "MAG": np.array([18.5, np.nan, 20.25, 21.0, 19.0], dtype=np.float32),
+            "FLAG": np.array([True, False, True, True, False]),
+            "NAME": np.array([b"a<b", b"c&d", b"e", b"f", b"g"]),
+            "VEC": np.arange(30, dtype=np.int16).reshape(5, 3, 2),
+            "U8": np.arange(5, dtype=np.uint8),
+        },
+        header={"EXTNAME": "OBJECTS", "TUNIT2": "deg"},
+    )
+    return path
+
+
+def _parse(text: str):
+    root = ET.fromstring(text)
+    table = root.find("v:RESOURCE/v:TABLE", NS)
+    fields = {f.get("name"): f.attrib for f in table.findall("v:FIELD", NS)}
+    rows = [
+        [td.text for td in tr.findall("v:TD", NS)]
+        for tr in table.findall("v:DATA/v:TABLEDATA/v:TR", NS)
+    ]
+    return root, table, fields, rows
+
+
+def test_votable_declares_types_units_shapes_and_rows(tmp_path, catalog):
+    out = tmp_path / "cat.vot"
+    torchfits.table.write_votable(str(out), str(catalog), stream=True)
+    root, table, fields, rows = _parse(out.read_text())
+    assert root.get("version") == "1.4" and table.get("name") == "OBJECTS"
+    assert fields["ID"]["datatype"] == "long"
+    assert fields["RA"]["datatype"] == "double" and fields["RA"]["unit"] == "deg"
+    assert fields["MAG"]["datatype"] == "float"
+    assert fields["FLAG"]["datatype"] == "boolean"
+    assert fields["NAME"]["datatype"] == "char" and fields["NAME"]["arraysize"] == "*"
+    assert fields["VEC"]["datatype"] == "short" and fields["VEC"]["arraysize"] == "2x3"
+    assert fields["U8"]["datatype"] == "unsignedByte"
+    assert len(rows) == 5
+    names = list(fields)
+    first = dict(zip(names, rows[0]))
+    assert first["ID"] == "0" and float(first["RA"]) == 10.0
+    assert first["FLAG"] == "T" and first["NAME"] == "a<b"  # escaped, parsed back
+    assert first["VEC"] == "0 1 2 3 4 5"
+    assert dict(zip(names, rows[1]))["MAG"] == "NaN"
+    assert dict(zip(names, rows[1]))["NAME"] == "c&d"
+
+
+def test_votable_from_arrow_with_nulls_and_selection(tmp_path, catalog):
+    buf = io.StringIO()
+    table = pa.table(
+        {
+            "a": pa.array([1, None, 3], type=pa.int32()),
+            "s": pa.array(["x", None, "z"]),
+            "l": pa.array([[1.0, 2.0], None, [3.0]]),
+        }
+    )
+    torchfits.table.write_votable(buf, table, name="T")
+    _, table_el, fields, rows = _parse(buf.getvalue())
+    assert fields["l"]["arraysize"] == "*"
+    assert rows[1] == [None, None, None]  # nulls are empty cells
+    assert rows[2] == ["3", "z", "3.0"]
+    out = tmp_path / "sel.vot"
+    torchfits.table.write_votable(
+        str(out),
+        str(catalog),
+        columns=["ID", "MAG"],
+        where="MAG > 19",
+        row_slice=(0, 4),
+    )
+    _, _, fields, rows = _parse(out.read_text())
+    assert list(fields) == ["ID", "MAG"]
+    assert [r[0] for r in rows] == ["2", "3"]
+
+
+def test_convert_writes_votable_by_extension(tmp_path, catalog):
+    for name in ("cat.vot", "cat.xml"):
+        out = tmp_path / name
+        assert main(["convert", str(catalog), str(out), "-c", "ID,RA"]) == 0
+        _, _, fields, rows = _parse(out.read_text())
+        assert list(fields) == ["ID", "RA"] and len(rows) == 5
+    out = tmp_path / "custom.txt"
+    assert main(["convert", str(catalog), str(out), "--to", "votable"]) == 0
+    assert out.read_text().startswith("<?xml")
+
+
+def test_votable_refuses_types_it_cannot_hold(tmp_path):
+    table = pa.table({"d": pa.array([1], type=pa.decimal128(5, 2))})
+    with pytest.raises(TypeError, match="'d'"):
+        torchfits.table.write_votable(str(tmp_path / "x.vot"), table)
+    assert not (tmp_path / "x.vot").exists()
+    big = pa.table({"u": pa.array([2**64 - 1], type=pa.uint64())})
+    with pytest.raises(ValueError, match="'u'"):
+        torchfits.table.write_votable(str(tmp_path / "y.vot"), big)
+    assert not (tmp_path / "y.vot").exists()
+
+
+def test_votable_reads_back_with_astropy(tmp_path, catalog):
+    votable = pytest.importorskip("astropy.io.votable")
+    out = tmp_path / "cat.vot"
+    torchfits.table.write_votable(str(out), str(catalog))
+    back = votable.parse_single_table(str(out)).to_table()
+    assert list(back["ID"]) == list(range(5))
+    assert str(back["RA"].unit) == "deg"
+    assert back["VEC"].shape == (5, 3, 2)
+    assert math.isnan(back["MAG"][1])

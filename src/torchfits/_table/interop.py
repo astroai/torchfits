@@ -329,6 +329,90 @@ def _feather_compression(compression: Optional[str]) -> Optional[str]:
     return None if compression == "uncompressed" else compression
 
 
+def write_votable(
+    dest: str,
+    data: str | Any | Iterable[Any],
+    *,
+    stream: bool = False,
+    name: Optional[str] = None,
+    **kwargs: Any,
+) -> None:
+    """Write table data as a VOTable 1.4 document (``TABLEDATA``).
+
+    Args:
+        dest: Destination path (published atomically) or a text file object.
+        data: FITS path, Arrow Table, reader, batch iterable, or column dict.
+        stream: Write batches without materializing the full table.
+        name: The ``<TABLE name=>``; defaults to a FITS input's ``EXTNAME``.
+
+    FITS units (``TUNITn``) become ``unit=`` attributes and vector / N-D
+    cells ``arraysize``; nulls are empty cells. Keyword arguments select from
+    a FITS path as :func:`torchfits.table.read` does.
+    """
+    from . import votable
+
+    pa = _require_pyarrow()
+    path = _as_input_path(data)
+    if path is not None:
+        kwargs.setdefault("include_fits_metadata", True)
+        if name is None:
+            name = _extname_of(path, kwargs.get("hdu", 1))
+        data = reader(path, **kwargs) if stream else read(path, **kwargs)
+    else:
+        _reject_detached_kwargs("write_votable", kwargs)
+        data = _column_dict_to_arrow(data)
+    if not stream:
+        data = _materialize_arrow_table(data)
+    schema = getattr(data, "schema", None)
+    batches: Any = _as_batch_iter(data)
+    if schema is None:
+        first = next(iter(batches), None)
+        if first is None:
+            raise ValueError("write_votable: an empty batch stream has no schema")
+        schema = first.schema
+        rest = batches
+
+        def chained() -> Iterator[Any]:
+            yield first
+            yield from rest
+
+        batches = chained()
+    if hasattr(batches, "read_next_batch"):
+        reader_ = batches
+
+        def drained() -> Iterator[Any]:
+            while True:
+                try:
+                    yield reader_.read_next_batch()
+                except StopIteration:
+                    return
+
+        batches = drained()
+    # Column types are checked before the first byte is written.
+    for field_ in schema:
+        votable._Field(pa, field_)
+    out_target = _as_input_path(dest)
+    if out_target is None:  # a text file object
+        votable.write_batches(dest, schema, batches, name=name)  # type: ignore[arg-type]
+        return
+    if "://" in out_target:
+        raise ValueError("write_votable writes a local path or a text file object")
+    with _atomic_output(dest) as temp_path:
+        with open(temp_path, "w", encoding="utf-8", newline="\n") as out:
+            votable.write_batches(out, schema, batches, name=name)
+
+
+def _extname_of(path: str, hdu: Any) -> Optional[str]:
+    """The ``EXTNAME`` of *path*'s HDU *hdu*, when it has one."""
+    import torchfits
+
+    try:
+        value = torchfits.read_header(path, hdu).get("EXTNAME")
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return None
+    return str(value).strip() if isinstance(value, str) and value.strip() else None
+
+
 def write_ipc(
     dest: str,
     data: str | Any | Iterable[Any],

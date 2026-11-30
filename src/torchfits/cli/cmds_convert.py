@@ -19,7 +19,7 @@ from .common import (
     staged_output,
 )
 
-_TABLE_FORMATS = ("parquet", "csv", "tsv", "arrow", "fits")
+_TABLE_FORMATS = ("parquet", "csv", "tsv", "arrow", "votable", "fits")
 _ALL_FORMATS = (*_TABLE_FORMATS, "png")
 _EXT_TO_FORMAT = {
     ".parquet": "parquet",
@@ -29,6 +29,9 @@ _EXT_TO_FORMAT = {
     ".arrow": "arrow",
     ".feather": "arrow",
     ".ipc": "arrow",
+    ".vot": "votable",
+    ".votable": "votable",
+    ".xml": "votable",
     ".fits": "fits",
     ".fit": "fits",
     ".png": "png",
@@ -38,7 +41,7 @@ _EXT_TO_FORMAT = {
 def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "convert",
-        help="convert FITS tables (parquet/csv/tsv/arrow/fits) or RGB→PNG",
+        help="convert FITS tables (parquet/csv/tsv/arrow/votable/fits) or RGB→PNG",
     )
     # nargs='+' would swallow a trailing positional output; resolve in run().
     parser.add_argument(
@@ -147,7 +150,7 @@ def _infer_format(output: str, to: str | None) -> str:
     if fmt is None:
         raise UsageError(
             "cannot infer convert format from output path; "
-            "pass --to parquet|csv|tsv|arrow|fits|png"
+            "pass --to parquet|csv|tsv|arrow|votable|fits|png"
         )
     return fmt
 
@@ -726,6 +729,12 @@ def _convert_table(args: argparse.Namespace, fmt: str) -> int:
             )
         elif fmt == "arrow":
             tf_table.write_ipc(args.output, source, stream=True, **selection)
+        elif fmt == "votable":
+            try:
+                tf_table.write_votable(args.output, source, stream=True, **selection)
+            except TypeError as exc:
+                # A column VOTable cannot hold: name it (usage, exit 2).
+                raise UsageError(str(exc)) from exc
         else:
             raise UsageError(f"unsupported table format: {fmt}")
     except ValueError as exc:

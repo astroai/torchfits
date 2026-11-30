@@ -107,7 +107,8 @@ number of header cards; `diff` removes it before comparing.
 
 | Task | Classic command | torchfits |
 |---|---|---|
-| Format conversion | `stilts tcopy in=cat.fits out=cat.csv` | `torchfits convert cat.fits cat.csv` (also `.parquet`, `.arrow`, `.tsv`, `.fits`) |
+| Format conversion | `stilts tcopy in=cat.fits out=cat.csv` | `torchfits convert cat.fits cat.csv` (also `.parquet`, `.arrow`, `.tsv`, `.vot`, `.fits`) |
+| VOTable output | `stilts tcopy in=cat.fits out=cat.vot ofmt=votable` | `torchfits convert cat.fits cat.vot` |
 | Row selection | `stilts tpipe in=cat.fits cmd='select "MAG < 18"' out=b.fits` | `torchfits convert cat.fits b.fits -w "MAG < 18"` |
 | Keep columns | `stilts tpipe in=cat.fits cmd='keepcols "RA DEC"' out=c.fits` | `torchfits convert cat.fits c.fits -c RA,DEC` |
 | First N rows | `stilts tpipe in=cat.fits cmd='head 100' out=h.fits` | `torchfits convert cat.fits h.fits --row-slice :100` |
