@@ -84,3 +84,19 @@ def test_test_mode_reports_every_codec_and_writes_nothing(tmp_path, capsys):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["f.fits", "img0.fits"]
     assert main(["compress", "-T", str(path)]) == 0
     assert "RICE_1" in capsys.readouterr().out
+
+
+def test_test_mode_measures_a_compressed_input_against_its_pixels(tmp_path, capsys):
+    """A .fz input is expanded once; every codec's ratio is against the
+    uncompressed bytes, so it matches the plain file's within the padding."""
+    (plain,) = _images(tmp_path, 1)
+    packed = tmp_path / "img0.fits.fz"
+    assert main(["compress", str(plain), str(packed), "--algorithm", "RICE_1"]) == 0
+    capsys.readouterr()
+    ratios = {}
+    for path in (plain, packed):
+        assert main(["compress", "-T", "--json", str(path)]) == 0
+        records = json.loads(capsys.readouterr().out)
+        ratios[path] = {r["algorithm"]: r["ratio"] for r in records if "ratio" in r}
+    for codec, ratio in ratios[plain].items():
+        assert ratios[packed][codec] == pytest.approx(ratio, rel=0.05), codec

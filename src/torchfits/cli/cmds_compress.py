@@ -836,6 +836,20 @@ def _check_input_rewrite(
             raise UsageError(f"{flag}: no such file: {path}")
 
 
+def _needs_expansion(path: str) -> bool:
+    """True for a gzip/bzip2-wrapped input or one with tile-compressed HDUs."""
+    with open(cfitsio_base_path(path), "rb") as handle:
+        magic = handle.read(3)
+    if magic[:2] == b"\x1f\x8b" or magic == b"BZh":
+        return True
+    with torchfits.open(path) as hdul:
+        return any(
+            is_compressed_image_header(hdu.header)
+            or _header_truthy(hdu.header.get("ZTABLE"))
+            for hdu in hdul
+        )
+
+
 def _test_codecs(
     args: argparse.Namespace, options: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -852,14 +866,21 @@ def _test_codecs(
     records: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="torchfits-test-") as scratch:
         for path in paths:
-            size = os.path.getsize(cfitsio_base_path(path))
+            # A tile-compressed or gzip/bzip2-wrapped input is expanded once,
+            # so every codec encodes the same uncompressed pixels without
+            # decoding the input again; ratios are against those bytes.
+            source = cfitsio_base_path(path)
+            if _needs_expansion(path):
+                source = os.path.join(scratch, "input.fits")
+                _decompress_file(path, source)
+            size = os.path.getsize(source)
             for codec in _available_codecs():
                 record: dict[str, Any] = {"file": path, "algorithm": codec}
                 out = os.path.join(scratch, f"{canonical_algorithm(codec)}.fits.fz")
                 try:
-                    _validate_compression_inputs([path], codec, None, options)
+                    _validate_compression_inputs([source], codec, None, options)
                     start = time.perf_counter()
-                    _compress_file(path, out, algorithm=codec, options=options)
+                    _compress_file(source, out, algorithm=codec, options=options)
                     record["seconds"] = round(time.perf_counter() - start, 4)
                     record["bytes"] = os.path.getsize(out)
                     record["ratio"] = round(size / max(1, record["bytes"]), 3)

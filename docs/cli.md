@@ -612,7 +612,7 @@ without writing the output.
 | `--table-rows N` | about 10 MB of rows | Rows per table tile; requires `--table` or `--table-only` (alone it is a usage error, exit `2`) |
 | `-F`, `--in-place` | off | Rewrite each INPUT under its own name, like `fpack -F`: the compressed file replaces it atomically once complete. Takes one or more INPUTs and no output (`-o`/`--out-dir` are a usage error, exit `2`) |
 | `-D`, `--delete-input` | off | Delete each INPUT once its output is complete, like `fpack -D`; an INPUT whose output failed is kept. Not with `-F` |
-| `-T`, `--test` | off | Write nothing: compress each INPUT with every codec (honouring `-t`, `-q` and the other options) in a scratch directory and report the ratio (input bytes / output bytes), output size and time, like `fpack -T`; `-f json`/`--json`/`--jsonl` emit records (`file`, `algorithm`, `ratio`, `bytes`, `seconds`, or `error` for a codec the input cannot use) |
+| `-T`, `--test` | off | Write nothing: compress each INPUT with every codec (honouring `-t`, `-q` and the other options) in a scratch directory and report the ratio (uncompressed input bytes / output bytes; a tile-compressed or gzip input is expanded once first), output size and time, like `fpack -T`; `-f json`/`--json`/`--jsonl` emit records (`file`, `algorithm`, `ratio`, `bytes`, `seconds`, or `error` for a codec the input cannot use) |
 
 ```bash
 # Compress losslessly with default GZIP_1
