@@ -83,6 +83,16 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
         help="delete keyword(s); repeatable",
     )
     parser.add_argument(
+        "--template",
+        metavar="FILE",
+        help=(
+            "apply the edits listed in FILE, one per line (fthedit / CFITSIO "
+            "template syntax): 'KEY = value / comment' sets, '-KEY' deletes, "
+            "'-OLD NEW' renames, 'HISTORY text' / 'COMMENT text' append; "
+            "blank lines and lines starting with '#' are skipped"
+        ),
+    )
+    parser.add_argument(
         "--checksum",
         action="store_true",
         help=(
@@ -131,6 +141,99 @@ def _parse_value(raw: str) -> Any:
     return raw
 
 
+_TEMPLATE_INT = re.compile(r"[+-]?[0-9]+")
+_TEMPLATE_FLOAT = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[EeDd][+-]?[0-9]+)?")
+
+
+def _template_value(text: str, where: str) -> tuple[Any, str | None]:
+    """``value [/ comment]`` of a template line as (value, comment)."""
+    text = text.strip()
+    if text.startswith("'"):
+        # A FITS string: '' is a quote inside it; the comment follows it.
+        i, chars = 1, []
+        while True:
+            j = text.find("'", i)
+            if j < 0:
+                raise UsageError(f"{where}: unterminated string value")
+            chars.append(text[i:j])
+            if text[j + 1 : j + 2] == "'":
+                chars.append("'")
+                i = j + 2
+                continue
+            rest = text[j + 1 :].strip()
+            break
+        value: Any = "".join(chars).rstrip()
+        if rest and not rest.startswith("/"):
+            raise UsageError(f"{where}: unexpected text after the string: {rest!r}")
+        comment = rest[1:].strip() if rest else None
+        return value, comment or None
+    raw, slash, comment_text = text.partition("/")
+    raw = raw.strip()
+    comment = comment_text.strip() if slash else None
+    if not raw:
+        raise UsageError(f"{where}: no value")
+    if raw in ("T", "F"):
+        value = raw == "T"
+    elif _TEMPLATE_INT.fullmatch(raw):
+        value = int(raw)
+    elif _TEMPLATE_FLOAT.fullmatch(raw):
+        value = float(raw.replace("D", "E").replace("d", "e"))
+        if not math.isfinite(value):
+            raise UsageError(f"{where}: {raw!r} overflows a FITS floating-point value")
+    else:
+        value = raw  # an unquoted word is a string, as in CFITSIO templates
+    return value, comment or None
+
+
+def _read_template(path: str) -> dict[str, list[Any]]:
+    """The edits of an fthedit / CFITSIO-style template file."""
+    try:
+        with open(path, encoding="ascii") as handle:
+            lines = handle.read().splitlines()
+    except UnicodeDecodeError:
+        raise UsageError(
+            f"--template {path}: FITS headers hold ASCII text only"
+        ) from None
+    except OSError as exc:
+        raise UsageError(f"--template {path}: {exc.strerror or exc}") from None
+    out: dict[str, list[Any]] = {
+        "sets": [],
+        "deletes": [],
+        "renames": [],
+        "history": [],
+        "comments": [],
+    }
+    for number, line in enumerate(lines, start=1):
+        where = f"--template {path}:{number}"
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if text.startswith("-"):
+            names = text[1:].split()
+            if len(names) == 1:
+                out["deletes"].append(names[0])
+            elif len(names) == 2:
+                out["renames"].append((names[0], names[1]))
+            else:
+                raise UsageError(f"{where}: '-KEY' deletes, '-OLD NEW' renames")
+            continue
+        head = text[:8].strip().upper()
+        if head in ("HISTORY", "COMMENT") and text[:8].upper().startswith(head):
+            target = "history" if head == "HISTORY" else "comments"
+            out[target].append(text[8:].strip())
+            continue
+        if "=" in text and not text.startswith("'"):
+            key, _, rest = text.partition("=")
+        else:
+            key, _, rest = text.partition(" ")
+        key = key.strip()
+        if not key:
+            raise UsageError(f"{where}: no keyword")
+        value, comment = _template_value(rest, where)
+        out["sets"].append((key, value, comment))
+    return out
+
+
 def _parse_hdus(spec: str, n_hdus: int, path: str | None = None) -> list[int]:
     text = spec.strip().lower()
     if text in {"all", "*"}:
@@ -166,15 +269,17 @@ def _prepare_edits(
     rename: str | None,
     delete_keys: list[str],
     stamp: bool = False,
+    template: dict[str, list[Any]] | None = None,
 ) -> HeaderEdit:
     """Normalize and validate the file-independent parts of an edit request."""
-    renames: list[tuple[str, str]] = []
+    template = template or {}
+    renames: list[tuple[str, str]] = list(template.get("renames", ()))
     if rename is not None:
         if "=" not in rename:
             raise UsageError("--rename must be OLD=NEW")
         old_raw, _, new_raw = rename.partition("=")
         renames.append((old_raw, new_raw))
-    sets: list[tuple[str, Any, None]] = []
+    sets: list[tuple[str, Any, str | None]] = list(template.get("sets", ()))
     if key is not None:
         if value is None:  # unreachable: run() validates --key/--value pairing
             raise UsageError("--key requires --value")
@@ -182,8 +287,10 @@ def _prepare_edits(
     try:
         return prepare_edit(
             sets=sets,
-            deletes=delete_keys,
+            deletes=[*template.get("deletes", ()), *delete_keys],
             renames=renames,
+            history=template.get("history", ()),
+            comments=template.get("comments", ()),
             stamp=stamp,
             stamp_option="--checksum",
         )
@@ -246,9 +353,17 @@ def _edit_one(job: tuple[str, str, str, HeaderEdit]) -> None:
 
 def run(args: argparse.Namespace) -> int:
     delete_keys = list(args.delete or [])
-    if not args.key and not args.rename and not delete_keys and not args.checksum:
+    template = _read_template(args.template) if args.template else None
+    if (
+        not args.key
+        and not args.rename
+        and not delete_keys
+        and not args.checksum
+        and not template
+    ):
         raise UsageError(
-            "provide --key/--value, --rename OLD=NEW, --delete KEY, and/or --checksum"
+            "provide --key/--value, --rename OLD=NEW, --delete KEY, --template "
+            "FILE and/or --checksum"
         )
     if args.key and args.value is None:
         raise UsageError("--value is required with --key")
@@ -260,6 +375,7 @@ def run(args: argparse.Namespace) -> int:
         rename=args.rename,
         delete_keys=delete_keys,
         stamp=bool(args.checksum),
+        template=template,
     )
 
     paths = expand_at_list_paths(resolve_paths(args.inputs, use_stdin=args.stdin))

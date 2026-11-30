@@ -413,6 +413,10 @@ lists every FITS structure and convention with the tests that cover it.
   `convert --row-slice` 0.19 s instead of 1.39 s. In Python, `write()` of
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
+- **Header templates.** `torchfits setkey --template FILE` applies a
+  batch of edits in `fthedit @file` / CFITSIO template syntax (`KEY = value
+  / comment`, `-KEY`, `-OLD NEW`, `HISTORY` and `COMMENT` lines), validated
+  together before anything is written.
 - **fpack -T, -F and -D.** `torchfits compress -T` reports every codec's
   ratio and time on each input without writing anything (`--json` for
   records); `-F`/`--in-place` rewrites each input under its own name

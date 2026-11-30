@@ -747,6 +747,26 @@ Inserts, updates, renames, or deletes header keywords in place via CFITSIO card 
 Set a keyword with `-k` / `--key KEY` and `--value VALUE`, rename it with
 `--rename OLD=NEW`, delete it with `--delete KEY`.
 
+`--template FILE` applies a batch of edits from a file, one per line, in the
+syntax of `fthedit @file` and CFITSIO header templates (combinable with the
+flags above; every edit is validated before anything is written):
+
+```text
+# blank lines and lines starting with '#' are skipped
+OBJECT  = 'NGC 224'   / target name    # set, with a comment
+EXPTIME = 30.5                         # T/F, integers, floats (1.5D0 too)
+FILTER  r                              # '=' is optional; a bare word is a string
+HIERARCH ESO DET CHIP = 'CCD1'
+-JUNK                                  # delete
+-OLDKEY NEWKEY                         # rename
+HISTORY  reprocessed with torchfits    # append HISTORY / COMMENT cards
+```
+
+(The `#` notes above are for this page; in a template a `#` only starts a
+comment line.) A line the syntax does not allow -- an unterminated string,
+text after a string value, `-A B C` -- or a structural keyword is a usage
+error (exit `2`) naming the file and line, and nothing is written.
+
 Structural keywords describe the data layout and cannot be set, renamed, or
 deleted: `SIMPLE`, `XTENSION`, `BITPIX`, `NAXIS`, `NAXISn`, `PCOUNT`, `GCOUNT`,
 `TFIELDS`, `TFORMn`, `TBCOLn`, `EXTEND`, `THEAP`, and, on tile-compressed HDUs,

@@ -98,8 +98,10 @@ number of header cards; `diff` removes it before comparing.
 | Append the rows of several tables | `ftmerge a.fits[1],b.fits[1] out.fits` | `torchfits convert a.fits b.fits out.fits` |
 | Image arithmetic | `ftimgcalc` / IRAF `imarith` | `torchfits arith a.fits b.fits --op sub -o diff.fits` |
 
-`fthedit` reads many edits from a template file; `setkey` takes one `--key`
-per run (plus any number of `--delete`), so loop over the edits in the shell.
+`fthedit 'in.fits[1]' @edits.txt` applies many edits from a template file;
+`torchfits setkey in.fits -e 1 --template edits.txt` reads the same syntax
+(`KEY = value / comment`, `-KEY`, `-OLD NEW`, `HISTORY text`,
+`COMMENT text`; see [`setkey`](cli.md#setkey)).
 
 ### STILTS (`tcopy`, `tpipe`, `tcat`)
 
