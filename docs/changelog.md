@@ -167,7 +167,8 @@ CFITSIO, astropy and fitsio.
 
 - **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
   byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on
-  the image, tensor, cube and multi-band datasets, derived on first use) keeps a decoded
+  the image, tensor, cube, multi-band and table datasets, derived on
+  first use) keeps a decoded
   copy of each file in the cache as native-endian, page-aligned arrays with
   a checksum per block, and a read maps its pages with no copy; with
   `make_loader(..., device="cuda")` a batch goes from the page cache into
@@ -235,6 +236,10 @@ CFITSIO, astropy and fitsio.
   native read: about 12 µs for a 10×10 image, was about 27 µs, where
   `fitsio.read` takes about 22 µs. `mmap=False` column projections read the
   table in parallel tiles.
+- **Staging many small files.** `stage()` of many small filesystem files
+  records them in one batch manifest instead of a lock file and a sidecar
+  per file: 2000 files of 23 KB stage in 0.25 s instead of 0.45 s here, and
+  leave 2003 files in the cache directory instead of 6000.
 - **Leaner tiny writes.** A `write()` of a new small file skips the
   realpath walk: about 83 µs for an 8 × 8 image, was about 88 µs (fitsio,
   which writes in place rather than atomically, about 57 µs).
@@ -319,7 +324,9 @@ CFITSIO, astropy and fitsio.
   `TDIM` survives an Arrow round trip. Nulls inside vector and N-D Arrow
   cells no longer turn the column variable-length: `table.write` and the
   streaming `table.writer` store them as NaN (floats) or a `TNULL` sentinel
-  (integers) in the fixed `TFORM`.
+  (integers) in the fixed `TFORM`. Boolean nulls, scalar or vector, are
+  written as the FITS logical null (byte `0`, as CFITSIO writes it) instead
+  of failing; torchfits, astropy and fitsio all read it back as `False`.
 - **Random groups, `A3DTABLE`, `INHERIT`, long strings.** Random groups
   (UVFITS) read: `torchfits.read(path, hdu=0)` returns a `RandomGroups` with
   the data as a `(GCOUNT, ...)` tensor and the group parameters by name
@@ -400,7 +407,8 @@ lists every FITS structure and convention with the tests that cover it.
   fixture.
 - **Batch progress.** The multi-file commands take `--progress`
   (`[k/N] INPUT` on stderr, stdout stays machine-readable); a Ctrl-C leaves
-  only complete outputs.
+  only complete outputs. Inside one long input, `compress` reports the
+  tiles encoded and `verify` the bytes checksummed, once a second.
 - **CLI commands start without PyTorch.** `compress`, `decompress`,
   `cutout`, `diff`, `stats` and `convert` (table to FITS) move pixels as
   NumPy arrays and no longer import `torch` (~1 s), like `info`, `header`,
@@ -462,9 +470,9 @@ lists every FITS structure and convention with the tests that cover it.
 - **Progress and cancellation.** `table.write(..., progress=)` reports rows
   written as a stream is consumed (a `torchfits.Progress` event; raising
   from it cancels the write with nothing published), and `stage(...,
-  progress=)` reports sources staged, with the same event type
-  (`unit="rows"` or `"sources"`; `torchfits.staging.StageProgress` is an
-  alias). A Ctrl-C anywhere in a write or a CLI
+  progress=)` reports sources staged as a `torchfits.staging.StageProgress`,
+  a `torchfits.Progress` with the per-source details added, so one callback
+  type serves both. A Ctrl-C anywhere in a write or a CLI
   batch leaves only complete outputs and no temp files.
 - **Typed for users.** Code calling the public API passes `mypy --strict`:
   `read_header()` returns `Header`, `read_tensor()` / `read_subset()` a
@@ -716,9 +724,11 @@ The full list, with what to change, is in
   in `extern/patches/` and will be dropped as upstream releases carry them.
 - **Platforms.** Linux (`x86_64`, `aarch64`) and macOS 14+ (`arm64`), as
   before.
-  Windows is not supported in this release candidate (no wheels or CI lane;
-  planned before the final 1.4.0);
-  use astropy or fitsio there.
+  Windows is not supported in this release candidate (no wheels or required
+  CI lane; planned before the final 1.4.0);
+  use astropy or fitsio there. The Python file layer already runs without
+  POSIX `pread`/`pwrite` and opens files in binary mode, and a manual Windows
+  build lane is in place for the native port.
 - **Decisions kept for 1.x.** `shape_cells=False` stays the default through
   1.x, and `NOT (...)` in `where=` keeps SQL three-valued
   logic with nulls.
@@ -727,6 +737,7 @@ The full list, with what to change, is in
   fixes and its CFITSIO version. There is no 1.5; 2.0 is direct-to-GPU reads.
 
 ### Docs
+- work: Windows port audit and plan
 - work: Correct the tiny-write figure
 - work: List the steps from 1.4.0rc1 to the final tag
 - Plan everything incremental for 1.4.0; 2.0 is direct-to-GPU only
@@ -794,6 +805,7 @@ The full list, with what to change, is in
 - api: Correct read_batch_info and row_slice claims; add 1.4.0 quick paths
 - roadmap: Describe what 1.4.0 delivers and the 1.4.x patch line
 ### Fixed
+- io: Type the preadv fallback for mypy
 - table: Name the column for boolean nulls from pandas and column lists
 - cli: Refuse -F/-D with --split hdu and an empty setkey template
 - table: Write null array elements of VOTable cells as declared sentinels
@@ -965,6 +977,9 @@ The full list, with what to change, is in
 - data: Make Band's planes keyword-only, as documented
 - image: Name ImageWriter.write's box origin start=, like write_subset
 ### Performance
+- stage: Record many small staged files in one batch manifest
+- cli: Expand a compressed input once for compress -T
+- table: Format VOTable numeric and boolean columns a column at a time
 - data: Fetch multiband raw files only when needed; defer table window reads
 - image: Convert int_to_float bands without rebuilding the header
 - write: Skip the realpath walk and cache stats for a new file
@@ -1046,6 +1061,11 @@ The full list, with what to change, is in
 - cli: Open an image section once in torchfits cutout
 - cli: Keep the HTTP stack out of CLI startup and local commands
 ### Added
+- io: Portable positional file I/O for Windows; manual Windows lane
+- cli: Report tiles and bytes inside one long compress or verify
+- data: Blocks cache layout for tables; cache_layout= on the table datasets
+- table: Write boolean nulls as FITS logical nulls
+- api: Make StageProgress a subclass of torchfits.Progress
 - table: Write VOTable 1.4 from table.write_votable and torchfits convert
 - cli: Apply fthedit-style template files with setkey --template
 - cli: Add fpack -T/-F/-D equivalents to compress and decompress
