@@ -1483,3 +1483,54 @@ def test_compressed_table_window_fetches_only_its_tiles(server, ztable):
     )
     # A whole-table read still matches.
     assert T.read(url, hdu=1).equals(T.read(str(ztable), hdu=1))
+
+
+def test_where_scan_with_shape_cells_survives_fill_races(server, catalog, monkeypatch):
+    """A remote ``scan(where=, shape_cells=True)`` whose native reads are
+    refused by a range-cache fill race (another reader filling the same
+    cache file) resumes and yields exactly the rows of a local scan: the
+    filtered read falls back to the evaluator at the refused window, whose
+    row reads retry the race on a reopened handle."""
+    import pyarrow as pa
+
+    import torchfits._C as cpp
+    import torchfits.table as T
+
+    base, _log = server
+    url = f"{base}/catalog.fits"
+    kwargs = dict(
+        hdu=1,
+        columns=["INT", "VEC"],
+        where="INT > 3000",
+        row_slice=(0, 9000),
+        batch_size=2000,
+        shape_cells=True,
+    )
+
+    def table(batches):
+        return pa.Table.from_batches(list(batches)).combine_chunks()
+
+    expected = table(T.scan(str(catalog), **kwargs))
+    assert expected.column("VEC").type.list_size == 2  # TDIM (3,2): shaped
+    race = RuntimeError("FITS file was replaced on disk after this handle was opened")
+    calls = {
+        "read_fits_table_filtered_raw": 0,
+        "read_fits_table_rows_raw_from_handle": 0,
+    }
+    refuse = {
+        "read_fits_table_filtered_raw": {2},
+        "read_fits_table_rows_raw_from_handle": {2, 3},
+    }
+    for name in calls:
+
+        def flaky(*args, _real=getattr(cpp, name), _name=name, **kw):
+            calls[_name] += 1
+            if calls[_name] in refuse[_name]:
+                raise race
+            return _real(*args, **kw)
+
+        monkeypatch.setattr(cpp, name, flaky)
+    got = table(T.scan(url, **kwargs))
+    assert got.equals(expected)
+    assert calls["read_fits_table_filtered_raw"] == 2
+    assert calls["read_fits_table_rows_raw_from_handle"] > 3
