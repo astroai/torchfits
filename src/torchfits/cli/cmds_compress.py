@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -802,6 +803,12 @@ def _run_rewrite(
         if len(set(map(os.path.realpath, paths))) != len(paths):
             raise UsageError("-F/--in-place names the same INPUT twice")
         pairs = [(path, path) for path in paths]
+    elif delete_input and not (args.out or args.out_dir):
+        # Like fpack / funpack -D: every path is an INPUT, written beside
+        # itself as NAME.fz (compress) or NAME without .fz (decompress). Two
+        # paths are never INPUT OUTPUT here: that would delete one file and
+        # overwrite the other.
+        pairs = _delete_input_pairs(args, compress=isinstance(compress, str))
     else:
         pairs = _resolve_file_pairs(args, compress=isinstance(compress, str))
     if isinstance(compress, str):
@@ -811,21 +818,43 @@ def _run_rewrite(
     file_jobs = resolve_file_jobs(int(args.file_jobs), len(pairs))
     # Pixels move as numpy arrays and tile codecs run natively: no PyTorch.
     configure_torch_jobs(int(args.jobs))
+    stop = threading.Event()  # set by Ctrl-C or a failure under -J
 
     def one(pair: tuple[str, str]) -> None:
         _rewrite_file(
             pair[0], pair[1], compress=compress, options=options, tables=tables
         )
-        if delete_input:
-            # Only once the output is published: a failure above keeps it.
+        if delete_input and not stop.is_set():
+            # Only once the output is published, and never after Ctrl-C: a
+            # worker still finishing its file keeps its input.
             try:
                 os.unlink(pair[0])
             except OSError as exc:
                 raise IoError(f"{pair[0]}: output written, input not deleted: {exc}")
             torchfits.io._invalidate_path_caches(pair[0])
 
-    run_file_jobs(pairs, one, file_jobs)
+    run_file_jobs(pairs, one, file_jobs, stop=stop)
     return EXIT_OK
+
+
+def _delete_input_pairs(
+    args: argparse.Namespace, *, compress: bool
+) -> list[tuple[str, str]]:
+    """``(INPUT, OUTPUT)`` for -D without -o/--out-dir: each output beside
+    its input, named as fpack (``NAME.fz``) or funpack (``NAME`` from
+    ``NAME.fz``) name it."""
+    pairs = []
+    for path in map(str, args.paths):
+        output = _fz_name(path) if compress else _unfz_name(path)
+        if output == path:
+            why = "already ends in .fz" if compress else "has no .fz suffix to drop"
+            raise UsageError(
+                f"-D/--delete-input: {path} {why}; name the output with -o or --out-dir"
+            )
+        pairs.append((path, output))
+    if len({os.path.realpath(out) for _, out in pairs}) != len(pairs):
+        raise UsageError("-D/--delete-input: two INPUTs share an output name")
+    return pairs
 
 
 def _check_input_rewrite(

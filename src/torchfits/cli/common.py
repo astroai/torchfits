@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sys
+import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -582,6 +583,7 @@ def run_file_jobs(
     jobs: int,
     *,
     torch_runtime: bool = False,
+    stop: threading.Event | None = None,
 ) -> list[R]:
     """Run ``fn`` over ``items`` serially or via a thread pool.
 
@@ -594,6 +596,9 @@ def run_file_jobs(
     nothing to oversubscribe, so the thread count ``configure_torch_jobs``
     resolved from ``-j`` stays in force. Results keep input order. On the
     first worker failure, remaining futures are cancelled (best-effort).
+    *stop* is set when the run is interrupted or fails, before the workers
+    still running finish: an ``fn`` checks it before an irreversible step
+    (deleting an input).
     """
     if not items:
         return []
@@ -604,9 +609,14 @@ def run_file_jobs(
         torch_module = load_torch()
     if workers == 1:
         results = []
-        for done, item in enumerate(items, start=1):
-            results.append(fn(item))
-            _report_progress(done, len(items), item)
+        try:
+            for done, item in enumerate(items, start=1):
+                results.append(fn(item))
+                _report_progress(done, len(items), item)
+        except BaseException:
+            if stop is not None:
+                stop.set()
+            raise
         return results
 
     def _worker(item: T) -> R:
@@ -625,6 +635,8 @@ def run_file_jobs(
                 ordered[futures[fut]] = fut.result()
                 _report_progress(done, len(items), items[futures[fut]])
         except BaseException:
+            if stop is not None:
+                stop.set()
             for pending in futures:
                 pending.cancel()
             raise

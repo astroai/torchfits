@@ -43,10 +43,56 @@ def test_delete_input_only_after_the_output_is_complete(tmp_path):
     # A failed output keeps its input: PLIO_1 refuses floats.
     floats = tmp_path / "f.fits"
     torchfits.write(str(floats), torch.rand(8, 8))
-    code = main(
-        ["compress", "-D", "--algorithm", "PLIO_1", str(floats), str(tmp_path / "f.fz")]
+    code = main(["compress", "-D", "--algorithm", "PLIO_1", str(floats)])
+    assert code != 0 and floats.exists() and not (tmp_path / "f.fits.fz").exists()
+
+
+def test_delete_input_treats_every_path_as_an_input(tmp_path):
+    """Like fpack / funpack -D: two paths are two INPUTs, each written beside
+    itself -- never INPUT OUTPUT, which deleted one file and overwrote the
+    other."""
+    paths = _images(tmp_path)
+    data = [torchfits.read(str(p)) for p in paths]
+    assert main(["compress", "-D", *map(str, paths)]) == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "img0.fits.fz",
+        "img1.fits.fz",
+    ]
+    packed = sorted(tmp_path.iterdir())
+    assert main(["decompress", "-D", *map(str, packed)]) == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["img0.fits", "img1.fits"]
+    for path, expected in zip(paths, data):
+        assert torch.equal(torchfits.read(str(path)), expected)
+    # A name the output cannot be derived from is refused before anything runs.
+    assert main(["decompress", "-D", str(paths[0])]) == 2
+    assert (
+        main(["compress", "-D", str(tmp_path / "img0.fits"), str(tmp_path / "x.fz")])
+        == 2
     )
-    assert code != 0 and floats.exists() and not (tmp_path / "f.fz").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["img0.fits", "img1.fits"]
+
+
+def test_interrupt_under_jobs_keeps_the_inputs_still_in_flight(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from torchfits.cli import cmds_compress
+
+    paths = _images(tmp_path)
+    started = threading.Event()
+    real = cmds_compress._rewrite_file
+
+    def rewrite(src, dst, **kwargs):
+        if src.endswith("img1.fits"):
+            started.wait(5)
+            raise KeyboardInterrupt  # Ctrl-C while img0 is still running
+        started.set()
+        time.sleep(0.3)
+        real(src, dst, **kwargs)
+
+    monkeypatch.setattr(cmds_compress, "_rewrite_file", rewrite)
+    assert main(["compress", "-D", "-J", "2", *map(str, paths)]) == 130
+    assert all(p.exists() for p in paths)
 
 
 @pytest.mark.parametrize(
