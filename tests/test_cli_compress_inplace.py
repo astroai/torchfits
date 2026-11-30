@@ -59,6 +59,8 @@ def test_delete_input_only_after_the_output_is_complete(tmp_path):
         ["compress", "-T", "-F", "x.fits"],
         ["compress", "-T", "--out-dir", "o", "x.fits"],
         ["decompress", "-D", "missing.fits", "out.fits"],
+        ["compress", "-D", "--split", "hdu", "--out-dir", "o", "x.fits"],
+        ["decompress", "-F", "--split", "hdu", "--out-dir", "o", "x.fits"],
     ],
 )
 def test_input_rewrite_usage_errors(tmp_path, monkeypatch, argv):

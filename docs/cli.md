@@ -410,9 +410,11 @@ document with `TABLEDATA` rows, streamed batch by batch: each column's
 `datatype` holds its values exactly (`boolean`, `unsignedByte`, `short`,
 `int`, `long`, `float`, `double`, `char`), `TUNITn` becomes `unit`, vector
 cells get `arraysize` (their `TDIMn` shape when they have one), nulls are
-empty cells and the table is named after the HDU's `EXTNAME`. A column
-VOTable cannot hold (an array of strings, say) is a usage error (exit `2`)
-naming it.
+empty cells (inside an array: `?` for booleans, the column's `TNULLn` for
+integers, declared as `<VALUES null=...>`) and the table is named after the
+HDU's `EXTNAME`. A column or value VOTable cannot hold (an array of strings,
+a `uint64` past `2**63 - 1`, a null integer array element without a `TNULLn`)
+is a usage error (exit `2`) naming the column.
 
 `--row-slice START:STOP` exports the 0-based, half-open row range
 `[START, STOP)`; either end may be left out (`:100` is the first 100 rows,
@@ -654,7 +656,8 @@ torchfits compress -D *.fits --out-dir packed
 ```
 
 `-F`, `-D` (here and on `decompress`) act on local files only: a URL or a
-CFITSIO extended name (`file.fits[1]`) is a usage error (exit `2`).
+CFITSIO extended name (`file.fits[1]`), or either flag with `--split hdu`, is
+a usage error (exit `2`).
 
 With `--out-dir`, each output is named like `fpack` names it: the input's file
 name with `.fz` appended (`science.fits` -> `science.fits.fz`; a name that
@@ -775,7 +778,7 @@ HISTORY  reprocessed with torchfits    # append HISTORY / COMMENT cards
 ```
 
 (The `#` notes above are for this page; in a template a `#` only starts a
-comment line.) A line the syntax does not allow -- an unterminated string,
+comment line.) A template with no edits is a usage error (exit `2`). A line the syntax does not allow -- an unterminated string,
 text after a string value, `-A B C` -- or a structural keyword is a usage
 error (exit `2`) naming the file and line, and nothing is written.
 

@@ -32,6 +32,7 @@ def test_template_sets_deletes_renames_and_appends(tmp_path, image):
         "DONE = T\n"
         "FILTER = r\n"
         "QUOTED = 'it''s'\n"
+        "EQUALS 'a = b'\n"
         "HIERARCH ESO DET CHIP = 'CCD1'\n"
         "-JUNK\n"
         "-OLDKEY NEWKEY\n"
@@ -45,6 +46,7 @@ def test_template_sets_deletes_renames_and_appends(tmp_path, image):
     assert header["EXPTIME"] == 30.5 and header["NCOMBINE"] == 12
     assert header["GAIN"] == 1.5 and header["DONE"] is True
     assert header["FILTER"] == "r" and header["QUOTED"] == "it's"
+    assert header["EQUALS"] == "a = b"
     assert header["ESO DET CHIP"] == "CCD1"
     assert "JUNK" not in header and "OLDKEY" not in header and header["NEWKEY"] == 1
     assert any("reprocessed with torchfits" in h for h in header.get_history())
@@ -65,3 +67,9 @@ def test_bad_template_lines_are_usage_errors_and_edit_nothing(tmp_path, image, l
 
 def test_missing_template_is_a_usage_error(tmp_path, image):
     assert main(["setkey", str(image), "--template", str(tmp_path / "none")]) == 2
+
+
+def test_a_template_without_edits_is_a_usage_error(tmp_path, image):
+    template = tmp_path / "empty.txt"
+    template.write_text("# nothing to do\n\n")
+    assert main(["setkey", str(image), "--template", str(template)]) == 2

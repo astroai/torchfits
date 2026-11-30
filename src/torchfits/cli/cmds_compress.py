@@ -768,6 +768,12 @@ def _run_rewrite(
         raise UsageError("--hdu applies only with --split hdu")
     if split == "hdu" and tables and tables.get("mode"):
         raise UsageError("--table/--table-only do not apply with --split hdu")
+    if split == "hdu" and (
+        getattr(args, "in_place", False) or getattr(args, "delete_input", False)
+    ):
+        raise UsageError(
+            "-F/--in-place and -D/--delete-input do not apply with --split hdu"
+        )
     if split == "hdu":
         if isinstance(compress, str):
             _validate_compression_inputs(

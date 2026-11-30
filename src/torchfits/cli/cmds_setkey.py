@@ -222,7 +222,8 @@ def _read_template(path: str) -> dict[str, list[Any]]:
             target = "history" if head == "HISTORY" else "comments"
             out[target].append(text[8:].strip())
             continue
-        if "=" in text and not text.startswith("'"):
+        equals, quote = text.find("="), text.find("'")
+        if equals >= 0 and (quote < 0 or equals < quote):
             key, _, rest = text.partition("=")
         else:
             key, _, rest = text.partition(" ")
@@ -354,6 +355,8 @@ def _edit_one(job: tuple[str, str, str, HeaderEdit]) -> None:
 def run(args: argparse.Namespace) -> int:
     delete_keys = list(args.delete or [])
     template = _read_template(args.template) if args.template else None
+    if template is not None and not any(template.values()):
+        raise UsageError(f"--template {args.template} lists no edits")
     if (
         not args.key
         and not args.rename
