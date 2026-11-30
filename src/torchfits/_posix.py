@@ -43,7 +43,7 @@ if hasattr(os, "preadv"):
     preadv = os.preadv
 else:  # pragma: no cover - exercised by tests/test_posix_fallback.py
 
-    def preadv(fd: int, buffers: Sequence[Any], offset: int) -> int:
+    def preadv(fd: int, buffers: Sequence[Any], offset: int) -> int:  # type: ignore[misc]
         """Fill *buffers* from *fd* at *offset*; bytes read (like os.preadv)."""
         total = 0
         for buf in buffers:
