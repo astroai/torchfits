@@ -258,7 +258,9 @@ Small filesystem files staged together by one `stage()` call share one
 hidden `.batch-<token>.json` instead (listed in `.batches.json`), which
 saves a lock file and a sidecar per file; a later change to one of them
 (pinning it, say) gives it its own `.<entry>.json`, which then takes
-precedence. Filesystem sources are revalidated on every use (one `stat`);
+precedence. Progress is reported per file as for any other stage, the
+manifest is written at least every 256 MB of copies (so a cut-short batch
+keeps what it promoted), and the cache budget is enforced as it goes. Filesystem sources are revalidated on every use (one `stat`);
 remote entries are trusted until `stage(..., refresh=True)`.
 
 ## Budget, pinning, offline

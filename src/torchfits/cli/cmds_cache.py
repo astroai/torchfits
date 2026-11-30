@@ -417,7 +417,13 @@ def _clean_leftovers(root: Path, dry_run: bool) -> int:
             and name.endswith(".json")
             and not store.batch_is_live(root, name)
         )
-        if not (stale_partial or orphan_sidecar or dead_batch):
+        # A manifest (or manifest list) write cut short leaves its temp file.
+        stale_batch_tmp = (
+            batch_file
+            and name.endswith(".tmp")
+            and item.stat(follow_symlinks=False).st_mtime < cutoff
+        )
+        if not (stale_partial or orphan_sidecar or dead_batch or stale_batch_tmp):
             continue
         if stale_partial:
             parts = name.split(".")

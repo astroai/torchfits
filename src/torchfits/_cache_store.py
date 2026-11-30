@@ -43,8 +43,6 @@ import io
 import json
 import logging
 import os
-
-from torchfits import _posix
 import secrets
 import socket
 import threading
@@ -62,6 +60,7 @@ try:
 except ImportError:  # e.g. Windows: isolation comes from unique temp names
     _fcntl = None  # type: ignore[assignment]
 
+from torchfits import _posix
 from torchfits._fits_structure import FITS_BLOCK, FITS_CARD
 from torchfits._fits_structure import FitsStructureError as _FitsStructureError
 from torchfits._fits_structure import hdu_data_size as _hdu_data_size
@@ -904,6 +903,9 @@ def read_sidecar(entry: Path) -> dict[str, Any]:
         with open(sidecar_path(entry), "rb") as handle:
             data = json.loads(handle.read())
     except FileNotFoundError:
+        pending = _batch_pending.get(str(entry))
+        if pending is not None:
+            return dict(pending)
         return dict(_batch_index(str(entry.parent)).get(entry.name, {}))
     except (OSError, ValueError):
         return {}
@@ -923,6 +925,9 @@ def read_sidecar(entry: Path) -> dict[str, Any]:
 BATCH_LIST = ".batches.json"
 BATCH_PREFIX = ".batch-"
 _batch_memo: dict[str, tuple[Any, dict[str, dict[str, Any]]]] = {}
+# Entries ensure_batch promoted whose manifest is not written yet: this
+# process already serves their metadata (stage(decode=) reads it at once).
+_batch_pending: dict[str, dict[str, Any]] = {}
 _batch_lock = threading.Lock()
 
 
@@ -1838,12 +1843,20 @@ def ensure(
         return dest, True
 
 
+# A batch writes its manifest (and enforces the tier budget) at least this
+# often, so an interrupted or huge batch keeps its metadata and its budget.
+BATCH_FLUSH_BYTES = 256 << 20
+
+BatchDone = Callable[[int, Path | None, bool, BaseException | None], None]
+
+
 def ensure_batch(
     sources: list[Source],
     root: Path,
     *,
     pin: bool = False,
     progress: Progress | None = None,
+    done: BatchDone | None = None,
 ) -> list[tuple[Path | None, bool, BaseException | None]]:
     """:func:`ensure` for many small filesystem files staged together.
 
@@ -1851,59 +1864,117 @@ def ensure_batch(
     entry, which dominates copying a small file. Here each file is copied to
     a per-attempt temporary name, validated like any download and renamed
     into place (so a concurrent fetcher of the same entry can never share or
-    corrupt a partial: at worst both copy it), and the metadata of every
-    promoted entry goes into one batch manifest. Returns ``(path, fetched,
-    error)`` per source, in order; a failure stays with its source.
+    corrupt a partial: at worst both copy it), and the metadata of the
+    promoted entries goes into batch manifests, written every
+    :data:`BATCH_FLUSH_BYTES` and at the end. A full disk hands that source
+    to the locked per-entry protocol (evict, retry, :class:`CacheFullError`).
+
+    ``done(index, path, fetched, error)`` is called as each source finishes,
+    in order; it may raise to stop the batch (what was promoted keeps its
+    metadata). Returns ``(path, fetched, error)`` per source finished.
     """
     root.mkdir(parents=True, exist_ok=True)
     out: list[tuple[Path | None, bool, BaseException | None]] = []
-    entries: dict[str, dict[str, Any]] = {}
+    pending: dict[str, dict[str, Any]] = {}
+    pending_bytes = 0
+    tier: Tier | None = None
+    # fresh_sidecar() hands each fetched entry's metadata back to the caller.
+    fresh: dict[str, dict[str, Any]] = {}
+    _fresh.batch = fresh
+
+    def flush() -> None:
+        nonlocal pending_bytes
+        try:
+            write_batch_manifest(root, dict(pending))
+        finally:
+            for name in pending:
+                _batch_pending.pop(str(root / name), None)
+            pending.clear()
+            pending_bytes = 0
+        # After the manifest: eviction must see this batch's pinned flags.
+        if tier is not None and tier.max_bytes is not None:
+            if tier_usage(tier) > tier.max_bytes:
+                evict(tier, target_bytes=tier.max_bytes)
+
     try:
-        for source in sources:
+        for index, source in enumerate(sources):
             dest = entry_path(source.cache_key, root)
+            if tier is None:
+                tier = tier_of(dest)
+            path: Path | None = None
+            fetched = False
+            error: BaseException | None = None
             try:
-                if dest.is_file() and entry_is_complete_for(source, dest):
-                    count("remote_hits")
-                    if pin and not read_sidecar(dest).get("pinned"):
-                        set_pinned(dest, True)
-                    out.append((dest, False, None))
-                    continue
-                count("remote_misses")
-                started = time.perf_counter()
-                tmp = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}.partial")
-                try:
-                    result = source.download(tmp, progress=progress)
-                    size, datasum = _validate_payload(source, tmp, result)
-                    os.replace(tmp, dest)
-                finally:
-                    _unlink(str(tmp))
-                    _unlink(str(tmp) + ".meta")
-                seconds = time.perf_counter() - started
-                entries[dest.name] = {
-                    "uri": redact_uri(source.cache_key),
-                    "version": result.version.to_json() if result.version else None,
-                    "size": size,
-                    "fetched": time.time(),
-                    "pinned": bool(pin),
-                    "datasum": datasum,
-                }
-                st = os.stat(dest)
-                with _verified_lock:
-                    _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
-                with _stats_lock:
-                    _stats["remote_fetches"] += 1
-                    _stats["remote_fetch_seconds"] += seconds
-                    _stats["remote_bytes_fetched"] += size
-                record_transfer(source.cache_key, source.display, size, seconds)
-                out.append((dest, True, None))
+                path, fetched, meta = _batch_one(source, dest, pin, progress)
+                if meta is not None:
+                    pending[dest.name] = meta
+                    fresh[str(dest)] = meta
+                    _batch_pending[str(dest)] = meta
+                    pending_bytes += meta["size"]
             except Exception as exc:  # collected; the caller raises later
-                out.append((None, False, exc))
+                error = exc
+            out.append((path, fetched, error))
+            if pending_bytes >= BATCH_FLUSH_BYTES:
+                flush()
+            if done is not None:
+                done(index, path, fetched, error)
     finally:
         # Even when interrupted: entries already promoted keep their metadata.
-        write_batch_manifest(root, entries)
-    # fresh_sidecar() hands each fetched entry's metadata back to the caller.
-    _fresh.batch = {str(root / name): meta for name, meta in entries.items()}
+        flush()
     return out
+
+
+def _batch_one(
+    source: Source, dest: Path, pin: bool, progress: Progress | None
+) -> tuple[Path, bool, dict[str, Any] | None]:
+    """One source of :func:`ensure_batch`: ``(path, fetched, metadata to
+    record)``; the metadata is ``None`` for a hit or a locked fetch."""
+    if dest.is_file() and entry_is_complete_for(source, dest):
+        count("remote_hits")
+        if pin and not read_sidecar(dest).get("pinned"):
+            set_pinned(dest, True)
+        return dest, False, None
+    count("remote_misses")
+    started = time.perf_counter()
+    tmp = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}.partial")
+    try:
+        try:
+            result = source.download(tmp, progress=progress)
+            size, datasum = _validate_payload(source, tmp, result)
+        except Exception as exc:
+            if not is_disk_full(exc):
+                raise
+            _cleanup_partial(tmp)
+            with entry_lock(dest):
+                fetch_with_retries(source, dest, progress=progress)
+            return dest, True, None
+        os.replace(tmp, dest)
+    finally:
+        _cleanup_partial(tmp)
+    # A sidecar left by an earlier per-entry fetch or pin would outrank the
+    # manifest and describe the bytes just replaced.
+    sidecar_path(dest).unlink(missing_ok=True)
+    seconds = time.perf_counter() - started
+    st = os.stat(dest)
+    with _verified_lock:
+        _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
+    with _stats_lock:
+        _stats["remote_fetches"] += 1
+        _stats["remote_fetch_seconds"] += seconds
+        _stats["remote_bytes_fetched"] += size
+    record_transfer(source.cache_key, source.display, size, seconds)
+    return (
+        dest,
+        True,
+        {
+            "uri": redact_uri(source.cache_key),
+            "version": result.version.to_json() if result.version else None,
+            "size": size,
+            "fetched": time.time(),
+            "pinned": bool(pin),
+            "datasum": datasum,
+        },
+    )
 
 
 def remove_entry_locked(entry: Path) -> None:

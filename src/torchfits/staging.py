@@ -398,14 +398,17 @@ def stage(
                     opened.append((item, open_source(item)))
                 except Exception as exc:  # collected; raised after all transfers
                     finish(item, None, False, exc)
-            results_batch = store.ensure_batch(
+            # Each source is reported as it lands, so progress is live and a
+            # callback that raises stops the batch.
+            store.ensure_batch(
                 [source for _item, source in opened],
                 Path(fast_root),
                 pin=pin,
                 progress=add_bytes,
+                done=lambda i, path, fetched, error: finish(
+                    opened[i][0], path, fetched, error
+                ),
             )
-            for (item, _source), (path, fetched, error) in zip(opened, results_batch):
-                finish(item, path, fetched, error)
         finally:
             for _item, source in opened:
                 source.release()

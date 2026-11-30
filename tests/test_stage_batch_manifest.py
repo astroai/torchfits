@@ -81,8 +81,15 @@ def test_prune_keeps_live_manifests_and_drops_dead_ones(tmp_path, sources, capsy
     assert (dest / manifest).is_file()
     for path in result:
         Path(path).unlink()
+    # Temp files of a manifest write cut short: removed once stale.
+    old = time.time() - 2 * 86400
+    for name in (".batches.json.0123456789abcdef.tmp", f"{manifest}.0011.tmp"):
+        (dest / name).write_text("{}")
+        os.utime(dest / name, (old, old))
     assert main(["cache", "prune"]) == 0
     assert not (dest / manifest).exists()
+    assert not [n for n in os.listdir(dest) if n.endswith(".tmp")]
+    assert (dest / ".batches.json").exists()
 
 
 def test_interrupted_batch_keeps_the_promoted_entries(tmp_path, sources, monkeypatch):
@@ -103,3 +110,64 @@ def test_interrupted_batch_keeps_the_promoted_entries(tmp_path, sources, monkeyp
     assert len(kept) == 2
     assert all(store.read_sidecar(dest / n)["size"] for n in kept)
     assert not [n for n in os.listdir(dest) if n.endswith(".partial")]
+
+
+def test_a_changed_source_with_an_older_sidecar_is_fetched_once(tmp_path, sources):
+    """A per-entry sidecar (a single-file stage, a pin) must not outrank the
+    batch that replaces the entry: it was re-fetched on every later stage."""
+    dest = tmp_path / "mixed"
+    torchfits.stage([sources[0]], to=dest)  # per-entry sidecar
+    time.sleep(0.01)
+    torchfits.write(sources[0], torch.full((4, 4), 9.0), overwrite=True)
+    first = torchfits.stage(sources, to=dest)
+    assert sources[0] in first.fetched
+    local = Path(first.mapping[sources[0]])
+    assert not store.sidecar_path(local).exists()
+    assert store.read_sidecar(local)["size"] == local.stat().st_size
+    assert torchfits.stage(sources, to=dest).fetched == []
+
+
+def test_batch_progress_is_live_and_a_raise_stops_it(tmp_path, sources):
+    dest = tmp_path / "live"
+    seen = []
+
+    def stop(event):
+        seen.append(event)
+        if len(seen) == 2:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        torchfits.stage(sources, to=dest, progress=stop, workers=1)
+    kept = [n for n in os.listdir(dest) if store.is_entry_name(n)]
+    assert len(seen) == 2 and len(kept) == 2
+    assert all(store.read_sidecar(dest / n)["size"] for n in kept)
+
+
+def test_batch_keeps_the_cache_budget(tmp_path, sources, monkeypatch):
+    size = Path(sources[0]).stat().st_size
+    monkeypatch.setenv("TORCHFITS_CACHE_MAX_BYTES", str(3 * size))
+    root = Path(os.environ["TORCHFITS_REMOTE_CACHE"])
+    torchfits.stage(sources)
+    tier = store.Tier(root, "shared", 3 * size)
+    assert store.tier_usage(tier) <= 3 * size
+
+
+def test_batch_disk_full_takes_the_locked_path(tmp_path, sources, monkeypatch):
+    import errno
+
+    dest = tmp_path / "full"
+    real = store._validate_payload
+    calls = {"n": 0}
+
+    def full_once(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_validate_payload", full_once)
+    result = torchfits.stage(sources, to=dest)
+    assert result.fetched == sources
+    second = Path(result.mapping[sources[1]])
+    assert store.sidecar_path(second).is_file()  # the per-entry protocol
+    assert second.read_bytes() == Path(sources[1]).read_bytes()
