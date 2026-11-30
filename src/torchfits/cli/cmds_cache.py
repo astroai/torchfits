@@ -401,10 +401,23 @@ def _clean_leftovers(root: Path, dry_run: bool) -> int:
             and not name.startswith(".")
             and item.stat(follow_symlinks=False).st_mtime < cutoff
         )
-        orphan_sidecar = (
-            name.startswith(".") and name.endswith(".json") and name[1:-5] not in names
+        batch_file = name.startswith(store.BATCH_PREFIX) or name.startswith(
+            store.BATCH_LIST
         )
-        if not (stale_partial or orphan_sidecar):
+        orphan_sidecar = (
+            not batch_file
+            and name.startswith(".")
+            and name.endswith(".json")
+            and name[1:-5] not in names
+        )
+        # A batch manifest (stage() of many small files) whose entries are
+        # all gone; the manifest list is rewritten by the next stage().
+        dead_batch = (
+            name.startswith(store.BATCH_PREFIX)
+            and name.endswith(".json")
+            and not store.batch_is_live(root, name)
+        )
+        if not (stale_partial or orphan_sidecar or dead_batch):
             continue
         if stale_partial:
             parts = name.split(".")

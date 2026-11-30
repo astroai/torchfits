@@ -255,11 +255,13 @@ def stage(
         if error is None:
             assert path is not None
             try:
+                fresh = store.fresh_sidecar(path) if fetched else None
                 if pin:
-                    store.set_pinned(path, True)
+                    if not (fresh or store.read_sidecar(path)).get("pinned"):
+                        store.set_pinned(path, True)
+                        fresh = None  # the sidecar just changed
                 elif not fetched:
                     store.touch(path)  # a fresh entry's sidecar is already new
-                fresh = store.fresh_sidecar(path) if fetched and not pin else None
                 meta = fresh if fresh is not None else store.read_sidecar(path)
                 size = meta.get("size")
                 record = {
@@ -381,6 +383,33 @@ def stage(
     # contending for the interpreter and the directory. Two-tier caches,
     # refreshes and offline runs take the regular path.
     fast_root = root if root is not None else target_root
+    # Many small filesystem files: one batch manifest instead of a lock file
+    # and a sidecar per entry (see _cache_store.ensure_batch).
+    if (
+        len(local_items) > 1
+        and not refresh
+        and not store.offline()
+        and (root is not None or len(store.tiers()) == 1)
+    ):
+        opened: list[tuple[str, Any]] = []
+        try:
+            for item in local_items:
+                try:
+                    opened.append((item, open_source(item)))
+                except Exception as exc:  # collected; raised after all transfers
+                    finish(item, None, False, exc)
+            results_batch = store.ensure_batch(
+                [source for _item, source in opened],
+                Path(fast_root),
+                pin=pin,
+                progress=add_bytes,
+            )
+            for (item, _source), (path, fetched, error) in zip(opened, results_batch):
+                finish(item, path, fetched, error)
+        finally:
+            for _item, source in opened:
+                source.release()
+        local_items = []
     batch = (
         pool_size > 1
         and not refresh

@@ -896,12 +896,165 @@ def entry_is_complete(dest: Path) -> bool:
 
 
 def read_sidecar(entry: Path) -> dict[str, Any]:
+    """*entry*'s metadata: its own sidecar, else the batch manifest of the
+    ``stage()`` call that wrote it (see :func:`write_batch_manifest`)."""
     try:
         with open(sidecar_path(entry), "rb") as handle:
             data = json.loads(handle.read())
+    except FileNotFoundError:
+        return dict(_batch_index(str(entry.parent)).get(entry.name, {}))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+# --------------------------------------------------------------------------
+# Batch manifests: one metadata file for many entries staged together.
+#
+# stage() of many small files writes no per-entry lock file or sidecar: one
+# ``.batch-<token>.json`` holds the metadata of every entry the call
+# promoted, and ``.batches.json`` lists a directory's manifests, so reading
+# metadata in a directory without batches costs one stat. A per-entry
+# sidecar always wins: any later update of a batched entry (pinning, a
+# verification mark) writes one, starting from the batched metadata.
+
+BATCH_LIST = ".batches.json"
+BATCH_PREFIX = ".batch-"
+_batch_memo: dict[str, tuple[Any, dict[str, dict[str, Any]]]] = {}
+_batch_lock = threading.Lock()
+
+
+def _batch_index(directory: str) -> dict[str, dict[str, Any]]:
+    """``{entry name: metadata}`` of *directory*'s batch manifests
+    (memoized by the manifest list's stamp; later manifests win)."""
+    try:
+        st = os.stat(os.path.join(directory, BATCH_LIST))
+    except OSError:
+        return {}
+    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+    hit = _batch_memo.get(directory)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    index: dict[str, dict[str, Any]] = {}
+    for name in _read_json_list(os.path.join(directory, BATCH_LIST)):
+        if not (isinstance(name, str) and name.startswith(BATCH_PREFIX)):
+            continue
+        try:
+            with open(os.path.join(directory, name), "rb") as handle:
+                doc = json.loads(handle.read())
+        except (OSError, ValueError):
+            continue
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if isinstance(entries, dict):
+            index.update((k, v) for k, v in entries.items() if isinstance(v, dict))
+    with _batch_lock:
+        if len(_batch_memo) > 256:
+            _batch_memo.clear()
+        _batch_memo[directory] = (stamp, index)
+    return index
+
+
+def _read_json_list(path: str) -> list[Any]:
+    try:
+        with open(path, "rb") as handle:
+            data = json.loads(handle.read())
+    except (OSError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _write_json_atomic(path: str, data: Any) -> None:
+    tmp = f"{path}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _base.O_NOFOLLOW | _base.O_CLOEXEC
+    fd = os.open(tmp, flags, 0o644)
+    try:
+        os.write(fd, json.dumps(data, sort_keys=True).encode())
+    finally:
+        os.close(fd)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        _unlink(tmp)
+        raise
+
+
+def write_batch_manifest(directory: Path, entries: dict[str, dict[str, Any]]) -> None:
+    """Record *entries* (``{entry name: metadata}``) in one batch manifest of
+    *directory* and list it in the directory's ``.batches.json``.
+
+    The list is rewritten under a directory lock (two stagers into one
+    directory each keep their manifest); a directory whose filesystem has no
+    ``flock`` gets per-entry sidecars instead.
+    """
+    if not entries:
+        return
+    name = f"{BATCH_PREFIX}{secrets.token_hex(8)}.json"
+    try:
+        _write_json_atomic(
+            str(directory / name),
+            {"format": "torchfits-cache-batch", "version": 1, "entries": entries},
+        )
+        listing = str(directory / BATCH_LIST)
+        fd = _try_dir_lock(directory)
+        if fd is None:
+            raise OSError("no directory lock")
+        try:
+            names = [n for n in _read_json_list(listing) if isinstance(n, str)]
+            # Drop manifests whose entries are all gone (pruned or evicted).
+            names = [n for n in names if _batch_alive(directory, n)]
+            _write_json_atomic(listing, [*names, name])
+        finally:
+            _release(fd)
+    except OSError as exc:
+        _log.debug("batch manifest in %s failed (%s); writing sidecars", directory, exc)
+        _unlink(str(directory / name))
+        for entry_name, meta in entries.items():
+            write_sidecar(directory / entry_name, meta)
+        return
+    with _batch_lock:
+        _batch_memo.pop(str(directory), None)
+
+
+def batch_is_live(directory: Path, name: str) -> bool:
+    """*name* (a batch manifest) still describes an entry that exists."""
+    try:
+        with open(directory / name, "rb") as handle:
+            doc = json.loads(handle.read())
+    except (OSError, ValueError):
+        return False
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    return isinstance(entries, dict) and any(
+        (directory / entry).is_file() for entry in entries
+    )
+
+
+def _batch_alive(directory: Path, name: str) -> bool:
+    """:func:`batch_is_live`, removing the manifest when it is not."""
+    if batch_is_live(directory, name):
+        return True
+    _unlink(str(directory / name))
+    return False
+
+
+def _try_dir_lock(directory: Path) -> int | None:
+    """A blocking ``flock`` on *directory*'s batch list lock, or ``None``."""
+    if _fcntl is None or str(directory) in _lockless_dirs:
+        return None
+    path = str(directory / f"{BATCH_LIST}.lock")
+    try:
+        fd = os.open(path, _LOCK_FLAGS, 0o644)
+    except OSError:
+        return None
+    try:
+        # Waits at most TORCHFITS_LOCK_TIMEOUT, like every entry lock.
+        locked = _base.flock_exclusive(_fcntl, fd, path)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not locked:  # no flock on this filesystem
+        os.close(fd)
+        return None
+    return fd
 
 
 # The sidecar this thread last wrote for a fetched entry (fresh_sidecar).
@@ -915,6 +1068,11 @@ def fresh_sidecar(entry: Path) -> dict[str, Any] | None:
     _fresh.entry = None
     if last is not None and last[0] == str(entry):
         return dict(last[1])
+    batch = getattr(_fresh, "batch", None)
+    if batch:
+        meta = batch.pop(str(entry), None)
+        if meta is not None:
+            return dict(meta)
     return None
 
 
@@ -1149,6 +1307,68 @@ def _both(first: Progress, second: Progress) -> Progress:
     return report
 
 
+def _validate_payload(
+    source: Source, tmp: Path, result: FetchResult
+) -> tuple[int, Any]:
+    """Prove a downloaded body (at *tmp*, or in ``result.payload``) is a
+    complete FITS payload; ``(size, datasum status)``. Raises (removing the
+    partial) for an error page, a truncated body or a DATASUM mismatch."""
+    shown = source.display
+    datasum: str | None = None
+    payload = result.payload
+    try:
+        # A small body the source kept in memory is validated from
+        # there: the bytes on disk are the ones it just wrote.
+        handle: Any = io.BytesIO(payload) if payload is not None else open(tmp, "rb")
+    except FileNotFoundError:
+        raise OSError(f"{shown}: download produced no file") from None
+    with handle:
+        head = handle.read(9)
+        magic = any(head.startswith(m) for m in FITS_PAYLOAD_MAGIC)
+        plain = head.startswith(b"SIMPLE  =")
+        if source.require_fits_magic and not magic:
+            # A 200 error page (CDN outage, login wall, quota notice) is
+            # not a FITS file; caching it would be trusted forever.
+            _cleanup_partial(tmp)
+            raise OSError(
+                f"{shown}: response is not a FITS file (no 'SIMPLE  =' "
+                "header or gzip/bzip2 signature); not cached"
+            )
+        size = (
+            len(payload) if payload is not None else os.fstat(handle.fileno()).st_size
+        )
+        try:
+            if plain:
+                # One handle for the completeness walk and the DATASUMs.
+                handle.seek(0)
+                _walk_fits_hdus(handle, size)
+            elif magic:
+                verify_fits_payload(tmp, framed=result.framed)
+        except _FitsStructureError as exc:
+            # A truncated body promoted here would be trusted forever and
+            # fail every later read (CFITSIO status 108).
+            _cleanup_partial(tmp)
+            raise OSError(
+                f"{shown}: incomplete FITS download ({exc}); not cached"
+                + ("" if result.framed else " (server sent no usable Content-Length)")
+            ) from exc
+        if plain and payload is not None and b"DATASUM" not in payload:
+            datasum = "absent"  # no HDU can carry one: nothing to sum
+        elif plain and verify_datasum_enabled():
+            try:
+                datasum = _check_datasums_handle(handle, size)
+            except IntegrityError as exc:
+                _cleanup_partial(tmp)
+                raise IntegrityError(
+                    errno.EIO, f"{shown}: {exc.strerror}; not cached"
+                ) from None
+            except (OSError, ValueError, _FitsStructureError):
+                datasum = None
+        elif not plain:
+            datasum = "not-fits"
+    return size, datasum
+
+
 def fetch_once(
     source: Source,
     dest: Path,
@@ -1172,7 +1392,6 @@ def fetch_once(
         # Elsewhere the caller's entry lock already made the directory.
         _ensure_dir(dest.parent, make_dir)
     tmp = partial_path(dest)
-    shown = source.display
     try:
         if prefetched is not None and prefetched.payload is not None:
             _write_file(tmp, prefetched.payload)
@@ -1181,66 +1400,7 @@ def fetch_once(
             result = prefetched
         else:
             result = source.download(tmp, check=check, progress=progress)
-        datasum: str | None = None
-        payload = result.payload
-        try:
-            # A small body the source kept in memory is validated from
-            # there: the bytes on disk are the ones it just wrote.
-            handle: Any = (
-                io.BytesIO(payload) if payload is not None else open(tmp, "rb")
-            )
-        except FileNotFoundError:
-            raise OSError(f"{shown}: download produced no file") from None
-        with handle:
-            head = handle.read(9)
-            magic = any(head.startswith(m) for m in FITS_PAYLOAD_MAGIC)
-            plain = head.startswith(b"SIMPLE  =")
-            if source.require_fits_magic and not magic:
-                # A 200 error page (CDN outage, login wall, quota notice) is
-                # not a FITS file; caching it would be trusted forever.
-                _cleanup_partial(tmp)
-                raise OSError(
-                    f"{shown}: response is not a FITS file (no 'SIMPLE  =' "
-                    "header or gzip/bzip2 signature); not cached"
-                )
-            size = (
-                len(payload)
-                if payload is not None
-                else os.fstat(handle.fileno()).st_size
-            )
-            try:
-                if plain:
-                    # One handle for the completeness walk and the DATASUMs.
-                    handle.seek(0)
-                    _walk_fits_hdus(handle, size)
-                elif magic:
-                    verify_fits_payload(tmp, framed=result.framed)
-            except _FitsStructureError as exc:
-                # A truncated body promoted here would be trusted forever and
-                # fail every later read (CFITSIO status 108).
-                _cleanup_partial(tmp)
-                raise OSError(
-                    f"{shown}: incomplete FITS download ({exc}); not cached"
-                    + (
-                        ""
-                        if result.framed
-                        else " (server sent no usable Content-Length)"
-                    )
-                ) from exc
-            if plain and payload is not None and b"DATASUM" not in payload:
-                datasum = "absent"  # no HDU can carry one: nothing to sum
-            elif plain and verify_datasum_enabled():
-                try:
-                    datasum = _check_datasums_handle(handle, size)
-                except IntegrityError as exc:
-                    _cleanup_partial(tmp)
-                    raise IntegrityError(
-                        errno.EIO, f"{shown}: {exc.strerror}; not cached"
-                    ) from None
-                except (OSError, ValueError, _FitsStructureError):
-                    datasum = None
-            elif not plain:
-                datasum = "not-fits"
+        size, datasum = _validate_payload(source, tmp, result)
         if check is not None:
             check()
         os.replace(tmp, dest)
@@ -1674,6 +1834,74 @@ def ensure(
                         remove_entry_locked(upstream)
         fill(source, dest, check=check, make_dir=make_dir, progress=progress)
         return dest, True
+
+
+def ensure_batch(
+    sources: list[Source],
+    root: Path,
+    *,
+    pin: bool = False,
+    progress: Progress | None = None,
+) -> list[tuple[Path | None, bool, BaseException | None]]:
+    """:func:`ensure` for many small filesystem files staged together.
+
+    The per-entry protocol costs a lock file, a flock and a sidecar per
+    entry, which dominates copying a small file. Here each file is copied to
+    a per-attempt temporary name, validated like any download and renamed
+    into place (so a concurrent fetcher of the same entry can never share or
+    corrupt a partial: at worst both copy it), and the metadata of every
+    promoted entry goes into one batch manifest. Returns ``(path, fetched,
+    error)`` per source, in order; a failure stays with its source.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    out: list[tuple[Path | None, bool, BaseException | None]] = []
+    entries: dict[str, dict[str, Any]] = {}
+    try:
+        for source in sources:
+            dest = entry_path(source.cache_key, root)
+            try:
+                if dest.is_file() and entry_is_complete_for(source, dest):
+                    count("remote_hits")
+                    if pin and not read_sidecar(dest).get("pinned"):
+                        set_pinned(dest, True)
+                    out.append((dest, False, None))
+                    continue
+                count("remote_misses")
+                started = time.perf_counter()
+                tmp = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}.partial")
+                try:
+                    result = source.download(tmp, progress=progress)
+                    size, datasum = _validate_payload(source, tmp, result)
+                    os.replace(tmp, dest)
+                finally:
+                    _unlink(str(tmp))
+                    _unlink(str(tmp) + ".meta")
+                seconds = time.perf_counter() - started
+                entries[dest.name] = {
+                    "uri": redact_uri(source.cache_key),
+                    "version": result.version.to_json() if result.version else None,
+                    "size": size,
+                    "fetched": time.time(),
+                    "pinned": bool(pin),
+                    "datasum": datasum,
+                }
+                st = os.stat(dest)
+                with _verified_lock:
+                    _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
+                with _stats_lock:
+                    _stats["remote_fetches"] += 1
+                    _stats["remote_fetch_seconds"] += seconds
+                    _stats["remote_bytes_fetched"] += size
+                record_transfer(source.cache_key, source.display, size, seconds)
+                out.append((dest, True, None))
+            except Exception as exc:  # collected; the caller raises later
+                out.append((None, False, exc))
+    finally:
+        # Even when interrupted: entries already promoted keep their metadata.
+        write_batch_manifest(root, entries)
+    # fresh_sidecar() hands each fetched entry's metadata back to the caller.
+    _fresh.batch = {str(root / name): meta for name, meta in entries.items()}
+    return out
 
 
 def remove_entry_locked(entry: Path) -> None:

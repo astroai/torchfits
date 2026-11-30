@@ -254,8 +254,12 @@ hits the same entry). Beside each entry, a hidden `.<entry>.json` records the
 source URI, the version fetched (size plus ETag, `Last-Modified`, VOSpace MD5,
 or the file's device, inode, size and mtime), the fetch time, the `DATASUM`
 result and the pin flag; its modification time is the entry's last use.
-Filesystem sources are revalidated on every use (one `stat`); remote entries
-are trusted until `stage(..., refresh=True)`.
+Small filesystem files staged together by one `stage()` call share one
+hidden `.batch-<token>.json` instead (listed in `.batches.json`), which
+saves a lock file and a sidecar per file; a later change to one of them
+(pinning it, say) gives it its own `.<entry>.json`, which then takes
+precedence. Filesystem sources are revalidated on every use (one `stat`);
+remote entries are trusted until `stage(..., refresh=True)`.
 
 ## Budget, pinning, offline
 

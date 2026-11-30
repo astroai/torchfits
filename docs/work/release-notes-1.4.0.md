@@ -236,6 +236,10 @@ CFITSIO, astropy and fitsio.
   native read: about 12 µs for a 10×10 image, was about 27 µs, where
   `fitsio.read` takes about 22 µs. `mmap=False` column projections read the
   table in parallel tiles.
+- **Staging many small files.** `stage()` of many small filesystem files
+  records them in one batch manifest instead of a lock file and a sidecar
+  per file: 2000 files of 23 KB stage in 0.25 s instead of 0.45 s here, and
+  leave 2003 files in the cache directory instead of 6000.
 - **Leaner tiny writes.** A `write()` of a new small file skips the
   realpath walk: about 83 µs for an 8 × 8 image, was about 88 µs (fitsio,
   which writes in place rather than atomically, about 57 µs).
