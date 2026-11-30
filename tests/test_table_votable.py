@@ -81,7 +81,10 @@ def test_votable_from_arrow_with_nulls_and_selection(tmp_path, catalog):
     _, table_el, fields, rows = _parse(buf.getvalue())
     assert fields["l"]["arraysize"] == "*"
     assert rows[1] == [None, None, None]  # nulls are empty cells
-    assert rows[2] == ["3", "z", "3.0"]
+    # Variable-length cells print each value's shortest form, as every other
+    # numeric column does.
+    assert rows[2] == ["3", "z", "3"]
+    assert fields["s"]["datatype"] == "unicodeChar"  # not from a FITS 'A' column
     out = tmp_path / "sel.vot"
     torchfits.table.write_votable(
         str(out),
@@ -205,3 +208,53 @@ def test_null_vector_cells_keep_every_later_row_in_place():
     buf = io.StringIO()
     torchfits.table.write_votable(buf, table.slice(2, 2))
     assert _parse(buf.getvalue())[3] == rows[2:]
+
+
+def test_null_sub_arrays_of_variable_length_cells_keep_their_slots():
+    """A (2, *) cell [[1, 2], null] is 4 elements: astropy refused the
+    3-element cell the per-value writer produced."""
+    col = pa.array(
+        [[[1.0, 2.0], None], None, [[3.0, 4.0]]],
+        type=pa.list_(pa.list_(pa.float64(), 2)),
+    )
+    buf = io.StringIO()
+    torchfits.table.write_votable(buf, pa.table({"v": col}))
+    _, _, fields, rows = _parse(buf.getvalue())
+    assert fields["v"]["arraysize"] == "2x*"
+    assert rows == [["1 2 NaN NaN"], [None], ["3 4"]]
+
+
+def test_fits_string_arrays_are_refused_not_merged(tmp_path):
+    """A FITS string array (nA + a TDIM of 2+ axes) reads as one string per
+    row; written as one char cell its elements would merge."""
+    path = tmp_path / "sarr.fits"
+    torchfits.table.write(
+        str(path),
+        {"S": np.array([[b"ab", b"cd"], [b"ef", b"gh"]])},
+    )
+    assert torchfits.read_header(str(path), 1)["TDIM1"] == "(2,2)"
+    with pytest.raises(TypeError, match="'S'"):
+        torchfits.table.write_votable(str(tmp_path / "s.vot"), str(path))
+    assert not (tmp_path / "s.vot").exists()
+    assert main(["convert", str(path), str(tmp_path / "s2.vot")]) == 2
+
+
+def test_time_zones_carriage_returns_and_unicode_text():
+    import datetime
+
+    plus2 = datetime.timezone(datetime.timedelta(hours=2))
+    table = pa.table(
+        {
+            "t": pa.array(
+                [datetime.datetime(2020, 5, 31, 14, 0, tzinfo=plus2)],
+                type=pa.timestamp("s", tz="UTC"),
+            ),
+            "s": pa.array(["a\rb ü"]),
+        }
+    )
+    buf = io.StringIO()
+    torchfits.table.write_votable(buf, table)
+    text = buf.getvalue()
+    _, _, fields, rows = _parse(text)
+    assert rows == [["2020-05-31T12:00:00", "a\rb ü"]]  # UTC, no offset; CR kept
+    assert "&#13;" in text and fields["s"]["datatype"] == "unicodeChar"

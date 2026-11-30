@@ -10,7 +10,6 @@ them for every datatype; float NaN is written ``NaN``.
 
 from __future__ import annotations
 
-import math
 import re
 from typing import Any, Iterable, Optional, TextIO
 from xml.sax.saxutils import escape, quoteattr
@@ -22,7 +21,9 @@ _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
 
 def _xml_text(value: str) -> str:
-    return escape(_XML_INVALID.sub("\ufffd", value))
+    # A raw CR would read back as LF (XML end-of-line handling): a character
+    # reference keeps it.
+    return escape(_XML_INVALID.sub("\ufffd", value), {"\r": "&#13;"})
 
 
 def _xml_attr(value: str) -> str:
@@ -79,13 +80,20 @@ class _Field:
         self.array = bool(dims)
         self.datatype = _scalar_datatype(pa, typ, self.name)
         self.time = pa.types.is_timestamp(typ) or pa.types.is_date(typ)
-        self.text = self.datatype == "char"
+        self.text = self.datatype == "char"  # 'unicodeChar' below is text too
         self.uint64 = pa.types.is_uint64(typ)
         # Arrow nests the outermost axis first; VOTable lists the fastest
         # (innermost) axis first, as FITS TDIM does.
         sizes = list(reversed(dims))
+        meta = field.metadata or {}
         if self.text:  # strings and ISO 8601 times: one char array per cell
-            if self.array:
+            tdim = meta.get(b"fits_tdim")
+            axes = (
+                tdim.decode("ascii", "replace").strip(" ()").split(",") if tdim else []
+            )
+            if self.array or len(axes) > 1:
+                # A FITS string array (nA with a TDIM of 2+ axes) reads as
+                # one string per row: its elements would merge into one.
                 what = "times" if self.time else "strings"
                 raise TypeError(
                     f"column {self.name!r}: arrays of {what} have no VOTable "
@@ -93,13 +101,16 @@ class _Field:
                     "parquet or arrow"
                 )
             sizes = ["*"]
+            if not self.time and b"fits_tform" not in meta:
+                # Text that did not come from a FITS (ASCII) column may hold
+                # any Unicode character: 'char' declares ASCII.
+                self.datatype = "unicodeChar"
         # Only the last (slowest) axis of a VOTable array may be variable.
         if "*" in sizes[:-1]:
             raise TypeError(
                 f"column {self.name!r}: a variable-length axis must be the "
                 "outermost one in VOTable"
             )
-        meta = field.metadata or {}
         if len(sizes) == 1 and sizes[0] != "*":
             # A flat FITS vector whose TDIMn gives its cell shape (VOTable,
             # like TDIM, lists the fastest axis first).
@@ -147,68 +158,42 @@ class _Field:
             return f'<FIELD {" ".join(attrs)}><VALUES null="{self.null}"/></FIELD>'
         return f"<FIELD {' '.join(attrs)}/>"
 
-    def number(self, value: Any) -> str:
-        """One element of a variable-length array cell (see :meth:`cell`)."""
-        if value is None:
-            return self._null_text()
-        if isinstance(value, bool):
-            return "T" if value else "F"
-        if isinstance(value, float):
-            if math.isnan(value):
-                return "NaN"
-            if math.isinf(value):
-                return "+Inf" if value > 0 else "-Inf"
-            # float32 cells print their shortest float32 form, not the
-            # 17 digits of the double they arrive as.
-            if self.datatype == "float":
-                import numpy as np
-
-                return str(np.float32(value))
-            return repr(value)
-        if self.uint64 and value > 2**63 - 1:
-            raise self._too_large(value)
-        return str(value)
-
     def _too_large(self, value: Any) -> ValueError:
         return ValueError(
             f"column {self.name!r}: {value} does not fit VOTable's 64-bit signed 'long'"
         )
 
     def cell(self, value: Any) -> str:
-        """One text, time or variable-length array cell (the cells
-        :meth:`column_cells` does not format a column at a time)."""
+        """One text or time cell."""
         if value is None:
             return "<TD/>"
         if self.time:
+            if getattr(value, "tzinfo", None) is not None:
+                # xtype="timestamp" (DALI) is UTC with no zone designator.
+                import datetime
+
+                value = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
             text = value.isoformat() if hasattr(value, "isoformat") else str(value)
             return f"<TD>{_xml_text(text)}</TD>"
-        if self.text:
-            return f"<TD>{_xml_text(str(value))}</TD>"
-        flat: list[Any] = []  # a variable-length array cell
-        stack = [value]
-        while stack:
-            item = stack.pop()
-            if isinstance(item, list):
-                stack.extend(reversed(item))
-            else:
-                flat.append(item)
-        return f"<TD>{' '.join(self.number(v) for v in flat)}</TD>"
+        return f"<TD>{_xml_text(str(value))}</TD>"
 
     # -- whole-column formatting ------------------------------------------
 
     def column_cells(self, pa: Any, column: Any) -> list[str]:
         """The ``<TD>`` cells of one Arrow column, one string per row.
 
-        Numeric and boolean columns -- scalar or fixed-size vectors -- are
-        formatted by numpy in one pass per column; strings, times and
-        variable-length cells go through :meth:`cell` value by value.
+        Numeric and boolean columns -- scalar, fixed-size or variable-length
+        arrays -- are formatted a column at a time; strings and times go
+        through :meth:`cell` value by value.
         """
         import numpy as np
 
         if isinstance(column, pa.ChunkedArray):
             column = column.combine_chunks()
-        if self.text or self.arraysize and "*" in self.arraysize:
+        if self.text:
             return [self.cell(v) for v in column.to_pylist()]
+        if pa.types.is_list(column.type) or pa.types.is_large_list(column.type):
+            return self._variable_cells(pa, column)
         from ._cell_shape import flat_slots
 
         rows = len(column)
@@ -216,19 +201,53 @@ class _Field:
         # A null cell's slots are unspecified: they become nulls too.
         values, elem_null = flat_slots(pa, column)
         width = len(values) // rows if rows else 1
-        if pa.types.is_boolean(values.type):
-            raw = np.asarray(values.fill_null(False).to_numpy(zero_copy_only=False))
-            text = np.where(raw, "T", "F").astype(object)
-        else:
-            text = self._numbers(pa, values.fill_null(0))
-        if elem_null.any():
-            text[elem_null] = self._null_text()
-        text = text.reshape(rows, width)
+        text = self._formatted(pa, values, elem_null).reshape(rows, width)
         cells = ["<TD>" + " ".join(row) + "</TD>" for row in text.tolist()]
         if width == 1 and cell_null.any():
             for i in np.flatnonzero(cell_null):
                 cells[i] = "<TD/>"
         return cells
+
+    def _variable_cells(self, pa: Any, column: Any) -> list[str]:
+        """Cells of a variable-length list column (of numbers, booleans or
+        fixed-size arrays of them): the values are formatted at once and
+        each row joins its span (a null cell is empty)."""
+        import numpy as np
+
+        from ._cell_shape import flat_slots
+
+        cell_null = np.asarray(column.is_null().to_numpy(zero_copy_only=False))
+        offsets = np.asarray(
+            column.offsets.to_numpy(zero_copy_only=False), dtype=np.int64
+        )
+        first, last = int(offsets[0]), int(offsets[-1])
+        child = column.values.slice(first, last - first)
+        # Null inner cells keep their slots: a (2, *) cell [[1, 2], null]
+        # writes 4 elements, not 3.
+        leaves, missing = flat_slots(pa, child)
+        inner = len(leaves) // len(child) if len(child) else 1
+        text = self._formatted(pa, leaves, missing)
+        bounds = (offsets - first) * inner
+        return [
+            "<TD/>"
+            if cell_null[i]
+            else "<TD>" + " ".join(text[bounds[i] : bounds[i + 1]]) + "</TD>"
+            for i in range(len(column))
+        ]
+
+    def _formatted(self, pa: Any, values: Any, missing: Any) -> Any:
+        """Object array of the VOTable text of flat *values* (numbers or
+        booleans), *missing* ones spelled as nulls."""
+        import numpy as np
+
+        if pa.types.is_boolean(values.type):
+            raw = np.asarray(values.fill_null(False).to_numpy(zero_copy_only=False))
+            text = np.where(raw, "T", "F").astype(object)
+        else:
+            text = self._numbers(pa, values.fill_null(0))
+        if missing.any():
+            text[missing] = self._null_text()
+        return text
 
     def _numbers(self, pa: Any, values: Any) -> Any:
         """Arrow numbers *values* as an object array of VOTable number text.
