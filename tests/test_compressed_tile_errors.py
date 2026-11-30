@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import struct
 
+
 import pytest
 import torch
 
@@ -76,3 +77,19 @@ def test_short_tile_reports_truncated_or_corrupt(tmp_path):
     # (and the vendored bounds checks) as 414.
     assert "status=1 " in message or "status=414" in message
     assert "compressed tile data is truncated or corrupt" in message
+
+
+def test_bzip2_is_refused_up_front_without_bzip2(tmp_path, monkeypatch):
+    """A build without bzip2 (the CI runners') failed BZIP2_1 writes inside
+    CFITSIO (status 413, a RuntimeError); it is now a ValueError before
+    anything is written, from write() and from image.writer()."""
+    from torchfits._io_engine import paths
+
+    monkeypatch.setattr(paths, "has_bz2_support", lambda: False)
+    image = torch.zeros(16, 16, dtype=torch.int32)
+    path = tmp_path / "b.fits"
+    with pytest.raises(ValueError, match="built without"):
+        torchfits.write(str(path), image, compress="BZIP2_1")
+    with pytest.raises(ValueError, match="built without"):
+        torchfits.image.writer(str(path), (16, 16), torch.int32, compress="BZIP2_1")
+    assert not path.exists()
