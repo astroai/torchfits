@@ -28,6 +28,7 @@ from ._write_coerce import (
 )
 from ._write_helpers import (
     _can_use_cpp_table_writer,
+    encode_logical_nulls,
     _cpp_header_mapping,
     _normalize_cpp_table_data,
     _normalize_table_input,
@@ -192,6 +193,7 @@ def _write_dict_table(
     )
     if q_changed:
         table_schema = q_schema
+    data = encode_logical_nulls(data)
     if not _can_use_cpp_table_writer(data):
         raise ValueError(
             "Dictionary table writes currently require CFITSIO-native column types "

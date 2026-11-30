@@ -529,14 +529,9 @@ class _StreamTableWriter(TableWriter):
             )
 
     def _batch_columns(self, batch: Any) -> dict[str, Any]:
-        from .._io_engine._write_helpers import logical_with_nulls
+        from .._io_engine._write_helpers import encode_logical_nulls
 
-        cols = self._raw_batch_columns(batch)
-        for name, value in cols.items():
-            logical = logical_with_nulls(value, name)
-            if logical is not None:
-                cols[name] = logical
-        return cols
+        return encode_logical_nulls(self._raw_batch_columns(batch))
 
     def _raw_batch_columns(self, batch: Any) -> dict[str, Any]:
         if hasattr(batch, "column_names") and hasattr(batch, "column"):

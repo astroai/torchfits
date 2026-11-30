@@ -533,6 +533,7 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
         arrow_cell_values,
         arrow_metadata_cells,
         arrow_unnest,
+        flat_slots,
     )
 
     try:
@@ -552,12 +553,13 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
             name = field.name if field is not None else "?"
             if len(levels) > 1 or None in levels:
                 raise _boolean_nulls_error(name)
-            values = column.to_pylist()
-            encoded = logical_with_nulls(values, name)
-            if encoded is None:  # no bool among the values: every one is null
-                shape = (len(values), *(int(n) for n in levels if n is not None))
-                encoded = np.full(shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
-            return encoded
+            if isinstance(column, pa.ChunkedArray):
+                column = column.combine_chunks()
+            values, missing = flat_slots(pa, column)
+            truth = values.fill_null(False).to_numpy(zero_copy_only=False)
+            codes = np.where(missing, LOGICAL_NULL, truth).astype(np.uint8)
+            shape = (len(column), *(int(n) for n in levels if n is not None))
+            return codes.reshape(shape).view(np.bool_)
         cells = arrow_cell_values(pa, column, field)
         if cells is not None:
             return cells
@@ -1233,6 +1235,17 @@ def logical_with_nulls(value: Any, name: str = "?") -> Any:
     else:
         rows = [code(x) for x in value]
     return np.asarray(rows, dtype=np.uint8).view(np.bool_)
+
+
+def encode_logical_nulls(table_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """*table_dict* with its boolean columns holding nulls encoded once (see
+    :func:`logical_with_nulls`), before the writer checks and normalizes it."""
+    out = dict(table_dict)
+    for name, value in table_dict.items():
+        encoded = logical_with_nulls(value, name)
+        if encoded is not None:
+            out[name] = encoded
+    return out
 
 
 def _can_use_cpp_table_writer(table_dict: Dict[str, Any]) -> bool:
