@@ -9,6 +9,8 @@ column and suggests encoding= / decode_errors= -- and decode_errors='replace'
 or 'ignore' opts into a lossy decode, identically on every path.
 """
 
+import importlib.util
+
 import numpy as np
 import pytest
 
@@ -93,16 +95,44 @@ def test_decode_errors_is_validated(latin1):
         T.schema(latin1, where="ID == 0", decode_errors="bogus")
 
 
+def _needs(module: str):
+    """Skip a case whose converter needs an optional package not installed
+    (the CI test jobs install neither pandas nor polars)."""
+    return pytest.mark.skipif(
+        importlib.util.find_spec(module) is None, reason=f"{module} not installed"
+    )
+
+
 @pytest.mark.parametrize(
     "convert",
     [
-        lambda p, **kw: T.to_pandas(p, **kw)["S"].tolist(),
-        lambda p, **kw: [x for d in T.to_pandas(p, stream=True, **kw) for x in d["S"]],
-        lambda p, **kw: T.to_polars(p, **kw)["S"].to_list(),
-        lambda p, **kw: T.read_polars(p, **kw)["S"].to_list(),
-        lambda p, **kw: T.dataset(p, **kw).to_table()["S"].to_pylist(),
+        pytest.param(
+            lambda p, **kw: T.to_pandas(p, **kw)["S"].tolist(),
+            id="to_pandas",
+            marks=_needs("pandas"),
+        ),
+        pytest.param(
+            lambda p, **kw: [
+                x for d in T.to_pandas(p, stream=True, **kw) for x in d["S"]
+            ],
+            id="to_pandas_stream",
+            marks=_needs("pandas"),
+        ),
+        pytest.param(
+            lambda p, **kw: T.to_polars(p, **kw)["S"].to_list(),
+            id="to_polars",
+            marks=_needs("polars"),
+        ),
+        pytest.param(
+            lambda p, **kw: T.read_polars(p, **kw)["S"].to_list(),
+            id="read_polars",
+            marks=_needs("polars"),
+        ),
+        pytest.param(
+            lambda p, **kw: T.dataset(p, **kw).to_table()["S"].to_pylist(),
+            id="dataset",
+        ),
     ],
-    ids=["to_pandas", "to_pandas_stream", "to_polars", "read_polars", "dataset"],
 )
 def test_interop_readers_take_decode_errors(latin1, convert):
     # table.to_pandas(path, decode_errors=...) handed the keyword to pandas,
@@ -123,11 +153,20 @@ def _byte_dict():
 @pytest.mark.parametrize(
     "convert",
     [
-        lambda d, **kw: torchfits.to_arrow(d, **kw)["S"].to_pylist(),
-        lambda d, **kw: torchfits.to_pandas(d, **kw)["S"].tolist(),
-        lambda d, **kw: torchfits.to_polars(d, **kw)["S"].to_list(),
+        pytest.param(
+            lambda d, **kw: torchfits.to_arrow(d, **kw)["S"].to_pylist(), id="to_arrow"
+        ),
+        pytest.param(
+            lambda d, **kw: torchfits.to_pandas(d, **kw)["S"].tolist(),
+            id="to_pandas",
+            marks=_needs("pandas"),
+        ),
+        pytest.param(
+            lambda d, **kw: torchfits.to_polars(d, **kw)["S"].to_list(),
+            id="to_polars",
+            marks=_needs("polars"),
+        ),
     ],
-    ids=["to_arrow", "to_pandas", "to_polars"],
 )
 def test_tensor_dict_converters_take_decode_errors(convert):
     d = _byte_dict()

@@ -89,11 +89,14 @@ def _ramp(n: int, dtype: torch.dtype) -> torch.Tensor:
     info = torch.iinfo(dtype) if not dtype.is_floating_point else None
     if info is None:
         return torch.linspace(-1e6, 1e6, n, dtype=torch.float64).to(dtype)
-    # Cover both extremes (offset conventions flip the sign bit there).
-    values = np.linspace(0.0, 1.0, n) * (float(info.max) - float(info.min))
-    out = torch.from_numpy((values + float(info.min)).astype(np.float64)).to(dtype)
-    out[0], out[-1] = info.min, info.max
-    return out
+    # Cover both extremes (offset conventions flip the sign bit there). Built
+    # in numpy: torch 2.12 cannot assign 2**64 - 1 into a uint64 element.
+    arr = np.empty(n, dtype=torch.empty(0, dtype=dtype).numpy().dtype)
+    span = float(info.max) - float(info.min)
+    inner = np.linspace(0.0, 1.0, n)[1:-1] * span + float(info.min)
+    arr[1:-1] = inner.astype(arr.dtype)
+    arr[0], arr[-1] = info.min, info.max
+    return torch.from_numpy(arr)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES, ids=str)

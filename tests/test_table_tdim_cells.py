@@ -7,6 +7,8 @@ return them flat by default and shaped with ``shape_cells=True``.
 
 from __future__ import annotations
 
+import importlib.util
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -84,7 +86,8 @@ def test_streaming_and_schema_readers_agree(cells):
     assert T.schema(cells, shape_cells=True).field("img").type == nested
     empty = T.reader(cells, shape_cells=True, where="id > 100")
     assert empty.schema.field("img").type == nested
-    assert T.to_polars(cells, shape_cells=True).schema["img"].shape == (2, 3)
+    if importlib.util.find_spec("polars") is not None:  # optional in CI
+        assert T.to_polars(cells, shape_cells=True).schema["img"].shape == (2, 3)
 
 
 @pytest.mark.parametrize("metadata", [False, True])

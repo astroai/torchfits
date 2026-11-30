@@ -16,8 +16,15 @@ import torch
 
 import torchfits
 from torchfits import _core
+from torchfits._io_engine.paths import has_bz2_support
 from torchfits.cli import common
 from torchfits.cli.main import main
+
+
+# BZIP2_1 exists only in builds with bzip2 (the CI wheels' build has none).
+_NEEDS_BZIP2 = pytest.mark.skipif(
+    not has_bz2_support(), reason="no BZIP2_1 in this build"
+)
 
 
 @pytest.fixture
@@ -131,8 +138,10 @@ def _series(err: str, unit: str) -> dict[str, list[tuple[int, int, int]]]:
 
 @pytest.mark.parametrize(
     "args",
-    [["-j", "1", "--algorithm", "RICE_1"], ["--algorithm", "BZIP2_1"]],
-    ids=["one-thread", "bzip2"],
+    [
+        pytest.param(["-j", "1", "--algorithm", "RICE_1"], id="one-thread"),
+        pytest.param(["--algorithm", "BZIP2_1"], id="bzip2", marks=_NEEDS_BZIP2),
+    ],
 )
 def test_serially_coded_images_report_their_tiles(tmp_path, capfd, monkeypatch, args):
     """The parallel encoder declines one thread and BZIP2_1; CFITSIO's serial
@@ -195,12 +204,15 @@ def test_each_file_job_reports_its_own_input(tmp_path, capfd, monkeypatch):
 @pytest.mark.parametrize(
     "args",
     [
-        ["-j", "1", "--algorithm", "RICE_1"],
-        ["--algorithm", "BZIP2_1"],
-        ["-j", "1", "--algorithm", "HCOMPRESS_1"],
-        ["--algorithm", "GZIP_2", "-q", "8", "--dither-seed", "3"],
+        pytest.param(["-j", "1", "--algorithm", "RICE_1"], id="rice-one-thread"),
+        pytest.param(["--algorithm", "BZIP2_1"], id="bzip2", marks=_NEEDS_BZIP2),
+        pytest.param(
+            ["-j", "1", "--algorithm", "HCOMPRESS_1"], id="hcompress-one-thread"
+        ),
+        pytest.param(
+            ["--algorithm", "GZIP_2", "-q", "8", "--dither-seed", "3"], id="gzip2-float"
+        ),
     ],
-    ids=["rice-one-thread", "bzip2", "hcompress-one-thread", "gzip2-float"],
 )
 def test_progress_does_not_change_the_output(tmp_path, args):
     """Banded serial writes store the same bytes as one CFITSIO call (a float
