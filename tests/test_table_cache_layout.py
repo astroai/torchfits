@@ -146,3 +146,27 @@ def test_unstored_columns_fall_back_to_the_file(tmp_path, monkeypatch):
     assert [int(r["ID"]) for r in only_id] == list(range(5))
     with pytest.raises(ValueError, match="cache layout"):
         FitsTableDataset(path, cache_layout="zarr")
+
+
+def test_lazy_where_falls_back_with_the_predicate_columns(table, monkeypatch):
+    """A predicate the blocks entry cannot serve decodes the ZTABLE with the
+    predicate's columns too (a decoded copy holds only what it decoded)."""
+    plain = FitsTableDataset(
+        table, return_label=False, lazy=True, columns=["ID"], where="MAG < 18"
+    )
+    real = _decoded.read_blocks_columns
+
+    def without_mag(path, hdu, names=None, **kwargs):
+        return None if names and "MAG" in names else real(path, hdu, names, **kwargs)
+
+    monkeypatch.setattr(_decoded, "read_blocks_columns", without_mag)
+    decoded = FitsTableDataset(
+        table,
+        return_label=False,
+        lazy=True,
+        columns=["ID"],
+        where="MAG < 18",
+        cache_layout="blocks",
+    )
+    assert len(plain) == len(decoded) > 0
+    assert all(_same(plain[i], decoded[i]) for i in range(len(plain)))

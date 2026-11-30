@@ -512,6 +512,7 @@ class _TableBlockCache:
         # serve; see _localize).
         self.blocks = blocks
         self._unlocalized = blocks is not None
+        self.where = where
         if where is not None:
             self.row_index = self._where_rows(where)
         self._reset()
@@ -640,8 +641,14 @@ class _TableBlockCache:
             return
         from .._table import ztable
 
+        # The predicate's columns too: a ZTABLE copy holds only the columns
+        # it decoded.
         self.path, self.hdu = ztable.localize(
-            self.path, self.hdu, columns=self.columns or None, pin=True
+            self.path,
+            self.hdu,
+            columns=self.columns or None,
+            where=self.where,
+            pin=True,
         )
         self._unlocalized = False
 
