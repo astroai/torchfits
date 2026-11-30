@@ -625,6 +625,11 @@ The full list, with what to change, is in
   hid a directory under a temp name. Temp files a killed writer left behind
   (`.<name>.<16 hex>.tmp.fits`) are removed by the next write into that
   directory once they are a day old.
+- Row and column edits (`delete_rows`, `update_rows`, `insert_column`, ...)
+  wait out reads of the same file running on other threads, and new reads
+  of that file hold off for them (at most 0.5 s), so threads reading the
+  file back to back no longer make the edit fail with "CFITSIO still
+  reports the file as already open".
 - `write_subset` on a file whose image data unit is truncated raises
   `OSError` before writing anything; `image.writer(...).write(start=...)` and
   `write_subset(start=...)` refuse `bool` indices with `TypeError` (`True`
