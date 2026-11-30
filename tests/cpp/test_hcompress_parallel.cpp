@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 #include <fitsio.h>
+#include <unistd.h>  // mkdtemp (macOS declares it here, not in <cstdlib>)
 #include "core/parallel.h"
 #include "core/tile_parallel.h"
 namespace d = torchfits::detail;

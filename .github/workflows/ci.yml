@@ -228,7 +228,11 @@ jobs:
         run: bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt
       - name: Install build dependencies
         # The build needs no PyTorch: the extension links no libtorch.
+        # libbz2-dev: release wheels link libbz2 (manylinux installs
+        # bzip2-devel in before-all) and cibw_test.sh asserts HAS_BZIP2.
         run: |
+          sudo apt-get update
+          sudo apt-get install -y libbz2-dev
           python -m pip install --upgrade pip wheel
           pip install nanobind scikit-build-core cmake ninja
       - name: Build wheel

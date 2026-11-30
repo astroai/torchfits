@@ -16,6 +16,10 @@
 # writes the expected stamp to OUT (or prints it) and the status of the
 # vendored tree ("fresh", "missing" or "stale") to OUT.status.
 
+# Script mode (-P) starts without a cmake_minimum_required(), so IN_LIST
+# (CMP0057) would be refused by CMake < 3.29 there.
+cmake_policy(SET CMP0057 NEW)
+
 set(TORCHFITS_VENDOR_STAMP_NAME ".torchfits-vendor-stamp")
 
 # Expected stamp text for <root>, and the input files it hashes (for

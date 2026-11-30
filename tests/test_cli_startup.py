@@ -271,7 +271,14 @@ def test_numpy_export_is_scoped_to_the_thread(files: dict[str, str]) -> None:
     ("array", "error"),
     [
         (np.zeros((2, 2), dtype=object), TypeError),
-        (np.zeros((2, 2), dtype=np.longdouble), TypeError),
+        pytest.param(
+            np.zeros((2, 2), dtype=np.longdouble),
+            TypeError,
+            marks=pytest.mark.skipif(
+                np.dtype(np.longdouble).itemsize == 8,
+                reason="long double is float64 here (arm64 macOS, MSVC)",
+            ),
+        ),
     ],
 )
 def test_numpy_write_refuses_what_torch_refused(

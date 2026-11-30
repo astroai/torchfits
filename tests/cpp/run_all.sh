@@ -58,10 +58,20 @@ if [[ ! -f "$CFITSIO_DIR/fitsio.h" || -z "$CORE_LIB" || -z "$CFITSIO_ARCHIVE" ]]
   exit 1
 fi
 
-# CFITSIO's archive needs zlib, bzip2 and libcurl, which come from the pixi env.
+# CFITSIO's archive needs zlib, and bzip2 / libcurl when the build found them
+# (the pixi env has both; a bare CI runner may have neither, and the build then
+# leaves them out). Link what the archive actually references.
 ENV_PREFIX="${CONDA_PREFIX:-$REPO/.pixi/envs/default}"
 INCLUDES=(-I "$CPP_SRC" -I "$CFITSIO_DIR")
-CFITSIO_LINK=("$CFITSIO_ARCHIVE" -L "$ENV_PREFIX/lib" -lbz2 -lz -lcurl)
+CFITSIO_LINK=("$CFITSIO_ARCHIVE" -L "$ENV_PREFIX/lib")
+CFITSIO_UNDEFINED="$(nm "$CFITSIO_ARCHIVE" 2>/dev/null | awk '$1 == "U" { print $2 }' || true)"
+if [[ -z "$CFITSIO_UNDEFINED" ]] || grep -Eq '^_?BZ2_' <<<"$CFITSIO_UNDEFINED"; then
+  CFITSIO_LINK+=(-lbz2)
+fi
+CFITSIO_LINK+=(-lz)
+if [[ -z "$CFITSIO_UNDEFINED" ]] || grep -Eq '^_?curl_' <<<"$CFITSIO_UNDEFINED"; then
+  CFITSIO_LINK+=(-lcurl)
+fi
 RPATHS=(-Wl,-rpath,"$REPO/$(dirname "$CORE_LIB")" -Wl,-rpath,"$ENV_PREFIX/lib")
 
 # --- fixture for the checks that need a FITS file on disk ------------------

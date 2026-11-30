@@ -1078,14 +1078,16 @@ _WORKER_SCRIPT = textwrap.dedent(
     from torchfits.data import FitsTableIterableDataset
 
     ztable._MIN_AGE_NS = 0  # trust the just-written file's version
-    path = sys.argv[1]
-    ds = FitsTableIterableDataset(path, hdu=1, columns=["a"], batch_size=100)
-    loader = torch.utils.data.DataLoader(
-        ds, batch_size=None, num_workers=2, multiprocessing_context="fork"
-    )
-    total = sum(int(batch["a"].sum()) for batch in loader)
-    assert total == int(np.arange(1000).sum()), total
-    print("ok")
+
+    # The platform's default start method: fork on Linux, spawn on macOS
+    # (where forking a process that already runs torch's threads can hang).
+    if __name__ == "__main__":
+        path = sys.argv[1]
+        ds = FitsTableIterableDataset(path, hdu=1, columns=["a"], batch_size=100)
+        loader = torch.utils.data.DataLoader(ds, batch_size=None, num_workers=2)
+        total = sum(int(batch["a"].sum()) for batch in loader)
+        assert total == int(np.arange(1000).sum()), total
+        print("ok")
     """
 )
 
