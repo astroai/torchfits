@@ -108,3 +108,19 @@ def test_owned_by_other_user_without_uids(monkeypatch, tmp_path):
     assert _posix.owned_by_other_user(st) is False
     monkeypatch.delattr(os, "getuid", raising=False)
     assert _posix.owned_by_other_user(st) is False
+
+
+def test_fallback_locks_each_descriptor_on_its_own(windows_posix, tmp_path):
+    w = windows_posix
+    a, b = tmp_path / "a.bin", tmp_path / "b.bin"
+    a.write_bytes(b"a" * 64)
+    b.write_bytes(b"b" * 64)
+    fa, fb = w.open(str(a), os.O_RDONLY), w.open(str(b), os.O_RDONLY)
+    try:
+        assert w._fd_lock(fa) is w._fd_lock(fa)
+        assert w._fd_lock(fa) is not w._fd_lock(fb)
+        with w._fd_lock(fa):  # a held lock on one file does not block another
+            assert w.pread(fb, 4, 0) == b"bbbb"
+    finally:
+        os.close(fa)
+        os.close(fb)

@@ -23,18 +23,28 @@ if hasattr(os, "pread") and hasattr(os, "pwrite") and not O_BINARY:
     pread = os.pread
     pwrite = os.pwrite
 else:  # pragma: no cover - exercised by tests/test_posix_fallback.py
-    _lock = threading.Lock()
+    # The emulation moves a descriptor's file offset: one lock per descriptor
+    # (threads reading different files never wait on each other).
+    _locks: dict[int, threading.Lock] = {}
+    _locks_guard = threading.Lock()
+
+    def _fd_lock(fd: int) -> threading.Lock:
+        lock = _locks.get(fd)
+        if lock is None:
+            with _locks_guard:
+                lock = _locks.setdefault(fd, threading.Lock())
+        return lock
 
     def open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: Any = None) -> int:  # noqa: A001
         return os.open(path, flags | O_BINARY, mode, dir_fd=dir_fd)
 
     def pread(fd: int, n: int, offset: int) -> bytes:
-        with _lock:
+        with _fd_lock(fd):
             os.lseek(fd, offset, os.SEEK_SET)
             return os.read(fd, n)
 
     def pwrite(fd: int, data: Any, offset: int) -> int:
-        with _lock:
+        with _fd_lock(fd):
             os.lseek(fd, offset, os.SEEK_SET)
             return os.write(fd, data)
 
