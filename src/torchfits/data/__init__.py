@@ -104,6 +104,11 @@ class FitsTableDataset(Dataset[Any]):
     cache_blocks : int
         Blocks kept per process in lazy mode, least recently used evicted
         first (default 64).
+    row_slice : slice, (start, stop) or None
+        Serve only these table rows: a 0-based ``slice(start, stop)`` or
+        ``(start, stop)`` pair, as in :func:`torchfits.table.read`. The
+        window is applied before ``where=``; ``len(ds)`` and ``labels``
+        count the rows it keeps.
     """
 
     def __init__(
@@ -121,6 +126,7 @@ class FitsTableDataset(Dataset[Any]):
         lazy: bool = False,
         block_rows: int = 256,
         cache_blocks: int = 64,
+        row_slice: slice | tuple[int, int] | None = None,
     ) -> None:
         self._return_label = _check_return_label(return_label, labels)
         self.path = resolve_local_path(path)
@@ -139,6 +145,8 @@ class FitsTableDataset(Dataset[Any]):
         self.mmap = mmap
         self.lazy = bool(lazy)
         self._lazy_blocks: _TableBlockCache | None = None
+        self.row_slice = row_slice
+        window = _table_row_window(self.path, self.hdu, row_slice)
 
         if self.lazy:
             self._data: dict[str, Any] = {}
@@ -151,6 +159,7 @@ class FitsTableDataset(Dataset[Any]):
                 mmap=self.mmap,
                 block_rows=block_rows,
                 cache_blocks=cache_blocks,
+                window=window,
             )
             self._n_rows = len(self._lazy_blocks)
             self._init_labels(labels)
@@ -177,6 +186,7 @@ class FitsTableDataset(Dataset[Any]):
                 where=self.where,
                 device=self.device,
                 mmap=self.mmap,
+                window=window,
             ),
         )
         # Two authorities, and which one applies depends on the read:
@@ -194,9 +204,12 @@ class FitsTableDataset(Dataset[Any]):
             if isinstance(v, (torch.Tensor, list)):
                 data_rows = len(v)
                 break
-        self._n_rows = (
-            data_rows if self._data else int(_tf.read_nrows(self.path, read_hdu))
-        )
+        if self._data:
+            self._n_rows = data_rows
+        elif window is not None:
+            self._n_rows = window[1] - window[0]
+        else:
+            self._n_rows = int(_tf.read_nrows(self.path, read_hdu))
         self._init_labels(labels)
 
     def _init_labels(self, labels: list[int] | None) -> None:
@@ -428,6 +441,7 @@ class _TableBlockCache:
         mmap: bool | str,
         block_rows: int,
         cache_blocks: int,
+        window: tuple[int, int] | None = None,
     ) -> None:
         for name, value in (("block_rows", block_rows), ("cache_blocks", cache_blocks)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -450,6 +464,9 @@ class _TableBlockCache:
         self.block_rows = block_rows
         self.cache_blocks = cache_blocks
         self.total_rows = int(torchfits.read_nrows(path, hdu))
+        # The served rows [first, stop) of the table (row_slice=); blocks stay
+        # aligned to absolute table rows.
+        self.first, self.stop = (0, self.total_rows) if window is None else window
         self.row_index: torch.Tensor | None = None
         if where is not None:
             self.row_index = self._where_rows(where)
@@ -477,7 +494,7 @@ class _TableBlockCache:
     def __len__(self) -> int:
         if self.row_index is not None:
             return int(self.row_index.numel())
-        return self.total_rows
+        return self.stop - self.first
 
     def _where_rows(self, where: str) -> torch.Tensor:
         """0-based table rows selected by *where*, resolved a window at a time."""
@@ -494,8 +511,8 @@ class _TableBlockCache:
                 raise KeyError(f"Column '{name}' not found")
         picked: list[torch.Tensor] = []
         step = self._WHERE_WINDOW_ROWS
-        for start in range(0, self.total_rows, step):
-            n = min(step, self.total_rows - start)
+        for start in range(self.first, self.stop, step):
+            n = min(step, self.stop - start)
             chunk = _native_table_read(
                 self.path, self.hdu, pred_cols, self.use_mmap, window=(start, n)
             )
@@ -527,7 +544,7 @@ class _TableBlockCache:
 
     def _read_block(self, block: int) -> dict[str, Any]:
         start = block * self.block_rows
-        n = min(self.block_rows, self.total_rows - start)
+        n = min(self.block_rows, self.stop - start)
         chunk = _native_table_read(
             self.path, self.hdu, self.columns, self.use_mmap, window=(start, n)
         )
@@ -549,7 +566,9 @@ class _TableBlockCache:
 
         if self._pid != os.getpid():
             self._reset()  # forked: never reuse the parent's cache or lock
-        table_row = idx if self.row_index is None else int(self.row_index[idx])
+        table_row = (
+            self.first + idx if self.row_index is None else int(self.row_index[idx])
+        )
         block, offset = divmod(table_row, self.block_rows)
         with self._lock:
             chunk = self._blocks.get(block)
@@ -566,6 +585,23 @@ class _TableBlockCache:
                 while len(self._blocks) > self.cache_blocks:
                     self._blocks.popitem(last=False)
         return {k: v[offset] for k, v in chunk.items()}
+
+
+def _table_row_window(
+    path: str, hdu: int | str, row_slice: Any
+) -> tuple[int, int] | None:
+    """``row_slice=`` of a table dataset as a 0-based ``(start, stop)`` window
+    clipped to the table, or ``None`` for the whole table."""
+    if row_slice is None:
+        return None
+    import torchfits
+    from .._table.utils import _normalize_row_slice
+
+    start_row, num_rows = _normalize_row_slice(row_slice)
+    total = int(torchfits.read_nrows(path, hdu))
+    start = min(start_row - 1, total)
+    stop = total if num_rows < 0 else min(start + num_rows, total)
+    return start, stop
 
 
 def _resolve_table_mmap(mmap: bool | str) -> bool:
@@ -593,8 +629,12 @@ def _eager_table_columns(
     where: str | None,
     device: str,
     mmap: bool | str,
+    window: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Load a full table into columnar storage (tensors or python lists).
+
+    ``window`` (a 0-based ``(start, stop)``) reads only those rows; ``where=``
+    then selects among them.
 
     ``where=`` selects rows but never changes the representation: the
     selected rows come back exactly as an unfiltered read returns them
@@ -622,13 +662,18 @@ def _eager_table_columns(
         for name in pred_cols:
             if name not in known:
                 raise KeyError(f"Column '{name}' not found")
-        pushed = _native_filtered_columns(path, hdu, header, col_list, where, use_mmap)
+        pushed = (
+            _native_filtered_columns(path, hdu, header, col_list, where, use_mmap)
+            if window is None
+            else None
+        )
         if pushed is not None:
             return _move_table_chunk(pushed, device)
         if col_list:
             drop = {name for name in pred_cols if name not in col_list}
             col_list = list(dict.fromkeys(col_list + pred_cols))
-    chunk = _native_table_read(path, hdu, col_list, use_mmap)
+    span = None if window is None else (window[0], window[1] - window[0])
+    chunk = _native_table_read(path, hdu, col_list, use_mmap, window=span)
     if chunk:
         if where is not None:
             row_mask = _where_mask_for_chunk(path, hdu, header, chunk, where, pred_cols)
@@ -637,7 +682,13 @@ def _eager_table_columns(
             chunk = _select_table_rows(chunk, row_mask)
         return _move_table_chunk(chunk, device)
     return _pyarrow_table_columns(
-        path, hdu=hdu, columns=columns, where=where, use_mmap=use_mmap, device=device
+        path,
+        hdu=hdu,
+        columns=columns,
+        where=where,
+        use_mmap=use_mmap,
+        device=device,
+        row_slice=window,
     )
 
 
@@ -883,6 +934,10 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
     With ``where=`` the window is applied *before* filtering, so a shard can
     hold a different number of surviving rows; ordering within a shard is
     preserved and no row is duplicated or dropped.
+
+    ``row_slice=`` (a 0-based ``slice(start, stop)`` or ``(start, stop)``, as
+    in :func:`torchfits.table.read`) streams only those table rows; workers
+    and ranks share that window the same way.
     """
 
     def __init__(
@@ -901,9 +956,12 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         world_size: int | None = None,
         *,
         as_batches: bool = False,
+        row_slice: slice | tuple[int, int] | None = None,
     ) -> None:
         self.path = resolve_local_path(path)
         self.hdu = hdu
+        self.row_slice = row_slice
+        self._window = _table_row_window(self.path, hdu, row_slice)
         self.columns = columns
         self.where = where
         self.batch_size = batch_size
@@ -956,14 +1014,19 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
 
         total_slots = world_size * num_workers
         slot_id = rank * num_workers + worker_id
+        window = self.__dict__.get("_window")
         if total_slots <= 1:
-            return None
+            return window
 
         import torchfits
 
-        total_rows = int(torchfits.read_nrows(self.path, self.hdu))
-        start, stop = _shard_row_range(total_rows, slot_id, total_slots)
-        return (start, stop)
+        first, last = (
+            (0, int(torchfits.read_nrows(self.path, self.hdu)))
+            if window is None
+            else window
+        )
+        start, stop = _shard_row_range(last - first, slot_id, total_slots)
+        return (first + start, first + stop)
 
     def _generate(self) -> Iterator[dict[str, Any]]:
         window = self._row_window()

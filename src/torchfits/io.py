@@ -173,11 +173,17 @@ def read(
     num_rows: int = -1,
     cache_capacity: int = 10,
     fast_header: bool = True,
+    row_slice: slice | tuple[int, int] | None = None,
 ) -> Any:
     """Read a FITS image or table from the given path and HDU.
 
     Returns a ``torch.Tensor`` (images) or ``dict[str, torch.Tensor]``
     (tables as column tensors), optionally with the FITS header.
+
+    ``row_slice`` selects table rows as :func:`torchfits.table.read` does: a
+    0-based ``slice(start, stop)`` or ``(start, stop)`` pair. The older
+    ``start_row`` (1-based) / ``num_rows`` pair selects the same rows; pass
+    one form or the other.
 
     Default ``hdu=0`` (primary). Pass ``hdu=None`` or ``hdu="auto"`` to
     autodetect the first image/table payload HDU.
@@ -186,6 +192,14 @@ def read(
     :func:`torchfits.table.read` or :func:`torchfits.table.read_polars`.
     For explicit image tensors, prefer :func:`read_tensor`.
     """
+    if row_slice is not None:
+        if start_row != 1 or num_rows != -1:
+            raise ValueError(
+                "read() takes row_slice= or start_row=/num_rows=, not both"
+            )
+        from ._table.utils import _normalize_row_slice
+
+        start_row, num_rows = _normalize_row_slice(row_slice)
     # PF-4 small-call fast path: a plain CPU image read replays the native call
     # a previous identical read resolved, while the file's native metadata
     # generation is unchanged. Option parsing, path guards, EXTNAME lookup,

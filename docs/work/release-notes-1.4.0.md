@@ -459,10 +459,12 @@ lists every FITS structure and convention with the tests that cover it.
   drop columns, every CLI output is written atomically, 64-bit `arith` is
   exact, `verify` catches truncated files, and a write that fails when
   CFITSIO flushes (full disk) raises instead of reporting success.
-- **`row_slice=` on every table read.** `table.read_torch` takes the same
-  0-based `row_slice=` as `table.read`, `table.scan`, `table.scan_torch` and
-  `table.reader` (`start_row` / `num_rows` keep working and select the same
-  rows).
+- **`row_slice=` on every table read.** `torchfits.read`,
+  `table.read_torch`, `FitsTableDataset` and `FitsTableIterableDataset` take
+  the same 0-based `row_slice=` as `table.read`, `table.scan`,
+  `table.scan_torch` and `table.reader` (`start_row` / `num_rows` keep
+  working and select the same rows). On the datasets the window is applied
+  before `where=`, and workers and ranks shard it.
 - **One base class for torchfits errors.** `torchfits.TorchFitsError` is a
   base of every exception torchfits raises on purpose (`HDUNotFoundError`,
   `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and

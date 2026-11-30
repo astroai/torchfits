@@ -519,6 +519,7 @@ ds = FitsTableDataset(
 | `lazy` | `bool` | `False` | Keyword-only. Read aligned row blocks on demand instead of loading the table at `__init__` (see below) |
 | `block_rows` | `int` | `256` | Keyword-only. Rows per block in lazy mode |
 | `cache_blocks` | `int` | `64` | Keyword-only. Blocks kept per process in lazy mode (least recently used evicted first) |
+| `row_slice` | `slice`, `(start, stop)` or `None` | `None` | Keyword-only. Serve only this 0-based table row window, as in [`table.read`](api-tables.md); applied before `where=`, and `len(ds)` / `labels` count the rows it keeps |
 
 **Returns per item:** `(dict[str, Tensor], torch.Tensor)` — row dict and
 `torch.long` label, which is `tensor(0)` for every row when `labels` is
@@ -615,6 +616,7 @@ ds = FitsTableIterableDataset(
 | `where` | `str` or `None` | `None` | SQL-like predicate |
 | `batch_size` | `int` | `65536` | Rows per internal scan batch |
 | `as_batches` | `bool` | `False` | Yield `dict[str, Tensor]` chunks of rows instead of one dict per row; character and bit columns are omitted |
+| `row_slice` | `slice`, `(start, stop)` or `None` | `None` | Keyword-only. Stream only this 0-based table row window (applied before `where=`); workers and ranks shard the window |
 | `transform` | `callable` or `None` | `None` | Applied to each row dict (or each chunk when `as_batches=True`) |
 | `device` | `str` | `"cpu"` | Torch device |
 | `mmap` | `bool` or `str` | `"auto"` | Memory-mapped reads |

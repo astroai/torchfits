@@ -175,3 +175,95 @@ def test_column_format_lookup_only_tolerates_native_errors(
     with caplog.at_level("WARNING", logger="torchfits.data"):
         assert ds._non_numeric_columns() == set()
     assert any("column formats" in r.getMessage() for r in caplog.records)
+
+
+@pytest.fixture
+def numbered_table(tmp_path):
+    import numpy as np
+
+    import torchfits
+
+    path = tmp_path / "rows.fits"
+    ids = np.arange(100, dtype=np.int32)
+    torchfits.table.write(
+        str(path),
+        {"ID": ids, "MAG": (ids % 7).astype(np.float32)},
+        overwrite=True,
+    )
+    return str(path)
+
+
+def _ids(items):
+    return [int(row["ID"]) for row in items]
+
+
+@pytest.mark.parametrize("row_slice", [(10, 30), slice(10, 30), slice(95, None)])
+@pytest.mark.parametrize("where", [None, "MAG < 3"])
+def test_row_slice_selects_the_same_rows_everywhere(numbered_table, row_slice, where):
+    """``row_slice=`` names one row window on the root reader, table.read and
+    both table datasets (eager, lazy and streaming); ``where=`` selects within
+    the window."""
+    import torchfits
+
+    start = row_slice[0] if isinstance(row_slice, tuple) else row_slice.start
+    stop = row_slice[1] if isinstance(row_slice, tuple) else row_slice.stop
+    expected = [
+        i
+        for i in range(start, 100 if stop is None else stop)
+        if where is None or i % 7 < 3
+    ]
+    arrow = torchfits.table.read(
+        numbered_table, hdu=1, row_slice=row_slice, where=where
+    )
+    assert arrow.column("ID").to_pylist() == expected
+    if where is None:
+        cols = torchfits.read(numbered_table, hdu=1, row_slice=row_slice)
+        assert cols["ID"].tolist() == expected
+    for lazy in (False, True):
+        ds = FitsTableDataset(
+            numbered_table,
+            hdu=1,
+            where=where,
+            row_slice=row_slice,
+            lazy=lazy,
+            block_rows=8,
+            return_label=False,
+        )
+        assert len(ds) == len(expected)
+        assert _ids(ds[i] for i in range(len(ds))) == expected
+    stream = FitsTableIterableDataset(
+        numbered_table, hdu=1, where=where, row_slice=row_slice, batch_size=7
+    )
+    assert _ids(stream) == expected
+    # Ranks shard the window: together they see each row exactly once.
+    shards = [
+        _ids(
+            FitsTableIterableDataset(
+                numbered_table,
+                hdu=1,
+                where=where,
+                row_slice=row_slice,
+                rank=r,
+                world_size=3,
+            )
+        )
+        for r in range(3)
+    ]
+    assert sum(shards, []) == expected
+
+
+def test_row_slice_labels_count_the_window(numbered_table):
+    ds = FitsTableDataset(numbered_table, hdu=1, row_slice=(0, 4), labels=[1, 2, 3, 4])
+    assert [int(ds[i][1]) for i in range(4)] == [1, 2, 3, 4]
+    with pytest.raises(ValueError, match="labels length"):
+        FitsTableDataset(numbered_table, hdu=1, row_slice=(0, 4), labels=[1, 2])
+
+
+def test_root_read_takes_one_row_window_form(numbered_table):
+    import torchfits
+
+    a = torchfits.read(numbered_table, hdu=1, row_slice=(5, 8))
+    b = torchfits.read(numbered_table, hdu=1, start_row=6, num_rows=3)
+    assert a["ID"].tolist() == b["ID"].tolist() == [5, 6, 7]
+    with pytest.raises(ValueError, match="not both"):
+        torchfits.read(numbered_table, hdu=1, row_slice=(5, 8), start_row=6)
