@@ -7,51 +7,59 @@ import os
 import sys
 import traceback
 from importlib import import_module
-from typing import Any
+from typing import Any, Callable
 
 from torchfits import __version__
 
-# (command, module, parser function, help). Command modules are imported
-# only when their command runs (or the full parser is built for help and
-# errors): importing all of them costs more than most commands do.
-_SUBCOMMANDS: tuple[tuple[str, str, str, str], ...] = (
-    ("info", "cmds_info", "add_parser", "HDU inventory"),
-    ("header", "cmds_header", "add_parser", "dump headers (all HDUs)"),
-    ("verify", "cmds_verify", "add_parser", "verify checksum keywords"),
-    ("diff", "cmds_diff", "add_parser", "compare FITS files"),
-    ("stats", "cmds_stats", "add_parser", "image statistics"),
-    ("table", "cmds_table", "add_parser", "table schema/preview"),
+
+def _lazy(module: str, function: str) -> Callable[[Any], None]:
+    """A parser adder that imports its command module only when called."""
+
+    def add(subparsers: Any) -> None:
+        getattr(import_module(f"{__package__}.{module}"), function)(subparsers)
+
+    add.__qualname__ = f"{module}.{function}"
+    return add
+
+
+# (command, parser adder, help). Command modules are imported only when
+# their command runs (or the full parser is built for help and errors):
+# importing all of them costs more than most commands do.
+_SUBCOMMANDS: tuple[tuple[str, Callable[[Any], None], str], ...] = (
+    ("info", _lazy("cmds_info", "add_parser"), "HDU inventory"),
+    ("header", _lazy("cmds_header", "add_parser"), "dump headers (all HDUs)"),
+    ("verify", _lazy("cmds_verify", "add_parser"), "verify checksum keywords"),
+    ("diff", _lazy("cmds_diff", "add_parser"), "compare FITS files"),
+    ("stats", _lazy("cmds_stats", "add_parser"), "image statistics"),
+    ("table", _lazy("cmds_table", "add_parser"), "table schema/preview"),
     (
         "convert",
-        "cmds_convert",
-        "add_parser",
+        _lazy("cmds_convert", "add_parser"),
         "convert to parquet/csv/tsv/arrow or PNG",
     ),
-    ("copy", "cmds_copy", "add_parser", "byte-copy FITS file(s)"),
-    ("arith", "cmds_arith", "add_parser", "image ±×÷ scalar or image"),
-    ("cutout", "cmds_cutout", "add_parser", "pixel cutout"),
+    ("copy", _lazy("cmds_copy", "add_parser"), "byte-copy FITS file(s)"),
+    ("arith", _lazy("cmds_arith", "add_parser"), "image ±×÷ scalar or image"),
+    ("cutout", _lazy("cmds_cutout", "add_parser"), "pixel cutout"),
     (
         "compress",
-        "cmds_compress",
-        "add_compress_parser",
+        _lazy("cmds_compress", "add_compress_parser"),
         "tile-compress (--out-dir / --split hdu)",
     ),
     (
         "decompress",
-        "cmds_compress",
-        "add_decompress_parser",
+        _lazy("cmds_compress", "add_decompress_parser"),
         "decompress (--out-dir / --split hdu)",
     ),
-    ("transform", "cmds_transform", "add_parser", "apply transforms"),
-    ("probe", "cmds_probe", "add_parser", "probe files or URLs"),
-    ("cache", "cmds_cache", "add_parser", "inspect and manage the remote-file cache"),
-    ("setkey", "cmds_setkey", "add_parser", "set header keyword"),
+    ("transform", _lazy("cmds_transform", "add_parser"), "apply transforms"),
+    ("probe", _lazy("cmds_probe", "add_parser"), "probe files or URLs"),
+    (
+        "cache",
+        _lazy("cmds_cache", "add_parser"),
+        "inspect and manage the remote-file cache",
+    ),
+    ("setkey", _lazy("cmds_setkey", "add_parser"), "set header keyword"),
 )
 _COMMANDS = frozenset(name for name, *_ in _SUBCOMMANDS)
-
-
-def _add_command(subparsers: Any, module: str, function: str) -> None:
-    getattr(import_module(f"{__package__}.{module}"), function)(subparsers)
 
 
 def build_parser(command: str | None = None) -> argparse.ArgumentParser:
@@ -63,9 +71,9 @@ def build_parser(command: str | None = None) -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for name, module, function, _help in _SUBCOMMANDS:
+    for name, add_command, _help in _SUBCOMMANDS:
         if command is None or name == command:
-            _add_command(subparsers, module, function)
+            add_command(subparsers)
     return parser
 
 
@@ -110,7 +118,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         argv = sys.argv[1:] if argv is None else list(argv)
-        parser = build_parser(_requested_command(argv))
+        command = _requested_command(argv)
+        parser = build_parser() if command is None else build_parser(command)
         args = parser.parse_args(argv)
         PROGRESS.enabled = bool(getattr(args, "progress", False))
         code = int(args.func(args))

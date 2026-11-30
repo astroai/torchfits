@@ -55,3 +55,18 @@ def test_help_and_unknown_commands_use_the_full_parser(capsys):
     assert "setkey" in err.out and "invalid choice" in err.err
     assert cli_main._requested_command(["info", "x.fits"]) == "info"
     assert cli_main._requested_command(["--version"]) is None
+
+
+def test_dispatch_table_keeps_its_shape(monkeypatch):
+    """Downstream tools read ``_SUBCOMMANDS`` as (name, adder, help) triples
+    and replace ``build_parser`` with a no-argument callable."""
+    from unittest.mock import MagicMock
+
+    from torchfits.cli.common import EXIT_INTERRUPT
+
+    for name, add, help_text in cli_main._SUBCOMMANDS:
+        assert isinstance(name, str) and callable(add) and isinstance(help_text, str)
+    parser = MagicMock()
+    parser.parse_args.side_effect = KeyboardInterrupt()
+    monkeypatch.setattr(cli_main, "build_parser", lambda: parser)
+    assert cli_main.main([]) == EXIT_INTERRUPT
