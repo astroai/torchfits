@@ -728,7 +728,7 @@ The full list, with what to change, is in
 - **Dependencies.** Python >= 3.11, PyTorch >= 2.12 (tested up to 2.15),
   NumPy >= 2.4.6 and pyarrow >= 26 (raised from 25). Object stores need the
   optional extra `torchfits[cloud]` (obstore); the base install does not.
-- **Bundled CFITSIO** is 4.7.0, as in 1.3.3, now with 29 local patches (1.3.3
+- **Bundled CFITSIO** is 4.7.0, as in 1.3.3, now with 30 local patches (1.3.3
   carried 6): the thread-safety fixes that let tiles be coded in parallel,
   the flush-error fix, and bounds checks against hostile files. They are listed
   in `extern/patches/` and will be dropped as upstream releases carry them.
@@ -747,6 +747,7 @@ The full list, with what to change, is in
   fixes and its CFITSIO version. There is no 1.5; 2.0 is direct-to-GPU reads.
 
 ### Docs
+- work: Park Windows until a user asks; CANFAR staging is /arc to /scratch
 - work: Record the third review and what stays deferred
 - cli: -F refuses gzip- and bzip2-wrapped inputs
 - work: Re-anchor the Windows audit's line references
@@ -820,6 +821,9 @@ The full list, with what to change, is in
 - api: Correct read_batch_info and row_slice claims; add 1.4.0 quick paths
 - roadmap: Describe what 1.4.0 delivers and the 1.4.x patch line
 ### Fixed
+- header: update_header refuses a URL as not editable on any build
+- write: Refuse BZIP2_1 up front on a build without bzip2
+- cfitsio: A ZDITHER0 out of range never reads outside the dither table
 - table: Boolean nulls refused by the native writers raise ValueError
 - table: Name the real reason a boolean column with nulls is refused
 - data: Multi-band EXTVER bands resolve from the decoded cache entry
