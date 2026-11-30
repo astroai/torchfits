@@ -139,9 +139,7 @@ class FitsTableDataset(Dataset[Any]):
 
         self._return_label = _check_return_label(return_label, labels)
         self.cache_layout = check_layout(cache_layout)
-        self.path, blocks = _table_cache_source(
-            str(path), resolve_local_path(path), self.cache_layout
-        )
+        self.path, blocks = _table_cache_source(str(path), self.cache_layout)
         self.hdu = hdu
         if blocks is not None and not _blocks_cover(blocks, hdu, columns, where):
             blocks = None  # the entry lacks a needed column: read the file
@@ -726,21 +724,23 @@ def _blocks_cover(entry: str, hdu: Any, columns: Any, where: Any) -> bool:
     return all(name in stored for name in [*(columns or []), *predicate])
 
 
-def _table_cache_source(
-    source: str, local: str, layout: str | None
-) -> tuple[str, str | None]:
+def _table_cache_source(source: str, layout: str | None) -> tuple[str, str | None]:
     """``(path to read, blocks entry)`` of a table dataset's file.
 
-    ``cache_layout="fits"`` reads the decoded FITS copy as the table; with
-    ``"blocks"`` the columns come from the blocks entry (``None`` when it
-    cannot be derived: read *local*, the source's local copy).
+    ``cache_layout="fits"`` reads the decoded FITS copy as the table, with no
+    need for the source's own copy (a pruned raw entry is not fetched again;
+    offline works); with ``"blocks"`` the columns come from the blocks entry
+    and the table's header from the source's local copy. Without a layout, or
+    when no entry can be derived, the source's local copy is read.
     """
     if layout is None:
-        return local, None
-    entry = _decoded_entry(source, layout, cache_dir=None, fetch=lambda _item: local)
+        return resolve_local_path(source), None
+    entry = _decoded_entry(
+        source, layout, cache_dir=None, fetch=lambda _item: resolve_local_path(source)
+    )
     if entry is None:
-        return local, None
-    return (entry, None) if layout == "fits" else (local, entry)
+        return resolve_local_path(source), None
+    return (entry, None) if layout == "fits" else (resolve_local_path(source), entry)
 
 
 def _blocks_table_columns(
@@ -1186,9 +1186,9 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         self.cache_layout = check_layout(cache_layout)
         # (source, local copy): the decoded entry is re-resolved every epoch,
         # so a rewritten source is never served from a stale entry.
-        self._cache_source = (str(path), resolve_local_path(path))
+        self._cache_source = str(path)
         self.path, self._blocks_entry = _table_cache_source(
-            *self._cache_source, self.cache_layout
+            self._cache_source, self.cache_layout
         )
         self.hdu = hdu
         self.row_slice = row_slice
@@ -1262,7 +1262,7 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         cache_source = self.__dict__.get("_cache_source")
         if self.__dict__.get("cache_layout") is not None and cache_source:
             self.path, self._blocks_entry = _table_cache_source(
-                *cache_source, self.cache_layout
+                cache_source, self.cache_layout
             )
         window = self._row_window()
         if window is not None and window[1] <= window[0]:
