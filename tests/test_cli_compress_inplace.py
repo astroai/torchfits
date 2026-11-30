@@ -148,19 +148,39 @@ def test_test_mode_measures_a_compressed_input_against_its_pixels(tmp_path, caps
         assert ratios[packed][codec] == pytest.approx(ratio, rel=0.05), codec
 
 
-def test_test_mode_expands_a_compressed_table_input(tmp_path):
-    """A tile-compressed table is expanded too (torchfits.open shows it as
-    the table it stores, without ZTABLE, so the check reads the file)."""
+def test_test_mode_measures_what_compress_writes(tmp_path, capsys):
+    """-T encodes what compress would: a tile-compressed table stays
+    compressed (compress copies it), and --table compresses plain tables."""
     import numpy as np
 
-    from torchfits.cli import cmds_compress
+    ztab = tmp_path / "ztab.fits"
+    torchfits.table.write(str(ztab), {"X": np.arange(5000)}, compress=True)
+    out = tmp_path / "ztab.fits.fz"
+    assert main(["compress", str(ztab), str(out)]) == 0
+    capsys.readouterr()
+    assert main(["compress", "-T", "--json", "--algorithm", "GZIP_1", str(ztab)]) == 0
+    gzip = next(
+        r for r in json.loads(capsys.readouterr().out) if r["algorithm"] == "GZIP_1"
+    )
+    assert gzip["bytes"] == out.stat().st_size
+    plain = tmp_path / "tab.fits"
+    torchfits.table.write(str(plain), {"X": np.zeros(20000, dtype=np.int64)})
+    assert main(["compress", "-T", "--json", "--table", str(plain)]) == 0
+    ratios = [r["ratio"] for r in json.loads(capsys.readouterr().out) if "ratio" in r]
+    assert ratios and min(ratios) > 2
 
-    path = tmp_path / "cat.fits"
-    torchfits.table.write(str(path), {"X": np.arange(100)}, compress=True)
-    assert cmds_compress._needs_expansion(str(path))
-    plain = tmp_path / "plain.fits"
-    torchfits.table.write(str(plain), {"X": np.arange(100)})
-    assert not cmds_compress._needs_expansion(str(plain))
+
+def test_test_mode_refuses_what_it_cannot_measure(tmp_path):
+    (path,) = _images(tmp_path, 1)
+    for extra in (["-e", "1"], ["--split", "hdu"], [f"{path}[0][1:8,1:8]"]):
+        argv = ["compress", "-T", *extra]
+        if not extra[0].startswith(str(path)):
+            argv.append(str(path))
+        assert main(argv) == 2, extra
+    junk = tmp_path / "junk.fits"
+    junk.write_bytes(b"not a FITS file" * 300)
+    assert main(["compress", "-T", str(junk)]) == 3
+    assert main(["compress", "-T", "-q", "4", str(path)]) == 2  # integer image
 
 
 def test_compress_copies_table_hdus_byte_for_byte(tmp_path):

@@ -932,60 +932,114 @@ def _check_input_rewrite(
             raise UsageError(f"{flag}: no such file: {path}")
 
 
-def _needs_expansion(path: str) -> bool:
-    """True for a gzip/bzip2-wrapped input or one with tile-compressed HDUs."""
-    if _wrapper_codec(path) is not None or _compressed_table_indices(path):
-        return True
-    with torchfits.open(path) as hdul:
-        return any(is_compressed_image_header(hdu.header) for hdu in hdul)
+def _test_source(path: str, scratch: str) -> str:
+    """What compress encodes for *path*, as a local plain FITS file: a gzip /
+    bzip2 wrapper removed and compressed images expanded (tables, a
+    tile-compressed one included, stay as they are: compress copies them).
+    The ratios -T reports are against this file's size."""
+    plain = _plain_fits(path, os.path.join(scratch, "plain.fits"))
+    with torchfits.open(plain) as hdul:
+        images = any(is_compressed_image_header(hdu.header) for hdu in hdul)
+    if not images:
+        return plain
+    expanded = os.path.join(scratch, "input.fits")
+    _decompress_to(plain, expanded)
+    return expanded
+
+
+def _warm_up(source: str, scratch: str, codec: str, tables: dict[str, Any]) -> None:
+    """One untimed compression of a tiny file shaped like *source* (an image,
+    and a table when *source* has one), so the first timed codec does not
+    also pay the one-time imports a real run pays once."""
+    import numpy as np
+
+    with torchfits.open(source) as hdul:
+        with_table = any(
+            str(hdu.header.get("XTENSION", "")).strip().upper() in ("BINTABLE", "TABLE")
+            and not is_compressed_image_header(hdu.header)
+            for hdu in hdul
+        )
+    tiny = os.path.join(scratch, "warm.fits")
+    torchfits.write(tiny, np.zeros((16, 16), dtype=np.float32))
+    if with_table:
+        with torchfits.table.writer(tiny, append=True) as writer:
+            writer.write({"X": np.arange(4, dtype=np.int32)})
+    try:
+        _compress_file(tiny, tiny + ".fz", algorithm=codec, options={}, tables=tables)
+    except Exception:  # only a warm-up: the timed runs report their own errors
+        pass
+    for leftover in (tiny, tiny + ".fz"):
+        if os.path.exists(leftover):
+            os.unlink(leftover)
 
 
 def _test_codecs(
-    args: argparse.Namespace, options: dict[str, Any]
+    args: argparse.Namespace, options: dict[str, Any], tables: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """fpack -T: every codec on every INPUT, in a scratch directory."""
+    """fpack -T: every codec on every INPUT, in a scratch directory, encoding
+    what compress itself would (the same table options)."""
     import tempfile
     import time
 
     from torchfits._io_engine._tile_compression import canonical_algorithm
 
+    from .cmds_verify import _local_copy
+
     paths = [str(p) for p in args.paths]
     if args.out or args.out_dir:
         raise UsageError("-T/--test writes nothing: drop -o/--out-dir")
+    if args.hdu is not None or getattr(args, "split", "file") != "file":
+        raise UsageError("-T/--test measures whole files: drop -e/--hdu and --split")
+    for path in paths:
+        if not is_remote_path(path) and cfitsio_base_path(path) != path:
+            raise UsageError(
+                f"-T/--test measures whole files, not a CFITSIO section or "
+                f"extension: {path}"
+            )
     configure_torch_jobs(int(args.jobs))
+    codecs = _available_codecs()
     records: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="torchfits-test-") as scratch:
+        warm = False
         for path in paths:
-            # A tile-compressed or gzip/bzip2-wrapped input is expanded once,
-            # so every codec encodes the same uncompressed pixels without
-            # decoding the input again; ratios are against those bytes.
-            source = cfitsio_base_path(path)
-            if _needs_expansion(path):
-                source = os.path.join(scratch, "input.fits")
-                _decompress_file(path, source)
-            size = os.path.getsize(source)
-            for codec in _available_codecs():
-                record: dict[str, Any] = {"file": path, "algorithm": codec}
-                out = os.path.join(scratch, f"{canonical_algorithm(codec)}.fits.fz")
+            with _local_copy(path) as local:
                 try:
-                    _validate_compression_inputs([source], codec, None, options)
-                    start = time.perf_counter()
-                    _compress_file(source, out, algorithm=codec, options=options)
-                    record["seconds"] = round(time.perf_counter() - start, 4)
-                    record["bytes"] = os.path.getsize(out)
-                    record["ratio"] = round(size / max(1, record["bytes"]), 3)
-                except (
-                    UsageError,
-                    ValueError,
-                    TypeError,
-                    RuntimeError,
-                    OSError,
-                ) as exc:
-                    record["error"] = str(exc)
-                finally:
-                    if os.path.exists(out):
-                        os.unlink(out)
-                records.append(record)
+                    source = _test_source(local, scratch)
+                    size = os.path.getsize(source)
+                    # Options that cannot apply to this file (-q on integer
+                    # images) are a usage error, as for compress.
+                    _validate_compression_inputs([source], codecs[0], None, options)
+                except UsageError:
+                    raise
+                except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                    raise IoError(f"{path}: {exc}") from exc
+                if not warm:
+                    _warm_up(source, scratch, codecs[0], tables)
+                    warm = True
+                for codec in codecs:
+                    record: dict[str, Any] = {"file": path, "algorithm": codec}
+                    out = os.path.join(scratch, f"{canonical_algorithm(codec)}.fits.fz")
+                    try:
+                        _validate_compression_inputs([source], codec, None, options)
+                        start = time.perf_counter()
+                        _compress_file(
+                            source, out, algorithm=codec, options=options, tables=tables
+                        )
+                        record["seconds"] = round(time.perf_counter() - start, 4)
+                        record["bytes"] = os.path.getsize(out)
+                        record["ratio"] = round(size / max(1, record["bytes"]), 3)
+                    except (
+                        UsageError,
+                        ValueError,
+                        TypeError,
+                        RuntimeError,
+                        OSError,
+                    ) as exc:
+                        record["error"] = str(exc)
+                    finally:
+                        if os.path.exists(out):
+                            os.unlink(out)
+                    records.append(record)
     return records
 
 
@@ -1026,7 +1080,7 @@ def run_compress(args: argparse.Namespace) -> int:
     if getattr(args, "test", False):
         if args.in_place or args.delete_input:
             raise UsageError("-T/--test writes nothing: drop -F/-D")
-        records = _test_codecs(args, options)
+        records = _test_codecs(args, options, tables)
         fmt = resolve_emit_format(args)
         if fmt == "text":
             for r in records:
@@ -1039,6 +1093,12 @@ def run_compress(args: argparse.Namespace) -> int:
                     )
         else:
             emit_records(records, format=fmt)
+        failed = sorted(
+            {r["file"] for r in records}
+            - {r["file"] for r in records if "error" not in r}
+        )
+        if failed:
+            raise IoError(f"no codec could compress {', '.join(failed)}")
         return EXIT_OK
     return _run_rewrite(args, compress=algo, options=options, tables=tables)
 
