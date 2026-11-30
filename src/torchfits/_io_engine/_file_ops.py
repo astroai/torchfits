@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterator
 from typing import Optional, Union
 
+from torchfits import _posix
 from .caches import invalidate_path_caches as _invalidate_io_path_caches
 
 
@@ -151,7 +152,7 @@ def _sync_before_publish(publish: str) -> bool:
     Returns whether durability is requested, for ``_after_publish``."""
     if not _fsync_requested():
         return False
-    fd = os.open(publish, os.O_RDONLY)
+    fd = _posix.open(publish, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -165,7 +166,7 @@ def _after_publish(target: str, durable: bool) -> None:
     temp files that crashed writers left in that directory."""
     directory = os.path.dirname(target) or "."
     if durable and os.name != "nt":  # Windows cannot open a directory
-        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        fd = _posix.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(fd)
         finally:

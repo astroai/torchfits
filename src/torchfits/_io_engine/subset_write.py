@@ -10,6 +10,8 @@ could hold the old pixels is dropped.
 from __future__ import annotations
 
 import os
+
+from torchfits import _posix
 from collections.abc import Sequence
 from typing import Any, Optional, Union
 
@@ -247,7 +249,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
         need = -(-need // 4) * 4
     if need > target.end:
         raise ValueError("image data unit extends past its HDU")
-    fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    fd = _posix.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
     try:
         size = os.fstat(fd).st_size
         if size < need:
@@ -267,7 +269,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
             # are word-aligned exactly where the checksum's words are.
             lo = offset - offset % 4
             hi = -(-(offset + len(run)) // 4) * 4
-            old = os.pread(fd, hi - lo, lo)
+            old = _posix.pread(fd, hi - lo, lo)
             if len(old) != hi - lo:
                 raise OSError(f"short read of the image data unit in {path!r}")
             new = bytearray(old)

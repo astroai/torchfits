@@ -41,6 +41,7 @@ The transport is any :class:`range_fetch.RangeSource`.
 
 from __future__ import annotations
 
+from torchfits import _posix
 from torchfits._errors import TorchFitsError
 import functools
 import hashlib
@@ -329,7 +330,7 @@ def _flock(path: Path) -> Iterator[None]:
     if _fcntl is None:
         yield
         return
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    fd = _posix.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
     locked = False
     try:
         # False: no flock on this filesystem. Index updates are still atomic
@@ -477,7 +478,7 @@ class RangeEntry:
         tmp = self.index_path.with_name(
             f"{self.index_path.name}.{secrets.token_hex(8)}.tmp"
         )
-        fd = os.open(
+        fd = _posix.open(
             tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600
         )
         try:
@@ -527,7 +528,7 @@ class RangeEntry:
         return f"{self.digest}-{_version_tag(stat)}-{secrets.token_hex(8)}.fits"
 
     def _create_data_file(self, path: Path, size: int) -> None:
-        fd = os.open(
+        fd = _posix.open(
             path, os.O_RDWR | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600
         )
         try:
@@ -560,7 +561,7 @@ class RangeEntry:
         if self._fd is not None and self._fd_path == self.data_path:
             return self._fd
         self._close_fd()
-        fd = os.open(self.data_path, os.O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        fd = _posix.open(self.data_path, os.O_RDWR | O_NOFOLLOW | O_CLOEXEC)
         st = os.fstat(fd)
         self._fd = fd
         self._fd_path = self.data_path
@@ -628,12 +629,12 @@ class RangeEntry:
         ranges: list[Range] = []
         if head:
             head = head[: stat.size]
-            fd = os.open(path, os.O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            fd = _posix.open(path, os.O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
             try:
                 view = memoryview(head)
                 written = 0
                 while written < len(view):
-                    written += os.pwrite(fd, view[written:], written)
+                    written += _posix.pwrite(fd, view[written:], written)
                 if _fsync_enabled():
                     os.fsync(fd)
             finally:
@@ -759,7 +760,7 @@ class RangeEntry:
                 self._checked_at = time.monotonic()
             if head and not head_written:
                 fd = self._open_fd()
-                os.pwrite(fd, head, 0)
+                _posix.pwrite(fd, head, 0)
                 try:
                     self._record([(0, len(head))])
                 except _DataFileReplaced:
@@ -839,7 +840,7 @@ class RangeEntry:
                 view = memoryview(data)
                 written = 0
                 while written < len(view):
-                    written += os.pwrite(fd, view[written:], offset + written)
+                    written += _posix.pwrite(fd, view[written:], offset + written)
             try:
                 self._record([(o, o + len(b)) for o, b in staged])
             except _DataFileReplaced:
@@ -942,7 +943,7 @@ class RangeEntry:
                 view = memoryview(data)
                 written = 0
                 while written < len(view):
-                    written += os.pwrite(fd, view[written:], at + written)
+                    written += _posix.pwrite(fd, view[written:], at + written)
 
             stream_broken = False
 
@@ -1099,7 +1100,7 @@ class RangeEntry:
             if not _covered(self.ranges, offset, end):
                 self.ensure([(offset, min(size, offset + max(n, readahead)))], gap=0)
             fd = self._open_fd()
-            return os.pread(fd, end - offset, offset)
+            return _posix.pread(fd, end - offset, offset)
 
     def reader(self, *, readahead: int = 64 * 1024) -> RangeReader:
         return RangeReader(self, readahead=readahead)

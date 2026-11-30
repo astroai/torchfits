@@ -17,6 +17,8 @@ import email.utils
 import errno
 import http.client
 import os
+
+from torchfits import _posix
 import random
 import re
 import socket
@@ -461,7 +463,7 @@ def check_cache_dir(path: str | os.PathLike[str]) -> None:
         st = os.stat(key)
     except OSError:
         return
-    if st.st_uid != os.getuid() and st.st_mode & 0o022:
+    if _posix.owned_by_other_user(st) and st.st_mode & 0o022:
         import warnings
 
         warnings.warn(
@@ -562,7 +564,7 @@ def _drop_inherited_flocks() -> None:
     if not fds:
         return
     try:
-        null = os.open(os.devnull, os.O_RDWR)
+        null = _posix.open(os.devnull, os.O_RDWR)
     except OSError:
         return
     try:

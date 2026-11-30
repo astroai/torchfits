@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import math
 import os
+
+from torchfits import _posix
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Optional
@@ -214,7 +216,7 @@ def box_runs(
 def _pwrite_all(fd: int, data: Any, offset: int) -> None:
     view = memoryview(data).cast("B")
     while len(view):
-        n = os.pwrite(fd, view, offset)
+        n = _posix.pwrite(fd, view, offset)
         view = view[n:]
         offset += n
 
@@ -490,7 +492,7 @@ class ImageWriter:
         # A sparse data unit: unwritten pixels (and the block padding) read
         # as zero without being written.
         os.truncate(self._temp, self._data_offset + padded)
-        self._fd = os.open(self._temp, os.O_RDWR | getattr(os, "O_BINARY", 0))
+        self._fd = _posix.open(self._temp, os.O_RDWR | getattr(os, "O_BINARY", 0))
 
     def _begin_compressed(self, header: Any, options: Any) -> None:
         import torch

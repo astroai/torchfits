@@ -724,9 +724,11 @@ The full list, with what to change, is in
   in `extern/patches/` and will be dropped as upstream releases carry them.
 - **Platforms.** Linux (`x86_64`, `aarch64`) and macOS 14+ (`arm64`), as
   before.
-  Windows is not supported in this release candidate (no wheels or CI lane;
-  planned before the final 1.4.0);
-  use astropy or fitsio there.
+  Windows is not supported in this release candidate (no wheels or required
+  CI lane; planned before the final 1.4.0);
+  use astropy or fitsio there. The Python file layer already runs without
+  POSIX `pread`/`pwrite` and opens files in binary mode, and a manual Windows
+  build lane is in place for the native port.
 - **Decisions kept for 1.x.** `shape_cells=False` stays the default through
   1.x, and `NOT (...)` in `where=` keeps SQL three-valued
   logic with nulls.

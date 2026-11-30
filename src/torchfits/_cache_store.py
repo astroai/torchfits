@@ -43,6 +43,8 @@ import io
 import json
 import logging
 import os
+
+from torchfits import _posix
 import secrets
 import socket
 import threading
@@ -511,7 +513,7 @@ def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock
             return HeldLock(lock, None)
         _ensure_dir(entry.parent, make_dir)
         path = lock_path(entry)
-        fd = os.open(path, _LOCK_FLAGS, 0o644)
+        fd = _posix.open(path, _LOCK_FLAGS, 0o644)
         try:
             locked = _base.flock_exclusive(_fcntl, fd, path)
         except BaseException:
@@ -563,7 +565,7 @@ def _try_entry_lock(entry: Path) -> int | None:
     if _lockless(entry):
         return -1
     try:
-        fd = os.open(lock_path(entry), _LOCK_FLAGS, 0o644)
+        fd = _posix.open(lock_path(entry), _LOCK_FLAGS, 0o644)
     except OSError:
         return None
     try:
@@ -966,7 +968,7 @@ def _read_json_list(path: str) -> list[Any]:
 def _write_json_atomic(path: str, data: Any) -> None:
     tmp = f"{path}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _base.O_NOFOLLOW | _base.O_CLOEXEC
-    fd = os.open(tmp, flags, 0o644)
+    fd = _posix.open(tmp, flags, 0o644)
     try:
         os.write(fd, json.dumps(data, sort_keys=True).encode())
     finally:
@@ -1042,7 +1044,7 @@ def _try_dir_lock(directory: Path) -> int | None:
         return None
     path = str(directory / f"{BATCH_LIST}.lock")
     try:
-        fd = os.open(path, _LOCK_FLAGS, 0o644)
+        fd = _posix.open(path, _LOCK_FLAGS, 0o644)
     except OSError:
         return None
     try:
@@ -1091,7 +1093,7 @@ def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> 
         # In place only when nothing is there yet: never truncate (or follow)
         # a file planted at the sidecar's name in a shared directory.
         try:
-            fd = os.open(target, flags, 0o644)
+            fd = _posix.open(target, flags, 0o644)
         except FileExistsError:
             fresh = False
         except OSError as exc:
@@ -1105,7 +1107,7 @@ def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> 
             return
     tmp = f"{target}.{secrets.token_hex(8)}.tmp"
     try:
-        fd = os.open(tmp, flags, 0o644)
+        fd = _posix.open(tmp, flags, 0o644)
         try:
             os.write(fd, body)
         finally:
@@ -1429,7 +1431,7 @@ def fetch_once(
 
 
 def _write_file(path: Path, data: bytes) -> None:
-    fd = os.open(
+    fd = _posix.open(
         path,
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _base.O_NOFOLLOW | _base.O_CLOEXEC,
         0o644,

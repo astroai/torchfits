@@ -14,6 +14,8 @@ from __future__ import annotations
 import errno
 import json
 import os
+
+from torchfits import _posix
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -79,11 +81,11 @@ class FileSource(Source):
     def read_range(self, offset: int, length: int) -> bytes:
         if length <= 0:
             return b""
-        fd = os.open(self.path, os.O_RDONLY)
+        fd = _posix.open(self.path, os.O_RDONLY)
         try:
             out = bytearray()
             while len(out) < length:
-                chunk = os.pread(fd, length - len(out), offset + len(out))
+                chunk = _posix.pread(fd, length - len(out), offset + len(out))
                 if not chunk:
                     break
                 out += chunk
@@ -99,7 +101,7 @@ class FileSource(Source):
         progress: Progress | None = None,
     ) -> FetchResult:
         meta_path = Path(str(tmp) + ".meta")
-        src = os.open(self.path, os.O_RDONLY)
+        src = _posix.open(self.path, os.O_RDONLY)
         try:
             before = os.fstat(src)
             version = _version_of(before)
@@ -115,7 +117,7 @@ class FileSource(Source):
             if size >= CHUNK_BYTES:  # smaller copies restart, never resume
                 meta_path.write_text(json.dumps(version.to_json()))
             flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC
-            dst = os.open(tmp, flags, 0o644)
+            dst = _posix.open(tmp, flags, 0o644)
             try:
                 os.ftruncate(dst, start)
                 if progress is not None and start:
@@ -158,13 +160,13 @@ class FileSource(Source):
     ) -> FetchResult:
         """A small file in one read and one write, handed back in memory so
         the cache validates it without reading the copy back."""
-        data = os.pread(src, size + 1, 0)
+        data = _posix.pread(src, size + 1, 0)
         while len(data) < size + 1:
-            more = os.pread(src, size + 1 - len(data), len(data))
+            more = _posix.pread(src, size + 1 - len(data), len(data))
             if not more:
                 break
             data += more
-        dst = os.open(
+        dst = _posix.open(
             tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644
         )
         try:
@@ -268,15 +270,12 @@ def _copy_span(
                 # read costs an allocation and page faults every time.
                 buffer = memoryview(bytearray(_BUFFER))
             want = min(step, _BUFFER)
-            if hasattr(os, "preadv"):
-                moved = os.preadv(src, [buffer[:want]], offset + done)
-            else:  # pragma: no cover - macOS < 11
-                data = os.pread(src, want, offset + done)
-                moved = len(data)
-                buffer[:moved] = data
+            moved = _posix.preadv(src, [buffer[:want]], offset + done)
             written = 0
             while written < moved:
-                written += os.pwrite(dst, buffer[written:moved], out + done + written)
+                written += _posix.pwrite(
+                    dst, buffer[written:moved], out + done + written
+                )
         if moved == 0:
             break  # source shorter than expected: caught by the size check
         done += moved
@@ -286,10 +285,10 @@ def _copy_span(
 
 def copy_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
     """Fast whole-file copy used between cache tiers (no resume, no checks)."""
-    sfd = os.open(src, os.O_RDONLY)
+    sfd = _posix.open(src, os.O_RDONLY)
     try:
         size = os.fstat(sfd).st_size
-        dfd = os.open(
+        dfd = _posix.open(
             dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644
         )
         try:

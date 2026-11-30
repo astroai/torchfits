@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+
+from torchfits import _posix
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -265,7 +267,7 @@ class HttpSource(Source):
         try:
             flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC
             flags |= os.O_APPEND if append else os.O_TRUNC
-            with os.fdopen(os.open(tmp, flags, 0o644), mode) as handle:
+            with os.fdopen(_posix.open(tmp, flags, 0o644), mode) as handle:
                 while True:
                     if check is not None:
                         check()

@@ -21,6 +21,8 @@ import hashlib
 import importlib
 import json
 import os
+
+from torchfits import _posix
 import threading
 import urllib.parse
 from datetime import timedelta
@@ -404,7 +406,7 @@ class ObjectStoreSource(Source):
             # Resume state only where a retry would otherwise refetch parts;
             # a one-request object simply restarts.
             meta_path.write_text(json.dumps({"etag": etag}))
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        fd = _posix.open(tmp, os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
         try:
             os.ftruncate(fd, start)
             if progress is not None and start:
@@ -450,7 +452,7 @@ class ObjectStoreSource(Source):
                 view = memoryview(chunk)
                 written = 0
                 while written < len(view):
-                    written += os.pwrite(fd, view[written:], offset + written)
+                    written += _posix.pwrite(fd, view[written:], offset + written)
                 offset += len(view)
                 if progress is not None:
                     progress(len(view))

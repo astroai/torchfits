@@ -53,6 +53,8 @@ import json
 import logging
 import mmap
 import os
+
+from torchfits import _posix
 import struct
 import sys
 import time
@@ -790,7 +792,7 @@ def open_blocks(path: Path | str) -> BlocksIndex:
     blocks entry for this host (wrong magic/version/byte order, truncated,
     index checksum mismatch).
     """
-    fd = os.open(path, os.O_RDONLY)
+    fd = _posix.open(path, os.O_RDONLY)
     try:
         return _index_of(path, fd)
     finally:
@@ -803,7 +805,7 @@ def _index_of(path: Path | str, fd: int) -> BlocksIndex:
     hit = _index_memo.get(key)
     if hit is not None and hit.stamp == stamp:
         return hit
-    head = os.pread(fd, PAGE, 0)
+    head = _posix.pread(fd, PAGE, 0)
     if len(head) < _HEAD.size:
         raise ValueError(f"{path}: truncated blocks entry")
     magic, version, index_len, total, crc, _, index_offset = _HEAD.unpack_from(head)
@@ -817,7 +819,7 @@ def _index_of(path: Path | str, fd: int) -> BlocksIndex:
         )
     if index_offset + index_len > total:
         raise ValueError(f"{path}: blocks index lies past the end of the file")
-    raw = os.pread(fd, index_len, index_offset)
+    raw = _posix.pread(fd, index_len, index_offset)
     if zlib.crc32(raw) != crc:
         raise ValueError(f"{path}: blocks index fails its checksum")
     doc = json.loads(raw)
@@ -956,7 +958,7 @@ def read_blocks(
     """
     import torch
 
-    fd = os.open(path, os.O_RDONLY)
+    fd = _posix.open(path, os.O_RDONLY)
     try:
         index = _index_of(path, fd)
         entry = index.hdu(hdu)
@@ -991,7 +993,7 @@ def read_blocks_columns(
     ``None`` when the entry does not hold all of them (read the source)."""
     import torch
 
-    fd = os.open(path, os.O_RDONLY)
+    fd = _posix.open(path, os.O_RDONLY)
     try:
         index = _index_of(path, fd)
         entry = index.table(hdu)
@@ -1029,7 +1031,7 @@ def _pread_into(fd: int, out: "torch.Tensor", offset: int, nbytes: int) -> None:
     buf = memoryview(out.reshape(-1).view(torch.uint8).numpy())
     done = 0
     while done < nbytes:
-        got = os.preadv(fd, [buf[done:]], offset + done)
+        got = _posix.preadv(fd, [buf[done:]], offset + done)
         if got <= 0:
             raise IntegrityError(errno.EIO, "blocks entry ends early")
         done += got
@@ -1050,7 +1052,7 @@ def read_blocks_into(path: Path, hdu: Any, out: "torch.Tensor") -> bool:
     if tuple(out.shape) != shape or out.dtype != dtype or not out.is_contiguous():
         raise ValueError("read_blocks_into: out does not match the stored array")
     if nbytes:
-        fd = os.open(path, os.O_RDONLY)
+        fd = _posix.open(path, os.O_RDONLY)
         try:
             _pread_into(fd, out, offset, nbytes)
         finally:
