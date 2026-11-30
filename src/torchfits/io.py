@@ -197,9 +197,7 @@ def read(
             raise ValueError(
                 "read() takes row_slice= or start_row=/num_rows=, not both"
             )
-        from ._table.utils import _normalize_row_slice
-
-        start_row, num_rows = _normalize_row_slice(row_slice)
+        start_row, num_rows = _rows_of_slice(path, hdu, row_slice)
     # PF-4 small-call fast path: a plain CPU image read replays the native call
     # a previous identical read resolved, while the file's native metadata
     # generation is unchanged. Option parsing, path guards, EXTNAME lookup,
@@ -399,6 +397,27 @@ def _count_plain_read() -> None:
     with _cache_lock:
         _cache_stats["total_requests"] += 1
         _cache_stats["misses"] += 1
+
+
+def _rows_of_slice(path: Any, hdu: Any, row_slice: Any) -> tuple[int, int]:
+    """``(start_row, num_rows)`` of a ``read(row_slice=)`` window, clipped to
+    the table as :func:`torchfits.table.read` clips it (a window past the
+    end selects no row); an image HDU or a list of HDUs is refused."""
+    from ._table.utils import _normalize_row_slice
+
+    if isinstance(hdu, (list, tuple)):
+        raise ValueError("row_slice= selects the rows of one table HDU, not a list")
+    start_row, num_rows = _normalize_row_slice(row_slice)
+    if hdu is None or (isinstance(hdu, str) and hdu.strip().lower() == "auto"):
+        return start_row, num_rows
+    kind = str(read_hdu_type(path, hdu))
+    if "TABLE" not in kind.upper():
+        raise ValueError(
+            f"row_slice= selects table rows; HDU {hdu!r} of {path} is {kind}"
+        )
+    if start_row - 1 >= int(read_nrows(path, hdu)):
+        return 1, 0
+    return start_row, num_rows
 
 
 @overload

@@ -314,3 +314,17 @@ def test_the_fits_layout_expands_compressed_tables(table, monkeypatch):
     monkeypatch.setattr(ztable, "_write_decoded", boom)
     ds = FitsTableDataset(table, return_label=False, cache_layout="fits")
     assert [int(ds[i]["ID"]) for i in range(5)] == plain.column("ID").to_pylist()[:5]
+
+
+def test_read_row_slice_clips_like_table_read_and_refuses_images(tmp_path):
+    path = str(tmp_path / "t.fits")
+    torchfits.write(path, {"X": np.arange(10)})
+    assert torchfits.read(path, hdu=1, row_slice=(8, 20))["X"].tolist() == [8, 9]
+    assert torchfits.read(path, hdu=1, row_slice=(10, 12))["X"].numel() == 0
+    assert torchfits.read(path, hdu=1, row_slice=(30, 40))["X"].numel() == 0
+    image = str(tmp_path / "i.fits")
+    torchfits.write(image, torch.zeros(4, 5))
+    with pytest.raises(ValueError, match="table rows"):
+        torchfits.read(image, row_slice=(0, 2))
+    with pytest.raises(ValueError, match="one table HDU"):
+        torchfits.read(path, hdu=[1, 1], row_slice=(0, 2))
