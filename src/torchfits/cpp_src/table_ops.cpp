@@ -804,7 +804,8 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
                     op + " BIT dtype must be bool or uint8 for " + col_name
                 );
             }
-            const bool* src_bool_b = static_cast<const bool*>(t.data());
+            // Bool payloads are read as bytes: a null travels as
+            // kLogicalNull, and a bit has no undefined state (null -> 0).
             const uint8_t* src_u8_b = static_cast<const uint8_t*>(t.data());
 
             const long nelements_bits = num_rows * repeat;
@@ -820,7 +821,7 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
                         : i * row_stride_t + j;
                     unsigned char val;
                     if (is_bool) {
-                        val = src_bool_b[byte_off] ? 1 : 0;
+                        val = torchfits::table_pack::logical_code(src_u8_b[byte_off]) == 1 ? 1 : 0;
                     } else {
                         val = src_u8_b[byte_off] != 0 ? 1 : 0;
                     }

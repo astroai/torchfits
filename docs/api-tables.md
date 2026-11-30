@@ -592,7 +592,10 @@ logical null, the byte `0` CFITSIO's `fits_write_colnull` writes. Readers
 treat it the way astropy and fitsio do: `table.read`, `read_torch`,
 `astropy.io.fits` and `fitsio` all read it as `False` (astropy's
 `logical_as_bytes=True` shows it as `b''`), so the null is kept in the file
-without changing what any reader returns.
+without changing what any reader returns. A variable-length or nested
+boolean column with nulls has no such form and is refused with a
+`ValueError` naming the column, as are nulls written into a non-logical
+column by the row mutations (`TypeError`).
 
 A list of 1-D arrays (or an Arrow list column) is written as a
 variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are

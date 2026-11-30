@@ -539,18 +539,23 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
         import pyarrow as pa
 
         inner = column.type
+        levels = []
         while pa.types.is_fixed_size_list(inner) or pa.types.is_list(inner):
+            levels.append(getattr(inner, "list_size", None))
             inner = inner.value_type
         if pa.types.is_boolean(inner) and _has_nulls(pa, column):
-            # Arrow knows the type even when every value is null: nulls
-            # become FITS logical nulls (see logical_with_nulls).
+            # Nulls become FITS logical nulls (see logical_with_nulls) in a
+            # scalar or flat fixed-width column, the shapes a logical column
+            # with nulls is written in; anything else is refused by name.
             import numpy as np
 
+            name = field.name if field is not None else "?"
+            if len(levels) > 1 or None in levels:
+                raise _boolean_nulls_error(name)
             values = column.to_pylist()
-            encoded = logical_with_nulls(values)
-            if encoded is None:  # every value null: no bool to find
-                size = getattr(column.type, "list_size", None)
-                shape = (len(values),) if size is None else (len(values), size)
+            encoded = logical_with_nulls(values, name)
+            if encoded is None:  # no bool among the values: every one is null
+                shape = (len(values), *(int(n) for n in levels if n is not None))
                 encoded = np.full(shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
             return encoded
         cells = arrow_cell_values(pa, column, field)
@@ -1169,7 +1174,15 @@ def _is_null(value: Any) -> bool:
 LOGICAL_NULL = 2
 
 
-def logical_with_nulls(value: Any) -> Any:
+def _boolean_nulls_error(name: str) -> ValueError:
+    return ValueError(
+        f"column {name!r}: booleans with nulls are written as FITS logical "
+        "nulls only in a scalar or fixed-width vector column; fill the nulls, "
+        "pad the cells to one width, or write the column as an integer type"
+    )
+
+
+def logical_with_nulls(value: Any, name: str = "?") -> Any:
     """A boolean column holding nulls as a native-writer bool array, else None.
 
     ``value`` is a list / object array of bools and nulls (``None``,
@@ -1179,7 +1192,8 @@ def logical_with_nulls(value: Any) -> Any:
     native writers store as the FITS logical null (byte 0), as CFITSIO's
     ``fits_write_colnull`` does. Readers (torchfits, astropy, fitsio) read it
     back as ``False``. Only object/list columns are looked at, and only past
-    their first non-null value when that value is a bool.
+    their first non-null value when that value is a bool. Variable-length or
+    mixed scalar/vector cells with nulls raise a ``ValueError`` naming *name*.
     """
     import numpy as np
 
@@ -1202,7 +1216,7 @@ def logical_with_nulls(value: Any) -> Any:
     lengths = {len(item) for item in vectors}
     scalars = len(value) - len(vectors) - sum(1 for i in value if _is_null(i))
     if len(lengths) > 1 or (vectors and scalars):
-        return None  # variable-length or mixed cells: not a fixed logical column
+        raise _boolean_nulls_error(name)  # variable-length or mixed cells
     width = lengths.pop() if lengths else 0
 
     def code(x: Any) -> int:
@@ -1231,8 +1245,8 @@ def _can_use_cpp_table_writer(table_dict: Dict[str, Any]) -> bool:
     if not table_dict:
         return False
 
-    for value in table_dict.values():
-        if logical_with_nulls(value) is not None:
+    for name, value in table_dict.items():
+        if logical_with_nulls(value, name) is not None:
             continue
         if is_tensor(value):
             if value.dim() > 2:
@@ -1816,7 +1830,7 @@ def _normalize_cpp_table_data(
 
     out: Dict[str, Any] = {}
     for name, value in table_dict.items():
-        logical = logical_with_nulls(value)
+        logical = logical_with_nulls(value, name)
         if logical is not None:
             out[name] = logical
         elif isinstance(value, (list, tuple)):

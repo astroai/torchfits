@@ -1977,18 +1977,12 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
                 }
                 std::vector<unsigned char> logical;
                 if (col.datatype == TLOGICAL && nelements > 0) {
-                    nb::dlpack::dtype dt = arr.dtype();
                     logical.resize(static_cast<size_t>(nelements));
-                    if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                        const bool* src = static_cast<const bool*>(data_ptr);
-                        for (long idx = 0; idx < nelements; ++idx) {
-                            logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
-                        }
-                    } else {
-                        const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
-                        for (long idx = 0; idx < nelements; ++idx) {
-                            logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
-                        }
+                    // Bool and uint8 payloads alike are read as bytes (a
+                    // `bool` holding anything but 0/1 is undefined).
+                    const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
+                    for (long idx = 0; idx < nelements; ++idx) {
+                        logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
                     }
                     data_ptr = logical.data();
                 }

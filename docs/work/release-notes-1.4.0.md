@@ -327,6 +327,8 @@ CFITSIO, astropy and fitsio.
   (integers) in the fixed `TFORM`. Boolean nulls, scalar or vector, are
   written as the FITS logical null (byte `0`, as CFITSIO writes it) instead
   of failing; torchfits, astropy and fitsio all read it back as `False`.
+  Variable-length or nested boolean columns with nulls are still refused,
+  naming the column.
 - **Random groups, `A3DTABLE`, `INHERIT`, long strings.** Random groups
   (UVFITS) read: `torchfits.read(path, hdu=0)` returns a `RandomGroups` with
   the data as a `(GCOUNT, ...)` tensor and the group parameters by name

@@ -753,8 +753,13 @@ def _coerce_table_column_array(
             logical_with_nulls,
         )
 
-        # Bools with nulls: FITS logical nulls, as table.write stores them.
-        encoded = logical_with_nulls(value if isinstance(value, (list, tuple)) else arr)
+        # Bools with nulls into a logical column: FITS logical nulls, as
+        # table.write stores them. Other columns have no undefined boolean.
+        encoded = (
+            logical_with_nulls(value if isinstance(value, (list, tuple)) else arr, name)
+            if logical
+            else None
+        )
         if encoded is None and logical and all(_is_null(x) for x in arr.flat):
             encoded = np.full(arr.shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
         if encoded is None:

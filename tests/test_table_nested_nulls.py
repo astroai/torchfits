@@ -203,3 +203,44 @@ def test_row_mutations_write_boolean_nulls_as_logical_nulls(tmp_path):
     T.update_rows(path, {"FLAG": [None]}, row_slice=(1, 2))
     assert T.read(path).column("FLAG").to_pylist() == [True, False, False, True]
     assert _data_unit(path, 4) == b"T\0\0T"
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        pa.array(
+            [[[True, None], [False, True]]], type=pa.list_(pa.list_(pa.bool_(), 2), 2)
+        ),
+        pa.array([[True, None], [False, True, True]], type=pa.list_(pa.bool_())),
+    ],
+    ids=["nested-fixed", "variable-length"],
+)
+def test_boolean_nulls_in_other_shapes_are_refused_by_name(tmp_path, column):
+    """Only scalar and flat fixed-width logical columns carry nulls; nested or
+    variable-length ones are refused, never written as an all-null column."""
+    path = str(tmp_path / "refused.fits")
+    with pytest.raises(ValueError, match="'FLAG'"):
+        T.write(path, pa.table({"FLAG": column}))
+    with pytest.raises(ValueError, match="'FLAG'"):
+        T.write(path, {"FLAG": [[True, None], [False, True, True]]}, overwrite=True)
+
+
+def test_an_all_null_boolean_vector_column_keeps_its_width(tmp_path):
+    path = str(tmp_path / "allnull.fits")
+    T.write(
+        path,
+        pa.table(
+            {"FLAG": pa.array([None, [None, None]], type=pa.list_(pa.bool_(), 2))}
+        ),
+    )
+    assert torchfits.read_header(path, 1)["TFORM1"] == "2L"
+    assert _data_unit(path, 4) == b"\0\0\0\0"
+
+
+def test_boolean_nulls_into_a_non_logical_column_are_refused(tmp_path):
+    path = str(tmp_path / "int.fits")
+    T.write(path, {"X": np.array([5, 6], dtype=np.int32)})
+    with pytest.raises(TypeError, match="'X'"):
+        T.update_rows(path, {"X": [True, None]}, row_slice=(0, 2))
+    with pytest.raises(TypeError, match="'X'"):
+        T.append_rows(path, {"X": [None, True]})

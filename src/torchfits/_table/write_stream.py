@@ -533,7 +533,7 @@ class _StreamTableWriter(TableWriter):
 
         cols = self._raw_batch_columns(batch)
         for name, value in cols.items():
-            logical = logical_with_nulls(value)
+            logical = logical_with_nulls(value, name)
             if logical is not None:
                 cols[name] = logical
         return cols
