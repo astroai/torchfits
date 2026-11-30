@@ -617,9 +617,11 @@ def invalidate_path_caches(path: str) -> None:
     # registered) and its cached column metadata goes stale once the file is
     # mutated.
     try:
-        cpp = _native_for_eviction()
-        if cpp is not None:
-            cpp.evict_cached_reader(path)
+        import torchfits._C as cpp
+
+        cpp.evict_cached_reader(path)
+    except ImportError:
+        pass  # torch-free / core-only process: no native readers to evict
     except Exception:
         # Best effort: a reader that stays cached is re-validated against
         # the file signature on its next use.
@@ -628,37 +630,9 @@ def invalidate_path_caches(path: str) -> None:
     with cache_lock:
         _invalidate_path_caches_locked(path)
 
-    gz_index = _gz_index_module
-    if gz_index is None:
-        gz_index = _load_gz_index()
-    gz_index.invalidate(path)
-
-
-# Invalidation runs on every write (a tiny write's fixed cost): resolve the
-# modules it calls once instead of running import statements per call.
-_native_module: Any = None
-_gz_index_module: Any = None
-
-
-def _native_for_eviction() -> Any:
-    """``torchfits._C``, or ``None`` where it cannot load (a torch-free or
-    core-only process has no native readers to evict)."""
-    global _native_module
-    if _native_module is None:
-        try:
-            import torchfits._C as cpp
-        except ImportError:
-            return None
-        _native_module = cpp
-    return _native_module
-
-
-def _load_gz_index() -> Any:
-    global _gz_index_module
     from . import gz_index
 
-    _gz_index_module = gz_index
-    return gz_index
+    gz_index.invalidate(path)
 
 
 def _drop_small_read_plans(same_file: Any) -> None:
@@ -670,23 +644,17 @@ def _invalidate_path_caches_locked(path: str) -> None:
     """Remove all Python cache entries for *path*; caller holds cache_lock."""
 
     # Entries keyed by an extended-syntax or file:// spelling of the same
-    # file (mef.fits[1]) describe it too. The file is stat'ed only once an
-    # entry under another spelling has to be compared (a write into empty
-    # caches -- the common case -- stats nothing).
-    target_memo: list[Any] = []
-
-    def _target() -> Any:
-        if not target_memo:
-            target_memo.append(_stat_target(path))
-        return target_memo[0]
+    # file (mef.fits[1]) describe it too.
+    target = _stat_target(path)
 
     def _same_file(key_path: Any) -> bool:
         if key_path == path:
             return True
-        if not isinstance(key_path, str):
-            return False
-        target = _target()
-        return target is not None and _stat_target(key_path) == target
+        return (
+            target is not None
+            and isinstance(key_path, str)
+            and _stat_target(key_path) == target
+        )
 
     stale_data_keys = [
         key
