@@ -54,11 +54,14 @@ CASES = [
     {"columns": ["ID", "VEC"]},
     {"where": "MAG < 18"},
     {"columns": ["ID"], "where": "MAG < 18", "row_slice": (100, 400)},
+    {"where": "NAME == 's7' OR ID > 490"},
 ]
 
 
 @pytest.mark.parametrize("layout", ["blocks", "fits"])
-@pytest.mark.parametrize("kwargs", CASES, ids=["all", "columns", "where", "mixed"])
+@pytest.mark.parametrize(
+    "kwargs", CASES, ids=["all", "columns", "where", "mixed", "string-where"]
+)
 def test_table_datasets_with_cache_layout_match_plain_reads(table, layout, kwargs):
     for lazy in (False, True):
         plain = FitsTableDataset(table, return_label=False, lazy=lazy, **kwargs)
@@ -100,6 +103,31 @@ def test_blocks_entry_holds_the_columns_and_is_used(table, monkeypatch):
     monkeypatch.setattr(data, "_native_table_read", boom)
     again = FitsTableDataset(table, return_label=False, cache_layout="blocks")
     assert _same(ds[3], again[3])
+
+
+def test_blocks_entry_spares_the_ztable_decode(table, monkeypatch):
+    """With every needed column in the blocks entry, no dataset decodes the
+    tile-compressed table (eager, lazy, where=, streaming)."""
+    FitsTableDataset(table, return_label=False, cache_layout="blocks")  # derive
+    from torchfits._table import ztable
+
+    def boom(*args, **kwargs):
+        raise AssertionError("decoded the ZTABLE despite the blocks entry")
+
+    monkeypatch.setattr(ztable, "localize", boom)
+    for lazy in (False, True):
+        ds = FitsTableDataset(
+            table,
+            return_label=False,
+            lazy=lazy,
+            where="NAME == 's7' OR ID > 490",
+            cache_layout="blocks",
+        )
+        assert [int(ds[i]["ID"]) for i in range(len(ds))] == [7, *range(491, 500)]
+    rows = FitsTableIterableDataset(
+        table, batch_size=64, where="ID < 3", cache_layout="blocks"
+    )
+    assert [int(r["ID"]) for r in rows] == [0, 1, 2]
 
 
 def test_unstored_columns_fall_back_to_the_file(tmp_path, monkeypatch):

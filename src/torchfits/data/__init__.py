@@ -143,13 +143,12 @@ class FitsTableDataset(Dataset[Any]):
             str(path), resolve_local_path(path), self.cache_layout
         )
         self.hdu = hdu
-        # A tile-compressed table (ZTABLE) is served from its decoded copy,
-        # kept for the life of the process (DataLoader workers read it too).
-        from .._table import ztable
-
-        self.path, self.hdu = ztable.localize(
-            self.path, hdu, columns=columns, where=where, pin=True
-        )
+        if blocks is None:
+            # A tile-compressed table (ZTABLE) is served from its decoded
+            # copy, kept for the life of the process (DataLoader workers read
+            # it too). A blocks entry maps its columns without that decode;
+            # a read it cannot serve localizes then (_localize).
+            self._localize(columns, where)
         self.columns = columns
         self.where = where
         self.transform = transform
@@ -194,6 +193,13 @@ class FitsTableDataset(Dataset[Any]):
             if blocks is not None
             else None
         )
+        if mapped is None and blocks is not None:
+            self._localize(columns, where)
+            read_hdu = (
+                resolve_hdu_name(self.path, self.hdu)
+                if isinstance(self.hdu, str)
+                else self.hdu
+            )
         self._data = (
             _move_table_chunk(mapped, device)
             if mapped is not None
@@ -233,6 +239,14 @@ class FitsTableDataset(Dataset[Any]):
         else:
             self._n_rows = int(_tf.read_nrows(self.path, read_hdu))
         self._init_labels(labels)
+
+    def _localize(self, columns: Any, where: Any) -> None:
+        """Serve a tile-compressed table (ZTABLE) from its decoded copy."""
+        from .._table import ztable
+
+        self.path, self.hdu = ztable.localize(
+            self.path, self.hdu, columns=columns, where=where, pin=True
+        )
 
     def _init_labels(self, labels: list[int] | None) -> None:
         if labels is not None:
@@ -493,8 +507,11 @@ class _TableBlockCache:
         self.first, self.stop = (0, self.total_rows) if window is None else window
         self.row_index: torch.Tensor | None = None
         # A blocks entry (cache_layout="blocks"): blocks are sliced from its
-        # mapped columns instead of read from the file.
+        # mapped columns instead of read from the file, which is then not yet
+        # localized (a ZTABLE is decoded only for a read the entry cannot
+        # serve; see _localize).
         self.blocks = blocks
+        self._unlocalized = blocks is not None
         if where is not None:
             self.row_index = self._where_rows(where)
         self._reset()
@@ -531,18 +548,31 @@ class _TableBlockCache:
         from .._table._read_where import _where_mask_for_table
         from .._where import parse_where_expression, where_columns_from_ast
 
-        header = torchfits.read_header(self.path, self.hdu)
+        from .._table import ztable
+
+        header = ztable.stored_table_header(self.path, self.hdu)
         pred_cols = where_columns_from_ast(parse_where_expression(where))
         known = {col.name for col in _all_table_columns(header)}
         for name in pred_cols:
             if name not in known:
                 raise KeyError(f"Column '{name}' not found")
+        mapped = None
+        if self.blocks is not None:
+            from torchfits import _decoded
+
+            mapped = _decoded.read_blocks_columns(self.blocks, self.hdu, pred_cols)
+        if mapped is None:
+            self._localize()
         picked: list[torch.Tensor] = []
         step = self._WHERE_WINDOW_ROWS
         for start in range(self.first, self.stop, step):
             n = min(step, self.stop - start)
-            chunk = _native_table_read(
-                self.path, self.hdu, pred_cols, self.use_mmap, window=(start, n)
+            chunk = (
+                {k: v[start : start + n] for k, v in mapped.items()}
+                if mapped is not None
+                else _native_table_read(
+                    self.path, self.hdu, pred_cols, self.use_mmap, window=(start, n)
+                )
             )
             if chunk:
                 mask = _where_mask_for_chunk(
@@ -587,6 +617,7 @@ class _TableBlockCache:
                     {k: v[start : start + n] for k, v in self._mapped.items()},
                     self.device,
                 )
+        self._localize()
         chunk = _native_table_read(
             self.path, self.hdu, self.columns, self.use_mmap, window=(start, n)
         )
@@ -601,6 +632,18 @@ class _TableBlockCache:
             device=self.device,
             row_slice=(start, start + n),
         )
+
+    def _localize(self) -> None:
+        """Read a tile-compressed table (ZTABLE) from its decoded copy (a
+        blocks entry spares that decode until a read it cannot serve)."""
+        if not self._unlocalized:
+            return
+        from .._table import ztable
+
+        self.path, self.hdu = ztable.localize(
+            self.path, self.hdu, columns=self.columns or None, pin=True
+        )
+        self._unlocalized = False
 
     def row(self, idx: int) -> dict[str, Any]:
         """Row *idx* (0-based, after any ``where=`` selection)."""
@@ -703,9 +746,9 @@ def _blocks_table_chunk(
     found = _blocks_table_columns(entry, hdu, columns, where)
     if found is None:
         return None
-    import torchfits
+    from .._table import ztable
 
-    header = torchfits.read_header(path, hdu) if where is not None else None
+    header = ztable.stored_table_header(path, hdu) if where is not None else None
     return _blocks_rows(*found, path, hdu, header, columns, where, window)
 
 
@@ -1226,6 +1269,7 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         import torchfits
 
         from .._io_engine._hdu_lookup import resolve_hdu_name
+        from .._table import ztable
 
         hdu = (
             resolve_hdu_name(self.path, self.hdu)
@@ -1238,7 +1282,9 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         if found is None:
             return None
         mapped, pred_cols = found
-        header = torchfits.read_header(self.path, hdu) if self.where else None
+        # A ZTABLE's predicate columns are decoded with the stored table's
+        # TFORMs, not the compressed HDU's descriptors.
+        header = ztable.stored_table_header(self.path, hdu) if self.where else None
         first, stop = (
             (0, int(torchfits.read_nrows(self.path, hdu))) if window is None else window
         )
@@ -1256,6 +1302,8 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
                     self.where,
                     part,
                 )
+                if self.where is not None and not any(len(v) for v in rows.values()):
+                    continue  # nothing selected here: the file scan skips it too
                 yield _move_table_chunk(rows, self.device)
 
         return chunks()

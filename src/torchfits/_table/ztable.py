@@ -227,6 +227,28 @@ def uncompressed_cards(cards: Sequence[str]) -> list[str]:
     return out
 
 
+def stored_table_header(path: str, hdu: int) -> Any:
+    """``read_header(path, hdu)``, except that a tile-compressed table is
+    described by the header of the table it stores, as funpack restores it
+    (what every reader of its columns expects: TFORMn, TNULLn, NAXISn)."""
+    import torchfits
+
+    header = torchfits.read_header(path, hdu)
+    if not is_ztable_header(header):
+        return header
+    from .. import _core_api as core
+    from .._hdu.card import _reassemble_longstr_cards
+    from .._hdu.header import Header
+    from ..header_parser import fast_parse_header_cards
+
+    text = core.read_header_string(path, int(hdu))
+    return Header(
+        _reassemble_longstr_cards(
+            fast_parse_header_cards(uncompressed_header_text(text))
+        )
+    )
+
+
 def uncompressed_header_text(text: str) -> str:
     """:func:`uncompressed_cards` on a header string (cards + ``END``)."""
     cards = _cards(text)
@@ -1154,6 +1176,7 @@ __all__ = [
     "localize",
     "resolve_codecs",
     "uncompressed_cards",
+    "stored_table_header",
     "uncompressed_header_text",
     "ztable_info",
 ]
