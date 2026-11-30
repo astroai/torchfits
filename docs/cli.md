@@ -596,6 +596,9 @@ without writing the output.
 | `--table` | off | Also tile-compress every binary table with rows (lossless; fpack's per-column codecs: `RICE_1` for 32-bit integers, `GZIP_2` for other numbers, `GZIP_1` for the rest). Not with `--split hdu`. |
 | `--table-only` | off | Tile-compress binary tables only; every other HDU is copied byte for byte (images stay as they are). Does not load PyTorch. |
 | `--table-rows N` | about 10 MB of rows | Rows per table tile; requires `--table` or `--table-only` (alone it is a usage error, exit `2`) |
+| `-F`, `--in-place` | off | Rewrite each INPUT under its own name, like `fpack -F`: the compressed file replaces it atomically once complete. Takes one or more INPUTs and no output (`-o`/`--out-dir` are a usage error, exit `2`) |
+| `-D`, `--delete-input` | off | Delete each INPUT once its output is complete, like `fpack -D`; an INPUT whose output failed is kept. Not with `-F` |
+| `-T`, `--test` | off | Write nothing: compress each INPUT with every codec (honouring `-t`, `-q` and the other options) in a scratch directory and report the ratio (input bytes / output bytes), output size and time, like `fpack -T`; `-f json`/`--json`/`--jsonl` emit records (`file`, `algorithm`, `ratio`, `bytes`, `seconds`, or `error` for a codec the input cannot use) |
 
 ```bash
 # Compress losslessly with default GZIP_1
@@ -629,7 +632,17 @@ torchfits compress mef.fits --split hdu --out-dir /tmp/compressed_hdus
 
 # Batch compress all files in a directory in parallel (writes NAME.fz)
 torchfits compress *.fits --out-dir /tmp/compressed -J 0
+
+# fpack -T: which codec suits this file? (writes nothing)
+torchfits compress -T science.fits
+
+# fpack -F / -D: compress in place, or delete the inputs once compressed
+torchfits compress -F *.fits
+torchfits compress -D *.fits --out-dir packed
 ```
+
+`-F`, `-D` (here and on `decompress`) act on local files only: a URL or a
+CFITSIO extended name (`file.fits[1]`) is a usage error (exit `2`).
 
 With `--out-dir`, each output is named like `fpack` names it: the input's file
 name with `.fz` appended (`science.fits` -> `science.fits.fz`; a name that
@@ -674,7 +687,15 @@ torchfits decompress science.fits.fz science.fits
 
 # Batch decompress in parallel (writes NAME without .fz)
 torchfits decompress *.fits.fz --out-dir /tmp/uncompressed -J 0
+
+# funpack -F / -D: expand in place, or delete the inputs once expanded
+torchfits decompress -F science.fits.fz
+torchfits decompress -D *.fits.fz --out-dir unpacked
 ```
+
+`-F`/`--in-place` rewrites each INPUT expanded under its own name, and
+`-D`/`--delete-input` deletes each INPUT once its output is complete, as
+`funpack -F` / `funpack -D` do (local files only; see [`compress`](#compress)).
 
 With `--out-dir`, a trailing `.fz` is dropped from each output name, as
 `funpack` does (`science.fits.fz` -> `science.fits`; other names are kept).

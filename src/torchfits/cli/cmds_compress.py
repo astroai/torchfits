@@ -22,6 +22,10 @@ from .common import (
     EXIT_OK,
     IoError,
     UsageError,
+    add_emit_format_args,
+    emit_records,
+    is_remote_path,
+    resolve_emit_format,
     add_file_jobs_arg,
     add_hdu_arg,
     add_jobs_arg,
@@ -67,6 +71,23 @@ def _add_shared_args(parser: argparse.ArgumentParser) -> None:
     )
     add_jobs_arg(parser)
     add_file_jobs_arg(parser)
+    parser.add_argument(
+        "-F",
+        "--in-place",
+        action="store_true",
+        help=(
+            "rewrite each INPUT under its own name, atomically (like fpack / "
+            "funpack -F); takes one or more INPUTs and no output"
+        ),
+    )
+    parser.add_argument(
+        "-D",
+        "--delete-input",
+        action="store_true",
+        help=(
+            "delete each INPUT once its output is complete (like fpack / funpack -D)"
+        ),
+    )
 
 
 def add_compress_parser(
@@ -161,6 +182,17 @@ def add_compress_parser(
         metavar="N",
         help="rows per table tile (default: about 10 MB of rows, as fpack)",
     )
+    parser.add_argument(
+        "-T",
+        "--test",
+        action="store_true",
+        help=(
+            "write nothing: compress each INPUT with every codec (with -t/-q "
+            "and the other options) and report its ratio and time (like "
+            "fpack -T); --format json/jsonl for records"
+        ),
+    )
+    add_emit_format_args(parser)
     parser.set_defaults(func=run_compress)
 
 
@@ -744,7 +776,17 @@ def _run_rewrite(
         _rewrite_split_hdu(args, compress=compress, options=options)
         return EXIT_OK
 
-    pairs = _resolve_file_pairs(args, compress=isinstance(compress, str))
+    in_place = bool(getattr(args, "in_place", False))
+    delete_input = bool(getattr(args, "delete_input", False))
+    if in_place or delete_input:
+        _check_input_rewrite(args, in_place=in_place, delete_input=delete_input)
+    if in_place:
+        paths = [str(p) for p in args.paths]
+        if len(set(map(os.path.realpath, paths))) != len(paths):
+            raise UsageError("-F/--in-place names the same INPUT twice")
+        pairs = [(path, path) for path in paths]
+    else:
+        pairs = _resolve_file_pairs(args, compress=isinstance(compress, str))
     if isinstance(compress, str):
         _validate_compression_inputs(
             [pair[0] for pair in pairs], compress, None, options
@@ -752,14 +794,85 @@ def _run_rewrite(
     file_jobs = resolve_file_jobs(int(args.file_jobs), len(pairs))
     # Pixels move as numpy arrays and tile codecs run natively: no PyTorch.
     configure_torch_jobs(int(args.jobs))
-    run_file_jobs(
-        pairs,
-        lambda pair: _rewrite_file(
+
+    def one(pair: tuple[str, str]) -> None:
+        _rewrite_file(
             pair[0], pair[1], compress=compress, options=options, tables=tables
-        ),
-        file_jobs,
-    )
+        )
+        if delete_input:
+            # Only once the output is published: a failure above keeps it.
+            try:
+                os.unlink(pair[0])
+            except OSError as exc:
+                raise IoError(f"{pair[0]}: output written, input not deleted: {exc}")
+            torchfits.io._invalidate_path_caches(pair[0])
+
+    run_file_jobs(pairs, one, file_jobs)
     return EXIT_OK
+
+
+def _check_input_rewrite(
+    args: argparse.Namespace, *, in_place: bool, delete_input: bool
+) -> None:
+    """-F / -D act on local INPUT files: refuse what they cannot act on."""
+    if in_place and delete_input:
+        raise UsageError("-F/--in-place and -D/--delete-input exclude each other")
+    flag = "-F/--in-place" if in_place else "-D/--delete-input"
+    if in_place and (args.out or args.out_dir):
+        raise UsageError(
+            f"{flag} writes each INPUT under its own name: drop -o/--out-dir"
+        )
+    for path in args.paths:
+        path = str(path)
+        if is_remote_path(path) or cfitsio_base_path(path) != path:
+            raise UsageError(
+                f"{flag} needs local INPUT files, not a URL or a CFITSIO "
+                f"extended name: {path}"
+            )
+        if not os.path.isfile(path):
+            raise UsageError(f"{flag}: no such file: {path}")
+
+
+def _test_codecs(
+    args: argparse.Namespace, options: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """fpack -T: every codec on every INPUT, in a scratch directory."""
+    import tempfile
+    import time
+
+    from torchfits._io_engine._tile_compression import canonical_algorithm
+
+    paths = [str(p) for p in args.paths]
+    if args.out or args.out_dir:
+        raise UsageError("-T/--test writes nothing: drop -o/--out-dir")
+    configure_torch_jobs(int(args.jobs))
+    records: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="torchfits-test-") as scratch:
+        for path in paths:
+            size = os.path.getsize(cfitsio_base_path(path))
+            for codec in _available_codecs():
+                record: dict[str, Any] = {"file": path, "algorithm": codec}
+                out = os.path.join(scratch, f"{canonical_algorithm(codec)}.fits.fz")
+                try:
+                    _validate_compression_inputs([path], codec, None, options)
+                    start = time.perf_counter()
+                    _compress_file(path, out, algorithm=codec, options=options)
+                    record["seconds"] = round(time.perf_counter() - start, 4)
+                    record["bytes"] = os.path.getsize(out)
+                    record["ratio"] = round(size / max(1, record["bytes"]), 3)
+                except (
+                    UsageError,
+                    ValueError,
+                    TypeError,
+                    RuntimeError,
+                    OSError,
+                ) as exc:
+                    record["error"] = str(exc)
+                finally:
+                    if os.path.exists(out):
+                        os.unlink(out)
+                records.append(record)
+    return records
 
 
 def run_compress(args: argparse.Namespace) -> int:
@@ -796,6 +909,23 @@ def run_compress(args: argparse.Namespace) -> int:
         if rows < 1:
             raise UsageError(f"invalid --table-rows {rows}: must be positive")
         tables["rows"] = rows
+    if getattr(args, "test", False):
+        if getattr(args, "in_place", False) or getattr(args, "delete_input", False):
+            raise UsageError("-T/--test writes nothing: drop -F/-D")
+        records = _test_codecs(args, options)
+        fmt = resolve_emit_format(args)
+        if fmt == "text":
+            for r in records:
+                if "error" in r:
+                    print(f"{r['file']}  {r['algorithm']:<12} skipped: {r['error']}")
+                else:
+                    print(
+                        f"{r['file']}  {r['algorithm']:<12} ratio {r['ratio']:>8.3f}"
+                        f"  {r['bytes']:>12d} bytes  {r['seconds']:.3f} s"
+                    )
+        else:
+            emit_records(records, format=fmt)
+        return EXIT_OK
     return _run_rewrite(args, compress=algo, options=options, tables=tables)
 
 

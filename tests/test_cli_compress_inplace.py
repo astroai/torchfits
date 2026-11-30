@@ -1,0 +1,84 @@
+"""``torchfits compress`` / ``decompress`` -F, -D and -T (fpack / funpack parity)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+import torch
+
+import torchfits
+from torchfits.cli.main import main
+
+
+def _images(tmp_path, n=2):
+    paths = []
+    for i in range(n):
+        path = tmp_path / f"img{i}.fits"
+        torchfits.write(str(path), (torch.arange(64 * 64) % 97).reshape(64, 64).short())
+        paths.append(path)
+    return paths
+
+
+def test_in_place_rewrites_each_input_under_its_name(tmp_path):
+    paths = _images(tmp_path)
+    before = [torchfits.read(str(p)) for p in paths]
+    assert main(["compress", "-F", "--algorithm", "RICE_1", *map(str, paths)]) == 0
+    for path, data in zip(paths, before):
+        assert torchfits.read_header(str(path), 1)["ZCMPTYPE"] == "RICE_1"
+        assert torch.equal(torchfits.read(str(path), hdu=1), data)
+    assert main(["decompress", "-F", *map(str, paths)]) == 0
+    for path, data in zip(paths, before):
+        assert torchfits.read_num_hdus(str(path)) == 1
+        assert torch.equal(torchfits.read(str(path)), data)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["img0.fits", "img1.fits"]
+
+
+def test_delete_input_only_after_the_output_is_complete(tmp_path):
+    paths = _images(tmp_path)
+    out = tmp_path / "packed"
+    assert main(["compress", "-D", "--out-dir", str(out), *map(str, paths)]) == 0
+    assert not any(p.exists() for p in paths)
+    assert sorted(p.name for p in out.iterdir()) == ["img0.fits.fz", "img1.fits.fz"]
+    # A failed output keeps its input: PLIO_1 refuses floats.
+    floats = tmp_path / "f.fits"
+    torchfits.write(str(floats), torch.rand(8, 8))
+    code = main(
+        ["compress", "-D", "--algorithm", "PLIO_1", str(floats), str(tmp_path / "f.fz")]
+    )
+    assert code != 0 and floats.exists() and not (tmp_path / "f.fz").exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["compress", "-F", "-D", "x.fits"],
+        ["compress", "-F", "-o", "y.fits", "x.fits"],
+        ["compress", "-F", "x.fits[1]"],
+        ["compress", "-F", "https://example.org/x.fits"],
+        ["compress", "-T", "-F", "x.fits"],
+        ["compress", "-T", "--out-dir", "o", "x.fits"],
+        ["decompress", "-D", "missing.fits", "out.fits"],
+    ],
+)
+def test_input_rewrite_usage_errors(tmp_path, monkeypatch, argv):
+    monkeypatch.chdir(tmp_path)
+    torchfits.write("x.fits", torch.zeros(4, 4))
+    assert main(argv) == 2
+    assert torchfits.read_num_hdus("x.fits") == 1  # untouched
+
+
+def test_test_mode_reports_every_codec_and_writes_nothing(tmp_path, capsys):
+    (path,) = _images(tmp_path, 1)
+    floats = tmp_path / "f.fits"
+    torchfits.write(str(floats), torch.rand(32, 32))
+    assert main(["compress", "-T", "--json", str(path), str(floats)]) == 0
+    records = json.loads(capsys.readouterr().out)
+    assert {r["file"] for r in records} == {str(path), str(floats)}
+    by = {(r["file"], r["algorithm"]): r for r in records}
+    rice = by[(str(path), "RICE_1")]
+    assert rice["ratio"] > 1 and rice["bytes"] > 0 and rice["seconds"] >= 0
+    assert "error" in by[(str(floats), "PLIO_1")]  # PLIO_1 cannot hold floats
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["f.fits", "img0.fits"]
+    assert main(["compress", "-T", str(path)]) == 0
+    assert "RICE_1" in capsys.readouterr().out
