@@ -149,8 +149,9 @@ def _write_single_table(
             "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
             "use compress='BZIP2_1' for tile compression inside the file."
         )
-    from ._cell_shape import fill_table_cell_nulls
+    from ._cell_shape import fill_table_cell_nulls, reject_boolean_nulls_in_columns
 
+    reject_boolean_nulls_in_columns(data)
     # Nulls in vector / N-D Arrow cells: NaN or a TNULL sentinel, so the
     # column keeps its fixed TFORM instead of turning variable-length.
     data, schema = fill_table_cell_nulls(data, schema)

@@ -161,3 +161,14 @@ def test_boolean_nulls_are_refused_naming_the_column(tmp_path, column):
         with pytest.raises(ValueError, match="'FLAG' has null values"):
             write(path)
         assert not (tmp_path / "flags.fits").exists()
+
+
+def test_boolean_nulls_from_pandas_and_column_lists_name_the_column(tmp_path):
+    pd = pytest.importorskip("pandas")
+    for data in (
+        pd.DataFrame({"FLAG": pd.array([True, None], dtype="boolean")}),
+        {"FLAG": [True, None, False]},
+    ):
+        with pytest.raises(ValueError, match="'FLAG' has null values"):
+            T.write(str(tmp_path / "f.fits"), data)
+        assert not (tmp_path / "f.fits").exists()
