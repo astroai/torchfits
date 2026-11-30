@@ -42,12 +42,15 @@ inline void logical_codes(const uint8_t* src, size_t n, bool from_bool,
     for (size_t i = 0; i < n; ++i) {
         const uint8_t code = from_bool ? logical_code(src[i]) : (src[i] ? 1 : 0);
         if (code == kLogicalNull && target != LogicalTarget::kNullable) {
-            throw std::runtime_error(
+            // invalid_argument: a ValueError in Python, as the Python-side
+            // refusals of the same values are.
+            throw std::invalid_argument(
                 "column '" + column + "': " +
                 (target == LogicalTarget::kBit
-                     ? "a bit (X) column has no null value"
-                     : "a variable-length logical cell has no null value") +
-                "; fill the nulls or write a fixed-width logical (L) column");
+                     ? "a bit (X) column has no null value; fill the nulls or "
+                       "write a fixed-width logical (L) column"
+                     : "a null inside a variable-length logical cell cannot be "
+                       "written; fill the nulls"));
         }
         out[i] = code;
     }

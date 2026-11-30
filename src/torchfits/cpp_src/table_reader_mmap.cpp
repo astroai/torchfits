@@ -791,8 +791,10 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                             if (code == table_pack::kLogicalNull) {
                                 munmap(map_ptr, sb.st_size);
                                 close(fd);
-                                throw std::runtime_error(
-                                    "column '" + name + "': a bit (X) column has no null value");
+                                throw std::invalid_argument(
+                                    "column '" + name +
+                                    "': a bit (X) column has no null value; fill the nulls "
+                                    "or write a fixed-width logical (L) column");
                             }
                             val = code == 1;
                         } else                            if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {

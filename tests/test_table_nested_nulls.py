@@ -315,8 +315,11 @@ def test_logical_tdim_metadata_survives_nulls(tmp_path):
 
 def test_boolean_nulls_into_a_bit_column_are_refused(tmp_path):
     path = str(tmp_path / "bits.fits")
-    with pytest.raises((ValueError, RuntimeError), match="'F'"):
+    with pytest.raises(ValueError, match="'F': a bit"):
         T.write(path, {"F": [True, None, False]}, schema={"F": {"format": "1X"}})
+    with pytest.raises(ValueError, match="'F': a bit"):
+        with T.writer(path, overwrite=True, schema={"F": {"format": "1X"}}) as w:
+            w.write({"F": [True, None, False]})
     T.write(
         path,
         {"F": np.array([[True, False, True]])},
