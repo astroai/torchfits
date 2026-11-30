@@ -349,9 +349,10 @@ def write_votable(
     cells ``arraysize``; nulls are empty cells. Keyword arguments select from
     a FITS path as :func:`torchfits.table.read` does.
     """
+    import itertools
+
     from . import votable
 
-    pa = _require_pyarrow()
     path = _as_input_path(data)
     if path is not None:
         kwargs.setdefault("include_fits_metadata", True)
@@ -364,33 +365,14 @@ def write_votable(
     if not stream:
         data = _materialize_arrow_table(data)
     schema = getattr(data, "schema", None)
-    batches: Any = _as_batch_iter(data)
+    # A RecordBatchReader iterates its batches; a Table / batch is wrapped.
+    batches: Iterator[Any] = iter(_as_batch_iter(data))
     if schema is None:
-        first = next(iter(batches), None)
+        first = next(batches, None)
         if first is None:
             raise ValueError("write_votable: an empty batch stream has no schema")
         schema = first.schema
-        rest = batches
-
-        def chained() -> Iterator[Any]:
-            yield first
-            yield from rest
-
-        batches = chained()
-    if hasattr(batches, "read_next_batch"):
-        reader_ = batches
-
-        def drained() -> Iterator[Any]:
-            while True:
-                try:
-                    yield reader_.read_next_batch()
-                except StopIteration:
-                    return
-
-        batches = drained()
-    # Column types are checked before the first byte is written.
-    for field_ in schema:
-        votable._Field(pa, field_)
+        batches = itertools.chain([first], batches)
     out_target = _as_input_path(dest)
     if out_target is None:  # a text file object
         votable.write_batches(dest, schema, batches, name=name)  # type: ignore[arg-type]
@@ -404,10 +386,10 @@ def write_votable(
 
 def _extname_of(path: str, hdu: Any) -> Optional[str]:
     """The ``EXTNAME`` of *path*'s HDU *hdu*, when it has one."""
-    import torchfits
+    from ..io import read_extname
 
     try:
-        value = torchfits.read_header(path, hdu).get("EXTNAME")
+        value = read_extname(path, hdu)
     except (OSError, ValueError, KeyError, RuntimeError):
         return None
     return str(value).strip() if isinstance(value, str) and value.strip() else None

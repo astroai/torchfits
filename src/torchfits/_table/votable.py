@@ -13,20 +13,21 @@ from __future__ import annotations
 import math
 import re
 from typing import Any, Iterable, Optional, TextIO
+from xml.sax.saxutils import escape, quoteattr
 
 VOTABLE_NS = "http://www.ivoa.net/xml/VOTable/v1.3"
 
 # XML 1.0 cannot carry these characters at all, escaped or not.
-_XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+_XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
 
 def _xml_text(value: str) -> str:
-    value = _XML_INVALID.sub("�", value)
-    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return escape(_XML_INVALID.sub("\ufffd", value))
 
 
 def _xml_attr(value: str) -> str:
-    return _xml_text(value).replace('"', "&quot;")
+    """*value* as a quoted XML attribute (quotes included)."""
+    return quoteattr(_XML_INVALID.sub("\ufffd", value))
 
 
 def _scalar_datatype(pa: Any, typ: Any, name: str) -> str:
@@ -60,17 +61,6 @@ def _scalar_datatype(pa: Any, typ: Any, name: str) -> str:
     )
 
 
-def _identity_scale(meta: Any) -> bool:
-    """True when a column's stored integers are its values (no TSCAL/TZERO,
-    or the identity 1 / 0)."""
-    try:
-        scale = float(meta.get(b"fits_tscal", b"1"))
-        zero = float(meta.get(b"fits_tzero", b"0"))
-    except ValueError:
-        return False
-    return scale == 1.0 and zero == 0.0
-
-
 class _Field:
     """How one column is declared and how its cells are written."""
 
@@ -78,15 +68,13 @@ class _Field:
         self.name = str(field.name)
         typ = field.type
         dims: list[str] = []
-        while (
-            pa.types.is_fixed_size_list(typ)
-            or pa.types.is_list(typ)
-            or (pa.types.is_large_list(typ))
-        ):
+        while True:
             if pa.types.is_fixed_size_list(typ):
                 dims.append(str(typ.list_size))
-            else:
+            elif pa.types.is_list(typ) or pa.types.is_large_list(typ):
                 dims.append("*")
+            else:
+                break
             typ = typ.value_type
         self.array = bool(dims)
         self.datatype = _scalar_datatype(pa, typ, self.name)
@@ -96,18 +84,13 @@ class _Field:
         # Arrow nests the outermost axis first; VOTable lists the fastest
         # (innermost) axis first, as FITS TDIM does.
         sizes = list(reversed(dims))
-        if self.text and not self.time:
+        if self.text:  # strings and ISO 8601 times: one char array per cell
             if self.array:
+                what = "times" if self.time else "strings"
                 raise TypeError(
-                    f"column {self.name!r}: arrays of strings have no VOTable "
-                    "TABLEDATA form here; select other columns or convert to "
+                    f"column {self.name!r}: arrays of {what} have no VOTable "
+                    "TABLEDATA form; select other columns or convert to "
                     "parquet or arrow"
-                )
-            sizes = ["*"]
-        elif self.time:
-            if self.array:
-                raise TypeError(
-                    f"column {self.name!r}: arrays of times have no VOTable form"
                 )
             sizes = ["*"]
         # Only the last (slowest) axis of a VOTable array may be variable.
@@ -117,19 +100,17 @@ class _Field:
                 "outermost one in VOTable"
             )
         meta = field.metadata or {}
-        tdim = meta.get(b"fits_tdim")
-        if tdim and len(sizes) == 1 and sizes[0] != "*":
-            # A flat FITS vector whose TDIMn gives its cell shape: declare the
-            # shape (both list the fastest axis first) when it accounts for
-            # every element.
-            axes = [
-                a.strip()
-                for a in tdim.decode("ascii", "replace").strip("() ").split(",")
-            ]
-            if all(a.isdigit() for a in axes) and math.prod(map(int, axes)) == int(
-                sizes[0]
-            ):
-                sizes = axes
+        if len(sizes) == 1 and sizes[0] != "*":
+            # A flat FITS vector whose TDIMn gives its cell shape (VOTable,
+            # like TDIM, lists the fastest axis first).
+            from ._cell_shape import cell_shape_from_tdim
+
+            tdim = meta.get(b"fits_tdim")
+            shape = cell_shape_from_tdim(
+                tdim.decode("ascii", "replace") if tdim else None, int(sizes[0])
+            )
+            if shape is not None:
+                sizes = [str(n) for n in reversed(shape)]
         self.arraysize = "x".join(sizes) if sizes else None
         unit = meta.get(b"fits_tunit") or meta.get(b"unit")
         self.unit = unit.decode("utf-8", "replace").strip() if unit else None
@@ -138,25 +119,30 @@ class _Field:
         # column's FITS TNULL, when the values are its stored integers (no
         # TSCAL/TZERO) -- and booleans use VOTable's '?'.
         self.null: Optional[str] = None
-        tnull = meta.get(b"fits_tnull")
-        if (
-            self.array
-            and self.datatype in ("unsignedByte", "short", "int", "long")
-            and tnull is not None
-            and _identity_scale(meta)
-        ):
-            text = tnull.decode("ascii", "replace").strip()
-            if re.fullmatch(r"[+-]?[0-9]+", text):
-                self.null = str(int(text))
+        if self.array and self.datatype in ("unsignedByte", "short", "int", "long"):
+            from ..fits_schema import decoded_tnull
+
+            def text(key: bytes) -> Optional[str]:
+                raw = meta.get(key)
+                return raw.decode("ascii", "replace") if raw is not None else None
+
+            null = decoded_tnull(
+                text(b"fits_tnull"),
+                text(b"fits_tform"),
+                text(b"fits_tscal"),
+                text(b"fits_tzero"),
+            )
+            if isinstance(null, int):  # NaN: a scaled column, no integer null
+                self.null = str(null)
 
     def declaration(self) -> str:
-        attrs = [f'name="{_xml_attr(self.name)}"', f'datatype="{self.datatype}"']
+        attrs = [f"name={_xml_attr(self.name)}", f'datatype="{self.datatype}"']
         if self.arraysize:
             attrs.append(f'arraysize="{self.arraysize}"')
         if self.time:
             attrs.append('xtype="timestamp"')
         if self.unit:
-            attrs.append(f'unit="{_xml_attr(self.unit)}"')
+            attrs.append(f"unit={_xml_attr(self.unit)}")
         if self.null is not None:
             return f'<FIELD {" ".join(attrs)}><VALUES null="{self.null}"/></FIELD>'
         return f"<FIELD {' '.join(attrs)}/>"
@@ -181,6 +167,12 @@ class _Field:
                 return "NaN"
             if math.isinf(value):
                 return "+Inf" if value > 0 else "-Inf"
+            # float32 cells print their shortest float32 form, not the
+            # 17 digits of the double they arrive as.
+            if self.datatype == "float":
+                import numpy as np
+
+                return str(np.float32(value))
             return repr(value)
         if self.uint64 and value > 2**63 - 1:
             raise ValueError(
@@ -216,23 +208,23 @@ def write_batches(
     batches: Iterable[Any],
     *,
     name: Optional[str] = None,
-    description: Optional[str] = None,
-) -> int:
-    """Write a VOTable of *schema* holding *batches* to *out*; return the rows."""
+) -> None:
+    """Write a VOTable of *schema* holding *batches* to *out*.
+
+    Every column is checked (a type VOTable cannot hold raises) before the
+    first byte is written.
+    """
     import pyarrow as pa
 
     fields = [_Field(pa, field) for field in schema]
     out.write('<?xml version="1.0" encoding="UTF-8"?>\n')
     out.write(f'<VOTABLE version="1.4" xmlns="{VOTABLE_NS}">\n')
     out.write('<RESOURCE type="results">\n')
-    table_attr = f' name="{_xml_attr(name)}"' if name else ""
+    table_attr = f" name={_xml_attr(name)}" if name else ""
     out.write(f"<TABLE{table_attr}>\n")
-    if description:
-        out.write(f"<DESCRIPTION>{_xml_text(description)}</DESCRIPTION>\n")
     for field in fields:
         out.write(field.declaration() + "\n")
     out.write("<DATA><TABLEDATA>\n")
-    rows = 0
     for batch in batches:
         columns = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
         lines = []
@@ -240,6 +232,4 @@ def write_batches(
             cells = "".join(f.cell(v) for f, v in zip(fields, row))
             lines.append(f"<TR>{cells}</TR>\n")
         out.write("".join(lines))
-        rows += batch.num_rows
     out.write("</TABLEDATA></DATA>\n</TABLE>\n</RESOURCE>\n</VOTABLE>\n")
-    return rows

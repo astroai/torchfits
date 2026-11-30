@@ -160,3 +160,18 @@ def test_convert_reports_unrepresentable_values_as_usage_errors(tmp_path):
     )
     assert main(["convert", str(path), str(tmp_path / "u.vot")]) == 2
     assert not (tmp_path / "u.vot").exists()
+
+
+def test_unsigned_vector_nulls_use_the_decoded_tnull(tmp_path):
+    path = tmp_path / "u16.fits"
+    torchfits.table.write(
+        str(path),
+        pa.table({"u": pa.array([[1, None], [7, 8]], type=pa.list_(pa.uint16(), 2))}),
+    )
+    buf = io.StringIO()
+    torchfits.table.write_votable(buf, str(path))
+    root, _, fields, rows = _parse(buf.getvalue())
+    null = root.find("v:RESOURCE/v:TABLE/v:FIELD/v:VALUES", NS).get("null")
+    assert fields["u"]["datatype"] == "int"
+    assert rows == [[f"1 {null}"], ["7 8"]]
+    assert null not in ("1", "7", "8")
