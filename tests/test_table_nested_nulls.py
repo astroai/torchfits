@@ -247,7 +247,7 @@ def test_variable_length_boolean_columns_keep_their_empty_cells(tmp_path):
             }
         ),
     ):
-        with pytest.raises(ValueError, match="'FLAG'"):
+        with pytest.raises(ValueError, match="'FLAG': a null inside a variable-length"):
             T.write(str(tmp_path / "bad.fits"), data, overwrite=True)
 
 
@@ -259,7 +259,7 @@ def test_variable_length_boolean_columns_keep_their_empty_cells(tmp_path):
 def test_booleans_and_nulls_mixed_with_other_values_are_refused(tmp_path, values):
     """Only booleans and nulls make a logical column with nulls: anything
     else was written as True ('False', 5)."""
-    with pytest.raises(ValueError, match="'FLAG'"):
+    with pytest.raises(ValueError, match="'FLAG'.*every value is a bool or a null"):
         T.write(str(tmp_path / "mixed.fits"), {"FLAG": values})
 
 
@@ -362,7 +362,7 @@ def test_row_mutations_refuse_nulls_in_variable_length_logical_cells(tmp_path):
     assert torchfits.read_header(path, 1)["TFORM1"].startswith("1P")
     before = open(path, "rb").read()
     for bad in ([[True, None, False]], [[True, float("nan")]]):
-        with pytest.raises(ValueError, match="'FLAG'"):
+        with pytest.raises(ValueError, match="'FLAG': a null inside a variable-length"):
             T.append_rows(path, {"FLAG": bad})
     assert open(path, "rb").read() == before
 

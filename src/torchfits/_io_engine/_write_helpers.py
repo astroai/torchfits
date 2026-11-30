@@ -567,7 +567,7 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
                 # A variable-length axis: its null cells are empty cells (the
                 # variable-length path below); a null element has no form.
                 if _element_nulls(pa, column):
-                    raise _boolean_nulls_error(name)
+                    raise _variable_logical_nulls_error(name)
             elif _has_nulls(pa, column):
                 # Scalar, vector or N-D cells: nulls become FITS logical nulls
                 # (see logical_with_nulls); a TDIM in the metadata still shapes
@@ -1219,8 +1219,17 @@ def _boolean_nulls_error(name: str) -> ValueError:
     return ValueError(
         f"column {name!r}: booleans with nulls are written as FITS logical "
         "nulls only when every value is a bool or a null (None, pandas.NA, "
-        "NaN) and every cell has one shape; fill the nulls, pad the cells to "
-        "one shape, or write the column as an integer type"
+        "NaN), in cells of one shape; fill the nulls or write the column as "
+        "an integer type"
+    )
+
+
+def _variable_logical_nulls_error(name: str) -> ValueError:
+    return ValueError(
+        f"column {name!r}: a null inside a variable-length boolean cell cannot "
+        "be written (a whole null cell is written as an empty cell); fill the "
+        "nulls, or give every cell one shape (a NumPy array, or an Arrow "
+        "fixed_size_list) to write them as FITS logical nulls"
     )
 
 
@@ -1312,8 +1321,10 @@ def logical_with_nulls(value: Any, name: str = "?") -> Any:
     if vector and not element_null and not other:
         return None  # only whole cells null: a variable-length column
     n_scalars = len(value) - len(cells)
-    if other or (vector and n_scalars) or len(shapes) > 1:
+    if other or (vector and n_scalars):
         raise _boolean_nulls_error(name)
+    if len(shapes) > 1:
+        raise _variable_logical_nulls_error(name)
     if not vector:
         return np.asarray(scalars, dtype=np.uint8).view(np.bool_)
     (shape,) = shapes

@@ -993,9 +993,9 @@ def _coerce_table_vla_values(
                 if any(_is_null(x) for x in np.ravel(np.asarray(item, dtype=object))):
                     # np.asarray(..., bool) made None False and NaN True.
                     raise ValueError(
-                        f"column {name!r}: a variable-length logical cell has no "
-                        "null value; fill the nulls or write a fixed-width "
-                        "logical (L) column"
+                        f"column {name!r}: a null inside a variable-length "
+                        "logical cell cannot be written (a whole null cell is "
+                        "written as an empty cell); fill the nulls"
                     )
             arr = np.asarray(item, dtype=dtype)
 
