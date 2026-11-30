@@ -593,6 +593,8 @@ def _decompress_to(input_path: str, output_path: str) -> None:
         torchfits.io.write(
             output_path, torchfits.HDUList(hdus), overwrite=True, compress=False
         )
+    # Tables are copied, not re-encoded (the write is lossy for them).
+    _keep_input_tables(input_path, output_path, shift=-1 if restore_primary else 0)
     for index, was_compressed in enumerate(compressed):
         if not was_compressed:
             if stamp[index]:

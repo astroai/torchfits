@@ -198,4 +198,8 @@ def test_compress_copies_table_hdus_byte_for_byte(tmp_path):
     assert copied == raw[table[0] : table[2]]
     header = torchfits.read_header(str(out), len(spans) - 1)
     assert (header["TFORM1"], header["TFORM2"], header["TFORM3"]) == ("8A", "12X", "J")
-    assert main(["decompress", str(out), str(tmp_path / "back.fits")]) == 0
+    back = tmp_path / "back.fits"
+    assert main(["decompress", str(out), str(back)]) == 0
+    spans = scan_hdus(str(back))
+    assert back.read_bytes()[spans[-1][0] : spans[-1][2]] == raw[table[0] : table[2]]
+    assert torch.equal(torchfits.read(str(back)), torchfits.read(str(src)))
