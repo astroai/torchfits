@@ -89,7 +89,9 @@ def _loopback_allowed(monkeypatch, tmp_path):
 
 
 def _hits(log: Path, name: str, since: int = 0) -> list[tuple[str, int, int, int, str]]:
-    return [h for h in range_server.read_log(log)[since:] if h[0].endswith(name)]
+    # The server logs a request after answering it: let the lines land before
+    # counting (a count read at once could miss the last request).
+    return [h for h in range_server.settled_log(log)[since:] if h[0].endswith(name)]
 
 
 def _mark(log: Path) -> int:
