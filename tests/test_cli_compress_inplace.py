@@ -100,3 +100,18 @@ def test_test_mode_measures_a_compressed_input_against_its_pixels(tmp_path, caps
         ratios[path] = {r["algorithm"]: r["ratio"] for r in records if "ratio" in r}
     for codec, ratio in ratios[plain].items():
         assert ratios[packed][codec] == pytest.approx(ratio, rel=0.05), codec
+
+
+def test_test_mode_expands_a_compressed_table_input(tmp_path):
+    """A tile-compressed table is expanded too (torchfits.open shows it as
+    the table it stores, without ZTABLE, so the check reads the file)."""
+    import numpy as np
+
+    from torchfits.cli import cmds_compress
+
+    path = tmp_path / "cat.fits"
+    torchfits.table.write(str(path), {"X": np.arange(100)}, compress=True)
+    assert cmds_compress._needs_expansion(str(path))
+    plain = tmp_path / "plain.fits"
+    torchfits.table.write(str(plain), {"X": np.arange(100)})
+    assert not cmds_compress._needs_expansion(str(plain))

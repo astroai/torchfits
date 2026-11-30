@@ -354,15 +354,25 @@ def _compressed_table_indices(path: str) -> list[int]:
     ]
 
 
-def _plain_fits(path: str, scratch: str) -> str:
-    """``path``, or its gzip/bzip2-unwrapped copy at ``scratch``."""
+def _wrapper_codec(path: str) -> Any:
+    """The ``gzip`` or ``bz2`` module when ``path`` is wrapped in one, else None."""
     with open(cfitsio_base_path(path), "rb") as handle:
         magic = handle.read(3)
     if magic[:2] == b"\x1f\x8b":
-        import gzip as codec
-    elif magic == b"BZh":
-        import bz2 as codec  # type: ignore[no-redef]
-    else:
+        import gzip
+
+        return gzip
+    if magic == b"BZh":
+        import bz2
+
+        return bz2
+    return None
+
+
+def _plain_fits(path: str, scratch: str) -> str:
+    """``path``, or its gzip/bzip2-unwrapped copy at ``scratch``."""
+    codec = _wrapper_codec(path)
+    if codec is None:
         return cfitsio_base_path(path)
     with codec.open(cfitsio_base_path(path), "rb") as src, open(scratch, "wb") as dst:
         shutil.copyfileobj(src, dst, 8 << 20)
@@ -842,16 +852,10 @@ def _check_input_rewrite(
 
 def _needs_expansion(path: str) -> bool:
     """True for a gzip/bzip2-wrapped input or one with tile-compressed HDUs."""
-    with open(cfitsio_base_path(path), "rb") as handle:
-        magic = handle.read(3)
-    if magic[:2] == b"\x1f\x8b" or magic == b"BZh":
+    if _wrapper_codec(path) is not None or _compressed_table_indices(path):
         return True
     with torchfits.open(path) as hdul:
-        return any(
-            is_compressed_image_header(hdu.header)
-            or _header_truthy(hdu.header.get("ZTABLE"))
-            for hdu in hdul
-        )
+        return any(is_compressed_image_header(hdu.header) for hdu in hdul)
 
 
 def _test_codecs(
