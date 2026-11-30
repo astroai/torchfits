@@ -111,9 +111,22 @@ NB_MODULE(_core, m) {
     });
     // Peak bytes of encoded tiles waiting to be stored during the last
     // parallel write (bounded by the in-flight window; tests).
-    m.def("tile_write_progress", []() { return d::tile_write_progress(); },
-          "(tiles stored, tiles planned) of parallel compressed writes, "
-          "cumulative over the process (poll the difference for progress).");
+    // Progress of this thread's native work (the CLI's --progress): make a
+    // slot current, run the calls, poll counters() from another thread.
+    nb::class_<d::ProgressSlot>(m, "ProgressSlot")
+        .def(nb::init<>())
+        .def(
+            "counters",
+            [](const d::ProgressSlot& slot) {
+                return std::make_pair(slot.done.load(std::memory_order_relaxed),
+                                      slot.planned.load(std::memory_order_relaxed));
+            },
+            "(done, planned) work of the calls run while this slot was current.");
+    m.def(
+        "set_progress_slot", [](d::ProgressSlot* slot) { d::set_current_progress_slot(slot); },
+        nb::arg("slot").none(),
+        "Make *slot* (or None) the calling thread's progress slot; keep it "
+        "alive until it is unset.");
     m.def("tile_parallel_last_write_pending_peak",
           []() { return d::tile_parallel_last_write_pending_peak(); });
 

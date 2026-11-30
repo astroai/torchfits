@@ -166,9 +166,7 @@ def _verify_local(
     all_ok = True
     for index in indices:
         try:
-            import torchfits._C as native
-
-            with native_progress(f"{path}:{index}", native.verify_progress, "bytes"):
+            with native_progress(f"{path}:{index}", "bytes"):
                 result = torchfits.verify_checksums(local, hdu=index)
         except CliError:
             raise

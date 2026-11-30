@@ -405,11 +405,10 @@ lists every FITS structure and convention with the tests that cover it.
   fixture.
 - **Batch progress.** The multi-file commands take `--progress`
   (`[k/N] INPUT` on stderr, stdout stays machine-readable); a Ctrl-C leaves
-  only complete outputs. Inside one long input, `compress` reports the
-  tiles of each image its parallel encoder codes (not with `-j 1`, for
-  `BZIP2_1`, or for an image under 65,536 pixels) and `verify` the bytes
-  checksummed per HDU, once a second, when the inputs run one at a time
-  (one input, or `-J 1`).
+  only complete outputs. Inside each input, `compress` reports the tiles
+  of each image stored (every codec, any `-j`) and `verify` the bytes
+  checksummed per HDU, once a second -- for every input in flight under
+  `-J` workers. The output files are the same with and without it.
 - **CLI commands start without PyTorch.** `compress`, `decompress`,
   `cutout`, `diff`, `stats` and `convert` (table to FITS) move pixels as
   NumPy arrays and no longer import `torch` (~1 s), like `info`, `header`,

@@ -25,6 +25,7 @@
 // of decoded/encoded pixels, or with fewer than two tile bands, the functions
 // are exactly the CFITSIO call they stand in for.
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 
@@ -90,11 +91,20 @@ TORCHFITS_CORE_API int64_t tile_parallel_min_pixels();
 // Requests that took the parallel path so far (reads, writes).
 TORCHFITS_CORE_API uint64_t tile_parallel_reads();
 TORCHFITS_CORE_API uint64_t tile_parallel_writes();
-// Progress of parallel compressed writes, process-wide and cumulative:
-// (tiles stored, tiles planned). A write adds its band's tiles to `planned`
-// when it starts and to `stored` as each one lands in the file, so a poller
-// (the CLI's --progress) reads the progress of the writes in flight.
-TORCHFITS_CORE_API std::pair<uint64_t, uint64_t> tile_write_progress();
+// Progress of one caller's native work (the CLI's --progress). A caller makes
+// a slot current on its thread around the calls it watches; a tile-compressed
+// image write adds the tiles it plans and stores to it (from whichever pool
+// thread stores them), and checksum verification the bytes it sums. Each
+// caller thread has its own slot, so concurrent writes (-J workers) never mix,
+// and a poller reads `done` / `planned` while the work runs. With a slot, a
+// write the parallel encoder declines (one thread, BZIP2_1, a small image) is
+// stored band by band through CFITSIO -- the same bytes -- so it reports too.
+struct ProgressSlot {
+    std::atomic<uint64_t> done{0};
+    std::atomic<uint64_t> planned{0};
+};
+TORCHFITS_CORE_API ProgressSlot* current_progress_slot();
+TORCHFITS_CORE_API void set_current_progress_slot(ProgressSlot* slot);
 // The most encoded-but-not-yet-stored tile bytes the last parallel write held
 // at once (tiles are stored in order, so faster encoders' tiles wait).
 TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();

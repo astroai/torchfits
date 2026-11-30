@@ -523,36 +523,33 @@ NATIVE_PROGRESS_INTERVAL = 1.0
 
 
 @contextlib.contextmanager
-def native_progress(
-    label: str, counters: Callable[[], tuple[int, int]], unit: str
-) -> Iterator[None]:
-    """With ``--progress``, report a long native operation as it runs.
+def native_progress(label: str, unit: str) -> Iterator[None]:
+    """With ``--progress``, report the native work of the block as it runs.
 
-    *counters* returns the native ``(done, planned)`` totals (cumulative over
-    the process); a thread prints ``  LABEL: P% (DONE/PLANNED UNIT)`` to
-    stderr every :data:`NATIVE_PROGRESS_INTERVAL` seconds while the block
-    runs. Off without ``--progress`` and in ``-J`` worker threads, whose
-    operations would share the counters.
+    The native calls this thread makes inside the block -- tile-compressed
+    image writes (in tiles) and checksum verification (in bytes) -- count
+    the work they plan and do in a progress slot of this call's own; a thread
+    prints ``  LABEL: P% (DONE/PLANNED UNIT)`` to stderr every
+    :data:`NATIVE_PROGRESS_INTERVAL` seconds while the block runs. Each
+    ``-J`` worker has its own slot, so its lines are its input's.
     """
     import threading
 
-    if (
-        not PROGRESS.enabled
-        or threading.current_thread() is not threading.main_thread()
-    ):
+    if not PROGRESS.enabled:
         yield
         return
-    done0, planned0 = counters()
+    from torchfits import _core
+
+    slot = _core.ProgressSlot()
     stop = threading.Event()
 
     def report() -> None:
-        # The native side plans each part (an image band, an HDU) as it
-        # starts: report the part in progress, so a percentage only rises
-        # under one label and a new part gets its own.
+        # The native side plans each part (an image, an HDU) as it starts:
+        # report the part in progress, so a percentage only rises under one
+        # label and a new part gets its own.
         base = seen = part = 0
         while not stop.wait(NATIVE_PROGRESS_INTERVAL):
-            done, planned = counters()
-            done, planned = done - done0, planned - planned0
+            done, planned = slot.counters()
             if planned <= 0:
                 continue
             if planned != seen:
@@ -567,10 +564,12 @@ def native_progress(
             )
 
     thread = threading.Thread(target=report, name="torchfits-progress", daemon=True)
+    _core.set_progress_slot(slot)
     thread.start()
     try:
         yield
     finally:
+        _core.set_progress_slot(None)
         stop.set()
         thread.join()
 

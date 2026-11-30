@@ -67,11 +67,6 @@ thread_local uint64_t tl_last_read_generation = 0;
 }  // namespace
 
 
-// Progress of checksum verifications, process-wide and cumulative: a verify
-// adds its HDU's bytes to `planned` and to `done` as they are summed.
-static std::atomic<uint64_t> g_verify_bytes_done{0};
-static std::atomic<uint64_t> g_verify_bytes_planned{0};
-
 // ffvcks, with the data unit summed in chunks so a verification of a huge
 // HDU reports progress (ffcsum accumulates: chunked sums are identical).
 static int verify_checksums_chunked(fitsfile* fptr, int* datastatus, int* hdustatus,
@@ -100,8 +95,13 @@ static int verify_checksums_chunked(fitsfile* fptr, int* datastatus, int* hdusta
     LONGLONG headstart = 0, datastart = 0, dataend = 0;
     if (ffghadll(fptr, &headstart, &datastart, &dataend, status) > 0) return *status;
     const long nrec = static_cast<long>((dataend - datastart) / 2880);
-    g_verify_bytes_planned.fetch_add(static_cast<uint64_t>(dataend - headstart),
-                                     std::memory_order_relaxed);
+    // The caller's progress slot (the CLI's --progress): the HDU's bytes are
+    // planned now and done as they are summed.
+    d::ProgressSlot* const slot = d::current_progress_slot();
+    if (slot != nullptr) {
+        slot->planned.fetch_add(static_cast<uint64_t>(dataend - headstart),
+                                std::memory_order_relaxed);
+    }
     unsigned long datasum = 0;
     if (nrec > 0) {
         ffmbyt(fptr, datastart, REPORT_EOF, status);
@@ -109,16 +109,19 @@ static int verify_checksums_chunked(fitsfile* fptr, int* datastatus, int* hdusta
         for (long done = 0; done < nrec && *status <= 0; done += kChunk) {
             const long n = std::min(kChunk, nrec - done);
             if (ffcsum(fptr, n, &datasum, status) > 0) return *status;
-            g_verify_bytes_done.fetch_add(static_cast<uint64_t>(n) * 2880,
-                                          std::memory_order_relaxed);
+            if (slot != nullptr) {
+                slot->done.fetch_add(static_cast<uint64_t>(n) * 2880, std::memory_order_relaxed);
+            }
         }
     }
     ffmbyt(fptr, headstart, REPORT_EOF, status);
     const long hrec = static_cast<long>((datastart - headstart) / 2880);
     unsigned long hdusum = datasum;
     ffcsum(fptr, hrec, &hdusum, status);
-    g_verify_bytes_done.fetch_add(static_cast<uint64_t>(datastart - headstart),
-                                  std::memory_order_relaxed);
+    if (slot != nullptr) {
+        slot->done.fetch_add(static_cast<uint64_t>(datastart - headstart),
+                             std::memory_order_relaxed);
+    }
     if (*status > 0) return *status;
     if (*datastatus && datasum == olddatasum) *datastatus = 1;
     if (*hdustatus && (hdusum == 0 || hdusum == 0xFFFFFFFF)) *hdustatus = 1;
@@ -2502,11 +2505,6 @@ void bind_fits(nb::module_& m) {
         guard.close_checked("updating FITS checksums");
     }, nb::arg("path"), nb::arg("hdu_num"), nb::arg("datasum"));
 
-    m.def("verify_progress", []() {
-        return std::make_pair(g_verify_bytes_done.load(std::memory_order_relaxed),
-                              g_verify_bytes_planned.load(std::memory_order_relaxed));
-    }, "(bytes checksummed, bytes planned) of checksum verifications, cumulative "
-       "over the process (poll the difference for progress).");
 
     m.def("verify_hdu_checksums", [](const std::string& path, int hdu_num) {
         int datastatus = -1;

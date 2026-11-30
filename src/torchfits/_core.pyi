@@ -33,9 +33,15 @@ def tile_parallel_min_pixels() -> int: ...
 
 def tile_parallel_stats() -> tuple[int, int]: ...
 
-def tile_write_progress() -> tuple[int, int]:
+class ProgressSlot:
+    def __init__(self) -> None: ...
+
+    def counters(self) -> tuple[int, int]:
+        """(done, planned) work of the calls run while this slot was current."""
+
+def set_progress_slot(slot: ProgressSlot | None) -> None:
     """
-    (tiles stored, tiles planned) of parallel compressed writes, cumulative over the process (poll the difference for progress).
+    Make *slot* (or None) the calling thread's progress slot; keep it alive until it is unset.
     """
 
 def tile_parallel_last_write_pending_peak() -> int: ...

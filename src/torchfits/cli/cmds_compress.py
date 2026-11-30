@@ -651,9 +651,7 @@ def _rewrite_file(
     try:
         with _local_input(input_path) as local:
             if isinstance(compress, str):
-                from torchfits import _core
-
-                with native_progress(input_path, _core.tile_write_progress, "tiles"):
+                with native_progress(input_path, "tiles"):
                     _compress_file(
                         local,
                         output_path,

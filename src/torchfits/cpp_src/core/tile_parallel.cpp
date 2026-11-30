@@ -90,8 +90,7 @@ std::atomic<int64_t> g_min_pixels{int64_t{1} << 16};
 std::atomic<uint64_t> g_parallel_reads{0};
 std::atomic<uint64_t> g_parallel_writes{0};
 std::atomic<int64_t> g_last_write_pending_peak{0};
-std::atomic<uint64_t> g_tiles_planned{0};
-std::atomic<uint64_t> g_tiles_stored{0};
+thread_local ProgressSlot* t_progress_slot = nullptr;
 
 size_t datatype_bytes(int datatype) {
     switch (datatype) {
@@ -773,6 +772,8 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
                         void* array, void* nulval, int* status) {
 #if CFITSIO_MAJOR == 4 && CFITSIO_MINOR == 7 && defined(TORCHFITS_CFITSIO_HAS_DISKFILE_FD)
     if (*status > 0 || fptr == nullptr || fptr->Fptr == nullptr || array == nullptr) return false;
+    // The caller's slot: tiles are stored from pool threads, which have none.
+    ProgressSlot* const slot = t_progress_slot;
     if (first < 1 || nelements < 1 || !write_datatype_supported(datatype)) return false;
     const int threads = core::available_threads();
     if (threads < 2) return false;
@@ -906,7 +907,7 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
                               std::memory_order_relaxed);
             store_tile(fptr, static_cast<long>(tile_begin + next + 1),
                        tiles[static_cast<size_t>(next)], status);
-            g_tiles_stored.fetch_add(1, std::memory_order_relaxed);
+            if (slot != nullptr) slot->done.fetch_add(1, std::memory_order_relaxed);
             if (*status > 0) failed.store(true, std::memory_order_relaxed);
             next_store.store(++next, std::memory_order_release);
         }
@@ -923,8 +924,10 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
     };
 
     // Tile 0 was stored above, serially.
-    g_tiles_planned.fetch_add(static_cast<uint64_t>(band_tiles), std::memory_order_relaxed);
-    g_tiles_stored.fetch_add(1, std::memory_order_relaxed);
+    if (slot != nullptr) {
+        slot->planned.fetch_add(static_cast<uint64_t>(band_tiles), std::memory_order_relaxed);
+        slot->done.fetch_add(1, std::memory_order_relaxed);
+    }
     const int64_t remaining = band_tiles - 1;
     const int64_t target_chunks = std::min<int64_t>(remaining, static_cast<int64_t>(threads) * 16);
     const int64_t grain = (remaining + target_chunks - 1) / target_chunks;
@@ -1090,17 +1093,99 @@ int read_image_pixels(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nel
     return fits_read_img(fptr, datatype, first, nelements, nulval, out, anynul, status);
 }
 
+namespace {
+
+int write_pixels_serial(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nelements,
+                        void* array, void* nulval, int* status) {
+    if (nulval != nullptr) {
+        return fits_write_imgnull(fptr, datatype, first, nelements, array, nulval, status);
+    }
+    return fits_write_img(fptr, datatype, first, nelements, array, status);
+}
+
+// The serial (CFITSIO) write of whole tile rows of a 1-3 D tile-compressed
+// image, for a caller with a progress slot: in about 64 bands of whole tile
+// rows along the slowest axis, adding each band's tiles to the slot once it is
+// stored. CFITSIO stores the same tiles in the same order either way, so the
+// file is byte-identical to one call. False (write in one call, unreported)
+// for any other write.
+bool write_serial_in_bands(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nelements,
+                           void* array, void* nulval, int* status, ProgressSlot* slot) {
+    if (fptr == nullptr || fptr->Fptr == nullptr || array == nullptr || first < 1 ||
+        nelements < 1) {
+        return false;
+    }
+    const size_t elem = datatype_bytes(datatype);
+    int st = 0;
+    if (elem == 0 || !fits_is_compressed_image(fptr, &st) || st != 0) return false;
+    FITSfile* F = fptr->Fptr;
+    // fits_write_compressed_img() opens with this (as try_parallel_write).
+    if (fptr->HDUposition != F->curhdu) {
+        ffmahd(fptr, fptr->HDUposition + 1, nullptr, status);
+    } else if (F->datastart == kDataUndefined) {
+        ffrdef(fptr, status);
+    }
+    if (*status > 0) return true;
+    const int ndim = F->zndim;
+    if (ndim < 1 || ndim > 3) return false;
+    int64_t total = 1;
+    int64_t ntiles = 1;
+    long tiledim[3] = {1, 1, 1};
+    for (int i = 0; i < ndim; ++i) {
+        if (F->znaxis[i] <= 0 || F->tilesize[i] <= 0) return false;
+        tiledim[i] = (F->znaxis[i] - 1) / F->tilesize[i] + 1;
+        ntiles *= tiledim[i];
+        total *= F->znaxis[i];
+    }
+    const int slow = ndim - 1;
+    const int64_t slab = total / F->znaxis[slow];  // pixels per slowest-axis index
+    const int64_t offset = first - 1;
+    if (offset + nelements > total || offset % slab != 0 || nelements % slab != 0) return false;
+    const int64_t row0 = offset / slab;
+    const int64_t row1 = (offset + nelements) / slab;
+    const int64_t tile_rows = F->tilesize[slow];
+    if (row0 % tile_rows != 0 || (row1 != F->znaxis[slow] && row1 % tile_rows != 0)) {
+        return false;
+    }
+    const int64_t tiles_per_row = ntiles / tiledim[slow];
+    const int64_t write_tile_rows = (row1 - row0 + tile_rows - 1) / tile_rows;
+    slot->planned.fetch_add(static_cast<uint64_t>(write_tile_rows * tiles_per_row),
+                            std::memory_order_relaxed);
+    const int64_t step = std::max<int64_t>(1, write_tile_rows / 64) * tile_rows;
+    for (int64_t row = row0; row < row1; row += step) {
+        const int64_t end = std::min(row1, row + step);
+        char* band = static_cast<char*>(array) +
+                     static_cast<size_t>((row - row0) * slab) * elem;
+        if (write_pixels_serial(fptr, datatype, row * slab + 1, (end - row) * slab, band, nulval,
+                                status) > 0) {
+            return true;
+        }
+        const int64_t band_tile_rows = (end - row + tile_rows - 1) / tile_rows;
+        slot->done.fetch_add(static_cast<uint64_t>(band_tile_rows * tiles_per_row),
+                             std::memory_order_relaxed);
+    }
+    return true;
+}
+
+}  // namespace
+
 int write_image_pixels(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nelements,
                        void* array, void* nulval, int* status) {
     if (*status > 0) return *status;
     if (try_parallel_write(fptr, datatype, first, nelements, array, nulval, status)) {
         return *status;
     }
-    if (nulval != nullptr) {
-        return fits_write_imgnull(fptr, datatype, first, nelements, array, nulval, status);
+    if (t_progress_slot != nullptr &&
+        write_serial_in_bands(fptr, datatype, first, nelements, array, nulval, status,
+                              t_progress_slot)) {
+        return *status;
     }
-    return fits_write_img(fptr, datatype, first, nelements, array, status);
+    return write_pixels_serial(fptr, datatype, first, nelements, array, nulval, status);
 }
+
+ProgressSlot* current_progress_slot() { return t_progress_slot; }
+
+void set_current_progress_slot(ProgressSlot* slot) { t_progress_slot = slot; }
 
 void set_tile_parallel_min_pixels(int64_t pixels) {
     g_min_pixels.store(pixels < 1 ? 1 : pixels, std::memory_order_relaxed);
@@ -1111,11 +1196,6 @@ int64_t tile_parallel_min_pixels() { return g_min_pixels.load(std::memory_order_
 uint64_t tile_parallel_reads() { return g_parallel_reads.load(std::memory_order_relaxed); }
 
 uint64_t tile_parallel_writes() { return g_parallel_writes.load(std::memory_order_relaxed); }
-std::pair<uint64_t, uint64_t> tile_write_progress() {
-    return {g_tiles_stored.load(std::memory_order_relaxed),
-            g_tiles_planned.load(std::memory_order_relaxed)};
-}
-
 int64_t tile_parallel_last_write_pending_peak() {
     return g_last_write_pending_peak.load(std::memory_order_relaxed);
 }
