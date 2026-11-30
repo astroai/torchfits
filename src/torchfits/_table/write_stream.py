@@ -22,10 +22,11 @@ integer column with nulls in the first batch gets an automatic TNULL.
 
 from __future__ import annotations
 
+import abc
 import os
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Self
 
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
@@ -123,14 +124,61 @@ def _string_width(tform: str, ascii_table: bool) -> int:
     return int(match.group(1) or 1)
 
 
-class TableWriter:
+class TableWriter(abc.ABC):
     """Incremental FITS table writer returned by :func:`torchfits.table.writer`.
 
-    Call :meth:`write` once per batch, then :meth:`close` (or use it as a
-    context manager). Nothing appears at ``path`` until :meth:`close`
-    succeeds; :meth:`abort`, an exception inside the ``with`` block, or a
-    failed :meth:`write` discard the stream and leave ``path`` untouched.
+    The public type of every ``table.writer()`` result, plain or
+    ``compress=``. Call :meth:`write` once per batch, then :meth:`close` (or
+    use it as a context manager: ``close()`` on a clean exit, ``abort()`` on
+    an exception). Nothing appears at ``path`` until :meth:`close` succeeds;
+    :meth:`abort`, an exception inside the ``with`` block, or a failed
+    :meth:`write` discard the stream and leave ``path`` untouched.
     """
+
+    @property
+    @abc.abstractmethod
+    def path(self) -> str:
+        """The destination file."""
+
+    @property
+    @abc.abstractmethod
+    def num_rows(self) -> int:
+        """Rows written so far (after :meth:`close`, the published table's)."""
+
+    @property
+    @abc.abstractmethod
+    def closed(self) -> bool:
+        """``True`` once :meth:`close` or :meth:`abort` has run."""
+
+    @property
+    @abc.abstractmethod
+    def hdu(self) -> int:
+        """Index of the table HDU in the published file."""
+
+    @abc.abstractmethod
+    def write(self, batch: Any) -> None:
+        """Append one batch; a batch that cannot be written abandons the stream."""
+
+    @abc.abstractmethod
+    def close(self) -> None:
+        """Finish the table and publish ``path`` atomically."""
+
+    @abc.abstractmethod
+    def abort(self) -> None:
+        """Discard the stream: nothing is published and ``path`` is untouched."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self.abort()
+        else:
+            self.close()
+
+
+class _StreamTableWriter(TableWriter):
+    """The plain (uncompressed) :class:`TableWriter`: one native table stream."""
 
     def __init__(
         self,
@@ -339,15 +387,6 @@ class TableWriter:
                 self._remove_scratch()
             else:
                 self._target.__exit__(_Abandoned, _Abandoned(), None)
-
-    def __enter__(self) -> "TableWriter":
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if exc_type is not None:
-            self.abort()
-        else:
-            self.close()
 
     def __del__(self) -> None:
         try:
@@ -809,7 +848,7 @@ def write_batches(
         if hasattr(batches, "read_next_batch")
         else None
     )
-    with TableWriter(
+    with _StreamTableWriter(
         path,
         schema=schema,
         header=header,

@@ -43,6 +43,7 @@ from ._table.read import (
 )
 from ._table.grouping import GroupMember, group_members
 from ._table.write import write, writer
+from ._table.write_stream import TableWriter
 from ._table_engine import TABLE_BACKENDS
 
 if TYPE_CHECKING:
@@ -97,6 +98,7 @@ def clear_cache() -> None:
 
 __all__ = [
     "TABLE_BACKENDS",
+    "TableWriter",
     "append_rows",
     "clear_cache",
     "FITSPolarsFrame",

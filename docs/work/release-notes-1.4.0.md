@@ -447,7 +447,8 @@ lists every FITS structure and convention with the tests that cover it.
 - **Typed for users.** Code calling the public API passes `mypy --strict`:
   `read_header()` returns `Header`, `read_tensor()` / `read_subset()` a
   `torch.Tensor`, `read_batch()` a list of them, the reusable readers their
-  classes, and an `HDUList` is iterable for type checkers.
+  classes, `table.writer()` a `torchfits.table.TableWriter` (plain or
+  `compress=`), and an `HDUList` is iterable for type checkers.
 - **Notebook reprs.** A header prints as FITS cards (the `torchfits header`
   layout; `repr` stops after 40 cards, `print(header)` shows all), a
   `TableHDURef` always shows its column count, and a tile-compressed image

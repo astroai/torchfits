@@ -611,9 +611,10 @@ torchfits.table.writer(path, *, schema=None, header=None, overwrite=False,
                        compress=False, tile_rows=None)
 ```
 
-**Returns:** a `TableWriter` with `write(batch)`, `close()`, `abort()`,
-`num_rows`, `hdu` (the table's HDU index in the published file) and
-`closed`; it is a context manager (`close()` on a clean exit,
+**Returns:** a `torchfits.table.TableWriter` (the same type with or without
+`compress=`, so it can annotate your own code) with `write(batch)`,
+`close()`, `abort()`, `path`, `num_rows`, `hdu` (the table's HDU index in
+the published file) and `closed`; it is a context manager (`close()` on a clean exit,
 `abort()` on an exception). A batch is anything `table.write()` accepts as a
 single table: a `pyarrow.RecordBatch` or `Table`, a column dict, or a
 pandas/polars/astropy table.

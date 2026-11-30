@@ -12,6 +12,7 @@ from .._errors import HDUNotFoundError
 from .._io_engine._hdu_lookup import call_with_lookup
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
 from .._progress import Progress
+from .write_stream import TableWriter
 
 # Internal write/mutation helpers re-exported on torchfits.io (not a public API).
 # Crossing _table → io → _io_engine is intentional package-internal wiring.
@@ -312,10 +313,10 @@ def writer(
     append: bool = False,
     compress: Any = False,
     tile_rows: int | None = None,
-) -> Any:
+) -> TableWriter:
     """Open an incremental FITS table writer (the write-side ``reader()``).
 
-    Returns a :class:`~torchfits._table.write_stream.TableWriter`; call its
+    Returns a :class:`torchfits.table.TableWriter`; call its
     ``write(batch)`` per batch and ``close()``, or use it as a context
     manager. The table is built in a temp file next to ``path`` and published
     atomically on a clean close; an exception or ``abort()`` leaves ``path``
@@ -331,7 +332,7 @@ def writer(
     ``compress=`` / ``tile_rows=`` tile-compress the table on close, as in
     :func:`write`.
     """
-    from .write_stream import TableWriter
+    from .write_stream import _StreamTableWriter
 
     if compress is not None and compress is not False:
         _check_table_compression(compress, tile_rows, table_type)
@@ -355,7 +356,7 @@ def writer(
         )
     if tile_rows is not None:
         raise ValueError("tile_rows= applies only with compress=")
-    return TableWriter(
+    return _StreamTableWriter(
         path,
         schema=schema,
         header=header,
@@ -439,7 +440,7 @@ def _write_compressed(
             pass
 
 
-class _CompressingTableWriter:
+class _CompressingTableWriter(TableWriter):
     """A :class:`TableWriter` whose table is tile-compressed on ``close()``."""
 
     def __init__(
@@ -451,7 +452,7 @@ class _CompressingTableWriter:
         tile_rows: Any,
         **kwargs: Any,
     ) -> None:
-        from .write_stream import TableWriter
+        from .write_stream import _StreamTableWriter
 
         path = os.fspath(path)
         if not overwrite and os.path.exists(path):
@@ -463,7 +464,7 @@ class _CompressingTableWriter:
         self._compress = compress
         self._tile_rows = tile_rows
         self._plain = _plain_temp_path(path)
-        self._inner = TableWriter(self._plain, overwrite=True, **kwargs)
+        self._inner = _StreamTableWriter(self._plain, overwrite=True, **kwargs)
 
     @property
     def path(self) -> str:
@@ -513,15 +514,6 @@ class _CompressingTableWriter:
             os.unlink(self._plain)
         except OSError:
             pass
-
-    def __enter__(self) -> "_CompressingTableWriter":
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if exc_type is not None:
-            self.abort()
-        else:
-            self.close()
 
 
 def _header_cards_to_mapping(header_cards: Any) -> dict[str, Any]:

@@ -500,7 +500,7 @@ def _convert_table_to_fits_streamed(
         _rewrite_table_header,
         _table_column_spans,
     )
-    from torchfits._table.write_stream import TableWriter
+    from torchfits._table.write_stream import _StreamTableWriter
     from torchfits._where import parse_where_expression, where_columns_from_ast
 
     path, hdu, header_map = sources[0]
@@ -510,7 +510,7 @@ def _convert_table_to_fits_streamed(
     ast = parse_where_expression(where) if where else None
     refs = sorted(set(where_columns_from_ast(ast))) if ast is not None else []
 
-    with TableWriter(
+    with _StreamTableWriter(
         output,
         schema=schema,
         overwrite=True,

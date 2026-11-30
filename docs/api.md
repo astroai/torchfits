@@ -144,7 +144,7 @@ and [Transforms](api-transforms.md). Runnable scripts are indexed in
 |---|---|
 | `torchfits` (root) | I/O functions and HDU classes |
 | `torchfits.hdu` | HDU/header types (`Header`, `Card`, `HDUList`, …) |
-| `torchfits.table` | FITS table / dataframe I/O, mutation, interop |
+| `torchfits.table` | FITS table / dataframe I/O, mutation, interop; the `TableWriter` type `table.writer()` returns |
 | `torchfits.image` | Out-of-core image writes (`writer`, `ImageWriter`) |
 | `torchfits.data` | Dataset classes and loader factory |
 | `torchfits.transforms` | Transform classes |
@@ -261,7 +261,7 @@ against the live annotations, so it cannot drift.
 | `table.scan_torch()` | `Iterator[dict[str, Any]]`: one `dict[str, Tensor]` per batch |
 | `table.scan_polars()` | `Iterator[Any]`: `polars.DataFrame` batches |
 | `table.reader()` | `Any`: a `pyarrow.RecordBatchReader` |
-| `table.writer()` | `Any`: a `TableWriter` (context manager with `write()`, `close()`, `abort()`) |
+| `table.writer()` | `TableWriter` (context manager with `write()`, `close()`, `abort()`) |
 | `table.schema()` | `Any`: a `pyarrow.Schema` |
 | `table.group_members()` | `list[GroupMember]` |
 | `table.dataset()` | `Any`: a `pyarrow.dataset.Dataset` |
