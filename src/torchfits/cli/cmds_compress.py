@@ -392,49 +392,66 @@ def _compress_to(
             for index in range(len(hdul))
             if "CHECKSUM" in hdul[index].header or "DATASUM" in hdul[index].header
         }
+        # Tables are copied from the input, never read: only the other HDUs
+        # go through the write (see _interleave_tables).
+        tables = _table_hdus(hdul)
         torchfits.io.write(
-            output_path, hdul, overwrite=True, compress=algorithm, **options
+            output_path,
+            torchfits.HDUList([hdul[i] for i in range(len(hdul)) if i not in tables]),
+            overwrite=True,
+            compress=algorithm,
+            **options,
         )
     moved = _mark_moved_primary(output_path) if primary_image else False
-    _keep_input_tables(input_path, output_path, shift=int(moved))
+    _interleave_tables(input_path, output_path, tables, head=(1, 1 + int(moved)))
     _restamp_checksums(output_path, sums, shift=int(moved))
     return moved
 
 
-def _keep_input_tables(input_path: str, output_path: str, *, shift: int) -> None:
-    """Put the input's table HDUs back into *output_path* byte for byte.
+def _table_hdus(hdul: Any) -> set[int]:
+    """Indices of the table HDUs of *hdul* (not tile-compressed images; a
+    tile-compressed table is one, as torchfits.open shows it)."""
+    return {
+        index
+        for index in range(1, len(hdul))
+        if str(hdul[index].header.get("XTENSION", "")).strip().upper()
+        in ("BINTABLE", "TABLE")
+        and not is_compressed_image_header(hdul[index].header)
+    }
 
-    The write above re-encodes every HDU from what it reads, which is lossy
-    for tables (a string column came back as bytes, a bit column as logical,
-    a scaled integer with TNULL as float). Images are what compress changes;
-    tables are copied, as fpack copies them (a tile-compressed one included).
+
+def _interleave_tables(
+    input_path: str, output_path: str, tables: set[int], *, head: tuple[int, int]
+) -> None:
+    """Put the input's table HDUs *tables* into *output_path* byte for byte,
+    at their places among the HDUs the write produced.
+
+    The write re-encodes what it reads, which is lossy for tables (a string
+    column came back as bytes, a bit column as logical, a scaled integer
+    with TNULL as float), so it only gets the other HDUs; tables are copied,
+    as fpack / funpack copy them (a tile-compressed one stays compressed).
+    *head* is ``(input HDUs, written HDUs)`` before the first table can sit:
+    ``(1, 2)`` when compress moved a primary image behind an empty primary,
+    ``(2, 1)`` when decompress put it back.
     """
-    from torchfits._io_engine._hdu_splice import (
-        _copy_range,
-        _header_cards,
-        open_fits_bytes,
-        scan_hdus,
-    )
-
-    def is_table(raw: bytes) -> bool:
-        cards = _header_cards(raw)
-        first = cards[0] if cards else ""
-        if not first.startswith("XTENSION"):
-            return False
-        kind = first[10:].split("/")[0].strip().strip("'").strip().upper()
-        return kind in ("BINTABLE", "TABLE") and not is_compressed_image_header(
-            {c[:8].strip(): c[10:].split("/")[0].strip() for c in cards}
-        )
-
-    source = scan_hdus(input_path)
-    tables = {i for i, span in enumerate(source) if i > 0 and is_table(span[3])}
     if not tables:
         return
+    from torchfits._io_engine._hdu_splice import _copy_range, open_fits_bytes, scan_hdus
+
+    source = scan_hdus(input_path)
     written = scan_hdus(output_path)
-    if len(written) != len(source) + shift:
+    plan: list[tuple[str, int]] = [("out", j) for j in range(head[1])]
+    nxt = head[1]
+    for index in range(head[0], len(source)):
+        if index in tables:
+            plan.append(("in", index))
+        else:
+            plan.append(("out", nxt))
+            nxt += 1
+    if nxt != len(written):
         raise IoError(
-            f"{input_path}: compressed output has {len(written)} HDUs for "
-            f"{len(source)} input HDUs; tables not copied"
+            f"{input_path}: the output has {len(written)} HDUs where "
+            f"{nxt} were expected; tables not copied"
         )
     spliced = output_path + ".tables"
     try:
@@ -443,12 +460,9 @@ def _keep_input_tables(input_path: str, output_path: str, *, shift: int) -> None
             open_fits_bytes(input_path) as fin,
             open(output_path, "rb") as fout,
         ):
-            for j, (start, _data, end, _raw) in enumerate(written):
-                if j - shift in tables:
-                    span = source[j - shift]
-                    _copy_range(fin, out, span[0], span[2])
-                else:
-                    _copy_range(fout, out, start, end)
+            for kind, index in plan:
+                start, _data, end, _raw = (source if kind == "in" else written)[index]
+                _copy_range(fin if kind == "in" else fout, out, start, end)
         os.replace(spliced, output_path)
     finally:
         if os.path.exists(spliced):
@@ -577,6 +591,7 @@ def _decompress_to(input_path: str, output_path: str) -> None:
             and not _naxis_has_data(hdus[0].header)
             and _header_truthy(hdus[1].header.get("ZSIMPLE"))
         )
+        tables = _table_hdus(hdul)
         if restore_primary:
             hdus = hdus[1:]
             compressed = compressed[1:]
@@ -592,11 +607,19 @@ def _decompress_to(input_path: str, output_path: str) -> None:
             )
             for hdu, comp in zip(hdus, compressed)
         ]
+        # Tables are copied from the input, never read (see _interleave_tables).
+        offset = 1 if restore_primary else 0
         torchfits.io.write(
-            output_path, torchfits.HDUList(hdus), overwrite=True, compress=False
+            output_path,
+            torchfits.HDUList(
+                [hdu for i, hdu in enumerate(hdus) if i + offset not in tables]
+            ),
+            overwrite=True,
+            compress=False,
         )
-    # Tables are copied, not re-encoded (the write is lossy for them).
-    _keep_input_tables(input_path, output_path, shift=-1 if restore_primary else 0)
+    _interleave_tables(
+        input_path, output_path, tables, head=(2, 1) if restore_primary else (1, 1)
+    )
     for index, was_compressed in enumerate(compressed):
         if not was_compressed:
             if stamp[index]:

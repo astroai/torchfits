@@ -80,6 +80,21 @@ def files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
         },
         overwrite=True,
     )
+    # An image with binary tables (one with a string column) around it.
+    paths["mixed"] = str(root / "mixed.fits")
+    table = {"ID": np.arange(50, dtype=np.int32), "NAME": np.array(["ab"] * 50)}
+    torchfits.write(
+        paths["mixed"],
+        torchfits.HDUList(
+            [
+                torchfits.TensorHDU(rng.integers(0, 1000, (32, 40)).astype(np.int16)),
+                torchfits.TableHDU(table, header=torchfits.Header({"EXTNAME": "A"})),
+                torchfits.TensorHDU(rng.standard_normal((20, 30)).astype(np.float32)),
+                torchfits.TableHDU(table, header=torchfits.Header({"EXTNAME": "B"})),
+            ]
+        ),
+        overwrite=True,
+    )
     out = root / "out"
     out.mkdir()
     paths["out"] = str(out)
@@ -91,6 +106,8 @@ def files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
         compress="RICE_1",
     )
     cli_main(["compress", "--table-only", paths["cat"], str(out / "cat.fits.fz")])
+    cli_main(["compress", paths["mixed"], str(out / "mixed.fits.fz")])
+    cli_main(["compress", "--table", paths["mixed"], str(out / "mixedz.fits.fz")])
     return paths
 
 
@@ -123,6 +140,10 @@ _CASES = {
     ],
     "compress-split": ["compress", "{mef}", "--split", "hdu", "--out-dir", "{out}/s"],
     "compress-table-only": ["compress", "--table-only", "{cat}", "{out}/ct.fits.fz"],
+    "compress-with-tables": ["compress", "{mixed}", "{out}/cmx.fits.fz"],
+    "compress-tables-too": ["compress", "--table", "{mixed}", "{out}/cmz.fits.fz"],
+    "decompress-with-tables": ["decompress", "{out}/mixed.fits.fz", "{out}/dmx.fits"],
+    "decompress-tables-too": ["decompress", "{out}/mixedz.fits.fz", "{out}/dmz.fits"],
     "decompress-image": ["decompress", "{out}/i16.fits.fz", "{out}/d.fits"],
     "decompress-table": ["decompress", "{out}/cat.fits.fz", "{out}/dt.fits"],
     "copy": ["copy", "{mef}", "{out}/cp.fits", "-e", "1"],
