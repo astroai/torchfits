@@ -684,6 +684,7 @@ def fill_table_cell_nulls(
     new_schema = schema
     for i, field in enumerate(data.schema):
         column = data.column(i)
+        reject_boolean_nulls(pa, field.name, column)
         if not pa.types.is_fixed_size_list(field.type) or not _has_nulls(pa, column):
             continue
         meta = (schema or {}).get(field.name) or {}
@@ -699,6 +700,19 @@ def fill_table_cell_nulls(
             new_schema = {k: dict(v) for k, v in (new_schema or {}).items()}
             new_schema.setdefault(field.name, {})["tnull"] = sentinel
     return data, new_schema
+
+
+def reject_boolean_nulls(pa: Any, name: str, column: Any) -> None:
+    """Refuse nulls in a boolean column, scalar or vector / N-D: FITS logical
+    columns are written without nulls (``ValueError`` naming the column)."""
+    inner = column.type
+    while pa.types.is_fixed_size_list(inner):
+        inner = inner.value_type
+    if pa.types.is_boolean(inner) and _has_nulls(pa, column):
+        raise ValueError(
+            f"column {name!r} has null values; FITS logical columns are written "
+            "without nulls (fill them, or write the column as an integer type)"
+        )
 
 
 def _has_nulls(pa: Any, column: Any) -> bool:

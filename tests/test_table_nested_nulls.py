@@ -136,3 +136,28 @@ def test_streaming_writer_vector_int_nulls_need_a_tnull_after_the_first_batch(
             w.write(
                 pa.table({"i": pa.array([[-32768, 0]], type=pa.list_(pa.int16(), 2))})
             )
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        pa.array([True, None, False]),
+        pa.array([[True, False], None, [True, True]], type=pa.list_(pa.bool_(), 2)),
+        pa.array(
+            [[True, None], [False, True], [True, True]], type=pa.list_(pa.bool_(), 2)
+        ),
+    ],
+    ids=["scalar", "null-cell", "null-element"],
+)
+def test_boolean_nulls_are_refused_naming_the_column(tmp_path, column):
+    """FITS logical columns are written without nulls: both writers refuse
+    them with a ValueError that names the column, and write nothing."""
+    table = pa.table({"FLAG": column})
+    for write in (
+        lambda p: T.write(p, table),
+        lambda p: T.write(p, iter(table.to_batches(max_chunksize=1))),
+    ):
+        path = str(tmp_path / "flags.fits")
+        with pytest.raises(ValueError, match="'FLAG' has null values"):
+            write(path)
+        assert not (tmp_path / "flags.fits").exists()

@@ -570,17 +570,16 @@ class _StreamTableWriter(TableWriter):
             typ = col.type
             if pa.types.is_integer(typ) or pa.types.is_fixed_size_list(typ):
                 self._check_auto_tnull(name, col)
+            if pa.types.is_fixed_size_list(typ) or pa.types.is_boolean(typ):
+                from ._cell_shape import reject_boolean_nulls
+
+                reject_boolean_nulls(pa, name, col)
             if pa.types.is_fixed_size_list(typ):
                 col = self._fill_vector_nulls(name, col)
             if col.null_count:
                 if pa.types.is_integer(typ):
                     tnull = self._null_sentinel(name, col)
                     col = pc.fill_null(col, pa.scalar(int(tnull), type=typ))
-                elif pa.types.is_boolean(typ):
-                    raise ValueError(
-                        f"column {name!r} has null values; FITS logical columns "
-                        "are written without nulls"
-                    )
             if len(col) == 0 and (
                 pa.types.is_string(typ)
                 or pa.types.is_large_string(typ)
