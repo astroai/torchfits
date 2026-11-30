@@ -256,13 +256,13 @@ def stage(
             assert path is not None
             try:
                 fresh = store.fresh_sidecar(path) if fetched else None
+                meta = fresh if fresh is not None else store.read_sidecar(path)
                 if pin:
-                    if not (fresh or store.read_sidecar(path)).get("pinned"):
+                    if not meta.get("pinned"):
                         store.set_pinned(path, True)
-                        fresh = None  # the sidecar just changed
+                        meta = store.read_sidecar(path)  # the sidecar just changed
                 elif not fetched:
                     store.touch(path)  # a fresh entry's sidecar is already new
-                meta = fresh if fresh is not None else store.read_sidecar(path)
                 size = meta.get("size")
                 record = {
                     "source": shown,
@@ -383,14 +383,15 @@ def stage(
     # contending for the interpreter and the directory. Two-tier caches,
     # refreshes and offline runs take the regular path.
     fast_root = root if root is not None else target_root
-    # Many small filesystem files: one batch manifest instead of a lock file
-    # and a sidecar per entry (see _cache_store.ensure_batch).
-    if (
-        len(local_items) > 1
-        and not refresh
+    fast = (
+        not refresh
         and not store.offline()
         and (root is not None or len(store.tiers()) == 1)
-    ):
+    )
+    # Many small filesystem files: one batch manifest instead of a lock file
+    # and a sidecar per entry (see _cache_store.ensure_batch). With remote
+    # sources too, the regular path overlaps the local copies with them.
+    if fast and len(local_items) > 1 and not remote_items:
         opened: list[tuple[str, Any]] = []
         try:
             for item in local_items:
@@ -403,22 +404,17 @@ def stage(
             store.ensure_batch(
                 [source for _item, source in opened],
                 Path(fast_root),
-                pin=pin,
-                progress=add_bytes,
-                done=lambda i, path, fetched, error: finish(
+                lambda i, path, fetched, error: finish(
                     opened[i][0], path, fetched, error
                 ),
+                pin=pin,
+                progress=add_bytes,
             )
         finally:
             for _item, source in opened:
                 source.release()
         local_items = []
-    batch = (
-        pool_size > 1
-        and not refresh
-        and not store.offline()
-        and (root is not None or len(store.tiers()) == 1)
-    )
+    batch = fast and pool_size > 1
     if pool_size <= 1:
         for item in remote_items + local_items:
             one(item)

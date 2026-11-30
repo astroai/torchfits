@@ -934,31 +934,33 @@ _batch_lock = threading.Lock()
 def _batch_index(directory: str) -> dict[str, dict[str, Any]]:
     """``{entry name: metadata}`` of *directory*'s batch manifests
     (memoized by the manifest list's stamp; later manifests win)."""
-    try:
-        st = os.stat(os.path.join(directory, BATCH_LIST))
-    except OSError:
+    stamp = _list_stamp(os.path.join(directory, BATCH_LIST))
+    if stamp is None:
         return {}
-    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
     hit = _batch_memo.get(directory)
     if hit is not None and hit[0] == stamp:
         return hit[1]
     index: dict[str, dict[str, Any]] = {}
     for name in _read_json_list(os.path.join(directory, BATCH_LIST)):
-        if not (isinstance(name, str) and name.startswith(BATCH_PREFIX)):
-            continue
-        try:
-            with open(os.path.join(directory, name), "rb") as handle:
-                doc = json.loads(handle.read())
-        except (OSError, ValueError):
-            continue
-        entries = doc.get("entries") if isinstance(doc, dict) else None
-        if isinstance(entries, dict):
+        if isinstance(name, str) and name.startswith(BATCH_PREFIX):
+            entries = _manifest_entries(os.path.join(directory, name))
             index.update((k, v) for k, v in entries.items() if isinstance(v, dict))
     with _batch_lock:
         if len(_batch_memo) > 256:
             _batch_memo.clear()
         _batch_memo[directory] = (stamp, index)
     return index
+
+
+def _manifest_entries(path: str | Path) -> dict[str, Any]:
+    """The ``entries`` of the batch manifest at *path* (``{}`` if unreadable)."""
+    try:
+        with open(path, "rb") as handle:
+            doc = json.loads(handle.read())
+    except (OSError, ValueError):
+        return {}
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    return entries if isinstance(entries, dict) else {}
 
 
 def _read_json_list(path: str) -> list[Any]:
@@ -971,6 +973,7 @@ def _read_json_list(path: str) -> list[Any]:
 
 
 def _write_json_atomic(path: str, data: Any) -> None:
+    """Write *data* as JSON to *path* by a temporary file and a rename."""
     tmp = f"{path}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _base.O_NOFOLLOW | _base.O_CLOEXEC
     fd = _posix.open(tmp, flags, 0o644)
@@ -983,6 +986,14 @@ def _write_json_atomic(path: str, data: Any) -> None:
     except OSError:
         _unlink(tmp)
         raise
+
+
+def _list_stamp(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def write_batch_manifest(directory: Path, entries: dict[str, dict[str, Any]]) -> None:
@@ -1001,67 +1012,48 @@ def write_batch_manifest(directory: Path, entries: dict[str, dict[str, Any]]) ->
             str(directory / name),
             {"format": "torchfits-cache-batch", "version": 1, "entries": entries},
         )
-        listing = str(directory / BATCH_LIST)
-        fd = _try_dir_lock(directory)
-        if fd is None:
-            raise OSError("no directory lock")
+        listing = directory / BATCH_LIST
+        # The list's own entry lock (waits at most TORCHFITS_LOCK_TIMEOUT);
+        # without flock, two stagers could each drop the other's manifest.
+        held = acquire_entry_lock(
+            directory / BATCH_LIST.lstrip(".")
+        )  # .batches.json.lock
         try:
-            names = [n for n in _read_json_list(listing) if isinstance(n, str)]
-            # Drop manifests whose entries are all gone (pruned or evicted).
-            names = [n for n in names if _batch_alive(directory, n)]
-            _write_json_atomic(listing, [*names, name])
+            if held._fd is None:
+                raise OSError("no directory lock")
+            before = _list_stamp(str(listing))
+            names = [n for n in _read_json_list(str(listing)) if isinstance(n, str)]
+            # Drop manifests `cache clean` removed (all their entries gone):
+            # a stat each, where re-reading every manifest on every write
+            # grew with the square of their number.
+            names = [n for n in names if (directory / n).is_file()]
+            _write_json_atomic(str(listing), [*names, name])
+            after = _list_stamp(str(listing))
         finally:
-            _release(fd)
+            held.release()
     except OSError as exc:
         _log.debug("batch manifest in %s failed (%s); writing sidecars", directory, exc)
         _unlink(str(directory / name))
         for entry_name, meta in entries.items():
             write_sidecar(directory / entry_name, meta)
         return
+    key = str(directory)
     with _batch_lock:
-        _batch_memo.pop(str(directory), None)
+        hit = _batch_memo.get(key)
+        if hit is not None and hit[0] == before and after is not None:
+            # The memo held the list this write extended: extend it too,
+            # instead of re-reading every manifest on the next lookup.
+            hit[1].update(entries)
+            _batch_memo[key] = (after, hit[1])
+        else:
+            _batch_memo.pop(key, None)
 
 
 def batch_is_live(directory: Path, name: str) -> bool:
     """*name* (a batch manifest) still describes an entry that exists."""
-    try:
-        with open(directory / name, "rb") as handle:
-            doc = json.loads(handle.read())
-    except (OSError, ValueError):
-        return False
-    entries = doc.get("entries") if isinstance(doc, dict) else None
-    return isinstance(entries, dict) and any(
-        (directory / entry).is_file() for entry in entries
+    return any(
+        (directory / entry).is_file() for entry in _manifest_entries(directory / name)
     )
-
-
-def _batch_alive(directory: Path, name: str) -> bool:
-    """:func:`batch_is_live`, removing the manifest when it is not."""
-    if batch_is_live(directory, name):
-        return True
-    _unlink(str(directory / name))
-    return False
-
-
-def _try_dir_lock(directory: Path) -> int | None:
-    """A blocking ``flock`` on *directory*'s batch list lock, or ``None``."""
-    if _fcntl is None or str(directory) in _lockless_dirs:
-        return None
-    path = str(directory / f"{BATCH_LIST}.lock")
-    try:
-        fd = _posix.open(path, _LOCK_FLAGS, 0o644)
-    except OSError:
-        return None
-    try:
-        # Waits at most TORCHFITS_LOCK_TIMEOUT, like every entry lock.
-        locked = _base.flock_exclusive(_fcntl, fd, path)
-    except BaseException:
-        os.close(fd)
-        raise
-    if not locked:  # no flock on this filesystem
-        os.close(fd)
-        return None
-    return fd
 
 
 # The sidecar this thread last wrote for a fetched entry (fresh_sidecar).
@@ -1075,12 +1067,8 @@ def fresh_sidecar(entry: Path) -> dict[str, Any] | None:
     _fresh.entry = None
     if last is not None and last[0] == str(entry):
         return dict(last[1])
-    batch = getattr(_fresh, "batch", None)
-    if batch:
-        meta = batch.pop(str(entry), None)
-        if meta is not None:
-            return dict(meta)
-    return None
+    meta = _batch_pending.get(str(entry))  # promoted by ensure_batch
+    return dict(meta) if meta is not None else None
 
 
 def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> None:
@@ -1110,18 +1098,11 @@ def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> 
             finally:
                 os.close(fd)
             return
-    tmp = f"{target}.{secrets.token_hex(8)}.tmp"
     try:
-        fd = _posix.open(tmp, flags, 0o644)
-        try:
-            os.write(fd, body)
-        finally:
-            os.close(fd)
-        os.replace(tmp, target)
+        _write_json_atomic(target, data)
     except OSError as exc:
         # The sidecar is bookkeeping: an entry without one is still valid.
         _log.debug("could not write cache sidecar for %s: %s", entry, exc)
-        _unlink(tmp)
 
 
 _TOUCH_INTERVAL = 60.0
@@ -1164,6 +1145,8 @@ def list_entries(tier: Tier) -> list[EntryInfo]:
         scan = list(os.scandir(tier.root))
     except OSError:
         return out
+    names = {item.name for item in scan}
+    batched: dict[str, dict[str, Any]] | None = None
     for item in scan:
         if not is_entry_name(item.name):
             continue
@@ -1174,11 +1157,18 @@ def list_entries(tier: Tier) -> list[EntryInfo]:
         except OSError:
             continue
         entry = Path(item.path)
-        meta = read_sidecar(entry)
-        try:
-            last_used = sidecar_path(entry).stat().st_mtime
-        except OSError:
-            last_used = st.st_mtime
+        last_used = st.st_mtime
+        if f".{item.name}.json" in names:
+            meta = read_sidecar(entry)
+            try:
+                last_used = sidecar_path(entry).stat().st_mtime
+            except OSError:
+                pass
+        else:  # batched (or no metadata): the directory's index, read once
+            if batched is None:
+                batched = _batch_index(str(tier.root))
+            pending = _batch_pending.get(str(entry))
+            meta = dict(pending if pending is not None else batched.get(item.name, {}))
         out.append(
             EntryInfo(
                 path=entry,
@@ -1413,19 +1403,10 @@ def fetch_once(
         os.replace(tmp, dest)
         if result.resume_state:
             _unlink(str(tmp) + ".meta")
-        meta = {
-            "uri": redact_uri(source.cache_key),
-            "version": result.version.to_json() if result.version else None,
-            "size": size,
-            "fetched": time.time(),
-            "pinned": False,
-            "datasum": datasum,
-        }
+        meta = _entry_meta(source, result, size, datasum, pinned=False)
         write_sidecar(dest, meta, fresh=True)
         _fresh.entry = (str(dest), meta)
-        st = os.stat(dest)
-        with _verified_lock:
-            _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
+        _mark_verified(dest)
         return dest
     finally:
         if lockless:
@@ -1433,6 +1414,40 @@ def fetch_once(
             # resumed: never leave them behind on failure (on success they
             # were already promoted/removed, so this is a no-op).
             _cleanup_partial(tmp)
+
+
+def _entry_meta(
+    source: Source, result: FetchResult, size: int, datasum: Any, *, pinned: bool
+) -> dict[str, Any]:
+    """The metadata (sidecar or batch manifest) of a just-fetched entry."""
+    return {
+        "uri": redact_uri(source.cache_key),
+        "version": result.version.to_json() if result.version else None,
+        "size": size,
+        "fetched": time.time(),
+        "pinned": bool(pinned),
+        "datasum": datasum,
+    }
+
+
+def _mark_verified(entry: Path) -> None:
+    """*entry* was just validated: skip its completeness walk until it changes."""
+    st = os.stat(entry)
+    with _verified_lock:
+        _verified[str(entry)] = (st.st_size, st.st_mtime_ns)
+
+
+def _record_fetch(
+    source: Source, nbytes: int, seconds: float, ttfb: float | None = None
+) -> None:
+    """Count one completed transfer in the cache stats and the transfer log."""
+    with _stats_lock:
+        _stats["remote_fetches"] += 1
+        _stats["remote_fetch_seconds"] += seconds
+        _stats["remote_bytes_fetched"] += nbytes
+        if ttfb is not None:
+            _stats["remote_ttfb_seconds"] += ttfb
+    record_transfer(source.cache_key, source.display, nbytes, seconds, ttfb=ttfb)
 
 
 def _write_file(path: Path, data: bytes) -> None:
@@ -1644,15 +1659,7 @@ def _fetch_attempts(
                 nbytes = result.stat().st_size
             except OSError:
                 nbytes = 0
-            with _stats_lock:
-                _stats["remote_fetches"] += 1
-                _stats["remote_fetch_seconds"] += seconds
-                _stats["remote_bytes_fetched"] += nbytes
-                if ttfb is not None:
-                    _stats["remote_ttfb_seconds"] += ttfb
-            record_transfer(
-                source.cache_key, source.display, nbytes, seconds, ttfb=ttfb
-            )
+            _record_fetch(source, nbytes, seconds, ttfb)
             enforce_budget(result)
             return result
         except Exception as exc:
@@ -1853,11 +1860,11 @@ BatchDone = Callable[[int, Path | None, bool, BaseException | None], None]
 def ensure_batch(
     sources: list[Source],
     root: Path,
+    done: BatchDone,
     *,
     pin: bool = False,
     progress: Progress | None = None,
-    done: BatchDone | None = None,
-) -> list[tuple[Path | None, bool, BaseException | None]]:
+) -> None:
     """:func:`ensure` for many small filesystem files staged together.
 
     The per-entry protocol costs a lock file, a flock and a sidecar per
@@ -1866,21 +1873,19 @@ def ensure_batch(
     into place (so a concurrent fetcher of the same entry can never share or
     corrupt a partial: at worst both copy it), and the metadata of the
     promoted entries goes into batch manifests, written every
-    :data:`BATCH_FLUSH_BYTES` and at the end. A full disk hands that source
-    to the locked per-entry protocol (evict, retry, :class:`CacheFullError`).
+    :data:`BATCH_FLUSH_BYTES` and at the end (until then this process
+    serves it from memory). A full disk hands that source to the locked
+    per-entry protocol (evict, retry, :class:`CacheFullError`).
 
     ``done(index, path, fetched, error)`` is called as each source finishes,
     in order; it may raise to stop the batch (what was promoted keeps its
-    metadata). Returns ``(path, fetched, error)`` per source finished.
+    metadata). Fetched entries are recorded with *pin*; pinning a hit is the
+    caller's.
     """
     root.mkdir(parents=True, exist_ok=True)
-    out: list[tuple[Path | None, bool, BaseException | None]] = []
     pending: dict[str, dict[str, Any]] = {}
     pending_bytes = 0
-    tier: Tier | None = None
-    # fresh_sidecar() hands each fetched entry's metadata back to the caller.
-    fresh: dict[str, dict[str, Any]] = {}
-    _fresh.batch = fresh
+    last: Path | None = None
 
     def flush() -> None:
         nonlocal pending_bytes
@@ -1892,15 +1897,12 @@ def ensure_batch(
             pending.clear()
             pending_bytes = 0
         # After the manifest: eviction must see this batch's pinned flags.
-        if tier is not None and tier.max_bytes is not None:
-            if tier_usage(tier) > tier.max_bytes:
-                evict(tier, target_bytes=tier.max_bytes)
+        if last is not None:
+            enforce_budget(last)
 
     try:
         for index, source in enumerate(sources):
             dest = entry_path(source.cache_key, root)
-            if tier is None:
-                tier = tier_of(dest)
             path: Path | None = None
             fetched = False
             error: BaseException | None = None
@@ -1908,20 +1910,17 @@ def ensure_batch(
                 path, fetched, meta = _batch_one(source, dest, pin, progress)
                 if meta is not None:
                     pending[dest.name] = meta
-                    fresh[str(dest)] = meta
                     _batch_pending[str(dest)] = meta
                     pending_bytes += meta["size"]
+                    last = dest
             except Exception as exc:  # collected; the caller raises later
                 error = exc
-            out.append((path, fetched, error))
+            done(index, path, fetched, error)
             if pending_bytes >= BATCH_FLUSH_BYTES:
                 flush()
-            if done is not None:
-                done(index, path, fetched, error)
     finally:
         # Even when interrupted: entries already promoted keep their metadata.
         flush()
-    return out
 
 
 def _batch_one(
@@ -1929,52 +1928,33 @@ def _batch_one(
 ) -> tuple[Path, bool, dict[str, Any] | None]:
     """One source of :func:`ensure_batch`: ``(path, fetched, metadata to
     record)``; the metadata is ``None`` for a hit or a locked fetch."""
-    if dest.is_file() and entry_is_complete_for(source, dest):
+    replacing = dest.is_file()
+    if replacing and entry_is_complete_for(source, dest):
         count("remote_hits")
-        if pin and not read_sidecar(dest).get("pinned"):
-            set_pinned(dest, True)
         return dest, False, None
     count("remote_misses")
     started = time.perf_counter()
     tmp = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}.partial")
     try:
-        try:
-            result = source.download(tmp, progress=progress)
-            size, datasum = _validate_payload(source, tmp, result)
-        except Exception as exc:
-            if not is_disk_full(exc):
-                raise
-            _cleanup_partial(tmp)
-            with entry_lock(dest):
-                fetch_with_retries(source, dest, progress=progress)
-            return dest, True, None
+        result = source.download(tmp, progress=progress)
+        size, datasum = _validate_payload(source, tmp, result)
         os.replace(tmp, dest)
-    finally:
+        if result.resume_state:
+            _unlink(str(tmp) + ".meta")
+    except BaseException as exc:
         _cleanup_partial(tmp)
-    # A sidecar left by an earlier per-entry fetch or pin would outrank the
-    # manifest and describe the bytes just replaced.
-    sidecar_path(dest).unlink(missing_ok=True)
-    seconds = time.perf_counter() - started
-    st = os.stat(dest)
-    with _verified_lock:
-        _verified[str(dest)] = (st.st_size, st.st_mtime_ns)
-    with _stats_lock:
-        _stats["remote_fetches"] += 1
-        _stats["remote_fetch_seconds"] += seconds
-        _stats["remote_bytes_fetched"] += size
-    record_transfer(source.cache_key, source.display, size, seconds)
-    return (
-        dest,
-        True,
-        {
-            "uri": redact_uri(source.cache_key),
-            "version": result.version.to_json() if result.version else None,
-            "size": size,
-            "fetched": time.time(),
-            "pinned": bool(pin),
-            "datasum": datasum,
-        },
-    )
+        if not (isinstance(exc, Exception) and is_disk_full(exc)):
+            raise
+        with entry_lock(dest):
+            fetch_with_retries(source, dest, progress=progress)
+        return dest, True, None
+    if replacing:
+        # A sidecar left by an earlier per-entry fetch or pin would outrank
+        # the manifest and describe the bytes just replaced.
+        sidecar_path(dest).unlink(missing_ok=True)
+    _mark_verified(dest)
+    _record_fetch(source, size, time.perf_counter() - started)
+    return dest, True, _entry_meta(source, result, size, datasum, pinned=pin)
 
 
 def remove_entry_locked(entry: Path) -> None:
