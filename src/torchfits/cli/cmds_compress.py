@@ -321,21 +321,16 @@ def _compress_file(
                 source = _plain_fits(input_path, plain)
                 ztable.compress_file(source, temp_path, tile_rows=tables.get("rows"))
                 return
-            # Tables that were tile-compressed stay compressed (fpack copies
-            # them); --table compresses every binary table.
-            keep = _compressed_table_indices(input_path)
-            if mode != "table" and not keep:
+            # Every table keeps its input bytes (a tile-compressed one stays
+            # compressed, as fpack copies it); --table then compresses every
+            # binary table.
+            if mode != "table":
                 _compress_to(
                     input_path, temp_path, algorithm=algorithm, options=options
                 )
                 return
-            moved = _compress_to(
-                input_path, stage, algorithm=algorithm, options=options
-            )
-            hdus = None if mode == "table" else {i + int(moved) for i in keep}
-            ztable.compress_file(
-                stage, temp_path, hdus=hdus, tile_rows=tables.get("rows")
-            )
+            _compress_to(input_path, stage, algorithm=algorithm, options=options)
+            ztable.compress_file(stage, temp_path, tile_rows=tables.get("rows"))
         finally:
             for leftover in (stage, plain):
                 try:
@@ -399,8 +394,64 @@ def _compress_to(
             output_path, hdul, overwrite=True, compress=algorithm, **options
         )
     moved = _mark_moved_primary(output_path) if primary_image else False
+    _keep_input_tables(input_path, output_path, shift=int(moved))
     _restamp_checksums(output_path, sums, shift=int(moved))
     return moved
+
+
+def _keep_input_tables(input_path: str, output_path: str, *, shift: int) -> None:
+    """Put the input's table HDUs back into *output_path* byte for byte.
+
+    The write above re-encodes every HDU from what it reads, which is lossy
+    for tables (a string column came back as bytes, a bit column as logical,
+    a scaled integer with TNULL as float). Images are what compress changes;
+    tables are copied, as fpack copies them (a tile-compressed one included).
+    """
+    from torchfits._io_engine._hdu_splice import (
+        _copy_range,
+        _header_cards,
+        open_fits_bytes,
+        scan_hdus,
+    )
+
+    def is_table(raw: bytes) -> bool:
+        cards = _header_cards(raw)
+        first = cards[0] if cards else ""
+        if not first.startswith("XTENSION"):
+            return False
+        kind = first[10:].split("/")[0].strip().strip("'").strip().upper()
+        return kind in ("BINTABLE", "TABLE") and not is_compressed_image_header(
+            {c[:8].strip(): c[10:].split("/")[0].strip() for c in cards}
+        )
+
+    source = scan_hdus(input_path)
+    tables = {i for i, span in enumerate(source) if i > 0 and is_table(span[3])}
+    if not tables:
+        return
+    written = scan_hdus(output_path)
+    if len(written) != len(source) + shift:
+        raise IoError(
+            f"{input_path}: compressed output has {len(written)} HDUs for "
+            f"{len(source)} input HDUs; tables not copied"
+        )
+    spliced = output_path + ".tables"
+    try:
+        with (
+            open(spliced, "wb") as out,
+            open_fits_bytes(input_path) as fin,
+            open(output_path, "rb") as fout,
+        ):
+            for j, (start, _data, end, _raw) in enumerate(written):
+                if j - shift in tables:
+                    span = source[j - shift]
+                    _copy_range(fin, out, span[0], span[2])
+                else:
+                    _copy_range(fout, out, start, end)
+        os.replace(spliced, output_path)
+    finally:
+        if os.path.exists(spliced):
+            os.unlink(spliced)
+    torchfits.io._invalidate_path_caches(output_path)
 
 
 def _restamp_checksums(

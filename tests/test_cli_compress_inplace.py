@@ -161,3 +161,41 @@ def test_test_mode_expands_a_compressed_table_input(tmp_path):
     plain = tmp_path / "plain.fits"
     torchfits.table.write(str(plain), {"X": np.arange(100)})
     assert not cmds_compress._needs_expansion(str(plain))
+
+
+def test_compress_copies_table_hdus_byte_for_byte(tmp_path):
+    """compress re-encoded the tables of a file from what it read: 8A came
+    back 8B, 12X as 12L, a scaled J with TNULL as 1D. Tables are copied, as
+    fpack copies them; only the images are compressed."""
+    import numpy as np
+
+    from torchfits._io_engine._hdu_splice import scan_hdus
+
+    src = tmp_path / "mef.fits"
+    torchfits.write(str(src), torch.arange(64 * 64, dtype=torch.int16).reshape(64, 64))
+    with torchfits.table.writer(
+        str(src),
+        append=True,
+        schema={
+            "NAME": {"format": "8A"},
+            "BITS": {"format": "12X"},
+            "FLUX": {"format": "J", "tnull": -1, "tscal": 0.5, "tzero": 10.0},
+        },
+    ) as w:
+        w.write(
+            {
+                "NAME": np.array([b"ab", b"cdefgh"]),
+                "BITS": np.array([[True] * 12, [False] * 12]),
+                "FLUX": np.array([5, -1], dtype=np.int32),
+            }
+        )
+    raw = src.read_bytes()
+    table = scan_hdus(str(src))[1]
+    out = tmp_path / "mef.fits.fz"
+    assert main(["compress", "--algorithm", "RICE_1", str(src), str(out)]) == 0
+    spans = scan_hdus(str(out))
+    copied = out.read_bytes()[spans[-1][0] : spans[-1][2]]
+    assert copied == raw[table[0] : table[2]]
+    header = torchfits.read_header(str(out), len(spans) - 1)
+    assert (header["TFORM1"], header["TFORM2"], header["TFORM3"]) == ("8A", "12X", "J")
+    assert main(["decompress", str(out), str(tmp_path / "back.fits")]) == 0
