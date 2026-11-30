@@ -107,13 +107,14 @@ and the conversion to use.
 ## Progress and cancellation
 
 Long operations take an optional `progress=` callable. It is called on the
-calling thread after each unit of work with an event whose `done` and
-`total` (`None` when unknown) count that work, and it may raise to cancel:
+calling thread after each unit of work with a `torchfits.Progress` event
+whose `done` and `total` (`None` when unknown) count that work in `unit`s,
+and it may raise to cancel:
 
-| Operation | Event | `done` counts |
-|---|---|---|
-| [`table.write(..., progress=)`](api-tables.md#tablewrite) | `torchfits.Progress` (`done`, `total`, `unit`, `path`) | rows written |
-| [`stage(..., progress=)`](api-remote.md#stage) | `torchfits.staging.StageProgress` | sources staged (`bytes_done`: bytes) |
+| Operation | `unit` | `done` counts | Other fields |
+|---|---|---|---|
+| [`table.write(..., progress=)`](api-tables.md#tablewrite) | `"rows"` | rows written | `path`: the file being written |
+| [`stage(..., progress=)`](api-remote.md#stage) | `"sources"` | sources staged | `path` (local copy, `None` on failure), `source`, `fetched`, `bytes_done`, `error` |
 | CLI `--progress` (`compress`, `decompress`, `verify`, ...) | one `[k/N] INPUT` line on stderr | inputs finished |
 
 An exception raised from the callback -- `KeyboardInterrupt` (Ctrl-C)

@@ -77,7 +77,7 @@ failures, proven complete and `DATASUM`-checked before it becomes visible.
 | `pin` | `bool` | `False` | Pin the entries: the cache budget never evicts them |
 | `refresh` | `bool` | `False` | Revalidate cache hits against the source version (one metadata request each) and fetch changed sources again. Filesystem sources are always revalidated |
 | `manifest` | path, `True` or `None` | `None` | Write a JSON manifest (source with credentials redacted, local path, size, version, `DATASUM` result, fetched or cached, pinned); `True` writes `torchfits-manifest.json` in the staging directory |
-| `progress` | callable or `None` | `None` | Called with a `StageProgress` after each source finishes |
+| `progress` | callable or `None` | `None` | Called with a `torchfits.Progress` after each source finishes |
 | `cleanup` | `bool` | `False` | Remove the files this call fetched when the result's `with` block exits, or at interpreter exit otherwise (job-scoped staging). Entries that were already cached are never removed |
 | `decode` | `"fits"`, `"blocks"` or `False` | `False` | Also derive a [decoded cache entry](#decoded-cache-layouts) from each staged file (beside it, pinned with it when `pin=True`), so warm reads do no decompression: `"fits"` is an uncompressed FITS copy, `"blocks"` native-endian arrays for datasets built with `cache_layout="blocks"`. Any other value raises `ValueError` |
 
@@ -94,9 +94,10 @@ call fetched or derived.
 errors below) with a note counting the others; its `failures` attribute maps
 each failed source to its exception and `stage_result` holds what did stage.
 
-`StageProgress` fields: `done`, `total`, `source` (redacted), `path` (`None`
-on failure), `fetched`, `bytes_done` (bytes this call transferred so far),
-`error`.
+The event is a `torchfits.Progress` with `unit="sources"`
+(`torchfits.staging.StageProgress` is the same class): `done`, `total`,
+`source` (redacted), `path` (`None` on failure), `fetched`, `bytes_done`
+(bytes this call transferred so far), `error`.
 The callback runs after each source finishes. Raising from it (or Ctrl-C)
 stops the call: sources already staged stay as complete cache entries, and a
 transfer in progress never leaves a partial entry (see

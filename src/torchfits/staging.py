@@ -20,9 +20,10 @@ import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from ._progress import Progress
 
 __all__ = ["StageProgress", "StageResult", "stage"]
 
@@ -42,23 +43,10 @@ def _file_size(item: str) -> int:
         return 0
 
 
-@dataclass(frozen=True)
-class StageProgress:
-    """One finished source, as passed to ``stage(progress=...)``."""
-
-    done: int
-    """Sources finished so far (including this one)."""
-    total: int
-    """Distinct sources in the call."""
-    source: str
-    """The source, with any credentials redacted."""
-    path: str | None
-    """Its local path, or ``None`` when it failed."""
-    fetched: bool
-    """``True`` when this call transferred it, ``False`` on a cache hit."""
-    bytes_done: int
-    """Bytes transferred by this call so far."""
-    error: BaseException | None = None
+#: The event ``stage(progress=...)`` passes: :class:`torchfits.Progress` with
+#: ``unit="sources"`` and the per-source fields set. Kept as a name so code
+#: written against 1.4.0rc1 keeps working.
+StageProgress = Progress
 
 
 class StageResult(list[str]):
@@ -169,7 +157,7 @@ def stage(
     pin: bool = False,
     refresh: bool = False,
     manifest: str | os.PathLike[str] | bool | None = None,
-    progress: Callable[[StageProgress], None] | None = None,
+    progress: Callable[[Progress], None] | None = None,
     cleanup: bool = False,
     decode: bool | str = False,
 ) -> StageResult:
@@ -207,7 +195,8 @@ def stage(
         size, version, whether fetched) to this path; ``True`` writes
         ``torchfits-manifest.json`` in the staging directory.
     progress
-        Called with a :class:`StageProgress` after each source finishes.
+        Called with a :class:`torchfits.Progress` (``unit="sources"``) after
+        each source finishes.
     cleanup
         Remove the files this call fetched when the result's ``with`` block
         exits, or at interpreter exit (the end of a batch job) otherwise.
@@ -313,9 +302,10 @@ def stage(
                     decoded[item] = str(derived_path)
                     if derived:
                         created.append(str(derived_path))
-            event = StageProgress(
+            event = Progress(
                 done=counters["done"],
                 total=len(unique),
+                unit="sources",
                 source=shown,
                 path=None if error is not None or path is None else str(path),
                 fetched=fetched,

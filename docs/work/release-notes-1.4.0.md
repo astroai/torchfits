@@ -440,7 +440,9 @@ lists every FITS structure and convention with the tests that cover it.
 - **Progress and cancellation.** `table.write(..., progress=)` reports rows
   written as a stream is consumed (a `torchfits.Progress` event; raising
   from it cancels the write with nothing published), and `stage(...,
-  progress=)` reports sources staged. A Ctrl-C anywhere in a write or a CLI
+  progress=)` reports sources staged, with the same event type
+  (`unit="rows"` or `"sources"`; `torchfits.staging.StageProgress` is an
+  alias). A Ctrl-C anywhere in a write or a CLI
   batch leaves only complete outputs and no temp files.
 - **Typed for users.** Code calling the public API passes `mypy --strict`:
   `read_header()` returns `Header`, `read_tensor()` / `read_subset()` a
