@@ -175,3 +175,33 @@ def test_unsigned_vector_nulls_use_the_decoded_tnull(tmp_path):
     assert fields["u"]["datatype"] == "int"
     assert rows == [[f"1 {null}"], ["7 8"]]
     assert null not in ("1", "7", "8")
+
+
+def test_null_vector_cells_keep_every_later_row_in_place():
+    """A null cell of a fixed-size vector column is written as null slots;
+    the rows after it keep their own values (also from a sliced batch)."""
+    vec = pa.array(
+        [[1.0, 2.0], None, [3.0, float("nan")], [5.0, 6.0]],
+        type=pa.list_(pa.float64(), 2),
+    )
+    flags = pa.array(
+        [[True, False], None, [False, None], [True, True]],
+        type=pa.list_(pa.bool_(), 2),
+    )
+    grid = pa.array(
+        [[[1, 2], [3, 4]], None, [[5, 6], None], [[7, 8], [9, 10]]],
+        type=pa.list_(pa.list_(pa.float32(), 2), 2),
+    )
+    table = pa.table({"v": vec, "b": flags, "g": grid})
+    buf = io.StringIO()
+    torchfits.table.write_votable(buf, table)
+    rows = _parse(buf.getvalue())[3]
+    assert rows == [
+        ["1 2", "T F", "1 2 3 4"],
+        ["NaN NaN", "? ?", "NaN NaN NaN NaN"],
+        ["3 NaN", "F ?", "5 6 NaN NaN"],
+        ["5 6", "T T", "7 8 9 10"],
+    ]
+    buf = io.StringIO()
+    torchfits.table.write_votable(buf, table.slice(2, 2))
+    assert _parse(buf.getvalue())[3] == rows[2:]

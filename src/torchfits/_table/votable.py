@@ -217,16 +217,25 @@ class _Field:
         if self.text or self.arraysize and "*" in self.arraysize:
             return [self.cell(v) for v in column.to_pylist()]
         rows = len(column)
-        cell_null = np.asarray(column.is_null().to_numpy(zero_copy_only=False))
+
+        def nulls(array: Any) -> Any:
+            return np.asarray(array.is_null().to_numpy(zero_copy_only=False))
+
+        cell_null = nulls(column)
         values = column
-        width = 1
+        level_nulls = []
         while pa.types.is_fixed_size_list(values.type):
-            width *= int(values.type.list_size)
-            values = values.flatten()
+            # The child slots of this slice, null cells included (flatten()
+            # drops a null cell's slots, which shifts every later row).
+            size = int(values.type.list_size)
+            level_nulls.append(nulls(values))
+            values = values.values.slice(values.offset * size, len(values) * size)
+        width = len(values) // rows if rows else 1
         # A null cell's slots are unspecified: they become nulls too.
-        elem_null = np.asarray(values.is_null().to_numpy(zero_copy_only=False))
-        if width > 1 and cell_null.any():
-            elem_null = elem_null | np.repeat(cell_null, width)
+        elem_null = nulls(values)
+        for mask in level_nulls:
+            if mask.any():
+                elem_null = elem_null | np.repeat(mask, len(values) // len(mask))
         if pa.types.is_boolean(values.type):
             raw = np.asarray(values.fill_null(False).to_numpy(zero_copy_only=False))
             text = np.where(raw, "T", "F").astype(object)
