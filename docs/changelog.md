@@ -7,11 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### Docs
-- work: List the steps from 1.4.0rc1 to the final tag
-- Plan everything incremental for 1.4.0; 2.0 is direct-to-GPU only
-
-## [1.4.0rc1] — 2026-11-29
+## [1.4.0rc1] — 2026-11-30
 
 ### Highlights
 
@@ -171,7 +167,7 @@ CFITSIO, astropy and fitsio.
 
 - **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
   byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on
-  the image, tensor and cube datasets, derived on first use) keeps a decoded
+  the image, tensor, cube and multi-band datasets, derived on first use) keeps a decoded
   copy of each file in the cache as native-endian, page-aligned arrays with
   a checksum per block, and a read maps its pages with no copy; with
   `make_loader(..., device="cuda")` a batch goes from the page cache into
@@ -239,6 +235,10 @@ CFITSIO, astropy and fitsio.
   native read: about 12 µs for a 10×10 image, was about 27 µs, where
   `fitsio.read` takes about 22 µs. `mmap=False` column projections read the
   table in parallel tiles.
+- **Leaner tiny writes.** A `write()` of a new small file skips the
+  realpath walk and stats nothing to invalidate caches that hold no entry
+  for it: about 80 µs for an 8 × 8 image, was about 88 µs (fitsio, which
+  writes in place rather than atomically, about 56 µs).
 
 #### FITS format
 
@@ -269,7 +269,8 @@ CFITSIO, astropy and fitsio.
   rows for tile-compressed ones, encoded on all cores -- and publishes it
   atomically on close, with `checksum=True` stamped then. The result matches
   `write()` of the whole array (byte-identical uncompressed files and
-  compressed data for a fixed `dither_seed`). An 8192 x 8192 `float32`
+  compressed data for a fixed `dither_seed`), `int_to_float=True` (fpack
+  `-i2f`) included. An 8192 x 8192 `float32`
   mosaic in 512-row bands takes as long as `write()` of the array (0.12 s
   uncompressed, 0.76 s RICE_1 on 4 cores) at ~50 MiB peak memory instead of
   ~530 MiB; a 4.3 GB mosaic streams at +0.14 GB peak RSS.
@@ -291,7 +292,7 @@ CFITSIO, astropy and fitsio.
 - **Tile-compressed tables.** Tables compressed with `fpack -table`
   (`ZTABLE`, FITS 4.0 section 10.3) read as the table they store on every
   table path, decoding only the row tiles and columns a read needs, on all
-  cores; `table.write(..., compress=True)` (or a codec, or a per-column
+  cores (a remote read fetches only those tiles' blocks); `table.write(..., compress=True)` (or a codec, or a per-column
   dict) and `table.writer(..., compress=...)` write them, and
   `torchfits compress --table` / `--table-only` and `decompress` replace
   `fpack -table` / `funpack` (byte-exact round trip, same file size). On a
@@ -317,9 +318,9 @@ CFITSIO, astropy and fitsio.
   array of strings is written as `nA` with `TDIM = '(w,...)'` and reads back
   as nested lists of strings (or a `(N, ..., w)` `uint8` tensor), and the
   `TDIM` survives an Arrow round trip. Nulls inside vector and N-D Arrow
-  cells no longer turn the column variable-length: `table.write` stores
-  them as NaN (floats) or a `TNULL` sentinel (integers) in the fixed
-  `TFORM`.
+  cells no longer turn the column variable-length: `table.write` and the
+  streaming `table.writer` store them as NaN (floats) or a `TNULL` sentinel
+  (integers) in the fixed `TFORM`.
 - **Random groups, `A3DTABLE`, `INHERIT`, long strings.** Random groups
   (UVFITS) read: `torchfits.read(path, hdu=0)` returns a `RandomGroups` with
   the data as a `(GCOUNT, ...)` tensor and the group parameters by name
@@ -412,6 +413,24 @@ lists every FITS structure and convention with the tests that cover it.
   `convert --row-slice` 0.19 s instead of 1.39 s. In Python, `write()` of
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
+- **VOTable output.** `torchfits convert cat.fits cat.vot` (or `--to
+  votable`) and `torchfits.table.write_votable()` write a VOTable 1.4
+  document, streamed batch by batch, with exact datatypes, `TUNITn` units,
+  `TDIMn` array shapes and null cells (STILTS `tcopy ofmt=votable`).
+- **Header templates.** `torchfits setkey --template FILE` applies a
+  batch of edits in `fthedit @file` / CFITSIO template syntax (`KEY = value
+  / comment`, `-KEY`, `-OLD NEW`, `HISTORY` and `COMMENT` lines), validated
+  together before anything is written.
+- **fpack -T, -F and -D.** `torchfits compress -T` reports every codec's
+  ratio and time on each input without writing anything (`--json` for
+  records); `-F`/`--in-place` rewrites each input under its own name
+  (atomically), and `-D`/`--delete-input` deletes each input once its
+  output is complete. `decompress` takes `-F` and `-D` as funpack does.
+- **Each command imports only its own code.** The `torchfits` entry point
+  no longer imports all sixteen command modules before parsing:
+  `import torchfits.cli.main` takes ~12 ms instead of ~70 ms, and a command
+  loads only its own module (`torchfits info --help` 50 ms instead of
+  100 ms). `torchfits --help` and usage errors still list every command.
 
 #### Usability
 
@@ -444,12 +463,15 @@ lists every FITS structure and convention with the tests that cover it.
 - **Progress and cancellation.** `table.write(..., progress=)` reports rows
   written as a stream is consumed (a `torchfits.Progress` event; raising
   from it cancels the write with nothing published), and `stage(...,
-  progress=)` reports sources staged. A Ctrl-C anywhere in a write or a CLI
+  progress=)` reports sources staged, with the same event type
+  (`unit="rows"` or `"sources"`; `torchfits.staging.StageProgress` is an
+  alias). A Ctrl-C anywhere in a write or a CLI
   batch leaves only complete outputs and no temp files.
 - **Typed for users.** Code calling the public API passes `mypy --strict`:
   `read_header()` returns `Header`, `read_tensor()` / `read_subset()` a
   `torch.Tensor`, `read_batch()` a list of them, the reusable readers their
-  classes, and an `HDUList` is iterable for type checkers.
+  classes, `table.writer()` a `torchfits.table.TableWriter` (plain or
+  `compress=`), `time_columns=` is typed `bool | str | Sequence[str]`, and an `HDUList` is iterable for type checkers.
 - **Notebook reprs.** A header prints as FITS cards (the `torchfits header`
   layout; `repr` stops after 40 cards, `print(header)` shows all), a
   `TableHDURef` always shows its column count, and a tile-compressed image
@@ -459,16 +481,20 @@ lists every FITS structure and convention with the tests that cover it.
   drop columns, every CLI output is written atomically, 64-bit `arith` is
   exact, `verify` catches truncated files, and a write that fails when
   CFITSIO flushes (full disk) raises instead of reporting success.
-- **`row_slice=` on every table read.** `table.read_torch` takes the same
-  0-based `row_slice=` as `table.read`, `table.scan`, `table.scan_torch` and
-  `table.reader` (`start_row` / `num_rows` keep working and select the same
-  rows).
+- **`row_slice=` on every table read.** `torchfits.read`,
+  `table.read_torch`, `FitsTableDataset` and `FitsTableIterableDataset` take
+  the same 0-based `row_slice=` as `table.read`, `table.scan`,
+  `table.scan_torch` and `table.reader` (`start_row` / `num_rows` keep
+  working and select the same rows). On the datasets the window is applied
+  before `where=`, and workers and ranks shard it.
 - **One base class for torchfits errors.** `torchfits.TorchFitsError` is a
   base of every exception torchfits raises on purpose (`HDUNotFoundError`,
   `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and
   remote errors, ...), so `except torchfits.TorchFitsError` catches them all;
   each keeps its built-in bases. `QuantizeError`, `TransientFetchError`,
-  `SourceAuthError` and `HttpBlockedError` are exported at the root.
+  `SourceAuthError`, `HttpBlockedError` and the cache errors
+  `OfflineError`, `CacheFullError` and `IntegrityError` are exported at the
+  root (the cache errors stay importable from `torchfits.cache`).
 - **Documentation.** Migration guides from
   [astropy](https://astroai.github.io/torchfits/migrate-astropy/) and
   [fitsio, CFITSIO and the FITS tools](https://astroai.github.io/torchfits/migrate-fitsio/),
@@ -702,6 +728,8 @@ The full list, with what to change, is in
   fixes and its CFITSIO version. There is no 1.5; 2.0 is direct-to-GPU reads.
 
 ### Docs
+- work: List the steps from 1.4.0rc1 to the final tag
+- Plan everything incremental for 1.4.0; 2.0 is direct-to-GPU only
 - roadmap: 1.3.3 shipped the DLPack/stable-ABI change; plan 1.4
 - data: Document remote completeness checks and dataset edge cases
 
@@ -766,6 +794,9 @@ The full list, with what to change, is in
 - api: Correct read_batch_info and row_slice claims; add 1.4.0 quick paths
 - roadmap: Describe what 1.4.0 delivers and the 1.4.x patch line
 ### Fixed
+- cli: Keep the dispatch table's (name, adder, help) shape
+- table: Name the column when a boolean column with nulls is refused
+- table: Keep the fixed TFORM for vector nulls in streaming writes (FN-9)
 - io: Keep the failing path's own error in read_batch(strict=True)
 - hdu: Slice numpy and tuple columns in TableHDU.iter_rows/head/filter
 - **Breaking:** table: Decode string columns strictly, add decode_errors= opt-in
@@ -931,6 +962,9 @@ The full list, with what to change, is in
 - data: Make Band's planes keyword-only, as documented
 - image: Name ImageWriter.write's box origin start=, like write_subset
 ### Performance
+- write: Skip the realpath walk and cache stats for a new file
+- cli: Import only the module of the command that runs
+- remote: Fetch only the needed tiles of a remote tile-compressed table
 - native: Release the GIL while deleting table rows
 - cli: Stream convert --columns/--where for non-FITS output
 - native: Release the GIL in the table write and mutation bindings
@@ -1007,6 +1041,16 @@ The full list, with what to change, is in
 - cli: Open an image section once in torchfits cutout
 - cli: Keep the HTTP stack out of CLI startup and local commands
 ### Added
+- table: Write VOTable 1.4 from table.write_votable and torchfits convert
+- cli: Apply fthedit-style template files with setkey --template
+- cli: Add fpack -T/-F/-D equivalents to compress and decompress
+- data: Accept row_slice= in read() and the table datasets
+- data: Accept cache_layout= in FitsMultiBandDataset
+- image: Accept int_to_float= in image.writer (fpack -i2f parity with write)
+- table: Type time_columns= as bool | str | Sequence[str]
+- table: Export the TableWriter type both table.writer() variants share
+- api: Pass torchfits.Progress from stage(); StageProgress becomes an alias
+- api: Export OfflineError, CacheFullError and IntegrityError at the root
 - Compress integer images as quantized floats (fpack -i2f)
 - compress: Explicit float quantization and dither controls
 - compress: Tile geometry for tile-compressed image writes
