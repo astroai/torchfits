@@ -613,7 +613,7 @@ without writing the output.
 | `--table` | off | Also tile-compress every binary table with rows (lossless; fpack's per-column codecs: `RICE_1` for 32-bit integers, `GZIP_2` for other numbers, `GZIP_1` for the rest). Not with `--split hdu`. |
 | `--table-only` | off | Tile-compress binary tables only; every other HDU is copied byte for byte (images stay as they are). Does not load PyTorch. |
 | `--table-rows N` | about 10 MB of rows | Rows per table tile; requires `--table` or `--table-only` (alone it is a usage error, exit `2`) |
-| `-F`, `--in-place` | off | Rewrite each INPUT under its own name, like `fpack -F`: the compressed file replaces it atomically once complete. Takes one or more INPUTs and no output (`-o`/`--out-dir` are a usage error, exit `2`) |
+| `-F`, `--in-place` | off | Rewrite each INPUT under its own name, like `fpack -F`: the compressed file replaces it atomically once complete. Takes one or more INPUTs and no output (`-o`/`--out-dir` are a usage error, exit `2`); a gzip- or bzip2-wrapped INPUT is a usage error too (rewritten under its own `.gz` / `.bz2` name, the file would no longer be what the name says): use `-D` or `-o` |
 | `-D`, `--delete-input` | off | Delete each INPUT once its output is complete, like `fpack -D`; an INPUT whose output failed, or that was still running when the command was interrupted, is kept. Every path is an INPUT: without `-o`/`--out-dir` each is written beside itself as `NAME.fz`. Not with `-F` |
 | `-T`, `--test` | off | Write nothing: compress each INPUT with every codec, exactly as `compress` would (honouring `-t`, `-q`, `--table`, `--table-only` and the other options), in a scratch directory and report the ratio (input bytes / output bytes, where the input is a gzip/bzip2 one unwrapped and its compressed images expanded; tile-compressed tables stay as they are, as `compress` copies them), output size and time, like `fpack -T`; `-f json`/`--json`/`--jsonl` emit records (`file`, `algorithm`, `ratio`, `bytes`, `seconds`, or `error` for a codec the input cannot use). `-e`, `--split` and a CFITSIO section are usage errors; an input no codec can compress is exit `3` |
 
@@ -713,7 +713,9 @@ torchfits decompress -D *.fits.fz --out-dir unpacked
 
 `-F`/`--in-place` rewrites each INPUT expanded under its own name, and
 `-D`/`--delete-input` deletes each INPUT once its output is complete, as
-`funpack -F` / `funpack -D` do (local files only; see [`compress`](#compress)).
+`funpack -F` / `funpack -D` do (local files only; see [`compress`](#compress);
+`-F` refuses a bzip2-wrapped INPUT, whose `.bz2` name would then hold
+plain FITS).
 With `-D` every path is an INPUT; without `-o`/`--out-dir` each is written
 beside itself with its `.fz` dropped (a name without `.fz` is a usage error).
 
