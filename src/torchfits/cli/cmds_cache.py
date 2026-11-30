@@ -98,7 +98,7 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
     stage.add_argument(
         "--progress",
         action="store_true",
-        help="print '[k/N] fetched|cached SIZE SOURCE' to stderr as each source "
+        help="print '[k/N] fetched|cached|failed SIZE SOURCE' to stderr as each source "
         "finishes",
     )
     stage.set_defaults(func=run_stage)
@@ -285,7 +285,13 @@ def run_stage(args: argparse.Namespace) -> int:
     def report(event: Any) -> None:
         if not args.progress:
             return
-        state = "fetched" if event.fetched else "cached"
+        state = (
+            "failed"
+            if event.error is not None
+            else "fetched"
+            if event.fetched
+            else "cached"
+        )
         print(
             f"[{event.done}/{event.total}] {state} {_human(event.bytes_done)} {event.source}",
             file=sys.stderr,
@@ -401,29 +407,17 @@ def _clean_leftovers(root: Path, dry_run: bool) -> int:
             and not name.startswith(".")
             and item.stat(follow_symlinks=False).st_mtime < cutoff
         )
-        batch_file = name.startswith(store.BATCH_PREFIX) or name.startswith(
-            store.BATCH_LIST
-        )
         orphan_sidecar = (
-            not batch_file
-            and name.startswith(".")
-            and name.endswith(".json")
-            and name[1:-5] not in names
+            name.startswith(".") and name.endswith(".json") and name[1:-5] not in names
         )
-        # A batch manifest (stage() of many small files) whose entries are
-        # all gone; the manifest list is rewritten by the next stage().
-        dead_batch = (
-            name.startswith(store.BATCH_PREFIX)
-            and name.endswith(".json")
-            and not store.batch_is_live(root, name)
-        )
-        # A manifest (or manifest list) write cut short leaves its temp file.
-        stale_batch_tmp = (
-            batch_file
+        # A sidecar write cut short (full disk, kill) leaves its temp file.
+        stale_sidecar_tmp = (
+            name.startswith(".")
+            and ".json." in name
             and name.endswith(".tmp")
             and item.stat(follow_symlinks=False).st_mtime < cutoff
         )
-        if not (stale_partial or orphan_sidecar or dead_batch or stale_batch_tmp):
+        if not (stale_partial or orphan_sidecar or stale_sidecar_tmp):
             continue
         if stale_partial:
             parts = name.split(".")

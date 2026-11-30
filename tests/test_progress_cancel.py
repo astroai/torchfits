@@ -181,13 +181,10 @@ def test_stage_progress_can_cancel(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         torchfits.stage(sources, to=str(dest), progress=stop, workers=1)
     assert len(seen) == 1
-    # Only complete entries (and their lock / metadata sidecars, or the
-    # batch manifest small files are recorded in) remain.
+    # Only complete entries (and their lock / metadata sidecars) remain.
     for name in _listing(dest):
         if name.startswith("."):
-            assert name.endswith((".fits.lock", ".fits.json")) or name.startswith(
-                (".batch-", ".batches.json")
-            ), name
+            assert name.endswith((".fits.lock", ".fits.json")), name
         else:
             got = (dest / name).read_bytes()
             assert any(got == Path(s).read_bytes() for s in sources), name

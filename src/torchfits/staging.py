@@ -311,14 +311,15 @@ def stage(
         if progress is not None:
             progress(event)
 
-    def one(item: str, source: Any = None) -> None:
-        """The regular transfer: lock, fetch (with retries), promote."""
+    def transfer(item: str) -> tuple[Path | None, bool, BaseException | None]:
+        """The regular transfer (any thread): lock, fetch (with retries),
+        promote; ``(path, fetched, error)`` for :func:`finish`."""
         path: Path | None = None
         fetched = False
         error: BaseException | None = None
+        source: Any = None
         try:
-            if source is None:
-                source = open_source(item)
+            source = open_source(item)
             path, fetched = store.ensure(
                 source, cache_dir=root, refresh=refresh, progress=add_bytes
             )
@@ -327,7 +328,7 @@ def stage(
         finally:
             if source is not None:
                 source.release()
-        finish(item, path, fetched, error)
+        return path, fetched, error
 
     def fetch_ahead(item: str) -> tuple[Any, Any]:
         """Transfer thread: a hit, a regular transfer, or a small body to
@@ -365,17 +366,6 @@ def stage(
         local_items = [i for i in local_items if i not in parallel]
     else:
         large_local = []
-    local_pool = (
-        ThreadPoolExecutor(
-            min(LOCAL_STREAMS, workers, len(large_local)),
-            thread_name_prefix="torchfits-stage-copy",
-        )
-        if large_local
-        else None
-    )
-    local_futures = (
-        [local_pool.submit(one, item) for item in large_local] if local_pool else []
-    )
     pool_size = min(workers, len(remote_items))
     # Small objects: the pool only moves bytes, and this thread promotes
     # each body under its entry lock as it lands -- one thread doing the
@@ -383,88 +373,76 @@ def stage(
     # contending for the interpreter and the directory. Two-tier caches,
     # refreshes and offline runs take the regular path.
     fast_root = root if root is not None else target_root
-    fast = (
-        not refresh
+    batch = (
+        pool_size > 1
+        and not refresh
         and not store.offline()
         and (root is not None or len(store.tiers()) == 1)
     )
-    # Many small filesystem files: one batch manifest instead of a lock file
-    # and a sidecar per entry (see _cache_store.ensure_batch). With remote
-    # sources too, the regular path overlaps the local copies with them.
-    if fast and len(local_items) > 1 and not remote_items:
-        opened: list[tuple[str, Any]] = []
-        try:
-            for item in local_items:
-                try:
-                    opened.append((item, open_source(item)))
-                except Exception as exc:  # collected; raised after all transfers
-                    finish(item, None, False, exc)
-            # Each source is reported as it lands, so progress is live and a
-            # callback that raises stops the batch.
-            store.ensure_batch(
-                [source for _item, source in opened],
-                Path(fast_root),
-                lambda i, path, fetched, error: finish(
-                    opened[i][0], path, fetched, error
-                ),
-                pin=pin,
-                progress=add_bytes,
+    # Worker threads only transfer: this thread finishes every source (its
+    # record, its decoded entry, the progress callback), so a callback runs
+    # here and a raise from it stops the call -- nothing new starts.
+    pools: list[ThreadPoolExecutor] = []
+    futures: dict[Future[Any], tuple[str, str]] = {}  # future -> (kind, item)
+    queue = list(local_items)  # small local copies, on this thread
+    try:
+        if large_local:
+            local_pool = ThreadPoolExecutor(
+                min(LOCAL_STREAMS, workers, len(large_local)),
+                thread_name_prefix="torchfits-stage-copy",
             )
-        finally:
-            for _item, source in opened:
-                source.release()
-        local_items = []
-    batch = fast and pool_size > 1
-    if pool_size <= 1:
-        for item in remote_items + local_items:
-            one(item)
-    else:
-        with ThreadPoolExecutor(
-            pool_size, thread_name_prefix="torchfits-stage"
-        ) as pool:
-            if batch:
-                ahead = {pool.submit(fetch_ahead, item): item for item in remote_items}
-                followups: list[Future[None]] = []
-                queue = list(local_items)
-                while ahead:
-                    done, _ = wait(
-                        ahead,
-                        timeout=0 if queue else None,
-                        return_when=FIRST_COMPLETED,
-                    )
-                    for landed in done:
-                        item = ahead.pop(landed)
-                        source, got = landed.result()
-                        if isinstance(got, BaseException):
-                            finish(item, None, False, got)
-                        elif got.held is None:
-                            finish(item, got.path, got.fetched, None)
-                        else:
-                            dest = store.entry_path(source.cache_key, fast_root)
-                            try:
-                                path = store.promote_small(
-                                    source, dest, got, progress=add_bytes
-                                )
-                            except Exception:
-                                followups.append(pool.submit(one, item))
-                            else:
-                                finish(item, path, True, None)
-                    if not done and queue:
-                        one(queue.pop(0))
-                for item in queue:
-                    one(item)
-                for followup in followups:
-                    followup.result()
-            else:
-                futures = [pool.submit(one, item) for item in remote_items]
-                for item in local_items:
-                    one(item)
-                for future in futures:
-                    future.result()
-    if local_pool is not None:
-        for future in local_futures:
-            future.result()
-        local_pool.shutdown()
+            pools.append(local_pool)
+            for item in large_local:
+                futures[local_pool.submit(transfer, item)] = ("transfer", item)
+        if pool_size <= 1:
+            queue = remote_items + queue
+        else:
+            pool = ThreadPoolExecutor(pool_size, thread_name_prefix="torchfits-stage")
+            pools.append(pool)
+            for item in remote_items:
+                if batch:
+                    futures[pool.submit(fetch_ahead, item)] = ("ahead", item)
+                else:
+                    futures[pool.submit(transfer, item)] = ("transfer", item)
+        while futures or queue:
+            done: set[Future[Any]] = set()
+            if futures:
+                done, _ = wait(
+                    futures,
+                    timeout=0 if queue else None,
+                    return_when=FIRST_COMPLETED,
+                )
+            for landed in done:
+                kind, item = futures.pop(landed)
+                if kind == "transfer":
+                    finish(item, *landed.result())
+                    continue
+                source, got = landed.result()
+                if isinstance(got, BaseException):
+                    finish(item, None, False, got)
+                elif got.held is None:
+                    finish(item, got.path, got.fetched, None)
+                else:
+                    dest = store.entry_path(source.cache_key, fast_root)
+                    try:
+                        path = store.promote_small(
+                            source, dest, got, progress=add_bytes
+                        )
+                    except Exception:
+                        futures[pool.submit(transfer, item)] = ("transfer", item)
+                    else:
+                        finish(item, path, True, None)
+            if not done and queue:
+                item = queue.pop(0)
+                finish(item, *transfer(item))
+    except BaseException:
+        for pending in futures:
+            pending.cancel()
+        for executor in pools:
+            executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    for executor in pools:
+        executor.shutdown()
 
     manifest_path: str | None = None
     if manifest:

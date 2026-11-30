@@ -113,7 +113,14 @@ class FileSource(Source):
                 # Resume on a chunk boundary: the tail of the partial may be
                 # a half-written buffer from the interrupted copy.
                 start -= start % CHUNK_BYTES
-            if size >= CHUNK_BYTES:  # smaller copies restart, never resume
+            remaining = size - start
+            parallel = remaining >= PARALLEL_MIN_BYTES and STREAMS > 1
+            if parallel:
+                # Out-of-order streams leave holes in a partial that a kill
+                # (no except clause runs) cannot clean: no resume record, so
+                # the next attempt starts over instead of trusting it.
+                meta_path.unlink(missing_ok=True)
+            elif size >= CHUNK_BYTES:  # smaller copies restart, never resume
                 meta_path.write_text(json.dumps(version.to_json()))
             flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC
             dst = _posix.open(tmp, flags, 0o644)
@@ -121,8 +128,7 @@ class FileSource(Source):
                 os.ftruncate(dst, start)
                 if progress is not None and start:
                     progress(start)
-                remaining = size - start
-                if remaining >= PARALLEL_MIN_BYTES and STREAMS > 1:
+                if parallel:
                     try:
                         _copy_parallel(src, dst, start, size, check, progress)
                     except BaseException:
