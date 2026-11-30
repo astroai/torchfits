@@ -327,6 +327,8 @@ CFITSIO, astropy and fitsio.
   (integers) in the fixed `TFORM`. Boolean nulls, scalar or vector, are
   written as the FITS logical null (byte `0`, as CFITSIO writes it) instead
   of failing; torchfits, astropy and fitsio all read it back as `False`.
+  Variable-length or nested boolean columns with nulls are still refused,
+  naming the column.
 - **Random groups, `A3DTABLE`, `INHERIT`, long strings.** Random groups
   (UVFITS) read: `torchfits.read(path, hdu=0)` returns a `RandomGroups` with
   the data as a `(GCOUNT, ...)` tensor and the group parameters by name
@@ -737,6 +739,7 @@ The full list, with what to change, is in
   fixes and its CFITSIO version. There is no 1.5; 2.0 is direct-to-GPU reads.
 
 ### Docs
+- work: Record the second review and what it deferred
 - work: Windows port audit and plan
 - work: Correct the tiny-write figure
 - work: List the steps from 1.4.0rc1 to the final tag
@@ -805,6 +808,12 @@ The full list, with what to change, is in
 - api: Correct read_batch_info and row_slice claims; add 1.4.0 quick paths
 - roadmap: Describe what 1.4.0 delivers and the 1.4.x patch line
 ### Fixed
+- cli: Compress -T expands tile-compressed table inputs
+- data: Decode the predicate columns when a lazy blocks read falls back
+- data: Blocks cache for tile-compressed tables without a decode
+- table: Keep the rows after a null vector cell in VOTable output
+- table: Refuse boolean nulls by name where no logical null fits
+- stage: Batch staging keeps live progress, the budget and fresh metadata
 - io: Type the preadv fallback for mypy
 - table: Name the column for boolean nulls from pandas and column lists
 - cli: Refuse -F/-D with --split hdu and an empty setkey template
@@ -977,6 +986,7 @@ The full list, with what to change, is in
 - data: Make Band's planes keyword-only, as documented
 - image: Name ImageWriter.write's box origin start=, like write_subset
 ### Performance
+- table: Encode boolean nulls once, with Arrow compute
 - stage: Record many small staged files in one batch manifest
 - cli: Expand a compressed input once for compress -T
 - table: Format VOTable numeric and boolean columns a column at a time
