@@ -203,10 +203,13 @@ def _store_for(scheme: str, bucket: str) -> Any:
 
 def _map_error(exc: BaseException, shown: str) -> OSError:
     """Typed, secret-free error for an obstore failure."""
+    obx: Any
     try:
-        from obstore import exceptions as obx
+        # Imported by name, like obstore itself above: the type check must
+        # not depend on whether the optional package is installed.
+        obx = importlib.import_module("obstore.exceptions")
     except ImportError:  # pragma: no cover - obstore is present if we got here
-        obx = None  # type: ignore[assignment]
+        obx = None
     # obstore appends a multi-line "Debug source:" dump; the first paragraph
     # names the operation, status and server message.
     detail = str(exc).split("\n\nDebug source:", 1)[0].strip()

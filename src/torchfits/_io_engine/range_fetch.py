@@ -24,6 +24,7 @@ from __future__ import annotations
 from torchfits._errors import TorchFitsError
 import errno
 import http.client
+import importlib
 import logging
 import threading
 import urllib.error
@@ -569,10 +570,13 @@ class ObjectStoreRangeSource:
                 self._source._store(), self._source.key, *args, **kwargs
             )
         except Exception as exc:
+            PreconditionError: Any
             try:
-                from obstore.exceptions import PreconditionError
+                PreconditionError = importlib.import_module(
+                    "obstore.exceptions"
+                ).PreconditionError
             except ImportError:  # pragma: no cover
-                PreconditionError = ()  # type: ignore[assignment,misc]
+                PreconditionError = ()
             if isinstance(exc, PreconditionError):
                 raise RangeSourceChanged(
                     f"{self.display}: object changed (ETag no longer matches)"
