@@ -258,3 +258,13 @@ def test_time_zones_carriage_returns_and_unicode_text():
     _, _, fields, rows = _parse(text)
     assert rows == [["2020-05-31T12:00:00", "a\rb ü"]]  # UTC, no offset; CR kept
     assert "&#13;" in text and fields["s"]["datatype"] == "unicodeChar"
+
+
+def test_convert_names_a_complex_column_as_a_usage_error(tmp_path, capsys):
+    path = tmp_path / "c.fits"
+    torchfits.table.write(
+        str(path), {"C": np.array([1 + 2j], dtype=np.complex64), "X": np.arange(1)}
+    )
+    assert main(["convert", str(path), str(tmp_path / "c.vot")]) == 2
+    assert "'C'" in capsys.readouterr().err
+    assert main(["convert", str(path), str(tmp_path / "c.vot"), "-c", "X"]) == 0

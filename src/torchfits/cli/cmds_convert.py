@@ -978,5 +978,10 @@ def run(args: argparse.Namespace) -> int:
         # An -e / --bands index the file does not have is a usage error
         # (exit 2), as in every other subcommand; a corrupt HDU stays exit 3.
         raise UsageError(str(exc)) from exc
+    except NotImplementedError as exc:
+        # A column the output format cannot hold (complex: Arrow has no
+        # complex type) is the request's to change, like an array of strings
+        # for VOTable: a usage error naming the columns.
+        raise UsageError(f"{exc}; select other columns with -c/--columns") from exc
     except Exception as exc:
         raise IoError(str(exc)) from exc
