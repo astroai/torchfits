@@ -270,11 +270,7 @@ def _copy_span(
                 buffer = memoryview(bytearray(_BUFFER))
             want = min(step, _BUFFER)
             moved = _posix.preadv(src, [buffer[:want]], offset + done)
-            written = 0
-            while written < moved:
-                written += _posix.pwrite(
-                    dst, buffer[written:moved], out + done + written
-                )
+            _posix.pwrite_all(dst, buffer[:moved], out + done)
         if moved == 0:
             break  # source shorter than expected: caught by the size check
         done += moved

@@ -213,14 +213,6 @@ def box_runs(
         yield index, base + sum(i * st for i, st in zip(index, strides))
 
 
-def _pwrite_all(fd: int, data: Any, offset: int) -> None:
-    view = memoryview(data).cast("B")
-    while len(view):
-        n = _posix.pwrite(fd, view, offset)
-        view = view[n:]
-        offset += n
-
-
 class ImageWriter:
     """Incremental FITS image writer returned by :func:`torchfits.image.writer`.
 
@@ -646,7 +638,7 @@ class ImageWriter:
         data = _stored_be(arr, self._stored, self._flip)
         assert self._fd is not None
         for index, offset in box_runs(self._shape, data.shape, start):
-            _pwrite_all(
+            _posix.pwrite_all(
                 self._fd, data[index], self._data_offset + offset * data.itemsize
             )
 

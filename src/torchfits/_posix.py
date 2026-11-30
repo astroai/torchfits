@@ -56,10 +56,29 @@ else:  # pragma: no cover - exercised by tests/test_posix_fallback.py
         return total
 
 
+def pwrite_all(fd: int, data: Any, offset: int) -> None:
+    """Write all of *data* at *offset* (``pwrite`` may write less)."""
+    view = memoryview(data).cast("B")
+    while len(view):
+        n = pwrite(fd, view, offset)
+        if n <= 0:
+            raise OSError(f"pwrite wrote {n} bytes at offset {offset}")
+        view = view[n:]
+        offset += n
+
+
 def owned_by_other_user(st: os.stat_result) -> bool:
     """*st* belongs to another user (always False where there are no uids)."""
     getuid = getattr(os, "getuid", None)
     return getuid is not None and st.st_uid != getuid()
 
 
-__all__ = ["O_BINARY", "open", "owned_by_other_user", "pread", "preadv", "pwrite"]
+__all__ = [
+    "O_BINARY",
+    "open",
+    "owned_by_other_user",
+    "pread",
+    "preadv",
+    "pwrite",
+    "pwrite_all",
+]

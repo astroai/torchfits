@@ -233,7 +233,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
     """pwrite ``stored`` (a box at ``begin``) into ``path``; refresh checksums."""
     import torchfits._C as cpp
 
-    from .image_stream import _pwrite_all, box_runs
+    from .image_stream import box_runs
 
     track = target.has_datasum or target.has_checksum
     old_sum = new_sum = 0
@@ -263,7 +263,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
             if offset + len(run) > target.end:
                 raise ValueError("image data unit extends past its HDU")
             if not track:
-                _pwrite_all(fd, run, offset)
+                _posix.pwrite_all(fd, run, offset)
                 continue
             # The data unit starts on a 2880-byte record, so file offsets
             # are word-aligned exactly where the checksum's words are.
@@ -276,7 +276,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
             new[offset - lo : offset - lo + len(run)] = run
             old_sum += _sum32(old)
             new_sum += _sum32(bytes(new))
-            _pwrite_all(fd, new, lo)
+            _posix.pwrite_all(fd, new, lo)
     finally:
         os.close(fd)
     if not track:

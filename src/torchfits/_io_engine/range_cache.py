@@ -631,10 +631,7 @@ class RangeEntry:
             head = head[: stat.size]
             fd = _posix.open(path, os.O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
             try:
-                view = memoryview(head)
-                written = 0
-                while written < len(view):
-                    written += _posix.pwrite(fd, view[written:], written)
+                _posix.pwrite_all(fd, head, 0)
                 if _fsync_enabled():
                     os.fsync(fd)
             finally:
@@ -760,7 +757,7 @@ class RangeEntry:
                 self._checked_at = time.monotonic()
             if head and not head_written:
                 fd = self._open_fd()
-                _posix.pwrite(fd, head, 0)
+                _posix.pwrite_all(fd, head, 0)
                 try:
                     self._record([(0, len(head))])
                 except _DataFileReplaced:
@@ -837,10 +834,7 @@ class RangeEntry:
                 return
             fd = self._open_fd()
             for offset, data in staged:
-                view = memoryview(data)
-                written = 0
-                while written < len(view):
-                    written += _posix.pwrite(fd, view[written:], offset + written)
+                _posix.pwrite_all(fd, data, offset)
             try:
                 self._record([(o, o + len(b)) for o, b in staged])
             except _DataFileReplaced:
@@ -940,10 +934,7 @@ class RangeEntry:
             staged_lock = threading.Lock()
 
             def write(data: bytes | memoryview, at: int) -> None:
-                view = memoryview(data)
-                written = 0
-                while written < len(view):
-                    written += _posix.pwrite(fd, view[written:], at + written)
+                _posix.pwrite_all(fd, data, at)
 
             stream_broken = False
 

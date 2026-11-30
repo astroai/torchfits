@@ -96,8 +96,10 @@ def _discard_stdout() -> None:
     exit-time flush then succeeds instead of reporting "Exception ignored on
     flushing sys.stdout" and exiting 120.
     """
+    from torchfits import _posix
+
     try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
+        devnull = _posix.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, sys.stdout.fileno())
     except (OSError, ValueError):  # detached/closed stdout in embedders
         pass

@@ -448,13 +448,11 @@ class ObjectStoreSource(Source):
             for chunk in result.stream(min_chunk_size=_STREAM_CHUNK):
                 if check is not None:
                     check()
-                view = memoryview(chunk)
-                written = 0
-                while written < len(view):
-                    written += _posix.pwrite(fd, view[written:], offset + written)
-                offset += len(view)
+                size = memoryview(chunk).nbytes
+                _posix.pwrite_all(fd, chunk, offset)
+                offset += size
                 if progress is not None:
-                    progress(len(view))
+                    progress(size)
         except OSError:
             raise
         except Exception as exc:
