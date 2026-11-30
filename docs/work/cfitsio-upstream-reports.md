@@ -47,6 +47,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 20 | `ZNAXISn = 0` with `ZTILEn = 1` divides by zero on open | `cfitsio-4.7.0-znaxis-zero-tiles.patch` | crash (SIGFPE) |
 | 21 | Undefined behaviour in the RICE and HCOMPRESS coders (UBSan) | none (suppressed in the sanitizer lane) | undefined behaviour |
 | 22 | `ffgttb` returns 0 for a non-integer NAXIS1/NAXIS2: `ffbinit` uses uninitialised TFIELDS | `cfitsio-4.7.0-getkey-naxes-status.patch` | huge allocation, uninitialised read |
+| 23 | `ZDITHER0` near `INT32_MAX` (or negative) reads before the dither table | `cfitsio-4.7.0-zdither0-range.patch` | heap out-of-bounds read (SIGSEGV) |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1014,3 +1015,81 @@ opened with `fits_open_file(&f, "bad.fits[1]", READONLY, &status)` in a
 - patched: `fits_open_file` fails with `BAD_NAXES` (212).
 
 **Suggested fix.** `return(*status = BAD_NAXES);` on both lines.
+
+
+## 23. `ZDITHER0` near `INT32_MAX` reads before the dither table
+
+**Patch:** `extern/patches/cfitsio-4.7.0-zdither0-range.patch` (the bug is
+still in `develop` 6b69524). Found by torchfits' fuzz lane, 2026-11-30
+(`tests/data/fuzz_regressions/fuzz-hostile-s2026113000117-10-comp_gz2-read1-segv.fits`).
+
+**Symptom.** A tile's subtractive-dither offsets start at
+`fits_rand_value[(tile + ZDITHER0 - 2) % N_RANDOM]`. `imcomp_decompress_tile()`
+passes `nrow + dither_seed - 1` to the `unquantize_*` routines with both
+operands `int`, and `ZDITHER0` comes from the file. `ZDITHER0 = 2147483647`
+overflows to a negative row (undefined behaviour); `(row - 1) % N_RANDOM` is
+then negative, `fits_rand_value` (heap) is read before its start, and the
+value read becomes the next index: a segfault whenever that memory makes it
+wild (about one read in twenty in torchfits, every read under ASan). A
+negative `ZDITHER0` reaches the same index without any overflow. The FITS
+standard asks for 1..10000, but a reader must not crash on a file that does
+not comply.
+
+**Fix.** Sum the row in `long` at the six call sites, and bring every table
+index into `0..N_RANDOM-1` in the `unquantize_*` routines (and in
+`quantize.c`, which computes it the same way on write). A seed in 1..10000
+decodes exactly as before; any other value decodes as the in-range seed with
+the same index, and nothing is read outside the table.
+
+**Reproducer** (`./zdither`, `./zdither -5`):
+
+```c
+/* A ZDITHER0 near INT32_MAX: imcomp_decompress_tile() adds the tile number
+   and ZDITHER0 in int, and the overflowed (negative) row indexes the heap
+   array fits_rand_value[] before its start. Usage: ./zdither [ZDITHER0] */
+#include <stdio.h>
+#include <stdlib.h>
+#include "fitsio.h"
+
+int main(int argc, char **argv) {
+    int status = 0, anynul = 0, seed = argc > 1 ? atoi(argv[1]) : 2147483647;
+    long naxes[2] = {64, 64};
+    static float img[64 * 64], out[64 * 64];
+    fitsfile *f;
+    for (int i = 0; i < 64 * 64; i++) img[i] = (float) ((i * 7919) % 1000) / 7.0f;
+    remove("zdither.fits");
+    fits_create_file(&f, "zdither.fits", &status);
+    fits_set_compression_type(f, GZIP_2, &status);
+    fits_set_quantize_level(f, 4.0, &status);
+    fits_set_dither_seed(f, 1, &status);
+    fits_create_img(f, FLOAT_IMG, 2, naxes, &status);
+    fits_write_img(f, TFLOAT, 1, 64 * 64, img, &status);
+    fits_close_file(f, &status);
+    /* Store the hostile ZDITHER0 in the compressed HDU's table header. */
+    fits_open_file(&f, "zdither.fits", READWRITE, &status);
+    fits_movabs_hdu(f, 2, NULL, &status);
+    fits_update_key(f, TINT, "ZDITHER0", &seed, NULL, &status);
+    fits_close_file(f, &status);
+    fits_open_file(&f, "zdither.fits", READONLY, &status);
+    fits_movabs_hdu(f, 2, NULL, &status);
+    fits_read_img(f, TFLOAT, 1, 64 * 64, NULL, out, &anynul, &status);
+    fits_close_file(f, &status);
+    if (status) fits_report_error(stderr, status);
+    printf("ZDITHER0=%d status=%d\n", seed, status);
+    return status;
+}
+```
+
+4.7.0 (ASan + UBSan):
+
+```text
+imcompress.c:6619:32: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+ERROR: AddressSanitizer: SEGV on unknown address 0x52dfffffcafc
+    #0 unquantize_i4r4 imcompress.c:7669
+    #1 imcomp_decompress_tile imcompress.c:6619
+    #2 fits_read_compressed_img imcompress.c:4660
+```
+
+The distribution's `libcfitsio.so.10` (Ubuntu 24.04) crashes the same way.
+Patched (`ZDITHER0` = 2147483647, -5, 1, 10000): status 0, no sanitizer
+report.

@@ -613,3 +613,32 @@ def test_write_error_at_flush_is_reported(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Failed to close" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("stored", "equivalent"),
+    [(2147483647, 3647), (-5, 9995)],
+    ids=["int32-max", "negative"],
+)
+def test_any_zdither0_decodes_inside_the_dither_table(tmp_path, stored, equivalent):
+    """zdither0-range: a tile's dither offsets start at table index (tile + ZDITHER0 - 2) mod
+    10000. CFITSIO summed the tile and ZDITHER0 in int: ZDITHER0 = 2**31 - 1
+    (a fuzzed file) overflowed to a negative index and read before the table
+    (a segfault about one read in twenty), as did a negative ZDITHER0. Any
+    value now decodes exactly as the in-range seed with the same index."""
+    rng = np.random.default_rng(3)
+    image = torch.from_numpy(rng.normal(size=(64, 80)).astype(np.float32))
+    ref = tmp_path / "ref.fits"
+    torchfits.write(
+        str(ref), image, compress="GZIP_2", quantize_level=4, dither_seed=equivalent
+    )
+    raw = bytearray(ref.read_bytes())
+    at = raw.index(b"ZDITHER0= ")
+    raw[at + 10 : at + 30] = f"{stored:>20d}".encode()
+    hostile = tmp_path / "hostile.fits"
+    hostile.write_bytes(bytes(raw))
+    assert torchfits.read_header(str(hostile), 1)["ZDITHER0"] == stored
+    for _ in range(20):  # the overflow crashed intermittently
+        assert torch.equal(
+            torchfits.read(str(hostile), hdu=1), torchfits.read(str(ref), hdu=1)
+        )
