@@ -118,9 +118,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         argv = sys.argv[1:] if argv is None else list(argv)
         command = _requested_command(argv)
-        # build_parser() without an argument when no command is named: tools
-        # (and tests) substitute a zero-argument build_parser.
-        parser = build_parser() if command is None else build_parser(command)
+        # Tools (and tests) substitute a zero-argument build_parser: pass the
+        # command only to a build_parser that takes it.
+        code_obj = getattr(build_parser, "__code__", None)
+        takes_command = code_obj is not None and code_obj.co_argcount > 0
+        parser = (
+            build_parser(command)
+            if command is not None and takes_command
+            else build_parser()
+        )
         args = parser.parse_args(argv)
         PROGRESS.enabled = bool(getattr(args, "progress", False))
         code = int(args.func(args))

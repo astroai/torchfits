@@ -88,3 +88,31 @@ def test_chunked_checksums_match_cfitsio(tmp_path):
     bad.write_bytes(bytes(raw))
     result = torchfits.verify_checksums(str(bad), hdu=0)
     assert not result["ok"]
+
+
+def test_progress_of_a_multi_hdu_file_never_goes_backwards(tmp_path, capfd, chatty):
+    import re as _re
+
+    src = tmp_path / "mef.fits"
+    torchfits.write(str(src), [torch.randn(1500, 512) for _ in range(3)])
+    out = tmp_path / "mef.fits.fz"
+    assert (
+        main(["compress", "--progress", "--algorithm", "RICE_1", str(src), str(out)])
+        == 0
+    )
+    err = capfd.readouterr().err
+    by_label: dict[str, list[int]] = {}
+    for label, pct in _re.findall(r"^  (.*?): (\d+)% \(", err, _re.M):
+        by_label.setdefault(label, []).append(int(pct))
+    assert by_label
+    assert all(series == sorted(series) for series in by_label.values()), by_label
+
+
+def test_a_zero_argument_build_parser_substitute_still_works(monkeypatch, tmp_path):
+    from torchfits.cli import main as cli_main
+
+    real = cli_main.build_parser
+    monkeypatch.setattr(cli_main, "build_parser", lambda: real())
+    path = tmp_path / "x.fits"
+    torchfits.write(str(path), torch.zeros(2, 2))
+    assert cli_main.main(["info", str(path)]) == 0

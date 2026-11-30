@@ -546,16 +546,25 @@ def native_progress(
     stop = threading.Event()
 
     def report() -> None:
+        # The native side plans each part (an image band, an HDU) as it
+        # starts: report the part in progress, so a percentage only rises
+        # under one label and a new part gets its own.
+        base = seen = part = 0
         while not stop.wait(NATIVE_PROGRESS_INTERVAL):
             done, planned = counters()
             done, planned = done - done0, planned - planned0
-            if planned > 0:
-                pct = min(100, 100 * done // planned)
-                print(
-                    f"  {label}: {pct}% ({done}/{planned} {unit})",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            if planned <= 0:
+                continue
+            if planned != seen:
+                base, seen, part = seen, planned, part + 1
+            total = planned - base
+            current = min(total, max(0, done - base))
+            tag = f" (part {part})" if part > 1 else ""
+            print(
+                f"  {label}{tag}: {100 * current // total}% ({current}/{total} {unit})",
+                file=sys.stderr,
+                flush=True,
+            )
 
     thread = threading.Thread(target=report, name="torchfits-progress", daemon=True)
     thread.start()
