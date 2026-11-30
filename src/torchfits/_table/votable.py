@@ -148,18 +148,9 @@ class _Field:
         return f"<FIELD {' '.join(attrs)}/>"
 
     def number(self, value: Any) -> str:
+        """One element of a variable-length array cell (see :meth:`cell`)."""
         if value is None:
-            if self.datatype in ("float", "double"):
-                return "NaN"
-            if self.datatype == "boolean":
-                return "?"
-            if self.null is not None:
-                return self.null
-            raise ValueError(
-                f"column {self.name!r}: a null array element of an integer "
-                "column has no VOTable form without a TNULL sentinel; fill it "
-                "or select other columns"
-            )
+            return self._null_text()
         if isinstance(value, bool):
             return "T" if value else "F"
         if isinstance(value, float):
@@ -175,13 +166,17 @@ class _Field:
                 return str(np.float32(value))
             return repr(value)
         if self.uint64 and value > 2**63 - 1:
-            raise ValueError(
-                f"column {self.name!r}: {value} does not fit VOTable's 64-bit "
-                "signed 'long'"
-            )
+            raise self._too_large(value)
         return str(value)
 
+    def _too_large(self, value: Any) -> ValueError:
+        return ValueError(
+            f"column {self.name!r}: {value} does not fit VOTable's 64-bit signed 'long'"
+        )
+
     def cell(self, value: Any) -> str:
+        """One text, time or variable-length array cell (the cells
+        :meth:`column_cells` does not format a column at a time)."""
         if value is None:
             return "<TD/>"
         if self.time:
@@ -189,17 +184,15 @@ class _Field:
             return f"<TD>{_xml_text(text)}</TD>"
         if self.text:
             return f"<TD>{_xml_text(str(value))}</TD>"
-        if self.array:
-            flat: list[Any] = []
-            stack = [value]
-            while stack:
-                item = stack.pop()
-                if isinstance(item, list):
-                    stack.extend(reversed(item))
-                else:
-                    flat.append(item)
-            return f"<TD>{' '.join(self.number(v) for v in flat)}</TD>"
-        return f"<TD>{self.number(value)}</TD>"
+        flat: list[Any] = []  # a variable-length array cell
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, list):
+                stack.extend(reversed(item))
+            else:
+                flat.append(item)
+        return f"<TD>{' '.join(self.number(v) for v in flat)}</TD>"
 
     # -- whole-column formatting ------------------------------------------
 
@@ -216,26 +209,13 @@ class _Field:
             column = column.combine_chunks()
         if self.text or self.arraysize and "*" in self.arraysize:
             return [self.cell(v) for v in column.to_pylist()]
+        from ._cell_shape import flat_slots
+
         rows = len(column)
-
-        def nulls(array: Any) -> Any:
-            return np.asarray(array.is_null().to_numpy(zero_copy_only=False))
-
-        cell_null = nulls(column)
-        values = column
-        level_nulls = []
-        while pa.types.is_fixed_size_list(values.type):
-            # The child slots of this slice, null cells included (flatten()
-            # drops a null cell's slots, which shifts every later row).
-            size = int(values.type.list_size)
-            level_nulls.append(nulls(values))
-            values = values.values.slice(values.offset * size, len(values) * size)
-        width = len(values) // rows if rows else 1
+        cell_null = np.asarray(column.is_null().to_numpy(zero_copy_only=False))
         # A null cell's slots are unspecified: they become nulls too.
-        elem_null = nulls(values)
-        for mask in level_nulls:
-            if mask.any():
-                elem_null = elem_null | np.repeat(mask, len(values) // len(mask))
+        values, elem_null = flat_slots(pa, column)
+        width = len(values) // rows if rows else 1
         if pa.types.is_boolean(values.type):
             raw = np.asarray(values.fill_null(False).to_numpy(zero_copy_only=False))
             text = np.where(raw, "T", "F").astype(object)
@@ -262,10 +242,7 @@ class _Field:
         if self.uint64 and len(values):
             top = pc.max(values).as_py()
             if top is not None and top > 2**63 - 1:
-                raise ValueError(
-                    f"column {self.name!r}: {top} does not fit VOTable's 64-bit "
-                    "signed 'long'"
-                )
+                raise self._too_large(top)
         text = np.asarray(
             pc.cast(values, pa.string()).to_numpy(zero_copy_only=False), dtype=object
         )

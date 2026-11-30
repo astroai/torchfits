@@ -598,6 +598,29 @@ def _free_sentinel(values: Any, dtype: Any) -> Optional[int]:
     return int(missing[0]) if missing.size else None
 
 
+def flat_slots(pa: Any, arr: Any) -> tuple[Any, Any]:
+    """``(leaf values, missing mask)`` of a (nested) fixed-size-list array.
+
+    Null cells keep their slots (``flatten()`` drops them, shifting every
+    later row), so ``len(values) == len(arr) * cell size``; a leaf is missing
+    when it is null or any cell holding it is. Other arrays come back as
+    they are, with their null mask.
+    """
+    import numpy as np
+
+    values = arr
+    level_nulls = []
+    while pa.types.is_fixed_size_list(values.type):
+        size = int(values.type.list_size)
+        level_nulls.append(values.is_null().to_numpy(zero_copy_only=False))
+        values = values.values.slice(values.offset * size, len(values) * size)
+    missing = np.asarray(values.is_null().to_numpy(zero_copy_only=False))
+    for nulls in level_nulls:
+        if len(nulls) and nulls.any():
+            missing = missing | np.repeat(nulls, len(values) // len(nulls))
+    return values, missing
+
+
 def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
     """A fixed-size-list (any depth) numeric column with nulls, made null-free.
 
@@ -624,23 +647,9 @@ def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
     if not (is_float or pa.types.is_integer(inner)):
         return column, None
     arr = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
-    size = math.prod(shape)
-    # Flatten through every level, keeping the slots of null cells (whose
-    # values are unspecified) so the layout stays fixed.
-    cell_null = np.zeros(len(arr) * size, dtype=bool)
-    values = arr
-    span = size
-    for _ in shape:
-        nulls = values.is_null().to_numpy(zero_copy_only=False)
-        if nulls.any():
-            cell_null |= np.repeat(nulls, span)
-        span //= int(values.type.list_size)
-        values = values.values.slice(
-            values.offset * values.type.list_size,
-            len(values) * values.type.list_size,
-        )
-    element_null = values.is_null().to_numpy(zero_copy_only=False)
-    missing = cell_null | element_null
+    # The slots of null cells (whose values are unspecified) stay, so the
+    # layout stays fixed.
+    values, missing = flat_slots(pa, arr)
     if not missing.any():
         return column, None
     if is_float:
