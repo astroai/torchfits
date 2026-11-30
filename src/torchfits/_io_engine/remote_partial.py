@@ -209,8 +209,8 @@ class Hdu:
 
     @property
     def is_table(self) -> bool:
-        # A tile-compressed table (ZTABLE) is read whole and decoded locally
-        # (torchfits._table.ztable): its rows are tiles, not table rows.
+        # A tile-compressed table (ZTABLE) is not a table here: its rows are
+        # tiles (see ensure_ztable_rows), decoded locally by _table.ztable.
         return (
             self.xtension == "TABLE" or self.xtension in BINARY_TABLE_XTENSIONS
         ) and not (self.is_compressed_image or self.is_compressed_table)
@@ -852,6 +852,8 @@ def ensure_ztable_rows(
     inside its compressed blocks; a read that needs one fetches the whole
     data unit, as does a table whose layout this cannot parse.
     """
+    from torchfits.fits_schema import parse_tform
+
     h = local.get(index)
     whole = [(h.data_start, h.data_end)]
     try:
@@ -866,9 +868,7 @@ def ensure_ztable_rows(
             names = [*columns, *extra]
     selected = _select_columns(all_columns, names) or all_columns
     if any(c.vla is None for c in selected) or any(
-        "P" in (h.text(f"ZFORM{c.index}") or "").upper()
-        or "Q" in (h.text(f"ZFORM{c.index}") or "").upper()
-        for c in selected
+        parse_tform(h.text(f"ZFORM{c.index}") or "").vla for c in selected
     ):
         local.ensure(whole)
         return
@@ -1002,7 +1002,9 @@ def localize_read(
             return local.path, target
         index = local.resolve(target, want_data=whole)
         h = local.get(index)
-        if (h.is_table or h.is_compressed_table) and mode != "image":
+        if mode != "image":
+            # Tables (plain or ZTABLE) fetch their rows; anything else its
+            # whole data unit.
             ensure_table_rows(
                 local,
                 index,
@@ -1160,12 +1162,11 @@ def remote_scan(
         h = local.get(index)
         if h.is_compressed_table:
             # The tiles of the scanned rows; the scan decodes them locally.
-            first = max(0, start_row - 1)
-            ensure_ztable_rows(
+            ensure_table_rows(
                 local,
                 index,
                 columns=columns,
-                row_ranges=[(first, 1 << 62 if num_rows < 0 else first + num_rows)],
+                row_ranges=row_ranges_for(start_row=start_row, num_rows=num_rows),
             )
             return RemoteScan(local, index, columns, 0, 0, 1)
         if not h.is_table:
