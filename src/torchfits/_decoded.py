@@ -51,6 +51,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import mmap
 import os
 import struct
@@ -610,42 +611,90 @@ def _write_array(
     return entry, offset + nbytes
 
 
+# Rows of a table read at a time when its blocks entry is derived (by
+# full-row bytes): memory stays bounded whatever the table's size.
+_TABLE_WINDOW_BYTES = 64 << 20
+
+
 def _write_table_columns(
     out: Any, cursor: int, src: Path, index: int, block_target: int
 ) -> tuple[dict[str, Any], int]:
     """Store the fixed-width columns of table HDU *index* of *src*.
 
     Each column is the tensor the table datasets hand out for it (the native
-    columnar read: stored TNULL values, character columns as ``uint8`` bytes);
-    variable-length columns are not stored, and ``complete`` says whether
-    every column was. Returns the table's index entry and the new cursor.
+    columnar read: stored TNULL values, character columns as ``uint8`` bytes),
+    one page-aligned array per column. The table is read a window of rows at
+    a time (``_TABLE_WINDOW_BYTES``) and each column's window is written in
+    place, with one CRC-32 block per window. Variable-length columns are not
+    stored (nor read), and ``complete`` says whether every column was.
+    Returns the table's index entry and the new cursor.
     """
     import torch
 
     from torchfits.data import _native_table_read
+    from torchfits.fits_schema import iter_table_columns
 
     from torchfits._table import ztable
 
-    from torchfits.fits_schema import iter_table_columns
-
+    del block_target  # blocks follow the read windows
     try:
         # A tile-compressed table (ZTABLE) is decoded first, as the datasets
-        # read it. Variable-length columns are not stored: only the others
-        # are read.
+        # read it.
         path, hdu = ztable.localize(str(src), index)
-        order = list(iter_table_columns(ztable.stored_table_header(str(path), hdu)))
+        header = ztable.stored_table_header(str(path), hdu)
+        order = list(iter_table_columns(header))
         fixed = [col.name for col in order if not col.tform_info.vla]
-        chunk = _native_table_read(str(path), int(hdu), fixed, True) if fixed else {}
+        nrows = int(header.get("NAXIS2", 0))
+        window = max(1, _TABLE_WINDOW_BYTES // max(int(header.get("NAXIS1", 0)), 1))
+
+        def rows(start: int) -> dict[str, Any] | None:
+            span = (start, min(window, nrows - start)) if nrows else None
+            # The buffered reader: a mapping of the source would keep every
+            # page read so far resident for the whole derivation.
+            return _native_table_read(str(path), int(hdu), fixed, False, window=span)
+
+        first = rows(0) if fixed else {}
     except Exception as exc:  # a table the native reader refuses: not stored
         _log.debug("blocks layout: table HDU %d of %s not stored: %s", index, src, exc)
         return {"columns": {}, "complete": False}, cursor
+    if first is None:
+        return {"columns": {}, "complete": False}, cursor
     columns: dict[str, Any] = {}
-    nrows = None
-    for name, value in (chunk or {}).items():
+    row_bytes: dict[str, int] = {}
+    for name, value in first.items():
         if not isinstance(value, torch.Tensor) or value.dim() == 0:
             continue
-        columns[name], cursor = _write_array(out, cursor, value, block_target)
-        nrows = int(value.shape[0])
+        cell = list(value.shape[1:])
+        row_bytes[name] = value.element_size() * math.prod(cell)
+        nbytes = row_bytes[name] * nrows
+        offset = _align(cursor, _HUGE_ALIGN if nbytes >= _HUGE_ARRAY else PAGE)
+        columns[name] = {
+            "dtype": str(value.dtype).removeprefix("torch."),
+            "shape": [nrows, *cell],
+            "offset": offset,
+            "nbytes": nbytes,
+            "block_rows": window,
+            "blocks": [],
+        }
+        cursor = offset + nbytes
+
+    def store(chunk: dict[str, Any], start: int) -> None:
+        for name, entry in columns.items():
+            buf = _tensor_bytes(chunk[name].contiguous())
+            at = entry["offset"] + start * row_bytes[name]
+            out.seek(at)
+            out.write(buf)
+            entry["blocks"].append([at, len(buf), zlib.crc32(buf)])
+
+    store(first, 0)
+    del first
+    for start in range(window, nrows, window):
+        chunk = rows(start)
+        if chunk is None:
+            raise ValueError(f"{src}: table HDU {index} changed while it was stored")
+        store(chunk, start)
+        del chunk
+    out.seek(cursor)
     return {
         "columns": columns,
         "nrows": nrows,
@@ -833,29 +882,40 @@ _verified_memo: dict[str, tuple[int, int, int]] = {}
 
 
 def verify_blocks(path: Path, index: BlocksIndex | None = None) -> None:
-    """Check every block's CRC-32; raise :class:`IntegrityError` on mismatch."""
+    """Check every block's CRC-32; raise :class:`IntegrityError` on mismatch.
+
+    Blocks are read through one bounded buffer, not mapped: a check of a
+    large entry keeps no more than the buffer resident.
+    """
     index = index or open_blocks(path)
+    chunk = bytearray(8 << 20)
     with open(path, "rb") as handle:
-        size = os.fstat(handle.fileno()).st_size
+        fd = handle.fileno()
+        size = os.fstat(fd).st_size
         if size == 0:
             raise IntegrityError(errno.EIO, f"{path}: empty blocks entry")
-        with mmap.mmap(handle.fileno(), size, access=mmap.ACCESS_READ) as view:
-            arrays = [
-                (entry, array)
-                for entry in index.doc["hdus"]
-                for array in (entry, *entry.get("columns", {}).values())
-            ]
-            for entry, array in arrays:
-                for number, (offset, length, crc) in enumerate(array.get("blocks", ())):
-                    if (
-                        offset + length > size
-                        or zlib.crc32(view[offset : offset + length]) != crc
-                    ):
-                        raise IntegrityError(
-                            errno.EIO,
-                            f"{path}: block {number} of HDU {entry['index']} "
-                            "fails its checksum",
-                        )
+        arrays = [
+            (entry, array)
+            for entry in index.doc["hdus"]
+            for array in (entry, *entry.get("columns", {}).values())
+        ]
+        for entry, array in arrays:
+            for number, (offset, length, crc) in enumerate(array.get("blocks", ())):
+                value = 0
+                done = 0
+                while done < length and offset + length <= size:
+                    view = memoryview(chunk)[: min(len(chunk), length - done)]
+                    got = _posix.preadv(fd, [view], offset + done)
+                    if got <= 0:
+                        break
+                    value = zlib.crc32(view[:got], value)
+                    done += got
+                if done != length or value != crc:
+                    raise IntegrityError(
+                        errno.EIO,
+                        f"{path}: block {number} of HDU {entry['index']} "
+                        "fails its checksum",
+                    )
 
 
 def _verify_once(path: Path, index: BlocksIndex) -> None:

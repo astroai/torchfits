@@ -258,3 +258,40 @@ def test_a_numpy_integer_hdu_uses_the_entry(table, monkeypatch):
     FitsTableDataset(table, return_label=False, cache_layout="blocks")  # derive
     index = _decoded.open_blocks(_entry_of(table))
     assert index.table(np.int64(1)) is index.table(1) is not None
+
+
+def test_a_table_entry_is_derived_a_window_at_a_time(tmp_path, monkeypatch):
+    """Deriving a table's blocks entry reads a bounded window of rows at a
+    time (it used to read the whole table into memory)."""
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    monkeypatch.setattr(_decoded, "_TABLE_WINDOW_BYTES", 1000)
+    path = str(tmp_path / "w.fits")
+    rng = np.random.default_rng(3)
+    torchfits.table.write(
+        path,
+        {
+            "A": np.arange(997, dtype=np.int64),
+            "V": rng.normal(size=(997, 3)).astype(np.float32),
+            "S": np.array([f"r{i}".encode() for i in range(997)]),
+        },
+    )
+    import torchfits.data as data
+
+    windows = []
+    real = data._native_table_read
+
+    def spy(*args, **kwargs):
+        windows.append(kwargs.get("window"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(data, "_native_table_read", spy)
+    ds = FitsTableDataset(path, return_label=False, cache_layout="blocks")
+    monkeypatch.setattr(data, "_native_table_read", real)
+    assert len([w for w in windows if w is not None]) > 10
+    assert all(w is None or w[1] <= 1000 for w in windows)
+    plain = FitsTableDataset(path, return_label=False)
+    assert all(_same(plain[i], ds[i]) for i in range(0, 997, 13))
+    stored = _decoded.open_blocks(_entry_of(path)).table(1)
+    assert len(stored["columns"]["A"]["blocks"]) > 10
+    _decoded.verify_blocks(_entry_of(path))
