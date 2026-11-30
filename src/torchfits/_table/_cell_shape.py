@@ -667,33 +667,6 @@ def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
     return out, sentinel
 
 
-def reject_boolean_nulls_in_columns(data: Any) -> None:
-    """:func:`reject_boolean_nulls` for a pandas frame or a column dict: a
-    nullable ``boolean`` column, or a list of bools holding ``None``."""
-    columns: Any = None
-    if hasattr(data, "items") and hasattr(data, "dtypes"):  # pandas DataFrame
-        for name, col in data.items():
-            if str(col.dtype) == "boolean" and bool(col.isna().any()):
-                _raise_boolean_nulls(str(name))
-        return
-    if isinstance(data, dict):
-        columns = data
-    if not columns:
-        return
-    for name, values in columns.items():
-        if isinstance(values, (list, tuple)) and any(v is None for v in values):
-            rest = [v for v in values if v is not None]
-            if rest and all(isinstance(v, bool) for v in rest):
-                _raise_boolean_nulls(str(name))
-
-
-def _raise_boolean_nulls(name: str) -> None:
-    raise ValueError(
-        f"column {name!r} has null values; FITS logical columns are written "
-        "without nulls (fill them, or write the column as an integer type)"
-    )
-
-
 def fill_table_cell_nulls(
     data: Any, schema: Optional[dict[str, Any]]
 ) -> tuple[Any, Any]:
@@ -711,7 +684,6 @@ def fill_table_cell_nulls(
     new_schema = schema
     for i, field in enumerate(data.schema):
         column = data.column(i)
-        reject_boolean_nulls(pa, field.name, column)
         if not pa.types.is_fixed_size_list(field.type) or not _has_nulls(pa, column):
             continue
         meta = (schema or {}).get(field.name) or {}
@@ -727,16 +699,6 @@ def fill_table_cell_nulls(
             new_schema = {k: dict(v) for k, v in (new_schema or {}).items()}
             new_schema.setdefault(field.name, {})["tnull"] = sentinel
     return data, new_schema
-
-
-def reject_boolean_nulls(pa: Any, name: str, column: Any) -> None:
-    """Refuse nulls in a boolean column, scalar or vector / N-D: FITS logical
-    columns are written without nulls (``ValueError`` naming the column)."""
-    inner = column.type
-    while pa.types.is_fixed_size_list(inner):
-        inner = inner.value_type
-    if pa.types.is_boolean(inner) and _has_nulls(pa, column):
-        _raise_boolean_nulls(name)
 
 
 def _has_nulls(pa: Any, column: Any) -> bool:

@@ -26,7 +26,7 @@ import abc
 import os
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any, Callable, Optional, Self
+from typing import Any, Callable, NoReturn, Optional, Self
 
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
@@ -34,6 +34,13 @@ _EMPTY_STREAM = (
     "no batches were written: an empty stream with no schema cannot define the "
     "table layout"
 )
+
+
+def _raise_tnull_exhausted(name: str, typ: Any) -> NoReturn:
+    raise ValueError(
+        f"column {name!r} has null values and uses every {typ} value; "
+        f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
+    )
 
 
 class _Abandoned(Exception):
@@ -420,17 +427,9 @@ class _StreamTableWriter(TableWriter):
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        tnull = self._user_tnull(name)
+        tnull = self._known_tnull(name)
         if tnull is not None:
-            return int(tnull)
-        if name in self._auto_tnull:
-            return self._auto_tnull[name]
-        if self._native is not None:
-            raise ValueError(
-                f"column {name!r} has null values but no TNULL: its first batch "
-                "had no nulls, so the column was laid out without one; pass "
-                f"schema={{{name!r}: {{'tnull': <sentinel>}}}} to store them"
-            )
+            return tnull
         info = np.iinfo(col.type.to_pandas_dtype())
         bounds = pc.min_max(col)
         lo, hi = bounds["min"].as_py(), bounds["max"].as_py()
@@ -453,10 +452,23 @@ class _StreamTableWriter(TableWriter):
             if free.size:
                 self._auto_tnull[name] = int(free[0])
                 return int(free[0])
-        raise ValueError(
-            f"column {name!r} has null values and uses every {col.type} value; "
-            f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
-        )
+        _raise_tnull_exhausted(name, col.type)
+
+    def _known_tnull(self, name: str) -> Optional[int]:
+        """The TNULL of column *name*: the schema's, else the one this writer
+        chose; ``None`` while the first batch can still choose one."""
+        tnull = self._user_tnull(name)
+        if tnull is not None:
+            return int(tnull)
+        if name in self._auto_tnull:
+            return self._auto_tnull[name]
+        if self._native is not None:
+            raise ValueError(
+                f"column {name!r} has null values but no TNULL: its first batch "
+                "had no nulls, so the column was laid out without one; pass "
+                f"schema={{{name!r}: {{'tnull': <sentinel>}}}} to store them"
+            )
+        return None
 
     def _fill_vector_nulls(self, name: str, col: Any) -> Any:
         """A vector / N-D numeric column's nulls, stored as ``table.write`` does
@@ -475,21 +487,10 @@ class _StreamTableWriter(TableWriter):
             return fill_cell_nulls(pa, col)[0]
         if not pa.types.is_integer(inner):
             return col  # booleans and strings: handled by the generic path
-        tnull = self._user_tnull(name)
-        if tnull is None:
-            tnull = self._auto_tnull.get(name)
-        if tnull is None and self._native is not None:
-            raise ValueError(
-                f"column {name!r} has null values but no TNULL: its first batch "
-                "had no nulls, so the column was laid out without one; pass "
-                f"schema={{{name!r}: {{'tnull': <sentinel>}}}} to store them"
-            )
+        tnull = self._known_tnull(name)
         filled, sentinel = fill_cell_nulls(pa, col, tnull)
         if filled is col:
-            raise ValueError(
-                f"column {name!r} has null values and uses every {inner} value; "
-                f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
-            )
+            _raise_tnull_exhausted(name, inner)
         if tnull is None and sentinel is not None:
             self._auto_tnull[name] = int(sentinel)
         return filled
@@ -528,6 +529,13 @@ class _StreamTableWriter(TableWriter):
             )
 
     def _batch_columns(self, batch: Any) -> dict[str, Any]:
+        from .._io_engine._write_helpers import reject_boolean_nulls
+
+        cols = self._raw_batch_columns(batch)
+        reject_boolean_nulls(cols)
+        return cols
+
+    def _raw_batch_columns(self, batch: Any) -> dict[str, Any]:
         if hasattr(batch, "column_names") and hasattr(batch, "column"):
             return self._arrow_columns(batch)
         if isinstance(batch, Mapping):
@@ -568,16 +576,12 @@ class _StreamTableWriter(TableWriter):
         for i, name in enumerate(names):
             col = batch.column(i)
             typ = col.type
-            if pa.types.is_integer(typ) or pa.types.is_fixed_size_list(typ):
-                self._check_auto_tnull(name, col)
-            if pa.types.is_fixed_size_list(typ) or pa.types.is_boolean(typ):
-                from ._cell_shape import reject_boolean_nulls
-
-                reject_boolean_nulls(pa, name, col)
             if pa.types.is_fixed_size_list(typ):
+                self._check_auto_tnull(name, col)
                 col = self._fill_vector_nulls(name, col)
-            if col.null_count:
-                if pa.types.is_integer(typ):
+            elif pa.types.is_integer(typ):
+                self._check_auto_tnull(name, col)
+                if col.null_count:
                     tnull = self._null_sentinel(name, col)
                     col = pc.fill_null(col, pa.scalar(int(tnull), type=typ))
             if len(col) == 0 and (

@@ -12,7 +12,7 @@ from .._errors import HDUNotFoundError
 from .._io_engine._hdu_lookup import call_with_lookup
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
 from .._progress import Progress
-from .write_stream import TableWriter
+from .write_stream import TableWriter, _StreamTableWriter
 
 # Internal write/mutation helpers re-exported on torchfits.io (not a public API).
 # Crossing _table → io → _io_engine is intentional package-internal wiring.
@@ -149,9 +149,8 @@ def _write_single_table(
             "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
             "use compress='BZIP2_1' for tile compression inside the file."
         )
-    from ._cell_shape import fill_table_cell_nulls, reject_boolean_nulls_in_columns
+    from ._cell_shape import fill_table_cell_nulls
 
-    reject_boolean_nulls_in_columns(data)
     # Nulls in vector / N-D Arrow cells: NaN or a TNULL sentinel, so the
     # column keeps its fixed TFORM instead of turning variable-length.
     data, schema = fill_table_cell_nulls(data, schema)
@@ -333,8 +332,6 @@ def writer(
     ``compress=`` / ``tile_rows=`` tile-compress the table on close, as in
     :func:`write`.
     """
-    from .write_stream import _StreamTableWriter
-
     if compress is not None and compress is not False:
         _check_table_compression(compress, tile_rows, table_type)
         if append:
@@ -453,8 +450,6 @@ class _CompressingTableWriter(TableWriter):
         tile_rows: Any,
         **kwargs: Any,
     ) -> None:
-        from .write_stream import _StreamTableWriter
-
         path = os.fspath(path)
         if not overwrite and os.path.exists(path):
             raise FileExistsError(

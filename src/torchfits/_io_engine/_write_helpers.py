@@ -529,6 +529,7 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
     that, ``to_pylist``.
     """
     from .._table._cell_shape import (
+        _has_nulls,
         arrow_cell_values,
         arrow_metadata_cells,
         arrow_unnest,
@@ -537,6 +538,12 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
     try:
         import pyarrow as pa
 
+        inner = column.type
+        while pa.types.is_fixed_size_list(inner) or pa.types.is_list(inner):
+            inner = inner.value_type
+        if pa.types.is_boolean(inner) and _has_nulls(pa, column):
+            # Arrow knows the type even when every value is null.
+            raise _boolean_nulls_error(field.name if field is not None else "?")
         cells = arrow_cell_values(pa, column, field)
         if cells is not None:
             return cells
@@ -1143,12 +1150,59 @@ def _decode_col_string(x: Any) -> str:
     return str(x)
 
 
+def _is_null(value: Any) -> bool:
+    return value is None or type(value).__name__ == "NAType"  # pandas.NA
+
+
+def _boolean_nulls_error(name: str) -> ValueError:
+    return ValueError(
+        f"column {name!r} has null values; FITS logical columns are written "
+        "without nulls (fill them, or write the column as an integer type)"
+    )
+
+
+def reject_boolean_nulls(table_dict: Dict[str, Any]) -> None:
+    """Refuse a boolean column -- scalar or vector cells -- holding nulls.
+
+    FITS logical columns are written without nulls. Every table write
+    normalizes its columns through here, whatever the input type (Arrow,
+    pandas, dict of lists), so this is the one place the rule lives. Only
+    object/list columns are looked at, and only past their first non-null
+    value when that value is a bool.
+    """
+    import numpy as np
+
+    for name, value in table_dict.items():
+        if isinstance(value, np.ndarray) and value.dtype != np.object_:
+            continue
+        if not isinstance(value, (list, tuple, np.ndarray)):
+            continue
+
+        def cells() -> Any:
+            for item in value:
+                if isinstance(item, (list, tuple, np.ndarray)):
+                    yield from item
+                else:
+                    yield item
+
+        # Numeric columns stop at their first value; only a boolean one is
+        # scanned for nulls.
+        first = next((x for x in cells() if not _is_null(x)), None)
+        if isinstance(first, (bool, np.bool_)) and any(_is_null(x) for x in cells()):
+            raise _boolean_nulls_error(name)
+
+
 def _can_use_cpp_table_writer(table_dict: Dict[str, Any]) -> bool:
-    """Return True when all table columns can use the fast C++ writer."""
+    """Return True when all table columns can use the fast C++ writer.
+
+    A boolean column with nulls raises (see :func:`reject_boolean_nulls`)
+    rather than reporting a generic unsupported column.
+    """
     import numpy as np
 
     if not table_dict:
         return False
+    reject_boolean_nulls(table_dict)
 
     for value in table_dict.values():
         if is_tensor(value):
@@ -1731,6 +1785,7 @@ def _normalize_cpp_table_data(
     """
     import numpy as np
 
+    reject_boolean_nulls(table_dict)
     out: Dict[str, Any] = {}
     for name, value in table_dict.items():
         if isinstance(value, (list, tuple)):
