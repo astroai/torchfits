@@ -756,18 +756,36 @@ def _column_indices(
     return frozenset(wanted)
 
 
+def tile_spans(
+    nrows: int, tile_rows: int, row_ranges: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Half-open, sorted, merged row-tile ranges holding *row_ranges* of a
+    table of *nrows* rows tiled every *tile_rows* rows (the decoder and the
+    remote prefetcher map rows to tiles through this one function)."""
+    spans: list[tuple[int, int]] = []
+    for a, b in sorted(row_ranges):
+        a = max(0, int(a))
+        b = min(nrows, int(b))
+        if b <= a:
+            continue
+        first, stop = a // tile_rows, (b - 1) // tile_rows + 1
+        if spans and first <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], stop))
+        else:
+            spans.append((first, stop))
+    return spans
+
+
 def _tile_set(
     geom: _TableGeometry, row_ranges: Optional[Sequence[tuple[int, int]]]
 ) -> Optional[frozenset[int]]:
     if row_ranges is None:
         return None
-    tiles: set[int] = set()
-    for a, b in row_ranges:
-        a = max(0, int(a))
-        b = min(geom.naxis2, int(b))
-        if b <= a:
-            continue
-        tiles.update(range(a // geom.tile_rows, (b - 1) // geom.tile_rows + 1))
+    tiles = {
+        t
+        for first, stop in tile_spans(geom.naxis2, geom.tile_rows, row_ranges)
+        for t in range(first, stop)
+    }
     if len(tiles) >= geom.ntiles:
         return None
     return frozenset(tiles)

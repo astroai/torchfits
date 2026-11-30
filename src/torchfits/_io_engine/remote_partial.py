@@ -872,16 +872,16 @@ def ensure_ztable_rows(
     ):
         local.ensure(whole)
         return
+    from torchfits._table.ztable import tile_spans
+
     nrows = h.int("ZNAXIS2", 0)
     ntiles = h.int("NAXIS2", 0)
-    tile = max(1, h.int("ZTILELEN", 1))
-    if row_ranges is None:
-        row_ranges = [(0, nrows)]
-    tiles = coalesce(
-        (max(0, a) // tile, min(ntiles, (min(nrows, b) - 1) // tile + 1))
-        for a, b in row_ranges
-        if min(nrows, b) > max(0, a)
-    )
+    tile = h.int("ZTILELEN", 0)
+    if nrows > 0 and tile < 1:
+        local.ensure(whole)  # corrupt: the decoder reports it from the bytes
+        return
+    tile = min(max(tile, 1), max(nrows, 1))  # as ztable._geometry clamps it
+    tiles = tile_spans(nrows, tile, row_ranges or [(0, nrows)])
     # The decoder reads every tile's descriptor row (16 bytes per column and
     # tile): fetch them all, then only the wanted blocks of the heap.
     local.ensure([(h.data_start, h.data_start + h.int("NAXIS1") * ntiles)])
