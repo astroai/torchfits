@@ -1232,8 +1232,11 @@ inputs, to a path or a text file object. Each column is declared with the
 VOTable `datatype` that holds it exactly (`boolean`, `unsignedByte`, `short`,
 `int`, `long`, `float`, `double`, `char`; timestamps as ISO 8601 `char` with
 `xtype="timestamp"`), with `unit` from `TUNITn` and `arraysize` from vector
-cells (their `TDIMn` shape when they have one); nulls are empty cells and
-float NaN is `NaN`. `name` sets `<TABLE name=>` (default: a FITS input's
+cells (their `TDIMn` shape when they have one); a null scalar is an empty
+cell and float NaN is `NaN`. Inside an array cell a null boolean is `?` and a
+null integer is the column's `TNULLn`, declared as `<VALUES null=...>` (an
+integer array with nulls and no unscaled `TNULLn` raises `ValueError` naming
+the column). `name` sets `<TABLE name=>` (default: a FITS input's
 `EXTNAME`). A column VOTable cannot hold (a decimal, an array of strings)
 raises `TypeError` naming it, and a `uint64` value past `2**63 - 1` raises
 `ValueError`, before anything is published.

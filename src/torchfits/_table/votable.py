@@ -60,6 +60,17 @@ def _scalar_datatype(pa: Any, typ: Any, name: str) -> str:
     )
 
 
+def _identity_scale(meta: Any) -> bool:
+    """True when a column's stored integers are its values (no TSCAL/TZERO,
+    or the identity 1 / 0)."""
+    try:
+        scale = float(meta.get(b"fits_tscal", b"1"))
+        zero = float(meta.get(b"fits_tzero", b"0"))
+    except ValueError:
+        return False
+    return scale == 1.0 and zero == 0.0
+
+
 class _Field:
     """How one column is declared and how its cells are written."""
 
@@ -122,6 +133,21 @@ class _Field:
         self.arraysize = "x".join(sizes) if sizes else None
         unit = meta.get(b"fits_tunit") or meta.get(b"unit")
         self.unit = unit.decode("utf-8", "replace").strip() if unit else None
+        # An empty cell is a null scalar, but an array element has no empty
+        # form: integer arrays declare a sentinel in <VALUES null=...> -- the
+        # column's FITS TNULL, when the values are its stored integers (no
+        # TSCAL/TZERO) -- and booleans use VOTable's '?'.
+        self.null: Optional[str] = None
+        tnull = meta.get(b"fits_tnull")
+        if (
+            self.array
+            and self.datatype in ("unsignedByte", "short", "int", "long")
+            and tnull is not None
+            and _identity_scale(meta)
+        ):
+            text = tnull.decode("ascii", "replace").strip()
+            if re.fullmatch(r"[+-]?[0-9]+", text):
+                self.null = str(int(text))
 
     def declaration(self) -> str:
         attrs = [f'name="{_xml_attr(self.name)}"', f'datatype="{self.datatype}"']
@@ -131,11 +157,23 @@ class _Field:
             attrs.append('xtype="timestamp"')
         if self.unit:
             attrs.append(f'unit="{_xml_attr(self.unit)}"')
+        if self.null is not None:
+            return f'<FIELD {" ".join(attrs)}><VALUES null="{self.null}"/></FIELD>'
         return f"<FIELD {' '.join(attrs)}/>"
 
     def number(self, value: Any) -> str:
         if value is None:
-            return "NaN" if self.datatype in ("float", "double") else ""
+            if self.datatype in ("float", "double"):
+                return "NaN"
+            if self.datatype == "boolean":
+                return "?"
+            if self.null is not None:
+                return self.null
+            raise ValueError(
+                f"column {self.name!r}: a null array element of an integer "
+                "column has no VOTable form without a TNULL sentinel; fill it "
+                "or select other columns"
+            )
         if isinstance(value, bool):
             return "T" if value else "F"
         if isinstance(value, float):

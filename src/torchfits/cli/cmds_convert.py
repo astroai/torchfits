@@ -732,9 +732,12 @@ def _convert_table(args: argparse.Namespace, fmt: str) -> int:
         elif fmt == "votable":
             try:
                 tf_table.write_votable(args.output, source, stream=True, **selection)
-            except TypeError as exc:
-                # A column VOTable cannot hold: name it (usage, exit 2).
-                raise UsageError(str(exc)) from exc
+            except (TypeError, ValueError) as exc:
+                # A column or value VOTable cannot hold (the writer names
+                # it), or a --where error only the data revealed: usage,
+                # exit 2. The atomic writer left the output untouched.
+                prefix = "--where: " if where and "column" not in str(exc) else ""
+                raise UsageError(f"{prefix}{exc}") from exc
         else:
             raise UsageError(f"unsupported table format: {fmt}")
     except ValueError as exc:

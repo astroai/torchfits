@@ -126,3 +126,37 @@ def test_votable_reads_back_with_astropy(tmp_path, catalog):
     assert str(back["RA"].unit) == "deg"
     assert back["VEC"].shape == (5, 3, 2)
     assert math.isnan(back["MAG"][1])
+
+
+def test_null_array_elements_use_a_declared_sentinel(tmp_path):
+    """An array element has no empty form: integer arrays declare their FITS
+    TNULL in <VALUES null=...>, booleans use '?', and an integer array with
+    no sentinel is refused before anything is published."""
+    path = tmp_path / "tn.fits"
+    torchfits.table.write(
+        str(path),
+        pa.table({"iv": pa.array([[1, None], [3, 4]], type=pa.list_(pa.int32(), 2))}),
+    )
+    out = tmp_path / "tn.vot"
+    torchfits.table.write_votable(str(out), str(path))
+    root, _, fields, rows = _parse(out.read_text())
+    values = root.find("v:RESOURCE/v:TABLE/v:FIELD/v:VALUES", NS)
+    assert values is not None and values.get("null") == str(-(2**31))
+    assert rows[0] == [f"1 {-(2**31)}"] and rows[1] == ["3 4"]
+    buf = io.StringIO()
+    flags = pa.array([[True, None]], type=pa.list_(pa.bool_(), 2))
+    torchfits.table.write_votable(buf, pa.table({"b": flags}))
+    assert _parse(buf.getvalue())[3] == [["T ?"]]
+    bare = pa.table({"iv": pa.array([[1, None]], type=pa.list_(pa.int32(), 2))})
+    with pytest.raises(ValueError, match="'iv'"):
+        torchfits.table.write_votable(str(tmp_path / "bare.vot"), bare)
+    assert not (tmp_path / "bare.vot").exists()
+
+
+def test_convert_reports_unrepresentable_values_as_usage_errors(tmp_path):
+    path = tmp_path / "u.fits"
+    torchfits.table.write(
+        str(path), pa.table({"u": pa.array([2**64 - 1], type=pa.uint64())})
+    )
+    assert main(["convert", str(path), str(tmp_path / "u.vot")]) == 2
+    assert not (tmp_path / "u.vot").exists()
