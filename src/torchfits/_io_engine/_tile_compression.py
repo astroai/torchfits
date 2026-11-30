@@ -360,6 +360,31 @@ def require_quantizable_image(
         )
 
 
+def integer_values_as_float(data: Any, cards: Any) -> Any:
+    """Integer storage values *data* (a tensor) as float32 physical values:
+    ``raw * BSCALE + BZERO`` from *cards*, NaN where ``raw == BLANK``."""
+    import torch
+
+    def _number(key: str, default: float) -> float:
+        value = cards.get(key)
+        return default if value is None else float(value)
+
+    bscale = _number("BSCALE", 1.0)
+    bzero = _number("BZERO", 0.0)
+    raw = data
+    if data.dtype == torch.int8:
+        # Signed-byte convention: CFITSIO stores the int8 tensor's values as
+        # unsigned bytes (value + 128) under BZERO = -128.
+        raw = data.to(torch.int16) + 128
+        if "BZERO" not in cards:
+            bzero = -128.0
+    values = raw.to(torch.float64) * bscale + bzero
+    blank = cards.get("BLANK")
+    if blank is not None:
+        values = values.masked_fill(raw == int(blank), float("nan"))
+    return values.to(torch.float32)
+
+
 def integer_image_as_float(hdu_dict: Dict[str, Any]) -> bool:
     """Turn an integer image payload into float32 physical values (fpack -i2f).
 
@@ -381,29 +406,10 @@ def integer_image_as_float(hdu_dict: Dict[str, Any]) -> bool:
         data = torch.as_tensor(data)
     if not is_tensor(data) or data.is_floating_point() or data.is_complex():
         return False
-    import torch
-
     replay = hdu_dict.get("_replay")
     cards = replay if replay is not None else Header()
-
-    def _number(key: str, default: float) -> float:
-        value = cards.get(key)
-        return default if value is None else float(value)
-
-    bscale = _number("BSCALE", 1.0)
-    bzero = _number("BZERO", 0.0)
-    raw = data
-    if data.dtype == torch.int8:
-        # Signed-byte convention: CFITSIO stores the int8 tensor's values as
-        # unsigned bytes (value + 128) under BZERO = -128.
-        raw = data.to(torch.int16) + 128
-        if "BZERO" not in cards:
-            bzero = -128.0
-    values = raw.to(torch.float64) * bscale + bzero
-    blank = cards.get("BLANK")
-    if blank is not None:
-        values = values.masked_fill(raw == int(blank), float("nan"))
-    hdu_dict["data"] = values.to(torch.float32)
+    values = integer_values_as_float(data, cards)
+    hdu_dict["data"] = values
     filtered = _filter_header_cards(cards, _INTEGER_SCALE_CARDS)
     hdu_dict["_replay"] = filtered
     hdu_dict["header"] = _cpp_header_mapping(filtered)

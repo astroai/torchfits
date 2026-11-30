@@ -300,7 +300,7 @@ class ImageWriter:
         self._plio_check = False
         # int_to_float on an integer image: each band is converted to float32
         # physical values (fpack -i2f), exactly as write(int_to_float=True).
-        self._i2f_header: Any = None
+        self._i2f_cards: Any = None
         self._int_to_float = bool(
             options is not None
             and options.int_to_float
@@ -503,7 +503,8 @@ class ImageWriter:
             _reject_small_default_hcompress_tile,
             _sanitize_header_for_compressed_write,
         )
-        from ._tile_compression import require_quantizable_image
+        from ..hdu import Header
+        from ._tile_compression import integer_image_as_float, require_quantizable_image
         from ._write_helpers import _image_hdu_dict_for_fits_write
 
         if len(self._shape) > 3:
@@ -522,31 +523,44 @@ class ImageWriter:
             options, proto.is_floating_point() or self._int_to_float
         )
         if self._int_to_float:
-            self._begin_int_to_float(header, options, proto)
-            return
-        if algorithm == "PLIO_1" and proto.is_floating_point():
-            _reject_plio_float(1)
-        name = str(self._dtype).removeprefix("torch.")
-        # Storage exactly as write(compress=) hands it to CFITSIO: unsigned
-        # images as signed storage plus replayed BSCALE/BZERO, except uint16
-        # under PLIO (which cannot store the negative codes).
-        storage = name
-        if name in ("uint16", "uint32") and not (
-            name == "uint16" and self._algorithm == "PLIO_1"
-        ):
-            storage = {"uint16": "int16", "uint32": "int32"}[name]
-            self._stream_flip = _STORAGE[name][2]
-        else:
+            # fpack -i2f: a float32 stream; each band is converted on write.
+            storage = "float32"
             self._stream_flip = None
+        else:
+            if algorithm == "PLIO_1" and proto.is_floating_point():
+                _reject_plio_float(1)
+            name = str(self._dtype).removeprefix("torch.")
+            # Storage exactly as write(compress=) hands it to CFITSIO: unsigned
+            # images as signed storage plus replayed BSCALE/BZERO, except
+            # uint16 under PLIO (which cannot store the negative codes).
+            storage = name
+            if name in ("uint16", "uint32") and not (
+                name == "uint16" and self._algorithm == "PLIO_1"
+            ):
+                storage = {"uint16": "int16", "uint32": "int32"}[name]
+                self._stream_flip = _STORAGE[name][2]
+            else:
+                self._stream_flip = None
         self._stream_dtype = storage
         self._plio_check = self._algorithm == "PLIO_1" and storage in ("int16", "int32")
         hdu_dict = _image_hdu_dict_for_fits_write(
             torch.empty((0,) * len(self._shape), dtype=self._dtype), header
         )
+        if self._int_to_float:
+            # The storage cards each band converts with, then the float
+            # image's header (without BSCALE/BZERO/BLANK).
+            self._i2f_cards = hdu_dict.get("_replay") or Header()
+            integer_image_as_float(hdu_dict)
+            proto = torch.empty((), dtype=torch.float32).expand(self._shape)
         replay = hdu_dict.get("_replay")
+        replay = replay if replay is not None and replay.cards else None
         mapping = _sanitize_header_for_compressed_write(replay) if replay else None
-        self._replay = replay if replay else None
-        compression = options.image_options(proto, 1) if options is not None else None
+        self._replay = replay
+        compression = (
+            options.image_options(proto, 1, converted=self._int_to_float)
+            if options is not None
+            else None
+        )
         reserve = (len(replay.cards) if replay else 0) + 4
         self._native = cpp.ImageStreamWriter(
             self._temp,
@@ -558,50 +572,15 @@ class ImageWriter:
             reserve,
         )
 
-    def _begin_int_to_float(self, header: Any, options: Any, proto: Any) -> None:
-        """Open a float32 stream for an integer image written with int_to_float."""
-        import torch
-
-        import torchfits._C as cpp
-
-        from ._hdu_rewrite import _sanitize_header_for_compressed_write
-        from ._tile_compression import integer_image_as_float
-        from ._write_helpers import _image_hdu_dict_for_fits_write
-
-        self._i2f_header = header
-        self._stream_flip = None
-        self._stream_dtype = "float32"
-        hdu_dict = _image_hdu_dict_for_fits_write(
-            torch.empty((0,) * len(self._shape), dtype=self._dtype), header
-        )
-        integer_image_as_float(hdu_dict)
-        replay = hdu_dict.get("_replay")
-        replay = replay if replay is not None and replay.cards else None
-        mapping = _sanitize_header_for_compressed_write(replay) if replay else None
-        self._replay = replay
-        floats = torch.empty((), dtype=torch.float32).expand(self._shape)
-        compression = options.image_options(floats, 1, converted=True)
-        reserve = (len(replay.cards) if replay else 0) + 4
-        self._native = cpp.ImageStreamWriter(
-            self._temp,
-            list(self._shape),
-            "float32",
-            _CFITSIO_CODES[str(self._algorithm)],
-            compression,
-            mapping,
-            reserve,
-        )
-
     def _band_as_float(self, arr: Any) -> Any:
         """One integer band as float32 physical values (``int_to_float``)."""
         import torch
 
-        from ._tile_compression import integer_image_as_float
-        from ._write_helpers import _image_hdu_dict_for_fits_write
+        from ._tile_compression import integer_values_as_float
+        from ._write_helpers import _unsigned_image_storage_for_fits_write
 
-        band = _image_hdu_dict_for_fits_write(torch.from_numpy(arr), self._i2f_header)
-        integer_image_as_float(band)
-        return band["data"].numpy()
+        storage, _cards = _unsigned_image_storage_for_fits_write(torch.from_numpy(arr))
+        return integer_values_as_float(storage, self._i2f_cards).numpy()
 
     def _placement(
         self, shape: tuple[int, ...], at: Optional[Sequence[int]]
