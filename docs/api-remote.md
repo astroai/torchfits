@@ -165,8 +165,9 @@ next use derives it again. Keeping the raw download is optional: a decoded
 entry serves its source on its own, offline included, so the raw entry can
 be pruned (`torchfits cache prune --layout raw`).
 
-**Datasets.** `FitsTensorDataset`, `FitsImageDataset`, `FitsCubeDataset` and
-their iterable peers take `cache_layout="blocks"` or `"fits"`. Items are bit
+**Datasets.** `FitsTensorDataset`, `FitsImageDataset`, `FitsCubeDataset`,
+`FitsMultiBandDataset` and their iterable peers take
+`cache_layout="blocks"` or `"fits"`. Items are bit
 for bit what a plain read returns. An HDU the entry does not hold (a table)
 is read from the source; a source that cannot be decoded into the layout (a
 `.bz2` file for `"fits"`) is read as usual with a warning. With

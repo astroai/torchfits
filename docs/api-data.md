@@ -302,6 +302,7 @@ ds = FitsMultiBandDataset(
     device="cpu",
     mmap=True,
     cache_dir=None,
+    cache_layout=None,  # or "blocks" / "fits": read a decoded cache entry
 )
 
 # Several files per sample: name them, then point each plane at its file.
@@ -324,6 +325,7 @@ legacy = FitsMultiBandDataset(samples, [g])
 | `device` | `str` | `"cpu"` | Torch device |
 | `mmap` | `bool` or `str` | `True` | Memory-mapped reads |
 | `cache_dir` | `str` or `Path` or `None` | `None` | Override remote prefetch directory |
+| `cache_layout` | `"blocks"`, `"fits"` or `None` | `None` | Keyword-only. Read each of the sample's files through a [decoded cache entry](api-remote.md#decoded-cache-layouts), as in `FitsTensorDataset` (one entry per file, multi-file samples included). Items are identical to plain reads |
 
 **`Band(name, sci, *, ivar=None, variance=None, sigma=None, mask=None,
 dq=None, file=None, bad_bits=None)`.** Each plane is an HDU index, an

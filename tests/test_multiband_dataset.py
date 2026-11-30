@@ -211,3 +211,45 @@ def test_existing_dataset_shape_errors_name_the_file(tmp_path: Path) -> None:
         ValueError, match=r"ivar companion \['B'\] of .*mef\.fits has shape"
     ):
         FitsImageDataset(str(path), hdu=0, ivar_hdu="B", return_label=False)[0]
+
+
+@pytest.mark.parametrize("layout", ["blocks", "fits"])
+def test_cache_layout_items_match_plain_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """``cache_layout=`` reads each file through a decoded cache entry (MEF
+    and multi-file samples alike) and gives the same items as plain reads."""
+    import torchfits
+    from torchfits import _decoded
+
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(cache))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    mef = str(_hst_like(tmp_path / "hst.fits", 3))
+    plain = FitsMultiBandDataset([mef], _chips(), keep_dq=True)
+    decoded = FitsMultiBandDataset([mef], _chips(), keep_dq=True, cache_layout=layout)
+    for _ in range(2):  # cold (derives the entry), then warm
+        a, b = plain[0], decoded[0]
+        assert set(a) == set(b)
+        for key in a:
+            assert a[key].dtype == b[key].dtype and torch.equal(a[key], b[key]), key
+    origin = _decoded.origin_of(mef)
+    assert _decoded.derived_path(origin, layout).exists()
+
+    files = {}
+    for band in "gr":
+        img = tmp_path / f"img-{band}.fits"
+        torchfits.write(str(img), torch.rand(H, W), compress="RICE_1", overwrite=True)
+        files[f"image-{band}"] = str(img)
+    bands = [Band(b, sci=1, file=f"image-{b}") for b in "gr"]
+    plain = FitsMultiBandDataset([files], bands)
+    decoded = FitsMultiBandDataset([files], bands, cache_layout=layout)
+    assert torch.equal(plain[0]["flux"], decoded[0]["flux"])
+    for path in files.values():
+        assert _decoded.derived_path(_decoded.origin_of(path), layout).exists()
+
+
+def test_cache_layout_rejects_an_unknown_layout(tmp_path: Path) -> None:
+    path = str(_hst_like(tmp_path / "hst.fits", 4))
+    with pytest.raises(ValueError, match="cache layout"):
+        FitsMultiBandDataset([path], _chips(), cache_layout="zarr")

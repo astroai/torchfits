@@ -22,9 +22,11 @@ from torch.utils.data import Dataset
 
 from .._errors import HDUNotFoundError
 from .datasets import (
+    _decoded_entry,
     _item_read_path,
     _label_tensor,
     _local_read_path,
+    _read_decoded_images,
     _read_image,
     _read_images,
     _resolve_paths,
@@ -178,6 +180,10 @@ class FitsMultiBandDataset(Dataset[Any]):
     device, mmap, cache_dir :
         As for :class:`FitsImageDataset`; remote paths are fetched into the
         cache.
+    cache_layout :
+        ``"blocks"`` or ``"fits"``: read each file through a decoded cache
+        entry, derived on first use, as :class:`FitsImageDataset` does
+        (``None``: read the files themselves). Items are identical.
 
     Each item is a dict payload ``{"flux": (C, H, W)}`` plus ``"ivar"`` when
     the bands give an uncertainty (all of them, or none), ``"mask"`` (boolean,
@@ -198,7 +204,11 @@ class FitsMultiBandDataset(Dataset[Any]):
         device: str = "cpu",
         mmap: bool | str = True,
         cache_dir: str | Path | None = None,
+        cache_layout: str | None = None,
     ) -> None:
+        from .._decoded import check_layout
+
+        self.cache_layout = check_layout(cache_layout)
         if isinstance(samples, str):
             resolved: list[str | Mapping[str, str]] = list(_resolve_paths(samples))
         else:
@@ -356,6 +366,23 @@ class FitsMultiBandDataset(Dataset[Any]):
             self._ref(source, local, self.bands[b], plane, ext)
             for b, plane, ext in wanted
         ]
+        layout = self.__dict__.get("cache_layout")
+        if layout is not None:
+            entry = _decoded_entry(
+                source, layout, cache_dir=self.cache_dir, fetch=lambda _item: local
+            )
+            if entry is not None:
+                try:
+                    return _read_decoded_images(
+                        entry,
+                        refs,
+                        layout=layout,
+                        device=self.device,
+                        mmap=self.mmap,
+                        fallback=lambda: local,
+                    )
+                except (HDUNotFoundError, TypeError):
+                    pass  # the plain read below names the failing plane
         try:
             return _read_images(local, refs, device=self.device, mmap=self.mmap)
         except (HDUNotFoundError, TypeError):
