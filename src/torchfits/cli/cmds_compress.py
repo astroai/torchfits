@@ -768,9 +768,8 @@ def _run_rewrite(
         raise UsageError("--hdu applies only with --split hdu")
     if split == "hdu" and tables and tables.get("mode"):
         raise UsageError("--table/--table-only do not apply with --split hdu")
-    if split == "hdu" and (
-        getattr(args, "in_place", False) or getattr(args, "delete_input", False)
-    ):
+    in_place, delete_input = args.in_place, args.delete_input
+    if split == "hdu" and (in_place or delete_input):
         raise UsageError(
             "-F/--in-place and -D/--delete-input do not apply with --split hdu"
         )
@@ -782,8 +781,6 @@ def _run_rewrite(
         _rewrite_split_hdu(args, compress=compress, options=options)
         return EXIT_OK
 
-    in_place = bool(getattr(args, "in_place", False))
-    delete_input = bool(getattr(args, "delete_input", False))
     if in_place or delete_input:
         _check_input_rewrite(args, in_place=in_place, delete_input=delete_input)
     if in_place:
@@ -916,7 +913,7 @@ def run_compress(args: argparse.Namespace) -> int:
             raise UsageError(f"invalid --table-rows {rows}: must be positive")
         tables["rows"] = rows
     if getattr(args, "test", False):
-        if getattr(args, "in_place", False) or getattr(args, "delete_input", False):
+        if args.in_place or args.delete_input:
             raise UsageError("-T/--test writes nothing: drop -F/-D")
         records = _test_codecs(args, options)
         fmt = resolve_emit_format(args)

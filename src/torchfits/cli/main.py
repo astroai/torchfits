@@ -12,52 +12,49 @@ from typing import Any, Callable
 from torchfits import __version__
 
 
-def _lazy(module: str, function: str) -> Callable[[Any], None]:
+def _lazy(module: str, function: str = "add_parser") -> Callable[[Any], None]:
     """A parser adder that imports its command module only when called."""
 
     def add(subparsers: Any) -> None:
         getattr(import_module(f"{__package__}.{module}"), function)(subparsers)
 
-    add.__qualname__ = f"{module}.{function}"
     return add
 
 
-# (command, parser adder, help). Command modules are imported only when
-# their command runs (or the full parser is built for help and errors):
-# importing all of them costs more than most commands do.
-_SUBCOMMANDS: tuple[tuple[str, Callable[[Any], None], str], ...] = (
-    ("info", _lazy("cmds_info", "add_parser"), "HDU inventory"),
-    ("header", _lazy("cmds_header", "add_parser"), "dump headers (all HDUs)"),
-    ("verify", _lazy("cmds_verify", "add_parser"), "verify checksum keywords"),
-    ("diff", _lazy("cmds_diff", "add_parser"), "compare FITS files"),
-    ("stats", _lazy("cmds_stats", "add_parser"), "image statistics"),
-    ("table", _lazy("cmds_table", "add_parser"), "table schema/preview"),
-    (
-        "convert",
-        _lazy("cmds_convert", "add_parser"),
-        "convert to parquet/csv/tsv/arrow or PNG",
-    ),
-    ("copy", _lazy("cmds_copy", "add_parser"), "byte-copy FITS file(s)"),
-    ("arith", _lazy("cmds_arith", "add_parser"), "image ±×÷ scalar or image"),
-    ("cutout", _lazy("cmds_cutout", "add_parser"), "pixel cutout"),
+# (command, help, module[, parser function]). Command modules are imported
+# only when their command runs (or the full parser is built for help and
+# errors): importing all of them costs more than most commands do.
+_COMMAND_TABLE: tuple[tuple[str, ...], ...] = (
+    ("info", "HDU inventory", "cmds_info"),
+    ("header", "dump headers (all HDUs)", "cmds_header"),
+    ("verify", "verify checksum keywords", "cmds_verify"),
+    ("diff", "compare FITS files", "cmds_diff"),
+    ("stats", "image statistics", "cmds_stats"),
+    ("table", "table schema/preview", "cmds_table"),
+    ("convert", "convert to parquet/csv/tsv/arrow/votable or PNG", "cmds_convert"),
+    ("copy", "byte-copy FITS file(s)", "cmds_copy"),
+    ("arith", "image ±×÷ scalar or image", "cmds_arith"),
+    ("cutout", "pixel cutout", "cmds_cutout"),
     (
         "compress",
-        _lazy("cmds_compress", "add_compress_parser"),
         "tile-compress (--out-dir / --split hdu)",
+        "cmds_compress",
+        "add_compress_parser",
     ),
     (
         "decompress",
-        _lazy("cmds_compress", "add_decompress_parser"),
         "decompress (--out-dir / --split hdu)",
+        "cmds_compress",
+        "add_decompress_parser",
     ),
-    ("transform", _lazy("cmds_transform", "add_parser"), "apply transforms"),
-    ("probe", _lazy("cmds_probe", "add_parser"), "probe files or URLs"),
-    (
-        "cache",
-        _lazy("cmds_cache", "add_parser"),
-        "inspect and manage the remote-file cache",
-    ),
-    ("setkey", _lazy("cmds_setkey", "add_parser"), "set header keyword"),
+    ("transform", "apply transforms", "cmds_transform"),
+    ("probe", "probe files or URLs", "cmds_probe"),
+    ("cache", "inspect and manage the remote-file cache", "cmds_cache"),
+    ("setkey", "set header keyword", "cmds_setkey"),
+)
+# (name, parser adder, help): the dispatch table other tools read.
+_SUBCOMMANDS: tuple[tuple[str, Callable[[Any], None], str], ...] = tuple(
+    (name, _lazy(*where), help_text) for name, help_text, *where in _COMMAND_TABLE
 )
 _COMMANDS = frozenset(name for name, *_ in _SUBCOMMANDS)
 
@@ -119,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         argv = sys.argv[1:] if argv is None else list(argv)
         command = _requested_command(argv)
+        # build_parser() without an argument when no command is named: tools
+        # (and tests) substitute a zero-argument build_parser.
         parser = build_parser() if command is None else build_parser(command)
         args = parser.parse_args(argv)
         PROGRESS.enabled = bool(getattr(args, "progress", False))

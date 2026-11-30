@@ -141,48 +141,46 @@ def _parse_value(raw: str) -> Any:
     return raw
 
 
-_TEMPLATE_INT = re.compile(r"[+-]?[0-9]+")
-_TEMPLATE_FLOAT = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[EeDd][+-]?[0-9]+)?")
-
-
 def _template_value(text: str, where: str) -> tuple[Any, str | None]:
-    """``value [/ comment]`` of a template line as (value, comment)."""
-    text = text.strip()
-    if text.startswith("'"):
-        # A FITS string: '' is a quote inside it; the comment follows it.
-        i, chars = 1, []
-        while True:
-            j = text.find("'", i)
-            if j < 0:
-                raise UsageError(f"{where}: unterminated string value")
-            chars.append(text[i:j])
-            if text[j + 1 : j + 2] == "'":
-                chars.append("'")
-                i = j + 2
-                continue
-            rest = text[j + 1 :].strip()
-            break
-        value: Any = "".join(chars).rstrip()
-        if rest and not rest.startswith("/"):
-            raise UsageError(f"{where}: unexpected text after the string: {rest!r}")
-        comment = rest[1:].strip() if rest else None
-        return value, comment or None
-    raw, slash, comment_text = text.partition("/")
-    raw = raw.strip()
-    comment = comment_text.strip() if slash else None
-    if not raw:
+    """``value [/ comment]`` of a template line as (value, comment).
+
+    The value is read as a FITS card value (``_fits_verify.parse_value``):
+    a quoted string, ``T``/``F``, an integer, a real (``1.5D0`` too) or a
+    complex ``(re, im)``. An unquoted word is a string, as in CFITSIO
+    templates.
+    """
+    from torchfits._fits_verify import parse_value
+
+    stripped = text.strip()
+    kind, raw, problem = parse_value(stripped)
+    if kind == "undefined" and not raw:
         raise UsageError(f"{where}: no value")
-    if raw in ("T", "F"):
-        value = raw == "T"
-    elif _TEMPLATE_INT.fullmatch(raw):
-        value = int(raw)
-    elif _TEMPLATE_FLOAT.fullmatch(raw):
-        value = float(raw.replace("D", "E").replace("d", "e"))
-        if not math.isfinite(value):
-            raise UsageError(f"{where}: {raw!r} overflows a FITS floating-point value")
+    if problem is not None and not (kind == "undefined" and "illegal value" in problem):
+        raise UsageError(f"{where}: {problem}")
+    value: Any
+    if kind == "string":
+        after = stripped[len(raw) + 2 :]
+        value = raw.replace("''", "'").rstrip()
+    elif kind == "undefined":  # an unquoted word or phrase: a string
+        word, slash, comment_text = stripped.partition("/")
+        return word.strip(), (comment_text.strip() or None) if slash else None
     else:
-        value = raw  # an unquoted word is a string, as in CFITSIO templates
-    return value, comment or None
+        after = stripped[len(raw) :]
+        if kind == "logical":
+            value = raw == "T"
+        elif kind == "integer":
+            value = int(raw)
+        elif kind == "real":
+            value = float(raw.replace("D", "E").replace("d", "e"))
+            if not math.isfinite(value):
+                raise UsageError(
+                    f"{where}: {raw!r} overflows a FITS floating-point value"
+                )
+        else:  # complex
+            re_part, im_part = raw.strip("()").split(",")
+            value = complex(float(re_part), float(im_part))
+    _, slash, comment_text = after.partition("/")
+    return value, (comment_text.strip() or None) if slash else None
 
 
 def _read_template(path: str) -> dict[str, list[Any]]:
