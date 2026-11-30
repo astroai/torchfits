@@ -404,6 +404,12 @@ HDU through one open file handle, which cannot fetch byte ranges on demand;
 to read one HDU, a cutout or some rows of a large remote file, call the
 single-read functions above instead.
 
+A tile-compressed table (`ZTABLE`) is read partially too: a row window
+fetches the table's per-tile descriptors and the compressed blocks of the
+tiles and columns the read needs. A column that was variable-length before
+compression stores its arrays inside its blocks, so a read of one fetches
+the whole table.
+
 ## Object stores
 
 Install the extra and configure the store the way its own tools are

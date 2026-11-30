@@ -802,6 +802,11 @@ def ensure_table_rows(
     descriptors on disk, are left to the read itself.
     """
     h = local.get(index)
+    if h.is_compressed_table:
+        ensure_ztable_rows(
+            local, index, columns=columns, row_ranges=row_ranges, where=where
+        )
+        return
     if not h.is_table:
         # An image (or compressed image) read through a table entry point:
         # the reader raises its own error; or it is an image read() with
@@ -829,6 +834,59 @@ def ensure_table_rows(
     vla_cols = [c for c in (selected or all_columns) if c.vla is not None]
     if vla_cols:
         local.ensure(heap_spans(local.entry, h, vla_cols, row_ranges))
+
+
+def ensure_ztable_rows(
+    local: Localized,
+    index: int,
+    *,
+    columns: Optional[Sequence[str]],
+    row_ranges: Optional[Sequence[Range]],
+    where: Optional[str] = None,
+) -> None:
+    """Fetch what decoding some rows and columns of a tile-compressed table
+    (``ZTABLE``) needs: the per-tile descriptor rows, then the heap blocks of
+    the selected columns in the tiles that hold the requested rows.
+
+    A column that was variable-length before compression keeps its arrays
+    inside its compressed blocks; a read that needs one fetches the whole
+    data unit, as does a table whose layout this cannot parse.
+    """
+    h = local.get(index)
+    whole = [(h.data_start, h.data_end)]
+    try:
+        all_columns = binary_columns(h)
+    except PartialUnsupported:
+        local.ensure(whole)
+        return
+    names: list[str] | None = None
+    if columns:
+        extra = where_columns(where)
+        if extra is not None:
+            names = [*columns, *extra]
+    selected = _select_columns(all_columns, names) or all_columns
+    if any(c.vla is None for c in selected) or any(
+        "P" in (h.text(f"ZFORM{c.index}") or "").upper()
+        or "Q" in (h.text(f"ZFORM{c.index}") or "").upper()
+        for c in selected
+    ):
+        local.ensure(whole)
+        return
+    nrows = h.int("ZNAXIS2", 0)
+    ntiles = h.int("NAXIS2", 0)
+    tile = max(1, h.int("ZTILELEN", 1))
+    if row_ranges is None:
+        row_ranges = [(0, nrows)]
+    tiles = coalesce(
+        (max(0, a) // tile, min(ntiles, (min(nrows, b) - 1) // tile + 1))
+        for a, b in row_ranges
+        if min(nrows, b) > max(0, a)
+    )
+    # The decoder reads every tile's descriptor row (16 bytes per column and
+    # tile): fetch them all, then only the wanted blocks of the heap.
+    local.ensure([(h.data_start, h.data_start + h.int("NAXIS1") * ntiles)])
+    if tiles:
+        local.ensure(heap_spans(local.entry, h, selected, tiles))
 
 
 def localize_table(
@@ -944,7 +1002,7 @@ def localize_read(
             return local.path, target
         index = local.resolve(target, want_data=whole)
         h = local.get(index)
-        if h.is_table and mode != "image":
+        if (h.is_table or h.is_compressed_table) and mode != "image":
             ensure_table_rows(
                 local,
                 index,
@@ -1101,8 +1159,14 @@ def remote_scan(
         index = local.resolve(hdu)
         h = local.get(index)
         if h.is_compressed_table:
-            # Fetched whole; the scan decodes it from the local copy.
-            local.ensure([(h.data_start, h.data_end)])
+            # The tiles of the scanned rows; the scan decodes them locally.
+            first = max(0, start_row - 1)
+            ensure_ztable_rows(
+                local,
+                index,
+                columns=columns,
+                row_ranges=[(first, 1 << 62 if num_rows < 0 else first + num_rows)],
+            )
             return RemoteScan(local, index, columns, 0, 0, 1)
         if not h.is_table:
             # Not a table: the reader raises its own error from the headers.

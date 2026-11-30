@@ -288,7 +288,7 @@ CFITSIO, astropy and fitsio.
 - **Tile-compressed tables.** Tables compressed with `fpack -table`
   (`ZTABLE`, FITS 4.0 section 10.3) read as the table they store on every
   table path, decoding only the row tiles and columns a read needs, on all
-  cores; `table.write(..., compress=True)` (or a codec, or a per-column
+  cores (a remote read fetches only those tiles' blocks); `table.write(..., compress=True)` (or a codec, or a per-column
   dict) and `table.writer(..., compress=...)` write them, and
   `torchfits compress --table` / `--table-only` and `decompress` replace
   `fpack -table` / `funpack` (byte-exact round trip, same file size). On a

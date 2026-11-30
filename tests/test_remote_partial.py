@@ -1427,3 +1427,59 @@ def test_cold_primary_header_is_one_small_pooled_request(server, faulty, monkeyp
     path, data = faulty
     got = torchfits.read_subset(f"{base}/redirect/faulty.fits?k=redir", 0, 0, 0, 4, 4)
     np.testing.assert_array_equal(np.asarray(got), data[:4, :4])
+
+
+@pytest.fixture(scope="module")
+def ztable(www) -> Path:
+    """A tile-compressed table (ZTABLE): 200 tiles of 500 rows, three columns."""
+    rng = np.random.default_rng(11)
+    n = 100_000
+    path = www / "ztable.fits"
+    torchfits.table.write(
+        str(path),
+        {
+            "ID": np.arange(n, dtype=np.int64),
+            "FLUX": rng.normal(size=n).astype(np.float32),
+            "MAG": rng.uniform(10, 25, n).astype(np.float64),
+        },
+        compress="GZIP_1",
+        tile_rows=500,
+        overwrite=True,
+    )
+    return path
+
+
+def test_compressed_table_window_fetches_only_its_tiles(server, ztable):
+    """A row window of a remote ZTABLE fetches the descriptor rows and the
+    heap blocks of the tiles and columns it needs, not the whole file."""
+    import torchfits.table as T
+
+    base, log = server
+    url = f"{base}/ztable.fits"
+    window = (40_250, 41_250)  # rows of 3 tiles
+    since = _mark(log)
+    got = T.read(url, hdu=1, columns=["FLUX"], row_slice=window)
+    assert got.equals(T.read(str(ztable), hdu=1, columns=["FLUX"], row_slice=window))
+    fetched = sum(h[2] for h in _hits(log, "/ztable.fits", since))
+    assert fetched < ztable.stat().st_size / 10, (fetched, ztable.stat().st_size)
+
+    # The other read paths decode the same rows from the sparse copy.
+    torch_cols = T.read_torch(url, hdu=1, columns=["ID", "MAG"], row_slice=window)
+    local_cols = T.read_torch(
+        str(ztable), hdu=1, columns=["ID", "MAG"], row_slice=window
+    )
+    for name in ("ID", "MAG"):
+        assert torch_cols[name].equal(local_cols[name])
+    scanned = [
+        b.column("ID").to_pylist()
+        for b in T.scan(url, hdu=1, columns=["ID"], row_slice=window, batch_size=300)
+    ]
+    assert sum(scanned, []) == list(range(*window))
+    root = torchfits.read(url, hdu=1, columns=["ID"], row_slice=window)
+    assert root["ID"].tolist() == list(range(*window))
+    where = T.read(url, hdu=1, columns=["ID"], where="MAG < 12", row_slice=window)
+    assert where.equals(
+        T.read(str(ztable), hdu=1, columns=["ID"], where="MAG < 12", row_slice=window)
+    )
+    # A whole-table read still matches.
+    assert T.read(url, hdu=1).equals(T.read(str(ztable), hdu=1))
