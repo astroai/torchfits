@@ -80,10 +80,11 @@ def test_stage_filesystem_paths_into_a_directory(tmp_path, caches):
         assert local.parent == out and local.read_bytes() == src.read_bytes()
     assert sorted(e.done for e in events) == [1, 2, 3]
     assert all(e.fetched and e.total == 3 for e in events)
-    # One progress type everywhere: stage passes torchfits.Progress.
-    assert StageProgress is torchfits.Progress
-    assert all(type(e) is torchfits.Progress and e.unit == "sources" for e in events)
+    # One base type everywhere: a StageProgress is a torchfits.Progress.
+    assert issubclass(StageProgress, torchfits.Progress)
+    assert all(type(e) is StageProgress and e.unit == "sources" for e in events)
     assert {e.path for e in events} == set(result.mapping.values())
+    assert all(e.error is None and e.source for e in events)
     assert result.bytes_fetched == sum(p.stat().st_size for p in sources)
     doc = json.loads(Path(result.manifest).read_text())
     assert doc["format"] == "torchfits-stage-manifest"

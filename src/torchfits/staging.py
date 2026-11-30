@@ -23,7 +23,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable
 
-from ._progress import Progress
+from ._progress import StageProgress
 
 __all__ = ["StageProgress", "StageResult", "stage"]
 
@@ -41,12 +41,6 @@ def _file_size(item: str) -> int:
         return os.stat(Path(item.removeprefix("file://")).expanduser()).st_size
     except OSError:
         return 0
-
-
-#: The event ``stage(progress=...)`` passes: :class:`torchfits.Progress` with
-#: ``unit="sources"`` and the per-source fields set. Kept as a name so code
-#: written against 1.4.0rc1 keeps working.
-StageProgress = Progress
 
 
 class StageResult(list[str]):
@@ -157,7 +151,7 @@ def stage(
     pin: bool = False,
     refresh: bool = False,
     manifest: str | os.PathLike[str] | bool | None = None,
-    progress: Callable[[Progress], None] | None = None,
+    progress: Callable[[StageProgress], None] | None = None,
     cleanup: bool = False,
     decode: bool | str = False,
 ) -> StageResult:
@@ -195,8 +189,8 @@ def stage(
         size, version, whether fetched) to this path; ``True`` writes
         ``torchfits-manifest.json`` in the staging directory.
     progress
-        Called with a :class:`torchfits.Progress` (``unit="sources"``) after
-        each source finishes.
+        Called with a :class:`StageProgress` (a :class:`torchfits.Progress`
+        with ``unit="sources"``) after each source finishes.
     cleanup
         Remove the files this call fetched when the result's ``with`` block
         exits, or at interpreter exit (the end of a batch job) otherwise.
@@ -302,12 +296,12 @@ def stage(
                     decoded[item] = str(derived_path)
                     if derived:
                         created.append(str(derived_path))
-            event = Progress(
+            event = StageProgress(
                 done=counters["done"],
                 total=len(unique),
                 unit="sources",
                 source=shown,
-                path=None if error is not None or path is None else str(path),
+                path="" if error is not None or path is None else str(path),
                 fetched=fetched,
                 bytes_done=counters["bytes"],
                 error=error,

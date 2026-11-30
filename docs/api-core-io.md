@@ -108,13 +108,15 @@ and the conversion to use.
 
 Long operations take an optional `progress=` callable. It is called on the
 calling thread after each unit of work with a `torchfits.Progress` event
-whose `done` and `total` (`None` when unknown) count that work in `unit`s,
-and it may raise to cancel:
+(or a subclass of it that adds what that operation knows) whose `done` and
+`total` (`None` when unknown) count that work in `unit`s, and it may raise to
+cancel; a callback typed `Callable[[torchfits.Progress], None]` serves every
+operation:
 
 | Operation | `unit` | `done` counts | Other fields |
 |---|---|---|---|
 | [`table.write(..., progress=)`](api-tables.md#tablewrite) | `"rows"` | rows written | `path`: the file being written |
-| [`stage(..., progress=)`](api-remote.md#stage) | `"sources"` | sources staged | `path` (local copy, `None` on failure), `source`, `fetched`, `bytes_done`, `error` |
+| [`stage(..., progress=)`](api-remote.md#stage) | `"sources"` | sources staged | a `torchfits.staging.StageProgress`: `path` (local copy, `""` on failure), `source`, `fetched`, `bytes_done`, `error` |
 | CLI `--progress` (`compress`, `decompress`, `verify`, ...) | one `[k/N] INPUT` line on stderr | inputs finished |
 
 An exception raised from the callback -- `KeyboardInterrupt` (Ctrl-C)
