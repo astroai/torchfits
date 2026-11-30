@@ -310,13 +310,32 @@ class FitsMultiBandDataset(Dataset[Any]):
 
     # -- reading ----------------------------------------------------------
 
-    def _local(self, idx: int, key: str | None) -> tuple[str, str]:
-        """``(source path, local path)`` of file *key* of sample *idx*."""
+    def _local(self, idx: int, key: str | None) -> tuple[str, Callable[[], str]]:
+        """``(source path, local path resolver)`` of file *key* of sample *idx*.
+
+        The resolver fetches a remote source (once) only when it is called:
+        a read served by a decoded cache entry never needs the raw file.
+        """
         sample = self.samples[idx]
         if isinstance(sample, str):
-            return sample, _item_read_path(self, idx)
-        source = sample[key] if key is not None else next(iter(sample.values()))
-        return source, _local_read_path(source, cache_dir=self.cache_dir)
+            source = sample
+
+            def fetch() -> str:
+                return _item_read_path(self, idx)
+        else:
+            source = sample[key] if key is not None else next(iter(sample.values()))
+
+            def fetch() -> str:
+                return _local_read_path(source, cache_dir=self.cache_dir)
+
+        resolved: list[str] = []
+
+        def local() -> str:
+            if not resolved:
+                resolved.append(fetch())
+            return resolved[0]
+
+        return source, local
 
     def _directory(self, local: str) -> dict[tuple[str, int], int]:
         """``{(EXTNAME, EXTVER): index}`` of *local*, scanned once per file."""
@@ -340,11 +359,11 @@ class FitsMultiBandDataset(Dataset[Any]):
         return directory
 
     def _ref(
-        self, source: str, local: str, band: Band, plane: str, ext: Ext
+        self, source: str, local: Callable[[], str], band: Band, plane: str, ext: Ext
     ) -> int | str:
         if ext.ver is None:
             return ext.hdu
-        directory = self._directory(local)
+        directory = self._directory(local())
         key = (str(ext.hdu).strip().upper(), ext.ver)
         if key in directory:
             return directory[key]
@@ -359,7 +378,7 @@ class FitsMultiBandDataset(Dataset[Any]):
     def _read_file(
         self,
         source: str,
-        local: str,
+        local: Callable[[], str],
         wanted: list[tuple[int, str, Ext]],
     ) -> list[torch.Tensor]:
         refs = [
@@ -369,7 +388,7 @@ class FitsMultiBandDataset(Dataset[Any]):
         layout = self.__dict__.get("cache_layout")
         if layout is not None:
             entry = _decoded_entry(
-                source, layout, cache_dir=self.cache_dir, fetch=lambda _item: local
+                source, layout, cache_dir=self.cache_dir, fetch=lambda _item: local()
             )
             if entry is not None:
                 try:
@@ -379,17 +398,18 @@ class FitsMultiBandDataset(Dataset[Any]):
                         layout=layout,
                         device=self.device,
                         mmap=self.mmap,
-                        fallback=lambda: local,
+                        fallback=local,
                     )
                 except (HDUNotFoundError, TypeError):
                     pass  # the plain read below names the failing plane
+        path = local()
         try:
-            return _read_images(local, refs, device=self.device, mmap=self.mmap)
+            return _read_images(path, refs, device=self.device, mmap=self.mmap)
         except (HDUNotFoundError, TypeError):
             # Find the plane that failed so the error can name it.
             for (b, plane, ext), ref in zip(wanted, refs):
                 try:
-                    _read_image(local, ref, device=self.device, mmap=self.mmap)
+                    _read_image(path, ref, device=self.device, mmap=self.mmap)
                 except HDUNotFoundError as exc:
                     raise HDUNotFoundError(
                         f"{exc} (band {self.bands[b].name!r} {plane})",

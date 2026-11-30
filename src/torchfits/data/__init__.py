@@ -146,7 +146,6 @@ class FitsTableDataset(Dataset[Any]):
         self.lazy = bool(lazy)
         self._lazy_blocks: _TableBlockCache | None = None
         self.row_slice = row_slice
-        window = _table_row_window(self.path, self.hdu, row_slice)
 
         if self.lazy:
             self._data: dict[str, Any] = {}
@@ -159,7 +158,7 @@ class FitsTableDataset(Dataset[Any]):
                 mmap=self.mmap,
                 block_rows=block_rows,
                 cache_blocks=cache_blocks,
-                window=window,
+                row_slice=row_slice,
             )
             self._n_rows = len(self._lazy_blocks)
             self._init_labels(labels)
@@ -176,6 +175,7 @@ class FitsTableDataset(Dataset[Any]):
             if isinstance(self.hdu, str)
             else self.hdu
         )
+        window = _table_row_window(self.path, read_hdu, row_slice)
         self._data = call_with_lookup(
             self.path,
             read_hdu,
@@ -441,7 +441,7 @@ class _TableBlockCache:
         mmap: bool | str,
         block_rows: int,
         cache_blocks: int,
-        window: tuple[int, int] | None = None,
+        row_slice: Any = None,
     ) -> None:
         for name, value in (("block_rows", block_rows), ("cache_blocks", cache_blocks)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -466,6 +466,7 @@ class _TableBlockCache:
         self.total_rows = int(torchfits.read_nrows(path, hdu))
         # The served rows [first, stop) of the table (row_slice=); blocks stay
         # aligned to absolute table rows.
+        window = _table_row_window(path, hdu, row_slice, total=self.total_rows)
         self.first, self.stop = (0, self.total_rows) if window is None else window
         self.row_index: torch.Tensor | None = None
         if where is not None:
@@ -588,17 +589,19 @@ class _TableBlockCache:
 
 
 def _table_row_window(
-    path: str, hdu: int | str, row_slice: Any
+    path: str, hdu: int | str, row_slice: Any, total: int | None = None
 ) -> tuple[int, int] | None:
     """``row_slice=`` of a table dataset as a 0-based ``(start, stop)`` window
-    clipped to the table, or ``None`` for the whole table."""
+    clipped to the table's *total* rows (read when not given), or ``None``
+    for the whole table."""
     if row_slice is None:
         return None
     import torchfits
     from .._table.utils import _normalize_row_slice
 
     start_row, num_rows = _normalize_row_slice(row_slice)
-    total = int(torchfits.read_nrows(path, hdu))
+    if total is None:
+        total = int(torchfits.read_nrows(path, hdu))
     start = min(start_row - 1, total)
     stop = total if num_rows < 0 else min(start + num_rows, total)
     return start, stop
@@ -961,7 +964,6 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         self.path = resolve_local_path(path)
         self.hdu = hdu
         self.row_slice = row_slice
-        self._window = _table_row_window(self.path, hdu, row_slice)
         self.columns = columns
         self.where = where
         self.batch_size = batch_size
@@ -1014,17 +1016,17 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
 
         total_slots = world_size * num_workers
         slot_id = rank * num_workers + worker_id
-        window = self.__dict__.get("_window")
-        if total_slots <= 1:
-            return window
+        if total_slots <= 1 and self.row_slice is None:
+            return None
 
         import torchfits
 
-        first, last = (
-            (0, int(torchfits.read_nrows(self.path, self.hdu)))
-            if window is None
-            else window
-        )
+        # Read per epoch in the worker, as before row_slice=; not at __init__.
+        total = int(torchfits.read_nrows(self.path, self.hdu))
+        window = _table_row_window(self.path, self.hdu, self.row_slice, total=total)
+        if total_slots <= 1:
+            return window
+        first, last = (0, total) if window is None else window
         start, stop = _shard_row_range(last - first, slot_id, total_slots)
         return (first + start, first + stop)
 
