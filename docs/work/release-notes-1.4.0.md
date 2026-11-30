@@ -314,9 +314,9 @@ CFITSIO, astropy and fitsio.
   array of strings is written as `nA` with `TDIM = '(w,...)'` and reads back
   as nested lists of strings (or a `(N, ..., w)` `uint8` tensor), and the
   `TDIM` survives an Arrow round trip. Nulls inside vector and N-D Arrow
-  cells no longer turn the column variable-length: `table.write` stores
-  them as NaN (floats) or a `TNULL` sentinel (integers) in the fixed
-  `TFORM`.
+  cells no longer turn the column variable-length: `table.write` and the
+  streaming `table.writer` store them as NaN (floats) or a `TNULL` sentinel
+  (integers) in the fixed `TFORM`.
 - **Random groups, `A3DTABLE`, `INHERIT`, long strings.** Random groups
   (UVFITS) read: `torchfits.read(path, hdu=0)` returns a `RandomGroups` with
   the data as a `(GCOUNT, ...)` tensor and the group parameters by name

@@ -662,7 +662,10 @@ with torchfits.table.writer(
   if an 8- or 16-bit column uses every value). A later batch holding that
   value raises `ValueError` (it would read back as null), and so does a null
   in a column whose first batch had none (the column was laid out without a
-  `TNULL`; pass `schema=` for it). Boolean nulls raise `ValueError`.
+  `TNULL`; pass `schema=` for it). Vector and N-D cells keep their fixed
+  `TFORM` under the same rules: null elements (and every element of a null
+  cell) are stored as NaN in float columns and as the column's `TNULL` in
+  integer ones. Boolean nulls raise `ValueError`.
 - **Quantize.** `quantize=` packs float columns to `TFORM=I` with
   `TSCAL`/`TZERO` as in `table.write()`: the first batch with rows gets
   exactly the robust range `table.write(quantize=)` would give it, and that

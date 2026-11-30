@@ -76,3 +76,63 @@ def test_sentinel_avoids_values_the_column_holds(tmp_path):
     column = pa.array([[-128, 127], [None, 0]], type=pa.list_(pa.int8(), 2))
     path, hdr = _write(tmp_path, column)
     assert T.read(path)["c"].to_pylist() == [[-128, 127], [None, 0]]
+
+
+def test_streaming_writer_keeps_the_fixed_layout_for_vector_nulls(tmp_path):
+    """FN-9 on the streaming path: vector cells with nulls in any batch keep
+    the fixed TFORM, as the one-shot writer does (NaN for floats, a TNULL
+    for integers)."""
+    import pyarrow as pa
+
+    import torchfits
+
+    floats = pa.array([[1.0, 2.0], None, [3.0, None]], type=pa.list_(pa.float32(), 2))
+    ints = pa.array([[1, None], [3, 4], None], type=pa.list_(pa.int32(), 2))
+    table = pa.table({"v": floats, "i": ints})
+    stream = str(tmp_path / "stream.fits")
+    with torchfits.table.writer(stream) as w:
+        for batch in table.to_batches(max_chunksize=1):
+            w.write(batch)
+    oneshot = str(tmp_path / "oneshot.fits")
+    torchfits.table.write(oneshot, table)
+    for path in (stream, oneshot):
+        header = torchfits.read_header(path, 1)
+        assert (header["TFORM1"], header["TFORM2"]) == ("2E", "2J")
+        back = torchfits.table.read(path)
+        v = back.column("v").to_pylist()
+        assert v[0] == [1.0, 2.0] and all(x != x for x in v[1]) and v[2][1] != v[2][1]
+        assert back.column("i").to_pylist() == [[1, None], [3, 4], [None, None]]
+    assert (
+        torchfits.read_header(stream, 1)["TNULL2"]
+        == torchfits.read_header(oneshot, 1)["TNULL2"]
+    )
+
+
+def test_streaming_writer_vector_int_nulls_need_a_tnull_after_the_first_batch(
+    tmp_path,
+):
+    import pyarrow as pa
+
+    import torchfits
+
+    first = pa.table({"i": pa.array([[1, 2]], type=pa.list_(pa.int16(), 2))})
+    later = pa.table({"i": pa.array([[3, None]], type=pa.list_(pa.int16(), 2))})
+    path = str(tmp_path / "late.fits")
+    with pytest.raises(ValueError, match="no TNULL"):
+        with torchfits.table.writer(path) as w:
+            w.write(first)
+            w.write(later)
+    assert not (tmp_path / "late.fits").exists()
+    with torchfits.table.writer(path, schema={"i": {"tnull": -99}}) as w:
+        w.write(first)
+        w.write(later)
+    assert torchfits.read_header(path, 1)["TNULL1"] == -99
+    assert torchfits.table.read(path).column("i").to_pylist() == [[1, 2], [3, None]]
+    # A later batch holding the TNULL the writer chose would read back as null.
+    nulls = pa.table({"i": pa.array([[None, 1]], type=pa.list_(pa.int16(), 2))})
+    with pytest.raises(ValueError, match="TNULL"):
+        with torchfits.table.writer(str(tmp_path / "hit.fits")) as w:
+            w.write(nulls)
+            w.write(
+                pa.table({"i": pa.array([[-32768, 0]], type=pa.list_(pa.int16(), 2))})
+            )

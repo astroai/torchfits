@@ -458,6 +458,42 @@ class _StreamTableWriter(TableWriter):
             f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
         )
 
+    def _fill_vector_nulls(self, name: str, col: Any) -> Any:
+        """A vector / N-D numeric column's nulls, stored as ``table.write`` does
+        (FN-9): NaN for floats, a TNULL for integers -- the schema's, or the
+        one this writer chose from the first batch with nulls."""
+        import pyarrow as pa
+
+        from ._cell_shape import _has_nulls, fill_cell_nulls
+
+        if not _has_nulls(pa, col):
+            return col
+        inner = col.type
+        while pa.types.is_fixed_size_list(inner):
+            inner = inner.value_type
+        if pa.types.is_floating(inner):
+            return fill_cell_nulls(pa, col)[0]
+        if not pa.types.is_integer(inner):
+            return col  # booleans and strings: handled by the generic path
+        tnull = self._user_tnull(name)
+        if tnull is None:
+            tnull = self._auto_tnull.get(name)
+        if tnull is None and self._native is not None:
+            raise ValueError(
+                f"column {name!r} has null values but no TNULL: its first batch "
+                "had no nulls, so the column was laid out without one; pass "
+                f"schema={{{name!r}: {{'tnull': <sentinel>}}}} to store them"
+            )
+        filled, sentinel = fill_cell_nulls(pa, col, tnull)
+        if filled is col:
+            raise ValueError(
+                f"column {name!r} has null values and uses every {inner} value; "
+                f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
+            )
+        if tnull is None and sentinel is not None:
+            self._auto_tnull[name] = int(sentinel)
+        return filled
+
     def _check_auto_tnull(self, name: str, values: Any) -> None:
         """A value equal to an automatic TNULL would read back as null."""
         import numpy as np
@@ -468,6 +504,12 @@ class _StreamTableWriter(TableWriter):
         if hasattr(values, "type"):  # Arrow array: compare the non-null values
             import pyarrow as pa
             import pyarrow.compute as pc
+
+            if pa.types.is_fixed_size_list(values.type):
+                if isinstance(values, pa.ChunkedArray):
+                    values = values.combine_chunks()
+                while pa.types.is_fixed_size_list(values.type):
+                    values = values.flatten()  # vector cells: every element
 
             try:
                 probe = pa.scalar(int(tnull), type=values.type)
@@ -526,8 +568,10 @@ class _StreamTableWriter(TableWriter):
         for i, name in enumerate(names):
             col = batch.column(i)
             typ = col.type
-            if pa.types.is_integer(typ):
+            if pa.types.is_integer(typ) or pa.types.is_fixed_size_list(typ):
                 self._check_auto_tnull(name, col)
+            if pa.types.is_fixed_size_list(typ):
+                col = self._fill_vector_nulls(name, col)
             if col.null_count:
                 if pa.types.is_integer(typ):
                     tnull = self._null_sentinel(name, col)
