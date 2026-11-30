@@ -1,9 +1,11 @@
 name: Windows (exploratory)
 
 # Windows is unsupported in 1.4.0rc1 (docs/compatibility.md). This manual
-# lane builds the extension with MSVC and runs the pure-Python suites, so the
-# port tracked in docs/work/windows-port.md can be measured without blocking
-# any PR. It is workflow_dispatch only until it is green.
+# lane builds the extension with MSVC and runs the portable-I/O suites (they
+# load the extension), then the whole suite for information, so the port
+# tracked in docs/work/windows-port.md can be measured without blocking any
+# PR. It is workflow_dispatch only until it is green. .gitattributes keeps
+# the shell scripts and extern/ inputs LF on the Windows checkout.
 
 on:
   workflow_dispatch:
