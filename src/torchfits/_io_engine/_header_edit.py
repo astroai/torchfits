@@ -147,8 +147,10 @@ def _header_key(header: Any, key: str) -> str | None:
 class HeaderEdit:
     """A validated, file-independent edit request.
 
-    Applied to each HDU in this order: ``deletes``, ``renames``, ``sets``,
-    ``history``, ``comments``, then the checksum refresh/stamp.
+    Applied to each HDU in this order: ``ordered`` (a template's lines, one
+    by one against the header as each leaves it, as CFITSIO applies a
+    template), then ``deletes``, ``renames``, ``sets``, ``history``,
+    ``comments``, then the checksum refresh/stamp.
     """
 
     sets: tuple[tuple[str, Any, str | None], ...] = ()
@@ -157,12 +159,31 @@ class HeaderEdit:
     history: tuple[str, ...] = ()
     comments: tuple[str, ...] = ()
     stamp: bool = False
+    # ("set", key, value, comment) | ("delete", key) | ("rename", old, new)
+    # | ("history", text) | ("comment", text) | ("blank", text)
+    ordered: tuple[tuple[Any, ...], ...] = ()
 
     def named_keys(self) -> set[str]:
         keys = {*self.deletes, *(k for k, _v, _c in self.sets)}
         for old, new in self.renames:
             keys.update((old, new))
+        for op in self.ordered:
+            if op[0] in ("set", "delete"):
+                keys.add(op[1])
+            elif op[0] == "rename":
+                keys.update(op[1:3])
         return keys
+
+    def all_ops(self) -> list[tuple[Any, ...]]:
+        """Every requested op, in the order it applies."""
+        return [
+            *self.ordered,
+            *(("delete", key) for key in self.deletes),
+            *(("rename", old, new) for old, new in self.renames),
+            *(("set", *card) for card in self.sets),
+            *(("history", line) for line in self.history),
+            *(("comment", line) for line in self.comments),
+        ]
 
 
 def prepare_edit(
@@ -174,12 +195,15 @@ def prepare_edit(
     comments: Iterable[str] = (),
     stamp: bool = False,
     stamp_option: str = "checksum='write'",
+    ordered: Iterable[tuple[Any, ...]] = (),
 ) -> HeaderEdit:
     """Normalize and validate the file-independent parts of an edit.
 
     *stamp_option* names the caller's stamping switch in the error raised
-    when a stamped edit also names CHECKSUM/DATASUM.
+    when a stamped edit also names CHECKSUM/DATASUM. *ordered* ops are
+    validated one by one (see :func:`prepare_ordered_op`).
     """
+    ordered_ops = tuple(prepare_ordered_op(op) for op in ordered)
     del_keys = tuple(normalize_keyword(raw) for raw in deletes)
     rename_pairs: list[tuple[str, str]] = []
     for old_raw, new_raw in renames:
@@ -196,6 +220,7 @@ def prepare_edit(
             _check_text(key, comment)
         set_cards.append((key, check_value(key, value), comment or None))
     named = {*del_keys, *(k for pair in rename_pairs for k in pair)}
+    named |= HeaderEdit(ordered=ordered_ops).named_keys()
     if stamp and (named | {k for k, _v, _c in set_cards}) & CHECKSUM_KEYS:
         raise ValueError(
             f"{stamp_option} computes CHECKSUM/DATASUM; do not also edit them"
@@ -224,7 +249,26 @@ def prepare_edit(
         history=texts["HISTORY"],
         comments=texts["COMMENT"],
         stamp=bool(stamp),
+        ordered=ordered_ops,
     )
+
+
+def prepare_ordered_op(op: tuple[Any, ...]) -> tuple[Any, ...]:
+    """One template op, normalized and validated as :func:`prepare_edit`
+    validates its kind (raises ``ValueError`` / ``TypeError``)."""
+    kind = op[0]
+    if kind == "set":
+        edit = prepare_edit(sets=[op[1:4]])
+        return ("set", *edit.sets[0])
+    if kind == "delete":
+        return ("delete", prepare_edit(deletes=[op[1]]).deletes[0])
+    if kind == "rename":
+        return ("rename", *prepare_edit(renames=[(op[1], op[2])]).renames[0])
+    if kind in ("history", "comment", "blank"):
+        text = str(op[1])
+        _check_text(kind.upper() if kind != "blank" else "blank card", text)
+        return (kind, text)
+    raise ValueError(f"unknown header edit {kind!r}")
 
 
 @dataclass
@@ -271,40 +315,50 @@ def plan_edit(path: str, hdus: Sequence[int], edit: HeaderEdit) -> list[HduPlan]
             for key in edit.named_keys():
                 reject_structural(key, compressed=True, where=where)
         ops: list[tuple[Any, ...]] = []
-        for del_key in edit.deletes:
-            present = _header_key(header, del_key)
-            if present is None:
-                raise _missing(path, hdu, del_key, header)
-            ops.append(("delete", present))
-            del header[present]
-        for old_key, new_key in edit.renames:
-            present = _header_key(header, old_key)
-            if present is None:
-                raise _missing(path, hdu, old_key, header)
-            if _header_key(header, new_key) is not None:
-                raise ValueError(
-                    f"{where}: cannot rename {old_key} to {new_key}: "
-                    f"{new_key} already exists"
+        # One op at a time against the header as the earlier ops leave it:
+        # a template's "FOO = 3" then "-FOO" deletes FOO, and "OLD = 5" then
+        # "-OLD NEW" renames the 5.
+        for op in edit.all_ops():
+            kind = op[0]
+            if kind == "delete":
+                present = _header_key(header, op[1])
+                if present is None:
+                    raise _missing(path, hdu, op[1], header)
+                ops.append(("delete", present))
+                del header[present]
+            elif kind == "rename":
+                old_key, new_key = op[1], op[2]
+                present = _header_key(header, old_key)
+                if present is None:
+                    raise _missing(path, hdu, old_key, header)
+                if _header_key(header, new_key) is not None:
+                    raise ValueError(
+                        f"{where}: cannot rename {old_key} to {new_key}: "
+                        f"{new_key} already exists"
+                    )
+                card = next(c for c in header.cards if c.key == present)
+                ops.append(("set", new_key, card.value, card.comment or None))
+                ops.append(("delete", present))
+                header[new_key] = (
+                    (card.value, card.comment) if card.comment else card.value
                 )
-            card = next(c for c in header.cards if c.key == present)
-            ops.append(("set", new_key, card.value, card.comment or None))
-            ops.append(("delete", present))
-            header[new_key] = card.value
-            del header[present]
-        for key, value, comment in edit.sets:
-            ops.append(("set", key, value, comment))
-            header[key] = value
-        ops.extend(("history", line) for line in edit.history)
-        ops.extend(("comment", line) for line in edit.comments)
+                del header[present]
+            elif kind == "set":
+                ops.append(op)
+                # Keep the comment too: a later rename carries the card.
+                header[op[1]] = (op[2], op[3]) if op[3] else op[2]
+            else:  # history, comment, blank
+                ops.append(op)
         if edit.stamp:
             ops.append(("checksum",))
         updates: list[tuple[str, Any]] = [
             (op[1], op[2]) for op in ops if op[0] == "set"
         ]
-        if edit.history:
-            updates.append(("HISTORY", list(edit.history)))
-        if edit.comments:
-            updates.append(("COMMENT", list(edit.comments)))
+        commentary = {"history": "HISTORY", "comment": "COMMENT", "blank": ""}
+        for kind, card_key in commentary.items():
+            lines = [op[1] for op in ops if op[0] == kind]
+            if lines:
+                updates.append((card_key, lines))
         need = cards_needed(original, updates)
         if refresh and ops:
             need += sum(key not in original for key in CHECKSUM_KEYS)
@@ -348,6 +402,8 @@ def _apply(path: str, plans: Sequence[HduPlan]) -> None:
                 cards.append(("HISTORY", op[1]))
             elif kind == "comment":
                 cards.append(("COMMENT", op[1]))
+            elif kind == "blank":
+                cards.append(("", op[1]))
         # Consecutive card writes go through one open of the file.
         _io._write_header_cards_if_supported(path, plan.hdu, cards)
         if plan.refresh_sums and plan.ops:

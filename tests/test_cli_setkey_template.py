@@ -73,3 +73,45 @@ def test_a_template_without_edits_is_a_usage_error(tmp_path, image):
     template = tmp_path / "empty.txt"
     template.write_text("# nothing to do\n\n")
     assert main(["setkey", str(image), "--template", str(template)]) == 2
+
+
+def test_template_lines_apply_in_file_order(tmp_path, image):
+    """As CFITSIO applies a template: one line at a time, against the header
+    as the earlier lines leave it."""
+    template = tmp_path / "order.txt"
+    template.write_text(
+        "FOO = 3\n"
+        "-FOO\n"
+        "OLD = 5 / five\n"
+        "-OLD NEW\n"
+        "COMMENT  first\n"
+        "HISTORY  second\n"
+        "COMMENT  third\n"
+        "        OBJECT NGC1\n"
+    )
+    assert main(["setkey", str(image), "--template", str(template)]) == 0
+    header = torchfits.read_header(str(image))
+    assert "FOO" not in header and "OLD" not in header
+    assert header["NEW"] == 5 and header.card("NEW").comment == "five"
+    raw = image.read_bytes()[:2880].decode("ascii")
+    cards = [raw[i : i + 80] for i in range(0, 2880, 80)]
+    commentary = [
+        c.rstrip() for c in cards if c[:8] in ("COMMENT ", "HISTORY ", " " * 8)
+    ]
+    assert [c for c in commentary if c][-4:] == [
+        "COMMENT first",
+        "HISTORY second",
+        "COMMENT third",
+        "        OBJECT NGC1",
+    ]
+    assert header["OBJECT"] == "M31"  # a blank-keyword card, not OBJECT='NGC1'
+
+
+def test_template_errors_name_the_file_and_line(tmp_path, image, capsys):
+    template = tmp_path / "bad.txt"
+    template.write_text("EXPTIME = 1\nNAXIS1 = 5\n")
+    assert main(["setkey", str(image), "--template", str(template)]) == 2
+    assert f"{template}:2" in capsys.readouterr().err
+    template.write_text("BAD*KEY = 1\n")
+    assert main(["setkey", str(image), "--template", str(template)]) == 2
+    assert f"{template}:1" in capsys.readouterr().err

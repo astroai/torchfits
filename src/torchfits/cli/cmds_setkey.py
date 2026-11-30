@@ -183,8 +183,11 @@ def _template_value(text: str, where: str) -> tuple[Any, str | None]:
     return value, (comment_text.strip() or None) if slash else None
 
 
-def _read_template(path: str) -> dict[str, list[Any]]:
-    """The edits of an fthedit / CFITSIO-style template file."""
+def _read_template(path: str) -> list[tuple[str, tuple[Any, ...]]]:
+    """The edits of an fthedit / CFITSIO-style template file, in file order,
+    each as ``(where, op)`` (``where`` is ``--template FILE:LINE``)."""
+    from torchfits._io_engine._header_edit import prepare_ordered_op
+
     try:
         with open(path, encoding="ascii") as handle:
             lines = handle.read().splitlines()
@@ -194,42 +197,44 @@ def _read_template(path: str) -> dict[str, list[Any]]:
         ) from None
     except OSError as exc:
         raise UsageError(f"--template {path}: {exc.strerror or exc}") from None
-    out: dict[str, list[Any]] = {
-        "sets": [],
-        "deletes": [],
-        "renames": [],
-        "history": [],
-        "comments": [],
-    }
+    out: list[tuple[str, tuple[Any, ...]]] = []
     for number, line in enumerate(lines, start=1):
         where = f"--template {path}:{number}"
         text = line.strip()
         if not text or text.startswith("#"):
             continue
-        if text.startswith("-"):
+        op: tuple[Any, ...]
+        if line[:8] == " " * 8:
+            # CFITSIO: a line whose first 8 columns are blank is a
+            # commentary card with a blank keyword.
+            op = ("blank", line[8:].rstrip())
+        elif text.startswith("-"):
             names = text[1:].split()
             if len(names) == 1:
-                out["deletes"].append(names[0])
+                op = ("delete", names[0])
             elif len(names) == 2:
-                out["renames"].append((names[0], names[1]))
+                op = ("rename", names[0], names[1])
             else:
                 raise UsageError(f"{where}: '-KEY' deletes, '-OLD NEW' renames")
-            continue
-        head = text[:8].strip().upper()
-        if head in ("HISTORY", "COMMENT") and text[:8].upper().startswith(head):
-            target = "history" if head == "HISTORY" else "comments"
-            out[target].append(text[8:].strip())
-            continue
-        equals, quote = text.find("="), text.find("'")
-        if equals >= 0 and (quote < 0 or equals < quote):
-            key, _, rest = text.partition("=")
+        elif (head := text[:8].strip().upper()) in ("HISTORY", "COMMENT") and text[
+            :8
+        ].upper().startswith(head):
+            op = ("history" if head == "HISTORY" else "comment", text[8:].strip())
         else:
-            key, _, rest = text.partition(" ")
-        key = key.strip()
-        if not key:
-            raise UsageError(f"{where}: no keyword")
-        value, comment = _template_value(rest, where)
-        out["sets"].append((key, value, comment))
+            equals, quote = text.find("="), text.find("'")
+            if equals >= 0 and (quote < 0 or equals < quote):
+                key, _, rest = text.partition("=")
+            else:
+                key, _, rest = text.partition(" ")
+            key = key.strip()
+            if not key:
+                raise UsageError(f"{where}: no keyword")
+            value, comment = _template_value(rest, where)
+            op = ("set", key, value, comment)
+        try:
+            out.append((where, prepare_ordered_op(op)))
+        except (ValueError, TypeError) as exc:
+            raise UsageError(f"{where}: {exc}") from None
     return out
 
 
@@ -268,33 +273,36 @@ def _prepare_edits(
     rename: str | None,
     delete_keys: list[str],
     stamp: bool = False,
-    template: dict[str, list[Any]] | None = None,
+    template: list[tuple[str, tuple[Any, ...]]] | None = None,
 ) -> HeaderEdit:
-    """Normalize and validate the file-independent parts of an edit request."""
-    template = template or {}
-    renames: list[tuple[str, str]] = list(template.get("renames", ()))
+    """Normalize and validate the file-independent parts of an edit request.
+
+    A template's lines apply first, in file order; the flags after them.
+    """
+    renames: list[tuple[str, str]] = []
     if rename is not None:
         if "=" not in rename:
             raise UsageError("--rename must be OLD=NEW")
         old_raw, _, new_raw = rename.partition("=")
         renames.append((old_raw, new_raw))
-    sets: list[tuple[str, Any, str | None]] = list(template.get("sets", ()))
+    sets: list[tuple[str, Any, str | None]] = []
     if key is not None:
         if value is None:  # unreachable: run() validates --key/--value pairing
             raise UsageError("--key requires --value")
         sets.append((key, _parse_value(value), None))
+    ordered = [op for _where, op in template or ()]
     try:
-        return prepare_edit(
+        edit = prepare_edit(
             sets=sets,
-            deletes=[*template.get("deletes", ()), *delete_keys],
+            deletes=delete_keys,
             renames=renames,
-            history=template.get("history", ()),
-            comments=template.get("comments", ()),
             stamp=stamp,
             stamp_option="--checksum",
+            ordered=ordered,
         )
     except (ValueError, TypeError) as exc:
         raise UsageError(str(exc)) from exc
+    return edit
 
 
 def _plan_edits(path: str, *, hdu_spec: str, edit: HeaderEdit) -> list[HduPlan]:
@@ -353,7 +361,7 @@ def _edit_one(job: tuple[str, str, str, HeaderEdit]) -> None:
 def run(args: argparse.Namespace) -> int:
     delete_keys = list(args.delete or [])
     template = _read_template(args.template) if args.template else None
-    if template is not None and not any(template.values()):
+    if template is not None and not template:
         raise UsageError(f"--template {args.template} lists no edits")
     if (
         not args.key
