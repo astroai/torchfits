@@ -236,9 +236,8 @@ CFITSIO, astropy and fitsio.
   `fitsio.read` takes about 22 µs. `mmap=False` column projections read the
   table in parallel tiles.
 - **Leaner tiny writes.** A `write()` of a new small file skips the
-  realpath walk and stats nothing to invalidate caches that hold no entry
-  for it: about 80 µs for an 8 × 8 image, was about 88 µs (fitsio, which
-  writes in place rather than atomically, about 56 µs).
+  realpath walk: about 83 µs for an 8 × 8 image, was about 88 µs (fitsio,
+  which writes in place rather than atomically, about 57 µs).
 
 #### FITS format
 
@@ -728,6 +727,7 @@ The full list, with what to change, is in
   fixes and its CFITSIO version. There is no 1.5; 2.0 is direct-to-GPU reads.
 
 ### Docs
+- work: Correct the tiny-write figure
 - work: List the steps from 1.4.0rc1 to the final tag
 - Plan everything incremental for 1.4.0; 2.0 is direct-to-GPU only
 - roadmap: 1.3.3 shipped the DLPack/stable-ABI change; plan 1.4
@@ -794,6 +794,9 @@ The full list, with what to change, is in
 - api: Correct read_batch_info and row_slice claims; add 1.4.0 quick paths
 - roadmap: Describe what 1.4.0 delivers and the 1.4.x patch line
 ### Fixed
+- table: Name the column for boolean nulls from pandas and column lists
+- cli: Refuse -F/-D with --split hdu and an empty setkey template
+- table: Write null array elements of VOTable cells as declared sentinels
 - cli: Keep the dispatch table's (name, adder, help) shape
 - table: Name the column when a boolean column with nulls is refused
 - table: Keep the fixed TFORM for vector nulls in streaming writes (FN-9)
@@ -962,6 +965,8 @@ The full list, with what to change, is in
 - data: Make Band's planes keyword-only, as documented
 - image: Name ImageWriter.write's box origin start=, like write_subset
 ### Performance
+- data: Fetch multiband raw files only when needed; defer table window reads
+- image: Convert int_to_float bands without rebuilding the header
 - write: Skip the realpath walk and cache stats for a new file
 - cli: Import only the module of the command that runs
 - remote: Fetch only the needed tiles of a remote tile-compressed table
