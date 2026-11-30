@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from .._io_engine.paths import coerce_fits_path, guard_fits_path, is_remote_read_url
 
 if TYPE_CHECKING:
+    from .time_columns import TimeColumnsSpec
     from .._io_engine.remote_partial import RemoteScan
 from .._string_decode import DecodeSpec
 from .._table.utils import _require_pyarrow
@@ -297,7 +298,7 @@ def scan(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
-    time_columns: Any = None,
+    time_columns: TimeColumnsSpec = None,
 ) -> Iterator[Any]:
     # Eager guard: a generator body would defer this until first next().
     path = coerce_fits_path(path)
@@ -420,7 +421,7 @@ def read(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
-    time_columns: Any = None,
+    time_columns: TimeColumnsSpec = None,
 ) -> Any:
     path = coerce_fits_path(path)
     guard_fits_path(path)
@@ -734,7 +735,7 @@ def reader(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
-    time_columns: Any = None,
+    time_columns: TimeColumnsSpec = None,
 ) -> Any:
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .time_columns import TimeColumnsSpec
+
 from typing import Any, Optional
 
 from .. import fits_schema
@@ -598,7 +603,7 @@ def schema(
     *,
     decode_errors: str = "strict",
     shape_cells: bool = False,
-    time_columns: Any = None,
+    time_columns: TimeColumnsSpec = None,
 ) -> Any:
     from .time_columns import check_spec
 

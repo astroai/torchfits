@@ -30,8 +30,8 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
-from collections.abc import Iterable, Mapping
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Union
 
 from .. import fits_schema
 from .._errors import UnknownColumnError
@@ -229,6 +229,11 @@ def _unit_ns(raw: str | None, column: str) -> int:
             f"{', '.join(_UNIT_NS)}"
         )
     return found
+
+
+#: What ``time_columns=`` accepts: ``True`` (every column FITS marks as a
+#: time), one column name, a sequence of names, or ``None`` / ``False`` (off).
+TimeColumnsSpec = Union[bool, str, Sequence[str], None]
 
 
 def _columns_by_name(header: Mapping[str, Any]) -> dict[str, int]:

@@ -69,6 +69,16 @@ USER_SCRIPT = textwrap.dedent(
     def stream(path: str) -> None:
         with torchfits.image.writer(path, (4, 4), torch.float32) as w:
             w.write(torch.zeros(4, 4))
+        writer: tt.TableWriter = tt.writer(path, overwrite=True)
+        with writer:
+            writer.write({"A": np.arange(3)})
+
+
+    def times(path: str) -> None:
+        tt.read(path, time_columns=True)
+        tt.read(path, time_columns="TIME")
+        tt.read(path, time_columns=["TIME", "TSTART"])
+        tt.schema(path, time_columns=("TIME",))
     """
 )
 
@@ -86,6 +96,24 @@ def test_user_script_passes_mypy_strict(tmp_path: Path) -> None:
         ]
     )
     assert status == 0, stdout + stderr
+
+
+def test_mypy_rejects_a_wrongly_typed_time_columns(tmp_path: Path) -> None:
+    script = tmp_path / "bad_script.py"
+    script.write_text(
+        "import torchfits.table as tt\n\ntt.read('x.fits', time_columns=3)\n"
+    )
+    stdout, stderr, status = mypy_api.run(
+        [
+            "--strict",
+            "--no-incremental",
+            "--cache-dir",
+            str(tmp_path / ".mypy_cache"),
+            str(script),
+        ]
+    )
+    assert status == 1, stdout + stderr
+    assert "time_columns" in stdout, stdout
 
 
 def test_every_root_export_is_visible_to_type_checkers() -> None:

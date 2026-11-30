@@ -8,6 +8,7 @@ from ._string_decode import decode_byte_tensor as _decode_byte_tensor
 from ._tensor_buffer import tensor_to_arrow_array as _tensor_to_arrow_array
 
 if TYPE_CHECKING:
+    from ._table.time_columns import TimeColumnsSpec
     import pandas as pd
     import polars as pl
     import pyarrow as pa
@@ -24,7 +25,7 @@ def to_pandas(
     vla_policy: str = "object",
     *,
     decode_errors: str = "strict",
-    time_columns: Any = None,
+    time_columns: "TimeColumnsSpec" = None,
     header: Any = None,
 ) -> "pd.DataFrame":
     """
@@ -79,7 +80,7 @@ def to_polars(
     *,
     rechunk: bool = False,
     decode_errors: str = "strict",
-    time_columns: Any = None,
+    time_columns: "TimeColumnsSpec" = None,
     header: Any = None,
 ) -> "pl.DataFrame":
     """
@@ -164,7 +165,7 @@ def to_arrow(
     vla_policy: str = "list",
     *,
     decode_errors: str = "strict",
-    time_columns: Any = None,
+    time_columns: "TimeColumnsSpec" = None,
     header: Any = None,
 ) -> "pa.Table":
     """
