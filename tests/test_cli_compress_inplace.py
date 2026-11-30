@@ -223,3 +223,21 @@ def test_compress_copies_table_hdus_byte_for_byte(tmp_path):
     spans = scan_hdus(str(back))
     assert back.read_bytes()[spans[-1][0] : spans[-1][2]] == raw[table[0] : table[2]]
     assert torch.equal(torchfits.read(str(back)), torchfits.read(str(src)))
+
+
+def test_in_place_refuses_inputs_its_output_would_misname(tmp_path):
+    import bz2
+    import gzip
+
+    (path,) = _images(tmp_path, 1)
+    gz = tmp_path / "img.fits.gz"
+    gz.write_bytes(gzip.compress(path.read_bytes()))
+    bz = tmp_path / "img.fits.bz2"
+    bz.write_bytes(bz2.compress(path.read_bytes()))
+    before = (gz.read_bytes(), bz.read_bytes())
+    assert main(["compress", "-F", str(gz)]) == 2
+    assert main(["compress", "-F", str(bz)]) == 2
+    assert main(["decompress", "-F", str(bz)]) == 2
+    assert (gz.read_bytes(), bz.read_bytes()) == before
+    assert main(["compress", "-D", str(gz)]) == 0
+    assert (tmp_path / "img.fits.gz.fz").exists() and not gz.exists()

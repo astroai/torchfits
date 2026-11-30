@@ -850,7 +850,12 @@ def _run_rewrite(
         return EXIT_OK
 
     if in_place or delete_input:
-        _check_input_rewrite(args, in_place=in_place, delete_input=delete_input)
+        _check_input_rewrite(
+            args,
+            in_place=in_place,
+            delete_input=delete_input,
+            compress=isinstance(compress, str),
+        )
     if in_place:
         paths = [str(p) for p in args.paths]
         if len(set(map(os.path.realpath, paths))) != len(paths):
@@ -911,7 +916,7 @@ def _delete_input_pairs(
 
 
 def _check_input_rewrite(
-    args: argparse.Namespace, *, in_place: bool, delete_input: bool
+    args: argparse.Namespace, *, in_place: bool, delete_input: bool, compress: bool
 ) -> None:
     """-F / -D act on local INPUT files: refuse what they cannot act on."""
     if in_place and delete_input:
@@ -930,6 +935,14 @@ def _check_input_rewrite(
             )
         if not os.path.isfile(path):
             raise UsageError(f"{flag}: no such file: {path}")
+        codec = _wrapper_codec(path) if in_place else None
+        if codec is not None and (compress or codec.__name__ == "bz2"):
+            # Rewritten under its own name, the output would be a .fz inside
+            # gzip, or a plain FITS file named .bz2.
+            raise UsageError(
+                f"{flag}: {path} is {codec.__name__}-wrapped; use -D (writes "
+                "the output beside it) or -o"
+            )
 
 
 def _test_source(path: str, scratch: str) -> str:
