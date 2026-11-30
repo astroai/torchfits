@@ -10,6 +10,8 @@
 #include "core/fits_core.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cerrno>
 #include <cstdio>
 #include <cmath>
@@ -19,6 +21,7 @@
 #include <climits>
 #include <fcntl.h>
 #include <list>
+#include <map>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -975,6 +978,50 @@ void after_cacheable_open(fitsfile* fptr, const std::string& path, const struct 
 
 }  // namespace
 
+namespace {
+
+// Files a writer is waiting to open READWRITE, by (device, inode), with the
+// number of such writers. g_pending_write_count lets every open skip the
+// lock (and the stat) while no writer waits anywhere.
+std::mutex g_pending_write_mutex;
+std::condition_variable g_pending_write_cv;
+std::map<std::pair<dev_t, ino_t>, int> g_pending_writes;
+std::atomic<int> g_pending_write_count{0};
+
+void yield_to_pending_writer(const std::string& path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) return;
+    const auto key = std::make_pair(st.st_dev, st.st_ino);
+    std::unique_lock<std::mutex> lock(g_pending_write_mutex);
+    g_pending_write_cv.wait_for(
+        lock, std::chrono::milliseconds(kReaderYieldToWriterMs),
+        [&] { return g_pending_writes.find(key) == g_pending_writes.end(); });
+}
+
+}  // namespace
+
+PendingWrite::PendingWrite(const std::string& path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+    dev_ = st.st_dev;
+    ino_ = st.st_ino;
+    std::lock_guard<std::mutex> lock(g_pending_write_mutex);
+    ++g_pending_writes[std::make_pair(dev_, ino_)];
+    g_pending_write_count.fetch_add(1, std::memory_order_release);
+    registered_ = true;
+}
+
+PendingWrite::~PendingWrite() {
+    if (!registered_) return;
+    {
+        std::lock_guard<std::mutex> lock(g_pending_write_mutex);
+        auto it = g_pending_writes.find(std::make_pair(dev_, ino_));
+        if (it != g_pending_writes.end() && --it->second == 0) g_pending_writes.erase(it);
+        g_pending_write_count.fetch_sub(1, std::memory_order_release);
+    }
+    g_pending_write_cv.notify_all();
+}
+
 // Prefer fits_open_diskfile for plain local paths (skips CFITSIO extended-syntax parse).
 int open_fits_readonly(fitsfile** fptr, const std::string& path) {
     int status = 0;
@@ -983,6 +1030,9 @@ int open_fits_readonly(fitsfile** fptr, const std::string& path) {
     if (has_cfitsio_extended_filename_syntax(path) || path.find("://") != std::string::npos) {
         fits_open_file(fptr, path.c_str(), 0 /* READONLY */, &status);
         return status;
+    }
+    if (g_pending_write_count.load(std::memory_order_acquire) > 0) {
+        yield_to_pending_writer(path);
     }
     const bool cacheable = hdu_offsets_cacheable(path);
     struct stat before {};

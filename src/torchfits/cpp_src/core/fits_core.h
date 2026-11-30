@@ -169,7 +169,31 @@ extern TORCHFITS_CORE_API const int64_t kSharedMetaValidateIntervalNs;
 TORCHFITS_CORE_API std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& filename);
 TORCHFITS_CORE_API int open_readonly_fd(const std::string& filename);
 // Prefer fits_open_diskfile for plain local paths (skips CFITSIO extended-syntax parse).
+// While a writer waits to open the same file READWRITE (PendingWrite below),
+// a new open first yields to it for at most kReaderYieldToWriter.
 TORCHFITS_CORE_API int open_fits_readonly(fitsfile** fptr, const std::string& path);
+
+// Writer priority for one local file. CFITSIO refuses a READWRITE open while
+// a READONLY handle on the file is open in this process, so a writer can only
+// get in between reads; with several threads reading back to back there may
+// never be such a moment. While a PendingWrite is alive, open_fits_readonly()
+// of the same file (same device and inode) waits for it to end, bounded by
+// kReaderYieldToWriter so a reader that already holds a handle (and so blocks
+// the writer itself) cannot stall for long. A path that does not stat (URL,
+// extended syntax, missing) registers nothing.
+constexpr int64_t kReaderYieldToWriterMs = 500;
+class TORCHFITS_CORE_API PendingWrite {
+public:
+    explicit PendingWrite(const std::string& path);
+    ~PendingWrite();
+    PendingWrite(const PendingWrite&) = delete;
+    PendingWrite& operator=(const PendingWrite&) = delete;
+
+private:
+    bool registered_ = false;
+    dev_t dev_ = 0;
+    ino_t ino_ = 0;
+};
 // Publish the HDU offsets a read-only handle opened by open_fits_readonly()
 // has learned, so the next open of the *same file version* can skip the header
 // walk. Call it just before closing the handle (it also drops the handle's

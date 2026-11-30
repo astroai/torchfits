@@ -6,6 +6,11 @@ caches and retried exactly once, so a read running on another thread at that
 moment (its reader is checked out of the cache, out of reach of the eviction)
 made ``delete_rows`` fail. The writers now keep evicting and retrying with a
 short backoff while the path is a writable file.
+
+Retrying alone could still starve: several threads reading back to back can
+keep a READONLY handle open for the whole retry budget (the coverage build
+did, every run). While a writer waits, new reads of that file now hold off
+for it (bounded), so the writer gets in once the reads in flight end.
 """
 
 from __future__ import annotations
@@ -14,13 +19,20 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
 import torchfits
 
 
-def test_delete_rows_succeeds_while_another_thread_reads(tmp_path) -> None:
+# (reader threads, rows, pause between reads): the second case starved the
+# writer on every run before readers yielded to it.
+@pytest.mark.parametrize(
+    "readers,n,pause", [(2, 200_000, 0.002), (6, 3_000_000, 0.0005)]
+)
+def test_delete_rows_succeeds_while_another_thread_reads(
+    tmp_path, readers: int, n: int, pause: float
+) -> None:
     path = str(tmp_path / "t.fits")
-    n = 200_000
     torchfits.table.write(
         path,
         {"a": np.arange(n, dtype=np.float64), "b": np.arange(n, dtype=np.int32)},
@@ -35,9 +47,9 @@ def test_delete_rows_succeeds_while_another_thread_reads(tmp_path) -> None:
                 torchfits.table.read_torch(path, mmap=False)
             except BaseException as exc:  # pragma: no cover - reported below
                 reader_errors.append(exc)
-            time.sleep(0.002)
+            time.sleep(pause)
 
-    threads = [threading.Thread(target=reader) for _ in range(2)]
+    threads = [threading.Thread(target=reader) for _ in range(readers)]
     for t in threads:
         t.start()
     try:

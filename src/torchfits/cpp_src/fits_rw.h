@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -18,6 +19,7 @@
 #include <fitsio.h>
 #include <unistd.h>
 
+#include "core/fits_core.h"
 #include "native_tensor.h"
 #include "fits_file.h"
 #include "security.h"
@@ -237,6 +239,10 @@ inline int open_fits_for_write(fitsfile** fptr, const std::string& path,
         // short backoff while the path is a writable file (any other
         // FILE_NOT_OPENED cannot clear by waiting, and fails after one retry).
         const bool may_wait = wait_for_readers && is_writable_regular_file(path);
+        // New reads of this file hold off while we wait, so readers taking
+        // turns back to back cannot keep it open for the whole budget.
+        std::optional<detail::PendingWrite> pending;
+        if (may_wait) pending.emplace(path);
         const auto deadline = std::chrono::steady_clock::now() + kWriteOpenRetryBudget;
         std::chrono::milliseconds delay{1};
         for (;;) {
