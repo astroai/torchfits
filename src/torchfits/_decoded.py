@@ -30,11 +30,19 @@ read does no tile decompression, scaling or byte swapping. Two layouts:
     (slices along the leading axis) of about 4 MiB, each with its own CRC-32;
     the file is padded to a multiple of 4096 bytes. The index records the
     source key and version, byte order, value kind, and per HDU its index,
-    names, dtype, shape, offset, size and ``blocks`` (``[offset, nbytes,
-    crc32]``). Values are *physical* by default -- exactly what
-    ``torchfits.read(path, hdu)`` returns (scaled ``int16`` -> ``float32``,
-    ``BLANK`` -> NaN, ``BZERO = 32768`` -> ``uint16``) -- or *stored*
-    (``raw_scale=True``). Table HDUs are not stored (reads fall back).
+    names, ``EXTNAME`` / ``EXTVER``, dtype, shape, offset, size and
+    ``blocks`` (``[offset, nbytes, crc32]``). Values are *physical* by
+    default -- exactly what ``torchfits.read(path, hdu)`` returns (scaled
+    ``int16`` -> ``float32``, ``BLANK`` -> NaN, ``BZERO = 32768`` ->
+    ``uint16``) -- or *stored* (``raw_scale=True``).
+
+    A table HDU stores its fixed-width columns the same way, one array per
+    column holding what the table datasets read (stored ``TNULL`` values,
+    character columns as ``uint8`` bytes; a tile-compressed table decoded
+    first), with one CRC-32 block per window of rows. Variable-length columns
+    are not stored: a read that needs one reads the source. The table's
+    header is not stored either, so the table datasets still open the
+    source's raw copy for it.
 
 Both are entries of the cache tier (or explicit cache directory) holding
 the source's raw entry: named ``<sha256(key)[:32]>.decoded.fits`` /
@@ -570,8 +578,23 @@ def _hdu_names(header: Any) -> list[str]:
     return names
 
 
-def _image_hdus(src: Path) -> list[tuple[int, bool, list[str]]]:
-    """``(index, is_image, names)`` per HDU of *src*."""
+def _hdu_ids(header: Any) -> dict[str, Any]:
+    """``names`` (``EXTNAME``, ``HDUNAME``), ``extname`` and ``extver`` (1
+    when absent or not an integer, as CFITSIO takes it) of an HDU header."""
+    name = header.get("EXTNAME") if header is not None else None
+    try:
+        ver = int(header.get("EXTVER", 1)) if header is not None else 1
+    except (TypeError, ValueError):
+        ver = 1
+    return {
+        "names": _hdu_names(header),
+        "extname": str(name).strip() if name is not None else None,
+        "extver": ver,
+    }
+
+
+def _image_hdus(src: Path) -> list[tuple[int, bool, dict[str, Any]]]:
+    """``(index, is_image, ids)`` per HDU of *src* (see :func:`_hdu_ids`)."""
     from torchfits import open as fits_open
     from torchfits.hdu import TensorHDU
 
@@ -579,7 +602,7 @@ def _image_hdus(src: Path) -> list[tuple[int, bool, list[str]]]:
     with fits_open(str(src)) as hdul:
         for index in range(len(hdul)):
             hdu = hdul[index]
-            out.append((index, isinstance(hdu, TensorHDU), _hdu_names(hdu.header)))
+            out.append((index, isinstance(hdu, TensorHDU), _hdu_ids(hdu.header)))
     return out
 
 
@@ -727,11 +750,12 @@ def write_blocks_layout(
     token: dict[str, Any] | None = None,
     block_target: int = BLOCK_TARGET,
 ) -> None:
-    """Write the ``blocks`` layout of every image HDU of *src* to *dest*.
+    """Write the ``blocks`` layout of *src* to *dest*: every image HDU, and
+    the fixed-width columns of every table HDU.
 
     HDUs are decoded and written one at a time (peak memory: one decoded
-    HDU); the index goes after the last array and the header, written last,
-    points at it.
+    image, or one window of table rows); the index goes after the last array
+    and the header, written last, points at it.
     """
     import torch
 
@@ -741,12 +765,12 @@ def write_blocks_layout(
     with open(dest, "wb") as out:
         out.write(b"\0" * PAGE)  # header page, written at the end
         cursor = PAGE
-        for index, is_image, names in _image_hdus(src):
+        for index, is_image, ids in _image_hdus(src):
             if not is_image:
                 table, cursor = _write_table_columns(
                     out, cursor, src, index, block_target
                 )
-                hdus.append({"index": index, "kind": "table", "names": names, **table})
+                hdus.append({"index": index, "kind": "table", **ids, **table})
                 continue
             try:
                 tensor = read(
@@ -762,10 +786,10 @@ def write_blocks_layout(
                 )
                 tensor = None
             if not isinstance(tensor, torch.Tensor):
-                hdus.append({"index": index, "kind": "unreadable", "names": names})
+                hdus.append({"index": index, "kind": "unreadable", **ids})
                 continue
             array, cursor = _write_array(out, cursor, tensor, block_target)
-            hdus.append({"index": index, "kind": "image", "names": names, **array})
+            hdus.append({"index": index, "kind": "image", **ids, **array})
             del tensor
         doc = {
             "format": "torchfits-blocks",
@@ -846,6 +870,21 @@ class BlocksIndex:
 
 
 _index_memo: dict[str, BlocksIndex] = {}
+
+
+def blocks_directory(path: Path | str) -> dict[tuple[str, int], int] | None:
+    """``{(EXTNAME, EXTVER): index}`` of a blocks entry's HDUs (EXTNAME upper
+    case, the first HDU of each pair), as a scan of the source's headers
+    gives it; ``None`` for an entry written before the index recorded them."""
+    hdus = open_blocks(path).doc["hdus"]
+    if any("extver" not in entry for entry in hdus):
+        return None
+    directory: dict[tuple[str, int], int] = {}
+    for entry in hdus:
+        if entry.get("extname") is not None:
+            key = (str(entry["extname"]).upper(), int(entry["extver"]))
+            directory.setdefault(key, int(entry["index"]))
+    return directory
 
 
 def open_blocks(path: Path | str) -> BlocksIndex:

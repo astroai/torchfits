@@ -253,3 +253,58 @@ def test_cache_layout_rejects_an_unknown_layout(tmp_path: Path) -> None:
     path = str(_hst_like(tmp_path / "hst.fits", 4))
     with pytest.raises(ValueError, match="cache layout"):
         FitsMultiBandDataset([path], _chips(), cache_layout="zarr")
+
+
+@pytest.mark.parametrize("layout", ["blocks", "fits"])
+def test_extver_bands_resolve_from_the_decoded_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """With a decoded entry, EXTNAME/EXTVER bands are looked up in the entry,
+    not in the source: a pruned raw download is not fetched again, and an
+    offline run is served by the entry alone."""
+    import torchfits
+    from torchfits import _decoded
+
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    mef = str(_hst_like(tmp_path / "hst.fits", 5))
+    want = FitsMultiBandDataset([mef], _chips(), keep_dq=True)[0]
+    FitsMultiBandDataset([mef], _chips(), keep_dq=True, cache_layout=layout)[0]
+
+    real = torchfits.read_header
+
+    def no_source_headers(path, *args, **kwargs):
+        assert str(path) != mef, "the source's headers were scanned"
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(torchfits, "read_header", no_source_headers)
+    got = FitsMultiBandDataset([mef], _chips(), keep_dq=True, cache_layout=layout)[0]
+    for key in want:
+        assert torch.equal(want[key], got[key]), key
+    if layout == "blocks":
+        entry = _decoded.derived_path(_decoded.origin_of(mef), layout)
+        assert _decoded.blocks_directory(entry) == {
+            ("SCI", 1): 1,
+            ("ERR", 1): 2,
+            ("DQ", 1): 3,
+            ("SCI", 2): 4,
+            ("ERR", 2): 5,
+            ("DQ", 2): 6,
+        }
+
+
+def test_blocks_entry_without_extver_falls_back_to_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An entry whose index predates EXTNAME/EXTVER has no directory: the
+    bands are looked up in the source as before."""
+    from torchfits import _decoded
+
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    mef = str(_hst_like(tmp_path / "hst.fits", 6))
+    want = FitsMultiBandDataset([mef], _chips())[0]
+    FitsMultiBandDataset([mef], _chips(), cache_layout="blocks")[0]
+    monkeypatch.setattr(_decoded, "blocks_directory", lambda path: None)
+    got = FitsMultiBandDataset([mef], _chips(), cache_layout="blocks")[0]
+    assert torch.equal(want["flux"], got["flux"])

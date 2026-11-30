@@ -358,16 +358,41 @@ class FitsMultiBandDataset(Dataset[Any]):
         self._directories[local] = directory
         return directory
 
+    def _file_directory(
+        self, decoded: tuple[str, str] | None, local: Callable[[], str]
+    ) -> dict[tuple[str, int], int]:
+        """The ``(EXTNAME, EXTVER)`` directory of a file: from its decoded
+        entry when it has one, so a pruned raw copy is not fetched again
+        (offline works), else from the source's local copy."""
+        if decoded is not None:
+            entry, layout = decoded
+            if layout == "fits":
+                return self._directory(entry)
+            from .. import _decoded
+
+            try:
+                found = _decoded.blocks_directory(entry)
+            except (OSError, ValueError):
+                found = None  # damaged or gone: the read below drops it
+            if found is not None:
+                return found
+        return self._directory(local())
+
     def _ref(
-        self, source: str, local: Callable[[], str], band: Band, plane: str, ext: Ext
+        self,
+        source: str,
+        directory: Callable[[], dict[tuple[str, int], int]],
+        band: Band,
+        plane: str,
+        ext: Ext,
     ) -> int | str:
         if ext.ver is None:
             return ext.hdu
-        directory = self._directory(local())
+        found = directory()
         key = (str(ext.hdu).strip().upper(), ext.ver)
-        if key in directory:
-            return directory[key]
-        present = ", ".join(f"({n!r}, {v})" for n, v in sorted(directory)) or "none"
+        if key in found:
+            return found[key]
+        present = ", ".join(f"({n!r}, {v})" for n, v in sorted(found)) or "none"
         raise HDUNotFoundError(
             f"HDU {ext} not found in {source} (band {band.name!r} {plane}); "
             f"EXTNAME/EXTVER present: {present}",
@@ -381,11 +406,18 @@ class FitsMultiBandDataset(Dataset[Any]):
         local: Callable[[], str],
         wanted: list[tuple[int, str, Ext]],
     ) -> list[torch.Tensor]:
+        decoded = _decoded_item(self, source, lambda _item: local())
+        scanned: list[dict[tuple[str, int], int]] = []
+
+        def directory() -> dict[tuple[str, int], int]:
+            if not scanned:
+                scanned.append(self._file_directory(decoded, local))
+            return scanned[0]
+
         refs = [
-            self._ref(source, local, self.bands[b], plane, ext)
+            self._ref(source, directory, self.bands[b], plane, ext)
             for b, plane, ext in wanted
         ]
-        decoded = _decoded_item(self, source, lambda _item: local())
         if decoded is not None:
             entry, layout = decoded
             try:
