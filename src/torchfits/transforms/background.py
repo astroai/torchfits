@@ -47,7 +47,13 @@ def _median_filter_3x3(grid: torch.Tensor) -> torch.Tensor:
         ],
         dim=0,
     )
-    return torch.nanmedian(neighbours, dim=0).values
+    # The lower median of the finite-or-inf values, as torch.nanmedian gives,
+    # from a sort: sort places NaN last on every device, and nanmedian itself
+    # aborts the process on MPS with the oldest supported torch.
+    ordered = neighbours.sort(dim=0).values
+    count = (~torch.isnan(neighbours)).sum(dim=0, keepdim=True)
+    index = ((count - 1) // 2).clamp_min(0)  # an all-NaN window reads NaN
+    return ordered.gather(0, index).squeeze(0)
 
 
 def _clipped_center(
