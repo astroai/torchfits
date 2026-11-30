@@ -523,8 +523,10 @@ def update_header(
         comments=_lines("comment", comment),
         stamp=checksum == "write",
     )
-    guard_fits_path(path)
+    # A URL is refused for what it is (not editable here) before the path
+    # guard, which on a build without libcurl would refuse it as unopenable.
     require_editable_file(path)
+    guard_fits_path(path)
     index = _validate_hdu(hdu, path)
     plans = plan_edit(path, [index], edit)
     if not any(plan.ops for plan in plans):

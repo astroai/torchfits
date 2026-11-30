@@ -300,3 +300,13 @@ def test_setkey_refuses_rewritten_keywords_and_finds_hierarch_in_any_case(tmp_pa
     torchfits.update_header(path, {"ESO DET DIT": 2.0})
     torchfits.update_header(path, delete=["hierarch eso det dit"])
     assert "ESO DET DIT" not in torchfits.read_header(path)
+
+
+def test_a_url_is_refused_as_not_editable_without_libcurl_too(monkeypatch):
+    """A build without libcurl (the CI runners') refused an https URL as
+    unopenable before saying a URL cannot be edited at all."""
+    import torchfits._C as cpp
+
+    monkeypatch.setattr(cpp, "HAS_CURL", False, raising=False)
+    with pytest.raises(ValueError, match="local file"):
+        torchfits.update_header("https://example.org/img.fits", {"OBJECT": "x"})
