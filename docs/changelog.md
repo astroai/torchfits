@@ -170,12 +170,14 @@ CFITSIO, astropy and fitsio.
   the image, tensor, cube, multi-band and table datasets, derived on
   first use) keeps a decoded
   copy of each file in the cache as native-endian, page-aligned arrays with
-  a checksum per block, and a read maps its pages with no copy; with
+  a checksum per block, and an image read maps its pages with no copy (a
+  table read copies out only the rows it serves); with
   `make_loader(..., device="cuda")` a batch goes from the page cache into
   pinned memory and on to the GPU. `decode="fits"` keeps an uncompressed
-  FITS copy any tool reads instead. Decoded entries follow the source's
-  version, count in the cache budget and serve offline without the raw
-  download. On a CPU, an epoch over 48 RICE-compressed 1024 x 1024 images
+  FITS copy any tool reads instead (tile-compressed images and tables
+  expanded). Decoded entries follow the source's version, count in the
+  cache budget and serve offline without the raw download -- except a
+  table's `blocks` entry, which still reads the table's header from it. On a CPU, an epoch over 48 RICE-compressed 1024 x 1024 images
   takes 55 ms instead of 303 ms (the speed of an in-memory list of tensors).
 
   ```python
@@ -236,13 +238,6 @@ CFITSIO, astropy and fitsio.
   native read: about 12 µs for a 10×10 image, was about 27 µs, where
   `fitsio.read` takes about 22 µs. `mmap=False` column projections read the
   table in parallel tiles.
-- **Staging many small files.** `stage()` of many small filesystem files
-  records them in one batch manifest instead of a lock file and a sidecar
-  per file: 2000 files of 23 KB stage in 0.25 s instead of 0.45 s here, and
-  leave 2003 files in the cache directory instead of 6000.
-- **Leaner tiny writes.** A `write()` of a new small file skips the
-  realpath walk: about 83 µs for an 8 × 8 image, was about 88 µs (fitsio,
-  which writes in place rather than atomically, about 57 µs).
 
 #### FITS format
 
@@ -324,11 +319,12 @@ CFITSIO, astropy and fitsio.
   `TDIM` survives an Arrow round trip. Nulls inside vector and N-D Arrow
   cells no longer turn the column variable-length: `table.write` and the
   streaming `table.writer` store them as NaN (floats) or a `TNULL` sentinel
-  (integers) in the fixed `TFORM`. Boolean nulls, scalar or vector, are
-  written as the FITS logical null (byte `0`, as CFITSIO writes it) instead
-  of failing; torchfits, astropy and fitsio all read it back as `False`.
-  Variable-length or nested boolean columns with nulls are still refused,
-  naming the column.
+  (integers) in the fixed `TFORM`. Boolean nulls -- scalar, or in vector
+  and N-D cells of one shape -- are written as the FITS logical null (byte
+  `0`, as CFITSIO writes it) instead of failing; torchfits, astropy and
+  fitsio all read it back as `False`. A null inside a variable-length
+  boolean cell is refused, naming the column (a whole null cell is still
+  written as an empty cell).
 - **Random groups, `A3DTABLE`, `INHERIT`, long strings.** Random groups
   (UVFITS) read: `torchfits.read(path, hdu=0)` returns a `RandomGroups` with
   the data as a `(GCOUNT, ...)` tensor and the group parameters by name
@@ -410,7 +406,10 @@ lists every FITS structure and convention with the tests that cover it.
 - **Batch progress.** The multi-file commands take `--progress`
   (`[k/N] INPUT` on stderr, stdout stays machine-readable); a Ctrl-C leaves
   only complete outputs. Inside one long input, `compress` reports the
-  tiles encoded and `verify` the bytes checksummed, once a second.
+  tiles of each image its parallel encoder codes (not with `-j 1`, for
+  `BZIP2_1`, or for an image under 65,536 pixels) and `verify` the bytes
+  checksummed per HDU, once a second, when the inputs run one at a time
+  (one input, or `-J 1`).
 - **CLI commands start without PyTorch.** `compress`, `decompress`,
   `cutout`, `diff`, `stats` and `convert` (table to FITS) move pixels as
   NumPy arrays and no longer import `torch` (~1 s), like `info`, `header`,
@@ -419,27 +418,33 @@ lists every FITS structure and convention with the tests that cover it.
   1.22 s (fpack 0.16 s), `decompress` 0.22 s instead of 1.12 s (funpack
   0.15 s), a 2000 x 2000 `cutout` 0.21 s instead of 1.14 s, `diff` of two
   64 MB images 0.29 s instead of 1.34 s (fitsdiff 0.54 s) and a 100k-row
-  `convert --row-slice` 0.19 s instead of 1.39 s. In Python, `write()` of
-  an HDU list opened from a file, or of NumPy images, no longer imports
-  `torch` either.
+  `convert --row-slice` 0.19 s instead of 1.39 s. Files with binary tables
+  included: `compress` and `decompress` copy their tables byte for byte
+  without reading them. In Python, `write()` of an HDU list opened from a
+  file, or of NumPy images, no longer imports `torch` either.
 - **VOTable output.** `torchfits convert cat.fits cat.vot` (or `--to
   votable`) and `torchfits.table.write_votable()` write a VOTable 1.4
   document, streamed batch by batch, with exact datatypes, `TUNITn` units,
-  `TDIMn` array shapes and null cells (STILTS `tcopy ofmt=votable`).
-- **Header templates.** `torchfits setkey --template FILE` applies a
-  batch of edits in `fthedit @file` / CFITSIO template syntax (`KEY = value
-  / comment`, `-KEY`, `-OLD NEW`, `HISTORY` and `COMMENT` lines), validated
-  together before anything is written.
+  `TDIMn` array shapes, null cells and UTC timestamps (STILTS `tcopy
+  ofmt=votable`).
+- **Header templates.** `torchfits setkey --template FILE` applies the
+  edits of a file in `fthedit @file` / CFITSIO template syntax (`KEY = value
+  / comment`, `-KEY`, `-OLD NEW`, `HISTORY`, `COMMENT` and blank-keyword
+  lines) in file order, validated together before anything is written; an
+  error names the file and line.
 - **fpack -T, -F and -D.** `torchfits compress -T` reports every codec's
-  ratio and time on each input without writing anything (`--json` for
-  records); `-F`/`--in-place` rewrites each input under its own name
+  ratio and time on each input, compressing it as `compress` would with the
+  same options, without writing anything (`--json` for records); `-F`/`--in-place` rewrites each input under its own name
   (atomically), and `-D`/`--delete-input` deletes each input once its
-  output is complete. `decompress` takes `-F` and `-D` as funpack does.
+  output is complete (every path is an input, written beside itself as
+  `NAME.fz`; an input still running at Ctrl-C is kept). `decompress` takes
+  `-F` and `-D` as funpack does.
 - **Each command imports only its own code.** The `torchfits` entry point
-  no longer imports all sixteen command modules before parsing:
-  `import torchfits.cli.main` takes ~12 ms instead of ~70 ms, and a command
-  loads only its own module (`torchfits info --help` 50 ms instead of
-  100 ms). `torchfits --help` and usage errors still list every command.
+  no longer imports all fifteen command modules (sixteen commands) before
+  parsing: `import torchfits.cli.main` takes ~12 ms instead of ~70 ms, and a
+  command loads only its own module (`torchfits info --help` 50 ms instead
+  of 100 ms). `torchfits --help`, and a missing or unknown command, still
+  list every command.
 
 #### Usability
 
@@ -494,8 +499,9 @@ lists every FITS structure and convention with the tests that cover it.
   `table.read_torch`, `FitsTableDataset` and `FitsTableIterableDataset` take
   the same 0-based `row_slice=` as `table.read`, `table.scan`,
   `table.scan_torch` and `table.reader` (`start_row` / `num_rows` keep
-  working and select the same rows). On the datasets the window is applied
-  before `where=`, and workers and ranks shard it.
+  working and select the same rows; on `torchfits.read` an image HDU or a
+  list of HDUs refuses it). On the datasets the window is applied before
+  `where=`, and workers and ranks shard it.
 - **One base class for torchfits errors.** `torchfits.TorchFitsError` is a
   base of every exception torchfits raises on purpose (`HDUNotFoundError`,
   `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and
@@ -686,7 +692,10 @@ The full list, with what to change, is in
   `ZHECKSUM`/`ZDATASUM`) and `decompress` restores them (1.3 dropped every
   checksum); `decompress` drops fpack's default
   `EXTNAME = 'COMPRESSED_IMAGE'`; `compress --table-rows` without
-  `--table`/`--table-only` is a usage error (1.3 ignored it).
+  `--table`/`--table-only` is a usage error (1.3 ignored it). Both copy
+  table HDUs byte for byte, as fpack / funpack do (1.3 re-encoded them from
+  what it read: a scaled integer column with `TNULL` became `1D` floating
+  point, and a table with a bit column made the command fail).
 - `compress` writes `ZSIMPLE` just before `ZBITPIX`, where CFITSIO puts it:
   funpack can now expand a file whose primary image was compressed (it
   refused torchfits output with "1st key not SIMPLE or XTENSION").
@@ -739,6 +748,10 @@ The full list, with what to change, is in
   fixes and its CFITSIO version. There is no 1.5; 2.0 is direct-to-GPU reads.
 
 ### Docs
+- work: Record the third review and what stays deferred
+- cli: -F refuses gzip- and bzip2-wrapped inputs
+- work: Re-anchor the Windows audit's line references
+- Make the 1.4.0 claims match the third review's fixes
 - work: Record the second review and what it deferred
 - work: Windows port audit and plan
 - work: Correct the tiny-write figure
@@ -808,19 +821,37 @@ The full list, with what to change, is in
 - api: Correct read_batch_info and row_slice claims; add 1.4.0 quick paths
 - roadmap: Describe what 1.4.0 delivers and the 1.4.x patch line
 ### Fixed
+- table: Boolean nulls refused by the native writers raise ValueError
+- table: Name the real reason a boolean column with nulls is refused
+- data: Multi-band EXTVER bands resolve from the decoded cache entry
+- cli: Compress and decompress copy tables without reading them
+- cli: Convert names a complex column as a usage error
+- data: A missing HDU does not drop a valid decoded cache entry
+- cli: Compress and decompress work on a local copy of a URL input
+- cli: -F refuses wrapped inputs its output would misname
+- cli: Per-part --progress lines for a multi-image compress
+- cli: Compress -T measures what compress writes, and fails loudly
+- cli: Decompress copies table HDUs byte for byte, as funpack does
+- cli: Compress copies table HDUs byte for byte, as fpack does
+- data: The fits table layout needs no raw copy of the source
+- io: read(row_slice=) clips like table.read and refuses images
+- data: The fits cache layout expands tile-compressed tables
+- data: Derive a table's blocks entry in bounded memory
+- data: Table cache entries that vanish or break fall back to the source
+- stage: Call stage() progress callbacks on the calling thread; one lock and sidecar per file
+- cli: -D treats every path as an input and never deletes after Ctrl-C
+- cli: Apply setkey templates line by line, as CFITSIO does
+- table: VOTable keeps null sub-arrays, string arrays, zones and text
+- table: Boolean nulls only from booleans and nulls, in every shape
 - cli: Compress -T expands tile-compressed table inputs
 - data: Decode the predicate columns when a lazy blocks read falls back
 - data: Blocks cache for tile-compressed tables without a decode
 - table: Keep the rows after a null vector cell in VOTable output
 - table: Refuse boolean nulls by name where no logical null fits
-- stage: Batch staging keeps live progress, the budget and fresh metadata
-- io: Type the preadv fallback for mypy
 - table: Name the column for boolean nulls from pandas and column lists
 - cli: Refuse -F/-D with --split hdu and an empty setkey template
 - table: Write null array elements of VOTable cells as declared sentinels
-- cli: Keep the dispatch table's (name, adder, help) shape
-- table: Name the column when a boolean column with nulls is refused
-- table: Keep the fixed TFORM for vector nulls in streaming writes (FN-9)
+- table: Keep the fixed TFORM for vector nulls in streaming writes
 - io: Keep the failing path's own error in read_batch(strict=True)
 - hdu: Slice numpy and tuple columns in TableHDU.iter_rows/head/filter
 - **Breaking:** table: Decode string columns strictly, add decode_errors= opt-in
@@ -986,8 +1017,8 @@ The full list, with what to change, is in
 - data: Make Band's planes keyword-only, as documented
 - image: Name ImageWriter.write's box origin start=, like write_subset
 ### Performance
+- io: One lock per descriptor in the Windows positional-I/O emulation
 - table: Encode boolean nulls once, with Arrow compute
-- stage: Record many small staged files in one batch manifest
 - cli: Expand a compressed input once for compress -T
 - table: Format VOTable numeric and boolean columns a column at a time
 - data: Fetch multiband raw files only when needed; defer table window reads
@@ -1084,7 +1115,6 @@ The full list, with what to change, is in
 - image: Accept int_to_float= in image.writer (fpack -i2f parity with write)
 - table: Type time_columns= as bool | str | Sequence[str]
 - table: Export the TableWriter type both table.writer() variants share
-- api: Pass torchfits.Progress from stage(); StageProgress becomes an alias
 - api: Export OfflineError, CacheFullError and IntegrityError at the root
 - Compress integer images as quantized floats (fpack -i2f)
 - compress: Explicit float quantization and dither controls
