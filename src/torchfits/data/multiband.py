@@ -22,7 +22,7 @@ from torch.utils.data import Dataset
 
 from .._errors import HDUNotFoundError
 from .datasets import (
-    _decoded_entry,
+    _decoded_item,
     _item_read_path,
     _label_tensor,
     _local_read_path,
@@ -385,23 +385,20 @@ class FitsMultiBandDataset(Dataset[Any]):
             self._ref(source, local, self.bands[b], plane, ext)
             for b, plane, ext in wanted
         ]
-        layout = self.__dict__.get("cache_layout")
-        if layout is not None:
-            entry = _decoded_entry(
-                source, layout, cache_dir=self.cache_dir, fetch=lambda _item: local()
-            )
-            if entry is not None:
-                try:
-                    return _read_decoded_images(
-                        entry,
-                        refs,
-                        layout=layout,
-                        device=self.device,
-                        mmap=self.mmap,
-                        fallback=local,
-                    )
-                except (HDUNotFoundError, TypeError):
-                    pass  # the plain read below names the failing plane
+        decoded = _decoded_item(self, source, lambda _item: local())
+        if decoded is not None:
+            entry, layout = decoded
+            try:
+                return _read_decoded_images(
+                    entry,
+                    refs,
+                    layout=layout,
+                    device=self.device,
+                    mmap=self.mmap,
+                    fallback=local,
+                )
+            except (HDUNotFoundError, TypeError):
+                pass  # the plain read below names the failing plane
         path = local()
         try:
             return _read_images(path, refs, device=self.device, mmap=self.mmap)

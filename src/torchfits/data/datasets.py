@@ -520,6 +520,22 @@ def _decoded_entry(
         return None
 
 
+def _decoded_item(
+    dataset: Any, item: str, fetch: Callable[[str], str]
+) -> tuple[str, str] | None:
+    """``(entry, layout)`` of dataset *item*'s decoded cache entry when the
+    dataset has a ``cache_layout``, else ``None`` (read the source itself).
+
+    *fetch* resolves the raw source (``fetch(item)``), and is only called when
+    the entry has to be derived; every image dataset reads through here.
+    """
+    layout = dataset.__dict__.get("cache_layout")
+    if layout is None:
+        return None
+    entry = _decoded_entry(item, layout, cache_dir=dataset.cache_dir, fetch=fetch)
+    return None if entry is None else (entry, layout)
+
+
 def _stack_flux(
     tensors: list[torch.Tensor],
     hdus: Sequence[Any] | None = None,
@@ -1056,16 +1072,11 @@ class FitsTensorDataset(Dataset[Any]):
         )
 
     def __getitem__(self, idx: int) -> Any:
-        layout = self.__dict__.get("cache_layout")
-        entry = None
-        if layout is not None:
-            entry = _decoded_entry(
-                self.files[idx],
-                layout,
-                cache_dir=self.cache_dir,
-                fetch=lambda _item: _item_read_path(self, idx),
-            )
-        if entry is not None:
+        decoded = _decoded_item(
+            self, self.files[idx], lambda _item: _item_read_path(self, idx)
+        )
+        if decoded is not None:
+            entry, layout = decoded
             payload = self._load(
                 entry, layout=layout, fallback=lambda: _item_read_path(self, idx)
             )
@@ -1392,16 +1403,11 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
                     _item, prefetch_ahead=_ahead, cache_dir=self.cache_dir
                 )
 
-            layout = self.__dict__.get("cache_layout")
-            entry = (
-                _decoded_entry(item, layout, cache_dir=self.cache_dir, fetch=local)
-                if layout is not None
-                else None
-            )
+            decoded = _decoded_item(self, item, local)
             payload = _load_image_payload(
-                entry if entry is not None else local(),
-                layout=layout if entry is not None else None,
-                fallback=local if entry is not None else None,
+                decoded[0] if decoded is not None else local(),
+                layout=decoded[1] if decoded is not None else None,
+                fallback=local if decoded is not None else None,
                 hdus=self.hdus,
                 ivar_hdus=self.ivar_hdus,
                 mask_hdus=self.mask_hdus,
