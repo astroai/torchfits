@@ -756,10 +756,17 @@ class BlocksIndex:
         return self._lookup(ref, "table")
 
     def _lookup(self, ref: Any, kind: str) -> dict[str, Any] | None:
+        import operator
+
         hdus = self.doc["hdus"]
         entry = None
         if isinstance(ref, bool):
             return None
+        if not isinstance(ref, str):
+            try:
+                ref = operator.index(ref)  # numpy integers too
+            except TypeError:
+                return None
         if isinstance(ref, int):
             if 0 <= ref < len(hdus) and hdus[ref].get("index") == ref:
                 entry = hdus[ref]

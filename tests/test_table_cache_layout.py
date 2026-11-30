@@ -170,3 +170,91 @@ def test_lazy_where_falls_back_with_the_predicate_columns(table, monkeypatch):
     )
     assert len(plain) == len(decoded) > 0
     assert all(_same(plain[i], decoded[i]) for i in range(len(plain)))
+
+
+def _entry_of(table):
+    return _decoded.derived_path(_decoded.origin_of(table), "blocks")
+
+
+@pytest.mark.parametrize("damage", ["delete", "truncate", "corrupt"])
+def test_a_lost_or_damaged_entry_falls_back_to_the_source(table, damage):
+    """An entry evicted, pruned or damaged after construction is read from
+    the source (a damaged one is dropped and derived again next time)."""
+    plain = FitsTableDataset(table, return_label=False, lazy=True)
+    lazy = FitsTableDataset(table, return_label=False, lazy=True, cache_layout="blocks")
+    stream = FitsTableIterableDataset(table, batch_size=64, cache_layout="blocks")
+    entry = _entry_of(table)
+    if damage == "delete":
+        entry.unlink()
+    elif damage == "truncate":
+        with open(entry, "r+b") as handle:
+            handle.truncate(entry.stat().st_size // 2)
+    else:
+        raw = bytearray(entry.read_bytes())
+        raw[-100] ^= 0xFF
+        entry.write_bytes(bytes(raw))
+    _decoded._index_memo.clear()
+    _decoded._verified_memo.clear()
+    assert _same(lazy[3], plain[3])
+    assert len(list(stream)) == 500
+    eager = FitsTableDataset(table, return_label=False, cache_layout="blocks")
+    assert _same(eager[3], plain[3])
+
+
+def test_items_never_carry_the_whole_mapped_column(table):
+    lazy = FitsTableDataset(table, return_label=False, lazy=True, cache_layout="blocks")
+    row = lazy[3]
+    assert row["MAG"].untyped_storage().nbytes() < 500 * 4
+    batch = next(
+        iter(
+            FitsTableIterableDataset(
+                table, batch_size=64, as_batches=True, cache_layout="blocks"
+            )
+        )
+    )
+    assert batch["MAG"].untyped_storage().nbytes() == 64 * 4
+    # An in-place transform of one read does not leak into the next.
+    lazy[5]["MAG"].sub_(100)
+    lazy._lazy_blocks._blocks.clear()
+    assert float(lazy[5]["MAG"]) > 0
+
+
+def test_the_stream_re_resolves_its_entry_every_epoch(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    path = str(tmp_path / "t.fits")
+    torchfits.table.write(path, {"X": np.arange(100)})
+    for layout in ("blocks", "fits"):
+        ds = FitsTableIterableDataset(path, batch_size=32, cache_layout=layout)
+        assert [int(r["X"]) for r in ds][:2] == [0, 1]
+        torchfits.table.write(path, {"X": np.arange(1000, 1150)}, overwrite=True)
+        rows = [int(r["X"]) for r in ds]
+        assert len(rows) == 150 and rows[0] == 1000, layout
+        torchfits.table.write(path, {"X": np.arange(100)}, overwrite=True)
+
+
+def test_a_row_window_decodes_only_its_tiles(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    from torchfits._table import ztable
+
+    path = str(tmp_path / "z.fits")
+    torchfits.table.write(path, {"X": np.arange(10_000)}, compress=True, tile_rows=100)
+    seen = []
+    real = ztable.localize
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("row_slice"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ztable, "localize", spy)
+    for lazy in (False, True):
+        ds = FitsTableDataset(path, return_label=False, lazy=lazy, row_slice=(0, 10))
+        assert [int(ds[i]["X"]) for i in range(len(ds))] == list(range(10))
+    assert seen and all(rs == (0, 10) for rs in seen)
+
+
+def test_a_numpy_integer_hdu_uses_the_entry(table, monkeypatch):
+    FitsTableDataset(table, return_label=False, cache_layout="blocks")  # derive
+    index = _decoded.open_blocks(_entry_of(table))
+    assert index.table(np.int64(1)) is index.table(1) is not None
