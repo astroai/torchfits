@@ -161,12 +161,12 @@ entry (under the entry's lock; the others wait and reuse it), and a derived
 entry is published with an atomic rename. The sidecar records the source
 version it was derived from: a changed local file, or a raw entry fetched
 again at a new version (`stage(..., refresh=True)`), makes it stale, and the
-next use derives it again. Keeping the raw download is optional for images
-and for `"fits"` entries: such a decoded entry serves its source on its
-own, offline included, so the raw entry can be pruned (`torchfits cache
-prune --layout raw`). A table dataset's `"blocks"` entry is the exception:
-it holds the columns but not the table's header, which is read from the raw
-copy (fetched again when it was pruned; offline, `OfflineError`).
+next use derives it again. Keeping the raw download is optional: a decoded
+entry serves its source on its own, offline included (a table's `"blocks"`
+entry keeps the table's header for that), so the raw entry can be pruned
+(`torchfits cache prune --layout raw`). Only a read the entry cannot serve
+-- a variable-length table column -- needs the source's copy, which is then
+fetched again (offline: `OfflineError`).
 
 **Datasets.** `FitsTensorDataset`, `FitsImageDataset`, `FitsCubeDataset`,
 `FitsMultiBandDataset`, `FitsTableDataset` and their iterable peers take

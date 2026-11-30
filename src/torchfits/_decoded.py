@@ -41,10 +41,10 @@ read does no tile decompression, scaling or byte swapping. Two layouts:
     A table HDU stores its fixed-width columns the same way, one array per
     column holding what the table datasets read (stored ``TNULL`` values,
     character columns as ``uint8`` bytes; a tile-compressed table decoded
-    first), with one CRC-32 block per window of rows. Variable-length columns
-    are not stored: a read that needs one reads the source. The table's
-    header is not stored either, so the table datasets still open the
-    source's raw copy for it.
+    first), with one CRC-32 block per window of rows, and the table's header
+    (the uncompressed one of a ZTABLE) in the index, so the table datasets
+    need no copy of the source. Variable-length columns are not stored: a
+    read that needs one reads the source.
 
 Both are entries of the cache tier (or explicit cache directory) holding
 the source's raw entry: named ``<sha256(key)[:32]>.decoded.fits`` /
@@ -666,8 +666,11 @@ def _write_table_columns(
     one page-aligned array per column. The table is read a window of rows at
     a time (``_TABLE_WINDOW_BYTES``) and each column's window is written in
     place, with one CRC-32 block per window. Variable-length columns are not
-    stored (nor read), and ``complete`` says whether every column was.
-    Returns the table's index entry and the new cursor.
+    stored (nor read), and ``complete`` says whether every column was. The
+    entry keeps the header of the table the columns belong to (``header``:
+    the card text :func:`ztable.stored_table_header` parses, a ZTABLE's
+    uncompressed one), so a dataset reading the entry needs no copy of the
+    source. Returns the table's index entry and the new cursor.
     """
     import torch
 
@@ -680,6 +683,11 @@ def _write_table_columns(
     try:
         # A tile-compressed table (ZTABLE) is decoded first, as the datasets
         # read it.
+        from torchfits import _core_api as core
+
+        header_text = ztable.uncompressed_header_text(
+            core.read_header_string(str(src), int(index))
+        )
         path, hdu = ztable.localize(str(src), index)
         header = ztable.stored_table_header(str(path), hdu)
         order = list(iter_table_columns(header))
@@ -740,6 +748,7 @@ def _write_table_columns(
         "nrows": nrows,
         "complete": len(columns) == len(order),
         "column_order": [col.name for col in order],
+        "header": header_text,
     }, cursor
 
 
@@ -872,6 +881,23 @@ class BlocksIndex:
 
 
 _index_memo: dict[str, BlocksIndex] = {}
+
+
+def blocks_table_meta(path: Path | str, hdu: Any) -> tuple[int, int, Any] | None:
+    """``(index, nrows, header)`` of table HDU *hdu* (an index or a name) of a
+    blocks entry: what the table datasets otherwise read from the source's
+    copy, the header being the stored table's (as
+    :func:`ztable.stored_table_header` gives it). ``None`` when the entry
+    holds no such table, or was written before its index kept the header."""
+    from torchfits._hdu.card import _reassemble_longstr_cards
+    from torchfits._hdu.header import Header
+    from torchfits.header_parser import fast_parse_header_cards
+
+    entry = open_blocks(path).table(hdu)
+    if entry is None or not isinstance(entry.get("header"), str):
+        return None
+    header = Header(_reassemble_longstr_cards(fast_parse_header_cards(entry["header"])))
+    return int(entry["index"]), int(entry.get("nrows", 0)), header
 
 
 def blocks_directory(path: Path | str) -> dict[tuple[str, int], int] | None:

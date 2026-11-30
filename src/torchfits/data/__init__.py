@@ -60,7 +60,49 @@ _log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-class FitsTableDataset(Dataset[Any]):
+class _LazyLocalPath:
+    """``path``: the source's local copy, resolved -- fetched, for a remote
+    source -- on first use. A table read its ``blocks`` cache entry serves
+    never uses it, so a pruned download is not fetched again and an offline
+    run needs only the entry."""
+
+    _source: str
+    _path: str | None
+
+    @property
+    def path(self) -> str:
+        if self._path is None:
+            self._path = resolve_local_path(self._source)
+        return self._path
+
+    @path.setter
+    def path(self, value: str) -> None:
+        self._path = value
+
+    def _shown_path(self) -> str:
+        return self._path if self._path is not None else self._source
+
+
+def _blocks_table_meta(entry: str | None, hdu: Any) -> tuple[int, int, Any] | None:
+    """``(index, nrows, header)`` of table *hdu* from a blocks *entry* (see
+    :func:`_decoded.blocks_table_meta`), or ``None`` -- ask the source's
+    copy -- with no entry, an entry written before it kept the header, or
+    one gone or damaged since it was resolved (a damaged one is dropped)."""
+    if entry is None:
+        return None
+    from torchfits import _decoded
+    from .._sources.base import IntegrityError
+
+    try:
+        return _decoded.blocks_table_meta(entry, hdu)
+    except (IntegrityError, ValueError) as exc:  # truncated, bad index
+        _decoded.drop_corrupt(Path(entry), exc)
+    except OSError:  # gone since it was resolved
+        pass
+    return None
+
+
+class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
     """Map-style dataset for row-indexable FITS binary tables.
 
     Each ``__getitem__`` returns a ``(row_dict, label)`` tuple where *label*
@@ -113,10 +155,10 @@ class FitsTableDataset(Dataset[Any]):
     cache_layout : "blocks", "fits" or None
         Read through a decoded cache entry derived on first use: ``"blocks"``
         maps the fixed-width columns and copies out the rows it serves (no
-        decode or byte swap; the table's header is still read from the
-        source's copy), ``"fits"`` reads an uncompressed FITS copy. Rows are
-        identical; a read needing a column the entry does not hold reads the
-        file.
+        decode or byte swap; the entry keeps the table's header, so it needs
+        no copy of the source), ``"fits"`` reads an uncompressed FITS copy.
+        Rows are identical; a read needing a column the entry does not hold
+        reads the file.
     """
 
     def __init__(
@@ -141,10 +183,14 @@ class FitsTableDataset(Dataset[Any]):
 
         self._return_label = _check_return_label(return_label, labels)
         self.cache_layout = check_layout(cache_layout)
-        self.path, blocks = _table_cache_source(str(path), self.cache_layout)
+        self._source = str(path)
+        self._path, blocks = _table_cache_source(self._source, self.cache_layout)
         self.hdu = hdu
         if blocks is not None and not _blocks_cover(blocks, hdu, columns, where):
             blocks = None  # the entry lacks a needed column: read the file
+        # The entry's own HDU index, row count and header: a read it serves
+        # needs no copy of the source.
+        meta = _blocks_table_meta(blocks, hdu)
         if blocks is None:
             # A tile-compressed table (ZTABLE) is served from its decoded
             # copy, kept for the life of the process (DataLoader workers read
@@ -162,7 +208,9 @@ class FitsTableDataset(Dataset[Any]):
         if self.lazy:
             self._data: dict[str, Any] = {}
             self._lazy_blocks = _TableBlockCache(
-                self.path,
+                self._path,
+                source=self._source,
+                meta=meta,
                 hdu=self.hdu,
                 columns=self.columns,
                 where=self.where,
@@ -183,14 +231,26 @@ class FitsTableDataset(Dataset[Any]):
         # typed errors every other reader raises (as lazy=True already does).
         from .._io_engine._hdu_lookup import call_with_lookup, resolve_hdu_name
 
-        read_hdu = (
-            resolve_hdu_name(self.path, self.hdu)
-            if isinstance(self.hdu, str)
-            else self.hdu
-        )
-        window = _table_row_window(self.path, read_hdu, row_slice)
+        if meta is not None:
+            read_hdu: Any = meta[0]
+            window = _table_row_window(None, read_hdu, row_slice, total=meta[1])
+        else:
+            read_hdu = (
+                resolve_hdu_name(self.path, self.hdu)
+                if isinstance(self.hdu, str)
+                else self.hdu
+            )
+            window = _table_row_window(self.path, read_hdu, row_slice)
         mapped = (
-            _blocks_table_chunk(blocks, self.path, read_hdu, columns, where, window)
+            _blocks_table_chunk(
+                blocks,
+                None if meta is not None else self.path,
+                read_hdu,
+                columns,
+                where,
+                window,
+                header=None if meta is None else meta[2],
+            )
             if blocks is not None
             else None
         )
@@ -239,6 +299,8 @@ class FitsTableDataset(Dataset[Any]):
             self._n_rows = data_rows
         elif window is not None:
             self._n_rows = window[1] - window[0]
+        elif meta is not None and mapped is not None:
+            self._n_rows = meta[1]
         else:
             self._n_rows = int(_tf.read_nrows(self.path, read_hdu))
         self._init_labels(labels)
@@ -292,7 +354,7 @@ class FitsTableDataset(Dataset[Any]):
     def __repr__(self) -> str:
         lazy = ", lazy=True" if self.lazy else ""
         return (
-            f"FitsTableDataset(path={self.path!r}, hdu={self.hdu}, "
+            f"FitsTableDataset(path={self._shown_path()!r}, hdu={self.hdu}, "
             f"n_rows={self._n_rows}{lazy})"
         )
 
@@ -448,7 +510,7 @@ class _TableRowBatch(MutableSequence):  # type: ignore[type-arg]
         return cols, labels
 
 
-class _TableBlockCache:
+class _TableBlockCache(_LazyLocalPath):
     """Rows of one table HDU read on demand in aligned blocks, LRU-cached.
 
     A block is ``block_rows`` consecutive table rows read with one native
@@ -463,8 +525,9 @@ class _TableBlockCache:
 
     def __init__(
         self,
-        path: str,
+        path: str | None,
         *,
+        source: str,
         hdu: int | str,
         columns: list[str] | None,
         where: str | None,
@@ -474,18 +537,25 @@ class _TableBlockCache:
         cache_blocks: int,
         row_slice: Any = None,
         blocks: str | None = None,
+        meta: tuple[int, int, Any] | None = None,
     ) -> None:
         for name, value in (("block_rows", block_rows), ("cache_blocks", cache_blocks)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive int, got {value!r}")
         import torchfits
 
-        self.path = path
-        if isinstance(hdu, str):
+        # *path* is None while the source's copy is not needed yet: *meta*
+        # (from the blocks entry) answers the index, row count and header.
+        self._source = source
+        self._path = path
+        self._header = None if meta is None else meta[2]
+        if meta is not None:
+            hdu = meta[0]
+        elif isinstance(hdu, str):
             # The native block reader takes an HDU index.
             from .._io_engine._hdu_lookup import resolve_hdu_name
 
-            hdu = resolve_hdu_name(path, hdu)
+            hdu = resolve_hdu_name(self.path, hdu)
         self.hdu = hdu
         self.columns = list(columns) if columns else []
         self.device = device
@@ -495,10 +565,12 @@ class _TableBlockCache:
         _resolve_table_mmap(mmap)  # validates the value
         self.block_rows = block_rows
         self.cache_blocks = cache_blocks
-        self.total_rows = int(torchfits.read_nrows(path, hdu))
+        self.total_rows = (
+            meta[1] if meta is not None else int(torchfits.read_nrows(self.path, hdu))
+        )
         # The served rows [first, stop) of the table (row_slice=); blocks stay
         # aligned to absolute table rows.
-        window = _table_row_window(path, hdu, row_slice, total=self.total_rows)
+        window = _table_row_window(None, hdu, row_slice, total=self.total_rows)
         self.first, self.stop = (0, self.total_rows) if window is None else window
         self.row_index: torch.Tensor | None = None
         # A blocks entry (cache_layout="blocks"): blocks are sliced from its
@@ -547,7 +619,9 @@ class _TableBlockCache:
 
         from .._table import ztable
 
-        header = ztable.stored_table_header(self.path, self.hdu)
+        header = self._header
+        if header is None:
+            header = ztable.stored_table_header(self.path, self.hdu)
         pred_cols = where_columns_from_ast(parse_where_expression(where))
         known = {col.name for col in _all_table_columns(header)}
         for name in pred_cols:
@@ -571,7 +645,7 @@ class _TableBlockCache:
             )
             if chunk:
                 mask = _where_mask_for_chunk(
-                    self.path, self.hdu, header, chunk, where, pred_cols
+                    self._shown_path(), self.hdu, header, chunk, where, pred_cols
                 )
             else:
                 import numpy as np
@@ -730,14 +804,18 @@ def _blocks_cover(entry: str, hdu: Any, columns: Any, where: Any) -> bool:
     return all(name in stored for name in [*(columns or []), *predicate])
 
 
-def _table_cache_source(source: str, layout: str | None) -> tuple[str, str | None]:
+def _table_cache_source(
+    source: str, layout: str | None
+) -> tuple[str | None, str | None]:
     """``(path to read, blocks entry)`` of a table dataset's file.
 
     ``cache_layout="fits"`` reads the decoded FITS copy as the table, with no
     need for the source's own copy (a pruned raw entry is not fetched again;
-    offline works); with ``"blocks"`` the columns come from the blocks entry
-    and the table's header from the source's local copy. Without a layout, or
-    when no entry can be derived, the source's local copy is read.
+    offline works); with ``"blocks"`` the columns and the table's header come
+    from the blocks entry, and the path is ``None``: the source's copy is
+    resolved (see :class:`_LazyLocalPath`) only for a read the entry cannot
+    serve. Without a layout, or when no entry can be derived, the source's
+    local copy is read.
     """
     if layout is None:
         return resolve_local_path(source), None
@@ -746,7 +824,7 @@ def _table_cache_source(source: str, layout: str | None) -> tuple[str, str | Non
     )
     if entry is None:
         return resolve_local_path(source), None
-    return (entry, None) if layout == "fits" else (resolve_local_path(source), entry)
+    return (entry, None) if layout == "fits" else (None, entry)
 
 
 def _blocks_table_columns(
@@ -796,28 +874,32 @@ def _blocks_rows(
 
 def _blocks_table_chunk(
     entry: str,
-    path: str,
+    path: str | None,
     hdu: int,
     columns: list[str] | None,
     where: str | None,
     window: tuple[int, int] | None,
+    header: Any = None,
 ) -> dict[str, Any] | None:
-    """Rows of a table from its blocks entry, or ``None`` (read the file)."""
+    """Rows of a table from its blocks entry, or ``None`` (read the file).
+    ``where=`` needs the table's *header*, read from *path* when not given."""
     found = _blocks_table_columns(entry, hdu, columns, where)
     if found is None:
         return None
-    from .._table import ztable
+    if where is not None and header is None:
+        from .._table import ztable
 
-    header = ztable.stored_table_header(path, hdu) if where is not None else None
-    return _blocks_rows(*found, path, hdu, header, columns, where, window)
+        assert path is not None
+        header = ztable.stored_table_header(path, hdu)
+    return _blocks_rows(*found, path or entry, hdu, header, columns, where, window)
 
 
 def _table_row_window(
-    path: str, hdu: int | str, row_slice: Any, total: int | None = None
+    path: str | None, hdu: int | str, row_slice: Any, total: int | None = None
 ) -> tuple[int, int] | None:
     """``row_slice=`` of a table dataset as a 0-based ``(start, stop)`` window
-    clipped to the table's *total* rows (read when not given), or ``None``
-    for the whole table."""
+    clipped to the table's *total* rows (read from *path* when not given), or
+    ``None`` for the whole table."""
     if row_slice is None:
         return None
     import torchfits
@@ -825,6 +907,7 @@ def _table_row_window(
 
     start_row, num_rows = _normalize_row_slice(row_slice)
     if total is None:
+        assert path is not None
         total = int(torchfits.read_nrows(path, hdu))
     start = min(start_row - 1, total)
     stop = total if num_rows < 0 else min(start + num_rows, total)
@@ -1145,7 +1228,7 @@ def _shard_row_range(
     return start, start + size
 
 
-class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
+class FitsTableIterableDataset(_LazyLocalPath, _EpochStream, IterableDataset[Any]):
     """Iterable dataset streaming FITS table rows in constant memory.
 
     Each DataLoader worker (and each distributed rank) receives a
@@ -1192,10 +1275,11 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         self.cache_layout = check_layout(cache_layout)
         # (source, local copy): the decoded entry is re-resolved every epoch,
         # so a rewritten source is never served from a stale entry.
-        self._cache_source = str(path)
-        self.path, self._blocks_entry = _table_cache_source(
+        self._cache_source = self._source = str(path)
+        self._path, self._blocks_entry = _table_cache_source(
             self._cache_source, self.cache_layout
         )
+        self._blocks_meta = _blocks_table_meta(self._blocks_entry, hdu)
         self.hdu = hdu
         self.row_slice = row_slice
         self.columns = columns
@@ -1219,10 +1303,20 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         image column. The schema's ``TFORM`` codes are not ambiguous, so use
         them to make ``as_batches=True`` behave the same on both scanner paths.
         """
+        meta = self.__dict__.get("_blocks_meta")
         try:
             import torchfits
 
-            info = torchfits.read_table_info(self.path, self.hdu)
+            if meta is not None:
+                from ..fits_schema import iter_table_columns
+
+                cols = list(iter_table_columns(meta[2]))
+                info = {
+                    "colnames": [col.name for col in cols],
+                    "tforms": [col.tform for col in cols],
+                }
+            else:
+                info = torchfits.read_table_info(self.path, self.hdu)
         except (RuntimeError, OSError, ValueError) as exc:
             _log.warning(
                 "could not read the column formats of %r hdu %r (%s); "
@@ -1256,8 +1350,13 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         import torchfits
 
         # Read per epoch in the worker, as before row_slice=; not at __init__.
-        total = int(torchfits.read_nrows(self.path, self.hdu))
-        window = _table_row_window(self.path, self.hdu, self.row_slice, total=total)
+        meta = self.__dict__.get("_blocks_meta")
+        total = (
+            meta[1]
+            if meta is not None
+            else int(torchfits.read_nrows(self.path, self.hdu))
+        )
+        window = _table_row_window(None, self.hdu, self.row_slice, total=total)
         if total_slots <= 1:
             return window
         first, last = (0, total) if window is None else window
@@ -1267,9 +1366,11 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
     def _generate(self) -> Iterator[dict[str, Any]]:
         cache_source = self.__dict__.get("_cache_source")
         if self.__dict__.get("cache_layout") is not None and cache_source:
-            self.path, self._blocks_entry = _table_cache_source(
+            self._source = cache_source
+            self._path, self._blocks_entry = _table_cache_source(
                 cache_source, self.cache_layout
             )
+            self._blocks_meta = _blocks_table_meta(self._blocks_entry, self.hdu)
         window = self._row_window()
         if window is not None and window[1] <= window[0]:
             return
@@ -1302,7 +1403,12 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         for chunk in chunks:
             if not chunk:
                 if scan_end is None:
-                    scan_end = int(torchfits.read_nrows(self.path, self.hdu))
+                    meta = self.__dict__.get("_blocks_meta")
+                    scan_end = (
+                        meta[1]
+                        if meta is not None
+                        else int(torchfits.read_nrows(self.path, self.hdu))
+                    )
                 # scan_torch chunks are ``min(batch_size, remaining)`` rows.
                 n_rows = max(0, min(self.batch_size, scan_end - scan_pos))
                 scan_pos += n_rows
@@ -1339,11 +1445,15 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         from .._io_engine._hdu_lookup import resolve_hdu_name
         from .._table import ztable
 
-        hdu = (
-            resolve_hdu_name(self.path, self.hdu)
-            if isinstance(self.hdu, str)
-            else self.hdu
-        )
+        meta = self.__dict__.get("_blocks_meta")
+        if meta is not None:
+            hdu = meta[0]
+        else:
+            hdu = (
+                resolve_hdu_name(self.path, self.hdu)
+                if isinstance(self.hdu, str)
+                else self.hdu
+            )
         found = _blocks_table_columns(
             self.__dict__["_blocks_entry"], hdu, self.columns, self.where
         )
@@ -1352,10 +1462,22 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
         mapped, pred_cols = found
         # A ZTABLE's predicate columns are decoded with the stored table's
         # TFORMs, not the compressed HDU's descriptors.
-        header = ztable.stored_table_header(self.path, hdu) if self.where else None
-        first, stop = (
-            (0, int(torchfits.read_nrows(self.path, hdu))) if window is None else window
-        )
+        header = None
+        if self.where:
+            header = (
+                meta[2]
+                if meta is not None
+                else ztable.stored_table_header(self.path, hdu)
+            )
+        if window is not None:
+            first, stop = window
+        else:
+            first = 0
+            stop = (
+                meta[1]
+                if meta is not None
+                else int(torchfits.read_nrows(self.path, hdu))
+            )
 
         def chunks() -> Iterator[Any]:
             for start in range(first, stop, self.batch_size):
@@ -1363,7 +1485,7 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
                 rows = _blocks_rows(
                     mapped,
                     pred_cols,
-                    self.path,
+                    self._shown_path(),
                     hdu,
                     header,
                     self.columns,
@@ -1386,7 +1508,7 @@ class FitsTableIterableDataset(_EpochStream, IterableDataset[Any]):
 
     def __repr__(self) -> str:
         return (
-            f"FitsTableIterableDataset(path={self.path!r}, hdu={self.hdu}, "
+            f"FitsTableIterableDataset(path={self._shown_path()!r}, hdu={self.hdu}, "
             f"batch_size={self.batch_size}, as_batches={self.as_batches})"
         )
 

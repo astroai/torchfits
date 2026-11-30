@@ -328,3 +328,139 @@ def test_read_row_slice_clips_like_table_read_and_refuses_images(tmp_path):
         torchfits.read(image, row_slice=(0, 2))
     with pytest.raises(ValueError, match="one table HDU"):
         torchfits.read(path, hdu=[1, 1], row_slice=(0, 2))
+
+
+def _all_rows(ds) -> list:
+    return [ds[i] for i in range(len(ds))]
+
+
+@pytest.mark.parametrize(
+    "kwargs", CASES, ids=["all", "columns", "where", "mixed", "string-where"]
+)
+def test_a_table_blocks_entry_serves_without_the_download(
+    tmp_path, monkeypatch, kwargs
+):
+    """The blocks entry keeps the table's header (the stored one of a
+    ZTABLE): with the raw download pruned, every table dataset -- eager,
+    lazy, streaming, by HDU name -- is served from the entry alone,
+    offline included, and online nothing is fetched again."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_staging import _serve
+
+    from torchfits import _cache_store as store
+    from torchfits.data import remote
+
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    monkeypatch.delenv("TORCHFITS_OFFLINE", raising=False)
+    rng = np.random.default_rng(3)
+    n = 300
+    src = tmp_path / "cat.fits"
+    torchfits.table.write(
+        str(src),
+        {
+            "ID": np.arange(n, dtype=np.int64),
+            "MAG": rng.uniform(15, 25, n).astype(np.float32),
+            "VEC": rng.normal(size=(n, 3)),
+            "NAME": np.array([f"s{i}".encode() for i in range(n)]),
+        },
+        extname="CAT",
+        compress=True,
+    )
+    url = "https://example.test/cat.fits"
+    blobs = {"cat.fits": src.read_bytes()}
+    hits: list[str] = []
+    makers = {
+        "eager": lambda p: _all_rows(
+            FitsTableDataset(
+                p, hdu="CAT", cache_layout="blocks", return_label=False, **kwargs
+            )
+        ),
+        "lazy": lambda p: _all_rows(
+            FitsTableDataset(
+                p,
+                hdu="CAT",
+                cache_layout="blocks",
+                return_label=False,
+                lazy=True,
+                block_rows=64,
+                **kwargs,
+            )
+        ),
+        "stream": lambda p: list(
+            FitsTableIterableDataset(
+                p, hdu="CAT", cache_layout="blocks", batch_size=50, **kwargs
+            )
+        ),
+        "batches": lambda p: list(
+            FitsTableIterableDataset(
+                p,
+                hdu="CAT",
+                cache_layout="blocks",
+                batch_size=50,
+                as_batches=True,
+                **kwargs,
+            )
+        ),
+    }
+    plain = {
+        name: (
+            _all_rows(
+                FitsTableDataset(
+                    str(src),
+                    hdu="CAT",
+                    return_label=False,
+                    lazy=name == "lazy",
+                    **kwargs,
+                )
+            )
+            if name in ("eager", "lazy")
+            else list(
+                FitsTableIterableDataset(
+                    str(src),
+                    hdu="CAT",
+                    batch_size=50,
+                    as_batches=name == "batches",
+                    **kwargs,
+                )
+            )
+        )
+        for name in makers
+    }
+    with _serve(blobs, hits):
+        raw = remote.resolve_local_path(url)
+        for make in makers.values():
+            make(url)  # derives the entry (once)
+    store.remove_entry(Path(raw))
+    hits.clear()
+    with _serve(blobs, hits):
+        for name, make in makers.items():
+            assert _same(make(url), plain[name]), name
+    assert hits == [], "the pruned download was fetched again"
+    monkeypatch.setenv("TORCHFITS_OFFLINE", "1")
+    for name, make in makers.items():
+        assert _same(make(url), plain[name]), name
+
+
+def test_an_entry_without_a_header_reads_it_from_the_source(table, monkeypatch):
+    """An entry written before the index kept the table header still serves
+    the columns; the header comes from the source's copy, as before."""
+    want = _all_rows(FitsTableDataset(table, where="MAG < 18", return_label=False))
+    FitsTableDataset(table, cache_layout="blocks")
+    monkeypatch.setattr(_decoded, "blocks_table_meta", lambda path, hdu: None)
+    for lazy in (False, True):
+        got = FitsTableDataset(
+            table,
+            where="MAG < 18",
+            cache_layout="blocks",
+            lazy=lazy,
+            return_label=False,
+        )
+        assert _same(_all_rows(got), want)
+    rows = list(
+        FitsTableIterableDataset(table, where="MAG < 18", cache_layout="blocks")
+    )
+    assert len(rows) == len(want)

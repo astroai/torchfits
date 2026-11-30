@@ -176,9 +176,9 @@ CFITSIO, astropy and fitsio.
   pinned memory and on to the GPU. `decode="fits"` keeps an uncompressed
   FITS copy any tool reads instead (tile-compressed images and tables
   expanded). Decoded entries follow the source's version, count in the
-  cache budget and serve offline without the raw download -- except a
-  table's `blocks` entry, which still reads the table's header from it. On a CPU, an epoch over 48 RICE-compressed 1024 x 1024 images
-  takes 55 ms instead of 303 ms (the speed of an in-memory list of tensors).
+  cache budget and serve offline without the raw download. On a CPU, an
+  epoch over 48 RICE-compressed 1024 x 1024 images takes 55 ms instead of
+  303 ms (the speed of an in-memory list of tensors).
 
   ```python
   urls = [f"s3://survey/cutouts/{i:06d}.fits.fz" for i in range(100_000)]
