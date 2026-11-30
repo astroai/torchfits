@@ -17,10 +17,11 @@ namespace torchfits {
 namespace table_pack {
 
 // A FITS logical null (an undefined value, stored as byte 0; CFITSIO's
-// fits_write_colnull) travels from Python in a bool payload as this byte
-// value: numpy / torch booleans only ever hold 0 or 1, so 2 cannot come from
-// real data. Read bool payloads as bytes, never as `bool` (a `bool` holding 2
-// is undefined behaviour).
+// fits_write_colnull) is this code in the byte stream the packers read for a
+// logical column. It comes from Python as a separate null mask, folded in at
+// the binding (logical_nulls.h): numpy / torch booleans only ever hold 0 or 1.
+// Read bool payloads as bytes, never as `bool` (a `bool` holding 2 is
+// undefined behaviour).
 constexpr uint8_t kLogicalNull = 2;
 
 // The logical code (0 false, 1 true, kLogicalNull undefined) of one byte of a

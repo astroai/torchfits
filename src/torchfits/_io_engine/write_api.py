@@ -29,6 +29,7 @@ from ._write_coerce import (
 from ._write_helpers import (
     _can_use_cpp_table_writer,
     encode_logical_nulls,
+    split_logical_nulls,
     _cpp_header_mapping,
     _normalize_cpp_table_data,
     _normalize_table_input,
@@ -200,7 +201,9 @@ def _write_dict_table(
             "(numeric/bool/complex, strings, or VLA lists). Unsupported object/structure "
             "columns should be converted before writing."
         )
-    data = _normalize_cpp_table_data(data, fixed_strings=True)
+    data, nulls = split_logical_nulls(
+        _normalize_cpp_table_data(data, fixed_strings=True)
+    )
     header_obj = _write_boundary_header(header)
     # The full card list and the checksums go in through the creating handle.
     cpp.write_fits_table(
@@ -212,6 +215,7 @@ def _write_dict_table(
         "binary",
         _replay_cards(header_obj),
         checksum,
+        nulls,
     )
 
 

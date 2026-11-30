@@ -387,3 +387,75 @@ def test_rewrites_keep_the_logical_nulls_of_other_columns(tmp_path):
     assert [r[:3] for r in rows] == [b"T\0T", b"\0FF", b"F\0\0"]
     T.drop_columns(path, ["X"])
     assert _data_unit(path, 9) == b"T\0T\0FFF\0\0"
+
+
+def test_python_carries_logical_nulls_as_valid_bools_and_a_mask():
+    """No Python array holds a byte a bool cannot: a boolean column with
+    nulls is plain values (False at a null) plus a mask, and only the native
+    writer sees the FITS null. A lost mask degrades a null to False -- what
+    every reader returns for it -- never to True."""
+    from torchfits._io_engine._write_helpers import (
+        is_logical_nulls,
+        logical_with_nulls,
+        split_logical_nulls,
+    )
+
+    carried = logical_with_nulls([True, None, False, None], "F")
+    assert is_logical_nulls(carried)
+    plain = np.asarray(carried)
+    assert plain.dtype == np.bool_ and set(plain.view(np.uint8).tolist()) <= {0, 1}
+    assert plain.tolist() == [True, False, False, False]
+    data, nulls = split_logical_nulls({"F": carried, "X": np.arange(4)})
+    assert set(data["F"].view(np.uint8).tolist()) <= {0, 1}
+    assert nulls is not None and nulls["F"].tolist() == [False, True, False, True]
+    assert split_logical_nulls({"X": np.arange(4)})[1] is None
+
+
+def test_the_native_writers_take_the_null_mask_as_an_argument(tmp_path):
+    import torchfits._C as cpp
+
+    path = str(tmp_path / "native.fits")
+    values = np.array([[True, False], [True, True]])
+    mask = np.array([[False, True], [True, False]])
+    cpp.write_fits_table(path, {"F": values}, {}, True, logical_nulls={"F": mask})
+    assert _data_unit(path, 4) == b"T\0\0T"
+    with pytest.raises(ValueError, match="'F': 3 null flags for 4 values"):
+        cpp.write_fits_table(
+            path, {"F": values}, {}, True, logical_nulls={"F": mask[0:3].ravel()[:3]}
+        )
+    with pytest.raises(ValueError, match="'G'"):
+        cpp.write_fits_table(path, {"F": values}, {}, True, logical_nulls={"G": mask})
+
+
+def test_a_users_masked_boolean_array_is_written_as_its_values(tmp_path):
+    """astropy and fitsio write a masked boolean column's values, mask
+    ignored; torchfits does too (its own null carrier is a private type)."""
+    path = str(tmp_path / "masked.fits")
+    T.write(
+        path, {"F": np.ma.masked_array([True, True, False], mask=[False, True, False])}
+    )
+    assert _data_unit(path, 3) == b"TTF"
+
+
+@pytest.mark.parametrize(
+    "compress", [None, "RICE_1"], ids=["plain", "images-compressed"]
+)
+def test_hdu_list_writes_keep_boolean_nulls(tmp_path, compress):
+    """A table HDU written in an HDU list (beside an image, compressed or
+    not) stores its boolean nulls as logical nulls, as table.write does."""
+    import re
+
+    path = str(tmp_path / "list.fits")
+    table = torchfits.TableHDU(
+        {
+            "B": np.array([True, None, False], dtype=object),
+            "V": np.array([[True, None], None, [False, True]], dtype=object),
+        }
+    )
+    image = torchfits.TensorHDU(np.zeros((300, 300), np.float32))
+    kwargs = {"compress": compress} if compress else {}
+    torchfits.write(path, torchfits.HDUList([image, table]), overwrite=True, **kwargs)
+    raw = open(path, "rb").read()
+    last_end = [m.start() for m in re.finditer(rb"END {77}", raw)][-1]
+    start = (last_end // 2880 + 1) * 2880
+    assert raw[start : start + 9] == b"TT\0\0\0\0FFT"

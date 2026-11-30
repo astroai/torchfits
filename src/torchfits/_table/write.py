@@ -204,12 +204,17 @@ def _write_single_table(
             "packing (only floating-point columns can be quantized)"
         )
 
-    if schema or unsigned_converted or quantized or table_kind == "ascii":
+    from .._io_engine._write_helpers import is_logical_nulls, split_logical_nulls
+
+    nulls_here = any(is_logical_nulls(v) for v in data.values())
+    if schema or unsigned_converted or quantized or table_kind == "ascii" or nulls_here:
         import torchfits._C as cpp
         from .._io_engine.write_api import atomic_write_target
 
         _invalidate_path_caches(path)
-        data = _normalize_cpp_table_data(data, fixed_strings=True)
+        data, nulls = split_logical_nulls(
+            _normalize_cpp_table_data(data, fixed_strings=True)
+        )
         from .._io_engine._write_helpers import _warn_clipped_string_columns
 
         _warn_clipped_string_columns(data, schema)
@@ -233,6 +238,7 @@ def _write_single_table(
                 # Card replay and checksums in the creating handle.
                 _replay_cards(hdr),
                 checksum,
+                nulls,
             )
         _invalidate_path_caches(path)
         return

@@ -740,7 +740,7 @@ def _read_table_for_rewrite(path: str, hdu: int, columns: list[str]) -> dict[str
                 else:
                     out[name] = np.ascontiguousarray(np.asarray(value))
     # Logical nulls read as False: keep them nulls in the rewritten table.
-    from .._io_engine._write_helpers import LOGICAL_NULL
+    from .._io_engine._write_helpers import logical_nulls
 
     bools = [n for n, v in out.items() if getattr(v, "dtype", None) == np.bool_]
     if bools:
@@ -749,9 +749,7 @@ def _read_table_for_rewrite(path: str, hdu: int, columns: list[str]) -> dict[str
         except (OSError, ValueError):
             masks = {}
         for name, mask in masks.items():
-            codes = out[name].astype(np.uint8)
-            codes[mask.reshape(codes.shape)] = LOGICAL_NULL
-            out[name] = codes.view(np.bool_)
+            out[name] = logical_nulls(out[name], mask.reshape(out[name].shape))
     return out
 
 
@@ -826,19 +824,32 @@ def _coerce_table_column_array(
     import numpy as np
 
     _ensure_dtype_maps()
+    from .._io_engine._write_helpers import is_logical_nulls
+
+    encoded: Any = value if logical and is_logical_nulls(value) else None
     if logical and _is_object_payload(value):
         from .._io_engine._write_helpers import (
-            LOGICAL_NULL,
             _is_null,
+            logical_nulls,
             logical_with_nulls,
         )
 
         encoded = logical_with_nulls(value, name)
         if encoded is None and len(value) and all(_is_null(x) for x in value):
             shape = (len(value),) if logical == 1 else (len(value), logical)
-            encoded = np.full(shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
-        if encoded is not None:
-            value = encoded.reshape(len(encoded), -1) if encoded.ndim > 2 else encoded
+            encoded = logical_nulls(np.zeros(shape, bool), np.ones(shape, bool))
+    if encoded is not None:
+        # A boolean column with logical nulls stays one (see
+        # split_logical_nulls): only its geometry is checked here.
+        if encoded.ndim > 2:
+            encoded = encoded.reshape(len(encoded), -1)
+        if encoded.ndim == 2 and not allow_2d:
+            raise ValueError(f"Column '{name}' must be 1D for this operation")
+        if expected_rows is not None and encoded.shape[0] != expected_rows:
+            raise ValueError(
+                f"Column '{name}' has {encoded.shape[0]} rows, expected {expected_rows}"
+            )
+        return np.asanyarray(encoded)  # the masked array itself
     if isinstance(value, torch.Tensor):
         tensor = value.detach()
         if tensor.device.type != "cpu":
@@ -1405,7 +1416,10 @@ def _normalize_column_values_for_format(
         elif expected_rows > 0 and arr.size == expected_rows * repeat:
             arr = arr.reshape(expected_rows, repeat)
 
-    arr = _prepare_array_for_column(np.ascontiguousarray(arr), fmt)
+    from .._io_engine._write_helpers import is_logical_nulls
+
+    if not is_logical_nulls(arr):  # a logical column with nulls stays one
+        arr = _prepare_array_for_column(np.ascontiguousarray(arr), fmt)
     if (
         isinstance(arr, np.ndarray)
         and arr.ndim > 0

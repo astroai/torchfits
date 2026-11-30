@@ -173,15 +173,28 @@ def _sanitize_table_header_for_write(
 
 
 class _TableWriteProxy:
-    __slots__ = ("_raw_data", "header", "_schema", "_replay", "_cards")
+    __slots__ = (
+        "_raw_data",
+        "_logical_nulls",
+        "header",
+        "_schema",
+        "_replay",
+        "_cards",
+    )
 
     def __init__(
         self,
         raw_data: Any,
         header: Header,
         schema: Optional[Dict[str, Dict[str, Any]]] = None,
+        logical_nulls: Optional[Dict[str, Any]] = None,
     ):
-        self._raw_data = raw_data
+        from ._write_helpers import split_logical_nulls
+
+        # A boolean column's logical nulls go to the native writer as their
+        # own mapping (see split_logical_nulls).
+        self._raw_data, found = split_logical_nulls(raw_data)
+        self._logical_nulls = {**(logical_nulls or {}), **(found or {})} or None
         # The C++ dict writers iterate ``header`` as a plain mapping; the
         # full card list lives in ``_replay`` for the replay step.
         self._replay = header
@@ -237,7 +250,12 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         # Internal write proxy: already normalized with schema-derived cards
         # (TSCAL/TZERO/TNULL) and a card-faithful replay header. Re-preparing
         # its raw data would drop those cards.
-        return _TableWriteProxy(hdu._raw_data, hdu._replay, hdu._schema)
+        return _TableWriteProxy(
+            hdu._raw_data,
+            hdu._replay,
+            hdu._schema,
+            getattr(hdu, "_logical_nulls", None),
+        )
 
     if _is_table_hdu_instance(hdu) or (
         hasattr(hdu, "_raw_data") and hasattr(hdu, "header")

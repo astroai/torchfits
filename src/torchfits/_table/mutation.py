@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional
 
 from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
-from .._io_engine._write_helpers import _validate_schema_numerics
+from .._io_engine._write_helpers import _validate_schema_numerics, split_logical_nulls
 from .._io_engine.paths import coerce_fits_path
 from ..fits_schema import unsigned_column_dtype_names_from_header
 from .._table.utils import (
@@ -354,11 +354,12 @@ def append_rows(
     if expected_rows <= 0:
         return
 
+    data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
     _commit_rows(
         path,
         lambda target, widen: cpp.append_fits_table_rows(
-            target, target_hdu, normalized, widen
+            target, target_hdu, data, widen, nulls
         ),
     )
     _mutation_cache_barrier(path)
@@ -405,11 +406,12 @@ def insert_rows(
         return
 
     start_row = row + 1
+    data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
     _commit_rows(
         path,
         lambda target, widen: cpp.insert_fits_table_rows(
-            target, target_hdu, normalized, start_row, widen
+            target, target_hdu, data, start_row, widen, nulls
         ),
     )
     _mutation_cache_barrier(path)
@@ -557,6 +559,7 @@ def _write_row_update(
     import torchfits._C as cpp
 
     _mutation_cache_barrier(path)
+    normalized, nulls = split_logical_nulls(normalized)
 
     use_mmap = mmap in (True, "auto", "mmap")
     forced_mmap = mmap in (True, "mmap")
@@ -571,7 +574,7 @@ def _write_row_update(
         if not has_string:
             try:
                 cpp.update_fits_table_rows_mmap(
-                    path, target_hdu, normalized, start_row, num_rows
+                    path, target_hdu, normalized, start_row, num_rows, nulls
                 )
                 _mutation_cache_barrier(path)
                 _restamp_checksums(path, target_hdu, header_map)
@@ -596,7 +599,7 @@ def _write_row_update(
     _commit_rows(
         path,
         lambda target, widen: cpp.update_fits_table_rows(
-            target, target_hdu, normalized, start_row, num_rows, widen
+            target, target_hdu, normalized, start_row, num_rows, widen, nulls
         ),
     )
     _mutation_cache_barrier(path)

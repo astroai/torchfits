@@ -30,6 +30,7 @@
 #include <fitsio.h>
 
 #include "native_tensor.h"
+#include "logical_nulls.h"
 #include "native_py.h"
 #include "core/metadata_api.h"
 #include "security.h"
@@ -1004,7 +1005,9 @@ bool FITSFile::write_hdu_list(nb::list hdus, bool checksum) {
         (void)require_open_for_write();
         nb::object hdu_obj = nb::cast<nb::object>(handle);
         if (nb::hasattr(hdu_obj, "_raw_data")) {
-            nb::dict data_dict = nb::cast<nb::dict>(hdu_obj.attr("_raw_data"));
+            // A boolean column's logical nulls come as their own mapping.
+            nb::dict data_dict = fold_logical_nulls(nb::cast<nb::dict>(hdu_obj.attr("_raw_data")),
+                                                    hdu_field(hdu_obj, "_logical_nulls"));
             nb::dict header_dict;
             if (nb::hasattr(hdu_obj, "header"))
                 header_dict = nb::cast<nb::dict>(hdu_obj.attr("header"));
@@ -1264,7 +1267,9 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
         (void)require_open_for_write();
         nb::object hdu_obj = nb::cast<nb::object>(handle);
         if (nb::hasattr(hdu_obj, "_raw_data")) {
-            nb::dict data_dict = nb::cast<nb::dict>(hdu_obj.attr("_raw_data"));
+            // A boolean column's logical nulls come as their own mapping.
+            nb::dict data_dict = fold_logical_nulls(nb::cast<nb::dict>(hdu_obj.attr("_raw_data")),
+                                                    hdu_field(hdu_obj, "_logical_nulls"));
             nb::dict header_dict;
             if (nb::hasattr(hdu_obj, "header"))
                 header_dict = nb::cast<nb::dict>(hdu_obj.attr("header"));

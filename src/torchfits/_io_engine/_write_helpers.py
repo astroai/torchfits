@@ -576,10 +576,12 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
 
                 values, missing = flat_slots(pa, column)
                 truth = values.fill_null(False).to_numpy(zero_copy_only=False)
-                codes = np.where(missing, LOGICAL_NULL, truth).astype(np.uint8)
-                cell = [int(n) for n in levels if n is not None]
-                codes = codes.reshape([len(column), *cell]).view(np.bool_)
-                return arrow_metadata_cells(codes, field)
+                shape = [len(column), *(int(n) for n in levels if n is not None)]
+                encoded = logical_nulls(
+                    np.asarray(truth, dtype=bool).reshape(shape),
+                    np.asarray(missing, dtype=bool).reshape(shape),
+                )
+                return arrow_metadata_cells(encoded, field)
         cells = arrow_cell_values(pa, column, field)
         if cells is not None:
             return cells
@@ -682,8 +684,8 @@ def _frame_column(series: Any) -> Any:
         return values
     if not (isinstance(values, np.ndarray) and values.dtype == np.object_):
         return values  # no nulls: a plain bool array
-    codes = [LOGICAL_NULL if _is_null(v) else int(bool(v)) for v in values]
-    return np.asarray(codes, dtype=np.uint8).view(np.bool_)
+    nulls = [_is_null(v) for v in values]
+    return logical_nulls([not m and bool(v) for v, m in zip(values, nulls)], nulls)
 
 
 def _merge_fits_write_header(
@@ -1209,10 +1211,69 @@ def _is_null(value: Any) -> bool:
     return isinstance(value, float) and value != value  # np.float64 too
 
 
-# A FITS logical null (undefined, stored as byte 0) travels to the native
-# writers inside a bool array as this byte value; numpy / torch booleans only
-# hold 0 or 1 (see table_pack.h kLogicalNull).
-LOGICAL_NULL = 2
+# A boolean column with nulls travels to the native writers as a plain bool
+# array (a null's value is False) and a null mask: in Python as a
+# LogicalNulls array (a numpy masked array of the private type below, so a
+# user's own masked array keeps being written as its values, as astropy and
+# fitsio write it), and across the binding as the writers' ``logical_nulls``
+# argument (see split_logical_nulls). The FITS logical null is byte 0.
+_LOGICAL_NULLS_TYPE: Any = None
+
+
+def _logical_nulls_type() -> Any:
+    """The carrier type, created on first use (numpy.ma costs ~5 ms to
+    import, and most writes never hold a boolean null)."""
+    global _LOGICAL_NULLS_TYPE
+    if _LOGICAL_NULLS_TYPE is None:
+        import numpy.ma as ma
+
+        class LogicalNulls(ma.MaskedArray):
+            """A boolean column holding FITS logical nulls (masked
+            elements); ``numpy.asarray`` of it is its values, False at a
+            null -- what every reader returns for one."""
+
+        _LOGICAL_NULLS_TYPE = LogicalNulls
+    return _LOGICAL_NULLS_TYPE
+
+
+def logical_nulls(values: Any, nulls: Any) -> Any:
+    """A boolean column with logical nulls: *values* (bool) where *nulls*
+    (bool, same shape) is False, a null where it is True."""
+    import numpy as np
+
+    mask = np.asarray(nulls, dtype=bool)
+    data = np.where(mask, False, np.asarray(values, dtype=bool))
+    return _logical_nulls_type()(data, mask=mask.copy())
+
+
+def is_logical_nulls(value: Any) -> bool:
+    """*value* is a boolean column carrying logical nulls."""
+    cls = _LOGICAL_NULLS_TYPE
+    return cls is not None and isinstance(value, cls)
+
+
+def split_logical_nulls(
+    table_dict: Dict[str, Any],
+) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """The native writers' arguments for *table_dict*: its columns, a
+    logical-null column as its plain values (contiguous bool, False at a
+    null), and ``{name: null mask}`` for those columns (``None`` when there
+    are none)."""
+    import numpy as np
+
+    if _LOGICAL_NULLS_TYPE is None:
+        return table_dict, None
+    nulls: Dict[str, Any] = {}
+    out: Dict[str, Any] = {}
+    for name, value in table_dict.items():
+        if is_logical_nulls(value):
+            out[name] = np.ascontiguousarray(value.filled(False), dtype=bool)
+            nulls[name] = np.ascontiguousarray(
+                np.ma.getmaskarray(value), dtype=bool
+            ).reshape(out[name].shape)
+        else:
+            out[name] = value
+    return (out, nulls) if nulls else (table_dict, None)
 
 
 def _boolean_nulls_error(name: str) -> ValueError:
@@ -1235,10 +1296,13 @@ def _variable_logical_nulls_error(name: str) -> ValueError:
 
 def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
     """``(codes, shape, has_null, has_bool)`` of one list / array cell of
-    booleans and nulls (any depth, one shape), or ``None`` when it holds
-    anything else or is ragged."""
+    booleans and nulls (any depth, one shape; codes 0 false, 1 true, 2
+    null), or ``None`` when it holds anything else or is ragged."""
     import numpy as np
 
+    if is_logical_nulls(item):
+        carried = np.where(np.ma.getmaskarray(item), 2, item.filled(False))
+        return carried.astype(np.uint8).ravel(), item.shape, bool(item.mask.any()), True
     if isinstance(item, np.ndarray) and item.dtype == np.bool_:
         return item.astype(np.uint8).ravel(), item.shape, False, item.size > 0
     codes: list[int] = []
@@ -1256,7 +1320,7 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
             codes.append(int(node))
             has_bool = True
         elif _is_null(node):
-            codes.append(LOGICAL_NULL)
+            codes.append(2)
             has_null = True
         else:
             return None
@@ -1269,15 +1333,15 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
 
 
 def logical_with_nulls(value: Any, name: str = "?") -> Any:
-    """A boolean column holding nulls as a native-writer bool array, else None.
+    """A boolean column holding nulls as a :func:`logical_nulls` array, else None.
 
     ``value`` is a list / object array whose values are all booleans or
     nulls (``None``, ``pandas.NA``, NaN): scalars, or cells of one fixed
     shape (lists or bool arrays, any depth), where a null cell nulls every
-    element. The result is a ``bool`` array ``(n, *cell shape)`` whose null
-    elements hold :data:`LOGICAL_NULL`, which the native writers store as the
-    FITS logical null (byte 0), as CFITSIO's ``fits_write_colnull`` does.
-    Readers (torchfits, astropy, fitsio) read it back as ``False``.
+    element. The result is ``(n, *cell shape)``; the native writers store its
+    nulls as the FITS logical null (byte 0), as CFITSIO's
+    ``fits_write_colnull`` does. Readers (torchfits, astropy, fitsio) read it
+    back as ``False``.
 
     ``None`` -- the column is not this function's -- when there is no null,
     no boolean, or only whole cells of array values are null (a
@@ -1300,7 +1364,7 @@ def logical_with_nulls(value: Any, name: str = "?") -> Any:
             scalars.append(int(item))
             any_bool = True
         elif _is_null(item):
-            scalars.append(LOGICAL_NULL)
+            scalars.append(2)
             cells.append(None)
             cell_null = True
         elif isinstance(item, (list, tuple, np.ndarray)):
@@ -1326,13 +1390,15 @@ def logical_with_nulls(value: Any, name: str = "?") -> Any:
     if len(shapes) > 1:
         raise _variable_logical_nulls_error(name)
     if not vector:
-        return np.asarray(scalars, dtype=np.uint8).view(np.bool_)
+        codes = np.asarray(scalars, dtype=np.uint8)
+        return logical_nulls(codes == 1, codes == 2)
     (shape,) = shapes
-    out = np.full((len(value), int(np.prod(shape))), LOGICAL_NULL, dtype=np.uint8)
+    out = np.full((len(value), int(np.prod(shape))), 2, dtype=np.uint8)
     for row, cell in enumerate(cells):
         if cell is not None:
             out[row] = cell[0]
-    return out.reshape((len(value), *shape)).view(np.bool_)
+    out = out.reshape((len(value), *shape))
+    return logical_nulls(out == 1, out == 2)
 
 
 def encode_logical_nulls(table_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -1941,7 +2007,7 @@ def _normalize_cpp_table_data(
 
     out: Dict[str, Any] = {}
     for name, value in table_dict.items():
-        logical = logical_with_nulls(value, name)
+        logical = value if is_logical_nulls(value) else logical_with_nulls(value, name)
         if logical is not None:
             out[name] = logical
         elif isinstance(value, (list, tuple)):
@@ -1972,7 +2038,10 @@ class _TableHDUWriteProxy:
         prepared, schema, _ = _prepare_quantized_table_data_for_write(
             prepared, quantize, schema
         )
-        self._raw_data = _normalize_cpp_table_data(prepared, fixed_strings=True)
+        # Logical nulls go to the native writer as their own mapping.
+        self._raw_data, self._logical_nulls = split_logical_nulls(
+            _normalize_cpp_table_data(prepared, fixed_strings=True)
+        )
         self._schema = schema
         full = _merge_fits_write_header(
             _write_boundary_header(header),
@@ -1985,6 +2054,7 @@ class _TableHDUWriteProxy:
         """Header-replaced shallow copy (never mutates the caller's data)."""
         clone = _TableHDUWriteProxy.__new__(_TableHDUWriteProxy)
         clone._raw_data = self._raw_data
+        clone._logical_nulls = self._logical_nulls
         clone._schema = self._schema
         full = _merge_fits_write_header(
             _write_boundary_header(_merged_write_header(self._replay, overlay)),

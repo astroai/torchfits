@@ -119,7 +119,7 @@ def _all_null_logical(name: str, value: Any, cell: tuple[int, ...]) -> Any:
     object array of nulls only, else unchanged."""
     import numpy as np
 
-    from .._io_engine._write_helpers import LOGICAL_NULL, _is_null
+    from .._io_engine._write_helpers import _is_null, logical_nulls
 
     if isinstance(value, np.ndarray) and value.dtype != np.object_:
         return value
@@ -128,7 +128,7 @@ def _all_null_logical(name: str, value: Any, cell: tuple[int, ...]) -> Any:
     if not all(_is_null(item) for item in value):
         return value
     shape = (len(value), *cell)
-    return np.full(shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
+    return logical_nulls(np.zeros(shape, dtype=bool), np.ones(shape, dtype=bool))
 
 
 def _column_len(value: Any) -> int:
@@ -755,6 +755,7 @@ class _StreamTableWriter(TableWriter):
             _prepare_unsigned_table_data_for_write,
             _warn_clipped_string_columns,
             _write_header_cards_if_supported,
+            split_logical_nulls,
         )
         from .write import _encode_text_vla_cells, _resolve_table_hdu_index_and_columns
 
@@ -784,7 +785,7 @@ class _StreamTableWriter(TableWriter):
                 "types (numeric/bool/complex, strings, or VLA lists). Unsupported "
                 "object/structure columns should be converted before writing."
             )
-        data = _normalize_cpp_table_data(prepared)
+        data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         _warn_clipped_string_columns(data, schema, stacklevel=5)
         header = self._header
         cpp.write_fits_table(
@@ -794,6 +795,7 @@ class _StreamTableWriter(TableWriter):
             False,
             schema if schema else None,
             self._table_type,
+            logical_nulls=nulls,
         )
         for cards in (header, replay_header):
             if cards:
@@ -815,6 +817,8 @@ class _StreamTableWriter(TableWriter):
         from .._io_engine._write_helpers import (
             _normalize_cpp_table_data,
             _prepare_unsigned_table_data_for_write,
+            is_logical_nulls,
+            split_logical_nulls,
         )
         from .write import _encode_text_vla_cells
 
@@ -839,9 +843,9 @@ class _StreamTableWriter(TableWriter):
                         f"the column's {want[2]}"
                     )
                 if got[1] != want[1]:
-                    if got[1] == np.bool_ and (value.view(np.uint8) > 1).any():
-                        # Logical nulls (LOGICAL_NULL bytes) have no form in a
-                        # numeric column; a cast would make them 1.
+                    if is_logical_nulls(value):
+                        # Logical nulls have no form in a numeric column; a
+                        # cast would write their values (False: 0).
                         raise TypeError(
                             f"column {name!r}: booleans with nulls cannot be "
                             f"stored in the column's {want[1]} (laid out by "
@@ -868,10 +872,10 @@ class _StreamTableWriter(TableWriter):
         prepared, _, _ = _prepare_unsigned_table_data_for_write(
             cols, ascii_table=self._ascii
         )
-        data = _normalize_cpp_table_data(prepared)
+        data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():
             self._check_strings(name, data[name], width)
-        self._native.write_rows(data)
+        self._native.write_rows(data, nulls)
 
     def _check_strings(self, name: str, values: list[str], width: int) -> None:
         longest = 0
