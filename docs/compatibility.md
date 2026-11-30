@@ -253,6 +253,12 @@ except for a `where=` predicate that compares a string column.
 - `compress` keeps checksums (fpack style, with `ZHECKSUM`/`ZDATASUM`) and
   `decompress` restores them; 1.3 dropped them. `compress --table-rows`
   without `--table` / `--table-only` is a usage error (exit `2`).
+- `compress` and `decompress` copy table HDUs byte for byte, as fpack and
+  funpack do (`--table` / `--table-only` still compress them, and
+  `decompress` still expands a tile-compressed one); 1.3 re-encoded them
+  from what it read: a scaled integer column with `TNULL` became `1D`
+  floating point, and a table with a bit (`X`) column made the command fail
+  (exit `3`).
 - `table` previews are strict JSON: complex values are `{"re", "im"}` objects
   and undecodable bytes become U+FFFD.
 

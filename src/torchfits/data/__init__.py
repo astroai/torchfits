@@ -112,9 +112,11 @@ class FitsTableDataset(Dataset[Any]):
         count the rows it keeps.
     cache_layout : "blocks", "fits" or None
         Read through a decoded cache entry derived on first use: ``"blocks"``
-        maps the fixed-width columns (zero copy, no decode or byte swap),
-        ``"fits"`` reads an uncompressed FITS copy. Rows are identical; a read
-        needing a column the entry does not hold reads the file.
+        maps the fixed-width columns and copies out the rows it serves (no
+        decode or byte swap; the table's header is still read from the
+        source's copy), ``"fits"`` reads an uncompressed FITS copy. Rows are
+        identical; a read needing a column the entry does not hold reads the
+        file.
     """
 
     def __init__(

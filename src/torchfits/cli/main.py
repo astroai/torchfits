@@ -78,7 +78,8 @@ def _requested_command(argv: list[str]) -> str | None:
     """The command *argv* runs, when it names one before any top-level option.
 
     ``None`` (``-h``, ``--version``, no command, an unknown one) builds the
-    full parser, so help and usage errors list every command.
+    full parser, so top-level help and the missing / unknown command errors
+    list every command.
     """
     for token in argv:
         if token.startswith("-"):

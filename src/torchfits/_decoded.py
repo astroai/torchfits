@@ -8,8 +8,10 @@ read does no tile decompression, scaling or byte swapping. Two layouts:
     a plain IMAGE extension at the same HDU index (``BITPIX``/``BSCALE``/
     ``BZERO``/``BLANK`` of the original image, big-endian stored values, the
     header translated the way CFITSIO/funpack do it, a fresh ``DATASUM``);
-    every other HDU is copied byte for byte. Any FITS tool reads it and it
-    mmaps. A gzip-wrapped source becomes its plain FITS body.
+    a tile-compressed table (``ZTABLE``) of a plain source becomes the table
+    it stores, as funpack restores it; every other HDU is copied byte for
+    byte. Any FITS tool reads it and it mmaps. A gzip-wrapped source becomes
+    its plain FITS body.
 
 ``blocks``
     A torchfits-specific file of native-endian arrays (the layout 2.0's

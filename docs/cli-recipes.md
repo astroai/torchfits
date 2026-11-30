@@ -35,7 +35,7 @@ table in HDU 1, `mef.fits` a multi-extension image file.
 | Batch uncompress, writing `NAME` | `funpack *.fz` | `torchfits decompress *.fz --out-dir unpacked -J 0` |
 | Uncompress only some HDUs | `funpack -E 2 mef.fits.fz` | `torchfits cutout 'mef.fits.fz[2]' ccd2.fits` or `torchfits decompress mef.fits.fz --split hdu -e 2 --out-dir out` |
 | Compression test statistics | `fpack -T img.fits` | `torchfits compress -T img.fits` (`--json` for records) |
-| Replace the input / delete it afterwards | `fpack -F img.fits` / `fpack -D img.fits` | `torchfits compress -F img.fits` / `torchfits compress -D img.fits img.fits.fz` (`funpack -F`/`-D`: `torchfits decompress -F`/`-D`) |
+| Replace the input / delete it afterwards | `fpack -F img.fits` / `fpack -D img.fits` | `torchfits compress -F img.fits` / `torchfits compress -D img.fits` (writes `img.fits.fz`) (`funpack -F`/`-D`: `torchfits decompress -F`/`-D`) |
 
 Checksums are kept as fpack keeps them (`ZHECKSUM`/`ZDATASUM`), and
 `decompress` restores them as funpack does (see [`compress`](cli.md#compress)).

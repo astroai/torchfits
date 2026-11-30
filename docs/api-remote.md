@@ -148,8 +148,8 @@ loader = make_loader(ds, batch_size=256, num_workers=8, device="cuda")
 
 | Layout | What it holds | Read by | Use it for |
 |---|---|---|---|
-| `"fits"` | An uncompressed FITS copy: each tile-compressed image HDU becomes a plain IMAGE extension at the same HDU index, with the original `BITPIX`, `BSCALE`/`BZERO`, `BLANK` and big-endian stored values (header translated as `funpack` does, a fresh `DATASUM`); every other HDU is copied byte for byte, and a gzip-wrapped file is unwrapped | any FITS tool; torchfits reads it with `mmap` | portability: the decoded copy is still a FITS file. Scaling and the byte swap still happen on each read |
-| `"blocks"` | Native-endian, C-contiguous arrays, one per image HDU, holding exactly what `torchfits.read(path, hdu)` returns (scaled `int16` → `float32`, `BLANK` → NaN, `BZERO = 32768` → `uint16`), and one per fixed-width table column, page-aligned, with a small index and a CRC-32 per block | torchfits datasets with `cache_layout="blocks"` | the fastest warm epoch: a read maps the file's pages (zero copy) with no decode, scaling or byte swap |
+| `"fits"` | An uncompressed FITS copy: each tile-compressed image HDU becomes a plain IMAGE extension at the same HDU index, with the original `BITPIX`, `BSCALE`/`BZERO`, `BLANK` and big-endian stored values (header translated as `funpack` does, a fresh `DATASUM`); each tile-compressed table (`ZTABLE`) becomes the table it stores, as `funpack` restores it (in a gzip-wrapped file it stays compressed); every other HDU is copied byte for byte, and a gzip-wrapped file is unwrapped | any FITS tool; torchfits reads it with `mmap` | portability: the decoded copy is still a FITS file. Scaling and the byte swap still happen on each read |
+| `"blocks"` | Native-endian, C-contiguous arrays, one per image HDU, holding exactly what `torchfits.read(path, hdu)` returns (scaled `int16` → `float32`, `BLANK` → NaN, `BZERO = 32768` → `uint16`), and one per fixed-width table column, page-aligned, with a small index and a CRC-32 per block | torchfits datasets with `cache_layout="blocks"` | the fastest warm epoch, with no decode, scaling or byte swap: an image read maps the file's pages (zero copy), a table read copies out only the rows it serves |
 
 Both are cache entries like the raw downloads: named
 `<sha256(uri)[:32]>.decoded.fits` or `<sha256(uri)[:32]>.phys.tfblocks`
@@ -161,17 +161,21 @@ entry (under the entry's lock; the others wait and reuse it), and a derived
 entry is published with an atomic rename. The sidecar records the source
 version it was derived from: a changed local file, or a raw entry fetched
 again at a new version (`stage(..., refresh=True)`), makes it stale, and the
-next use derives it again. Keeping the raw download is optional: a decoded
-entry serves its source on its own, offline included, so the raw entry can
-be pruned (`torchfits cache prune --layout raw`).
+next use derives it again. Keeping the raw download is optional for images
+and for `"fits"` entries: such a decoded entry serves its source on its
+own, offline included, so the raw entry can be pruned (`torchfits cache
+prune --layout raw`). A table dataset's `"blocks"` entry is the exception:
+it holds the columns but not the table's header, which is read from the raw
+copy (fetched again when it was pruned; offline, `OfflineError`).
 
 **Datasets.** `FitsTensorDataset`, `FitsImageDataset`, `FitsCubeDataset`,
 `FitsMultiBandDataset`, `FitsTableDataset` and their iterable peers take
 `cache_layout="blocks"` or `"fits"`. A table's `blocks` entry holds each
 fixed-width column as it is read (stored `TNULL` values, character columns
 as bytes); variable-length columns are read from the file. Items are bit
-for bit what a plain read returns. An HDU the entry does not hold (a table)
-is read from the source; a source that cannot be decoded into the layout (a
+for bit what a plain read returns. An HDU the entry does not hold as asked
+(a table HDU read as an image, a name its index does not carry) is read from
+the source; a source that cannot be decoded into the layout (a
 `.bz2` file for `"fits"`) is read as usual with a warning. With
 `make_loader(..., device="cuda", num_workers=0)` each batch is stacked from
 the mapped pages straight into pinned memory and copied to the GPU with
@@ -254,13 +258,7 @@ hits the same entry). Beside each entry, a hidden `.<entry>.json` records the
 source URI, the version fetched (size plus ETag, `Last-Modified`, VOSpace MD5,
 or the file's device, inode, size and mtime), the fetch time, the `DATASUM`
 result and the pin flag; its modification time is the entry's last use.
-Small filesystem files staged together by one `stage()` call share one
-hidden `.batch-<token>.json` instead (listed in `.batches.json`), which
-saves a lock file and a sidecar per file; a later change to one of them
-(pinning it, say) gives it its own `.<entry>.json`, which then takes
-precedence. Progress is reported per file as for any other stage, the
-manifest is written at least every 256 MB of copies (so a cut-short batch
-keeps what it promoted), and the cache budget is enforced as it goes. Filesystem sources are revalidated on every use (one `stat`);
+Filesystem sources are revalidated on every use (one `stat`);
 remote entries are trusted until `stage(..., refresh=True)`.
 
 ## Budget, pinning, offline

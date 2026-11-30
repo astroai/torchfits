@@ -586,16 +586,27 @@ sentinel from `read_torch`. An integer column that uses every value of its
 dtype cannot store them this way and is written as a variable-length float
 column.
 
-**Boolean nulls** -- in a scalar or vector logical column, from Arrow,
-pandas (`boolean` dtype) or a list holding `None` -- are written as the FITS
-logical null, the byte `0` CFITSIO's `fits_write_colnull` writes. Readers
-treat it the way astropy and fitsio do: `table.read`, `read_torch`,
+**Boolean nulls** -- `None`, `pandas.NA` or NaN among booleans, in a list,
+an object array, a pandas `boolean` column or an Arrow column -- are
+written as the FITS logical null, the byte `0` CFITSIO's
+`fits_write_colnull` writes: in scalar columns, and in vector and N-D cells
+of one shape (nested lists or arrays of one shape, an Arrow
+`fixed_size_list` at any depth), where a null cell nulls every element.
+Readers treat it the way astropy and fitsio do: `table.read`, `read_torch`,
 `astropy.io.fits` and `fitsio` all read it as `False` (astropy's
 `logical_as_bytes=True` shows it as `b''`), so the null is kept in the file
-without changing what any reader returns. A variable-length or nested
-boolean column with nulls has no such form and is refused with a
-`ValueError` naming the column, as are nulls written into a non-logical
-column by the row mutations (`TypeError`).
+without changing what any reader returns. Refused, naming the column:
+
+- booleans and nulls mixed with other values (`"False"`, `5`, `2.5`):
+  `ValueError`;
+- a null inside a variable-length boolean cell (ragged cells, or an Arrow
+  `list` column): `ValueError` -- a whole null cell there is written as an
+  empty cell, as before;
+- boolean nulls written to a bit (`X`) column, which has no null value:
+  `ValueError` from `table.write` and `table.writer`, `TypeError` from the
+  row mutations;
+- boolean nulls written into a numeric column by the row mutations or by a
+  later `table.writer` batch: `TypeError`.
 
 A list of 1-D arrays (or an Arrow list column) is written as a
 variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are
@@ -622,8 +633,8 @@ torchfits.table.writer(path, *, schema=None, header=None, overwrite=False,
                        compress=False, tile_rows=None)
 ```
 
-**Returns:** a `torchfits.table.TableWriter` (the same type with or without
-`compress=`, so it can annotate your own code) with `write(batch)`,
+**Returns:** an instance of `torchfits.table.TableWriter` (with or without
+`compress=`, so the class can annotate your own code) with `write(batch)`,
 `close()`, `abort()`, `path`, `num_rows`, `hdu` (the table's HDU index in
 the published file) and `closed`; it is a context manager (`close()` on a clean exit,
 `abort()` on an exception). A batch is anything `table.write()` accepts as a
@@ -1242,16 +1253,22 @@ such as `hdu`, `columns`, and `where` are forwarded to `table.read` or
 **read_kwargs)` writes a VOTable 1.4 document (`TABLEDATA`) from the same
 inputs, to a path or a text file object. Each column is declared with the
 VOTable `datatype` that holds it exactly (`boolean`, `unsignedByte`, `short`,
-`int`, `long`, `float`, `double`, `char`; timestamps as ISO 8601 `char` with
-`xtype="timestamp"`), with `unit` from `TUNITn` and `arraysize` from vector
-cells (their `TDIMn` shape when they have one); a null scalar is an empty
-cell and float NaN is `NaN`. Inside an array cell a null boolean is `?` and a
-null integer is the column's `TNULLn`, declared as `<VALUES null=...>` (an
-integer array with nulls and no unscaled `TNULLn` raises `ValueError` naming
-the column). `name` sets `<TABLE name=>` (default: a FITS input's
-`EXTNAME`). A column VOTable cannot hold (a decimal, an array of strings)
-raises `TypeError` naming it, and a `uint64` value past `2**63 - 1` raises
-`ValueError`, before anything is published.
+`int`, `long`, `float`, `double`; `char` for the text of a FITS column,
+`unicodeChar` for other text; timestamps as UTC ISO 8601 `char` with
+`xtype="timestamp"`, a time-zone-aware one converted to UTC), with `unit`
+from `TUNITn` and `arraysize` from vector cells (their `TDIMn` shape when
+they have one); a null scalar is an empty cell and float NaN is `NaN`.
+Inside an array cell a null boolean is `?` and a null integer is the
+column's `TNULLn`, declared as `<VALUES null=...>` (an integer array with
+nulls and no unscaled `TNULLn` raises `ValueError` naming the column).
+Characters XML 1.0 cannot carry (control characters other than tab, line
+feed and carriage return; U+FFFE, U+FFFF) are written as U+FFFD, the replacement character. `name` sets `<TABLE name=>`
+(default: a FITS input's `EXTNAME`). A column VOTable cannot hold (a
+decimal, an array of strings -- a FITS `nA` column with a `TDIMn` of two or
+more axes too) raises `TypeError` naming it before anything is written, and
+a `uint64` value past `2**63 - 1` raises `ValueError` naming the column when
+its batch is reached. Written to a path, a failed export publishes nothing
+(below); a text file object keeps what was written before the error.
 
 `write_parquet`, `write_csv`, `write_ipc` and `write_votable` write a local `dest` to a
 hidden temp file beside it and rename it into place only once the write

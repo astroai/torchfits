@@ -187,7 +187,7 @@ torchfits.read(
 | `num_rows` | `int` | `-1` | Number of table rows (`-1` reads through the end; `0` returns every column empty, with its usual dtype); invalid with `mode="image"` |
 | `cache_capacity` | `int` | `10` | Read-cache capacity; `0` disables cached reads |
 | `fast_header` | `bool` | `True` | Use the fast header path in the unified-reader fallback |
-| `row_slice` | `slice`, `(start, stop)` or `None` | `None` | 0-based table row window, the same `row_slice=` as `table.read` and the table datasets (`(a, b)` is `start_row=a + 1, num_rows=b - a`); pass it or `start_row`/`num_rows`, not both (`ValueError`) |
+| `row_slice` | `slice`, `(start, stop)` or `None` | `None` | 0-based table row window, the same `row_slice=` as `table.read` and the table datasets (`(a, b)` is `start_row=a + 1, num_rows=b - a`; a window past the last row is clipped, a negative start or a step other than 1 is a `ValueError`); pass it or `start_row`/`num_rows`, not both (`ValueError`). It selects the rows of one table HDU: an image HDU or a list of HDUs is a `ValueError` |
 
 **Returns:** `torch.Tensor` (images), a column mapping for tables (scalar
 columns are tensors; VLA columns may use list/tuple values), a

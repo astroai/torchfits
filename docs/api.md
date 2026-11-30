@@ -150,6 +150,7 @@ and [Transforms](api-transforms.md). Runnable scripts are indexed in
 | `torchfits.transforms` | Transform classes |
 | `torchfits.cache` | Where downloaded files and sample data are stored; cache policy (`set_cache_policy`) and its errors (`OfflineError`, `CacheFullError`, `IntegrityError`) |
 | `torchfits.where` | Predicate parser and evaluator |
+| `torchfits.staging` | `stage()` (also at the root) and the types it hands out: `StageResult`, and `StageProgress`, the `Progress` event its `progress=` callback receives |
 
 The compiled reader is not a public module. Use `read`, `table`, and `open`.
 
@@ -187,7 +188,7 @@ The root `torchfits.__all__` (public surface; see `__all__`):
   [Errors](api-core-io.md#errors)
 - **Progress:** `Progress`, the event a `progress=` callback receives; see
   [Progress and cancellation](api-core-io.md#progress-and-cancellation)
-- **Namespaces:** `table`, `cache`, `transforms`, `data`, `where`, `hdu`
+- **Namespaces:** `table`, `image`, `cache`, `transforms`, `data`, `where`, `hdu`
 
 Each entry has a reference on the pages above; common calls also have a
 quick-path row.

@@ -1,8 +1,8 @@
 """The CLI imports only the module of the command it runs.
 
 ``torchfits.cli.main`` used to import every ``cmds_*`` module (~70 ms) before
-parsing; a command now pays only for its own module, while help and usage
-errors still list every command.
+parsing; a command now pays only for its own module, while top-level help
+and a missing or unknown command still list every command.
 """
 
 from __future__ import annotations

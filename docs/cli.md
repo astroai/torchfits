@@ -61,7 +61,7 @@ Shared flags (availability varies by subcommand):
 | `--stdin` | `--stdin` | Read input file paths from standard input (stdin is also read implicitly when no paths are given and stdin is not a terminal) | `False` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `setkey` |
 | `-j` | `--jobs` | CPU threads for PyTorch ops (`torch.set_num_threads`) and for torchfits' tile compression/decompression | `0` (all CPU cores) | `stats`, `arith`, `compress`, `decompress`, `transform` |
 | `-J` | `--file-jobs` | Parallel worker thread pool across multiple files | `0` (all CPU cores if $\ge 2$ files, else 1) | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
-| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable); `compress` and `verify` also print `  INPUT: P% (DONE/TOTAL tiles\|bytes)` every second while one long input runs (not with `-J` workers) | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey`, `cache stage` |
+| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable); `compress` and `verify` also print `  INPUT: P% (DONE/TOTAL tiles\|bytes)` every second while one long input runs: `verify` per HDU (`INPUT:HDU`); `compress` per image coded by the parallel tile encoder (`(part k)` for the second image on; nothing for an image coded serially -- with `-j 1`, `BZIP2_1`, or under 65,536 pixels). Not with `-J` workers, which is the default for two or more inputs (pass `-J 1`) | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey`, `cache stage` |
 
 ### Parallelism & Multi-Core Execution
 
@@ -408,13 +408,16 @@ torchfits convert catalog.fits catalog.vot -c RA,DEC,MAG_G
 `--to votable` (or a `.vot`, `.votable` or `.xml` OUTPUT) writes a VOTable 1.4
 document with `TABLEDATA` rows, streamed batch by batch: each column's
 `datatype` holds its values exactly (`boolean`, `unsignedByte`, `short`,
-`int`, `long`, `float`, `double`, `char`), `TUNITn` becomes `unit`, vector
-cells get `arraysize` (their `TDIMn` shape when they have one), nulls are
-empty cells (inside an array: `?` for booleans, the column's `TNULLn` for
-integers, declared as `<VALUES null=...>`) and the table is named after the
-HDU's `EXTNAME`. A column or value VOTable cannot hold (an array of strings,
-a `uint64` past `2**63 - 1`, a null integer array element without a `TNULLn`)
-is a usage error (exit `2`) naming the column.
+`int`, `long`, `float`, `double`, `char` for FITS text, `unicodeChar` for
+other text), `TUNITn` becomes `unit`, vector cells get `arraysize` (their
+`TDIMn` shape when they have one), nulls are empty cells (inside an array of
+an Arrow input: `?` for booleans, the column's `TNULLn` for integers,
+declared as `<VALUES null=...>`; FITS input has no null array elements to
+write), times are UTC ISO 8601 (`xtype="timestamp"`) and the table is named
+after the HDU's `EXTNAME`. A column or value VOTable cannot hold (an array
+of strings -- a FITS `nA` column with a `TDIMn` of two or more axes too --,
+a complex column, a `uint64` past `2**63 - 1`, a null integer array element
+without a `TNULLn`) is a usage error (exit `2`) naming the column.
 
 `--row-slice START:STOP` exports the 0-based, half-open row range
 `[START, STOP)`; either end may be left out (`:100` is the first 100 rows,
@@ -611,8 +614,8 @@ without writing the output.
 | `--table-only` | off | Tile-compress binary tables only; every other HDU is copied byte for byte (images stay as they are). Does not load PyTorch. |
 | `--table-rows N` | about 10 MB of rows | Rows per table tile; requires `--table` or `--table-only` (alone it is a usage error, exit `2`) |
 | `-F`, `--in-place` | off | Rewrite each INPUT under its own name, like `fpack -F`: the compressed file replaces it atomically once complete. Takes one or more INPUTs and no output (`-o`/`--out-dir` are a usage error, exit `2`) |
-| `-D`, `--delete-input` | off | Delete each INPUT once its output is complete, like `fpack -D`; an INPUT whose output failed is kept. Not with `-F` |
-| `-T`, `--test` | off | Write nothing: compress each INPUT with every codec (honouring `-t`, `-q` and the other options) in a scratch directory and report the ratio (uncompressed input bytes / output bytes; a tile-compressed or gzip input is expanded once first), output size and time, like `fpack -T`; `-f json`/`--json`/`--jsonl` emit records (`file`, `algorithm`, `ratio`, `bytes`, `seconds`, or `error` for a codec the input cannot use) |
+| `-D`, `--delete-input` | off | Delete each INPUT once its output is complete, like `fpack -D`; an INPUT whose output failed, or that was still running when the command was interrupted, is kept. Every path is an INPUT: without `-o`/`--out-dir` each is written beside itself as `NAME.fz`. Not with `-F` |
+| `-T`, `--test` | off | Write nothing: compress each INPUT with every codec, exactly as `compress` would (honouring `-t`, `-q`, `--table`, `--table-only` and the other options), in a scratch directory and report the ratio (input bytes / output bytes, where the input is a gzip/bzip2 one unwrapped and its compressed images expanded; tile-compressed tables stay as they are, as `compress` copies them), output size and time, like `fpack -T`; `-f json`/`--json`/`--jsonl` emit records (`file`, `algorithm`, `ratio`, `bytes`, `seconds`, or `error` for a codec the input cannot use). `-e`, `--split` and a CFITSIO section are usage errors; an input no codec can compress is exit `3` |
 
 ```bash
 # Compress losslessly with default GZIP_1
@@ -711,6 +714,8 @@ torchfits decompress -D *.fits.fz --out-dir unpacked
 `-F`/`--in-place` rewrites each INPUT expanded under its own name, and
 `-D`/`--delete-input` deletes each INPUT once its output is complete, as
 `funpack -F` / `funpack -D` do (local files only; see [`compress`](#compress)).
+With `-D` every path is an INPUT; without `-o`/`--out-dir` each is written
+beside itself with its `.fz` dropped (a name without `.fz` is a usage error).
 
 With `--out-dir`, a trailing `.fz` is dropped from each output name, as
 `funpack` does (`science.fits.fz` -> `science.fits`; other names are kept).
@@ -775,12 +780,18 @@ HIERARCH ESO DET CHIP = 'CCD1'
 -JUNK                                  # delete
 -OLDKEY NEWKEY                         # rename
 HISTORY  reprocessed with torchfits    # append HISTORY / COMMENT cards
+        free text                      # 8 leading blanks: a blank-keyword card
 ```
 
 (The `#` notes above are for this page; in a template a `#` only starts a
-comment line.) A template with no edits is a usage error (exit `2`). A line the syntax does not allow -- an unterminated string,
-text after a string value, `-A B C` -- or a structural keyword is a usage
-error (exit `2`) naming the file and line, and nothing is written.
+comment line.) The lines apply one after another, as CFITSIO applies a
+template: `FOO = 3` then `-FOO` deletes `FOO`, `OLD = 5` then `-OLD NEW`
+renames the new value, and HISTORY / COMMENT cards keep their order. The
+template's lines apply before `--key`/`--rename`/`--delete` given with it.
+A template with no edits is a usage error (exit `2`). A line the syntax does
+not allow -- an unterminated string, text after a string value, `-A B C` --
+or that edits a structural keyword is a usage error (exit `2`) naming the
+file and line, and nothing is written.
 
 Structural keywords describe the data layout and cannot be set, renamed, or
 deleted: `SIMPLE`, `XTENSION`, `BITPIX`, `NAXIS`, `NAXISn`, `PCOUNT`, `GCOUNT`,
@@ -892,10 +903,10 @@ act on every managed tier (`--tier local` or `--tier shared` picks one).
 |---|---|
 | `ls [PATTERN...] [--layout L] [--json]` | List entries: tier, layout (`raw`, `fits`, `blocks`), size, last use, pin flag, source URI |
 | `du [--json]` | Bytes, entries, pinned bytes, decoded-entry bytes and budget per tier, and which node-local tier was detected |
-| `stage SOURCE... [--to DIR] [-j/--workers N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT] [--progress]` | Fetch URLs and copy filesystem paths in parallel (`-j`: transfers at a time, default 32; `--progress`: one `[k/N] fetched SIZE SOURCE` line, `cached` for a hit, on stderr per source); prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
+| `stage SOURCE... [--to DIR] [-j/--workers N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT] [--progress]` | Fetch URLs and copy filesystem paths in parallel (`-j`: transfers at a time, default 32; `--progress`: one `[k/N] fetched SIZE SOURCE` line, `cached` for a hit or `failed`, on stderr per source); prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
 | `derive LAYOUT [PATTERN...] [--pin]` | Derive the [decoded layout](api-remote.md#decoded-cache-layouts) `fits` or `blocks` from each cached raw entry; prints `SOURCE<TAB>DECODED-PATH`; current entries are reused; exit code 4 when any fails |
 | `verify [PATTERN...] [--layout L] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM` (`blocks` entries: every block's CRC-32); exit code 4 when any fails |
-| `prune [PATTERN...] [--layout L] [--max-bytes SIZE] [--older-than AGE] [--all] [-n/--dry-run]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. `--layout` alone removes every unpinned entry of that layout (`raw` drops downloads whose decoded entries stay usable). Stale partial transfers and orphan sidecars are always cleaned |
+| `prune [PATTERN...] [--layout L] [--max-bytes SIZE] [--older-than AGE] [--all] [-n/--dry-run]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. `--layout` alone removes every unpinned entry of that layout (`raw` drops downloads whose decoded entries stay usable). Stale partial transfers, orphan sidecars and sidecar temp files left by a cut-short write are always cleaned |
 | `pin PATTERN...` / `unpin PATTERN...` | Protect entries from eviction (or release them) |
 
 ```bash
