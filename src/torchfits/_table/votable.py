@@ -201,6 +201,88 @@ class _Field:
             return f"<TD>{' '.join(self.number(v) for v in flat)}</TD>"
         return f"<TD>{self.number(value)}</TD>"
 
+    # -- whole-column formatting ------------------------------------------
+
+    def column_cells(self, pa: Any, column: Any) -> list[str]:
+        """The ``<TD>`` cells of one Arrow column, one string per row.
+
+        Numeric and boolean columns -- scalar or fixed-size vectors -- are
+        formatted by numpy in one pass per column; strings, times and
+        variable-length cells go through :meth:`cell` value by value.
+        """
+        import numpy as np
+
+        if isinstance(column, pa.ChunkedArray):
+            column = column.combine_chunks()
+        if self.text or self.arraysize and "*" in self.arraysize:
+            return [self.cell(v) for v in column.to_pylist()]
+        rows = len(column)
+        cell_null = np.asarray(column.is_null().to_numpy(zero_copy_only=False))
+        values = column
+        width = 1
+        while pa.types.is_fixed_size_list(values.type):
+            width *= int(values.type.list_size)
+            values = values.flatten()
+        # A null cell's slots are unspecified: they become nulls too.
+        elem_null = np.asarray(values.is_null().to_numpy(zero_copy_only=False))
+        if width > 1 and cell_null.any():
+            elem_null = elem_null | np.repeat(cell_null, width)
+        if pa.types.is_boolean(values.type):
+            raw = np.asarray(values.fill_null(False).to_numpy(zero_copy_only=False))
+            text = np.where(raw, "T", "F").astype(object)
+        else:
+            text = self._numbers(pa, values.fill_null(0))
+        if elem_null.any():
+            text[elem_null] = self._null_text()
+        text = text.reshape(rows, width)
+        cells = ["<TD>" + " ".join(row) + "</TD>" for row in text.tolist()]
+        if width == 1 and cell_null.any():
+            for i in np.flatnonzero(cell_null):
+                cells[i] = "<TD/>"
+        return cells
+
+    def _numbers(self, pa: Any, values: Any) -> Any:
+        """Arrow numbers *values* as an object array of VOTable number text.
+
+        Arrow prints each value's shortest form at its own precision (float32
+        cells are not padded to 17 digits), several times faster than numpy.
+        """
+        import numpy as np
+        import pyarrow.compute as pc
+
+        if self.uint64 and len(values):
+            top = pc.max(values).as_py()
+            if top is not None and top > 2**63 - 1:
+                raise ValueError(
+                    f"column {self.name!r}: {top} does not fit VOTable's 64-bit "
+                    "signed 'long'"
+                )
+        text = np.asarray(
+            pc.cast(values, pa.string()).to_numpy(zero_copy_only=False), dtype=object
+        )
+        if pa.types.is_floating(values.type):
+            raw = np.asarray(values.to_numpy(zero_copy_only=False))
+            text[np.isnan(raw)] = "NaN"
+            text[np.isposinf(raw)] = "+Inf"
+            text[np.isneginf(raw)] = "-Inf"
+        return text
+
+    def _null_text(self) -> str:
+        """How a null array element (or null scalar number) is written."""
+        if self.datatype in ("float", "double"):
+            return "NaN"
+        if self.datatype == "boolean":
+            return "?"
+        if self.null is not None:
+            return self.null
+        if not self.array:
+            return ""  # a scalar null: the cell is emptied by column_cells
+        raise ValueError(
+            f"column {self.name!r}: a null array element of an integer "
+            "column has no VOTable form without a TNULL sentinel; fill it "
+            "or select other columns"
+        )
+
 
 def write_batches(
     out: TextIO,
@@ -226,10 +308,8 @@ def write_batches(
         out.write(field.declaration() + "\n")
     out.write("<DATA><TABLEDATA>\n")
     for batch in batches:
-        columns = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
-        lines = []
-        for row in zip(*columns):
-            cells = "".join(f.cell(v) for f, v in zip(fields, row))
-            lines.append(f"<TR>{cells}</TR>\n")
-        out.write("".join(lines))
+        columns = [
+            field.column_cells(pa, batch.column(i)) for i, field in enumerate(fields)
+        ]
+        out.write("".join(f"<TR>{''.join(row)}</TR>\n" for row in zip(*columns)))
     out.write("</TABLEDATA></DATA>\n</TABLE>\n</RESOURCE>\n</VOTABLE>\n")
