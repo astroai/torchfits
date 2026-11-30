@@ -343,6 +343,44 @@ def test_compressed_integer_round_trip(tmp_path, tile_parallel, dtype, codec):
     assert _data_unit(out, 1) == _data_unit(ref, 1)
 
 
+@pytest.mark.parametrize("dtype", [torch.int16, torch.uint16, torch.int32, torch.int8])
+@pytest.mark.parametrize("codec", ["RICE_1", "GZIP_1"])
+def test_int_to_float_matches_write(tmp_path, tile_parallel, dtype, codec):
+    """fpack -i2f parity: image.writer(int_to_float=True) stores the same
+    quantized float32 image, byte for byte, as write(int_to_float=True)."""
+    img = _ints(dtype, (3, 40, 33))
+    header = {"OBJECT": "I2F"}
+    out = tmp_path / "i2f.fits"
+    with torchfits.image.writer(
+        out,
+        img.shape,
+        dtype,
+        compress=codec,
+        int_to_float=True,
+        dither_seed=5,
+        header=header,
+    ) as w:
+        for z in range(3):
+            w.write(img[z : z + 1])
+    ref = tmp_path / "ref.fits"
+    torchfits.write(
+        ref, img, compress=codec, int_to_float=True, dither_seed=5, header=header
+    )
+    back = torchfits.read(str(out), hdu=1)
+    assert back.dtype == torch.float32
+    assert torch.equal(back, torchfits.read(str(ref), hdu=1))
+    assert _data_unit(out, 1) == _data_unit(ref, 1)
+    assert torchfits.read_header(str(out), hdu=1)["OBJECT"] == "I2F"
+
+
+def test_int_to_float_needs_compression(tmp_path):
+    with pytest.raises(ValueError, match="int_to_float"):
+        torchfits.image.writer(
+            tmp_path / "x.fits", (4, 4), torch.int16, int_to_float=True
+        )
+    assert not (tmp_path / "x.fits").exists()
+
+
 def test_compressed_plio_uint16_and_range(tmp_path):
     img = torch.from_numpy(_ints(torch.uint16, (20, 16)).numpy() // 8)
     out = tmp_path / "plio.fits"

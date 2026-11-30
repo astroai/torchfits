@@ -240,6 +240,7 @@ class ImageWriter:
         quantize_level: Optional[float] = None,
         quantize_method: Optional[str] = None,
         dither_seed: Optional[int] = None,
+        int_to_float: bool = False,
         checksum: bool = False,
         overwrite: bool = False,
     ) -> None:
@@ -277,6 +278,7 @@ class ImageWriter:
             quantize_level=quantize_level,
             quantize_method=quantize_method,
             dither_seed=dither_seed,
+            int_to_float=int_to_float,
         )
         if os.path.isdir(path):
             raise IsADirectoryError(path)
@@ -296,6 +298,14 @@ class ImageWriter:
         self._next_row = 0
         self._replay: Any = None
         self._plio_check = False
+        # int_to_float on an integer image: each band is converted to float32
+        # physical values (fpack -i2f), exactly as write(int_to_float=True).
+        self._i2f_header: Any = None
+        self._int_to_float = bool(
+            options is not None
+            and options.int_to_float
+            and not torch_dtype.is_floating_point
+        )
         self._target = atomic_write_target(path, overwrite, target=self._target_path)
         self._temp = self._target.__enter__()
         self._closed = False
@@ -508,7 +518,12 @@ class ImageWriter:
         _reject_64bit_integer_tile_compression(proto, algorithm, 1)
         if options is None or options.tile_shape is None:
             _reject_small_default_hcompress_tile(proto, algorithm, 1)
-        require_quantizable_image(options, proto.is_floating_point())
+        require_quantizable_image(
+            options, proto.is_floating_point() or self._int_to_float
+        )
+        if self._int_to_float:
+            self._begin_int_to_float(header, options, proto)
+            return
         if algorithm == "PLIO_1" and proto.is_floating_point():
             _reject_plio_float(1)
         name = str(self._dtype).removeprefix("torch.")
@@ -542,6 +557,51 @@ class ImageWriter:
             mapping,
             reserve,
         )
+
+    def _begin_int_to_float(self, header: Any, options: Any, proto: Any) -> None:
+        """Open a float32 stream for an integer image written with int_to_float."""
+        import torch
+
+        import torchfits._C as cpp
+
+        from ._hdu_rewrite import _sanitize_header_for_compressed_write
+        from ._tile_compression import integer_image_as_float
+        from ._write_helpers import _image_hdu_dict_for_fits_write
+
+        self._i2f_header = header
+        self._stream_flip = None
+        self._stream_dtype = "float32"
+        hdu_dict = _image_hdu_dict_for_fits_write(
+            torch.empty((0,) * len(self._shape), dtype=self._dtype), header
+        )
+        integer_image_as_float(hdu_dict)
+        replay = hdu_dict.get("_replay")
+        replay = replay if replay is not None and replay.cards else None
+        mapping = _sanitize_header_for_compressed_write(replay) if replay else None
+        self._replay = replay
+        floats = torch.empty((), dtype=torch.float32).expand(self._shape)
+        compression = options.image_options(floats, 1, converted=True)
+        reserve = (len(replay.cards) if replay else 0) + 4
+        self._native = cpp.ImageStreamWriter(
+            self._temp,
+            list(self._shape),
+            "float32",
+            _CFITSIO_CODES[str(self._algorithm)],
+            compression,
+            mapping,
+            reserve,
+        )
+
+    def _band_as_float(self, arr: Any) -> Any:
+        """One integer band as float32 physical values (``int_to_float``)."""
+        import torch
+
+        from ._tile_compression import integer_image_as_float
+        from ._write_helpers import _image_hdu_dict_for_fits_write
+
+        band = _image_hdu_dict_for_fits_write(torch.from_numpy(arr), self._i2f_header)
+        integer_image_as_float(band)
+        return band["data"].numpy()
 
     def _placement(
         self, shape: tuple[int, ...], at: Optional[Sequence[int]]
@@ -632,6 +692,8 @@ class ImageWriter:
                 f"not a multiple of the tile height {tile} (only the last band "
                 "may be shorter)"
             )
+        if self._int_to_float:
+            arr = self._band_as_float(np.ascontiguousarray(arr))
         if self._stream_flip is not None:
             size = arr.dtype.itemsize
             signed = np.dtype(f"i{size}")
@@ -670,6 +732,7 @@ def writer(
     quantize_level: Optional[float] = None,
     quantize_method: Optional[str] = None,
     dither_seed: Optional[int] = None,
+    int_to_float: bool = False,
     checksum: bool = False,
     overwrite: bool = False,
 ) -> ImageWriter:
@@ -684,6 +747,7 @@ def writer(
         quantize_level=quantize_level,
         quantize_method=quantize_method,
         dither_seed=dither_seed,
+        int_to_float=int_to_float,
         checksum=checksum,
         overwrite=overwrite,
     )

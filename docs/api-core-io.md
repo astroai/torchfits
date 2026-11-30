@@ -1009,6 +1009,7 @@ torchfits.image.writer(
     quantize_level=None,
     quantize_method=None,
     dither_seed=None,
+    int_to_float=False,
     checksum=False,
     overwrite=False,
 )
@@ -1018,8 +1019,10 @@ torchfits.image.writer(
 torch or NumPy dtype (or its name): `uint8`, `int8`, `int16`, `uint16`,
 `int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`. `header=`,
 `checksum=`, `overwrite=` and the tile-compression keywords behave as in
-[`write()`](#write) (`quantize=` and `int_to_float=` are not available: they
-need the whole image).
+[`write()`](#write), `int_to_float=True` included (fpack `-i2f`: an integer
+image is stored as quantized `float32`, each band converted as it is
+written). `quantize=` is not available: its robust scale needs the whole
+image.
 
 **Returns:** an `ImageWriter` with `write(block, start=None)`, `close()`,
 `abort()`, `rows_written`, `tile_rows`, `shape`, `dtype` and `closed`; it is a

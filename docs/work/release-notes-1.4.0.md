@@ -265,7 +265,8 @@ CFITSIO, astropy and fitsio.
   rows for tile-compressed ones, encoded on all cores -- and publishes it
   atomically on close, with `checksum=True` stamped then. The result matches
   `write()` of the whole array (byte-identical uncompressed files and
-  compressed data for a fixed `dither_seed`). An 8192 x 8192 `float32`
+  compressed data for a fixed `dither_seed`), `int_to_float=True` (fpack
+  `-i2f`) included. An 8192 x 8192 `float32`
   mosaic in 512-row bands takes as long as `write()` of the array (0.12 s
   uncompressed, 0.76 s RICE_1 on 4 cores) at ~50 MiB peak memory instead of
   ~530 MiB; a 4.3 GB mosaic streams at +0.14 GB peak RSS.
