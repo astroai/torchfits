@@ -295,3 +295,22 @@ def test_a_table_entry_is_derived_a_window_at_a_time(tmp_path, monkeypatch):
     stored = _decoded.open_blocks(_entry_of(path)).table(1)
     assert len(stored["columns"]["A"]["blocks"]) > 10
     _decoded.verify_blocks(_entry_of(path))
+
+
+def test_the_fits_layout_expands_compressed_tables(table, monkeypatch):
+    """A 'fits' entry holds the table a ZTABLE stores: no process decodes it
+    again (it used to be a byte copy of the compressed HDU)."""
+    FitsTableDataset(table, return_label=False, cache_layout="fits")  # derive
+    entry = _decoded.derived_path(_decoded.origin_of(table), "fits")
+    header = torchfits.read_header(str(entry), 1)
+    assert not header.get("ZTABLE") and header["NAXIS2"] == 500
+    from torchfits._table import ztable
+
+    plain = torchfits.table.read(table)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("decoded the ZTABLE despite the fits entry")
+
+    monkeypatch.setattr(ztable, "_write_decoded", boom)
+    ds = FitsTableDataset(table, return_label=False, cache_layout="fits")
+    assert [int(ds[i]["ID"]) for i in range(5)] == plain.column("ID").to_pylist()[:5]

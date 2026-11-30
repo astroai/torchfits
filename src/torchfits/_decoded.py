@@ -517,6 +517,9 @@ def write_fits_layout(src: Path, dest: Path) -> None:
     spans = scan_hdus(str(src))
     if not spans:
         raise ValueError(f"{src}: no HDU found")
+    from torchfits._table import ztable
+
+    plain_src = head.startswith(b"SIMPLE  =")
     with open(dest, "wb") as out, open_fits_bytes(str(src)) as fh:
         for index, (start, _data_start, end, raw) in enumerate(spans):
             cards = _header_cards(raw)
@@ -524,6 +527,18 @@ def write_fits_layout(src: Path, dest: Path) -> None:
                 header, data = _decompressed_hdu(src, index, cards)
                 out.write(header)
                 out.write(data)
+            elif (
+                index > 0
+                and plain_src
+                and ztable.is_ztable_cards(raw_cards := ztable._cards(raw))
+            ):
+                # A tile-compressed table: the table it stores, as funpack
+                # restores it (a copy left compressed is decoded on every use).
+                out.flush()
+                ztable._write_decoded(
+                    str(src), index, raw_cards, str(dest), placeholders=False
+                )
+                out.seek(0, os.SEEK_END)
             else:
                 _copy_range(fh, out, start, end)
         _maybe_fsync(out)
