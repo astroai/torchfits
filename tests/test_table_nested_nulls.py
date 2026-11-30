@@ -322,12 +322,16 @@ def test_boolean_nulls_into_a_bit_column_are_refused(tmp_path):
             w.write({"F": [True, None, False]})
     T.write(
         path,
-        {"F": np.array([[True, False, True]])},
+        {"F": np.array([[True, False, True], [False, True, True]])},
         schema={"F": {"format": "3X"}},
         overwrite=True,
     )
+    # The bits themselves, most significant first (a bool payload is read as
+    # bytes, never through a C++ bool).
+    assert _data_unit(path, 2) == bytes([0b10100000, 0b01100000])
     with pytest.raises(TypeError, match="'F'"):
         T.append_rows(path, {"F": [[True, None, False]]})
+    assert _data_unit(path, 2) == bytes([0b10100000, 0b01100000])
 
 
 def test_an_all_null_boolean_vector_column_keeps_its_width(tmp_path):
