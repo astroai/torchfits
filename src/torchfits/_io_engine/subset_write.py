@@ -10,10 +10,10 @@ could hold the old pixels is dropped.
 from __future__ import annotations
 
 import os
-
-from torchfits import _posix
 from collections.abc import Sequence
 from typing import Any, Optional, Union
+
+from torchfits import _posix
 
 __all__ = ["write_subset"]
 
@@ -249,7 +249,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
         need = -(-need // 4) * 4
     if need > target.end:
         raise ValueError("image data unit extends past its HDU")
-    fd = _posix.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    fd = _posix.open(path, os.O_RDWR)
     try:
         size = os.fstat(fd).st_size
         if size < need:

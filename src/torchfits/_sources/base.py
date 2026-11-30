@@ -12,13 +12,12 @@ Everything here is torch-free and standard-library only.
 
 from __future__ import annotations
 
+from torchfits import _posix
 from torchfits._errors import TorchFitsError
 import email.utils
 import errno
 import http.client
 import os
-
-from torchfits import _posix
 import random
 import re
 import socket

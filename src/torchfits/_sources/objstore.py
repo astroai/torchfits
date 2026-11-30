@@ -21,8 +21,6 @@ import hashlib
 import importlib
 import json
 import os
-
-from torchfits import _posix
 import threading
 import urllib.parse
 from datetime import timedelta
@@ -30,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from torchfits import _posix
 from .base import (
     O_CLOEXEC,
     O_NOFOLLOW,

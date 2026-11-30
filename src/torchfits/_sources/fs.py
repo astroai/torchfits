@@ -14,13 +14,12 @@ from __future__ import annotations
 import errno
 import json
 import os
-
-from torchfits import _posix
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from torchfits import _posix
 from .base import (
     O_CLOEXEC,
     O_NOFOLLOW,

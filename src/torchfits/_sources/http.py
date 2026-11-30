@@ -13,12 +13,11 @@ from __future__ import annotations
 
 import json
 import os
-
-from torchfits import _posix
 import urllib.error
 from pathlib import Path
 from typing import Any
 
+from torchfits import _posix
 from torchfits.http_util import (
     HttpBlockedError,
     _parse_http_content_range,

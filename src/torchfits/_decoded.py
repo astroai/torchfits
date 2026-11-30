@@ -53,8 +53,6 @@ import json
 import logging
 import mmap
 import os
-
-from torchfits import _posix
 import struct
 import sys
 import time
@@ -63,6 +61,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from torchfits import _posix
 from torchfits import _cache_store as store
 from torchfits._sources.base import (
     CacheFullError,
