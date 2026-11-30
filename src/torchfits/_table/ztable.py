@@ -784,18 +784,12 @@ def tile_spans(
     """Half-open, sorted, merged row-tile ranges holding *row_ranges* of a
     table of *nrows* rows tiled every *tile_rows* rows (the decoder and the
     remote prefetcher map rows to tiles through this one function)."""
-    spans: list[tuple[int, int]] = []
-    for a, b in sorted(row_ranges):
-        a = max(0, int(a))
-        b = min(nrows, int(b))
-        if b <= a:
-            continue
-        first, stop = a // tile_rows, (b - 1) // tile_rows + 1
-        if spans and first <= spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], stop))
-        else:
-            spans.append((first, stop))
-    return spans
+    from .._io_engine.range_cache import coalesce
+
+    clipped = ((max(0, int(a)), min(nrows, int(b))) for a, b in row_ranges)
+    return coalesce(
+        (a // tile_rows, (b - 1) // tile_rows + 1) for a, b in clipped if b > a
+    )
 
 
 def _tile_set(

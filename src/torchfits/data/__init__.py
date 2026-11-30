@@ -143,12 +143,13 @@ class FitsTableDataset(Dataset[Any]):
             str(path), resolve_local_path(path), self.cache_layout
         )
         self.hdu = hdu
+        if blocks is not None and not _blocks_cover(blocks, hdu, columns, where):
+            blocks = None  # the entry lacks a needed column: read the file
         if blocks is None:
             # A tile-compressed table (ZTABLE) is served from its decoded
             # copy, kept for the life of the process (DataLoader workers read
-            # it too). A blocks entry maps its columns without that decode;
-            # a read it cannot serve localizes then (_localize).
-            self._localize(columns, where)
+            # it too). A blocks entry that covers the read spares that decode.
+            self.path, self.hdu = _localized(self.path, hdu, columns, where)
         self.columns = columns
         self.where = where
         self.transform = transform
@@ -193,8 +194,8 @@ class FitsTableDataset(Dataset[Any]):
             if blocks is not None
             else None
         )
-        if mapped is None and blocks is not None:
-            self._localize(columns, where)
+        if mapped is None and blocks is not None:  # the entry went away meanwhile
+            self.path, self.hdu = _localized(self.path, self.hdu, columns, where)
             read_hdu = (
                 resolve_hdu_name(self.path, self.hdu)
                 if isinstance(self.hdu, str)
@@ -239,14 +240,6 @@ class FitsTableDataset(Dataset[Any]):
         else:
             self._n_rows = int(_tf.read_nrows(self.path, read_hdu))
         self._init_labels(labels)
-
-    def _localize(self, columns: Any, where: Any) -> None:
-        """Serve a tile-compressed table (ZTABLE) from its decoded copy."""
-        from .._table import ztable
-
-        self.path, self.hdu = ztable.localize(
-            self.path, self.hdu, columns=columns, where=where, pin=True
-        )
 
     def _init_labels(self, labels: list[int] | None) -> None:
         if labels is not None:
@@ -639,16 +632,8 @@ class _TableBlockCache:
         blocks entry spares that decode until a read it cannot serve)."""
         if not self._unlocalized:
             return
-        from .._table import ztable
-
-        # The predicate's columns too: a ZTABLE copy holds only the columns
-        # it decoded.
-        self.path, self.hdu = ztable.localize(
-            self.path,
-            self.hdu,
-            columns=self.columns or None,
-            where=self.where,
-            pin=True,
+        self.path, self.hdu = _localized(
+            self.path, self.hdu, self.columns or None, self.where
         )
         self._unlocalized = False
 
@@ -677,6 +662,35 @@ class _TableBlockCache:
                 while len(self._blocks) > self.cache_blocks:
                     self._blocks.popitem(last=False)
         return {k: v[offset] for k, v in chunk.items()}
+
+
+def _localized(path: str, hdu: Any, columns: Any, where: Any) -> tuple[str, Any]:
+    """``(path, hdu)`` to read: a tile-compressed table's decoded copy (with
+    the projection's and the predicate's columns; kept for the process)."""
+    from .._table import ztable
+
+    return ztable.localize(path, hdu, columns=columns, where=where, pin=True)
+
+
+def _blocks_cover(entry: str, hdu: Any, columns: Any, where: Any) -> bool:
+    """The blocks *entry* holds every column a read of *columns* (``None``:
+    all) with ``where=`` needs from table HDU *hdu*."""
+    from torchfits import _decoded
+
+    try:
+        table = _decoded.open_blocks(entry).table(hdu)
+        if where is not None:
+            from .._where import parse_where_expression, where_columns_from_ast
+
+            predicate = where_columns_from_ast(parse_where_expression(where))
+        else:
+            predicate = []
+    except Exception:  # an unreadable entry or predicate: the file read decides
+        return False
+    if table is None or (not columns and not table.get("complete")):
+        return False
+    stored = table.get("columns") or {}
+    return all(name in stored for name in [*(columns or []), *predicate])
 
 
 def _table_cache_source(

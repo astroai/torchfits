@@ -626,19 +626,22 @@ def _write_table_columns(
 
     from torchfits._table import ztable
 
+    from torchfits.fits_schema import iter_table_columns
+
     try:
         # A tile-compressed table (ZTABLE) is decoded first, as the datasets
-        # read it.
+        # read it. Variable-length columns are not stored: only the others
+        # are read.
         path, hdu = ztable.localize(str(src), index)
-        chunk = _native_table_read(str(path), int(hdu), [], True)
+        order = list(iter_table_columns(ztable.stored_table_header(str(path), hdu)))
+        fixed = [col.name for col in order if not col.tform_info.vla]
+        chunk = _native_table_read(str(path), int(hdu), fixed, True) if fixed else {}
     except Exception as exc:  # a table the native reader refuses: not stored
         _log.debug("blocks layout: table HDU %d of %s not stored: %s", index, src, exc)
-        chunk = None
-    if not chunk:
         return {"columns": {}, "complete": False}, cursor
     columns: dict[str, Any] = {}
     nrows = None
-    for name, value in chunk.items():
+    for name, value in (chunk or {}).items():
         if not isinstance(value, torch.Tensor) or value.dim() == 0:
             continue
         columns[name], cursor = _write_array(out, cursor, value, block_target)
@@ -646,8 +649,8 @@ def _write_table_columns(
     return {
         "columns": columns,
         "nrows": nrows,
-        "complete": len(columns) == len(chunk),
-        "column_order": list(chunk),
+        "complete": len(columns) == len(order),
+        "column_order": [col.name for col in order],
     }, cursor
 
 
@@ -746,39 +749,29 @@ class BlocksIndex:
 
     def hdu(self, ref: Any) -> dict[str, Any] | None:
         """The stored image entry for HDU *ref* (int or name), or ``None``."""
-        hdus = self.doc["hdus"]
-        if isinstance(ref, bool):
-            return None
-        if isinstance(ref, int):
-            if 0 <= ref < len(hdus) and hdus[ref].get("index") == ref:
-                entry = hdus[ref]
-                return entry if entry.get("kind") == "image" else None
-            return None
-        if isinstance(ref, str):
-            wanted = ref.strip().upper()
-            if not wanted or wanted == "AUTO" or any(c in wanted for c in ",[]"):
-                return None
-            for entry in hdus:
-                if wanted in (n.upper() for n in entry.get("names", ())):
-                    return entry if entry.get("kind") == "image" else None
-        return None
+        return self._lookup(ref, "image")
 
     def table(self, ref: Any) -> dict[str, Any] | None:
         """The stored table entry for HDU *ref* (int or name), or ``None``."""
+        return self._lookup(ref, "table")
+
+    def _lookup(self, ref: Any, kind: str) -> dict[str, Any] | None:
         hdus = self.doc["hdus"]
+        entry = None
         if isinstance(ref, bool):
             return None
-        entry = None
         if isinstance(ref, int):
             if 0 <= ref < len(hdus) and hdus[ref].get("index") == ref:
                 entry = hdus[ref]
         elif isinstance(ref, str):
             wanted = ref.strip().upper()
+            if not wanted or wanted == "AUTO" or any(c in wanted for c in ",[]"):
+                return None
             entry = next(
                 (e for e in hdus if wanted in (n.upper() for n in e.get("names", ()))),
                 None,
             )
-        return entry if entry is not None and entry.get("kind") == "table" else None
+        return entry if entry is not None and entry.get("kind") == kind else None
 
 
 _index_memo: dict[str, BlocksIndex] = {}
@@ -967,31 +960,43 @@ def read_blocks(
             _verify_once(index.path, index)
         elif verify:
             verify_blocks(index.path, index)
-        dtype, shape, offset, nbytes = _entry_geometry(path, entry, index.stamp[0])
-        if nbytes == 0:
-            return torch.empty(shape, dtype=dtype)
         if pin_memory:
+            dtype, shape, offset, nbytes = _entry_geometry(path, entry, index.stamp[0])
             out = torch.empty(shape, dtype=dtype, pin_memory=True)
-            _pread_into(fd, out, offset, nbytes)
+            if nbytes:
+                _pread_into(fd, out, offset, nbytes)
             return out
-        view = mmap.mmap(fd, nbytes, offset=offset, access=mmap.ACCESS_COPY)
+        return _map_array(_map_entry(fd), path, entry, index.stamp[0])
     finally:
         os.close(fd)
-    return torch.frombuffer(view, dtype=dtype).view(shape)
+
+
+def _map_entry(fd: int) -> mmap.mmap:
+    """The whole blocks entry, mapped copy-on-write: arrays are views of it
+    (zero copy; in-place edits stay private), one mapping for them all."""
+    return mmap.mmap(fd, 0, access=mmap.ACCESS_COPY)
+
+
+def _map_array(
+    view: mmap.mmap, path: Path | str, entry: dict[str, Any], file_size: int
+) -> "torch.Tensor":
+    """The stored array *entry* as a view of the mapped entry *view*."""
+    import torch
+
+    dtype, shape, offset, nbytes = _entry_geometry(path, entry, file_size)
+    if nbytes == 0:
+        return torch.empty(shape, dtype=dtype)
+    count = nbytes // dtype.itemsize
+    return torch.frombuffer(view, dtype=dtype, count=count, offset=offset).view(shape)
 
 
 def read_blocks_columns(
-    path: Path | str,
-    hdu: Any,
-    names: list[str] | None = None,
-    *,
-    verify: bool | None = None,
+    path: Path | str, hdu: Any, names: list[str] | None = None
 ) -> "dict[str, torch.Tensor] | None":
     """Columns *names* (``None``: every column) of table HDU *hdu* of a blocks
     entry, mapped copy-on-write (zero copy), in the table's column order;
-    ``None`` when the entry does not hold all of them (read the source)."""
-    import torch
-
+    ``None`` when the entry does not hold all of them (read the source).
+    Blocks are checked on first use, as :func:`read_blocks` does."""
     fd = _posix.open(path, os.O_RDONLY)
     try:
         index = _index_of(path, fd)
@@ -1005,21 +1010,17 @@ def read_blocks_columns(
             names = list(entry.get("column_order") or stored)
         if any(name not in stored for name in names):
             return None
-        if verify is None:
-            _verify_once(index.path, index)
-        elif verify:
-            verify_blocks(index.path, index)
-        out: dict[str, torch.Tensor] = {}
-        for name in names:
-            dtype, shape, offset, nbytes = _entry_geometry(
-                path, {**stored[name], "index": entry.get("index")}, index.stamp[0]
+        _verify_once(index.path, index)
+        view = _map_entry(fd)
+        return {
+            name: _map_array(
+                view,
+                path,
+                {**stored[name], "index": entry.get("index")},
+                index.stamp[0],
             )
-            if nbytes == 0:
-                out[name] = torch.empty(shape, dtype=dtype)
-                continue
-            view = mmap.mmap(fd, nbytes, offset=offset, access=mmap.ACCESS_COPY)
-            out[name] = torch.frombuffer(view, dtype=dtype).view(shape)
-        return out
+            for name in names
+        }
     finally:
         os.close(fd)
 
