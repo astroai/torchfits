@@ -684,8 +684,12 @@ def _mapped_columns(entry: str, hdu: Any, names: Any) -> dict[str, Any] | None:
     from torchfits import _decoded
     from .._sources.base import IntegrityError
 
+    from .._errors import HDUNotFoundError
+
     try:
         return _decoded.read_blocks_columns(entry, hdu, names)
+    except HDUNotFoundError:
+        return None  # the source reports the request's own error
     except (IntegrityError, ValueError) as exc:  # failed CRC, truncated, bad index
         _decoded.drop_corrupt(Path(entry), exc)
     except OSError:  # gone since it was resolved

@@ -465,9 +465,13 @@ def _read_decoded_images(
     from torchfits import _decoded
     from torchfits._sources.base import IntegrityError
 
+    from .._errors import HDUNotFoundError
+
     if layout == "fits":
         try:
             return _read_images(entry, hdus, device=device, mmap=mmap)
+        except HDUNotFoundError:
+            raise  # the request's own error (the entry holds every HDU)
         except (OSError, RuntimeError, ValueError) as exc:
             _decoded.drop_corrupt(Path(entry), exc)
             return _read_images(fallback(), hdus, device=device, mmap=mmap)
@@ -478,10 +482,16 @@ def _read_decoded_images(
         for hdu in hdus:
             tensor = _decoded.read_blocks(entry, hdu, pin_memory=pinned)
             if tensor is None:
-                return _read_images(fallback(), hdus, device=device, mmap=mmap)
+                break  # not stored (a table, a name it cannot resolve)
             tensors.append(tensor)
+    except HDUNotFoundError:
+        raise
     except (IntegrityError, ValueError, FileNotFoundError) as exc:
         _decoded.drop_corrupt(Path(entry), exc)
+        tensors = []
+    if len(tensors) < len(hdus):
+        # The source answers (and raises the request's own errors) outside
+        # the entry's damage check: a missing HDU is not a damaged entry.
         return _read_images(fallback(), hdus, device=device, mmap=mmap)
     if dev.type == "cpu":
         return tensors

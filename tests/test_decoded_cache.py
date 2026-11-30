@@ -683,3 +683,25 @@ def test_inconsistent_blocks_index_is_refused_before_allocating(
     assert allocated == []
     with pytest.raises(IntegrityError, match="blocks entry for HDU 0"):
         _decoded.read_blocks_into(entry, 0, torch.empty(16, 16))
+
+
+@pytest.mark.parametrize("layout", ["fits", "blocks"])
+def test_a_missing_hdu_is_the_requests_error_not_a_damaged_entry(
+    tmp_path, monkeypatch, layout
+):
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    from torchfits import _decoded
+    from torchfits._errors import HDUNotFoundError
+    from torchfits.data import FitsTensorDataset
+
+    path = str(tmp_path / "i.fits")
+    torchfits.write(path, [torch.zeros(4, 4), torch.ones(4, 4)])
+    FitsTensorDataset([path], hdu=1, cache_layout=layout, return_label=False)[0]
+    entry = _decoded.derived_path(_decoded.origin_of(path), layout)
+    assert entry.exists()
+    with pytest.raises(HDUNotFoundError):
+        FitsTensorDataset([path], hdu="NOPE", cache_layout=layout, return_label=False)[
+            0
+        ]
+    assert entry.exists()  # not dropped
