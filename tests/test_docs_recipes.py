@@ -19,6 +19,12 @@ Rules for a page listed in ``PAGES``:
 * ``<!-- recipe: compile-only -->`` on the line before a block compiles it
   without running it (a block that needs the network or a GPU).
 * ``text`` / ``console`` blocks are output and are not run.
+
+The page body is kept in ``page_body.py`` and run from ``page.py`` only in
+the main process: where DataLoader workers start with ``spawn`` (macOS),
+they re-import the main module as ``__mp_main__``, and re-running every
+block of the page there (writes, appends, asserts on row counts) is not what
+a reader's one-block script would do.
 """
 
 from __future__ import annotations
@@ -135,8 +141,15 @@ def test_pages_are_listed_in_the_nav() -> None:
 def test_page_runs_top_to_bottom(page: str, tmp_path: Path) -> None:
     script, ran = _script(page)
     assert ran >= 3, f"docs/{page}: only {ran} runnable blocks; extraction broke?"
+    body = tmp_path / "page_body.py"
+    body.write_text(script, encoding="utf-8")
     path = tmp_path / "page.py"
-    path.write_text(script, encoding="utf-8")
+    path.write_text(
+        'if __name__ != "__mp_main__":  # not again in spawned DataLoader workers\n'
+        f"    _src = open({str(body)!r}, encoding='utf-8').read()\n"
+        f"    exec(compile(_src, {str(body)!r}, 'exec'), globals())\n",
+        encoding="utf-8",
+    )
     env = dict(os.environ)
     env["PATH"] = _PATH
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
