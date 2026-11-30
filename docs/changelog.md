@@ -176,9 +176,9 @@ CFITSIO, astropy and fitsio.
   pinned memory and on to the GPU. `decode="fits"` keeps an uncompressed
   FITS copy any tool reads instead (tile-compressed images and tables
   expanded). Decoded entries follow the source's version, count in the
-  cache budget and serve offline without the raw download -- except a
-  table's `blocks` entry, which still reads the table's header from it. On a CPU, an epoch over 48 RICE-compressed 1024 x 1024 images
-  takes 55 ms instead of 303 ms (the speed of an in-memory list of tensors).
+  cache budget and serve offline without the raw download. On a CPU, an
+  epoch over 48 RICE-compressed 1024 x 1024 images takes 55 ms instead of
+  303 ms (the speed of an in-memory list of tensors).
 
   ```python
   urls = [f"s3://survey/cutouts/{i:06d}.fits.fz" for i in range(100_000)]
@@ -405,11 +405,10 @@ lists every FITS structure and convention with the tests that cover it.
   fixture.
 - **Batch progress.** The multi-file commands take `--progress`
   (`[k/N] INPUT` on stderr, stdout stays machine-readable); a Ctrl-C leaves
-  only complete outputs. Inside one long input, `compress` reports the
-  tiles of each image its parallel encoder codes (not with `-j 1`, for
-  `BZIP2_1`, or for an image under 65,536 pixels) and `verify` the bytes
-  checksummed per HDU, once a second, when the inputs run one at a time
-  (one input, or `-J 1`).
+  only complete outputs. Inside each input, `compress` reports the tiles
+  of each image stored (every codec, any `-j`) and `verify` the bytes
+  checksummed per HDU, once a second -- for every input in flight under
+  `-J` workers. The output files are the same with and without it.
 - **CLI commands start without PyTorch.** `compress`, `decompress`,
   `cutout`, `diff`, `stats` and `convert` (table to FITS) move pixels as
   NumPy arrays and no longer import `torch` (~1 s), like `info`, `header`,
@@ -1102,6 +1101,8 @@ The full list, with what to change, is in
 - cli: Open an image section once in torchfits cutout
 - cli: Keep the HTTP stack out of CLI startup and local commands
 ### Added
+- cli: --progress for serially coded images and for each -J input
+- data: Table blocks entries serve without the source's copy
 - io: Portable positional file I/O for Windows; manual Windows lane
 - cli: Report tiles and bytes inside one long compress or verify
 - data: Blocks cache layout for tables; cache_layout= on the table datasets
