@@ -409,6 +409,11 @@ lists every FITS structure and convention with the tests that cover it.
   `convert --row-slice` 0.19 s instead of 1.39 s. In Python, `write()` of
   an HDU list opened from a file, or of NumPy images, no longer imports
   `torch` either.
+- **Each command imports only its own code.** The `torchfits` entry point
+  no longer imports all sixteen command modules before parsing:
+  `import torchfits.cli.main` takes ~12 ms instead of ~70 ms, and a command
+  loads only its own module (`torchfits info --help` 50 ms instead of
+  100 ms). `torchfits --help` and usage errors still list every command.
 
 #### Usability
 

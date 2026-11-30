@@ -6,56 +6,56 @@ import argparse
 import os
 import sys
 import traceback
-from typing import Callable
+from importlib import import_module
+from typing import Any
 
 from torchfits import __version__
 
-from .cmds_arith import add_parser as add_arith
-from .cmds_cache import add_parser as add_cache
-from .cmds_compress import add_compress_parser as add_compress
-from .cmds_compress import add_decompress_parser as add_decompress
-from .cmds_convert import add_parser as add_convert
-from .cmds_copy import add_parser as add_copy
-from .cmds_cutout import add_parser as add_cutout
-from .cmds_diff import add_parser as add_diff
-from .cmds_header import add_parser as add_header
-from .cmds_info import add_parser as add_info
-from .cmds_probe import add_parser as add_probe
-from .cmds_setkey import add_parser as add_setkey
-from .cmds_stats import add_parser as add_stats
-from .cmds_table import add_parser as add_table
-from .cmds_transform import add_parser as add_transform
-from .cmds_verify import add_parser as add_verify
-from .common import (
-    PROGRESS,
-    CliError,
-    EXIT_INTERNAL,
-    EXIT_INTERRUPT,
-    EXIT_IO,
-    EXIT_OK,
+# (command, module, parser function, help). Command modules are imported
+# only when their command runs (or the full parser is built for help and
+# errors): importing all of them costs more than most commands do.
+_SUBCOMMANDS: tuple[tuple[str, str, str, str], ...] = (
+    ("info", "cmds_info", "add_parser", "HDU inventory"),
+    ("header", "cmds_header", "add_parser", "dump headers (all HDUs)"),
+    ("verify", "cmds_verify", "add_parser", "verify checksum keywords"),
+    ("diff", "cmds_diff", "add_parser", "compare FITS files"),
+    ("stats", "cmds_stats", "add_parser", "image statistics"),
+    ("table", "cmds_table", "add_parser", "table schema/preview"),
+    (
+        "convert",
+        "cmds_convert",
+        "add_parser",
+        "convert to parquet/csv/tsv/arrow or PNG",
+    ),
+    ("copy", "cmds_copy", "add_parser", "byte-copy FITS file(s)"),
+    ("arith", "cmds_arith", "add_parser", "image ±×÷ scalar or image"),
+    ("cutout", "cmds_cutout", "add_parser", "pixel cutout"),
+    (
+        "compress",
+        "cmds_compress",
+        "add_compress_parser",
+        "tile-compress (--out-dir / --split hdu)",
+    ),
+    (
+        "decompress",
+        "cmds_compress",
+        "add_decompress_parser",
+        "decompress (--out-dir / --split hdu)",
+    ),
+    ("transform", "cmds_transform", "add_parser", "apply transforms"),
+    ("probe", "cmds_probe", "add_parser", "probe files or URLs"),
+    ("cache", "cmds_cache", "add_parser", "inspect and manage the remote-file cache"),
+    ("setkey", "cmds_setkey", "add_parser", "set header keyword"),
 )
-
-_SUBCOMMANDS: tuple[tuple[str, Callable[..., None], str], ...] = (
-    ("info", add_info, "HDU inventory"),
-    ("header", add_header, "dump headers (all HDUs)"),
-    ("verify", add_verify, "verify checksum keywords"),
-    ("diff", add_diff, "compare FITS files"),
-    ("stats", add_stats, "image statistics"),
-    ("table", add_table, "table schema/preview"),
-    ("convert", add_convert, "convert to parquet/csv/tsv/arrow or PNG"),
-    ("copy", add_copy, "byte-copy FITS file(s)"),
-    ("arith", add_arith, "image ±×÷ scalar or image"),
-    ("cutout", add_cutout, "pixel cutout"),
-    ("compress", add_compress, "tile-compress (--out-dir / --split hdu)"),
-    ("decompress", add_decompress, "decompress (--out-dir / --split hdu)"),
-    ("transform", add_transform, "apply transforms"),
-    ("probe", add_probe, "probe files or URLs"),
-    ("cache", add_cache, "inspect and manage the remote-file cache"),
-    ("setkey", add_setkey, "set header keyword"),
-)
+_COMMANDS = frozenset(name for name, *_ in _SUBCOMMANDS)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _add_command(subparsers: Any, module: str, function: str) -> None:
+    getattr(import_module(f"{__package__}.{module}"), function)(subparsers)
+
+
+def build_parser(command: str | None = None) -> argparse.ArgumentParser:
+    """The CLI parser: every command, or only *command* (what ``main`` runs)."""
     parser = argparse.ArgumentParser(prog="torchfits", description="FITS I/O CLI")
     parser.add_argument(
         "--version",
@@ -63,9 +63,23 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for _name, add_fn, _help in _SUBCOMMANDS:
-        add_fn(subparsers)
+    for name, module, function, _help in _SUBCOMMANDS:
+        if command is None or name == command:
+            _add_command(subparsers, module, function)
     return parser
+
+
+def _requested_command(argv: list[str]) -> str | None:
+    """The command *argv* runs, when it names one before any top-level option.
+
+    ``None`` (``-h``, ``--version``, no command, an unknown one) builds the
+    full parser, so help and usage errors list every command.
+    """
+    for token in argv:
+        if token.startswith("-"):
+            return None
+        return token if token in _COMMANDS else None
+    return None
 
 
 def _discard_stdout() -> None:
@@ -85,8 +99,18 @@ def _discard_stdout() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .common import (
+        PROGRESS,
+        CliError,
+        EXIT_INTERNAL,
+        EXIT_INTERRUPT,
+        EXIT_IO,
+        EXIT_OK,
+    )
+
     try:
-        parser = build_parser()
+        argv = sys.argv[1:] if argv is None else list(argv)
+        parser = build_parser(_requested_command(argv))
         args = parser.parse_args(argv)
         PROGRESS.enabled = bool(getattr(args, "progress", False))
         code = int(args.func(args))
