@@ -514,3 +514,26 @@ def test_collected_unclosed_hdulists_do_not_keep_the_slow_path(tmp_path, monkeyp
     )
     torchfits.write(str(path), torch.ones(2, 2), overwrite=True)
     assert not caches._open_hdulist_registry
+
+
+def test_new_file_writes_resolve_symlinks_like_existing_ones(tmp_path):
+    """A new file is published at its own name without a realpath walk; a
+    name that is a symlink (dangling included) still writes its target, and
+    a symlinked directory still holds the new file."""
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    linked_dir = tmp_path / "linked"
+    linked_dir.symlink_to(real_dir)
+    torchfits.write(str(linked_dir / "a.fits"), torch.ones(2, 2))
+    assert (real_dir / "a.fits").is_file() and not (real_dir / "a.fits").is_symlink()
+    dangling = tmp_path / "dangling.fits"
+    dangling.symlink_to(real_dir / "b.fits")
+    torchfits.write(str(dangling), torch.full((2, 2), 2.0))
+    assert dangling.is_symlink()
+    assert torch.equal(
+        torchfits.read(str(real_dir / "b.fits")), torch.full((2, 2), 2.0)
+    )
+    # Read, then rewrite under the other spelling: no stale cached data.
+    assert torch.equal(torchfits.read(str(real_dir / "a.fits")), torch.ones(2, 2))
+    torchfits.write(str(linked_dir / "a.fits"), torch.zeros(2, 2), overwrite=True)
+    assert torch.equal(torchfits.read(str(real_dir / "a.fits")), torch.zeros(2, 2))

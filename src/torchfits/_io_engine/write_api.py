@@ -143,7 +143,13 @@ def write(
     # then never creates or deletes anything at ``path`` (the old error path
     # removed whatever was there, including a file another writer created
     # after the existence check), and overwrite=False never clobbers it.
-    target = os.path.realpath(path)
+    # A new file (nothing at ``path``, not even a dangling symlink) is
+    # published at ``path`` itself: its directory is resolved by the kernel,
+    # so only an existing name needs the realpath walk (an lstat per
+    # component, the largest fixed cost of a tiny write).
+    target = (
+        path if not path_exists and not os.path.islink(path) else os.path.realpath(path)
+    )
     with atomic_write_target(path, overwrite, target=target) as temp_path:
         try:
             _write_new_file(
