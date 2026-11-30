@@ -90,6 +90,8 @@ std::atomic<int64_t> g_min_pixels{int64_t{1} << 16};
 std::atomic<uint64_t> g_parallel_reads{0};
 std::atomic<uint64_t> g_parallel_writes{0};
 std::atomic<int64_t> g_last_write_pending_peak{0};
+std::atomic<uint64_t> g_tiles_planned{0};
+std::atomic<uint64_t> g_tiles_stored{0};
 
 size_t datatype_bytes(int datatype) {
     switch (datatype) {
@@ -904,6 +906,7 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
                               std::memory_order_relaxed);
             store_tile(fptr, static_cast<long>(tile_begin + next + 1),
                        tiles[static_cast<size_t>(next)], status);
+            g_tiles_stored.fetch_add(1, std::memory_order_relaxed);
             if (*status > 0) failed.store(true, std::memory_order_relaxed);
             next_store.store(++next, std::memory_order_release);
         }
@@ -919,6 +922,9 @@ bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG n
         drain_locked();
     };
 
+    // Tile 0 was stored above, serially.
+    g_tiles_planned.fetch_add(static_cast<uint64_t>(band_tiles), std::memory_order_relaxed);
+    g_tiles_stored.fetch_add(1, std::memory_order_relaxed);
     const int64_t remaining = band_tiles - 1;
     const int64_t target_chunks = std::min<int64_t>(remaining, static_cast<int64_t>(threads) * 16);
     const int64_t grain = (remaining + target_chunks - 1) / target_chunks;
@@ -1105,6 +1111,10 @@ int64_t tile_parallel_min_pixels() { return g_min_pixels.load(std::memory_order_
 uint64_t tile_parallel_reads() { return g_parallel_reads.load(std::memory_order_relaxed); }
 
 uint64_t tile_parallel_writes() { return g_parallel_writes.load(std::memory_order_relaxed); }
+std::pair<uint64_t, uint64_t> tile_write_progress() {
+    return {g_tiles_stored.load(std::memory_order_relaxed),
+            g_tiles_planned.load(std::memory_order_relaxed)};
+}
 
 int64_t tile_parallel_last_write_pending_peak() {
     return g_last_write_pending_peak.load(std::memory_order_relaxed);

@@ -61,7 +61,7 @@ Shared flags (availability varies by subcommand):
 | `--stdin` | `--stdin` | Read input file paths from standard input (stdin is also read implicitly when no paths are given and stdin is not a terminal) | `False` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `setkey` |
 | `-j` | `--jobs` | CPU threads for PyTorch ops (`torch.set_num_threads`) and for torchfits' tile compression/decompression | `0` (all CPU cores) | `stats`, `arith`, `compress`, `decompress`, `transform` |
 | `-J` | `--file-jobs` | Parallel worker thread pool across multiple files | `0` (all CPU cores if $\ge 2$ files, else 1) | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
-| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable) | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey`, `cache stage` |
+| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable); `compress` and `verify` also print `  INPUT: P% (DONE/TOTAL tiles\|bytes)` every second while one long input runs (not with `-J` workers) | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey`, `cache stage` |
 
 ### Parallelism & Multi-Core Execution
 

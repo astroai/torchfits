@@ -516,6 +516,55 @@ def _report_progress(done: int, total: int, item: Any) -> None:
     print(f"[{done}/{total}] {label}", file=sys.stderr, flush=True)
 
 
+# Seconds between --progress lines for one long native operation (and before
+# the first: a quick one prints nothing beyond its [k/N] line).
+NATIVE_PROGRESS_INTERVAL = 1.0
+
+
+@contextlib.contextmanager
+def native_progress(
+    label: str, counters: Callable[[], tuple[int, int]], unit: str
+) -> Iterator[None]:
+    """With ``--progress``, report a long native operation as it runs.
+
+    *counters* returns the native ``(done, planned)`` totals (cumulative over
+    the process); a thread prints ``  LABEL: P% (DONE/PLANNED UNIT)`` to
+    stderr every :data:`NATIVE_PROGRESS_INTERVAL` seconds while the block
+    runs. Off without ``--progress`` and in ``-J`` worker threads, whose
+    operations would share the counters.
+    """
+    import threading
+
+    if (
+        not PROGRESS.enabled
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+    done0, planned0 = counters()
+    stop = threading.Event()
+
+    def report() -> None:
+        while not stop.wait(NATIVE_PROGRESS_INTERVAL):
+            done, planned = counters()
+            done, planned = done - done0, planned - planned0
+            if planned > 0:
+                pct = min(100, 100 * done // planned)
+                print(
+                    f"  {label}: {pct}% ({done}/{planned} {unit})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    thread = threading.Thread(target=report, name="torchfits-progress", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
 def resolve_file_jobs(jobs: int, n_paths: int) -> int:
     """Resolve ``-J``: serial for one path; ``0`` → CPU count when multi-file."""
     if jobs < 0:

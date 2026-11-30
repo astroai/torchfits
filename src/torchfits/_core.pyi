@@ -33,6 +33,11 @@ def tile_parallel_min_pixels() -> int: ...
 
 def tile_parallel_stats() -> tuple[int, int]: ...
 
+def tile_write_progress() -> tuple[int, int]:
+    """
+    (tiles stored, tiles planned) of parallel compressed writes, cumulative over the process (poll the difference for progress).
+    """
+
 def tile_parallel_last_write_pending_peak() -> int: ...
 
 class Metadata:

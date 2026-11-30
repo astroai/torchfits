@@ -403,7 +403,8 @@ lists every FITS structure and convention with the tests that cover it.
   fixture.
 - **Batch progress.** The multi-file commands take `--progress`
   (`[k/N] INPUT` on stderr, stdout stays machine-readable); a Ctrl-C leaves
-  only complete outputs.
+  only complete outputs. Inside one long input, `compress` reports the
+  tiles encoded and `verify` the bytes checksummed, once a second.
 - **CLI commands start without PyTorch.** `compress`, `decompress`,
   `cutout`, `diff`, `stats` and `convert` (table to FITS) move pixels as
   NumPy arrays and no longer import `torch` (~1 s), like `info`, `header`,

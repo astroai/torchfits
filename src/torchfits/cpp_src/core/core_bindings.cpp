@@ -111,6 +111,9 @@ NB_MODULE(_core, m) {
     });
     // Peak bytes of encoded tiles waiting to be stored during the last
     // parallel write (bounded by the in-flight window; tests).
+    m.def("tile_write_progress", []() { return d::tile_write_progress(); },
+          "(tiles stored, tiles planned) of parallel compressed writes, "
+          "cumulative over the process (poll the difference for progress).");
     m.def("tile_parallel_last_write_pending_peak",
           []() { return d::tile_parallel_last_write_pending_peak(); });
 

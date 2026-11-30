@@ -41,6 +41,7 @@ from .common import (
     resolve_emit_format,
     resolve_file_jobs,
     is_remote_path,
+    native_progress,
     resolve_paths,
     run_file_jobs,
     selected_hdu_indices,
@@ -165,7 +166,10 @@ def _verify_local(
     all_ok = True
     for index in indices:
         try:
-            result = torchfits.verify_checksums(local, hdu=index)
+            import torchfits._C as native
+
+            with native_progress(f"{path}:{index}", native.verify_progress, "bytes"):
+                result = torchfits.verify_checksums(local, hdu=index)
         except CliError:
             raise
         except Exception as exc:

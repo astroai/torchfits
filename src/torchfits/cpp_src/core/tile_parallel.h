@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 // Parallel tile decoding and encoding for tile-compressed images (plan IDs
 // PF-1 and PF-2).
 //
@@ -88,6 +90,11 @@ TORCHFITS_CORE_API int64_t tile_parallel_min_pixels();
 // Requests that took the parallel path so far (reads, writes).
 TORCHFITS_CORE_API uint64_t tile_parallel_reads();
 TORCHFITS_CORE_API uint64_t tile_parallel_writes();
+// Progress of parallel compressed writes, process-wide and cumulative:
+// (tiles stored, tiles planned). A write adds its band's tiles to `planned`
+// when it starts and to `stored` as each one lands in the file, so a poller
+// (the CLI's --progress) reads the progress of the writes in flight.
+TORCHFITS_CORE_API std::pair<uint64_t, uint64_t> tile_write_progress();
 // The most encoded-but-not-yet-stored tile bytes the last parallel write held
 // at once (tiles are stored in order, so faster encoders' tiles wait).
 TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();

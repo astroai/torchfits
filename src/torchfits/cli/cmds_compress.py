@@ -25,6 +25,7 @@ from .common import (
     add_emit_format_args,
     emit_records,
     is_remote_path,
+    native_progress,
     resolve_emit_format,
     add_file_jobs_arg,
     add_hdu_arg,
@@ -560,13 +561,16 @@ def _rewrite_file(
 ) -> None:
     try:
         if isinstance(compress, str):
-            _compress_file(
-                input_path,
-                output_path,
-                algorithm=compress,
-                options=options,
-                tables=tables,
-            )
+            from torchfits import _core
+
+            with native_progress(input_path, _core.tile_write_progress, "tiles"):
+                _compress_file(
+                    input_path,
+                    output_path,
+                    algorithm=compress,
+                    options=options,
+                    tables=tables,
+                )
         else:
             _decompress_file(input_path, output_path)
     except UsageError:
