@@ -82,10 +82,15 @@ def test_root_exports_the_errors_users_catch():
         "TransientFetchError",
         "SourceAuthError",
         "HttpBlockedError",
+        "OfflineError",
+        "CacheFullError",
+        "IntegrityError",
     ):
         assert name in torchfits.__all__
-    # The cache errors stay where they were documented.
-    assert torchfits.cache.OfflineError is sources_base.OfflineError
+    # The cache errors are at the root too, and stay where they were documented.
+    for name in ("OfflineError", "CacheFullError", "IntegrityError"):
+        assert getattr(torchfits, name) is getattr(sources_base, name)
+        assert getattr(torchfits.cache, name) is getattr(sources_base, name)
 
 
 def test_pickling_keeps_error_attributes():

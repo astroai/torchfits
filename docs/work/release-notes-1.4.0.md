@@ -464,7 +464,9 @@ lists every FITS structure and convention with the tests that cover it.
   `FITSFormatError`, `UnknownColumnError`, `QuantizeError`, the cache and
   remote errors, ...), so `except torchfits.TorchFitsError` catches them all;
   each keeps its built-in bases. `QuantizeError`, `TransientFetchError`,
-  `SourceAuthError` and `HttpBlockedError` are exported at the root.
+  `SourceAuthError`, `HttpBlockedError` and the cache errors
+  `OfflineError`, `CacheFullError` and `IntegrityError` are exported at the
+  root (the cache errors stay importable from `torchfits.cache`).
 - **Documentation.** Migration guides from
   [astropy](https://astroai.github.io/torchfits/migrate-astropy/) and
   [fitsio, CFITSIO and the FITS tools](https://astroai.github.io/torchfits/migrate-fitsio/),

@@ -117,6 +117,9 @@ _ROOT_OBJECTS: dict[str, tuple[str, str]] = {
     "QuantizeError": ("torchfits._errors", "QuantizeError"),
     "TransientFetchError": ("torchfits._sources.base", "TransientFetchError"),
     "SourceAuthError": ("torchfits._sources.base", "SourceAuthError"),
+    "OfflineError": ("torchfits._sources.base", "OfflineError"),
+    "CacheFullError": ("torchfits._sources.base", "CacheFullError"),
+    "IntegrityError": ("torchfits._sources.base", "IntegrityError"),
     "HttpBlockedError": ("torchfits.http_util", "HttpBlockedError"),
     "Progress": ("torchfits._progress", "Progress"),
 }
@@ -158,6 +161,9 @@ __all__ = tuple(
         "QuantizeError",
         "TransientFetchError",
         "SourceAuthError",
+        "OfflineError",
+        "CacheFullError",
+        "IntegrityError",
         "HttpBlockedError",
         "Progress",
         "read_batch",
@@ -287,6 +293,9 @@ if TYPE_CHECKING:
     from ._errors import QuantizeError as QuantizeError
     from ._sources.base import TransientFetchError as TransientFetchError
     from ._sources.base import SourceAuthError as SourceAuthError
+    from ._sources.base import OfflineError as OfflineError
+    from ._sources.base import CacheFullError as CacheFullError
+    from ._sources.base import IntegrityError as IntegrityError
     from .http_util import HttpBlockedError as HttpBlockedError
     from ._progress import Progress as Progress
     from .cache import clear_all_caches as clear_all_caches

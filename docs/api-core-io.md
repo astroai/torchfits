@@ -68,11 +68,9 @@ working:
 | `torchfits.TransientFetchError` | a remote read still failing after its retries (dropped connection, `429`, `5xx`); `retry_after` holds a server-requested delay | `OSError`, `TorchFitsError` |
 | `torchfits.SourceAuthError` | a remote source rejected the credentials (missing or expired) | `PermissionError`, `TorchFitsError` |
 | `torchfits.HttpBlockedError` | a URL or redirect that targets a blocked (internal) host | `OSError`, `TorchFitsError` |
-| `torchfits.cache.OfflineError`, `CacheFullError`, `IntegrityError` and the transfer errors | remote sources and the cache; see [Errors of remote reads](api-remote.md#errors-of-remote-reads) | `OSError`, `TorchFitsError` |
+| `torchfits.OfflineError`, `torchfits.CacheFullError`, `torchfits.IntegrityError` | remote sources and the cache (also importable from `torchfits.cache`); see [Errors of remote reads](api-remote.md#errors-of-remote-reads) | `OSError`, `TorchFitsError` |
 
-Every exception above, the cache errors in `torchfits.cache`
-(`OfflineError`, `CacheFullError`, `IntegrityError`) and
-`torchfits.transforms.DataStateError` also subclass
+Every exception above and `torchfits.transforms.DataStateError` subclass
 `torchfits.TorchFitsError`, so one clause catches any error torchfits raises
 on purpose while the built-in bases keep older `except` clauses working.
 The exceptions pickle, so they cross `DataLoader` worker processes intact.
