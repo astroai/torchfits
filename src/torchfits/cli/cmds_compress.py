@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import shutil
 import threading
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 import torchfits
@@ -624,23 +626,45 @@ def _rewrite_file(
     tables: dict[str, Any] | None = None,
 ) -> None:
     try:
-        if isinstance(compress, str):
-            from torchfits import _core
+        with _local_input(input_path) as local:
+            if isinstance(compress, str):
+                from torchfits import _core
 
-            with native_progress(input_path, _core.tile_write_progress, "tiles"):
-                _compress_file(
-                    input_path,
-                    output_path,
-                    algorithm=compress,
-                    options=options,
-                    tables=tables,
-                )
-        else:
-            _decompress_file(input_path, output_path)
+                with native_progress(input_path, _core.tile_write_progress, "tiles"):
+                    _compress_file(
+                        local,
+                        output_path,
+                        algorithm=compress,
+                        options=options,
+                        tables=tables,
+                    )
+            else:
+                _decompress_file(local, output_path)
     except UsageError:
         raise
     except Exception as exc:
         raise IoError(f"{input_path}: {exc}") from exc
+
+
+@contextlib.contextmanager
+def _local_input(path: str) -> Iterator[str]:
+    """A local file holding *path*'s bytes: compress and decompress read the
+    input's HDUs byte for byte (tables are copied, wrappers and compressed
+    tables expanded), which a URL cannot serve. An http(s) URL is downloaded
+    once, another remote source staged, into a directory removed afterwards."""
+    if not is_remote_path(path):
+        yield path
+        return
+    if path.lower().startswith(("http://", "https://")):
+        from .cmds_verify import _local_copy
+
+        with _local_copy(path) as local:
+            yield local
+        return
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="torchfits-compress-") as tmp:
+        yield str(torchfits.stage([path], to=tmp)[0])
 
 
 def _options_for_image(options: dict[str, Any], tensor: Any) -> dict[str, Any]:
@@ -996,8 +1020,6 @@ def _test_codecs(
 
     from torchfits._io_engine._tile_compression import canonical_algorithm
 
-    from .cmds_verify import _local_copy
-
     paths = [str(p) for p in args.paths]
     if args.out or args.out_dir:
         raise UsageError("-T/--test writes nothing: drop -o/--out-dir")
@@ -1015,7 +1037,7 @@ def _test_codecs(
     with tempfile.TemporaryDirectory(prefix="torchfits-test-") as scratch:
         warm = False
         for path in paths:
-            with _local_copy(path) as local:
+            with _local_input(path) as local:
                 try:
                     source = _test_source(local, scratch)
                     size = os.path.getsize(source)

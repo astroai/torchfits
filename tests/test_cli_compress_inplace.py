@@ -241,3 +241,51 @@ def test_in_place_refuses_inputs_its_output_would_misname(tmp_path):
     assert (gz.read_bytes(), bz.read_bytes()) == before
     assert main(["compress", "-D", str(gz)]) == 0
     assert (tmp_path / "img.fits.gz.fz").exists() and not gz.exists()
+
+
+@pytest.mark.filterwarnings("ignore:TORCHFITS_ALLOW_PRIVATE_HOSTS:RuntimeWarning")
+def test_url_inputs_compress_decompress_and_test(tmp_path, monkeypatch):
+    import functools
+    import http.server
+    import threading
+    import warnings
+
+    import numpy as np
+
+    root = tmp_path / "www"
+    root.mkdir()
+    handler = functools.partial(
+        http.server.SimpleHTTPRequestHandler, directory=str(root)
+    )
+    handler.log_message = lambda *args: None  # type: ignore[method-assign]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("TORCHFITS_ALLOW_PRIVATE_HOSTS", "1")
+    warnings.filterwarnings("ignore", "TORCHFITS_ALLOW_PRIVATE_HOSTS")
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        torchfits.write(str(root / "img.fits"), torch.arange(4096.0).reshape(64, 64))
+        with torchfits.table.writer(str(root / "img.fits"), append=True) as w:
+            w.write({"X": np.arange(10)})
+        torchfits.table.write(
+            str(root / "z.fits"), {"X": np.arange(500)}, compress=True
+        )
+        out = tmp_path / "img.fits.fz"
+        assert main(["compress", f"{base}/img.fits", str(out)]) == 0
+        assert main(["compress", "-T", f"{base}/img.fits"]) == 0
+        assert (
+            main(
+                [
+                    "compress",
+                    "--table-only",
+                    f"{base}/img.fits",
+                    str(tmp_path / "t.fits"),
+                ]
+            )
+            == 0
+        )
+        assert main(["decompress", f"{base}/z.fits", str(tmp_path / "z.fits")]) == 0
+        assert torchfits.read_header(str(tmp_path / "z.fits"), 1)["NAXIS2"] == 500
+    finally:
+        server.shutdown()
+        server.server_close()
