@@ -149,7 +149,7 @@ loader = make_loader(ds, batch_size=256, num_workers=8, device="cuda")
 | Layout | What it holds | Read by | Use it for |
 |---|---|---|---|
 | `"fits"` | An uncompressed FITS copy: each tile-compressed image HDU becomes a plain IMAGE extension at the same HDU index, with the original `BITPIX`, `BSCALE`/`BZERO`, `BLANK` and big-endian stored values (header translated as `funpack` does, a fresh `DATASUM`); every other HDU is copied byte for byte, and a gzip-wrapped file is unwrapped | any FITS tool; torchfits reads it with `mmap` | portability: the decoded copy is still a FITS file. Scaling and the byte swap still happen on each read |
-| `"blocks"` | Native-endian, C-contiguous arrays, one per image HDU, holding exactly what `torchfits.read(path, hdu)` returns (scaled `int16` → `float32`, `BLANK` → NaN, `BZERO = 32768` → `uint16`), page-aligned, with a small index and a CRC-32 per block | torchfits datasets with `cache_layout="blocks"` | the fastest warm epoch: a read maps the file's pages (zero copy) with no decode, scaling or byte swap |
+| `"blocks"` | Native-endian, C-contiguous arrays, one per image HDU, holding exactly what `torchfits.read(path, hdu)` returns (scaled `int16` → `float32`, `BLANK` → NaN, `BZERO = 32768` → `uint16`), and one per fixed-width table column, page-aligned, with a small index and a CRC-32 per block | torchfits datasets with `cache_layout="blocks"` | the fastest warm epoch: a read maps the file's pages (zero copy) with no decode, scaling or byte swap |
 
 Both are cache entries like the raw downloads: named
 `<sha256(uri)[:32]>.decoded.fits` or `<sha256(uri)[:32]>.phys.tfblocks`
@@ -166,8 +166,10 @@ entry serves its source on its own, offline included, so the raw entry can
 be pruned (`torchfits cache prune --layout raw`).
 
 **Datasets.** `FitsTensorDataset`, `FitsImageDataset`, `FitsCubeDataset`,
-`FitsMultiBandDataset` and their iterable peers take
-`cache_layout="blocks"` or `"fits"`. Items are bit
+`FitsMultiBandDataset`, `FitsTableDataset` and their iterable peers take
+`cache_layout="blocks"` or `"fits"`. A table's `blocks` entry holds each
+fixed-width column as it is read (stored `TNULL` values, character columns
+as bytes); variable-length columns are read from the file. Items are bit
 for bit what a plain read returns. An HDU the entry does not hold (a table)
 is read from the source; a source that cannot be decoded into the layout (a
 `.bz2` file for `"fits"`) is read as usual with a warning. With

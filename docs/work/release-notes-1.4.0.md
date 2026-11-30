@@ -167,7 +167,8 @@ CFITSIO, astropy and fitsio.
 
 - **Decoded cache layouts.** A warm epoch no longer decompresses tiles or
   byte-swaps: `stage(..., decode="blocks")` (or `cache_layout="blocks"` on
-  the image, tensor, cube and multi-band datasets, derived on first use) keeps a decoded
+  the image, tensor, cube, multi-band and table datasets, derived on
+  first use) keeps a decoded
   copy of each file in the cache as native-endian, page-aligned arrays with
   a checksum per block, and a read maps its pages with no copy; with
   `make_loader(..., device="cuda")` a batch goes from the page cache into
