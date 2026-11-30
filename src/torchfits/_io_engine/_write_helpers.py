@@ -515,6 +515,21 @@ def _host_tensor_for_fits_write(tensor: Tensor) -> Tensor:
     return tensor.contiguous()
 
 
+def _element_nulls(pa: Any, column: Any) -> bool:
+    """A list column holds a null below its own cells (an element, or an
+    inner cell of a nested list)."""
+    arr = column
+    while (
+        pa.types.is_list(arr.type)
+        or pa.types.is_large_list(arr.type)
+        or (pa.types.is_fixed_size_list(arr.type))
+    ):
+        arr = arr.flatten()  # the values of the non-null cells
+        if arr.null_count:
+            return True
+    return False
+
+
 def _arrow_column_values(column: Any, field: Any = None) -> Any:
     """One Arrow column as the writer's column value.
 
@@ -544,22 +559,27 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
         while pa.types.is_fixed_size_list(inner) or pa.types.is_list(inner):
             levels.append(getattr(inner, "list_size", None))
             inner = inner.value_type
-        if pa.types.is_boolean(inner) and _has_nulls(pa, column):
-            # Nulls become FITS logical nulls (see logical_with_nulls) in a
-            # scalar or flat fixed-width column, the shapes a logical column
-            # with nulls is written in; anything else is refused by name.
-            import numpy as np
-
+        if pa.types.is_boolean(inner):
             name = field.name if field is not None else "?"
-            if len(levels) > 1 or None in levels:
-                raise _boolean_nulls_error(name)
             if isinstance(column, pa.ChunkedArray):
                 column = column.combine_chunks()
-            values, missing = flat_slots(pa, column)
-            truth = values.fill_null(False).to_numpy(zero_copy_only=False)
-            codes = np.where(missing, LOGICAL_NULL, truth).astype(np.uint8)
-            shape = (len(column), *(int(n) for n in levels if n is not None))
-            return codes.reshape(shape).view(np.bool_)
+            if None in levels:
+                # A variable-length axis: its null cells are empty cells (the
+                # variable-length path below); a null element has no form.
+                if _element_nulls(pa, column):
+                    raise _boolean_nulls_error(name)
+            elif _has_nulls(pa, column):
+                # Scalar, vector or N-D cells: nulls become FITS logical nulls
+                # (see logical_with_nulls); a TDIM in the metadata still shapes
+                # a flat vector.
+                import numpy as np
+
+                values, missing = flat_slots(pa, column)
+                truth = values.fill_null(False).to_numpy(zero_copy_only=False)
+                codes = np.where(missing, LOGICAL_NULL, truth).astype(np.uint8)
+                cell = [int(n) for n in levels if n is not None]
+                codes = codes.reshape([len(column), *cell]).view(np.bool_)
+                return arrow_metadata_cells(codes, field)
         cells = arrow_cell_values(pa, column, field)
         if cells is not None:
             return cells
@@ -639,7 +659,7 @@ def _normalize_table_input(data: Any) -> Any:
     # Polars DataFrame
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         try:
-            return {col: data[col].to_numpy() for col in data.columns}
+            return {col: _frame_column(data[col]) for col in data.columns}
         except Exception:
             # Polars errors derive from Exception only (PolarsError), so no
             # narrower clause catches a column to_numpy cannot express.
@@ -647,8 +667,23 @@ def _normalize_table_input(data: Any) -> Any:
             return dict(data.to_dict(as_series=False))
     # Pandas DataFrame
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
-        return {col: data[col].to_numpy() for col in data.columns}
+        return {col: _frame_column(data[col]) for col in data.columns}
     return data
+
+
+def _frame_column(series: Any) -> Any:
+    """A pandas / polars column as numpy. A nullable boolean column with
+    nulls comes back encoded as logical nulls (see :func:`logical_with_nulls`)
+    straight from its dtype, so a column of nulls only stays logical."""
+    import numpy as np
+
+    values = series.to_numpy()
+    if str(getattr(series, "dtype", "")).lower() != "boolean":
+        return values
+    if not (isinstance(values, np.ndarray) and values.dtype == np.object_):
+        return values  # no nulls: a plain bool array
+    codes = [LOGICAL_NULL if _is_null(v) else int(bool(v)) for v in values]
+    return np.asarray(codes, dtype=np.uint8).view(np.bool_)
 
 
 def _merge_fits_write_header(
@@ -1167,7 +1202,11 @@ def _decode_col_string(x: Any) -> str:
 
 
 def _is_null(value: Any) -> bool:
-    return value is None or type(value).__name__ == "NAType"  # pandas.NA
+    """A null cell or element: ``None``, ``pandas.NA``, or a float NaN (how
+    pandas marks a missing value in an object column)."""
+    if value is None or type(value).__name__ == "NAType":
+        return True
+    return isinstance(value, float) and value != value  # np.float64 too
 
 
 # A FITS logical null (undefined, stored as byte 0) travels to the native
@@ -1179,23 +1218,63 @@ LOGICAL_NULL = 2
 def _boolean_nulls_error(name: str) -> ValueError:
     return ValueError(
         f"column {name!r}: booleans with nulls are written as FITS logical "
-        "nulls only in a scalar or fixed-width vector column; fill the nulls, "
-        "pad the cells to one width, or write the column as an integer type"
+        "nulls only when every value is a bool or a null (None, pandas.NA, "
+        "NaN) and every cell has one shape; fill the nulls, pad the cells to "
+        "one shape, or write the column as an integer type"
     )
+
+
+def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
+    """``(codes, shape, has_null, has_bool)`` of one list / array cell of
+    booleans and nulls (any depth, one shape), or ``None`` when it holds
+    anything else or is ragged."""
+    import numpy as np
+
+    if isinstance(item, np.ndarray) and item.dtype == np.bool_:
+        return item.astype(np.uint8).ravel(), item.shape, False, item.size > 0
+    codes: list[int] = []
+    has_null = has_bool = False
+
+    def walk(node: Any) -> tuple[int, ...] | None:
+        nonlocal has_null, has_bool
+        if isinstance(node, (list, tuple, np.ndarray)):
+            shapes = {walk(child) for child in node}
+            if len(shapes) > 1 or None in shapes:
+                return None
+            inner = shapes.pop() if shapes else ()
+            return (len(node), *(inner or ()))
+        if isinstance(node, (bool, np.bool_)):
+            codes.append(int(node))
+            has_bool = True
+        elif _is_null(node):
+            codes.append(LOGICAL_NULL)
+            has_null = True
+        else:
+            return None
+        return ()
+
+    shape = walk(item)
+    if shape is None:
+        return None
+    return np.asarray(codes, dtype=np.uint8), shape, has_null, has_bool
 
 
 def logical_with_nulls(value: Any, name: str = "?") -> Any:
     """A boolean column holding nulls as a native-writer bool array, else None.
 
-    ``value`` is a list / object array of bools and nulls (``None``,
-    ``pandas.NA``) -- or of equal-length vector cells of them, where a null
-    cell nulls every element. The result is a ``bool`` array (``(n,)`` or
-    ``(n, k)``) whose null elements hold :data:`LOGICAL_NULL`, which the
-    native writers store as the FITS logical null (byte 0), as CFITSIO's
-    ``fits_write_colnull`` does. Readers (torchfits, astropy, fitsio) read it
-    back as ``False``. Only object/list columns are looked at, and only past
-    their first non-null value when that value is a bool. Variable-length or
-    mixed scalar/vector cells with nulls raise a ``ValueError`` naming *name*.
+    ``value`` is a list / object array whose values are all booleans or
+    nulls (``None``, ``pandas.NA``, NaN): scalars, or cells of one fixed
+    shape (lists or bool arrays, any depth), where a null cell nulls every
+    element. The result is a ``bool`` array ``(n, *cell shape)`` whose null
+    elements hold :data:`LOGICAL_NULL`, which the native writers store as the
+    FITS logical null (byte 0), as CFITSIO's ``fits_write_colnull`` does.
+    Readers (torchfits, astropy, fitsio) read it back as ``False``.
+
+    ``None`` -- the column is not this function's -- when there is no null,
+    no boolean, or only whole cells of array values are null (a
+    variable-length column's empty cells). A column of booleans and nulls
+    mixed with other values, or with ragged cells holding null elements,
+    raises a ``ValueError`` naming *name*. One pass over the values.
     """
     import numpy as np
 
@@ -1203,38 +1282,46 @@ def logical_with_nulls(value: Any, name: str = "?") -> Any:
         return None
     if not isinstance(value, (list, tuple, np.ndarray)) or len(value) == 0:
         return None
-
-    def cells() -> Any:
-        for item in value:
-            if isinstance(item, (list, tuple, np.ndarray)):
-                yield from item
-            else:
-                yield item
-
-    first = next((x for x in cells() if not _is_null(x)), None)
-    if not isinstance(first, (bool, np.bool_)) or not any(_is_null(x) for x in cells()):
-        return None
-    vectors = [i for i in value if isinstance(i, (list, tuple, np.ndarray))]
-    lengths = {len(item) for item in vectors}
-    scalars = len(value) - len(vectors) - sum(1 for i in value if _is_null(i))
-    if len(lengths) > 1 or (vectors and scalars):
-        raise _boolean_nulls_error(name)  # variable-length or mixed cells
-    width = lengths.pop() if lengths else 0
-
-    def code(x: Any) -> int:
-        return LOGICAL_NULL if _is_null(x) else int(bool(x))
-
-    rows: list[Any]
-    if width:
-        rows = [
-            [code(x) for x in item]
-            if isinstance(item, (list, tuple, np.ndarray))
-            else [LOGICAL_NULL] * width
-            for item in value
-        ]
-    else:
-        rows = [code(x) for x in value]
-    return np.asarray(rows, dtype=np.uint8).view(np.bool_)
+    scalars: list[int] = []
+    cells: list[Any] = []  # (codes, shape) per vector cell, None per null cell
+    any_bool = element_null = cell_null = other = False
+    shapes: set[tuple[int, ...]] = set()
+    for item in value:
+        if isinstance(item, (bool, np.bool_)):
+            scalars.append(int(item))
+            any_bool = True
+        elif _is_null(item):
+            scalars.append(LOGICAL_NULL)
+            cells.append(None)
+            cell_null = True
+        elif isinstance(item, (list, tuple, np.ndarray)):
+            found = _logical_cell(item)
+            if found is None:
+                other = True
+                continue
+            codes, shape, has_null, has_bool = found
+            cells.append((codes, shape))
+            shapes.add(shape)
+            element_null |= has_null
+            any_bool |= has_bool
+        else:
+            other = True
+    vector = any(c is not None for c in cells)
+    if not any_bool or not (cell_null or element_null):
+        return None  # no nulls, or nothing says the column is boolean
+    if vector and not element_null and not other:
+        return None  # only whole cells null: a variable-length column
+    n_scalars = len(value) - len(cells)
+    if other or (vector and n_scalars) or len(shapes) > 1:
+        raise _boolean_nulls_error(name)
+    if not vector:
+        return np.asarray(scalars, dtype=np.uint8).view(np.bool_)
+    (shape,) = shapes
+    out = np.full((len(value), int(np.prod(shape))), LOGICAL_NULL, dtype=np.uint8)
+    for row, cell in enumerate(cells):
+        if cell is not None:
+            out[row] = cell[0]
+    return out.reshape((len(value), *shape)).view(np.bool_)
 
 
 def encode_logical_nulls(table_dict: Dict[str, Any]) -> Dict[str, Any]:

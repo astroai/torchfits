@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <fitsio.h>
@@ -26,6 +27,30 @@ constexpr uint8_t kLogicalNull = 2;
 // bool payload.
 inline uint8_t logical_code(uint8_t raw) {
     return raw == 0 ? 0 : (raw == kLogicalNull ? kLogicalNull : 1);
+}
+
+// Where a logical payload goes: a fixed-width L column holds nulls; a bit
+// (X) column and a variable-length L cell have no null to hold.
+enum class LogicalTarget { kNullable, kBit, kVariableLength };
+
+// The logical codes (0, 1, kLogicalNull) of n elements of a bool payload
+// (read as bytes) or a uint8 one (non-zero is true), into out. A null the
+// target cannot hold throws, naming the column.
+inline void logical_codes(const uint8_t* src, size_t n, bool from_bool,
+                          LogicalTarget target, const std::string& column,
+                          unsigned char* out) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t code = from_bool ? logical_code(src[i]) : (src[i] ? 1 : 0);
+        if (code == kLogicalNull && target != LogicalTarget::kNullable) {
+            throw std::runtime_error(
+                "column '" + column + "': " +
+                (target == LogicalTarget::kBit
+                     ? "a bit (X) column has no null value"
+                     : "a variable-length logical cell has no null value") +
+                "; fill the nulls or write a fixed-width logical (L) column");
+        }
+        out[i] = code;
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
@@ -506,11 +507,21 @@ def _normalize_mutation_rows(
     return normalized, expected_rows
 
 
-def _is_logical_tform(tform: Any) -> bool:
+def _is_object_payload(value: Any) -> bool:
+    """A list / tuple / object array (cells a numpy array cannot type)."""
+    import numpy as np
+
+    if isinstance(value, np.ndarray):
+        return bool(value.dtype == np.object_)
+    return isinstance(value, (list, tuple))
+
+
+def _is_logical_tform(tform: Any) -> int:
+    """The repeat of a fixed-width logical (``L``) TFORM, else 0."""
     if not tform:
-        return False
-    is_vla, code, _repeat = _parse_tform(str(tform))
-    return not is_vla and code == "L"
+        return 0
+    is_vla, code, repeat = _parse_tform(str(tform))
+    return int(repeat or 1) if not is_vla and code == "L" else 0
 
 
 class _UpdateColumnCodes(NamedTuple):
@@ -618,6 +629,79 @@ def _normalize_update_rows(
     return normalized, expected_rows
 
 
+# Bytes per element of each binary-table TFORM code (X is per 8 bits, P/Q
+# are heap descriptors).
+_TFORM_BYTES = {
+    "L": 1,
+    "B": 1,
+    "A": 1,
+    "I": 2,
+    "J": 4,
+    "K": 8,
+    "E": 4,
+    "D": 8,
+    "C": 8,
+    "M": 16,
+    "P": 8,
+    "Q": 16,
+}
+
+
+def _logical_null_masks(path: str, hdu: int, names: list[str]) -> dict[str, Any]:
+    """``{column: (nrows, repeat) bool mask}`` of the FITS logical nulls (byte
+    0) of the fixed-width logical columns *names* of BINTABLE *hdu*, read
+    from the data unit: the decoded columns read them as False, and a table
+    rewritten from those reads would store them as 'F'."""
+    import numpy as np
+
+    from .._fits_structure import iter_fits_hdus
+    from ..fits_schema import iter_table_columns
+    import torchfits
+
+    header = torchfits.read_header(path, hdu)
+    if str(header.get("XTENSION", "")).strip().upper() != "BINTABLE" or header.get(
+        "ZTABLE"
+    ):
+        return {}
+    offsets: dict[str, tuple[int, int]] = {}
+    at = 0
+    for col in iter_table_columns(header):
+        info = col.tform_info
+        code = (info.vla_descriptor or info.code or "").upper()
+        repeat = 1 if info.vla else int(info.repeat)
+        width = (repeat + 7) // 8 if code == "X" else repeat * _TFORM_BYTES.get(code, 0)
+        if code == "L" and not info.vla and col.name in names and repeat:
+            offsets[col.name] = (at, repeat)
+        at += width
+    if not offsets:
+        return {}
+    nrows, row_bytes = int(header.get("NAXIS2", 0)), int(header.get("NAXIS1", 0))
+    if not nrows or at != row_bytes:
+        return {}  # a layout this walk does not account for: keep the reads
+    with open(path, "rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        extent = next(
+            (
+                e
+                for e in iter_fits_hdus(handle, size, check_data=False)
+                if e.index == hdu
+            ),
+            None,
+        )
+    if extent is None:
+        return {}
+    rows = np.memmap(
+        path, np.uint8, "r", offset=extent.data_start, shape=(nrows, row_bytes)
+    )
+    masks = {}
+    for name, (start, repeat) in offsets.items():
+        mask = np.asarray(rows[:, start : start + repeat] == 0)
+        if mask.any():
+            masks[name] = mask
+    del rows
+    return masks
+
+
 def _read_table_for_rewrite(path: str, hdu: int, columns: list[str]) -> dict[str, Any]:
     import numpy as np
     import torchfits
@@ -655,7 +739,20 @@ def _read_table_for_rewrite(path: str, hdu: int, columns: list[str]) -> dict[str
                     out[name] = np.ascontiguousarray(t.numpy())
                 else:
                     out[name] = np.ascontiguousarray(np.asarray(value))
-        return out
+    # Logical nulls read as False: keep them nulls in the rewritten table.
+    from .._io_engine._write_helpers import LOGICAL_NULL
+
+    bools = [n for n, v in out.items() if getattr(v, "dtype", None) == np.bool_]
+    if bools:
+        try:
+            masks = _logical_null_masks(path, hdu, bools)
+        except (OSError, ValueError):
+            masks = {}
+        for name, mask in masks.items():
+            codes = out[name].astype(np.uint8)
+            codes[mask.reshape(codes.shape)] = LOGICAL_NULL
+            out[name] = codes.view(np.bool_)
+    return out
 
 
 def _merge_insert_column(existing: Any, inserted: Any, row: int) -> Any:
@@ -717,16 +814,31 @@ def _coerce_table_column_array(
     *,
     expected_rows: Optional[int] = None,
     allow_2d: bool = True,
-    logical: bool = False,
+    logical: int = 0,
 ) -> "np.ndarray":
     """*value* as the numpy array a fixed-width column write takes.
 
-    ``logical``: the target is a logical (``L``) column, so a payload of
-    nulls only is a run of FITS logical nulls.
+    ``logical``: the repeat of the target logical (``L``) column (0: not a
+    logical column). Booleans with nulls -- cells of any one shape, a null
+    cell, or nulls only -- are then FITS logical nulls, as ``table.write``
+    stores them; other columns have no undefined boolean.
     """
     import numpy as np
 
     _ensure_dtype_maps()
+    if logical and _is_object_payload(value):
+        from .._io_engine._write_helpers import (
+            LOGICAL_NULL,
+            _is_null,
+            logical_with_nulls,
+        )
+
+        encoded = logical_with_nulls(value, name)
+        if encoded is None and len(value) and all(_is_null(x) for x in value):
+            shape = (len(value),) if logical == 1 else (len(value), logical)
+            encoded = np.full(shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
+        if encoded is not None:
+            value = encoded.reshape(len(encoded), -1) if encoded.ndim > 2 else encoded
     if isinstance(value, torch.Tensor):
         tensor = value.detach()
         if tensor.device.type != "cpu":
@@ -747,24 +859,7 @@ def _coerce_table_column_array(
             arr = arr.reshape(1)
 
     if arr.dtype == np.object_:
-        from .._io_engine._write_helpers import (
-            LOGICAL_NULL,
-            _is_null,
-            logical_with_nulls,
-        )
-
-        # Bools with nulls into a logical column: FITS logical nulls, as
-        # table.write stores them. Other columns have no undefined boolean.
-        encoded = (
-            logical_with_nulls(value if isinstance(value, (list, tuple)) else arr, name)
-            if logical
-            else None
-        )
-        if encoded is None and logical and all(_is_null(x) for x in arr.flat):
-            encoded = np.full(arr.shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
-        if encoded is None:
-            raise TypeError(f"Column '{name}' with object dtype is not supported")
-        arr = encoded
+        raise TypeError(f"Column '{name}' with object dtype is not supported")
     if arr.dtype.kind in {"U", "S"}:
         raise TypeError(f"Column '{name}' string dtype is not supported")
     if arr.dtype.kind == "c":
@@ -892,6 +987,16 @@ def _coerce_table_vla_values(
                 t = t.reshape(1)
             arr = t.numpy().astype(dtype, copy=False)
         else:
+            if code == "L" and not isinstance(item, np.ndarray):
+                from .._io_engine._write_helpers import _is_null
+
+                if any(_is_null(x) for x in np.ravel(np.asarray(item, dtype=object))):
+                    # np.asarray(..., bool) made None False and NaN True.
+                    raise ValueError(
+                        f"column {name!r}: a variable-length logical cell has no "
+                        "null value; fill the nulls or write a fixed-width "
+                        "logical (L) column"
+                    )
             arr = np.asarray(item, dtype=dtype)
 
         if arr.ndim > 1:
@@ -1291,7 +1396,7 @@ def _normalize_column_values_for_format(
             values,
             expected_rows=expected_rows,
             allow_2d=True,
-            logical=code == "L",
+            logical=int(repeat or 1) if code == "L" else 0,
         )
 
     if repeat > 1 and arr.ndim == 1:

@@ -159,6 +159,10 @@ def _write_single_table(
         raise ValueError(
             "data must be a non-empty dictionary or table/dataframe object"
         )
+    from .._io_engine._write_helpers import encode_logical_nulls
+
+    # Booleans with nulls (any cell shape) before cells are shaped for TDIM.
+    data = encode_logical_nulls(data)
     table_kind = str(table_type).lower().strip()
     if table_kind not in {"binary", "ascii"}:
         raise ValueError("table_type must be 'binary' or 'ascii'")

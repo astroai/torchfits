@@ -787,9 +787,14 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                         // Extract a bool from a packed BIT column (MSB-first).
                         bool val = false;
                         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                            // A null bit (kLogicalNull) is 0: bits have no
-                            // undefined state.
-                            val = table_pack::logical_code(src_u8[idx]) == 1;
+                            const uint8_t code = table_pack::logical_code(src_u8[idx]);
+                            if (code == table_pack::kLogicalNull) {
+                                munmap(map_ptr, sb.st_size);
+                                close(fd);
+                                throw std::runtime_error(
+                                    "column '" + name + "': a bit (X) column has no null value");
+                            }
+                            val = code == 1;
                         } else                            if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
                             val = src_u8[idx] != 0;
                         } else {

@@ -205,24 +205,126 @@ def test_row_mutations_write_boolean_nulls_as_logical_nulls(tmp_path):
     assert _data_unit(path, 4) == b"T\0\0T"
 
 
-@pytest.mark.parametrize(
-    "column",
-    [
-        pa.array(
-            [[[True, None], [False, True]]], type=pa.list_(pa.list_(pa.bool_(), 2), 2)
+def test_nd_boolean_cells_keep_their_nulls_and_tdim(tmp_path):
+    nested = pa.array(
+        [[[True, None], [False, True]], None],
+        type=pa.list_(pa.list_(pa.bool_(), 2), 2),
+    )
+    for name, data in (
+        ("arrow", pa.table({"FLAG": nested})),
+        ("lists", {"FLAG": [[[True, None], [False, True]], None]}),
+    ):
+        path = str(tmp_path / f"{name}.fits")
+        T.write(path, data)
+        header = torchfits.read_header(path, 1)
+        assert header["TFORM1"] == "4L" and header["TDIM1"] == "(2,2)", name
+        assert _data_unit(path, 8) == b"T\0FT\0\0\0\0", name
+
+
+def test_variable_length_boolean_columns_keep_their_empty_cells(tmp_path):
+    """Only whole cells null: the variable-length column of 1.3 (empty cells),
+    not a fixed-width one; a null element there has no form and is refused."""
+    for data in (
+        {"FLAG": [np.array([True, False]), np.array([True]), None]},
+        {"FLAG": [np.array([True, False]), None]},
+        pa.table(
+            {"FLAG": pa.array([[True], None, [False, True]], type=pa.list_(pa.bool_()))}
         ),
-        pa.array([[True, None], [False, True, True]], type=pa.list_(pa.bool_())),
-    ],
-    ids=["nested-fixed", "variable-length"],
+    ):
+        path = str(tmp_path / "vla.fits")
+        T.write(path, data, overwrite=True)
+        assert torchfits.read_header(path, 1)["TFORM1"].startswith("1P"), data
+    for data in (
+        {"FLAG": [[True, None], [False, True, True]]},
+        pa.table(
+            {"FLAG": pa.array([[True, None], [False]], type=pa.list_(pa.bool_()))}
+        ),
+        pa.table(
+            {
+                "FLAG": pa.array(
+                    [[[True, False], None]], type=pa.list_(pa.list_(pa.bool_(), 2))
+                )
+            }
+        ),
+    ):
+        with pytest.raises(ValueError, match="'FLAG'"):
+            T.write(str(tmp_path / "bad.fits"), data, overwrite=True)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[True, None, "False"], [True, None, 0, 5], [None, True, 2.5]],
+    ids=["str", "int", "float"],
 )
-def test_boolean_nulls_in_other_shapes_are_refused_by_name(tmp_path, column):
-    """Only scalar and flat fixed-width logical columns carry nulls; nested or
-    variable-length ones are refused, never written as an all-null column."""
-    path = str(tmp_path / "refused.fits")
+def test_booleans_and_nulls_mixed_with_other_values_are_refused(tmp_path, values):
+    """Only booleans and nulls make a logical column with nulls: anything
+    else was written as True ('False', 5)."""
     with pytest.raises(ValueError, match="'FLAG'"):
-        T.write(path, pa.table({"FLAG": column}))
-    with pytest.raises(ValueError, match="'FLAG'"):
-        T.write(path, {"FLAG": [[True, None], [False, True, True]]}, overwrite=True)
+        T.write(str(tmp_path / "mixed.fits"), {"FLAG": values})
+
+
+def test_nan_is_a_null_in_a_boolean_object_column(tmp_path):
+    """pandas leaves NaN in an object column (pd.concat of bool and missing)."""
+    path = str(tmp_path / "nan.fits")
+    T.write(path, {"FLAG": np.array([True, None, False, float("nan")], dtype=object)})
+    assert _data_unit(path, 4) == b"T\0F\0"
+
+
+def test_streaming_boolean_nulls_never_become_numbers(tmp_path):
+    for first in ({"F": np.array([1.5, 2.5])}, {"F": np.array([1, 2], np.int32)}):
+        with pytest.raises(TypeError, match="'F'"):
+            with T.writer(str(tmp_path / "s.fits"), overwrite=True) as w:
+                w.write(first)
+                w.write({"F": [True, None]})
+        assert not (tmp_path / "s.fits").exists()
+
+
+def test_streaming_all_null_batches_of_a_boolean_column(tmp_path):
+    pd = pytest.importorskip("pandas")
+    path = str(tmp_path / "s.fits")
+    with T.writer(path) as w:
+        w.write({"F": np.array([True, False])})
+        w.write({"F": [None, None]})
+        w.write(pd.DataFrame({"F": pd.array([None], dtype="boolean")}))
+    assert _data_unit(path, 5) == b"TF\0\0\0"
+    first = str(tmp_path / "f.fits")
+    T.write(first, pd.DataFrame({"F": pd.array([None, None], dtype="boolean")}))
+    assert torchfits.read_header(first, 1)["TFORM1"] == "1L"
+    assert _data_unit(first, 2) == b"\0\0"
+
+
+def test_logical_tdim_metadata_survives_nulls(tmp_path):
+    field = pa.field("F", pa.list_(pa.bool_(), 4), metadata={b"fits_tdim": b"(2,2)"})
+    schema = pa.schema([field])
+    batches = [
+        pa.record_batch(
+            [pa.array([[True, False, True, False]], type=field.type)], schema=schema
+        ),
+        pa.record_batch(
+            [pa.array([[True, None, True, False]], type=field.type)], schema=schema
+        ),
+    ]
+    one = str(tmp_path / "one.fits")
+    T.write(one, pa.Table.from_batches(batches))
+    stream = str(tmp_path / "stream.fits")
+    T.write(stream, iter(batches))
+    for path in (one, stream):
+        assert torchfits.read_header(path, 1)["TDIM1"] == "(2,2)", path
+        assert _data_unit(path, 8) == b"TFTFT\0TF", path
+
+
+def test_boolean_nulls_into_a_bit_column_are_refused(tmp_path):
+    path = str(tmp_path / "bits.fits")
+    with pytest.raises((ValueError, RuntimeError), match="'F'"):
+        T.write(path, {"F": [True, None, False]}, schema={"F": {"format": "1X"}})
+    T.write(
+        path,
+        {"F": np.array([[True, False, True]])},
+        schema={"F": {"format": "3X"}},
+        overwrite=True,
+    )
+    with pytest.raises(TypeError, match="'F'"):
+        T.append_rows(path, {"F": [[True, None, False]]})
 
 
 def test_an_all_null_boolean_vector_column_keeps_its_width(tmp_path):
@@ -244,3 +346,37 @@ def test_boolean_nulls_into_a_non_logical_column_are_refused(tmp_path):
         T.update_rows(path, {"X": [True, None]}, row_slice=(0, 2))
     with pytest.raises(TypeError, match="'X'"):
         T.append_rows(path, {"X": [None, True]})
+
+
+def test_row_mutations_of_vector_logical_columns_take_null_cells(tmp_path):
+    path = str(tmp_path / "v.fits")
+    T.write(path, {"FLAG": np.array([[True, True], [False, False]])})
+    T.append_rows(path, {"FLAG": [[None, True], None]})
+    T.update_rows(path, {"FLAG": [None, None]}, row_slice=(0, 2))
+    assert _data_unit(path, 8) == b"\0\0\0\0\0T\0\0"
+
+
+def test_row_mutations_refuse_nulls_in_variable_length_logical_cells(tmp_path):
+    path = str(tmp_path / "vla.fits")
+    T.write(path, {"FLAG": [np.array([True, False]), np.array([True])]})
+    assert torchfits.read_header(path, 1)["TFORM1"].startswith("1P")
+    before = open(path, "rb").read()
+    for bad in ([[True, None, False]], [[True, float("nan")]]):
+        with pytest.raises(ValueError, match="'FLAG'"):
+            T.append_rows(path, {"FLAG": bad})
+    assert open(path, "rb").read() == before
+
+
+def test_rewrites_keep_the_logical_nulls_of_other_columns(tmp_path):
+    """insert_column / delete_column rewrite the whole table from its reads,
+    which see a logical null as False: the nulls must survive."""
+    path = str(tmp_path / "keep.fits")
+    T.write(
+        path, {"FLAG": [True, None, False], "V": [[None, True], [False, False], None]}
+    )
+    T.insert_column(path, "X", np.arange(3, dtype=np.int16))
+    flag = _data_unit(path, 3 * 5)  # rows of FLAG (1) + V (2) + X (2)
+    rows = [flag[i * 5 : (i + 1) * 5] for i in range(3)]
+    assert [r[:3] for r in rows] == [b"T\0T", b"\0FF", b"F\0\0"]
+    T.drop_columns(path, ["X"])
+    assert _data_unit(path, 9) == b"T\0T\0FFF\0\0"

@@ -582,17 +582,12 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
                 if (base_type == TLOGICAL && nelements > 0) {
                     nb::dlpack::dtype dt = arr.dtype();
                     logical.resize(static_cast<size_t>(nelements));
-                    if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                        const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
-                        for (long idx = 0; idx < nelements; ++idx) {
-                            logical[static_cast<size_t>(idx)] = torchfits::table_pack::logical_code(src[idx]);
-                        }
-                    } else {
-                        const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
-                        for (long idx = 0; idx < nelements; ++idx) {
-                            logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
-                        }
-                    }
+                    torchfits::table_pack::logical_codes(
+                        static_cast<const uint8_t*>(data_ptr),
+                        static_cast<size_t>(nelements),
+                        dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8,
+                        torchfits::table_pack::LogicalTarget::kVariableLength, col_name,
+                        logical.data());
                     data_ptr = logical.data();
                 }
 
@@ -819,13 +814,10 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
                     long byte_off = (ndim_t == 2)
                         ? i * row_stride_t + j * t.stride(1)
                         : i * row_stride_t + j;
-                    unsigned char val;
-                    if (is_bool) {
-                        val = torchfits::table_pack::logical_code(src_u8_b[byte_off]) == 1 ? 1 : 0;
-                    } else {
-                        val = src_u8_b[byte_off] != 0 ? 1 : 0;
-                    }
-                    logical[static_cast<size_t>(i * repeat + j)] = val;
+                    torchfits::table_pack::logical_codes(
+                        src_u8_b + byte_off, 1, is_bool,
+                        torchfits::table_pack::LogicalTarget::kBit, col_name,
+                        &logical[static_cast<size_t>(i * repeat + j)]);
                 }
             }
 
@@ -891,10 +883,10 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
             fits_type = TLOGICAL;
             logical_buffer.resize(static_cast<size_t>(nelements));
-            const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
-            for (long idx = 0; idx < nelements; ++idx) {
-                logical_buffer[static_cast<size_t>(idx)] = torchfits::table_pack::logical_code(src[idx]);
-            }
+            torchfits::table_pack::logical_codes(
+                static_cast<const uint8_t*>(data_ptr), static_cast<size_t>(nelements),
+                true, torchfits::table_pack::LogicalTarget::kNullable, col_name,
+                logical_buffer.data());
             data_ptr = logical_buffer.data();
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
             fits_type = TBYTE;

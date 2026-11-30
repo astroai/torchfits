@@ -1083,6 +1083,28 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
             }
         }
 
+        if (key.find_first_not_of(' ') == std::string::npos) {
+            // A blank-keyword commentary card (an fthedit template line that
+            // starts with 8 blanks): written as records, 72 characters each.
+            if (!nb::isinstance<nb::str>(value)) {
+                throw std::runtime_error("a blank-keyword card holds text");
+            }
+            std::string text = d::require_fits_ascii(
+                nb::cast<std::string>(value), "blank-keyword card text");
+            size_t at = 0;
+            do {
+                std::string record = std::string(8, ' ') + text.substr(at, 72);
+                int key_status = 0;
+                fits_write_record(fptr, record.c_str(), &key_status);
+                if (key_status != 0) {
+                    status = key_status;
+                    break;
+                }
+                at += 72;
+            } while (at < text.size());
+            if (status != 0) break;
+            continue;
+        }
         key = d::sanitize_fits_key(key);
         std::string key_upper = key;
         std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
@@ -1978,12 +2000,13 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
                 std::vector<unsigned char> logical;
                 if (col.datatype == TLOGICAL && nelements > 0) {
                     logical.resize(static_cast<size_t>(nelements));
-                    // Bool and uint8 payloads alike are read as bytes (a
-                    // `bool` holding anything but 0/1 is undefined).
-                    const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
-                    for (long idx = 0; idx < nelements; ++idx) {
-                        logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
-                    }
+                    nb::dlpack::dtype dt = arr.dtype();
+                    torchfits::table_pack::logical_codes(
+                        static_cast<const uint8_t*>(data_ptr),
+                        static_cast<size_t>(nelements),
+                        dt.code == (uint8_t)nb::dlpack::dtype_code::Bool,
+                        torchfits::table_pack::LogicalTarget::kVariableLength, col.name,
+                        logical.data());
                     data_ptr = logical.data();
                 }
                 fits_write_col(fptr, col.datatype, i + 1, row + 1, 1, nelements, data_ptr, &status);
@@ -2019,22 +2042,18 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
                 nb::ndarray<> tensor_view = tensor;
                 void* packed = ensure_c_contiguous_ndarray(tensor_view, nelements, contig_buf);
                 std::vector<unsigned char> logical(static_cast<size_t>(nelements));
-                if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                    const uint8_t* src = static_cast<const uint8_t*>(packed);
-                    for (long idx = 0; idx < nelements; ++idx) {
-                        const uint8_t code = torchfits::table_pack::logical_code(src[idx]);
-                        // Bits have no undefined state: a null bit is 0.
-                        logical[static_cast<size_t>(idx)] =
-                            col.datatype == TBIT && code == torchfits::table_pack::kLogicalNull ? 0 : code;
-                    }
-                } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
-                    const uint8_t* src = static_cast<const uint8_t*>(packed);
-                    for (long idx = 0; idx < nelements; ++idx) {
-                        logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
-                    }
-                } else {
+                const bool from_bool =
+                    dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8;
+                if (!from_bool &&
+                    !(dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8)) {
                     throw std::runtime_error("Bit/logical table writes require bool or uint8 data");
                 }
+                torchfits::table_pack::logical_codes(
+                    static_cast<const uint8_t*>(packed), static_cast<size_t>(nelements),
+                    from_bool,
+                    col.datatype == TBIT ? torchfits::table_pack::LogicalTarget::kBit
+                                         : torchfits::table_pack::LogicalTarget::kNullable,
+                    col.name, logical.data());
                 if (col.datatype == TBIT) {
                     // fits_write_col(TBIT) maps a flat element run onto raw
                     // data-unit bits and ignores per-row byte padding when

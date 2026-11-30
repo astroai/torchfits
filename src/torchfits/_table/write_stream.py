@@ -114,6 +114,23 @@ def _column_kind(value: Any) -> tuple[Any, ...]:
     return ("str",) if _is_string_list(value) else ("vla",)
 
 
+def _all_null_logical(name: str, value: Any, cell: tuple[int, ...]) -> Any:
+    """*value* as logical nulls of cell shape *cell* when it is a list or
+    object array of nulls only, else unchanged."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import LOGICAL_NULL, _is_null
+
+    if isinstance(value, np.ndarray) and value.dtype != np.object_:
+        return value
+    if not isinstance(value, (list, tuple, np.ndarray)) or not len(value):
+        return value
+    if not all(_is_null(item) for item in value):
+        return value
+    shape = (len(value), *cell)
+    return np.full(shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
+
+
 def _column_len(value: Any) -> int:
     import numpy as np
 
@@ -805,6 +822,10 @@ class _StreamTableWriter(TableWriter):
 
         for name, value in cols.items():
             want = self._kinds[name]
+            if want[0] == "num" and want[1] == np.bool_:
+                # A logical column: a batch with no value but nulls is all
+                # logical nulls (Arrow batches arrive typed and encoded).
+                value = cols[name] = _all_null_logical(name, value, want[2])
             got = _column_kind(value)
             if want[0] == "num":
                 if got[0] != "num":
@@ -818,6 +839,14 @@ class _StreamTableWriter(TableWriter):
                         f"the column's {want[2]}"
                     )
                 if got[1] != want[1]:
+                    if got[1] == np.bool_ and (value.view(np.uint8) > 1).any():
+                        # Logical nulls (LOGICAL_NULL bytes) have no form in a
+                        # numeric column; a cast would make them 1.
+                        raise TypeError(
+                            f"column {name!r}: booleans with nulls cannot be "
+                            f"stored in the column's {want[1]} (laid out by "
+                            "the first batch or schema); fill the nulls"
+                        )
                     if not np.can_cast(got[1], want[1], "safe"):
                         raise TypeError(
                             f"column {name!r}: dtype {got[1]} cannot be stored "
