@@ -457,7 +457,11 @@ def _normalize_mutation_rows(
             normalized[col_name] = arr
         else:
             arr = _coerce_table_column_array(
-                col_name, value, expected_rows=expected_rows, allow_2d=True
+                col_name,
+                value,
+                expected_rows=expected_rows,
+                allow_2d=True,
+                logical=_is_logical_tform(tform_map.get(col_name, "")),
             )
             if expected_rows is None:
                 expected_rows = int(arr.shape[0])
@@ -500,6 +504,13 @@ def _normalize_mutation_rows(
         )
 
     return normalized, expected_rows
+
+
+def _is_logical_tform(tform: Any) -> bool:
+    if not tform:
+        return False
+    is_vla, code, _repeat = _parse_tform(str(tform))
+    return not is_vla and code == "L"
 
 
 class _UpdateColumnCodes(NamedTuple):
@@ -584,7 +595,11 @@ def _normalize_update_rows(
             normalized[col_name] = arr
         else:
             arr = _coerce_table_column_array(
-                col_name, value, expected_rows=expected_rows, allow_2d=True
+                col_name,
+                value,
+                expected_rows=expected_rows,
+                allow_2d=True,
+                logical=_is_logical_tform(tform_map.get(col_name, "")),
             )
             if expected_rows is None:
                 expected_rows = int(arr.shape[0])
@@ -702,7 +717,13 @@ def _coerce_table_column_array(
     *,
     expected_rows: Optional[int] = None,
     allow_2d: bool = True,
+    logical: bool = False,
 ) -> "np.ndarray":
+    """*value* as the numpy array a fixed-width column write takes.
+
+    ``logical``: the target is a logical (``L``) column, so a payload of
+    nulls only is a run of FITS logical nulls.
+    """
     import numpy as np
 
     _ensure_dtype_maps()
@@ -726,7 +747,19 @@ def _coerce_table_column_array(
             arr = arr.reshape(1)
 
     if arr.dtype == np.object_:
-        raise TypeError(f"Column '{name}' with object dtype is not supported")
+        from .._io_engine._write_helpers import (
+            LOGICAL_NULL,
+            _is_null,
+            logical_with_nulls,
+        )
+
+        # Bools with nulls: FITS logical nulls, as table.write stores them.
+        encoded = logical_with_nulls(value if isinstance(value, (list, tuple)) else arr)
+        if encoded is None and logical and all(_is_null(x) for x in arr.flat):
+            encoded = np.full(arr.shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
+        if encoded is None:
+            raise TypeError(f"Column '{name}' with object dtype is not supported")
+        arr = encoded
     if arr.dtype.kind in {"U", "S"}:
         raise TypeError(f"Column '{name}' string dtype is not supported")
     if arr.dtype.kind == "c":
@@ -1249,7 +1282,11 @@ def _normalize_column_values_for_format(
         )
     else:
         arr = _coerce_table_column_array(
-            name, values, expected_rows=expected_rows, allow_2d=True
+            name,
+            values,
+            expected_rows=expected_rows,
+            allow_2d=True,
+            logical=code == "L",
         )
 
     if repeat > 1 and arr.ndim == 1:

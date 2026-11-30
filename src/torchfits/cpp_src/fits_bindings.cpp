@@ -1967,9 +1967,12 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
                 void* packed = ensure_c_contiguous_ndarray(tensor_view, nelements, contig_buf);
                 std::vector<unsigned char> logical(static_cast<size_t>(nelements));
                 if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                    const bool* src = static_cast<const bool*>(packed);
+                    const uint8_t* src = static_cast<const uint8_t*>(packed);
                     for (long idx = 0; idx < nelements; ++idx) {
-                        logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
+                        const uint8_t code = torchfits::table_pack::logical_code(src[idx]);
+                        // Bits have no undefined state: a null bit is 0.
+                        logical[static_cast<size_t>(idx)] =
+                            col.datatype == TBIT && code == torchfits::table_pack::kLogicalNull ? 0 : code;
                     }
                 } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
                     const uint8_t* src = static_cast<const uint8_t*>(packed);
@@ -1992,7 +1995,10 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
                                        &status);
                     }
                 } else {
-                    fits_write_col(fptr, col.datatype, i + 1, 1, 1, nelements, logical.data(), &status);
+                    // Undefined logicals are stored as byte 0 (FITS null).
+                    char null_code = static_cast<char>(torchfits::table_pack::kLogicalNull);
+                    fits_write_colnull(fptr, TLOGICAL, i + 1, 1, 1, nelements, logical.data(),
+                                       &null_code, &status);
                 }
             } else {
                 nb::ndarray<> tensor = col.fixed;

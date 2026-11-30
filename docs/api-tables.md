@@ -573,6 +573,7 @@ are written as NaN and string nulls as blanks.
 |---|---|---|
 | float | NaN | every element NaN |
 | integer | `TNULLn` sentinel | every element the sentinel |
+| boolean | FITS logical null (byte `0`) | every element null |
 
 The integer sentinel is the `tnull` your `schema=` gives (a value of the
 column's dtype, as for scalar columns; one that the data also holds raises
@@ -582,9 +583,16 @@ nulls are per element, so a null cell reads back as a cell of nulls
 (`[None, None, None]`, or NaN for floats), not as a null cell; integer
 elements read back as nulls with `apply_fits_nulls=True` and as the stored
 sentinel from `read_torch`. An integer column that uses every value of its
-dtype, and a boolean column with nulls, cannot store them this way: the
-former is written as a variable-length float column, the latter raises
-`ValueError`.
+dtype cannot store them this way and is written as a variable-length float
+column.
+
+**Boolean nulls** -- in a scalar or vector logical column, from Arrow,
+pandas (`boolean` dtype) or a list holding `None` -- are written as the FITS
+logical null, the byte `0` CFITSIO's `fits_write_colnull` writes. Readers
+treat it the way astropy and fitsio do: `table.read`, `read_torch`,
+`astropy.io.fits` and `fitsio` all read it as `False` (astropy's
+`logical_as_bytes=True` shows it as `b''`), so the null is kept in the file
+without changing what any reader returns.
 
 A list of 1-D arrays (or an Arrow list column) is written as a
 variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are
@@ -665,7 +673,8 @@ with torchfits.table.writer(
   `TNULL`; pass `schema=` for it). Vector and N-D cells keep their fixed
   `TFORM` under the same rules: null elements (and every element of a null
   cell) are stored as NaN in float columns and as the column's `TNULL` in
-  integer ones. Boolean nulls raise `ValueError`.
+  integer ones, and boolean nulls (in any batch) as FITS logical nulls,
+  as `table.write()` writes them.
 - **Quantize.** `quantize=` packs float columns to `TFORM=I` with
   `TSCAL`/`TZERO` as in `table.write()`: the first batch with rows gets
   exactly the robust range `table.write(quantize=)` would give it, and that

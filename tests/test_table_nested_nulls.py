@@ -138,37 +138,68 @@ def test_streaming_writer_vector_int_nulls_need_a_tnull_after_the_first_batch(
             )
 
 
+def _data_unit(path: str, nbytes: int) -> bytes:
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    end = raw.index(b"END" + b" " * 77, 2880)
+    start = (end // 2880 + 1) * 2880
+    return raw[start : start + nbytes]
+
+
 @pytest.mark.parametrize(
-    "column",
+    ("column", "expected", "stored"),
     [
-        pa.array([True, None, False]),
-        pa.array([[True, False], None, [True, True]], type=pa.list_(pa.bool_(), 2)),
-        pa.array(
-            [[True, None], [False, True], [True, True]], type=pa.list_(pa.bool_(), 2)
+        (pa.array([True, None, False]), [True, False, False], b"T\0F"),
+        (
+            pa.array([[True, False], None, [True, True]], type=pa.list_(pa.bool_(), 2)),
+            [[True, False], [False, False], [True, True]],
+            b"TF\0\0TT",
+        ),
+        (
+            pa.array(
+                [[True, None], [False, True], [True, True]],
+                type=pa.list_(pa.bool_(), 2),
+            ),
+            [[True, False], [False, True], [True, True]],
+            b"T\0FTTT",
         ),
     ],
     ids=["scalar", "null-cell", "null-element"],
 )
-def test_boolean_nulls_are_refused_naming_the_column(tmp_path, column):
-    """FITS logical columns are written without nulls: both writers refuse
-    them with a ValueError that names the column, and write nothing."""
+def test_boolean_nulls_are_written_as_fits_logical_nulls(
+    tmp_path, column, expected, stored
+):
+    """Boolean nulls are stored as the FITS logical null (byte 0, CFITSIO's
+    fits_write_colnull) by both writers, in the fixed TFORM, and read back
+    as False -- what astropy and fitsio return for them too."""
     table = pa.table({"FLAG": column})
-    for write in (
-        lambda p: T.write(p, table),
-        lambda p: T.write(p, iter(table.to_batches(max_chunksize=1))),
+    for name, write in (
+        ("oneshot", lambda p: T.write(p, table)),
+        ("stream", lambda p: T.write(p, iter(table.to_batches(max_chunksize=1)))),
     ):
-        path = str(tmp_path / "flags.fits")
-        with pytest.raises(ValueError, match="'FLAG' has null values"):
-            write(path)
-        assert not (tmp_path / "flags.fits").exists()
+        path = str(tmp_path / f"{name}.fits")
+        write(path)
+        assert torchfits.read_header(path, 1)["TFORM1"].endswith("L")
+        assert T.read(path).column("FLAG").to_pylist() == expected
+        assert _data_unit(path, len(stored)) == stored, name
 
 
-def test_boolean_nulls_from_pandas_and_column_lists_name_the_column(tmp_path):
+def test_boolean_nulls_from_pandas_and_column_lists(tmp_path):
     pd = pytest.importorskip("pandas")
     for data in (
         pd.DataFrame({"FLAG": pd.array([True, None], dtype="boolean")}),
-        {"FLAG": [True, None, False]},
+        {"FLAG": [True, None]},
     ):
-        with pytest.raises(ValueError, match="'FLAG' has null values"):
-            T.write(str(tmp_path / "f.fits"), data)
-        assert not (tmp_path / "f.fits").exists()
+        path = str(tmp_path / "f.fits")
+        T.write(path, data, overwrite=True)
+        assert T.read(path).column("FLAG").to_pylist() == [True, False]
+        assert _data_unit(path, 2) == b"T\0"
+
+
+def test_row_mutations_write_boolean_nulls_as_logical_nulls(tmp_path):
+    path = str(tmp_path / "m.fits")
+    T.write(path, {"FLAG": np.array([True, False])})
+    T.append_rows(path, {"FLAG": [None, True]})
+    T.update_rows(path, {"FLAG": [None]}, row_slice=(1, 2))
+    assert T.read(path).column("FLAG").to_pylist() == [True, False, False, True]
+    assert _data_unit(path, 4) == b"T\0\0T"

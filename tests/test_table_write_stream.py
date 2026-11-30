@@ -244,11 +244,10 @@ def test_integer_nulls_need_tnull(tmp_path) -> None:
     assert torchfits.read_header(path, 1)["TNULL1"] == -99
     assert table.read(path)["A"].to_pylist() == [1, 2, None, 4]
 
-    with pytest.raises(ValueError, match="logical columns"):
-        table.write(
-            str(tmp_path / "b.fits"),
-            [pa.record_batch([pa.array([True, None])], names=["B"])],
-        )
+    # Boolean nulls need no sentinel: FITS has a logical null (read as False).
+    flags = str(tmp_path / "b.fits")
+    table.write(flags, [pa.record_batch([pa.array([True, None])], names=["B"])])
+    assert table.read(flags)["B"].to_pylist() == [True, False]
 
 
 def test_schema_scaling_is_applied_once(tmp_path) -> None:

@@ -542,8 +542,17 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
         while pa.types.is_fixed_size_list(inner) or pa.types.is_list(inner):
             inner = inner.value_type
         if pa.types.is_boolean(inner) and _has_nulls(pa, column):
-            # Arrow knows the type even when every value is null.
-            raise _boolean_nulls_error(field.name if field is not None else "?")
+            # Arrow knows the type even when every value is null: nulls
+            # become FITS logical nulls (see logical_with_nulls).
+            import numpy as np
+
+            values = column.to_pylist()
+            encoded = logical_with_nulls(values)
+            if encoded is None:  # every value null: no bool to find
+                size = getattr(column.type, "list_size", None)
+                shape = (len(values),) if size is None else (len(values), size)
+                encoded = np.full(shape, LOGICAL_NULL, dtype=np.uint8).view(np.bool_)
+            return encoded
         cells = arrow_cell_values(pa, column, field)
         if cells is not None:
             return cells
@@ -1154,57 +1163,77 @@ def _is_null(value: Any) -> bool:
     return value is None or type(value).__name__ == "NAType"  # pandas.NA
 
 
-def _boolean_nulls_error(name: str) -> ValueError:
-    return ValueError(
-        f"column {name!r} has null values; FITS logical columns are written "
-        "without nulls (fill them, or write the column as an integer type)"
-    )
+# A FITS logical null (undefined, stored as byte 0) travels to the native
+# writers inside a bool array as this byte value; numpy / torch booleans only
+# hold 0 or 1 (see table_pack.h kLogicalNull).
+LOGICAL_NULL = 2
 
 
-def reject_boolean_nulls(table_dict: Dict[str, Any]) -> None:
-    """Refuse a boolean column -- scalar or vector cells -- holding nulls.
+def logical_with_nulls(value: Any) -> Any:
+    """A boolean column holding nulls as a native-writer bool array, else None.
 
-    FITS logical columns are written without nulls. Every table write
-    normalizes its columns through here, whatever the input type (Arrow,
-    pandas, dict of lists), so this is the one place the rule lives. Only
-    object/list columns are looked at, and only past their first non-null
-    value when that value is a bool.
+    ``value`` is a list / object array of bools and nulls (``None``,
+    ``pandas.NA``) -- or of equal-length vector cells of them, where a null
+    cell nulls every element. The result is a ``bool`` array (``(n,)`` or
+    ``(n, k)``) whose null elements hold :data:`LOGICAL_NULL`, which the
+    native writers store as the FITS logical null (byte 0), as CFITSIO's
+    ``fits_write_colnull`` does. Readers (torchfits, astropy, fitsio) read it
+    back as ``False``. Only object/list columns are looked at, and only past
+    their first non-null value when that value is a bool.
     """
     import numpy as np
 
-    for name, value in table_dict.items():
-        if isinstance(value, np.ndarray) and value.dtype != np.object_:
-            continue
-        if not isinstance(value, (list, tuple, np.ndarray)):
-            continue
+    if isinstance(value, np.ndarray) and value.dtype != np.object_:
+        return None
+    if not isinstance(value, (list, tuple, np.ndarray)) or len(value) == 0:
+        return None
 
-        def cells() -> Any:
-            for item in value:
-                if isinstance(item, (list, tuple, np.ndarray)):
-                    yield from item
-                else:
-                    yield item
+    def cells() -> Any:
+        for item in value:
+            if isinstance(item, (list, tuple, np.ndarray)):
+                yield from item
+            else:
+                yield item
 
-        # Numeric columns stop at their first value; only a boolean one is
-        # scanned for nulls.
-        first = next((x for x in cells() if not _is_null(x)), None)
-        if isinstance(first, (bool, np.bool_)) and any(_is_null(x) for x in cells()):
-            raise _boolean_nulls_error(name)
+    first = next((x for x in cells() if not _is_null(x)), None)
+    if not isinstance(first, (bool, np.bool_)) or not any(_is_null(x) for x in cells()):
+        return None
+    vectors = [i for i in value if isinstance(i, (list, tuple, np.ndarray))]
+    lengths = {len(item) for item in vectors}
+    scalars = len(value) - len(vectors) - sum(1 for i in value if _is_null(i))
+    if len(lengths) > 1 or (vectors and scalars):
+        return None  # variable-length or mixed cells: not a fixed logical column
+    width = lengths.pop() if lengths else 0
+
+    def code(x: Any) -> int:
+        return LOGICAL_NULL if _is_null(x) else int(bool(x))
+
+    rows: list[Any]
+    if width:
+        rows = [
+            [code(x) for x in item]
+            if isinstance(item, (list, tuple, np.ndarray))
+            else [LOGICAL_NULL] * width
+            for item in value
+        ]
+    else:
+        rows = [code(x) for x in value]
+    return np.asarray(rows, dtype=np.uint8).view(np.bool_)
 
 
 def _can_use_cpp_table_writer(table_dict: Dict[str, Any]) -> bool:
     """Return True when all table columns can use the fast C++ writer.
 
-    A boolean column with nulls raises (see :func:`reject_boolean_nulls`)
-    rather than reporting a generic unsupported column.
+    A boolean column with nulls is accepted (see :func:`logical_with_nulls`).
     """
     import numpy as np
 
     if not table_dict:
         return False
-    reject_boolean_nulls(table_dict)
 
     for value in table_dict.values():
+        if logical_with_nulls(value) is not None:
+            continue
         if is_tensor(value):
             if value.dim() > 2:
                 return False
@@ -1785,10 +1814,12 @@ def _normalize_cpp_table_data(
     """
     import numpy as np
 
-    reject_boolean_nulls(table_dict)
     out: Dict[str, Any] = {}
     for name, value in table_dict.items():
-        if isinstance(value, (list, tuple)):
+        logical = logical_with_nulls(value)
+        if logical is not None:
+            out[name] = logical
+        elif isinstance(value, (list, tuple)):
             out[name] = _normalize_list_sequence(list(value))
         elif is_tensor(value):
             if value.device.type != "cpu":

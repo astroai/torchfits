@@ -529,10 +529,13 @@ class _StreamTableWriter(TableWriter):
             )
 
     def _batch_columns(self, batch: Any) -> dict[str, Any]:
-        from .._io_engine._write_helpers import reject_boolean_nulls
+        from .._io_engine._write_helpers import logical_with_nulls
 
         cols = self._raw_batch_columns(batch)
-        reject_boolean_nulls(cols)
+        for name, value in cols.items():
+            logical = logical_with_nulls(value)
+            if logical is not None:
+                cols[name] = logical
         return cols
 
     def _raw_batch_columns(self, batch: Any) -> dict[str, Any]:

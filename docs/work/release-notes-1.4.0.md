@@ -319,7 +319,9 @@ CFITSIO, astropy and fitsio.
   `TDIM` survives an Arrow round trip. Nulls inside vector and N-D Arrow
   cells no longer turn the column variable-length: `table.write` and the
   streaming `table.writer` store them as NaN (floats) or a `TNULL` sentinel
-  (integers) in the fixed `TFORM`.
+  (integers) in the fixed `TFORM`. Boolean nulls, scalar or vector, are
+  written as the FITS logical null (byte `0`, as CFITSIO writes it) instead
+  of failing; torchfits, astropy and fitsio all read it back as `False`.
 - **Random groups, `A3DTABLE`, `INHERIT`, long strings.** Random groups
   (UVFITS) read: `torchfits.read(path, hdu=0)` returns a `RandomGroups` with
   the data as a `(GCOUNT, ...)` tensor and the group parameters by name

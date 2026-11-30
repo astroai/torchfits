@@ -15,6 +15,19 @@
 namespace torchfits {
 namespace table_pack {
 
+// A FITS logical null (an undefined value, stored as byte 0; CFITSIO's
+// fits_write_colnull) travels from Python in a bool payload as this byte
+// value: numpy / torch booleans only ever hold 0 or 1, so 2 cannot come from
+// real data. Read bool payloads as bytes, never as `bool` (a `bool` holding 2
+// is undefined behaviour).
+constexpr uint8_t kLogicalNull = 2;
+
+// The logical code (0 false, 1 true, kLogicalNull undefined) of one byte of a
+// bool payload.
+inline uint8_t logical_code(uint8_t raw) {
+    return raw == 0 ? 0 : (raw == kLogicalNull ? kLogicalNull : 1);
+}
+
 // ---------------------------------------------------------------------------
 // Row-packed binary-table writes
 // ---------------------------------------------------------------------------
@@ -68,7 +81,8 @@ inline void pack_column_rows(const PackedColumn& c, uint8_t* rows, LONGLONG rowl
     const uint8_t* src = c.src + static_cast<size_t>(first_row) * row_bytes;
     if (c.logical) {
         for (LONGLONG r = 0; r < nrows; ++r, dst += rowlen, src += row_bytes) {
-            for (size_t k = 0; k < row_bytes; ++k) dst[k] = src[k] ? 'T' : 'F';
+            for (size_t k = 0; k < row_bytes; ++k)
+                dst[k] = src[k] == kLogicalNull ? '\0' : (src[k] ? 'T' : 'F');
         }
         return;
     }

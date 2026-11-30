@@ -583,9 +583,9 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
                     nb::dlpack::dtype dt = arr.dtype();
                     logical.resize(static_cast<size_t>(nelements));
                     if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                        const bool* src = static_cast<const bool*>(data_ptr);
+                        const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
                         for (long idx = 0; idx < nelements; ++idx) {
-                            logical[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
+                            logical[static_cast<size_t>(idx)] = torchfits::table_pack::logical_code(src[idx]);
                         }
                     } else {
                         const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
@@ -890,9 +890,9 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
             fits_type = TLOGICAL;
             logical_buffer.resize(static_cast<size_t>(nelements));
-            const bool* src = static_cast<const bool*>(data_ptr);
+            const uint8_t* src = static_cast<const uint8_t*>(data_ptr);
             for (long idx = 0; idx < nelements; ++idx) {
-                logical_buffer[static_cast<size_t>(idx)] = src[idx] ? 1 : 0;
+                logical_buffer[static_cast<size_t>(idx)] = torchfits::table_pack::logical_code(src[idx]);
             }
             data_ptr = logical_buffer.data();
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
@@ -1106,8 +1106,15 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
             continue;
         }
         for (const PlannedWrite& w : col.writes) {
-            fits_write_col(fptr, w.typecode, w.colnum, w.first_row, 1,
-                           w.nelements, w.data, &commit_status);
+            if (w.typecode == TLOGICAL) {
+                // Undefined logicals are stored as byte 0 (FITS null).
+                char null_code = static_cast<char>(torchfits::table_pack::kLogicalNull);
+                fits_write_colnull(fptr, TLOGICAL, w.colnum, w.first_row, 1,
+                                   w.nelements, w.data, &null_code, &commit_status);
+            } else {
+                fits_write_col(fptr, w.typecode, w.colnum, w.first_row, 1,
+                               w.nelements, w.data, &commit_status);
+            }
             if (commit_status != 0 && w.typecode == TBIT) {
                 throw std::runtime_error("Failed to " + op + " BIT column rows");
             }

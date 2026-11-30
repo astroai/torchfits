@@ -13,6 +13,7 @@
 #include <nanobind/stl/string.h>
 
 #include "table_reader.h"
+#include "table_pack.h"
 #include "fits_detail.h"
 #include "hardware.h"
 #include "table_gather.h"
@@ -621,7 +622,6 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
         nb::dlpack::dtype dt = tensor.dtype();
 
         const uint8_t* src_u8 = static_cast<const uint8_t*>(tensor.data());
-        const bool* src_bool = static_cast<const bool*>(tensor.data());
         const int16_t* src_i16 = static_cast<const int16_t*>(tensor.data());
         const int32_t* src_i32 = static_cast<const int32_t*>(tensor.data());
         const int64_t* src_i64 = static_cast<const int64_t*>(tensor.data());
@@ -667,17 +667,18 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                         break;
                     }
                     case FITSColumnType::LOGICAL: {
-                        bool val = false;
+                        uint8_t code = 0;
                         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                            val = src_bool[idx];
+                            // Read as a byte: a null travels as kLogicalNull.
+                            code = table_pack::logical_code(src_u8[idx]);
                         } else                            if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
-                            val = src_u8[idx] != 0;
+                            code = src_u8[idx] != 0 ? 1 : 0;
                         } else {
                             munmap(map_ptr, sb.st_size);
                             close(fd);
                             throw std::runtime_error("update_rows mmap dtype mismatch for " + name);
                         }
-                        *dest = val ? 'T' : 'F';
+                        *dest = code == table_pack::kLogicalNull ? '\0' : (code ? 'T' : 'F');
                         break;
                     }
                     case FITSColumnType::SHORT: {
@@ -786,7 +787,9 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                         // Extract a bool from a packed BIT column (MSB-first).
                         bool val = false;
                         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Bool && dt.bits == 8) {
-                            val = src_bool[idx];
+                            // A null bit (kLogicalNull) is 0: bits have no
+                            // undefined state.
+                            val = table_pack::logical_code(src_u8[idx]) == 1;
                         } else                            if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
                             val = src_u8[idx] != 0;
                         } else {
