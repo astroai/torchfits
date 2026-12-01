@@ -49,8 +49,7 @@ def test_torch_support_range_is_consistent() -> None:
         for r in pyproject["build-system"]["requires"]
         if _requirement_name(r) in {"torch", "numpy"}
     ]
-    # Runtime: the supported floor, deliberately uncapped, and the only torch
-    # requirement (no per-flavor extras pinning one minor).
+    # Runtime: the uncapped floor and the macOS cp315 ABI compatibility floor.
     torch_reqs = [
         r
         for group in (
@@ -60,7 +59,10 @@ def test_torch_support_range_is_consistent() -> None:
         for r in group
         if _requirement_name(r) == "torch"
     ]
-    assert torch_reqs == [f"torch>={floor}"]
+    assert torch_reqs == [
+        f"torch>={floor}",
+        "torch>=2.15; sys_platform == 'darwin' and python_version >= '3.15'",
+    ]
     assert pyproject["tool"]["scikit-build"]["wheel"]["py-api"] == "cp312"
     # Pixi: PyTorch is a run dependency only, with the same floor.
     for section in ("build-dependencies", "host-dependencies"):
