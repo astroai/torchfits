@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - image: Preserve stored pixels and scaling in lossless rewrites
 - cfitsio: Guard network resolution and quantization
 
+- table: Wait for slow readers before mutating
+- cfitsio: Terminate IRAF header cards before parsing
+- cli: Avoid loading HTTP modules for local writes
 ### Docs
 - changelog: Curate the 1.4 release highlights
 
