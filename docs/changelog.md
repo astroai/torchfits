@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - transforms: Compute the mesh median without sorting on MPS
 - cache: Preserve quoted decoded FITS extension names
 - image: Preserve stored pixels and scaling in lossless rewrites
+- cfitsio: Guard network resolution and quantization
+
+### Docs
+- changelog: Curate the 1.4 release highlights
 
 ## [1.4.0rc2] — 2026-11-30
 
