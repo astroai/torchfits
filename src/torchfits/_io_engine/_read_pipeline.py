@@ -203,7 +203,6 @@ def _read_unified(
     resolve_image_mmap: Callable[[str, int, bool | str, int], bool],
     read_check_cache: Callable[..., tuple[bool, Any, Any]],
     read_header: Callable[[Any, int, bool], Any],
-    debug_scale: bool,
     read_exc_types: tuple[type[BaseException], ...],
     logger: Any,
     plan_sink: dict[str, Any] | None = None,
@@ -266,7 +265,6 @@ def _read_unified(
             resolve_image_mmap=resolve_image_mmap,
             read_check_cache=read_check_cache,
             read_header=read_header,
-            debug_scale=debug_scale,
             read_exc_types=read_exc_types,
             logger=logger,
         )
@@ -357,7 +355,6 @@ def _read_unified(
             resolve_image_mmap=resolve_image_mmap,
             read_check_cache=read_check_cache,
             read_header=read_header,
-            debug_scale=debug_scale,
             read_exc_types=read_exc_types,
             logger=logger,
             plan_sink=plan_sink,
@@ -405,7 +402,6 @@ def _read_unified(
             resolve_image_mmap=resolve_image_mmap,
             cache_stats=cache_stats,
             read_exc_types=read_exc_types,
-            debug_scale=debug_scale,
             logger=logger,
             plan_sink=plan_sink,
         )
@@ -434,7 +430,6 @@ def _read_unified(
             raw_scale=raw_scale,
             scale_on_device=scale_on_device,
             force_image=force_image,
-            debug_scale=debug_scale,
             resolve_image_mmap=resolve_image_mmap,
             read_exc_types=read_exc_types,
             logger=logger,
@@ -488,7 +483,6 @@ def _read_batch_paths(
     resolve_image_mmap: Callable[[str, int, bool | str, int], bool],
     read_check_cache: Callable[..., tuple[bool, Any, Any]],
     read_header: Callable[[Any, int, bool], Any],
-    debug_scale: bool,
     read_exc_types: tuple[type[BaseException], ...],
     logger: Any,
 ) -> list[Any]:
@@ -588,7 +582,6 @@ def _read_batch_paths(
                 resolve_image_mmap=resolve_image_mmap,
                 read_check_cache=read_check_cache,
                 read_header=read_header,
-                debug_scale=debug_scale,
                 read_exc_types=read_exc_types,
                 logger=logger,
             )
@@ -619,7 +612,6 @@ def _read_batch_hdus(
     resolve_image_mmap: Callable[[str, int, bool | str, int], bool],
     read_check_cache: Callable[..., tuple[bool, Any, Any]],
     read_header: Callable[[Any, int, bool], Any],
-    debug_scale: bool,
     read_exc_types: tuple[type[BaseException], ...],
     logger: Any,
     plan_sink: dict[str, Any] | None = None,
@@ -688,7 +680,6 @@ def _read_batch_hdus(
             resolve_image_mmap=resolve_image_mmap,
             read_check_cache=read_check_cache,
             read_header=read_header,
-            debug_scale=debug_scale,
             read_exc_types=read_exc_types,
             logger=logger,
         )
@@ -714,7 +705,6 @@ def _read_cpu_fast_path(
     resolve_image_mmap: Callable[[str, int, bool | str, int], bool],
     cache_stats: dict[str, int],
     read_exc_types: tuple[type[BaseException], ...],
-    debug_scale: bool,
     logger: Any,
     plan_sink: dict[str, Any] | None = None,
 ) -> tuple[Tensor | None, bool]:
@@ -744,7 +734,7 @@ def _read_cpu_fast_path(
             pass
         return data, False
     except read_exc_types as exc:
-        if debug_scale or logger.isEnabledFor(10):
+        if logger.isEnabledFor(10):
             logger.debug(
                 "read: CPU image fast-path fallback for %r hdu=%s: %s",
                 path,
@@ -770,7 +760,6 @@ def _read_generic_fast_path(
     raw_scale: bool,
     scale_on_device: bool,
     force_image: bool,
-    debug_scale: bool,
     resolve_image_mmap: Callable[[str, int, bool | str, int], bool],
     read_exc_types: tuple[type[BaseException], ...],
     logger: Any,
@@ -782,29 +771,29 @@ def _read_generic_fast_path(
         if scale_on_device and not raw_scale:
             # Thin device path: logical host tensor → one H2D. No size heuristics.
             if device != "cpu":
-                if debug_scale:
-                    logger.debug("TORCHFITS_DEBUG_SCALE: thin_device_logical")
+                if logger.isEnabledFor(10):
+                    logger.debug("read: thin_device_logical")
                 data = cpp_module.read_full(path, hdu, effective_mmap)
                 data = to_device(data, device)
             else:
                 # CPU logical scale is applied inside read_full; do not detour
                 # through read_full_raw_with_scale (extra host ops vs fitsio).
-                if debug_scale:
-                    logger.debug("TORCHFITS_DEBUG_SCALE: thin_cpu_logical")
+                if logger.isEnabledFor(10):
+                    logger.debug("read: thin_cpu_logical")
                 if cache_capacity <= 0:
                     data = cpp_module.read_full_nocache(path, hdu, effective_mmap)
                 else:
                     data = cpp_module.read_full(path, hdu, effective_mmap)
         elif raw_scale:
-            if debug_scale:
-                logger.debug("TORCHFITS_DEBUG_SCALE: raw_scale")
+            if logger.isEnabledFor(10):
+                logger.debug("read: raw_scale")
             if not effective_mmap:
                 data = cpp_module.read_full_unmapped_raw(path, hdu)
             else:
                 data = cpp_module.read_full_raw(path, hdu, effective_mmap)
         else:
-            if debug_scale:
-                logger.debug("TORCHFITS_DEBUG_SCALE: unscaled")
+            if logger.isEnabledFor(10):
+                logger.debug("read: unscaled")
             if cache_capacity <= 0:
                 data = cpp_module.read_full_nocache(path, hdu, effective_mmap)
             else:

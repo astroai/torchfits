@@ -639,7 +639,7 @@ def test_thread_pool_is_bounded_and_pinned(sample) -> None:
 def test_parallel_signbit_xor_matches_a_single_threaded_read(tmp_path) -> None:
     """The core's own pool must chunk the sign-bit XOR exactly like a serial run.
 
-    The parallel branch is taken above ``TORCHFITS_XOR_PARALLEL_MIN_BYTES`` with
+    The parallel branch is taken above 256 KiB with
     a 1 MiB grain, so the column has to exceed 2 MiB for more than one chunk to
     exist (below that ``parallel_for`` runs inline by design). A chunked XOR
     that dropped or double-applied a byte would silently corrupt every
@@ -655,14 +655,14 @@ def test_parallel_signbit_xor_matches_a_single_threaded_read(tmp_path) -> None:
     ]
     torchfits.table.write(str(path), {"B": data}, overwrite=True)
 
-    def read(min_bytes: str) -> list[int]:
+    def read(threads: str) -> list[int]:
         script = (
             "import json\n"
             "import torchfits.table\n"
             f"out = torchfits.table.read_torch({str(path)!r}, 1)\n"
             "print(json.dumps(out['B'].tolist()))\n"
         )
-        env = dict(os.environ, TORCHFITS_XOR_PARALLEL_MIN_BYTES=min_bytes)
+        env = dict(os.environ, TORCHFITS_NUM_THREADS=threads)
         proc = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,
@@ -672,13 +672,13 @@ def test_parallel_signbit_xor_matches_a_single_threaded_read(tmp_path) -> None:
         )
         assert proc.returncode == 0, (
             f"child failed (rc={proc.returncode}, "
-            f"TORCHFITS_XOR_PARALLEL_MIN_BYTES={min_bytes})\n{proc.stderr}"
+            f"TORCHFITS_NUM_THREADS={threads})\n{proc.stderr}"
         )
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
     assert data.size > 2 << 20, "the fixture must span more than two 1 MiB chunks"
-    parallel = read("1")
-    assert parallel == read(str(1 << 30)), "chunked sign-bit XOR changed the values"
+    parallel = read("4")
+    assert parallel == read("1"), "chunked sign-bit XOR changed the values"
     assert len(parallel) == data.size
 
 

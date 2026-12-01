@@ -61,8 +61,6 @@ from ._io_engine.image_meta import (
 )
 
 _log = _stdlib_logging.getLogger(__name__)
-_DEBUG_SCALE = os.environ.get("TORCHFITS_DEBUG_SCALE") == "1"
-_COLD_NOMMAP = os.environ.get("TORCHFITS_COLD_NOMMAP") == "1"
 _READ_EXC_TYPES = (
     RuntimeError,
     OSError,
@@ -137,7 +135,6 @@ def _should_use_cold_nommap(
         hdu,
         cache_capacity,
         mmap,
-        force_cold_nommap=_COLD_NOMMAP,
         get_image_meta_func=_get_image_meta,
     )
 
@@ -326,7 +323,6 @@ def read(
         resolve_image_mmap=_resolve_image_mmap,
         read_check_cache=_read_check_cache,
         read_header=_read_header_fast_impl,
-        debug_scale=_DEBUG_SCALE,
         read_exc_types=_READ_EXC_TYPES,
         logger=_log,
         plan_sink=plan_sink,

@@ -186,15 +186,12 @@ def should_use_cold_nommap(
     cache_capacity: int,
     mmap: bool,
     *,
-    force_cold_nommap: bool = False,
     get_image_meta_func: Callable[[str, int], ImageMeta | None] = get_image_meta,
 ) -> bool:
     """Return whether auto mmap should prefer direct reads for this image."""
     _ = cache_capacity
     if not mmap:
         return False
-    if force_cold_nommap:
-        return True
 
     cached = _sig_get(cold_nommap_cache, (path, hdu))
     if cached is not None:

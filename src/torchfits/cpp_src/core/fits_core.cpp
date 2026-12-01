@@ -123,14 +123,7 @@ void read_image_params_9d(
 // ---------------------------------------------------------------------------
 void xor_sign_bit_u8(uint8_t* p, size_t nbytes) {
     if (!p || nbytes == 0) return;
-    static const size_t kParallelMinBytes = []() -> size_t {
-        constexpr int64_t kDefault = 1 << 18;
-        int64_t parsed = kDefault;
-        if (const char* v = std::getenv("TORCHFITS_XOR_PARALLEL_MIN_BYTES")) {
-            try { parsed = std::stoll(std::string(v)); } catch (...) { parsed = kDefault; }
-        }
-        return parsed <= 0 ? 1 : static_cast<size_t>(parsed);
-    }();
+    constexpr size_t kParallelMinBytes = 1 << 18;
 
     auto xor_block = [](uint8_t* ptr, size_t len) {
         if (!ptr || len == 0) return;
@@ -290,10 +283,6 @@ std::string resolve_local_path(const std::string& path) {
 }
 
 }  // namespace
-
-const bool kValidateSharedMeta = []() {
-    return torchfits::internal::env_flag_default_true("TORCHFITS_SHARED_META_VALIDATE");
-}();
 
 const int64_t kSharedMetaValidateIntervalNs = []() {
     constexpr int64_t kDefaultMs = 1000;
@@ -470,7 +459,6 @@ std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& file
             order.splice(order.end(), order, meta->lru_pos);
         }
     }
-    if (!kValidateSharedMeta) return meta;
     std::unique_lock<std::shared_mutex> meta_lock(meta->mutex);
     if (kSharedMetaValidateIntervalNs > 0 && meta->last_stat_check_ns != 0 &&
         (now_ns - meta->last_stat_check_ns) < kSharedMetaValidateIntervalNs) {
@@ -586,8 +574,7 @@ namespace {
 
 // How old a file version must be before its offsets are recorded: above the 2 s mtime granularity of FAT, the coarsest filesystem
 // in common use, plus a clock tick.
-const int64_t kHduOffsetMinAgeNs = torchfits::internal::env_nonnegative_int(
-    "TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS", 3000) * 1000000LL;
+constexpr int64_t kHduOffsetMinAgeNs = 3000 * 1000000LL;
 
 // Process-wide budget for published offset tables (8 bytes per HDU). Up to
 // kMaxSharedMetaEntries paths can each hold one; without a cap a scan over

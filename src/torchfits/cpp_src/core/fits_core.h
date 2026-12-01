@@ -163,7 +163,6 @@ extern TORCHFITS_CORE_API std::mutex g_shared_meta_mutex;
 extern TORCHFITS_CORE_API std::unordered_map<std::string, std::shared_ptr<SharedReadMeta>> g_shared_meta;
 extern TORCHFITS_CORE_API std::atomic<uint64_t> g_shared_meta_uid;
 
-extern TORCHFITS_CORE_API const bool kValidateSharedMeta;
 extern TORCHFITS_CORE_API const int64_t kSharedMetaValidateIntervalNs;
 
 TORCHFITS_CORE_API std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& filename);

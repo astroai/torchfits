@@ -90,9 +90,9 @@ def _bytes_read(fn) -> int:
 N_EXT = 400
 
 # Learned offsets are only recorded for a file version older than
-# TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS (default 3 s): a younger one could still
+# The fixed 3 s minimum age: a younger one could still
 # be rewritten within its filesystem's timestamp granularity.
-MIN_AGE_S = int(os.environ.get("TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS", "3000")) / 1000
+MIN_AGE_S = 3.0
 
 
 @pytest.fixture(scope="module")

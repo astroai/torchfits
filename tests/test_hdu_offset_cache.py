@@ -30,9 +30,9 @@ import pytest
 import torchfits
 
 BLOCK = 2880
-# TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS default: a file version younger than
+# The fixed 3 s minimum age: a file version younger than
 # this is never recorded.
-MIN_AGE_S = int(os.environ.get("TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS", "3000")) / 1000
+MIN_AGE_S = 3.0
 
 A = [0, 0, 2]  # extension sizes 2, 2, 4 blocks: E3 starts at block 5
 B = [2, 0, 0]  # extension sizes 4, 2, 2 blocks: E2 starts at block 5
@@ -380,13 +380,12 @@ def test_backwards_wall_clock_step_turns_the_offset_cache_off(tmp_path):
         pytest.skip(f"cannot build the clock shim: {built.stderr[-300:]}")
     path = str(tmp_path / "mef.fits")
     _write_mef(path, 200)
-    time.sleep(3.0)
+    time.sleep(MIN_AGE_S + 0.5)
     marker = str(tmp_path / "stepped")
     env = dict(
         os.environ,
         LD_PRELOAD=str(shim),
         TF_TEST_CLOCK_STEP_MARKER=marker,
-        TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS="500",
         KMP_DUPLICATE_LIB_OK="TRUE",
     )
     proc = subprocess.run(

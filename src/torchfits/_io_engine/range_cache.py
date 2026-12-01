@@ -192,7 +192,7 @@ def _offline() -> bool:
 
 
 def _fsync_enabled() -> bool:
-    return os.environ.get("TORCHFITS_FSYNC", "").strip() == "1"
+    return _base.durable()
 
 
 # ---------------------------------------------------------------------------

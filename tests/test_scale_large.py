@@ -364,7 +364,7 @@ def test_ten_thousand_hdu_file(tmp_path, capsys):
     p = str(path)
     torchfits.clear_all_caches()
     # Learned HDU offsets are only recorded for a file version older than
-    # TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS (3 s by default).
+    # the fixed minimum age (3 s).
     time.sleep(3.5)
 
     before = _rchar()

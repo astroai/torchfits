@@ -336,7 +336,7 @@ in-process writer invalidated the path meanwhile. (With the descriptor
 accessor the version is read once, at close, and must have been settled at the
 moment of the open; a handle that never reaches a third HDU pays no extra
 syscall.) A version is recorded only
-once it is `TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS` old, so a rewrite within the
+once its file version is at least three seconds old, so a rewrite within the
 filesystem's timestamp granularity cannot keep its ctime; a file younger than
 that is read with the plain header walk. Files on FUSE mounts (sshfs and
 others report ctime = mtime, so `rsync --inplace -t` can restore a version)
@@ -355,11 +355,9 @@ repeated header probing for hot files without sharing CFITSIO CHDU state.
 
 | Env var | Default | Description |
 |---|---|---|
-| `TORCHFITS_SHARED_META_VALIDATE` | `1` | Enable validation |
 | `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | Validation interval |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` | Raw descriptors kept open across reads (LRU); `0` keeps one per path, which is unbounded |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` | Process-wide budget for learned HDU offsets (8 bytes per HDU); `0` disables the offset cache |
-| `TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS` | `3000` | Minimum age of a file version before its HDU offsets are recorded |
 
 ### L2 — Thread-local metadata
 
@@ -480,8 +478,7 @@ the workers (so a nested `parallel_for` on the calling thread cannot deadlock
 on workers the outer call owns, and a slow or late worker just takes fewer
 chunks), and idle workers poll for about 100 µs before sleeping, so the
 one-call-per-column pattern of a table decode does not pay a thread wake-up per
-column. Threshold for taking the XOR parallel branch at all: 256 KB
-(`TORCHFITS_XOR_PARALLEL_MIN_BYTES`); its grain is 1 MiB.
+column. The XOR parallel branch starts at 256 KiB and uses 1 MiB chunks.
 `TORCHFITS_NUM_THREADS` sizes the core pool; `torch.set_num_threads` does not
 affect it. `torchfits._core.set_thread_limit(n)` caps how many of its threads one
 call may use at run time (the CLI's `-j` sets it; `0` removes the cap).
@@ -761,7 +758,10 @@ enforces that every `TORCHFITS_*` variable actually read by `src/torchfits`
 
 ### User-facing
 
-Variables a typical caller sets to point caching at a different disk location.
+All settings are optional. Start with `TORCHFITS_CACHE_DIR` to select a disk,
+`TORCHFITS_CACHE_MAX_BYTES` to cap its use, and `TORCHFITS_NUM_THREADS` to
+share CPU cores with other work. The settings below cover deployment needs.
+Set them before starting workers, so every process inherits the same policy.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -784,22 +784,23 @@ Variables a typical caller sets to point caching at a different disk location.
 | `TORCHFITS_CACHE_KEY_IGNORE_PARAMS` | unset | Comma-separated query parameters left out of remote cache keys besides the URL-signing ones (AWS, GCS, Azure SAS), which are always dropped so a re-signed URL hits. Any other parameter (`token=`, `id=`) may select the object and stays in the key unless named here |
 | `TORCHFITS_LOCK_TIMEOUT` | `3600` | Seconds a process waits for a cache lock another process holds (a remote-cache entry being fetched, a range-cache index) before raising `TimeoutError` naming the lock file; `0` waits forever |
 | `TORCHFITS_FETCH_RETRIES` | `3` | Retries after a transient fetch failure (dropped connection, timeout, 429, 5xx), with exponential backoff and jitter; a server `Retry-After` is honoured |
-| `TORCHFITS_FSYNC` | unset | `1` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)); remote-cache and staged files are `fsync`ed before promotion too |
+| `TORCHFITS_FSYNC` | unset | `1`, `true`, `yes`, or `on` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)); remote-cache and staged files are `fsync`ed before promotion too |
 
 ### Expert
 
-Performance-tuning knobs. Safe to leave at defaults; documented for people
-profiling or working around a specific bottleneck.
+Controls for profiling, resource limits, and filesystems. Cache validation
+always runs. The shared-metadata interval can be set to `0` to revalidate
+on every lookup. HDU offsets use a fixed three-second minimum file age to
+protect readers on filesystems with coarse timestamps. Byte-swap thresholds
+are internal constants. Use `mmap=` on reads to select an I/O path and Python
+logging to diagnose scaling.
 
 | Variable | Default | Description |
 |---|---|---|
 | `TORCHFITS_TABLE_BUFFERED` | `1` | Enable buffered row reads for fixed-width table columns |
-| `TORCHFITS_SHARED_META_VALIDATE` | `1` | Enable SharedReadMeta validation |
 | `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | SharedReadMeta validation interval |
-| `TORCHFITS_XOR_PARALLEL_MIN_BYTES` | `262144` | Threshold for parallel sign-bit XOR |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` | Raw descriptors SharedReadMeta keeps open across reads, LRU-evicted. The table is per-process, so an unbounded cache starves every other library in it (measured: 90 reads at `RLIMIT_NOFILE=64` left 64/64 descriptors held and 199/200 further opens failing with EMFILE). `0` restores unbounded retention |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` (64 MiB) | Process-wide budget for the HDU header offsets read-only handles learn (8 bytes per HDU, one table per path); a table that does not fit is not recorded. `0` disables the cache, so reaching HDU *n* always walks the *n*-1 headers before it |
-| `TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS` | `3000` | A file version's HDU offsets are recorded only once its ctime and mtime are this old, so a later same-size rewrite always changes its ctime even on filesystems with coarse timestamps (FAT: 2 s). Lowering it is only safe on filesystems with fine-grained timestamps |
 | `TORCHFITS_NUM_THREADS` | hardware concurrency (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
 
 ### Debug / bench-only
@@ -809,8 +810,6 @@ during benchmarking.
 
 | Variable | Default | Description |
 |---|---|---|
-| `TORCHFITS_DEBUG_SCALE` | `0` | Log which BSCALE/BZERO branch an image read took, at `DEBUG` level on the `torchfits.io` logger |
-| `TORCHFITS_COLD_NOMMAP` | `0` | Force non-mmap image reads |
 | `TORCHFITS_TEST_VLA_WIDEN_AT` | unset (2^31 - 1) | Test hook: a heap size in bytes below the `P` descriptor limit at which the row writers already widen `P` columns to `Q`, so small tables exercise the widening path |
 | `TORCHFITS_EXAMPLE_FAST` | unset | `examples/` runner + sample-data helper: skip network downloads and fail fast, and bound the `example_megacam_cr_denoise.py` training run. `examples/test_examples.py` sets it for every example under CI and unconditionally for the denoise example; that runner also refuses to start under `PYTHONOPTIMIZE` |
 

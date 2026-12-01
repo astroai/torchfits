@@ -133,14 +133,12 @@ def _require_regular_target(mode: int, path: str) -> None:
     )
 
 
-_FSYNC_ENV = "TORCHFITS_FSYNC"
-
-
 def _fsync_requested() -> bool:
     """Whether ``TORCHFITS_FSYNC`` asks for durable publishes (read per write,
     so setting ``os.environ`` at run time takes effect)."""
-    value = os.environ.get(_FSYNC_ENV, "").strip().lower()
-    return value not in ("", "0", "false", "no", "off")
+    from .._sources.base import durable
+
+    return durable()
 
 
 def _sync_before_publish(publish: str) -> bool:

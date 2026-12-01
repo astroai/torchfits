@@ -310,7 +310,6 @@ def test_nondefault_option_uses_equivalent_per_path_dispatch(name, value):
             resolve_image_mmap=lambda *args: True,
             read_check_cache=lambda *args: (False, None, None),
             read_header=lambda *args: {},
-            debug_scale=False,
             read_exc_types=(RuntimeError, OSError, ValueError),
             logger=mock.Mock(),
         )
@@ -350,7 +349,6 @@ def test_batch_recursion_carries_the_complete_options_object():
             resolve_image_mmap=lambda *args: False,
             read_check_cache=lambda *args: (False, None, None),
             read_header=lambda *args: {},
-            debug_scale=False,
             read_exc_types=(RuntimeError, OSError, ValueError),
             logger=mock.Mock(),
         )

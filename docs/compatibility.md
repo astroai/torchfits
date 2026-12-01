@@ -389,7 +389,7 @@ variables are listed with their effect under
 
 | Setting | Default | Why |
 |---|---|---|
-| `mmap=` on image reads | `"auto"` | Memory-maps small files (under 1 MiB), tile-compressed images and `BITPIX` 8 / 64 / -64 images; reads larger `BITPIX` 16 / 32 / -32 images with a direct `pread` into the output tensor. Those need a byte swap anyway, and copying them once into fresh memory avoids faulting in a mapping that the swap would touch a second time. `True` / `False` force one path; `TORCHFITS_COLD_NOMMAP=1` forces the direct read. |
+| `mmap=` on image reads | `"auto"` | Memory-maps small files (under 1 MiB), tile-compressed images and `BITPIX` 8 / 64 / -64 images; reads larger `BITPIX` 16 / 32 / -32 images with a direct `pread` into the output tensor. Those need a byte swap anyway, and copying them once into fresh memory avoids faulting in a mapping that the swap would touch a second time. `True` / `False` force one path. |
 | `mmap=` on table reads | `"auto"` (on) / `True` | Tables are read by column runs over the mapped file with a parallel byte swap; `mmap=False` reads the projection in parallel tiles instead (for filesystems where mapping is slow). |
 | `decode_errors=` | `"strict"` | A byte the encoding cannot decode raises `UnicodeDecodeError` naming the column. 1.3 dropped such bytes silently, which changes string values without telling anyone; `"replace"` / `"ignore"` opt into a lossy decode. |
 | `shape_cells=` | `False` | A `TDIMn` column reads as `(N, prod(cell))`, as in 1.3. **Decision: stays `False` through 1.x**; flipping it would change the shape of every N-D column existing code reads. Revisit for 2.0. |

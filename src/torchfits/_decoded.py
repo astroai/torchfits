@@ -78,6 +78,7 @@ from torchfits._sources.base import (
     CacheFullError,
     IntegrityError,
     SourceVersion,
+    durable,
     is_disk_full,
     redact_uri,
 )
@@ -555,10 +556,7 @@ def write_fits_layout(src: Path, dest: Path) -> None:
 
 
 def _maybe_fsync(handle: Any) -> None:
-    if os.environ.get("TORCHFITS_FSYNC", "").strip().lower() not in (
-        "",
-        *store._OFF,
-    ):
+    if durable():
         handle.flush()
         os.fsync(handle.fileno())
 
