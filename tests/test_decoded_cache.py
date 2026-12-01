@@ -166,6 +166,16 @@ def test_fits_layout_is_standard_uncompressed_fits(shared, tmp_path):
     assert raw[start : start + stored.nbytes] == stored.astype(">i2").tobytes()
 
 
+@pytest.mark.parametrize("name", ["COMPRESSED_IMAGE/SCI", "COMPRESSED_IMAGE'"])
+def test_decoded_fits_preserves_a_real_extension_name(shared, tmp_path, name):
+    src = tmp_path / "named.fits"
+    pixels = torch.arange(256, dtype=torch.int16).reshape(16, 16)
+    torchfits.write(src, pixels, header={"EXTNAME": name}, compress="RICE_1")
+    entry = _derive(src, "fits")
+    assert torchfits.read_header(entry, 1)["EXTNAME"] == name
+    assert torch.equal(torchfits.read(entry, hdu=name), pixels)
+
+
 def test_table_hdus_are_copied_or_skipped_and_gzip_bodies_unwrapped(shared, tmp_path):
     import gzip
 

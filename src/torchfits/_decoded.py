@@ -451,6 +451,7 @@ def _datasum(data: bytes) -> int:
 
 def _image_header(cards: list[str], datasum: int) -> bytes:
     from torchfits._io_engine._hdu_splice import _fixed_card, _pad_header
+    from torchfits.header_parser import FastHeaderParser
 
     zbitpix = int(_card_value(cards, "ZBITPIX") or "0")
     znaxis = int(_card_value(cards, "ZNAXIS") or "0")
@@ -471,8 +472,7 @@ def _image_header(cards: list[str], datasum: int) -> bytes:
             continue
         if (
             key == "EXTNAME"
-            and (_card_value([card], "EXTNAME") or "").strip("'").strip()
-            == "COMPRESSED_IMAGE"
+            and FastHeaderParser._parse_card(card)[1] == "COMPRESSED_IMAGE"
         ):
             continue
         out.append(card)
