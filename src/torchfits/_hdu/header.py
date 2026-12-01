@@ -5,12 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._repr import render_html_table
-from .card import Card
-
-# HISTORY / COMMENT carry no value: they legitimately repeat, and the mapping
-# view tracks the most recent line (see .cards / get_comment / get_history for
-# the lossless list).
-_COMMENTARY_KEYS = frozenset({"HISTORY", "COMMENT"})
+from .card import Card, _COMMENTARY_KEYS
 
 
 def _normalize_header_value(value: Any) -> Any:

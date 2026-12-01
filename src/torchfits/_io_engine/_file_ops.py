@@ -25,10 +25,7 @@ def _invalidate_path_caches(path: str) -> None:
     _invalidate_io_path_caches(path)
     import torchfits._C as cpp
 
-    # The native side used to expose a per-path invalidate_file_cache as well;
-    # it was a no-op with a misleading name (shared handles were removed), so
-    # the live native state is cleared globally here.
-    cpp.clear_shared_read_meta_cache()
+    cpp.invalidate_path_caches(path)
 
 
 @contextlib.contextmanager

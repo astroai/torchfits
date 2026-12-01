@@ -48,7 +48,11 @@ _FD_PROBE = textwrap.dedent(
     before = open_fds()
     for p in paths:
         torchfits.read_subset(p, 0, 0, 0, 4, 4)
-    print(open_fds() - before)
+    retained = open_fds() - before
+    # Saving a different FITS file should preserve the warm read descriptors.
+    torchfits.write(paths[0] + ".output.fits", torch.ones((4, 4)), overwrite=True)
+    assert open_fds() - before == retained, "write flushed unrelated raw descriptors"
+    print(retained)
     """
 )
 

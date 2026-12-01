@@ -971,7 +971,7 @@ void write_image_header_mapping(fitsfile* fptr, nb::handle header_obj) {
         if (key_upper == "END" || key_upper == "SIMPLE" || key_upper == "XTENSION" ||
             key_upper == "BITPIX" || key_upper == "NAXIS" || key_upper == "EXTEND" ||
             key_upper == "PCOUNT" || key_upper == "GCOUNT" || key_upper == "TFIELDS" ||
-            key_upper == "THEAP" || key_upper.rfind("NAXIS", 0) == 0) continue;
+            key_upper == "THEAP" || detail::is_indexed_header_key(key_upper, "NAXIS")) continue;
         int key_status = 0;
         update_header_value(fptr, key, item.second, nullptr, &key_status);
         if (key_status != 0) {
@@ -1077,10 +1077,12 @@ bool skip_compressed_header_key(const std::string& key_upper) {
         key_upper == "ZIMAGE" || key_upper == "ZCMPTYPE" || key_upper == "ZBITPIX" ||
         key_upper == "ZNAXIS" || key_upper == "ZPCOUNT" || key_upper == "ZGCOUNT" ||
         key_upper == "ZHECKSUM" || key_upper == "ZDATASUM" ||
-        key_upper.rfind("NAXIS", 0) == 0)
+        detail::is_indexed_header_key(key_upper, "NAXIS"))
         return true;
-    return key_upper.rfind("ZNAXIS", 0) == 0 || key_upper.rfind("ZTILE", 0) == 0 ||
-           key_upper.rfind("ZNAME", 0) == 0 || key_upper.rfind("ZVAL", 0) == 0;
+    return detail::is_indexed_header_key(key_upper, "ZNAXIS") ||
+           detail::is_indexed_header_key(key_upper, "ZTILE") ||
+           detail::is_indexed_header_key(key_upper, "ZNAME") ||
+           detail::is_indexed_header_key(key_upper, "ZVAL");
 }
 
 // Write a compressed image HDU's header mapping (needs the GIL).

@@ -303,6 +303,8 @@ class FastHeaderParser:
         # Skip empty cards
         if card.isspace() or not card:
             return None, None, None
+        if card.startswith(" " * 8):
+            return "", card[8:].rstrip(), None
 
         # Handle comment-only cards (COMMENT, HISTORY, etc.)
         if card.startswith(("COMMENT ", "HISTORY ", "CONTINUE")):
@@ -594,7 +596,7 @@ def fast_parse_header_cards(
         # Value cards only (``KEY = ...`` or ``HIERARCH ... = ...``): COMMENT,
         # HISTORY and other text cards are never continued.
         value_field = _value_field(card)
-        if isinstance(val, str) and value_field is not None:
+        if kw and isinstance(val, str) and value_field is not None:
             last_value_index = len(cards) - 1
             # LONGSTRN marker detection on the VALUE field only: a comment
             # after the closing quote must not hide the ``&'`` marker.

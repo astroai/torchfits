@@ -106,6 +106,15 @@ def test_template_lines_apply_in_file_order(tmp_path, image):
     ]
     assert header["OBJECT"] == "M31"  # a blank-keyword card, not OBJECT='NGC1'
 
+    out = tmp_path / "rewritten.fits"
+    with torchfits.open(str(image)) as hdul:
+        assert any(
+            c.key == "" and c.value == "OBJECT NGC1" for c in hdul[0].header.cards
+        )
+        hdul.write(str(out))
+    assert b"        OBJECT NGC1" in out.read_bytes()
+    assert torchfits.read_header(str(out))[""] == "OBJECT NGC1"
+
 
 def test_template_errors_name_the_file_and_line(tmp_path, image, capsys):
     template = tmp_path / "bad.txt"

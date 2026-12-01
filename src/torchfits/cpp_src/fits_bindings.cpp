@@ -919,7 +919,7 @@ bool is_structural_header_key(const std::string& key_upper) {
            key_upper == "THEAP" ||
            key_upper == "DATASUM" ||
            key_upper == "CHECKSUM" ||
-           key_upper.rfind("NAXIS", 0) == 0;
+           d::is_indexed_header_key(key_upper, "NAXIS");
 }
 
 // 1-based column index of an indexed table keyword such as TFORM12, or 0.
@@ -2602,11 +2602,7 @@ void bind_fits(nb::module_& m) {
         std::string key_upper = sanitized;
         std::transform(key_upper.begin(), key_upper.end(), key_upper.begin(),
                        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        if (key_upper == "END" || key_upper == "SIMPLE" || key_upper == "XTENSION" ||
-            key_upper == "BITPIX" || key_upper == "NAXIS" || key_upper == "EXTEND" ||
-            key_upper == "PCOUNT" || key_upper == "GCOUNT" || key_upper == "TFIELDS" ||
-            key_upper == "THEAP" || key_upper == "DATASUM" || key_upper == "CHECKSUM" ||
-            key_upper.rfind("NAXIS", 0) == 0) {
+        if (is_structural_header_key(key_upper)) {
             throw std::runtime_error("Refusing to delete structural FITS keyword: " + sanitized);
         }
         fits_delete_key(fptr, sanitized.c_str(), &status);
@@ -2832,6 +2828,10 @@ void bind_fits(nb::module_& m) {
         nb::arg("hdu_num"));
 
     m.def("clear_shared_read_meta_cache", &clear_shared_read_meta_cache);
+    m.def("invalidate_path_caches", [](const std::string& path) {
+        invalidate_shared_meta(path);
+        evict_cached_reader(path);
+    }, nb::arg("path"));
 
     // The generation the last path-level image read on this thread
     // (read_full, read_full_nocache, read_full_cached, read_hdus_batch) can

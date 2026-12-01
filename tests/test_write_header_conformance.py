@@ -39,6 +39,16 @@ def _writers(path, data, header):
 
 
 @pytest.mark.parametrize("writer", ["write", "rice", "dict", "hdulist", "write_tensor"])
+def test_keyword_prefixes_only_reserve_indexed_names(tmp_path, writer):
+    path = str(tmp_path / "metadata.fits")
+    data = torch.zeros((4, 4), dtype=torch.int16)
+    header = {"NAXISERR": 42, "TFORMAT": "OBS-V2", "ZTILECFG": "survey"}
+    _writers(path, data, header)[writer]()
+    got = torchfits.read_header(path, hdu=1 if writer == "rice" else 0)
+    assert {key: got[key] for key in header} == header
+
+
+@pytest.mark.parametrize("writer", ["write", "rice", "dict", "hdulist", "write_tensor"])
 @pytest.mark.parametrize(
     "header", [{"BZERO": 0}, {"bzero": 0, "BSCALE": 1}, {"BITPIX": 8, "BZERO": 0}]
 )

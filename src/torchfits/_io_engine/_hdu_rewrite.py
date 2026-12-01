@@ -53,12 +53,13 @@ from ._tile_compression import (
     integer_image_as_float,
     require_quantizable_image,
 )
+from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from ._write_helpers import (
-    _COMMENTARY_HEADER_KEYS,
     _COMPRESSION_CARD_KEYS,
     _COMPRESSION_CARD_PREFIXES,
     _cpp_header_mapping,
     _filter_header_cards,
+    _is_indexed_header_key,
     _hdu_with_header,
     _header_only_hdu_dict,
     _image_hdu_dict_for_fits_write,
@@ -143,7 +144,7 @@ def _sanitize_header_for_compressed_write(
         if (
             key_upper in skip_exact
             or key_upper in _COMMENTARY_HEADER_KEYS
-            or any(key_upper.startswith(prefix) for prefix in skip_prefix)
+            or _is_indexed_header_key(key_upper, skip_prefix)
         ):
             continue
         if key_str in out:

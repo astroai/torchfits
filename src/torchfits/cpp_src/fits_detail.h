@@ -42,6 +42,13 @@
 namespace torchfits {
 namespace detail {
 
+inline bool is_indexed_header_key(const std::string& key, const char* prefix) {
+    const auto length = std::strlen(prefix);
+    return key.size() > length && key.compare(0, length, prefix) == 0 &&
+           std::all_of(key.begin() + length, key.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+}
+
 // FITS 4.0 (§5.3) unsigned 64-bit convention: 64-bit integer storage with
 // BZERO/TZERO = 2^63 and scale 1. 2^63 is exact in a double, so compare
 // exactly; the next representable doubles are 1024/2048 away.

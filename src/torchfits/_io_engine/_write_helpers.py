@@ -19,6 +19,7 @@ else:
     torch = LazyModule("torch")
 
 from ..hdu import Header
+from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from ._file_ops import (
     _invalidate_path_caches,
 )
@@ -38,12 +39,6 @@ class UInt64WriteError(ValueError, TorchFitsError):
     """Kept for compatibility; uint64 is now written with the FITS 4.0
     BZERO/TZERO = 2**63 convention and this is no longer raised."""
 
-
-# HISTORY/COMMENT carry no value and legitimately repeat; they must be written
-# by the card-replay step (fits_write_history/fits_write_comment). The C++
-# dict writers render them as value cards ('HISTORY = ...') and clobber
-# CFITSIO's standard COMMENT block with fits_update_key.
-_COMMENTARY_HEADER_KEYS = frozenset({"HISTORY", "COMMENT"})
 
 # The two-line COMMENT block CFITSIO stamps on every primary HDU it creates.
 _CFITSIO_STANDARD_COMMENTS = frozenset(
@@ -127,9 +122,16 @@ def _filter_header_cards(
             for card in source.cards
             if not (
                 (key_u := str(card.key).upper()) in drop_keys
-                or key_u.startswith(drop_prefixes)
+                or _is_indexed_header_key(key_u, drop_prefixes)
             )
         ]
+    )
+
+
+def _is_indexed_header_key(key: str, prefixes: tuple[str, ...]) -> bool:
+    """Match indexed FITS names like NAXIS2 without matching NAXISERR."""
+    return bool(
+        prefixes and key[-1:].isdigit() and key.rstrip("0123456789") in prefixes
     )
 
 
@@ -151,9 +153,6 @@ def _write_boundary_header(header: Any) -> Header:
     return kept
 
 
-_COMMENTARY_KEYS = frozenset({"HISTORY", "COMMENT", "CONTINUE"})
-
-
 def _check_keyword_name(key: str) -> None:
     """Refuse a ``header=`` keyword CFITSIO would rewrite (``BAD=K`` -> ``BADK``).
 
@@ -164,7 +163,7 @@ def _check_keyword_name(key: str) -> None:
     from ._header_edit import normalize_keyword
 
     bare = key.strip()
-    if bare.upper() in _COMMENTARY_KEYS:
+    if key == "" or bare.upper() in {"HISTORY", "COMMENT", "CONTINUE"}:
         return
     if not bare:
         raise ValueError("a header keyword is empty")
@@ -1076,7 +1075,7 @@ def _write_header_cards_if_supported(
     """Replay header cards for one HDU via CFITSIO.
 
     ``invalidate=False`` defers cache invalidation to the caller — multi-HDU
-    writers batch the (process-global) flush once after their loop instead of
+    writers batch the path invalidation once after their loop instead of
     paying two full invalidations per HDU.
     """
     cards = _replay_cards(header)

@@ -216,6 +216,14 @@ std::vector<HeaderCard> header_cards(fitsfile* fptr) {
             status = 0;
             continue;
         }
+        if (keyname[0] == '\0') {
+            char record[FLEN_CARD];
+            fits_read_record(fptr, i, record, &status);
+            if (status == 0 && std::strlen(record) > 8) {
+                header.emplace_back("", record + 8, "");
+            }
+            continue;
+        }
         std::string val_str = d::sanitize_fits_string(std::string(value));
         unquote_fits_string(val_str);
         std::string com_str(comment);
