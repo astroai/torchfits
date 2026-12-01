@@ -642,3 +642,15 @@ def test_any_zdither0_decodes_inside_the_dither_table(tmp_path, stored, equivale
         assert torch.equal(
             torchfits.read(str(hostile), hdu=1), torchfits.read(str(ref), hdu=1)
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("value", [float("nan"), 1e30])
+def test_absolute_quantization_handles_empty_and_extreme_tiles(tmp_path, dtype, value):
+    """quantize-tile-extrema keeps null extrema and integer casts in range."""
+    image = torch.full((12, 16), value, dtype=dtype)
+    path = tmp_path / "absolute.fits"
+    torchfits.write(path, image, compress="RICE_1", quantize_level=-0.5, dither_seed=9)
+    restored = torchfits.read(path, hdu=1)
+    assert restored.dtype == image.dtype
+    assert torch.allclose(restored, image, rtol=0, atol=0, equal_nan=True)

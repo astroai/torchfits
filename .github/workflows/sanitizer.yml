@@ -138,5 +138,5 @@ jobs:
             tests/test_fuzz_regressions.py tests/test_fuzz_hostile.py \
             tests/test_fuzz_images.py tests/test_fuzz_mutations.py \
             tests/test_fuzz_table_paths.py \
-            -q --no-header
+            -q -s --no-header
         shell: bash
