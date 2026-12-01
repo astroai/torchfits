@@ -183,7 +183,8 @@ def test_test_mode_refuses_what_it_cannot_measure(tmp_path):
     assert main(["compress", "-T", "-q", "4", str(path)]) == 2  # integer image
 
 
-def test_compress_copies_table_hdus_byte_for_byte(tmp_path):
+@pytest.mark.parametrize("xtension", ["BINTABLE", "A3DTABLE", "3DTABLE "])
+def test_compress_copies_table_hdus_byte_for_byte(tmp_path, xtension):
     """compress re-encoded the tables of a file from what it read: 8A came
     back 8B, 12X as 12L, a scaled J with TNULL as 1D. Tables are copied, as
     fpack copies them; only the images are compressed."""
@@ -209,7 +210,10 @@ def test_compress_copies_table_hdus_byte_for_byte(tmp_path):
                 "FLUX": np.array([5, -1], dtype=np.int32),
             }
         )
-    raw = src.read_bytes()
+    raw = src.read_bytes().replace(
+        b"XTENSION= 'BINTABLE'", f"XTENSION= '{xtension}'".encode()
+    )
+    src.write_bytes(raw)
     table = scan_hdus(str(src))[1]
     out = tmp_path / "mef.fits.fz"
     assert main(["compress", "--algorithm", "RICE_1", str(src), str(out)]) == 0
@@ -223,6 +227,18 @@ def test_compress_copies_table_hdus_byte_for_byte(tmp_path):
     spans = scan_hdus(str(back))
     assert back.read_bytes()[spans[-1][0] : spans[-1][2]] == raw[table[0] : table[2]]
     assert torch.equal(torchfits.read(str(back)), torchfits.read(str(src)))
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--out-dir", "."]])
+def test_batch_output_cannot_replace_another_input(tmp_path, monkeypatch, extra_args):
+    monkeypatch.chdir(tmp_path)
+    paths = ["science.fits.fz.fz", "science.fits.fz"]
+    for path, value in zip(paths, [12, 34]):
+        torchfits.write(path, torch.full((4, 4), value, dtype=torch.int16))
+    before = {path: (tmp_path / path).read_bytes() for path in paths}
+    assert main(["decompress", "-D", "-J", "1", *extra_args, *paths]) == 2
+    assert {path: (tmp_path / path).read_bytes() for path in paths} == before
+    assert not (tmp_path / "science.fits").exists()
 
 
 def test_in_place_refuses_inputs_its_output_would_misname(tmp_path):

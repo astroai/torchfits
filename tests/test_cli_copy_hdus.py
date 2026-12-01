@@ -9,6 +9,7 @@ stripped silently (the whole file was copied); it is now a usage error.
 
 from __future__ import annotations
 
+import bz2
 import gzip
 
 import numpy as np
@@ -18,6 +19,7 @@ import torch
 import torchfits
 from torchfits._io_engine._hdu_splice import scan_hdus
 from torchfits.cli.main import main
+from torchfits._io_engine.paths import has_bz2_support
 
 
 @pytest.fixture
@@ -95,6 +97,19 @@ def test_gzip_input_and_output(mef, tmp_path):
     assert main(["copy", str(gz), str(out), "-e", "1"]) == 0
     assert out.read_bytes()[:2] == b"\x1f\x8b"
     assert torch.equal(torchfits.read(str(out)), torchfits.read(str(mef), hdu=1))
+
+
+def test_bzip2_table_hdu_copy_and_compression(mef, tmp_path):
+    if not has_bz2_support():
+        pytest.skip("torchfits built without bzip2 support")
+    source = tmp_path / "mef.fits.bz2"
+    source.write_bytes(bz2.compress(mef.read_bytes()))
+    out = tmp_path / "table.fits"
+    assert main(["copy", str(source), str(out), "-e", "2"]) == 0
+    assert _data_bytes(out, 1) == _data_bytes(mef, 2)
+    packed = tmp_path / "mef.fits.fz"
+    assert main(["compress", "--algorithm", "GZIP_1", str(source), str(packed)]) == 0
+    assert _data_bytes(packed, 3) == _data_bytes(mef, 2)
 
 
 def test_batch_with_out_dir(mef, tmp_path):

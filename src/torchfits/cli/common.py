@@ -371,6 +371,34 @@ def _same_existing_file(src: str, dst: str) -> bool:
         return False
 
 
+def reject_input_output_overlap(pairs: list[tuple[str, str]]) -> None:
+    """Protect all batch inputs, including aliases, before opening any output."""
+    for src, dst in pairs:
+        reject_same_path(src, dst)
+    if len(pairs) < 2:
+        return
+
+    inputs: dict[tuple[int, int], str] = {}
+    for src, _ in pairs:
+        if is_remote_path(src):
+            continue
+        try:
+            info = os.stat(cfitsio_base_path(src))
+        except OSError:
+            continue
+        inputs[(info.st_dev, info.st_ino)] = src
+    for _, dst in pairs:
+        try:
+            info = os.stat(dst)
+        except OSError:
+            continue
+        other_input = inputs.get((info.st_dev, info.st_ino))
+        if other_input is not None:
+            raise UsageError(
+                f"refusing to write {dst}: it names batch input {other_input}"
+            )
+
+
 def _filesystem_is_case_insensitive(path: str | Path) -> bool:
     candidate = Path(os.path.abspath(path))
     while not os.path.lexists(candidate):
@@ -751,8 +779,7 @@ def resolve_batch_io_pairs(
         raise UsageError("multiple inputs require --out-dir")
 
     if refuse_same_path:
-        for src, dst in pairs:
-            reject_same_path(src, dst)
+        reject_input_output_overlap(pairs)
     if out_dir:
         Path(out_dir).mkdir(parents=True, exist_ok=True)
     return pairs

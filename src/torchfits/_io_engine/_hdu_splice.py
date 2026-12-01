@@ -10,6 +10,7 @@ assemble the output from byte ranges, and publish it atomically.
 
 from __future__ import annotations
 
+import bz2
 import gzip
 import os
 from typing import IO, Iterable, List, Optional, Sequence, Tuple, Union
@@ -31,9 +32,11 @@ Piece = Union[bytes, Tuple[str, int, Optional[int]]]
 def open_fits_bytes(path: str) -> IO[bytes]:
     """Binary stream of the FITS bytes at ``path`` (gunzipped for gzip files)."""
     with open(path, "rb") as fh:
-        magic = fh.read(2)
-    if magic == b"\x1f\x8b":
+        magic = fh.read(3)
+    if magic[:2] == b"\x1f\x8b":
         return gzip.open(path, "rb")  # type: ignore[return-value]
+    if magic == b"BZh":
+        return bz2.open(path, "rb")
     return open(path, "rb")
 
 
@@ -106,7 +109,7 @@ def _read_header(fh: IO[bytes], pos: int) -> bytes:
 def scan_hdus(path: str) -> List[Tuple[int, int, int, bytes]]:
     """``(header_start, data_start, end, raw_header)`` of every HDU.
 
-    Offsets are into the FITS byte stream (after gunzip for a gzip file);
+    Offsets are into the FITS byte stream (after any whole-file decompression);
     ``end`` is the record-aligned start of the next HDU. One forward pass.
     Like CFITSIO, the scan stops at bytes after an HDU that do not begin with
     an ``XTENSION`` card (trailing junk, zero or blank padding).

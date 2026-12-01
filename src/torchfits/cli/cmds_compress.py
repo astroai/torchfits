@@ -13,6 +13,7 @@ from typing import Any
 
 import torchfits
 import torchfits.io
+from torchfits._fits_structure import BINARY_TABLE_XTENSIONS
 from torchfits._io_engine._tile_compression import (
     QUANTIZE_METHODS,
     compression_options,
@@ -42,6 +43,7 @@ from .common import (
     hdu_type_name,
     is_compressed_image_header,
     reject_same_path,
+    reject_input_output_overlap,
     staged_output,
     resolve_batch_io_pairs,
     resolve_file_jobs,
@@ -50,6 +52,7 @@ from .common import (
 )
 
 _CODECS = ("GZIP_1", "GZIP_2", "RICE_1", "HCOMPRESS_1", "PLIO_1", "BZIP2_1")
+_TABLE_XTENSIONS = BINARY_TABLE_XTENSIONS | {"TABLE"}
 
 
 def _available_codecs() -> tuple[str, ...]:
@@ -415,7 +418,7 @@ def _table_hdus(hdul: Any) -> set[int]:
         index
         for index in range(1, len(hdul))
         if str(hdul[index].header.get("XTENSION", "")).strip().upper()
-        in ("BINTABLE", "TABLE")
+        in _TABLE_XTENSIONS
         and not is_compressed_image_header(hdul[index].header)
     }
 
@@ -957,6 +960,7 @@ def _delete_input_pairs(
         pairs.append((path, output))
     if len({os.path.realpath(out) for _, out in pairs}) != len(pairs):
         raise UsageError("-D/--delete-input: two INPUTs share an output name")
+    reject_input_output_overlap(pairs)
     return pairs
 
 
@@ -1012,11 +1016,7 @@ def _warm_up(source: str, scratch: str, codec: str, tables: dict[str, Any]) -> N
     import numpy as np
 
     with torchfits.open(source) as hdul:
-        with_table = any(
-            str(hdu.header.get("XTENSION", "")).strip().upper() in ("BINTABLE", "TABLE")
-            and not is_compressed_image_header(hdu.header)
-            for hdu in hdul
-        )
+        with_table = bool(_table_hdus(hdul))
     tiny = os.path.join(scratch, "warm.fits")
     torchfits.write(tiny, np.zeros((16, 16), dtype=np.float32))
     if with_table:
