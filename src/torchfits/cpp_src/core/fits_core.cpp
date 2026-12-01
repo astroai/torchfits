@@ -994,7 +994,7 @@ void yield_to_pending_writer(const std::string& path) {
     const auto key = std::make_pair(st.st_dev, st.st_ino);
     std::unique_lock<std::mutex> lock(g_pending_write_mutex);
     g_pending_write_cv.wait_for(
-        lock, std::chrono::milliseconds(kReaderYieldToWriterMs),
+        lock, std::chrono::milliseconds(kWriteOpenRetryMs),
         [&] { return g_pending_writes.find(key) == g_pending_writes.end(); });
 }
 

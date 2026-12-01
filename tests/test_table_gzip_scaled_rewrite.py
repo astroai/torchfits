@@ -15,6 +15,21 @@ import torch
 import torchfits
 
 
+def test_table_read_recognizes_gzip_without_suffix(tmp_path):
+    path = tmp_path / "table.fits"
+    path.write_bytes(gzip.compress(_scaled_table_bytes()))
+
+    plain = tmp_path / "plain.fits"
+    plain.write_bytes(_scaled_table_bytes())
+    assert torchfits.table.read(str(path)).equals(torchfits.table.read(str(plain)))
+    for mmap in (False, True):
+        torch.testing.assert_close(
+            torchfits.table.read_torch(str(path), mmap=mmap)["S"],
+            torchfits.table.read_torch(str(plain), mmap=mmap)["S"],
+            equal_nan=True,
+        )
+
+
 def _scaled_table_bytes() -> bytes:
     primary = [
         "SIMPLE  =                    T",

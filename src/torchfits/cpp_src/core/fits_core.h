@@ -170,7 +170,7 @@ TORCHFITS_CORE_API std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(cons
 TORCHFITS_CORE_API int open_readonly_fd(const std::string& filename);
 // Prefer fits_open_diskfile for plain local paths (skips CFITSIO extended-syntax parse).
 // While a writer waits to open the same file READWRITE (PendingWrite below),
-// a new open first yields to it for at most kReaderYieldToWriter.
+// a new open first yields to it for at most the writer's retry budget.
 TORCHFITS_CORE_API int open_fits_readonly(fitsfile** fptr, const std::string& path);
 
 // Writer priority for one local file. CFITSIO refuses a READWRITE open while
@@ -178,10 +178,10 @@ TORCHFITS_CORE_API int open_fits_readonly(fitsfile** fptr, const std::string& pa
 // get in between reads; with several threads reading back to back there may
 // never be such a moment. While a PendingWrite is alive, open_fits_readonly()
 // of the same file (same device and inode) waits for it to end, bounded by
-// kReaderYieldToWriter so a reader that already holds a handle (and so blocks
+// the retry budget so a reader that already holds a handle (and so blocks
 // the writer itself) cannot stall for long. A path that does not stat (URL,
 // extended syntax, missing) registers nothing.
-constexpr int64_t kReaderYieldToWriterMs = 500;
+constexpr int64_t kWriteOpenRetryMs = 2000;
 class TORCHFITS_CORE_API PendingWrite {
 public:
     explicit PendingWrite(const std::string& path);

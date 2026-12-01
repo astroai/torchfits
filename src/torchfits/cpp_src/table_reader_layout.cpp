@@ -663,35 +663,15 @@ std::vector<std::string> TableReader::get_column_names() const {
     return names;
 }
 
-// True when raw fd/pread/mmap access to filename_ is byte-compatible
-// with the FITS layout: plain local, uncompressed files only. Whole-file
-// compressed inputs (.bz2) decompress inside CFITSIO, so their on-disk
-// size/layout do NOT match header-derived offsets — direct-I/O paths
-// must route through CFITSIO instead (native .bz2 support).
+// Only a plain disk handle has the on-disk layout used by fd/pread/mmap.
+// CFITSIO detects gzip by magic even when the name has no ".gz" suffix.
 bool TableReader::direct_io_ok() const {
-    if (filename_.empty()) return false;
-    auto ends_with_ci = [](const std::string& s, const char* suf) {
-        const size_t n = std::strlen(suf);
-        if (s.size() < n) return false;
-        for (size_t i = 0; i < n; ++i) {
-            const unsigned char c =
-                static_cast<unsigned char>(s[s.size() - n + i]);
-            if (std::tolower(c) != static_cast<unsigned char>(suf[i])) {
-                return false;
-            }
-        }
-        return true;
-    };
-    if (ends_with_ci(filename_, ".bz2") || ends_with_ci(filename_, ".gz") ||
-        ends_with_ci(filename_, ".zip")) {
-        return false;
-    }
-    if (filename_.size() >= 2 && filename_[filename_.size() - 2] == '.' &&
-        (filename_.back() == 'Z' || filename_.back() == 'z')) {
-        return false;
-    }
-    if (filename_.find("://") != std::string::npos) return false;
-    return !has_cfitsio_extended_filename_syntax(filename_);
+    if (filename_.empty() || !fptr_ || filename_.find("://") != std::string::npos ||
+        has_cfitsio_extended_filename_syntax(filename_)) return false;
+    char driver[FLEN_FILENAME];
+    int status = 0;
+    fits_url_type(fptr_, driver, &status);
+    return status == 0 && std::strcmp(driver, "file://") == 0;
 }
 
 // Move to the target table HDU when the handle is shared via the cache.

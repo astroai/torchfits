@@ -221,7 +221,7 @@ inline bool is_writable_regular_file(const std::string& path) {
 // A read on another thread holds its cached reader's READONLY handle for the
 // length of the read, out of reach of the eviction. Waiting out such a read
 // costs at most this long before the conflict is reported.
-constexpr std::chrono::milliseconds kWriteOpenRetryBudget{2000};
+constexpr std::chrono::milliseconds kWriteOpenRetryBudget{detail::kWriteOpenRetryMs};
 
 // ``wait_for_readers`` lets the retry sleep, so only a caller that runs
 // without the GIL may pass true: a reader thread needs the GIL to finish its
