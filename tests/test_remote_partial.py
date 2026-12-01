@@ -7,8 +7,10 @@ Range support, and the server log proves how much was actually fetched.
 
 from __future__ import annotations
 
+import errno
 import gzip
 import shutil
+import socket
 from pathlib import Path
 
 import numpy as np
@@ -308,6 +310,20 @@ def test_lists_of_urls_are_read_partially(server, images):
             _same(got, local)
         fetched = sum(h[2] for h in range_server.read_log(log)[since:])
         assert fetched < 2 * images.stat().st_size // 3
+
+
+def test_range_read_when_tcp_nodelay_is_refused(server, images, monkeypatch):
+    base, _log = server
+    set_option = socket.socket.setsockopt
+
+    def refuse_nodelay(sock, level, option, value):
+        if level == socket.IPPROTO_TCP and option == socket.TCP_NODELAY:
+            raise OSError(errno.EINVAL, "TCP_NODELAY was refused")
+        return set_option(sock, level, option, value)
+
+    monkeypatch.setattr(socket.socket, "setsockopt", refuse_nodelay)
+    got = torchfits.read(f"{base}/images.fits", hdu="CUBE")
+    _same(got, torchfits.read(str(images), hdu="CUBE"))
 
 
 def test_cutout_of_a_large_image_fetches_only_its_rows(server, www):

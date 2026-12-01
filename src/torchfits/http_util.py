@@ -343,9 +343,10 @@ def _connect_pinned(conn: Any) -> None:
     sys.audit("http.client.connect", conn, conn.host, conn.port)
     try:
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError as err:
-        if err.errno != errno.ENOPROTOOPT:
-            raise
+    except OSError:
+        # Socket tuning is optional. If the socket has failed, the actual
+        # request will report a transport error that can be retried.
+        pass
     if conn._tunnel_host:
         conn._tunnel()
 
