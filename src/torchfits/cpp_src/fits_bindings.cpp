@@ -2353,6 +2353,15 @@ void bind_fits(nb::module_& m) {
         return tensor_to_python(tensor);
     }, nb::arg("file"), nb::arg("hdu_num"), nb::arg("use_mmap") = true);
 
+    m.def("read_full_raw", [](FITSFile& file, int hdu_num, bool use_mmap) {
+        native::Tensor tensor;
+        {
+            nb::gil_scoped_release release;
+            tensor = file.read_image_raw(hdu_num, use_mmap);
+        }
+        return tensor_to_python(tensor);
+    }, nb::arg("file"), nb::arg("hdu_num"), nb::arg("use_mmap") = true);
+
     // Atomically swap two existing directory entries (Linux renameat2
     // RENAME_EXCHANGE). The atomic publish of an overwrite uses it instead of
     // rename(): ext4 (auto_da_alloc) and btrfs start synchronous writeback of

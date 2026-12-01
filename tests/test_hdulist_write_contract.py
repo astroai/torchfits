@@ -51,6 +51,51 @@ def test_rewrite_open_file_onto_itself(tmp_path):
     assert torch.equal(torchfits.read(str(target)), torch.arange(4.0))
 
 
+@pytest.mark.parametrize("dtype, zero", [(torch.int16, 2**40), (torch.float32, 100)])
+def test_file_backed_image_rewrites_preserve_scaling(tmp_path, dtype, zero):
+    from torchfits.cli.main import main
+
+    source = tmp_path / "scaled.fits"
+    copy = tmp_path / "copy.fits"
+    packed = tmp_path / "packed.fits.fz"
+    unpacked = tmp_path / "unpacked.fits"
+    pixels = torch.arange(1, 257, dtype=dtype).reshape(16, 16)
+    cards = {"BSCALE": 2.0, "BZERO": zero}
+    if dtype == torch.int16:
+        pixels[0, 0] = -32768
+        cards["BLANK"] = -32768
+    torchfits.write(source, pixels, header=cards)
+    with torchfits.open(source) as hdul:
+        hdul.write(str(copy))
+    assert main(["compress", str(source), str(packed)]) == 0
+    assert main(["decompress", str(packed), str(unpacked)]) == 0
+    split = tmp_path / "split"
+    assert (
+        main(
+            [
+                "decompress",
+                "--split",
+                "hdu",
+                "--hdu",
+                "1",
+                "--out-dir",
+                str(split),
+                str(packed),
+            ]
+        )
+        == 0
+    )
+    [split_image] = split.glob("*.fits")
+
+    for path, hdu in [(copy, 0), (packed, 1), (unpacked, 0), (split_image, 0)]:
+        restored = torchfits.read(path, hdu=hdu, raw_scale=True)
+        assert restored.dtype == pixels.dtype
+        assert torch.equal(restored, pixels)
+        header = torchfits.read_header(path, hdu)
+        for key, value in cards.items():
+            assert header[key] == value
+
+
 def _header_only(**cards):
     return torchfits.TensorHDU(header=torchfits.Header(cards))
 

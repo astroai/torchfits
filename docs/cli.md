@@ -589,6 +589,8 @@ its blank pixels, so its results are floating point.)
 Tile-compresses image HDUs using CFITSIO's compression architecture. Preserves non-image HDUs and table extensions; with `--table` / `--table-only` it also tile-compresses binary tables, like `fpack -table` / `fpack -tableonly` (see [Tile-compressed tables](api-tables.md#tile-compressed-tables)). A table that is already tile-compressed stays compressed.
 
 The default `GZIP_1` codec is lossless for integer and floating-point images.
+Lossless compression and expansion preserve stored pixels and their
+`BSCALE`, `BZERO`, and `BLANK` keywords.
 Also available: `RICE_1`, `GZIP_2`, `HCOMPRESS_1`, and `PLIO_1`; `BZIP2_1` is
 listed when the build includes bzip2. The non-default codecs use CFITSIO float
 quantization and are lossy for floating-point images (tune it with

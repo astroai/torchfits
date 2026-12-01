@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
+from .._hdu.tensor_hdu import _image_geometry_keys
 from .._native_arrays import (
     LazyModule,
     dtype_name,
@@ -215,22 +216,33 @@ def _is_table_hdu_instance(hdu: Any) -> bool:
     return table_hdu is not None and isinstance(hdu, table_hdu)
 
 
-def _image_pixels(hdu: Any) -> Any:
-    """Pixels of an image HDU for a write payload.
+def _image_write_header(header: Header) -> Header:
+    """Use the image's BITPIX when the source HDU stores a table of tiles."""
+    _, bitpix_key = _image_geometry_keys(header)
+    if bitpix_key == "BITPIX":
+        return header
+    image_header = Header(header)
+    image_header["BITPIX"] = header[bitpix_key]
+    return image_header
 
-    In-memory data is used as given (a tensor, moved to the CPU). A
-    file-backed HDU that was never loaded is read as a numpy array: the
-    write only moves its bytes, so it does not need (or import) torch.
-    """
-    data = getattr(hdu, "_data", None)
-    if data is None and hasattr(hdu, "_read_native"):
+
+def _image_write_payload(
+    hdu: TensorHDU, *, header: Header | None = None, native: bool = False
+) -> Dict[str, Any]:
+    """Carry file-backed pixels and their scaling cards together into a write."""
+    data = hdu._data
+    header = hdu.header if header is None else header
+    if data is None:
         with numpy_export():
-            return hdu._read_native()
-    if data is not None and hasattr(data, "dtype") and not is_tensor(data):
+            data = hdu._read_native(raw_scale=True)
+        header = _image_write_header(header)
+    elif hasattr(data, "dtype") and not is_tensor(data):
         # A numpy image, written as given (see _write_coerce) once in native
         # byte order: the writer refuses a big-endian (astropy) array.
-        return _native_byte_order(data)
-    return hdu.to_tensor("cpu")
+        data = _native_byte_order(data)
+    else:
+        data = hdu.to_tensor("cpu")
+    return _image_hdu_dict_for_fits_write(data, header, native=native)
 
 
 def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
@@ -344,11 +356,7 @@ def _write_hdus_uncompressed(
                 _header_only_hdu_dict(getattr(hdu, "header", None), native=True)
             )
             continue
-        payload.append(
-            _image_hdu_dict_for_fits_write(
-                _image_pixels(hdu), getattr(hdu, "header", None), native=True
-            )
-        )
+        payload.append(_image_write_payload(hdu, native=True))
 
     _invalidate_path_caches(path)
     cpp.write_fits_file(path, payload, overwrite, checksum)
@@ -467,9 +475,7 @@ def _write_hdus_with_optional_compression(
                 "cannot be tile-compressed; give it data or write it "
                 "without compress="
             )
-        hdu_dict = _image_hdu_dict_for_fits_write(
-            _image_pixels(hdu), getattr(hdu, "header", None)
-        )
+        hdu_dict = _image_write_payload(hdu)
         _reject_64bit_integer_tile_compression(hdu_dict.get("data"), algorithm, idx)
         if options is None or options.tile_shape is None:
             _reject_small_default_hcompress_tile(hdu_dict.get("data"), algorithm, idx)
