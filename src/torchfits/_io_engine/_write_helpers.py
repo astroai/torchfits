@@ -148,6 +148,10 @@ def _write_boundary_header(header: Any) -> Header:
     kept = _filter_header_cards(
         header, _WRITE_BOUNDARY_DROP_KEYS, _WRITE_BOUNDARY_DROP_PREFIXES
     )
+    if "" in kept and any(
+        card.key == "" and not isinstance(card.value, str) for card in kept.cards
+    ):
+        raise ValueError("a header keyword is empty and has no commentary text")
     for key in {str(card.key) for card in kept.cards}:
         _check_keyword_name(key)
     return kept
