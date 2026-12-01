@@ -17,6 +17,9 @@ Usage::
                                               stamp Unreleased -> [1.1.0] - date,
                                               refresh the link refs, open a fresh
                                               Unreleased section
+    update_changelog.py --curate 1.4.0rc1 --notes FILE
+                                              replace one release's body with
+                                              reviewed user-facing notes
 
 Commit mapping (conventional prefixes):
 
@@ -323,6 +326,21 @@ def stamp_release(text: str, version: str, date: str) -> str:
     return _refresh_refs(stamped, version, prev)
 
 
+def curate_release(text: str, version: str, notes: str) -> str:
+    """Replace a stamped release's body while preserving the other releases."""
+    heading = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n", text, re.M)
+    if heading is None:
+        raise ValueError(f"no changelog section for {version}")
+    body = notes.strip()
+    if not body or re.search(r"^#{1,2} ", body, re.M):
+        raise ValueError(
+            "notes need a nonempty body with headings at level 3 or deeper"
+        )
+    following = re.search(r"^## |^\[[^\]]+\]: ", text[heading.end() :], re.M)
+    end = heading.end() + following.start() if following else len(text)
+    return text[: heading.end()] + "\n" + body + "\n\n" + text[end:]
+
+
 def _subjects(since: str, *pathspec: str) -> list[str]:
     log = subprocess.run(
         ["git", "log", "--no-merges", "--pretty=%s", f"{since}..HEAD", *pathspec],
@@ -361,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument(
         "--release", metavar="VERSION", help="stamp the Unreleased section as VERSION"
     )
+    group.add_argument("--curate", metavar="VERSION", help="replace a release body")
+    parser.add_argument("--notes", type=Path, help="reviewed notes for --curate")
     parser.add_argument("--date", help="release date (YYYY-MM-DD; default today)")
     parser.add_argument(
         "--since", help="base git tag for generation (default: newest tag)"
@@ -370,7 +390,18 @@ def main(argv: list[str] | None = None) -> int:
 
     original = CHANGELOG.read_text(encoding="utf-8")
 
-    if args.release:
+    if args.curate:
+        if args.notes is None:
+            parser.error("--curate requires --notes")
+        try:
+            updated = curate_release(
+                original, args.curate, args.notes.read_text(encoding="utf-8")
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.notes is not None:
+        parser.error("--notes requires --curate")
+    elif args.release:
         date = args.date or datetime.date.today().isoformat()
         updated = stamp_release(original, args.release, date)
     else:

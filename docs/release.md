@@ -95,7 +95,14 @@ edge docs must never name an unreleased version.
   pixi run changelog-update          # merge commits since the newest tag (deduped)
   pixi run changelog-check           # CI-style drift check
   ```
-  Generated bullets are a starting point — curate the prose afterwards.
+  For a release with many commits, prepare concise notes describing user-visible
+  additions, fixes, and upgrade requirements. Regenerate its section with the
+  reviewed notes.
+
+  ```bash
+  pixi run python scripts/update_changelog.py --curate 1.4.0rc1 \
+    --notes docs/work/release-notes-1.4.0.md
+  ```
 - When cutting a release, stamp the real version and date (this also refreshes
   the `[Unreleased]` / compare link refs at the bottom of the file and opens a
   fresh empty `## Unreleased`):
