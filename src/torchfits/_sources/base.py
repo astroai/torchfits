@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from torchfits import _posix
 from torchfits._errors import TorchFitsError
+from torchfits._env import durable as durable
 import email.utils
 import errno
 import http.client
@@ -578,21 +579,6 @@ def _drop_inherited_flocks() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_drop_inherited_flocks)
-
-
-def durable() -> bool:
-    """``TORCHFITS_FSYNC=1``: ``fsync`` a fetched file before it is published.
-
-    Promotion is an atomic rename either way, so a killed process never leaves
-    a partial entry; like torchfits' own writes, the data is synced to disk
-    only on request (a power loss can otherwise lose a just-cached file).
-    """
-    return os.environ.get("TORCHFITS_FSYNC", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
 
 
 # --------------------------------------------------------------------------
