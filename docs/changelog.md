@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Honor CFITSIO drivers and the writer retry budget
 - cli: Protect batch inputs and preserve copied table bytes
 - io: Retain FITS metadata and unrelated cached readers
+- header: Validate blank commentary before writing
 
 ## [1.4.0rc1] — 2026-11-30
 
