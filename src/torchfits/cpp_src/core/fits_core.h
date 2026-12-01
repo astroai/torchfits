@@ -180,7 +180,7 @@ TORCHFITS_CORE_API int open_fits_readonly(fitsfile** fptr, const std::string& pa
 // the retry budget so a reader that already holds a handle (and so blocks
 // the writer itself) cannot stall for long. A path that does not stat (URL,
 // extended syntax, missing) registers nothing.
-constexpr int64_t kWriteOpenRetryMs = 2000;
+constexpr int64_t kWriteOpenRetryMs = 10000;
 class TORCHFITS_CORE_API PendingWrite {
 public:
     explicit PendingWrite(const std::string& path);

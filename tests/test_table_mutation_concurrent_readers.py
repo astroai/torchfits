@@ -67,3 +67,17 @@ def test_delete_rows_succeeds_while_another_thread_reads(
     assert data["a"].shape[0] == n - 15
     assert float(data["a"][0]) == 15.0
     assert int(data["b"][0]) == 7
+
+
+def test_mutation_waits_for_a_slow_reader_to_close(tmp_path):
+    path = str(tmp_path / "slow.fits")
+    torchfits.table.write(path, {"a": np.arange(4)})
+    reader = torchfits.open_table_reader(path)
+    closer = threading.Thread(target=lambda: (time.sleep(2.5), reader.close()))
+    closer.start()
+    try:
+        torchfits.table.delete_rows(path, (0, 1))
+    finally:
+        closer.join()
+        reader.close()
+    assert torchfits.table.read_torch(path)["a"].tolist() == [1, 2, 3]
