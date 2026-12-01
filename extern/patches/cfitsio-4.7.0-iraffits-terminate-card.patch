@@ -1,0 +1,10 @@
+--- a/iraffits.c
++++ b/iraffits.c
+@@ -2156,6 +2156,7 @@
+ 
+ 	/* otherwise, extract entry for this variable from the header */
+ 	    strncpy (line, v1, 80);
++	    line[80] = '\0';
+ 
+ 	/* check for quoted value */
+ 	    q1 = strchr (line,squot);
