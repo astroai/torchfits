@@ -3227,7 +3227,7 @@ README, API reference, roadmap, and parity matrix for supported behavior.
 [0.3.1]: https://github.com/astroai/torchfits/releases/tag/v0.3.1
 [Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.0rc2...HEAD
 [1.4.0rc2]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc2
-[1.4.0rc1]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc1
+[1.4.0rc1]: https://github.com/sfabbro/torchfits/tree/v1.4.0rc1
 [1.3.3]: https://github.com/astroai/torchfits/compare/v1.3.2...v1.3.3
 [1.3.3rc1]: https://github.com/astroai/torchfits/compare/v1.3.2...v1.3.3rc1
 [1.3.2]: https://github.com/astroai/torchfits/compare/v1.3.1...v1.3.2
