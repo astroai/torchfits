@@ -55,7 +55,7 @@ _VERSION_LINE_RE = re.compile(r'^(version = ")([^"]+)(")$', re.MULTILINE)
 _INIT_VERSION_RE = re.compile(r'^(__version__ = ")([^"]+)(")$', re.MULTILINE)
 _RECIPE_VERSION_RE = re.compile(r'^(  version: ")([^"]+)(")$', re.MULTILINE)
 _RECIPE_TORCH_PIN_RE = re.compile(r'^(  torch_pin: ")([^"]+)(")$', re.MULTILINE)
-_PYPROJECT_TORCH_RE = re.compile(r'^(\s*")torch[<>=!~][^"]*(",?.*)$', re.MULTILINE)
+_PYPROJECT_TORCH_RE = re.compile(r'^(\s*")torch[<>=!~][^";]*(",?.*)$', re.MULTILINE)
 _PIXI_PYTORCH_RE = re.compile(r'^(pytorch = ")[^"]*(")$', re.MULTILINE)
 # A version comparison on torch in a workflow (``torch>=2.14``, ``torch==2.14.0``).
 _WORKFLOW_TORCH_RE = re.compile(r"\btorch\s*(?:==|>=|<=|~=|<|>)\s*\d")

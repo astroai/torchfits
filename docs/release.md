@@ -74,9 +74,9 @@ finalizes back to `torchfits_version`.
 an `rc` tag for the same version. The rc and the stable tag carry the same
 tree apart from the version strings. Publish `vX.Y.Zrc1`, run the gates and
 install checks against that artifact, then finalize and tag the stable
-version. `scripts/check_release_rc.py` enforces the gate before PyPI upload,
-and section 9 runs it locally. `1.3.0` (2026-10-22) was published without an
-rc.
+version. The wheel, Comprehensive CI, and sanitizer runs must pass for the
+candidate commit on `main` before a stable build can proceed.
+Section 9 checks the source tree locally.
 
 `check-lane` fails unless all four files agree with
 `scripts/torch_support.json`, and when a workflow hard-codes a torch pin
@@ -228,14 +228,16 @@ Publishing triggers `.github/workflows/build_wheels.yml`, which:
    the 2.12–2.14 cp315 macOS wheels are ABI-broken —
    [pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)). An
    sdist is attached to the GitHub Release only — **not** uploaded to PyPI.
-3. Installs the built wheels of every platform — Linux x86_64, Linux aarch64
+3. Builds the included source archive with vendoring disabled to verify that
+   its pinned CFITSIO tree is sufficient for an offline build.
+4. Installs the built wheels of every platform — Linux x86_64, Linux aarch64
    (native `ubuntu-24.04-arm` runners) and macOS arm64 — on Python 3.11 (the
    `cp311` wheel) and Python 3.13 (the `cp312-abi3` wheel) (job `test_wheels`,
    which asserts the installed wheel's tag) with PyTorch pinned to the floor
    (`TORCH_MIN_PIN`) and to
    `torch_tested` (`TORCH_TESTED_PIN`) and runs `scripts/cibw_test.sh` on them
    from outside the checkout. Nothing is published unless every cell passes.
-4. Uploads **wheels** to [PyPI](https://pypi.org/project/torchfits/) via
+5. Uploads **wheels** to [PyPI](https://pypi.org/project/torchfits/) via
    OIDC trusted publishing (`id-token: write` on the `pypi` Environment).
    There is no `password:` / `PYPI_API_TOKEN` in the workflow.
 

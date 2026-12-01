@@ -44,6 +44,8 @@ dependencies = [
     # tests; scripts/torch_support.json owns it and scripts/release_lane.py
     # renders it here.
     "torch>=2.12",
+    # PyTorch 2.12–2.14 macOS cp315 wheels used pre-final CPython headers.
+    "torch>=2.15; sys_platform == 'darwin' and python_version >= '3.15'",
     # Floors name the oldest release that still has wheels for the minimum
     # supported Python (3.11) and is within one minor of the newest release.
     # numpy 2.5 dropped cp311, so 2.4.6 is the newest floor 3.11 can install;

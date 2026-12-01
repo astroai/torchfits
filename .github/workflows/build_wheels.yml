@@ -165,15 +165,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.13"
-      # The sdist only needs the PEP 517 backend; it never compiles the
-      # extension, so build it without isolation from the backend installed
-      # here (--skip-dependency-check: the backend is all the sdist needs).
+      # Verify the archive can build with its included CFITSIO source.
       - name: Build sdist
         run: |
           python -m pip install --upgrade pip build scikit-build-core nanobind
           bash extern/vendor.sh --cfitsio-version extern/VERSIONS.txt
           python -m build --sdist --no-isolation --skip-dependency-check
           python scripts/validate_release_sdist.py dist/*.tar.gz --version "${RELEASE_TAG#v}"
+          CMAKE_ARGS=-DTORCHFITS_AUTO_VENDOR_DEPS=OFF python -m pip wheel \
+            --no-index --no-deps --no-build-isolation --wheel-dir "$RUNNER_TEMP/sdist-wheel" dist/*.tar.gz
+          python scripts/check_wheel_contents.py "$RUNNER_TEMP"/sdist-wheel/*.whl
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -216,6 +217,10 @@ jobs:
             RC_TAG="$(python scripts/check_release_rc.py --version "$VERSION" --print-tag)"
             RC_SHA="$(git rev-list -n1 "$RC_TAG")"
             gh run list --repo "$GITHUB_REPOSITORY" --workflow build_wheels.yml --branch "$RC_TAG" --event push --limit 100 --json conclusion,event,headBranch,headSha | python scripts/check_release_run.py --tag "$RC_TAG" --sha "$RC_SHA"
+            for workflow in ci.yml sanitizer.yml; do
+              echo "Checking $workflow for $RC_SHA on main"
+              gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --commit "$RC_SHA" --branch main --event push --limit 100 --json conclusion,event,headBranch,headSha | python scripts/check_release_run.py --tag main --sha "$RC_SHA"
+            done
           else
             python scripts/check_release_rc.py --version "$VERSION"
           fi
