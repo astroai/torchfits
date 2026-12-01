@@ -12,7 +12,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -1097,22 +1099,22 @@ def test_worker_processes_remove_their_decoded_copies(tmp_path):
     torchfits.table.write(
         path, {"a": np.arange(1000, dtype=np.int64)}, compress=True, tile_rows=128
     )
-    tmp = tmp_path / "tmp"
-    tmp.mkdir()
     script = tmp_path / "workers.py"
     script.write_text(_WORKER_SCRIPT)
-    proc = subprocess.run(
-        [sys.executable, str(script), path],
-        capture_output=True,
-        text=True,
-        timeout=300,
-        env={**os.environ, "TMPDIR": str(tmp)},
-    )
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    assert proc.stdout.strip().endswith("ok")
-    assert [
-        p.name for p in tmp.iterdir() if p.name.startswith("torchfits-ztable")
-    ] == []
+    # On macOS torch_shm_manager creates a Unix-domain socket under TMPDIR.
+    # The default macOS pytest path can already exceed sun_path's capacity.
+    parent = "/tmp" if sys.platform == "darwin" else tmp_path
+    with tempfile.TemporaryDirectory(prefix="tf-ztable-", dir=parent) as tmp:
+        proc = subprocess.run(
+            [sys.executable, str(script), path],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env={**os.environ, "TMPDIR": tmp},
+        )
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        assert proc.stdout.strip().endswith("ok")
+        assert list(Path(tmp).glob("torchfits-ztable*")) == []
 
 
 def test_streaming_writer_compress_keeps_quantize_and_refuses_append(tmp_path):

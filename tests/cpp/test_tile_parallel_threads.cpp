@@ -80,14 +80,11 @@ void write_file(const std::string& path, int comptype, int bitpix, int datatype,
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir;
-    if (argc > 1) {
-        dir = argv[1];
-    } else {
-        char tmpl[] = "/tmp/torchfits-tile-parallel.XXXXXX";
-        if (mkdtemp(tmpl) == nullptr) return 2;
-        dir = tmpl;
+    if (argc != 2) {
+        std::fprintf(stderr, "usage: %s <scratch-directory>\n", argv[0]);
+        return 2;
     }
+    const std::string dir(argv[1]);
     d::set_tile_parallel_min_pixels(1);  // fan out even these small images
     const long nx = 300, ny = 200;
     std::vector<short> img(nx * ny);

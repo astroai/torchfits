@@ -244,30 +244,28 @@ def _copy_span(
     done = 0
     buffer: memoryview | None = None
     can_sendfile = allow_sendfile and sys.platform.startswith("linux")
-    method = "copy_file_range" if hasattr(os, "copy_file_range") else "sendfile"
-    if method == "sendfile" and not can_sendfile:
-        method = "pread"
+    copy_file_range = getattr(os, "copy_file_range", None)
     while done < count:
         if check is not None:
             check()
         step = min(CHUNK_BYTES, count - done)
         moved = 0
-        if method == "copy_file_range":
+        if copy_file_range is not None:
             try:
-                moved = os.copy_file_range(src, dst, step, offset + done, out + done)
+                moved = copy_file_range(src, dst, step, offset + done, out + done)
             except OSError as exc:
                 if exc.errno not in _FALLBACK_ERRNOS:
                     raise
-                method = "sendfile" if can_sendfile else "pread"
+                copy_file_range = None
                 continue
-        elif method == "sendfile":
+        elif can_sendfile:
             try:
                 os.lseek(dst, out + done, os.SEEK_SET)
                 moved = os.sendfile(dst, src, offset + done, step)
             except OSError as exc:
                 if exc.errno not in _FALLBACK_ERRNOS:
                     raise
-                method = "pread"
+                can_sendfile = False
                 continue
         else:
             if buffer is None:

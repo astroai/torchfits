@@ -128,7 +128,7 @@ CASES=(
   "test_open_for_write_conflict|yes||@FIXTURE"
   "test_raw_fd_retry|yes||@FIXTURE"
   "test_fitsreader_threads|yes||@FIXTURE"
-  "test_tile_parallel_threads|yes||"
+  "test_tile_parallel_threads|yes||@WORK"
   "test_hcompress_parallel|yes||"
   "test_cfitsio_open_close_threads|yes||"
 )
@@ -182,8 +182,13 @@ for entry in "${CASES[@]}"; do
   fi
   cmd+=(-o "$bin")
 
-  # run_args are RUN-time arguments; @FIXTURE is expanded to the temp path.
-  run_args="${run_args//@FIXTURE/$FIXTURE}"
+  # Expand scratch paths as single arguments, even when TMPDIR contains spaces.
+  case "$run_args" in
+    @FIXTURE) set -- "$FIXTURE" ;;
+    @WORK) set -- "$WORK" ;;
+    "") set -- ;;
+    *) set -- "$run_args" ;;
+  esac
 
   printf '=== %s\n' "$name"
   if ! "${cmd[@]}" 2>"$WORK/$name.build"; then
@@ -192,8 +197,7 @@ for entry in "${CASES[@]}"; do
     status=1
     continue
   fi
-  # shellcheck disable=SC2086
-  if run_check "$bin" $run_args; then
+  if run_check "$bin" "$@"; then
     echo "  PASS"
   else
     echo "  FAIL (exit $?)"
