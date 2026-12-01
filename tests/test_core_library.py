@@ -256,14 +256,20 @@ def _core_build_artifacts(repo_root: Path) -> tuple[Path, Path] | None:
     the sources, because the defect it guards is about the interaction between
     FitsReader and the CFITSIO cursor it holds. Skips when there is no build.
     """
+    # The checkout can contain older builds for other wheel tags. The loaded
+    # core records the build directory, so probes link the same CFITSIO build
+    # as the extension they exercise.
+    build_name = core.core_library_build_id().partition(" dir=")[2]
+    build_dir = Path(build_name) if build_name else repo_root / "build"
+    if build_dir.parent != repo_root / "build":
+        return None
     libs = [
         p
-        for p in repo_root.glob("build/*/libtorchfits_core.*")
+        for p in build_dir.glob("libtorchfits_core.*")
         if p.suffix in {".dylib", ".so"}
     ]
     if not libs:
         return None
-    build_dir = libs[0].parent
     archives = [
         p
         for p in build_dir.glob("cfitsio_build/libcfitsio.*")

@@ -48,7 +48,11 @@ trap 'rm -rf "$WORK"' EXIT
 # Each find result is checked before dirname, since dirname "" is "." and would
 # defeat the missing-build guard below.
 CFITSIO_DIR="extern/cfitsio"
-CORE_LIB="$(find build -maxdepth 2 \( -name 'libtorchfits_core.dylib' -o -name 'libtorchfits_core.so' \) 2>/dev/null | head -1)"
+CORE_BUILD="$("${PY_CMD[@]}" -c 'from torchfits import _core; print(_core.core_library_build_id().partition(" dir=")[2])')"
+CORE_LIB=""
+if [[ "$CORE_BUILD" == "$REPO"/build/* ]]; then
+  CORE_LIB="$(find "$CORE_BUILD" -maxdepth 1 \( -name 'libtorchfits_core.dylib' -o -name 'libtorchfits_core.so' \) 2>/dev/null | head -1)"
+fi
 CFITSIO_ARCHIVE=""
 [[ -n "$CORE_LIB" ]] && CFITSIO_ARCHIVE="$(find "$(dirname "$CORE_LIB")/cfitsio_build" -maxdepth 1 -name 'libcfitsio.a' 2>/dev/null | head -1)"
 
@@ -72,7 +76,7 @@ CFITSIO_LINK+=(-lz)
 if [[ -z "$CFITSIO_UNDEFINED" ]] || grep -Eq '^_?curl_' <<<"$CFITSIO_UNDEFINED"; then
   CFITSIO_LINK+=(-lcurl)
 fi
-RPATHS=(-Wl,-rpath,"$REPO/$(dirname "$CORE_LIB")" -Wl,-rpath,"$ENV_PREFIX/lib")
+RPATHS=(-Wl,-rpath,"$(dirname "$CORE_LIB")" -Wl,-rpath,"$ENV_PREFIX/lib")
 
 # --- fixture for the checks that need a FITS file on disk ------------------
 # test_fitsreader_threads requires >= 2 usable HDUs; test_open_for_write_conflict
