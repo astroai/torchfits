@@ -55,7 +55,12 @@ def test_the_harness_reports_and_keeps_a_failing_input(
     # undocumented exception in the child must each fail the run, keep the
     # input, and not stop the remaining inputs from being read.
     monkeypatch.setenv("TORCHFITS_FUZZ_SELFTEST", fault)
-    monkeypatch.setattr(fuzz, "HANG_S", 5.0)
+    if fault == "hang":
+        # Short enough to keep the test quick, long enough that a healthy
+        # read under ASan (several seconds on macOS) is not taken for a hang.
+        # The other faults keep the lane's own limit, so only the injected
+        # failure is reported.
+        monkeypatch.setattr(fuzz, "HANG_S", 30.0)
     monkeypatch.setattr(fuzz, "ARTIFACTS", str(tmp_path / "kept"))
     inputs = INPUTS[:2]
     out = fuzz.run_files(inputs, tmp_path)
