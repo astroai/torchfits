@@ -1,4 +1,4 @@
-"""Partial remote reads: fetch only the bytes a read needs (RC-5 / PF-3).
+"""Partial remote reads: fetch only the bytes a read needs.
 
 A read of an ``http(s)://`` or object-store (``s3://``, ``gs://``,
 ``az://``) URL is turned into a read of a *sparse local copy* (:mod:`.range_cache`): this module plans which byte ranges the local

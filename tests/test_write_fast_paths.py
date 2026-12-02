@@ -1,4 +1,4 @@
-"""Regression tests for the write fast paths (plan PF-9 / PF-12).
+"""Regression tests for the write fast paths.
 
 Each fast path must produce exactly the bytes and semantics of the path it
 replaces; these tests pin that, plus the mechanism (so a refactor that
@@ -327,7 +327,7 @@ def test_stream_batches_and_appends_round_trip(tmp_path):
 
 @pytest.mark.parametrize("dtype", [np.uint16, np.uint32])
 def test_unsigned_column_storage_has_no_widened_temporary(dtype):
-    """PF-12: uint16/uint32 columns become signed storage by a sign-bit flip
+    """Uint16/uint32 columns become signed storage by a sign-bit flip
     into one output buffer (the old path built an int32/int64 copy first)."""
     import tracemalloc
 

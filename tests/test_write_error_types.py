@@ -73,7 +73,7 @@ def test_plio_float_refusal_is_a_value_error_like_other_codec_refusals(tmp_path)
 
 
 def test_failed_column_write_stops_and_names_the_column(tmp_path):
-    # r8b-09: the column loop kept going on a poisoned CFITSIO status and
+    # the column loop kept going on a poisoned CFITSIO status and
     # reported only "Failed to write table data". It now stops at the first
     # failed column and names it with CFITSIO's reason.
     import numpy as np

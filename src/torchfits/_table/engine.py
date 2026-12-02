@@ -119,7 +119,7 @@ def _read_ranges_as_chunk(
     A segment that is empty or short for a non-empty range raises instead of
     fabricating rows: unreadable rows used to surface as zeros (tensors) or
     ``None`` (lists) and short list segments silently spliced the buffer
-    (r5a-06, A-14).
+    (A-14).
     """
     if hasattr(reader, "read_rows_raw"):
         return _read_raw_ranges_as_chunk(reader, col_list, ranges)

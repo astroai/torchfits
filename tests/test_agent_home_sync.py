@@ -7,7 +7,7 @@ and cannot distinguish "no test" from "tested via subprocess" — which is why
 the blind spot below survived. Every test here drives the module directly with
 ``MIRRORS`` pointed at a temporary tree.
 
-The blind spot (R2-064): ``plan()`` compared ``target.read_bytes() !=
+The blind spot: ``plan()`` compared ``target.read_bytes() !=
 source.read_bytes()`` and nothing else, so a mirrored ``*.sh`` hook that had
 lost its executable bit on the installed side was byte-identical and therefore
 "in sync". ``agent-home-check`` exited 0 on a hook the client cannot run.

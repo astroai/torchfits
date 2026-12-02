@@ -1,3 +1,11 @@
+# torchfits: API addition in cfileio.c and drvrfile.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §16.
+#
+# Add fits_get_diskfile_fd(): the OS descriptor behind a handle opened through
+# the file:// driver, or -1 for any other driver. torchfits fstat()s it to tie
+# cached metadata to the open file's version; it never reads, seeks or closes
+# it.
+#
 --- a/cfileio.c
 +++ b/cfileio.c
 @@ -389,6 +389,26 @@

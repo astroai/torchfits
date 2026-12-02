@@ -5,18 +5,20 @@ Maintainer runbook for cutting a release.
 **What each release may contain.** A minor release (`X.Y.0`) carries the new
 features, public API and behaviour changes. Patch releases (`X.Y.1` and
 later) carry only bug fixes, each with a regression test, and newer bundled
-CFITSIO: a new upstream release re-vendored with the local patches re-checked,
-or a security backport. No new features, public API or unrelated behaviour
-changes go into a patch release; they wait for the next minor release.
+CFITSIO: a new upstream release re-vendored with `extern/patches/` re-checked,
+or a security backport. No dependency floor is raised unless a fix or a
+CFITSIO update needs it. The changelog section of a patch release lists its
+fixes and names the bundled CFITSIO version and local patch count
+(`extern/VERSIONS.txt`, `extern/patches/`).
 
-**1.4.x.** After 1.4.0, every 1.4.x release is a patch release under this
-rule: bug fixes (each with a regression test) and CFITSIO updates (a new
-upstream release re-vendored with `extern/patches/` re-checked, each local
-patch dropped once upstream carries it). No dependency floor is raised
-unless a fix or a CFITSIO update needs it. The changelog section of every
-1.4.x release lists its fixes and names the bundled CFITSIO version and
-local patch count (`extern/VERSIONS.txt`, `extern/patches/`). New features
-wait for 2.0 (direct-to-GPU reads); there is no 1.5.
+1.4.0 is the last feature release of 1.x: 1.4.x releases are patch releases,
+and new features wait for 2.0 (direct-to-GPU reads). There is no 1.5.
+
+**CFITSIO updates.** Each local patch is dropped once the new upstream
+release carries it; `extern/patches/UPSTREAM.md` lists the drafted upstream
+reports. `src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO
+4.7.0's `imcomp_compress_tile()` and re-declares CFITSIO internals, so
+re-check it against the new release too.
 
 ## 0. Supported PyTorch range
 
@@ -70,13 +72,14 @@ e.g. `--prerelease rc1` renders `1.4.0rc1`, and `--check` / `check-lane` accept
 the rc state as that base version. A plain `--apply` (no `--prerelease`) always
 finalizes back to `torchfits_version`.
 
-**Release-candidate gate.** From 1.3.1 onward, every stable tag is preceded by
-an `rc` tag for the same version. The rc and the stable tag carry the same
-tree apart from the version strings. Publish `vX.Y.Zrc1`, run the gates and
-install checks against that artifact, then finalize and tag the stable
-version. The wheel, Comprehensive CI, and sanitizer runs must pass for the
-candidate commit on `main` before a stable build can proceed.
-Section 9 checks the source tree locally.
+**Release-candidate gate.** Every stable tag is preceded by an `rc` tag for
+the same version, and the stable tree differs from the last rc only in
+`docs/changelog.md`, `packaging/conda/recipe.yaml`, `pixi.toml`,
+`pyproject.toml` and `src/torchfits/__init__.py`
+(`scripts/check_release_rc.py`, which `build_wheels.yml` runs too). So every
+other change, including deleting the temporary files in `docs/work/`, lands
+before the final rc. The wheel, Comprehensive CI and sanitizer runs must
+pass for the rc commit on `main` before a stable build can proceed.
 
 `check-lane` fails unless all four files agree with
 `scripts/torch_support.json`, and when a workflow hard-codes a torch pin
@@ -95,7 +98,14 @@ edge docs must never name an unreleased version.
   pixi run changelog-update          # merge commits since the newest tag (deduped)
   pixi run changelog-check           # CI-style drift check
   ```
-  Generated bullets are a starting point — curate the prose afterwards.
+  For a release with many commits, write concise notes on user-visible
+  additions, fixes and upgrade requirements, then replace the stamped
+  section with them (`--curate` takes the stamped version and a Markdown file
+  whose headings are level 3 or deeper):
+
+  ```bash
+  pixi run python scripts/update_changelog.py --curate <version> --notes <file>
+  ```
 - When cutting a release, stamp the real version and date (this also refreshes
   the `[Unreleased]` / compare link refs at the bottom of the file and opens a
   fresh empty `## Unreleased`):
@@ -107,63 +117,26 @@ edge docs must never name an unreleased version.
 ## 3. Tests and gates
 
 ```bash
-pixi run preflight-push
-pixi run test
-pixi run ci-local
-pixi run release-gate
+pixi run current-source-gate
 ```
 
-All must pass. `preflight-push` includes `check-lane` (the version and torch
-floor agree with `scripts/torch_support.json`). CI tests `torch_tested`
-(`TORCH_TESTED_PIN`) on every Python and the floor (`TORCH_MIN_PIN`) on
-Python 3.13.
+It installs the locked environment, then runs `preflight-push` (lint, format,
+mypy, `check-lane`, `changelog-check`) and `ci-local` (rebuild, the full
+suite, then `release-gate`, which includes `docs-contract` and `docs-links`).
+CI tests `torch_tested` (`TORCH_TESTED_PIN`) on every Python and the floor
+(`TORCH_MIN_PIN`) on Python 3.13.
 
-## 4. Public-API freeze (SemVer 1.0 / breaking cuts)
-
-Before tagging a SemVer `1.0.0` (or any intentional breaking cut), run the
-release API freeze review under
-`.cursor/skills/release-api-freeze-review/` and fix drift between
+Before a minor release's first rc, run the public-API freeze review
+(`.cursor/skills/release-api-freeze-review/`) and fix drift between
 `docs/api*.md` and the exported surface.
 
-## 5. Correctness gates
+## 4. Benchmark evidence
 
-Covered by `release-gate`; re-run narrowly if needed:
+Benchmark runs, published CSVs and the parity matrix live in
+[torchfits-harness](https://github.com/astroai/torchfits-harness). Do not
+make new performance claims unless the run is archived there.
 
-```bash
-pixi run pytest tests/test_package_isolation.py tests/test_docs_integrity.py -q
-```
-
-Upstream parity smokes run in torchfits-harness.
-
-## 6. Benchmark evidence
-
-Benchmark runs, published CSVs, and the parity matrix live in
-[torchfits-harness](https://github.com/astroai/torchfits-harness).
-
-Repository: https://github.com/astroai/torchfits.
-
-**Publishing:** `astroai/torchfits` is registered on PyPI. A release-candidate
-tag push builds and validates the complete artifact matrix and creates a GitHub
-prerelease, but never uploads to PyPI. A stable tag push only builds and
-validates. After that workflow succeeds, run it manually from the exact stable
-tag with `publish=true`; the guarded jobs publish through OIDC on the `pypi`
-GitHub Environment and create the stable GitHub release. Fork runs cannot
-publish.
-
-Do not make new performance claims unless the benchmark run is archived in
-torchfits-harness.
-
-## 7. Parity and docs contract
-
-- [x] Parity and migration notes live in torchfits-harness. This repo's
-      [evaluation](evaluation.md) page points there.
-- [x] Core tests and the default environment do not import astropy or fitsio.
-- [x] README and docs do not claim torchfits ownership of WCS, sphere geometry,
-      HEALPix, or sky-domain simulation.
-- [x] Install docs still document CPU-only (no CUDA libs) and GPU torch index
-      recipes (install the PyTorch build first, then torchfits).
-
-## 8. Local artifact check (optional)
+## 5. Local artifact check (optional)
 
 Wheels (one cp311 wheel and one cp312-abi3 wheel, built in tar copies so the
 working tree stays clean), then each verified against the torch floor and the
@@ -183,63 +156,92 @@ pixi run build
 
 CANFAR CUDA tier (optional, soft-fail): see
 `scripts/verify_wheel_cuda_canfar.sh` (`TORCHFITS_WHEEL_URL` for unpublished
-wheels). Or a plain smoke of the published artifact:
+wheels). A wheel built and smoke-imported in a fresh venv:
 
 ```bash
 bash scripts/clean_install_smoke.sh
-# or manually:
-pip wheel . --no-deps --no-build-isolation -w dist
-twine check dist/*
 ```
 
-## 9. Tag and push
+## 6. Commit, merge and tag
+
+Releases are cut on `astroai/torchfits` `main`. In the maintainer checkout
+`origin` is the fork `sfabbro/torchfits` and `upstream` is
+`astroai/torchfits`.
+
+1. Stamp the version (section 1) and the changelog (section 2), then commit
+   only those five files:
+
+   ```bash
+   git add docs/changelog.md packaging/conda/recipe.yaml pixi.toml pyproject.toml src/torchfits/__init__.py
+   git commit -m "chore(release): torchfits X.Y.Z"
+   git fetch upstream --tags
+   pixi run python scripts/check_release_rc.py --version X.Y.Z   # stable: HEAD vs the last rc
+   git push origin main
+   ```
+
+   The subject must be a Conventional Commit (`changelog-check`); `chore`
+   keeps it out of the changelog.
+2. Open a PR from `sfabbro:main` into `astroai/torchfits` `main` and merge it
+   once CI is green:
+
+   ```bash
+   gh pr create -R astroai/torchfits --head sfabbro:main --title "chore(release): torchfits X.Y.Z" --body "..."
+   ```
+
+3. Tag the merged commit and push the tag to `upstream`:
+
+   ```bash
+   git fetch upstream
+   git tag vX.Y.Z upstream/main
+   git push upstream vX.Y.Z
+   ```
+
+   Then bring the fork's `main` level with `upstream/main` (`AGENTS.md`,
+   "Maintainer checkout").
+
+## 7. Build and publish
+
+The tag push runs `.github/workflows/build_wheels.yml`:
+
+1. The release gate checks the tag (`scripts/check_release_tag.py`), that it
+   matches `pyproject.toml`, and for a stable tag that the last rc's wheel
+   build and its CI and sanitizer runs on `main` succeeded and that the tree
+   differs from it only in the five release files (section 1).
+2. It runs the tests against the torch floor (pins from
+   `release_lane.py --print-pins`).
+3. It builds wheels without PyTorch: per platform (Linux x86_64 + aarch64,
+   macOS arm64) one `cp311` wheel and one `cp312-abi3` wheel, which
+   cibuildwheel tests on every later CPython (on macOS cp315 against torch
+   2.15+, because the 2.12–2.14 cp315 macOS wheels are ABI-broken —
+   [pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)).
+4. It builds the source archive with vendoring disabled, to verify that its
+   pinned CFITSIO tree is enough for an offline build.
+5. It installs the built wheels of every platform on Python 3.11 (the
+   `cp311` wheel) and Python 3.13 (the `cp312-abi3` wheel), with PyTorch
+   pinned to the floor (`TORCH_MIN_PIN`) and to `torch_tested`
+   (`TORCH_TESTED_PIN`), and runs `scripts/cibw_test.sh` on them from outside
+   the checkout (job `test_wheels`, which asserts the installed wheel's tag).
+6. It validates the artifacts' contents, metadata, tags and Linux linkage and
+   writes a manifest.
+
+An **rc tag** push then creates a GitHub prerelease with the wheels, the
+sdist and the manifest. A **stable tag** push only builds and validates.
+To publish, run the workflow manually from `astroai/torchfits` with the
+exact stable tag and `publish=true`:
 
 ```bash
-pixi run python scripts/check_release_rc.py --version X.Y.Z
-git add -A
-git commit -m "release: vX.Y.Z"
-git tag vX.Y.Z
-git push origin main --tags
+gh workflow run build_wheels.yml -R astroai/torchfits -f tag=vX.Y.Z -f publish=true
 ```
 
-## 10. Publish
+That run uploads the wheels to [PyPI](https://pypi.org/project/torchfits/)
+through OIDC trusted publishing (the `pypi` Environment; there is no API
+token) and creates the GitHub release. The sdist goes to the GitHub release
+only, not to PyPI. Fork runs cannot publish.
 
-Create a GitHub release for `vX.Y.Z` with **user-facing** notes (not an
-internal checklist). Prefer writing the body yourself over
-`generate_release_notes` alone.
-
-Suggested shape:
-
-1. **Install** — `pip install torchfits==X.Y.Z`, Python / PyTorch versions, docs URL.
-2. **Highlights** — what a user can do now, with short copy-paste examples.
-3. **Breaking changes** — before/after table when needed.
-4. **Links** — changelog, compare URL, PR.
-
-Do **not** lead with review filenames, logo changes, or bench run IDs unless
-they are the product. Put evidence in the changelog / docs site.
-
-Publishing triggers `.github/workflows/build_wheels.yml`, which:
-
-1. Runs tests against the torch floor (pins from
-   `release_lane.py --print-pins`).
-2. Builds wheels without PyTorch: per platform (Linux x86_64 + aarch64, macOS
-   arm64) one `cp311` wheel and one `cp312-abi3` wheel, which cibuildwheel
-   tests on every later CPython (on macOS cp315 against torch 2.15+, because
-   the 2.12–2.14 cp315 macOS wheels are ABI-broken —
-   [pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)). An
-   sdist is attached to the GitHub Release only — **not** uploaded to PyPI.
-3. Builds the included source archive with vendoring disabled to verify that
-   its pinned CFITSIO tree is sufficient for an offline build.
-4. Installs the built wheels of every platform — Linux x86_64, Linux aarch64
-   (native `ubuntu-24.04-arm` runners) and macOS arm64 — on Python 3.11 (the
-   `cp311` wheel) and Python 3.13 (the `cp312-abi3` wheel) (job `test_wheels`,
-   which asserts the installed wheel's tag) with PyTorch pinned to the floor
-   (`TORCH_MIN_PIN`) and to
-   `torch_tested` (`TORCH_TESTED_PIN`) and runs `scripts/cibw_test.sh` on them
-   from outside the checkout. Nothing is published unless every cell passes.
-5. Uploads **wheels** to [PyPI](https://pypi.org/project/torchfits/) via
-   OIDC trusted publishing (`id-token: write` on the `pypi` Environment).
-   There is no `password:` / `PYPI_API_TOKEN` in the workflow.
+The release body is the version's section of `docs/changelog.md`, extracted
+by `scripts/release_notes.py` (an unstamped rc falls back to `## Unreleased`);
+GitHub appends its generated PR list. Curate the changelog section
+(section 2), not the release page.
 
 `Comprehensive CI` builds one wheel per PR (job `Wheel smoke`) and asserts the
 packaging contract before any tag exists: the native extension and
@@ -262,7 +264,7 @@ CIBW_ARCHS=aarch64 bash scripts/cibuildwheel.sh
 bash scripts/verify_wheel_cuda_canfar.sh     # CUDA torch vs the CPU-linked wheel
 ```
 
-## 11. Post-release verification
+## 8. Post-release verification
 
 These checks intentionally remain unchecked in a development checkout. Run
 them only after the tagged release and its package/docs deployments exist.

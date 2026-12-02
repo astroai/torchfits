@@ -305,7 +305,7 @@ def test_ascii_insert_column_infers_ascii_tform(tmp_path):
 def test_rewrite_temp_cleanup_failure_is_logged_not_swallowed(
     tmp_path, monkeypatch, caplog
 ):
-    # r5b-08: a temp file the rewrite cannot remove used to vanish into a
+    # a temp file the rewrite cannot remove used to vanish into a
     # bare ``except Exception``; it is now a logged warning, and the edit
     # itself still lands.
     import logging

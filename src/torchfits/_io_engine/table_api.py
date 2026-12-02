@@ -651,7 +651,7 @@ def read_table(
     # branch wraps its thin read in a broad ``except``, so a parameter
     # ValueError was caught and re-read as "thin path unavailable"; the
     # fallback then re-derived the answer by a different route and returned
-    # rows for a request the non-where path rejects (r2-018).
+    # rows for a request the non-where path rejects.
     if int(start_row) < 1:
         raise ValueError("start_row must be >= 1 (FITS uses 1-based indexing)")
     if int(num_rows) < -1:

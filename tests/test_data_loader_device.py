@@ -1,4 +1,4 @@
-"""ML-5: payload/padded collation, shape buckets, seeding and device prefetch."""
+"""Payload/padded collation, shape buckets, seeding and device prefetch."""
 
 from __future__ import annotations
 

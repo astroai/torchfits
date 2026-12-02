@@ -1,3 +1,10 @@
+# torchfits: fix in drvrnet.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §10.
+#
+# http_open_network() split user:password@host at the first '@' anywhere in
+# the URL, so an '@' in the path or query sent the request to another host.
+# Only an '@' inside the authority now separates userinfo.
+#
 --- a/drvrnet.c
 +++ b/drvrnet.c
 @@ -259,6 +259,7 @@

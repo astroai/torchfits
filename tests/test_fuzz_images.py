@@ -1,4 +1,4 @@
-"""Seeded differential fuzzing of the image read/write paths (plan RE-1).
+"""Seeded differential fuzzing of the image read/write paths.
 
 Random images (every dtype, 1-3 axes, odd sizes, NaN) are written and read
 back through every path, which must agree: ``read`` with and without mmap

@@ -1,4 +1,4 @@
-"""Astronomy-aware augmentation (plan ML-6): flips/turns, crops, cutouts,
+"""Astronomy-aware augmentation: flips/turns, crops, cutouts,
 flux-conserving rebinning and ivar noise.
 
 Checked against numpy references, for flux and variance conservation, for

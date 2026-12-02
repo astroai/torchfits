@@ -1,4 +1,4 @@
-"""Fault injection against real servers and processes (RC-7).
+"""Fault injection against real servers and processes.
 
 A fault-injecting HTTP server (``_fault_http_server.py``, out of process) and,
 when available, a local MinIO (``minio`` on PATH, ``$MINIO_BINARY``, or
@@ -658,7 +658,7 @@ def test_a_forked_child_does_not_keep_its_parents_cache_lock(cache):
 
 def test_every_read_api_accepts_object_store_urls(s3, cache, tmp_path, monkeypatch):
     """read / read_subset / read_header / table reads / scans of s3:// URLs go
-    through the partial-read engine (RC-1 + RC-5), bit-identical to local."""
+    through the partial-read engine, bit-identical to local."""
     import numpy as np
 
     import torchfits

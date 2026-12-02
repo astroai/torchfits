@@ -1,13 +1,16 @@
-Bound every write of the HCOMPRESS bit-stream encoder by the output buffer.
-
-output_nbits/output_nybble/done_outputing_bits clamped the byte counter at
-noutmax but still stored outfile[noutchar], one byte past the end once it
-was reached, and output_nnybble (the bit-plane bitmap writer) had no bound
-at all: compressing a small tile of high-entropy 32-bit integers (e.g. a 4x4
-tile of full-range int32) ran past the nx*4.4+26-byte tile buffer and
-corrupted the heap. Writes past the buffer are now dropped; the encoder
-already reports the full buffer (status 413) when the counter reaches noutmax.
-
+# torchfits: fix in fits_hcompress.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §3.
+#
+# Bound every write of the HCOMPRESS bit-stream encoder by the output buffer.
+#
+# output_nbits/output_nybble/done_outputing_bits clamped the byte counter at
+# noutmax but still stored outfile[noutchar], one byte past the end once it
+# was reached, and output_nnybble (the bit-plane bitmap writer) had no bound
+# at all: compressing a small tile of high-entropy 32-bit integers (e.g. a 4x4
+# tile of full-range int32) ran past the nx*4.4+26-byte tile buffer and
+# corrupted the heap. Writes past the buffer are now dropped; the encoder
+# already reports the full buffer (status 413) when the counter reaches noutmax.
+#
 --- a/fits_hcompress.c
 +++ b/fits_hcompress.c
 @@ -1122,9 +1122,12 @@

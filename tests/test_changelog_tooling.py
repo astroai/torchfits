@@ -392,3 +392,17 @@ def test_check_fails_on_nonconventional_subject(tmp_path, monkeypatch, capsys) -
     git("commit", "-qam", "Tweak the thing")
     assert changelog.main(["--check"]) == 1
     assert "Tweak the thing" in capsys.readouterr().out
+
+
+def test_curated_release_preserves_neighbours_and_link_references() -> None:
+    before = "# Changelog\n\n## Unreleased\n\n## [1.4.0rc2] — 2026-12-01\n\n"
+    after = "## [1.3.3] — 2026-11-20\n\nOlder notes\n\n[1.4.0rc2]: https://example.com/rc2\n"
+    old = before + "Old generated bullets\n\n" + after
+    notes = "### Fixed\n\n- Preserve scaled image values.\n"
+    updated = changelog.curate_release(old, "1.4.0rc2", notes)
+    assert updated == before + notes + "\n" + after
+    assert changelog.curate_release(updated, "1.4.0rc2", notes) == updated
+    with pytest.raises(ValueError, match="no changelog section"):
+        changelog.curate_release(old, "1.4.0", notes)
+    with pytest.raises(ValueError, match="headings"):
+        changelog.curate_release(old, "1.4.0rc2", "## Another release")

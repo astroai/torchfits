@@ -6,24 +6,6 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 
 ---
 
-## Which reader?
-
-| Goal | Call | Returns | mmap default |
-|---|---|---|---|
-| Image / cube / spectrum | `read_tensor(path, hdu=0)` | `torch.Tensor` | `True` |
-| Catalog as Arrow | `table.read(path, hdu=1, where=…)` | `pyarrow.Table` | `True` |
-| Columns as tensors | `table.read_torch(path, hdu=1)` | scalar columns as tensors; VLA columns use list/tuple values | `"auto"` |
-| Polars | `table.read_polars(path, hdu=1)` | `FITSPolarsFrame` wrapper | (via `table.read`) |
-
-`table.read_arrow` is an alias for `table.read`.
-
-**Caches.** Clear in-process I/O metadata with `clear_file_cache()` /
-`get_cache_performance()`. Wipe everything (in-process + disk roots) with
-`clear_all_caches()`. Disk roots and dataset sizing live under
-`torchfits.cache`. See [Core I/O → Cache Utilities](api-core-io.md#cache-utilities).
-
----
-
 ## Quick Paths
 
 ### Images and Files
@@ -61,9 +43,9 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 
 | Goal | Entry point | Reference |
 |---|---|---|
-| Read dataframe (Arrow) | `table.read(path, hdu=1, columns=None, where=None)` | [Tables](api-tables.md#tableread) |
+| Read dataframe (Arrow) | `table.read(path, hdu=1, columns=None, where=None, mmap=True)` | [Tables](api-tables.md#tableread) |
 | Stream dataframe batches | `table.scan(path, hdu=1, batch_size=65536)` | [Tables](api-tables.md#tablescan) |
-| Dataframe columns as tensors | `table.read_torch(path, hdu=1, columns=None)` | [Tables](api-tables.md#tableread_torch) |
+| Dataframe columns as tensors | `table.read_torch(path, hdu=1, columns=None, mmap="auto")` | [Tables](api-tables.md#tableread_torch) |
 | Stream tensor-column chunks | `table.scan_torch(path, hdu=1, batch_size=65536, where=None)` | [Tables](api-tables.md#tablescan_torch) |
 | Write a table | `table.write(path, data, overwrite=False)` | [Tables](api-tables.md#tablewrite) |
 | Convert a table to Parquet / CSV / Arrow / VOTable | `table.write_parquet(dest, path)` / `write_csv` / `write_ipc` / `write_votable` | [Tables](api-tables.md#convert-to-parquet-csv-or-arrow) |
@@ -75,8 +57,6 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | DuckDB SQL | `table.duckdb_query(path, sql, hdu=1)` | [Tables](api-tables.md#duckdb) |
 | FITS time columns as timestamps | `table.read(path, time_columns=True)` | [Tables](api-tables.md#time-columns) |
 | Members of a grouping table | `table.group_members(path)` | [Tables](api-tables.md#grouping-tables) |
-
-Destination-qualified spelling of `table.read` (same object): `table.read_arrow`.
 
 | Goal | Entry point | Reference |
 |---|---|---|
@@ -90,7 +70,7 @@ Destination-qualified spelling of `table.read` (same object): `table.read_arrow`
 | Goal | Entry point | Reference |
 |---|---|---|
 | Reset in-process + disk caches | `clear_all_caches()` | [Core I/O](api-core-io.md#cache-utilities) |
-| Evict one file's cached state | `clear_file_cache(data=True, ..., cpp=True)` | [Core I/O](api-core-io.md#cache-utilities) |
+| Clear in-process I/O caches | `clear_file_cache(data=True, ..., cpp=True)` | [Core I/O](api-core-io.md#cache-utilities) |
 | Cache hit / eviction counters | `get_cache_performance()` | [Core I/O](api-core-io.md#cache-utilities) |
 | Stage remote / shared-filesystem files to local disk | `stage(sources, to=None, workers=32)` | [Remote](api-remote.md#stage) |
 | Cache budget, node-local tier, offline mode | `cache.set_cache_policy(max_bytes=..., offline=...)` | [Remote](api-remote.md#budget-pinning-offline) |
@@ -173,18 +153,11 @@ The root `torchfits.__all__` (public surface; see `__all__`):
 - **Interop:** `to_astropy`, `to_pandas`, `to_arrow`, `to_polars`
 - **HDU types:** `Header`, `Card`, `HDUList`, `TensorHDU`, `TableHDU`,
   `TableHDURef`
-- **Exceptions:** `HDUNotFoundError` (unknown EXTNAME or HDU index out of
-  range; see [Missing files and HDUs](api-core-io.md#missing-files-and-hdus)),
-  `UnknownColumnError` (a table column name the table does not have) and
-  `ColumnExistsError` (a new column name the table already has; both are
-  documented in [Table Reference](api-tables.md)), `HDUTypeError` (an image
-  HDU given to a table call, or the reverse), `KeywordNotFoundError` (a header
-  keyword the HDU does not carry), `FITSFormatError` (not a FITS file) and its
-  subclass `TruncatedFITSError` (a file shorter than its headers declare),
-  `QuantizeError` (an invalid `quantize=`), the remote and cache errors
+- **Exceptions:** `TorchFitsError`, `HDUNotFoundError`, `HDUTypeError`,
+  `KeywordNotFoundError`, `UnknownColumnError`, `ColumnExistsError`,
+  `FITSFormatError`, `TruncatedFITSError`, `QuantizeError`,
   `TransientFetchError`, `SourceAuthError`, `HttpBlockedError`,
-  `OfflineError`, `CacheFullError` and `IntegrityError`, and
-  `TorchFitsError`, the common base of all of them; see
+  `OfflineError`, `CacheFullError`, `IntegrityError`; see
   [Errors](api-core-io.md#errors)
 - **Progress:** `Progress`, the event a `progress=` callback receives; see
   [Progress and cancellation](api-core-io.md#progress-and-cancellation)
@@ -216,9 +189,9 @@ against the live annotations, so it cannot drift.
 | `torchfits.read()` | `Any`: a `torch.Tensor` for an image HDU, a `dict[str, Tensor]` of columns for a table, `RandomGroups` for random groups; a `(data, Header)` pair with `return_header=True` |
 | `torchfits.read_tensor()` | `Tensor`, or `tuple[Tensor, Header]` with `return_header=True` |
 | `torchfits.read_subset()` | `Tensor` |
-| `torchfits.read_hdus()` | `list[Any]`: one `read()` result per requested HDU |
+| `torchfits.read_hdus()` | `list[Any]`: a `list[Tensor]` of the requested image HDUs, or `(list[Tensor], list[Header])` with `return_header=True` |
 | `torchfits.read_batch()` | `list[Tensor]` |
-| `torchfits.read_batch_info()` | `Any`: a `dict` (`num_files`, `existing_files`, ...) |
+| `torchfits.read_batch_info()` | `Any`: a `dict` with `num_files` and `existing_files` |
 | `torchfits.open_subset_reader()` | `SubsetReader` (reusable cutout reader) |
 | `torchfits.open_table_reader()` | `TableReaderHandle` (reusable table reader) |
 | `torchfits.open()` | `HDUList` |
@@ -333,24 +306,24 @@ against the live annotations, so it cannot drift.
 | `Header` | Dict-like FITS header preserving card order and semantics |
 | `Card` | Single FITS header card: `Card(key, value, comment)` |
 
-`TableHDU.head(n)` requires `n >= 0` and raises `ValueError` otherwise.
-`TableHDURef.head(n)` treats a negative `n` as a count from the end of the
-current row window.
-
-Row windows, projections and batching share one contract:
-
-| Call | Rule |
-|---|---|
-| `TableHDURef(row_slice=...)`, `read(row_slice=...)`, `head()` | The window is normalized once by the shared rule, so `num_rows` / `len(ref)` accept **exactly** the windows `read()` accepts and refuse the rest with the same message: `start >= 0`, non-negative `stop`, `step == 1`, `(start, stop)` tuple |
-| `TableHDURef.select(cols)` / `TableHDURef(columns=...)` | `cols` must name at least one column. An empty list is refused with `ValueError` — the read path treats an empty projection as *unset*, so it cannot mean "no columns" |
-| `TableHDU.iter_rows(batch_size)` / `TableHDURef.iter_rows(batch_size)` | `batch_size >= 1`, else `ValueError: batch_size must be > 0` (both implementations, same message) |
-| `Header.update(other_header)` | Card-lossless: comments and repeated `HISTORY` / `COMMENT` lines are preserved, and a duplicated value keyword keeps its **first** occurrence. Mapping / card-sequence / keyword arguments are unchanged |
-| `Header.copy()`, `h \| other`, `h \|= other`, `copy.copy` / `copy.deepcopy` / `pickle` | Return or keep a `Header` with the full card list (comments, every `HISTORY` / `COMMENT` line); `\|` and `\|=` merge like `update()`, so the merged keywords are written |
-| `TableHDU.num_rows` | Derived from the column data when the table has columns, else from the header's `NAXIS2`; the header-derived form tracks `Header` edits |
-| Long header string values | A value over 68 chars is stored as a `LONGSTRN` `&`+`CONTINUE` chain. `read_header(path, hdu)[key]`, `open(path)[hdu].header[key]` and the matching `Card` in `Header.cards` return the **same** characters for every content — including a chain that looks numeric (`'1234…'`) or complex (`'(1.5,2.5)…'`). A `&` with no CONTINUE after it stays literal content. `HIERARCH` keywords chain the same way. A CONTINUE card that does not directly follow a string value (after a number or a `COMMENT` card, say) is kept as its own `CONTINUE` card. A comment on a CONTINUE card is the keyword's comment. Writes add `LONGSTRN = 'OGIP 1.0'` once to a header that holds such a chain |
-| `HIERARCH` keywords | A keyword longer than 8 characters or containing spaces (`"ESO DET CHIP NAME"`, or spelled `"HIERARCH ESO DET CHIP NAME"`) is written as an ESO `HIERARCH` card, upper-cased, and read back under its bare name (`header["ESO DET CHIP NAME"]`); writing a header read back reproduces the same cards |
-| In-place header edits | `write_checksums()`, `update_header()` and `torchfits setkey` write cards into the header's blank padding when they fit, changing no other byte of the file. An edit that needs another 2880-byte header block is made on a copy that replaces the file atomically (the file gets a new inode; hard links keep the old content) instead of shifting the data inside the file |
-| `to_arrow` / `to_polars` `vla_policy` | `"list"` or `"drop"`, checked before the data is walked (so a typo is refused even for a table with no VLA column). `to_pandas` spells its own `"object"` / `"drop"` |
+- `TableHDU.head(n)` requires `n >= 0` and raises `ValueError` otherwise;
+  `TableHDURef.head(n)` treats a negative `n` as a count from the end of the
+  current row window.
+- `TableHDURef(row_slice=...)`, `read(row_slice=...)` and `head()` accept
+  the same row windows: a `(start, stop)` tuple or a slice with
+  `start >= 0`, a non-negative `stop` and step 1.
+- `TableHDURef.select(cols)` and `TableHDURef(columns=...)` need at least
+  one column; an empty list raises `ValueError`.
+- `iter_rows(batch_size)` on `TableHDU` and `TableHDURef` needs
+  `batch_size >= 1`, else `ValueError`.
+- `Header.update(other_header)` keeps comments and every repeated
+  `HISTORY` / `COMMENT` line; a duplicated value keyword keeps its first
+  occurrence. `h | other` and `h |= other` merge the same way, and
+  `Header.copy()`, `copy.copy`, `copy.deepcopy` and `pickle` keep the full
+  card list.
+- `to_arrow` / `to_polars` take `vla_policy="list"` or `"drop"`
+  (`to_pandas`: `"object"` or `"drop"`); any other value raises
+  `ValueError`, even for a table with no VLA column.
 
 ---
 

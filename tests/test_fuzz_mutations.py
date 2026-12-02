@@ -1,4 +1,4 @@
-"""Seeded fuzzing of in-place table mutations against a numpy model (RE-1).
+"""Seeded fuzzing of in-place table mutations against a numpy model.
 
 A random table (every integer width, floats with NaN, strings, vectors, TDIM
 cells, TNULL, scaled, logical and VLA columns) takes a random sequence of

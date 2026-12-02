@@ -1,4 +1,4 @@
-"""Move loader batches to a device ahead of the training step (ML-5)."""
+"""Move loader batches to a device ahead of the training step."""
 
 from __future__ import annotations
 

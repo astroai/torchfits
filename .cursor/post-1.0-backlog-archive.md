@@ -4,6 +4,16 @@ Entries moved out of [`post-1.0-backlog.md`](post-1.0-backlog.md) because they
 are fixed, moot, or record state that no longer holds. Kept for history; do not
 work from this file.
 
+## Archived 2026-12-02 (1.4.0 final rc)
+
+- **1.4.0 plan** (`docs/work/1.4.0-best-in-class.md`, with the handoff,
+  last tracked at `f8d345bb`) — done: every milestone shipped by rc3. Its
+  decisions are under "Decisions" in the backlog; the CANFAR and harness
+  validation it left is the backlog's "Post-1.4.0 validation" item, and its
+  RE-5 upstreaming is the "CFITSIO upstreaming" item.
+- **`imexpr` / STILTS-style expression CLI** — dropped (decision in the
+  backlog).
+
 ## Archived 2026-11-28 (table reader split and narrow-table reads)
 
 - **Re-benchmark narrow-table buffered reads vs fitsio** — done; fixed in
@@ -19,7 +29,8 @@ work from this file.
   allocation per read up to 32 MiB. 1-column projections (0.53 -> 0.38),
   `where=` (7.2 -> 4.8), n20 / w8 full reads and the 10-row read (~10 us at
   the binding) unchanged or faster within noise. No strided per-column read
-  was needed. Same-`case_id` harness numbers are still to be recorded.
+  was needed. These are local measurements; no same-`case_id` harness run
+  was recorded, and none is tracked.
 - **`table_reader.h` split / persistent `TableReader` direct I/O by path** —
   done. `f633cf2` splits the 3773-line header-only class into a declaration
   and six translation units (layout, read, buffered, mmap, filter, VLA)
@@ -159,7 +170,7 @@ Hashes are on the integrated branch (`fix/assessment-wave`, then `main`).
   this repo: throughput reporting lives in torchfits-harness.
 - "Arena decode and the `table_reader.h` / `write_api.py` splits stay out of
   1.2" — arena: not doing (see above); `write_api.py`: `b45ed19`;
-  `table_reader.h`: still open in the backlog.
+  `table_reader.h`: `f633cf2` (archived 2026-11-28 above).
 - `tests/test_remote_resume.py` Barrier + sleep note — not a race (moot).
 - Struck before this pass: r8b-10 (#259), r1c-12, r1c-14, r1b-10, r4a-15,
   r4b-13, r5c-09, r5a-12 / r5b-07 / r5c-15, r5b-05, r6a-07, r7c-24.
@@ -175,18 +186,18 @@ Hashes are on the integrated branch (`fix/assessment-wave`, then `main`).
 
 ### 1.2 audit deferrals, verified fixed or moot
 
-- r1b-08 — `docs/api-core-io.md` shows `read_extname(path, hdu=1)`; `io.read_extname` defaults `hdu=0`.
-- r1c-11 — `docs/api-tables.md` predicate helpers omit `where_identifier_re` (it is in `where.__all__`).
-- r3a-16 — `FitsSpectrumDataset` accepts `mmap=` and does not pass it to `read_torch`.
-- r4a-14 — `image_meta._cache_get` / `_cache_set` and `subset.read_subset` have no callers.
-- r5c-12 — `table.write_csv` / `table.write_ipc` are in `table.__all__` and have no docs section.
-- r7c-15 — `arith -o <same path>` is allowed. The read finishes before the write, so it is in-place rather than corrupt.
-- r7c-17 — `compress` then `decompress` of a single-image file yields an empty primary plus an image extension.
-- r7c-21 — a header dict whose commentary value is a list (`{"HISTORY": ["h1", "h2"]}`) hits `std::bad_cast` in card replay.
-- r11a-07 — `tests/test_bench_suites.py` pins source text with `inspect.getsource`.
-- r11a-08 — `TestCaching.test_cache_clearing` calls `get_cache_performance()` and asserts nothing.
-- r11a-09 — `test_clear_cache_disk_true_parameter` calls `clear_cache(disk=False)`.
-- r11a-10 — `tests/test_api.py` repeats the `mode="invalid"` block.
+- r1b-08 — `docs/api-core-io.md` showed `read_extname(path, hdu=1)` while `io.read_extname` defaults `hdu=0`. Fixed: the page shows `hdu=0`.
+- r1c-11 — `docs/api-tables.md` predicate helpers omitted `where_identifier_re`. Moot: the symbol no longer exists.
+- r3a-16 — `FitsSpectrumDataset` accepted `mmap=` without passing it on. Fixed: its reads pass `mmap=self.mmap`.
+- r4a-14 — `image_meta._cache_get` / `_cache_set` and `_io_engine.subset.read_subset` had no callers. The cache helpers are gone; `_io_engine/subset.py: read_subset` is still uncalled (dead code, not a defect).
+- r5c-12 — `table.write_csv` / `table.write_ipc` had no docs section. Fixed: `docs/api-tables.md` documents both.
+- r7c-15 — `arith -o <same path>` was allowed. Fixed: an output that names an input is refused with exit 2 (`tests/test_cli_same_path_refusal.py`).
+- r7c-17 — `compress` then `decompress` of a single-image file yielded an empty primary plus an image extension. Fixed: `decompress` restores the primary image layout (`tests/test_cli_audit_fixes.py::test_decompress_restores_primary_image_layout`).
+- r7c-21 — a header dict whose commentary value is a list (`{"HISTORY": ["h1", "h2"]}`) hit `std::bad_cast` in card replay. Fixed: a list writes one card per line (`tests/test_header_history_list.py`).
+- r11a-07 — `tests/test_bench_suites.py` pinned source text with `inspect.getsource`. Moot: the file is gone (benchmarks live in torchfits-harness).
+- r11a-08 — `TestCaching.test_cache_clearing` asserted nothing. Moot: the test is gone.
+- r11a-09 — `test_clear_cache_disk_true_parameter` called `clear_cache(disk=False)`. Fixed: it calls `disk=True` (`tests/test_clear_all_caches.py`).
+- r11a-10 — `tests/test_api.py` repeated the `mode="invalid"` block. Moot: the file is gone.
 - Image BSCALE/BZERO accumulation is float32 for 1.2 (`read_full_scaled_cpu`). The float64 image path is 2.0.
   — Stale: scaled BITPIX=32/64 images are read as float64 since 1.3 (`docs/compatibility.md`).
 

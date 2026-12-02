@@ -4,12 +4,6 @@ A curated catalog of runnable astronomical examples, from survey mosaic processi
 
 All example scripts live in the `examples/` directory of the repository, and are mirrored in [`published-examples/`](published-examples/README.md).
 
-To run the automated validation suite across all example scripts:
-
-```bash
-python examples/test_examples.py
-```
-
 ---
 
 ## Sample Data Sources
@@ -29,6 +23,9 @@ bash scripts/fetch_cfht_megacam_sample.sh
 # Fetch CFHT MegaPipe survey mosaic stacks (~5.3 GB)
 bash scripts/fetch_cfht_megapipe_sample.sh
 ```
+
+Samples download into `TORCHFITS_SAMPLE_CACHE` when it is set, otherwise
+into the torchfits cache.
 
 ---
 
@@ -166,13 +163,14 @@ torchfits.write("packed_int16.fits", image_float, quantize="robust", overwrite=T
 | [`example_image_cutouts.py`](published-examples/example_image_cutouts.py) | Bounding box cutouts with `read_subset` and `open_subset_reader` |
 | [`example_cube.py`](published-examples/example_cube.py) | 3D radio and spectral data cube slicing |
 | [`example_image_mef.py`](published-examples/example_image_mef.py) | Multi-extension inspection and named HDU extraction |
-| [`example_m13_stack.py`](published-examples/example_m13_stack.py) | Multi-frame exposure stacking and median coaddition |
+| [`example_m13_stack.py`](published-examples/example_m13_stack.py) | Multi-frame exposure stacking and mean coaddition |
 | [`example_mef_header.py`](published-examples/example_mef_header.py) | Navigating complex headers across multi-CCD files |
 | [`example_cutout_wcs_write.py`](published-examples/example_cutout_wcs_write.py) | Extracting sub-regions and updating `CRPIX` astrometry keywords |
 | [`example_manga_logcube.py`](published-examples/example_manga_logcube.py) | SDSS MaNGA IFU datacubes (`FLUX`, `IVAR`, `MASK`, `WAVE`) |
 | [`example_megacam_mef_cutouts.py`](published-examples/example_megacam_mef_cutouts.py) | Parallel cutouts from CFHT MegaCam 36-CCD mosaics |
 | [`example_quantize_int16.py`](published-examples/example_quantize_int16.py) | Robust 16-bit quantization for images and table columns |
 | [`example_fpack_compression.py`](published-examples/example_fpack_compression.py) | fpack-style tile compression: `tile_shape=`, `quantize_level=`, `quantize_method=`, `dither_seed=`, `int_to_float=`, and `torchfits compress -t/-q/--int-to-float` |
+| [`example_identity_stress.py`](published-examples/example_identity_stress.py) | Asserts the same pixels and columns through every write/read path: `write`/`write_tensor`/`HDUList`, tensor dicts, `scan` batch sizes, `where=` row counts, `uint16`, VLA + 2-d columns, `RICE_1` and `GZIP_1` |
 
 ### Tables & Catalogs
 
@@ -193,17 +191,6 @@ torchfits.write("packed_int16.fits", image_float, quantize="robust", overwrite=T
 | [`example_staged_cutouts.py`](published-examples/example_staged_cutouts.py) | `FitsStagedCutoutIterableDataset`: background prefetch of the next survey mosaic, bounded scratch staging, `DataLoader` integration |
 | [`example_streaming_cubes_spectra.py`](published-examples/example_streaming_cubes_spectra.py) | `FitsCubeIterableDataset` and `FitsSpectrumIterableDataset` for constant-memory IFU cubes and multi-arm spectra |
 | [`example_lazy_table_dataset.py`](published-examples/example_lazy_table_dataset.py) | `FitsTableDataset(lazy=True)`: block-cached random access to a catalog that need not fit in memory, shuffled across `DataLoader` workers |
-
-### Correctness Cookbooks & Harnesses
-
-These are assertion-driven rather than illustrative: every check below raises on
-failure, so the smoke suite reports a broken read or write instead of printing it.
-
-The fitsio and CCfits cookbooks live in [torchfits-harness](https://github.com/astroai/torchfits-harness).
-
-| Script | What it asserts |
-|---|---|
-| [`example_identity_stress.py`](published-examples/example_identity_stress.py) | The same pixels and columns through every write/read path: `write`/`write_tensor`/`HDUList`, tensor dicts, `scan` batch sizes, `where=` row counts, `uint16`, VLA + 2-d columns, `RICE_1` and `GZIP_1` |
 
 ### Machine Learning & Preprocessing
 
@@ -230,19 +217,12 @@ The fitsio and CCfits cookbooks live in [torchfits-harness](https://github.com/a
 | [`gallery_images.py`](published-examples/gallery_images.py) | image before/after PNGs |
 | [`gallery_tables_lc.py`](published-examples/gallery_tables_lc.py) | light-curve / table plots |
 
-Samples use `TORCHFITS_SAMPLE_CACHE` when set, otherwise torchfits' normal
-cache precedence. `examples/test_examples.py` sets `TORCHFITS_EXAMPLE_FAST=1`
-for every example under CI, and unconditionally for
-`example_megacam_cr_denoise.py`, to skip downloads and bound its training run.
-The runner also refuses to start under `PYTHONOPTIMIZE`, which would delete the
-assertions most of these examples are built from.
-
 ### Out of gallery
 
 These are published alongside the gallery but are not themselves part of the
 image/table figure pipeline:
 
 - [`desi_shaped_spectrum.py`](published-examples/desi_shaped_spectrum.py) — DESI-shaped multi-arm spectrum demo ([API data](api-data.md))
-- [`cli/make_rgb_demo.py`](published-examples/cli/make_rgb_demo.py) — synthetic RGB collage generator for CLI recipes ([CLI recipes](cli-recipes.md))
+- [`cli/make_rgb_demo.py`](published-examples/cli/make_rgb_demo.py) — synthetic RGB collage for `torchfits convert --to png` ([`convert`](cli.md#convert))
 - [`cli/imstat_imarith.sh`](published-examples/cli/imstat_imarith.sh) — `imstat`/`imarith`-style walk through nine `torchfits` CLI subcommands on the HorseHead sample
-- [`test_examples.py`](published-examples/test_examples.py) — the smoke runner itself: it executes every other example on this page and is the gate `docs-contract` runs
+- [`test_examples.py`](published-examples/test_examples.py) — runs every example on this page

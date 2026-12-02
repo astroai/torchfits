@@ -1,4 +1,4 @@
-"""HDUList header typing (r6a-06) and table row-count probes (r3a-17)."""
+"""HDUList header typing and table row-count probes."""
 
 from __future__ import annotations
 

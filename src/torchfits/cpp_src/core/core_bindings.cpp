@@ -100,7 +100,7 @@ NB_MODULE(_core, m) {
     m.def("set_thread_limit", [](int threads) { c::set_thread_limit(threads); },
           nb::arg("threads"));
     m.def("thread_limit", []() { return c::thread_limit(); });
-    // Tile-parallel compressed image I/O (PF-1/PF-2): the pixel count a request
+    // Tile-parallel compressed image I/O: the pixel count a request
     // must reach before it is split across threads, and how many requests took
     // the parallel path. For tests and benchmarks.
     m.def("set_tile_parallel_min_pixels",

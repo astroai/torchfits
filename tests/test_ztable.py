@@ -1101,9 +1101,9 @@ def test_worker_processes_remove_their_decoded_copies(tmp_path):
     )
     script = tmp_path / "workers.py"
     script.write_text(_WORKER_SCRIPT)
-    # On macOS torch_shm_manager creates a Unix-domain socket under TMPDIR.
-    # The default macOS pytest path can already exceed sun_path's capacity.
-    parent = "/tmp" if sys.platform == "darwin" else tmp_path
+    # Worker resource sharing uses Unix sockets under TMPDIR. A nested
+    # pytest path can overrun sun_path on Linux and macOS.
+    parent = "/tmp" if os.name == "posix" else tmp_path
     with tempfile.TemporaryDirectory(prefix="tf-ztable-", dir=parent) as tmp:
         proc = subprocess.run(
             [sys.executable, str(script), path],

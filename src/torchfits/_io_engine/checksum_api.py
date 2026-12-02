@@ -11,8 +11,7 @@ from ._hdu_lookup import call_with_lookup
 def _cpp() -> Any:
     """Resolve the native extension lazily.
 
-    Importing it maps libtorch but does not import the Python ``torch`` module;
-    keep the import lazy so checksum metadata does not initialize tensor state.
+    Keep the import lazy so checksum metadata does not initialize tensor state.
     """
     import torchfits._C as cpp
 
@@ -55,7 +54,7 @@ def write_checksums(path: str, hdu: Union[int, str] = 0) -> None:
     index = _validate_hdu(hdu, str(path))
     # Two new cards when the HDU has no CHECKSUM/DATASUM yet: written in the
     # header padding when they fit, else on a copy published atomically, so
-    # CFITSIO never shifts the rest of the file in place (FN-11).
+    # CFITSIO never shifts the rest of the file in place.
     from ._header_space import edit_header_safely
     from .hdu_api import get_header, autodetect_hdu
 

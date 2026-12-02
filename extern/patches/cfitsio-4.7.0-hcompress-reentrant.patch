@@ -12,6 +12,8 @@
 #
 # Applies on top of cfitsio-4.7.0-hcompress-bounds.
 #
+# Report draft: extern/patches/UPSTREAM.md §14.
+#
 --- a/fits_hcompress.c
 +++ b/fits_hcompress.c
 @@ -36,43 +36,55 @@ The following modifications have been made to the original code:

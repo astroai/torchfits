@@ -1,4 +1,4 @@
-"""read_torch(where=) runs the native windowed scan with the torch dialect (PF-6).
+"""read_torch(where=) runs the native windowed scan with the torch dialect.
 
 read_torch(where=) evaluated every predicate in torch, one row window at a
 time. Where the native scan evaluates a predicate exactly as the torch

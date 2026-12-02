@@ -146,7 +146,7 @@ def _read_table_from_scan_batches(
 
     # Straight to the scan body: re-entering the public scan() wrapper here
     # re-ran the path guards and the complex/header prelude on every fallback
-    # (a second header read per call, r5a-10).
+    # (a second header read per call).
     batches = list(
         _scan_iter(
             path,
@@ -478,7 +478,7 @@ def _validate_scan_request(
     ``path`` was hoisted: ``backend``, ``batch_size``, ``row_slice`` and
     ``device`` were all generator-local. ``table.read`` raises for the same
     arguments at call time, so the entry points disagreed about *when* a bad
-    request was rejected (r2-029).
+    request was rejected.
 
     The checks are repeated in the generator bodies, which is deliberate: they
     also protect the internal recursive call from the ``where=`` branch, and
@@ -555,7 +555,7 @@ def _scan_iter(
 
     # Read the header once and pass it to all helper functions to avoid
     # redundant read_header() calls. Decode failures degrade to a
-    # metadata-free read; IO errors propagate (r5a-05).
+    # metadata-free read; IO errors propagate.
     _hdr = header
     if _hdr is None:
         try:
@@ -587,7 +587,7 @@ def _scan_iter(
         preferred_order = None
 
     # Reuse the already-read header's NAXIS2 so stream_table does not re-read
-    # it (r5a-10): one header read per scan call.
+    # it: one header read per scan call.
     total_rows: Optional[int] = None
     if _hdr is not None:
         try:
@@ -716,7 +716,7 @@ def _row_index_0(row: Any) -> int:
 
 
 def _validate_row_selection(rows: Any, header: Any) -> None:
-    """Reject invalid ``rows=`` indices with sequence semantics (r5a-01).
+    """Reject invalid ``rows=`` indices with sequence semantics.
 
     A ``rows=`` selection has no full-table fallback, so out-of-range indices
     must fail loudly (``IndexError`` naming the row) instead of being silently
@@ -768,7 +768,7 @@ def _read_cpp_table_chunk(
     # header consumer runs skip the header I/O entirely — the common numeric
     # path (no decode/metadata/nulls) only touches the header via the
     # full-read capability check (P2-1). A caller-provided header seeds the
-    # memo so one read() call performs one header read (r5a-10).
+    # memo so one read() call performs one header read.
     import torchfits
 
     _hdr_memo: list[Any] = [header] if header is not None else []
@@ -883,7 +883,7 @@ def _read_cpp_table_chunk(
             )
 
         # A rows= selection has no fallback that could honor it: the scan
-        # fallback would silently return the full table (r5a-01), so ranged
+        # fallback would silently return the full table, so ranged
         # read failures propagate untouched.
         chunk = read_selected_rows(cpp, path, hdu, columns, rows_arr, _get_hdr())
 
@@ -957,7 +957,7 @@ def _scan_torch_iter(
     if use_mmap:
         if _hdr is None:
             # Read header once for the capability check. Decode failures degrade;
-            # IO errors propagate (r5a-05).
+            # IO errors propagate.
             try:
                 _hdr = torchfits.read_header(path, hdu)
             except ValueError:

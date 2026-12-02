@@ -97,7 +97,7 @@ class TableHDURef:
     def num_rows(self) -> int:
         # A header that cannot be read (file gone, HDU missing, I/O error)
         # propagates: a 0-row answer would hide it. Only a missing NAXIS2
-        # means zero rows; a malformed one is a corrupt header (r3a-17).
+        # means zero rows; a malformed one is a corrupt header.
         total = naxis2_row_count(self.header, self._source_path)
         if self._row_slice is None:
             return max(0, total)

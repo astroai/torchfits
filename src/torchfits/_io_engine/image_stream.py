@@ -1,4 +1,4 @@
-"""Out-of-core image writes: ``torchfits.image.writer()`` (plan FN-3).
+"""Out-of-core image writes: ``torchfits.image.writer()``.
 
 An image too large for memory (a mosaic, a cube) is written section by
 section into one image HDU of a new file. The file is built under a temp name

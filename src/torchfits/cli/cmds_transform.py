@@ -29,7 +29,6 @@ CLI_TRANSFORM_NAMES = (
     "AsymmetricSigmaClip",
     "BackgroundSubtract",
     "GlobalScalarNorm",
-    "InterquantileNormalize",
     "InterquantileScale",
     "LogStretch",
     "MeshBackgroundSubtract",

@@ -1,4 +1,4 @@
-"""``write_parquet`` / ``write_csv`` / ``write_ipc`` accept a column dict (r7c-23)."""
+"""``write_parquet`` / ``write_csv`` / ``write_ipc`` accept a column dict."""
 
 from __future__ import annotations
 

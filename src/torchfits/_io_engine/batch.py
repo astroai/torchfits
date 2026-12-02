@@ -60,7 +60,7 @@ def read_batch(
             tensors = cpp.read_images_batch(list(file_paths), hdu)
             if len(tensors) != len(file_paths):
                 # Contract enforcement: the C++ batch reader must not silently
-                # shrink or misalign the result list (r4a-01). Fall through to
+                # shrink or misalign the result list. Fall through to
                 # per-file reads so any bad path raises naming that path.
                 raise RuntimeError(
                     f"read_images_batch returned {len(tensors)} of "
@@ -123,7 +123,7 @@ def get_batch_info(file_paths: list[str]) -> dict[str, Any]:
         try:
             # cfitsio_base_path, not path: a filter spelling such as
             # "frame.fits[1]" is not a filesystem entry, so os.path.exists
-            # reported 0 existing for files that read fine (r2-026).
+            # reported 0 existing for files that read fine.
             if os.path.exists(cfitsio_base_path(path)):
                 existing_files += 1
         except OSError:

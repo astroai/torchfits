@@ -64,9 +64,9 @@ class _HDUInfo:
 class _LazyFileHandle:
     """Open the tensor-backed reader on first data access.
 
-    ``torchfits.open`` reads headers through ``torchfits._core``, which does
-    not link libtorch, so a header-only open must not import ``torchfits._C``
-    (that import preloads PyTorch).  The first HDU that touches its data opens
+    ``torchfits.open`` reads headers through ``torchfits._core``, so a
+    header-only open never imports the data extension ``torchfits._C``.  The
+    first HDU that touches its data opens
     the extension once and every file-backed HDU in the list shares it; closing
     the HDUList closes it if it was ever opened.
     """
@@ -310,7 +310,7 @@ class HDUList:
         target = self._file_handle or self._lazy_handle
         if target:
             # Unregister before closing so the registry doesn't hold a stale
-            # entry. The removal itself runs under the registry lock (r4c-01):
+            # entry. The removal itself runs under the registry lock:
             # an unlocked read-modify-write here lost concurrent registrations.
             try:
                 from .._io_engine.caches import _unregister_open_hdulist

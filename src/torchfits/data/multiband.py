@@ -1,4 +1,4 @@
-"""Multi-band, multi-HDU samples (plan ML-7).
+"""Multi-band, multi-HDU samples.
 
 :class:`FitsMultiBandDataset` assembles one sample from several image HDUs --
 science, uncertainty, validity mask and DQ bitfield per band -- living in one
@@ -157,7 +157,7 @@ def _float_dtype(dtypes: Sequence[torch.dtype]) -> torch.dtype:
 
 
 class FitsMultiBandDataset(Dataset[Any]):
-    """Samples assembled from several image HDUs per band (plan ML-7).
+    """Samples assembled from several image HDUs per band.
 
     Parameters
     ----------

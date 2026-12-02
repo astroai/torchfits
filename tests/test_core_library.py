@@ -256,14 +256,20 @@ def _core_build_artifacts(repo_root: Path) -> tuple[Path, Path] | None:
     the sources, because the defect it guards is about the interaction between
     FitsReader and the CFITSIO cursor it holds. Skips when there is no build.
     """
+    # The checkout can contain older builds for other wheel tags. The loaded
+    # core records the build directory, so probes link the same CFITSIO build
+    # as the extension they exercise.
+    build_name = core.core_library_build_id().partition(" dir=")[2]
+    build_dir = Path(build_name) if build_name else repo_root / "build"
+    if build_dir.parent != repo_root / "build":
+        return None
     libs = [
         p
-        for p in repo_root.glob("build/*/libtorchfits_core.*")
+        for p in build_dir.glob("libtorchfits_core.*")
         if p.suffix in {".dylib", ".so"}
     ]
     if not libs:
         return None
-    build_dir = libs[0].parent
     archives = [
         p
         for p in build_dir.glob("cfitsio_build/libcfitsio.*")
@@ -639,7 +645,7 @@ def test_thread_pool_is_bounded_and_pinned(sample) -> None:
 def test_parallel_signbit_xor_matches_a_single_threaded_read(tmp_path) -> None:
     """The core's own pool must chunk the sign-bit XOR exactly like a serial run.
 
-    The parallel branch is taken above ``TORCHFITS_XOR_PARALLEL_MIN_BYTES`` with
+    The parallel branch is taken above 256 KiB with
     a 1 MiB grain, so the column has to exceed 2 MiB for more than one chunk to
     exist (below that ``parallel_for`` runs inline by design). A chunked XOR
     that dropped or double-applied a byte would silently corrupt every
@@ -655,14 +661,14 @@ def test_parallel_signbit_xor_matches_a_single_threaded_read(tmp_path) -> None:
     ]
     torchfits.table.write(str(path), {"B": data}, overwrite=True)
 
-    def read(min_bytes: str) -> list[int]:
+    def read(threads: str) -> list[int]:
         script = (
             "import json\n"
             "import torchfits.table\n"
             f"out = torchfits.table.read_torch({str(path)!r}, 1)\n"
             "print(json.dumps(out['B'].tolist()))\n"
         )
-        env = dict(os.environ, TORCHFITS_XOR_PARALLEL_MIN_BYTES=min_bytes)
+        env = dict(os.environ, TORCHFITS_NUM_THREADS=threads)
         proc = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,
@@ -672,13 +678,13 @@ def test_parallel_signbit_xor_matches_a_single_threaded_read(tmp_path) -> None:
         )
         assert proc.returncode == 0, (
             f"child failed (rc={proc.returncode}, "
-            f"TORCHFITS_XOR_PARALLEL_MIN_BYTES={min_bytes})\n{proc.stderr}"
+            f"TORCHFITS_NUM_THREADS={threads})\n{proc.stderr}"
         )
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
     assert data.size > 2 << 20, "the fixture must span more than two 1 MiB chunks"
-    parallel = read("1")
-    assert parallel == read(str(1 << 30)), "chunked sign-bit XOR changed the values"
+    parallel = read("4")
+    assert parallel == read("1"), "chunked sign-bit XOR changed the values"
     assert len(parallel) == data.size
 
 

@@ -133,7 +133,6 @@ def test_read_batch_paths_uses_read_exc_types_and_degrades_per_file():
             resolve_image_mmap=lambda *a, **k: True,
             read_check_cache=lambda *a, **k: (False, None, None),
             read_header=lambda *a, **k: {},
-            debug_scale=False,
             read_exc_types=io._READ_EXC_TYPES,
             logger=logger,
         )
@@ -173,7 +172,7 @@ def test_read_batch_raises_naming_corrupt_path(tmp_path):
 
 def test_read_batch_short_batch_result_falls_back_with_attribution():
     """A C++ batch result shorter than the path list must never surface as a
-    silently shrunken/misaligned batch (r4a-01)."""
+    silently shrunken/misaligned batch."""
     from torchfits._io_engine import batch as batch_mod
 
     cpp = mock.Mock()
@@ -197,7 +196,7 @@ def test_read_batch_short_batch_result_falls_back_with_attribution():
 
 
 def test_read_batch_paths_short_batch_result_falls_back_per_file():
-    """read([paths]) must not return fewer tensors than paths (r4a-01)."""
+    """read([paths]) must not return fewer tensors than paths."""
     cpp = mock.Mock()
     cpp.read_images_batch.return_value = [torch.zeros(2, 2)]  # 2 paths, 1 result
     logger = mock.Mock()
@@ -222,7 +221,6 @@ def test_read_batch_paths_short_batch_result_falls_back_per_file():
             resolve_image_mmap=lambda *a, **k: True,
             read_check_cache=lambda *a, **k: (False, None, None),
             read_header=lambda *a, **k: {},
-            debug_scale=False,
             read_exc_types=io._READ_EXC_TYPES,
             logger=logger,
         )
@@ -250,14 +248,13 @@ def test_read_batch_paths_does_not_swallow_keyboardinterrupt():
             resolve_image_mmap=lambda *a, **k: True,
             read_check_cache=lambda *a, **k: (False, None, None),
             read_header=lambda *a, **k: {},
-            debug_scale=False,
             read_exc_types=io._READ_EXC_TYPES,
             logger=logger,
         )
 
 
 def test_read_batch_propagates_fatal_errors_unwrapped():
-    """Fatal programmatic errors must propagate unwrapped, even with strict=False (r1b-09)."""
+    """Fatal programmatic errors must propagate unwrapped, even with strict=False."""
     from torchfits._io_engine import batch as batch_mod
 
     read_func = mock.Mock(side_effect=TypeError("this is a type error"))

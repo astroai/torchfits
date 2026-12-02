@@ -1,18 +1,21 @@
 """Run the code blocks of the tour-style docs pages, in order, as one script.
 
 `tests/test_docs_integrity.py` parses CLI commands and checks names, and
-`tests/test_docs_snippets.py` runs one quickstart snippet. The migration
-guides, the cookbook and the performance guide are different: every block on
-them is meant to be pasted and run, top to bottom, so they are executed here
-the same way a reader would -- one Python process per page, in a fresh
-directory, the blocks in page order sharing state.
+`tests/test_docs_snippets.py` runs one multi-worker loader snippet. The
+cookbook and the performance guide are different: every block on them is
+meant to be pasted and run, top to bottom, so they are executed here the same
+way a reader would -- one Python process per page, in a fresh directory, the
+blocks in page order sharing state. The cookbook carries the astropy and
+fitsio comparisons in content tabs, one tab per library; tab bodies are
+indented fences and run in page order like any other block.
 
 Rules for a page listed in ``PAGES``:
 
 * A ``python`` block runs as written. A block that imports a comparator
   (``astropy``, ``fitsio``) only runs where that package is installed (the
   torchfits-harness environment); everywhere else it is compiled, so a typo
-  still fails. Comparator blocks must not define names later blocks use.
+  still fails. Comparator blocks must not define names later blocks use,
+  and must not change a file a later block asserts on (write a copy).
 * A ``bash`` block runs line by line through the shell (``#`` comments and
   blank lines skipped); a line whose command is not on ``PATH`` (``fpack``,
   ``stilts``, ...) is skipped the same way.
@@ -46,8 +49,6 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 
 PAGES = [
-    "migrate-astropy.md",
-    "migrate-fitsio.md",
     "performance.md",
     "cookbook.md",
 ]
@@ -174,3 +175,19 @@ def test_page_runs_top_to_bottom(page: str, tmp_path: Path) -> None:
             f"--- stdout ---\n{result.stdout[-3000:]}\n"
             f"--- script ---\n{numbered}"
         )
+
+
+def test_cookbook_carries_every_comparator_recipe() -> None:
+    """The astropy and fitsio recipes live in the cookbook's tabs, one per task.
+
+    The migration guides only describe what changes besides the calls; the
+    side-by-side code moved here. Losing a tab would silently stop running
+    that comparison in the torchfits-harness environment.
+    """
+    counts = dict.fromkeys(COMPARATORS, 0)
+    for _line, lang, body, _compile_only in _blocks("cookbook.md"):
+        if lang in ("python", "py"):
+            for module in _imports(body) & set(COMPARATORS):
+                counts[module] += 1
+    assert counts["astropy"] >= 11, counts
+    assert counts["fitsio"] >= 11, counts

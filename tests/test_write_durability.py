@@ -1,5 +1,5 @@
 """Durability of the atomic publish (TORCHFITS_FSYNC) and reclaiming the
-temp files a crashed writer leaves behind (plan PF-9 follow-up)."""
+temp files a crashed writer leaves behind."""
 
 from __future__ import annotations
 
@@ -112,3 +112,22 @@ def test_fsync_env_covers_the_image_stream_writer(tmp_path, monkeypatch, compres
     assert len(synced) == 2
     assert os.path.basename(synced[0]).endswith(".tmp.fits")
     assert synced[1] == str(tmp_path)
+
+
+@pytest.mark.parametrize("value", ["1", "true", "yes", "on", " YES ", "0", "off", ""])
+def test_fsync_flags_agree_for_writes_ranges_and_decoded_entries(
+    tmp_path, monkeypatch, value
+):
+    from torchfits import _decoded
+    from torchfits._io_engine.range_cache import _fsync_enabled
+    from torchfits._sources.base import durable
+
+    monkeypatch.setenv("TORCHFITS_FSYNC", value)
+    expected = value.strip().lower() in ("1", "true", "yes", "on")
+    assert _file_ops._fsync_requested() == _fsync_enabled() == durable() == expected
+    synced = []
+    monkeypatch.setattr(os, "fsync", synced.append)
+    with (tmp_path / "entry").open("wb") as output:
+        output.write(b"payload")
+        _decoded._maybe_fsync(output)
+        assert bool(synced) == expected

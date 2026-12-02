@@ -5,52 +5,11 @@ multi-extension files, checksums, and caching.
 
 ---
 
-## Missing files and HDUs
-
-Every route that takes a path and an `hdu` (the readers on this page,
-`open()[...]`, the skinny metadata calls, checksums, HDU mutation, the
-[table](api-tables.md) readers and mutators, and the
-[datasets](api-data.md)) fails the same way:
-
-| Failure | Exception |
-|---|---|
-| Local path does not exist | `FileNotFoundError` (an `OSError`, and also a `RuntimeError`) |
-| EXTNAME / HDUNAME that no HDU carries | `torchfits.HDUNotFoundError` |
-| Integer `hdu` that is negative or past the last HDU | `torchfits.HDUNotFoundError` |
-
-`HDUNotFoundError` subclasses `KeyError`, `IndexError`, `ValueError` and
-`RuntimeError`, so code that caught any of those keeps working. The
-missing-file error is a `FileNotFoundError` subclass that is also a
-`RuntimeError`, the type most readers raised for it in 1.3.1, so an
-`except RuntimeError` written against 1.3.1 still catches both. Its message names the request
-and the file, and the attributes `hdu`, `path` and `n_hdus` carry the same
-values (`n_hdus` is `None` when the count is unknown):
-
-```python
-import torchfits
-
-try:
-    sci = torchfits.read("mef.fits", hdu="SCI")
-except torchfits.HDUNotFoundError as exc:
-    print(exc)  # HDU 'SCI' not found in mef.fits (3 HDUs)
-except FileNotFoundError as exc:
-    print(exc)  # FITS file not found: mef.fits
-```
-
-An `hdu` of the wrong type (a float, or `None` where autodetection is not
-offered) is still a `TypeError` or `ValueError`. `HDUList` indexing keeps
-Python sequence rules: `hdul[-1]` is the last HDU, and only an index outside
-`-len(hdul)..len(hdul)-1` raises `HDUNotFoundError`. Remote URLs keep the
-errors of their transport.
-
----
-
 ## Errors
 
 Every error a user can trigger names the file, the HDU and the column or
 keyword involved, and says what to do. Each typed exception also subclasses
-the built-in type earlier releases raised, so existing `except` clauses keep
-working:
+the built-in types shown, so an `except` clause on any of them catches it:
 
 | Exception | Raised when | Also a |
 |---|---|---|
@@ -61,7 +20,7 @@ working:
 | `torchfits.KeywordNotFoundError` | `read_keys`, `header[key]` or `update_header(delete=/rename=)` names a keyword the HDU does not carry | `KeyError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
-| `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see the [Table Reference](api-tables.md) | `KeyError`, `ValueError`, `TorchFitsError` |
+| `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see [Column errors](api-tables.md#column-errors) | `KeyError`, `ValueError`, `TorchFitsError` |
 | `UnsupportedURLSchemeError` | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones. Not exported: catch `ValueError` | `ValueError`, `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.TorchFitsError` | the base of every exception on this page; catches any error torchfits raises on purpose | `Exception` |
 | `torchfits.QuantizeError` | an invalid `quantize=` specification, or a column `quantize=` cannot apply to | `ValueError`, `TorchFitsError` |
@@ -72,8 +31,8 @@ working:
 
 Every exception above and `torchfits.transforms.DataStateError` subclass
 `torchfits.TorchFitsError`, so one clause catches any error torchfits raises
-on purpose while the built-in bases keep older `except` clauses working.
-The exceptions pickle, so they cross `DataLoader` worker processes intact.
+on purpose. The exceptions pickle, so they cross `DataLoader` worker
+processes intact.
 
 ```python
 import torchfits
@@ -96,11 +55,43 @@ except torchfits.TruncatedFITSError as exc:
     # an interrupted download or copy; fetch or copy it again
 ```
 
-The format check runs only after a read failed, so it costs nothing on a
-good file; a whole-file compressed input (`.gz`, `.bz2`, `.Z`, `.zip`) is
-reported by CFITSIO as before. Writing an image whose dtype FITS cannot store
-(`complex64`, `bool`, `float16`, ...) raises `RuntimeError` naming the dtype
-and the conversion to use.
+Writing an image whose dtype FITS cannot store (`complex64`, `bool`,
+`float16`, ...) raises `RuntimeError` naming the dtype and the conversion to
+use.
+
+### Missing files and HDUs
+
+Every route that takes a path and an `hdu` (the readers on this page,
+`open()[...]`, the skinny metadata calls, checksums, HDU mutation, the
+[table](api-tables.md) readers and mutators, and the
+[datasets](api-data.md)) fails the same way:
+
+| Failure | Exception |
+|---|---|
+| Local path does not exist | `FileNotFoundError` |
+| EXTNAME / HDUNAME that no HDU carries | `torchfits.HDUNotFoundError` |
+| Integer `hdu` that is negative or past the last HDU | `torchfits.HDUNotFoundError` |
+
+The message names the request and the file, and the attributes `hdu`, `path`
+and `n_hdus` carry the same values (`n_hdus` is `None` when the count is
+unknown):
+
+```python
+import torchfits
+
+try:
+    sci = torchfits.read("mef.fits", hdu="SCI")
+except torchfits.HDUNotFoundError as exc:
+    print(exc)  # HDU 'SCI' not found in mef.fits (3 HDUs)
+except FileNotFoundError as exc:
+    print(exc)  # FITS file not found: mef.fits
+```
+
+An `hdu` of the wrong type (a float, or `None` where autodetection is not
+offered) is a `TypeError` or `ValueError`. `HDUList` indexing keeps Python
+sequence rules: `hdul[-1]` is the last HDU, and only an index outside
+`-len(hdul)..len(hdul)-1` raises `HDUNotFoundError`. Remote URLs keep the
+errors of their transport.
 
 ---
 
@@ -121,12 +112,10 @@ operation:
 
 An exception raised from the callback -- `KeyboardInterrupt` (Ctrl-C)
 included -- and a Ctrl-C anywhere in a write leave no partial output and no
-temp file: every writer (`write`, `write_tensor`, `table.write`,
-`table.writer`, `image.writer`, the CLI) writes a temp file next to the
-target and renames it into place only when it is complete, so an existing
-file is kept as it was. A streaming writer (`image.writer`, `table.writer`)
-is its own progress loop: the caller writes each section and can stop
-between them (leaving the `with` block by an exception discards the file).
+temp file; see [Atomic writes](#atomic-writes). A streaming writer
+(`image.writer`, `table.writer`) is its own progress loop: the caller writes
+each section and can stop between them (leaving the `with` block by an
+exception discards the file).
 
 ```python
 import torchfits
@@ -299,7 +288,7 @@ run concurrently over keep-alive connections; a file whose `ETag`,
 cached bytes (object-store ranges are pinned to the ETag with `If-Match`).
 Failed requests are retried like [remote fetches](api-remote.md#integrity-and-failures).
 A file partial reads cannot serve -- gzip-wrapped, or a server without
-Range support -- is downloaded whole as before (an object or a VOSpace
+Range support -- is downloaded whole (an object or a VOSpace
 `vos:`/`vault:` file through the [remote cache](api-remote.md)), and
 `TORCHFITS_HTTP_PARTIAL=0` forces that for every read. A list of URLs
 passed to `read()` or `read_batch()` is read partially, URL by URL;
@@ -330,7 +319,6 @@ torchfits.read_tensor(
     bf16=False,
     raw_scale=False,
     return_header=False,
-    fallback_get_header=None,
 )
 ```
 
@@ -344,7 +332,6 @@ torchfits.read_tensor(
 | `bf16` | `bool` | `False` | Read as bfloat16 |
 | `raw_scale` | `bool` | `False` | Skip BSCALE/BZERO, return native storage dtype |
 | `return_header` | `bool` | `False` | Return `(tensor, Header)` |
-| `fallback_get_header` | `Callable` or `None` | `None` | Internal: replaces the reader used to build the returned `Header` objects. Present so `read_hdus()` can share one header reader; not for application code |
 
 **Returns:** `torch.Tensor` (or tuple if `return_header=True`).
 
@@ -408,8 +395,7 @@ users expect from `imcopy` / CFITSIO, e.g.
 `torchfits cutout 'mosaic.fits[1:256,1:256]' out.fits`. For Python /
 NumPy-style windows use `read_subset` or CLI `--box` (0-based half-open).
 Do not stack a path section with `read_subset` / `--box` on the same call.
-Binspec / complex CFITSIO filters are not a certified torchfits surface —
-use `table.read(..., where=)` for catalog predicates.
+Binspec and other CFITSIO filters are unsupported; use `where=`.
 
 A section is recognised only when it ends the file name. A `[` elsewhere, for
 example in a directory such as `/data/[run1]/img.fits`, is part of the path and
@@ -469,24 +455,6 @@ when `return_header=True`.
 
 ```python
 sci, wht, msk = torchfits.read_hdus("mef.fits", hdus=["SCI", "WHT", "MASK"])
-```
-
----
-
-## Table Tensors (see [Tables](api-tables.md))
-
-For reading and streaming catalog columns directly as PyTorch tensors:
-
-| Need | API |
-|---|---|
-| Full / sliced column tensors | [`table.read_torch`](api-tables.md#tableread_torch) |
-| Streaming tensor chunks | [`table.scan_torch`](api-tables.md#tablescan_torch) |
-| Arrow / Polars / `where=` | [`table.read`](api-tables.md) / `table.read_polars` |
-
-```python
-cols = torchfits.table.read_torch("catalog.fits", hdu=1, columns=["RA", "DEC"])
-for chunk in torchfits.table.scan_torch("survey.fits", hdu=1, batch_size=100_000):
-    print(chunk.keys())
 ```
 
 ---
@@ -574,9 +542,8 @@ TableHDURef(name='CAT', rows=3, cols=2)
 ```
 
 Paths may include a CFITSIO **image section** (`file.fits[10:100,20:200]`);
-existence checks use the base path before `[`. Prefer `hdu=` / EXTNAME
-indexing over path HDU selectors (`file.fits[1]`) — those are not a certified
-torchfits `open` surface yet.
+existence checks use the base path before `[`. Use `hdu=` instead of
+`file.fits[1]`.
 
 !!! warning "The open model is read-oriented"
     `TensorHDU.data` is a read-oriented `DataView`; `HDUList` has no
@@ -763,7 +730,7 @@ torchfits.write(
 | `data` | `Tensor`, numpy array, `dict`, or `HDUList` | *(required)* | Data to write. Numpy arrays and tensors write an image HDU; `dict` writes a table. |
 | `header` | `dict` or `Header` or `None` | `None` | FITS header key-value pairs. Cards that would contradict the data are not written: `BSCALE`/`BZERO` on an unsigned or `int8` image (its storage convention's own cards win) and `BLANK` on a float image (not allowed by FITS; dropped with a `UserWarning`). |
 | `overwrite` | `bool` | `False` | Overwrite an existing file. With `False`, a file that appears while writing is left untouched and `FileExistsError` is raised. A leading `!` (CFITSIO clobber syntax) in `path` raises `ValueError`. |
-| `compress` | `bool` or `str` | `False` | `True` (= `RICE_1`), `"gzip"` (= `GZIP_1`), `"rice"`, etc. Integer images are lossless with every algorithm. Float images are lossless only with `GZIP_1` (or `GZIP_2` with `quantize_level=0`); float `GZIP_2`, `BZIP2_1`, `RICE_1` and `HCOMPRESS_1` use CFITSIO default quantization (lossy, same as astropy/fitsio defaults) unless `quantize_level=` says otherwise. NaN pixels survive every codec (quantized codecs store them as `ZBLANK` nulls). 64-bit integer images (`int64`, `uint64`) cannot be tile-compressed: `compress=` raises `ValueError`. `PLIO_1` stores integers only: a floating-point image raises `ValueError` (also a `RuntimeError`, as in 1.3). It stores only pixel values `0..2**24-1`: an image whose stored values fall outside (negative pixels, or a `uint32` image, stored offset by `-2**31`) raises `ValueError`. |
+| `compress` | `bool` or `str` | `False` | codec name or `True` (`RICE_1`); see [Tile-compression controls](#tile-compression-controls) |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `BITPIX=16` pack for float images (`"robust"` or `{"lo_q", "hi_q", "keep_zero"}`). Default keeps native float. |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (see [Checksums](#checksums)) |
 | `tile_shape` | sequence of `int` or `None` | `None` | Compression tile size per image axis, in **tensor axis order** (`(rows, cols)` for a 2-D image), like `fpack -t`. It covers the trailing axes; leading axes it leaves out get size 1. `-1` (or a size past the axis length) means the whole axis. Default: one image row per tile (16 rows for `HCOMPRESS_1`). `HCOMPRESS_1` tiles must span exactly two axes of at least 4 pixels. Applies to every image HDU written; requires `compress=`. Keyword-only. |
@@ -772,114 +739,7 @@ torchfits.write(
 | `dither_seed` | `int` or `None` | `None` | Dither seed `1..10000`, recorded as `ZDITHER0`; fixing it makes repeated writes byte-identical. `None`: CFITSIO picks one from the clock. Keyword-only. |
 | `int_to_float` | `bool` | `False` | Compress integer images as quantized `float32`, like `fpack -i2f`: physical values (`BSCALE`/`BZERO` applied, `BLANK` pixels as NaN) are quantized at `quantize_level` (default `4.0`, even with `GZIP_1`), so the image is stored and read back as `float32` (`ZBITPIX = -32`, no `BSCALE`/`BZERO`/`BLANK`). Lossy. Float images are unaffected. Not with `PLIO_1` or `quantize_level=0`; requires `compress=`. Keyword-only. |
 
-!!! note "Atomic, not synced (unless `TORCHFITS_FSYNC=1`)"
-    `write()` writes a hidden temp file beside `path` and publishes it in
-    one step (a rename, or on Linux a swap of the two names), so a failed
-    write leaves an existing `path` untouched and readers see the old file
-    or the new one, never a partial one. By default it does not `fsync`:
-    like a plain `open(path, "wb")`, the bytes reach the disk when the OS
-    flushes them. A power loss shortly after an overwrite can therefore
-    leave `path` empty **and** the old contents gone (ext4's
-    `auto_da_alloc` safety flush only covers a rename over an existing
-    file, not the swap used here). Set the environment variable
-    `TORCHFITS_FSYNC=1` (read at each write, so `os.environ` works too) to
-    `fsync` the new file before publishing it and its directory after: the
-    path then holds the old or the new contents across a power loss, at
-    the cost of a disk flush per write. This applies to every whole-file
-    writer -- `write()`, `write_tensor()`, `HDUList.write()`,
-    `insert_hdu()` / `replace_hdu()` / `delete_hdu()`, `table.write()`,
-    `table.writer()`, `table.write_parquet()` / `write_csv()` /
-    `write_ipc()`, `write_rgb_image()` and every CLI output -- but not to
-    in-place edits such as `append_rows()` or header updates.
-
-    The temp file is named `.<name>.<16 hex digits>.tmp.fits` (`.gz`
-    appended for a gzip target). A writer killed mid-write, or between
-    publishing and removing the old file, leaves it behind; the first
-    write into the same directory by a later process removes such files
-    once they are more than a day old. An existing directory, FIFO, socket
-    or device at `path` is refused, not replaced.
-
-!!! note "`uint16` images and `PLIO_1`"
-    CFITSIO stores a `uint16` image compressed with `PLIO_1` as unsigned
-    tile values without the `BZERO = 32768` offset applied. torchfits,
-    fitsio and other CFITSIO readers read it back exactly; astropy reads
-    every value 32768 off. For files astropy users will open, compress
-    `uint16` images with `RICE_1` or `GZIP_1` instead:
-
-    ```python
-    import torch, torchfits
-
-    x = torch.tensor([[0, 1, 40000, 65535]], dtype=torch.uint16)
-    torchfits.write("u16.fits", x, compress="RICE_1", overwrite=True)
-    assert torch.equal(torchfits.read("u16.fits", hdu=1), x)
-    ```
-
-!!! note "No tile compression for 64-bit integers"
-    CFITSIO has no tile codec for `BITPIX = 64`. `write()`, `write_tensor()`,
-    `HDUList` writes and `insert_hdu()`/`replace_hdu()` with `compress=` raise
-    `ValueError("tile compression does not support 64-bit integer images; ...")`
-    for an `int64` or `uint64` image, before anything is written. Write it
-    uncompressed, or convert it first:
-
-    ```python
-    import torch, torchfits
-
-    x = torch.arange(16, dtype=torch.int64).reshape(4, 4)
-    torchfits.write("i32.fits", x.to(torch.int32), compress="GZIP_1", overwrite=True)
-    ```
-
-!!! note "Tile-compression controls (fpack equivalents)"
-    With `compress=`, `tile_shape=` picks the tile geometry (`fpack -t`) and
-    `quantize_level=`, `quantize_method=` and `dither_seed=` control how
-    floating-point images are quantized (`fpack -q`). Integer images are
-    compressed losslessly and ignore the quantization options (a write whose
-    image HDUs are all integer refuses them) unless `int_to_float=True`
-    turns them into quantized floats (`fpack -i2f`). Validation happens before
-    anything is written; a bad value or combination (for example
-    `quantize_level=0` with `RICE_1`, which cannot store floats losslessly)
-    raises `ValueError` or `TypeError`.
-
-    ```python
-    import torch, torchfits
-
-    x = torch.randn(512, 512)
-    # 128x128-pixel tiles (tensor axis order: rows, cols)
-    torchfits.write(
-        "tiled.fits", x, compress="GZIP_1", tile_shape=(128, 128), overwrite=True
-    )
-    assert torch.equal(torchfits.read("tiled.fits", hdu=1), x)
-
-    # Lossy RICE_1 with an absolute step of 1e-3, reproducible dither
-    torchfits.write(
-        "rice.fits",
-        x,
-        compress="RICE_1",
-        quantize_level=-1e-3,
-        dither_seed=42,
-        overwrite=True,
-    )
-    assert (torchfits.read("rice.fits", hdu=1) - x).abs().max() <= 1e-3
-
-    # Lossless floats with byte-shuffled GZIP_2
-    torchfits.write("gz2.fits", x, compress="GZIP_2", quantize_level=0, overwrite=True)
-    assert torch.equal(torchfits.read("gz2.fits", hdu=1), x)
-
-    # fpack -i2f: integer counts stored as quantized float32 (step 0.5)
-    counts = (x * 30 + 1000).round().to(torch.int32)
-    torchfits.write(
-        "i2f.fits",
-        counts,
-        compress="RICE_1",
-        int_to_float=True,
-        quantize_level=-0.5,
-        overwrite=True,
-    )
-    restored = torchfits.read("i2f.fits", hdu=1)  # float32
-    assert (restored - counts).abs().max() <= 0.25 + 1e-3
-    ```
-
-    Runnable, with the matching `torchfits compress` flags:
-    [`example_fpack_compression.py`](published-examples/example_fpack_compression.py).
+`write()` publishes the file atomically; see [Atomic writes](#atomic-writes).
 
 !!! tip "Skewed float → int16"
     Linear min→max packing onto int16 wastes codes on rare extremes. Prefer
@@ -914,11 +774,18 @@ torchfits.write(
     tables when the payload shape is ambiguous.
 
 !!! note "Duplicate header keywords"
-    The `header=` argument is a mapping, so it holds each keyword once.
-    Repeatable keywords (`HISTORY`, `COMMENT`) can only be appended via
-    the `Header` object API (`add_history`, `add_comment`) after opening
-    the written file — passing `{"HISTORY": ...}` in `header=` sets a
-    single card.
+    `header=` given as a `dict` holds each keyword once. To write several
+    `HISTORY`/`COMMENT` lines, pass a `torchfits.Header` built with
+    `add_history()`/`add_comment()`, or append them later with
+    `update_header(path, history=[...])`.
+
+    ```python
+    hdr = torchfits.Header({"OBJECT": "M31"})
+    hdr.add_history("bias subtracted")
+    hdr.add_history("flat-fielded")
+    torchfits.write("m31.fits", image, header=hdr, overwrite=True)
+    torchfits.update_header("m31.fits", history=["photometry calibrated"])
+    ```
 
 !!! note "Header value types"
     A header value may be `str`, `bool`, `int` (any size: an integer beyond
@@ -962,6 +829,105 @@ torchfits.write(
     x = torch.tensor([0, 2**63, 2**64 - 1], dtype=torch.uint64)
     torchfits.write("u64.fits", x, overwrite=True)
     assert torch.equal(torchfits.read("u64.fits"), x)
+    ```
+
+#### Tile-compression controls {#tile-compression-controls}
+
+`compress=` takes a codec name, case-insensitive: `RICE_1` (also `"rice"`),
+`GZIP_1` (also `"gzip"`), `GZIP_2`, `HCOMPRESS_1`, `PLIO_1` or `BZIP2_1`;
+`True` is `RICE_1`.
+
+- Integer images are lossless with every codec.
+- Float images are lossless only with `GZIP_1` (or `GZIP_2` with
+  `quantize_level=0`); float `GZIP_2`, `BZIP2_1`, `RICE_1` and `HCOMPRESS_1`
+  use CFITSIO default quantization (lossy, as astropy and fitsio do by
+  default) unless `quantize_level=` says otherwise.
+- NaN pixels survive every codec (quantized codecs store them as `ZBLANK`
+  nulls).
+- `PLIO_1` stores integers only, with pixel values `0..2**24-1`: a
+  floating-point image, or one whose stored values fall outside (negative
+  pixels, or a `uint32` image, stored offset by `-2**31`), raises
+  `ValueError`.
+
+With `compress=`, `tile_shape=` picks the tile geometry (`fpack -t`) and
+`quantize_level=`, `quantize_method=` and `dither_seed=` control how
+floating-point images are quantized (`fpack -q`). Integer images are
+compressed losslessly and ignore the quantization options (a write whose
+image HDUs are all integer refuses them) unless `int_to_float=True`
+turns them into quantized floats (`fpack -i2f`). Validation happens before
+anything is written; a bad value or combination (for example
+`quantize_level=0` with `RICE_1`, which cannot store floats losslessly)
+raises `ValueError` or `TypeError`.
+
+```python
+import torch, torchfits
+
+x = torch.randn(512, 512)
+# 128x128-pixel tiles (tensor axis order: rows, cols)
+torchfits.write(
+    "tiled.fits", x, compress="GZIP_1", tile_shape=(128, 128), overwrite=True
+)
+assert torch.equal(torchfits.read("tiled.fits", hdu=1), x)
+
+# Lossy RICE_1 with an absolute step of 1e-3, reproducible dither
+torchfits.write(
+    "rice.fits",
+    x,
+    compress="RICE_1",
+    quantize_level=-1e-3,
+    dither_seed=42,
+    overwrite=True,
+)
+assert (torchfits.read("rice.fits", hdu=1) - x).abs().max() <= 1e-3
+
+# Lossless floats with byte-shuffled GZIP_2
+torchfits.write("gz2.fits", x, compress="GZIP_2", quantize_level=0, overwrite=True)
+assert torch.equal(torchfits.read("gz2.fits", hdu=1), x)
+
+# fpack -i2f: integer counts stored as quantized float32 (step 0.5)
+counts = (x * 30 + 1000).round().to(torch.int32)
+torchfits.write(
+    "i2f.fits",
+    counts,
+    compress="RICE_1",
+    int_to_float=True,
+    quantize_level=-0.5,
+    overwrite=True,
+)
+restored = torchfits.read("i2f.fits", hdu=1)  # float32
+assert (restored - counts).abs().max() <= 0.25 + 1e-3
+```
+
+Runnable, with the matching `torchfits compress` flags:
+[`example_fpack_compression.py`](published-examples/example_fpack_compression.py).
+
+!!! note "No tile compression for 64-bit integers"
+    CFITSIO has no tile codec for `BITPIX = 64`. `write()`, `write_tensor()`,
+    `HDUList` writes and `insert_hdu()`/`replace_hdu()` with `compress=` raise
+    `ValueError("tile compression does not support 64-bit integer images; ...")`
+    for an `int64` or `uint64` image, before anything is written. Write it
+    uncompressed, or convert it first:
+
+    ```python
+    import torch, torchfits
+
+    x = torch.arange(16, dtype=torch.int64).reshape(4, 4)
+    torchfits.write("i32.fits", x.to(torch.int32), compress="GZIP_1", overwrite=True)
+    ```
+
+!!! note "`uint16` images and `PLIO_1`"
+    CFITSIO stores a `uint16` image compressed with `PLIO_1` as unsigned
+    tile values without the `BZERO = 32768` offset applied. torchfits,
+    fitsio and other CFITSIO readers read it back exactly; astropy reads
+    every value 32768 off. For files astropy users will open, compress
+    `uint16` images with `RICE_1` or `GZIP_1` instead:
+
+    ```python
+    import torch, torchfits
+
+    x = torch.tensor([[0, 1, 40000, 65535]], dtype=torch.uint16)
+    torchfits.write("u16.fits", x, compress="RICE_1", overwrite=True)
+    assert torch.equal(torchfits.read("u16.fits", hdu=1), x)
     ```
 
 ### `write_tensor()`
@@ -1082,12 +1048,10 @@ with torchfits.image.writer(
 - **Bounded memory.** One block (plus its big-endian copy, or one band of
   tiles) is in memory at a time. An 8192 x 8192 `float32` mosaic in 512-row
   bands peaks ~50 MiB above the interpreter; `write()` of the array, ~530 MiB.
-- **Atomic.** The image goes to a temp file next to `path`, published only
-  when `close()` succeeds (`TORCHFITS_FSYNC=1` makes the publish durable, as
-  for `write()`). An exception, a failed `write()` or `abort()` leaves an
-  existing `path` byte-identical and no partial file behind.
-  `checksum=True` stamps `DATASUM`/`CHECKSUM` at `close()`, which reads the
-  data unit once.
+- **Atomic.** The image is published only when `close()` succeeds; an
+  exception, a failed `write()` or `abort()` publishes nothing (see
+  [Atomic writes](#atomic-writes)). `checksum=True` stamps
+  `DATASUM`/`CHECKSUM` at `close()`, which reads the data unit once.
 
 To change part of an image that is already on disk, use
 [`write_subset()`](#write_subset).
@@ -1139,11 +1103,63 @@ torchfits.write_subset("exp.fits", cut, (200, 1000), hdu="SCI")
   during the update (or after a crash mid-update) can see some new and some
   old pixels, and `DATASUM`/`CHECKSUM` are only valid once the call returns.
   `atomic=True` copies the whole file to a temp file next to it, updates and
-  publishes that (a new inode; costs a full copy, so it suits small files).
+  [publishes](#atomic-writes) that (a new inode; costs a full copy, so it suits small files).
 - **Refused.** Tile-compressed image HDUs (rewrite them with
   [`replace_hdu(..., compress=...)`](#hdu-mutation) or stream a new file with
   [`image.writer(compress=...)`](#imagewriter)), tables, random groups,
   gzip/bzip2-wrapped files and URLs raise `ValueError`.
+
+---
+
+## Atomic writes
+
+Every whole-file writer writes a hidden temp file next to the target and
+publishes it in one step (a rename, or on Linux a swap of the two names) only
+once it is complete. Readers see the old file or the new one, never a
+partial one. A failed write, an exception from a `progress=` callback,
+Ctrl-C, or `abort()` on a streaming writer leaves an existing target
+byte-identical and no partial file behind. An existing directory, FIFO,
+socket or device at the target is refused, not replaced.
+
+Writers that publish this way:
+
+- `write()`, `write_tensor()`, `HDUList.write()`, `image.writer()`;
+- `insert_hdu()`, `replace_hdu()`, `delete_hdu()`;
+- `table.write()`, `table.writer()` (including `append=True`);
+- `table.write_parquet()`, `write_csv()`, `write_ipc()` and
+  `write_votable()` to a local path (the bytes are published as written: a
+  `.gz` name is not gzip-wrapped);
+- `transforms.write_rgb_image()` and every CLI output;
+- `write_subset(atomic=True)`;
+- a header edit that needs another header block (see
+  [`update_header()`](#update_header)), and a row mutation that widens a
+  table's heap descriptors (see [`table.writer()`](api-tables.md#tablewriter),
+  "Large heaps").
+
+Other edits of an existing file (`write_subset()`, the table mutations, a
+header edit that fits the header's padding) are made in place.
+
+**Temp files.** The temp file is named `.<name>.<16 hex digits>.tmp.fits`
+(`.gz` appended for a gzip target). A writer killed mid-write, or between
+publishing and removing the old file, leaves it behind; the first write into
+the same directory by a later process removes such files once they are more
+than a day old.
+
+**Durability.** By default a publish does not `fsync`: as with a plain
+`open(path, "wb")`, the bytes reach the disk when the OS flushes them, so a
+power loss shortly after an overwrite can leave the target empty **and** the
+old contents gone. Set `TORCHFITS_FSYNC=1` (read at each write, so
+`os.environ` works too) to `fsync` the new file before publishing it and its
+directory after: the target then holds the old or the new contents across a
+power loss, at the cost of a disk flush per write.
+
+```python
+import os
+import torchfits
+
+os.environ["TORCHFITS_FSYNC"] = "1"  # durable publishes from here on
+torchfits.write("frame.fits", image, overwrite=True)
+```
 
 ---
 
@@ -1181,8 +1197,9 @@ meaning and validation as in [`write()`](#write), and they likewise require
 HDU is stamped too. Bytes after the last HDU that do not start an extension
 (junk, zero or blank padding, which readers ignore) stay at the end of the file.
 
-These are in-place edits: a file you cannot write (for example mode `0444`)
-raises `PermissionError` and is left unchanged. `write(path, ...,
+They need a writable file and publish the result atomically (see
+[Atomic writes](#atomic-writes)): a file you cannot write (for example mode
+`0444`) raises `PermissionError` and is left unchanged. `write(path, ...,
 overwrite=True)` instead replaces the whole file, which needs only a writable
 directory, and keeps the old file's mode.
 
@@ -1267,13 +1284,14 @@ leaves the file unchanged:
 | an HDU the file does not have | `HDUNotFoundError` |
 | a whole-file compressed file (`.gz`, `.bz2`, `.Z`, `.zip`), a remote URL, or a path with a CFITSIO `[...]` filter | `ValueError`: decompress or download the file first |
 
-When the new cards fit in the header's blank padding only header bytes
-change: the file keeps its inode and size. Otherwise the file is rewritten
-to a copy with one more header block that replaces it atomically, so an
-interrupted call never leaves a half-shifted file. Reads made after the
-call (`read_header`, `read_keys`, `read`, `open`) see the new cards.
-`torchfits.open(path, mode="update")` is not supported: `HDUList` is
-read-oriented, and `update_header` is the in-place header edit.
+`update_header()`, [`write_checksums()`](#checksums) and
+[`torchfits setkey`](cli.md#setkey) edit a header the same way. When the new
+cards fit in the header's blank padding only header bytes change: the file
+keeps its inode and size. Otherwise the file is rewritten to a copy with one
+more header block that replaces it [atomically](#atomic-writes) (the file
+gets a new inode; hard links keep the old content), so an interrupted call
+never leaves a half-shifted file. Reads made after the call (`read_header`,
+`read_keys`, `read`, `open`) see the new cards.
 
 ---
 
@@ -1292,10 +1310,7 @@ result = torchfits.verify_checksums(path, hdu=0)
 # stays True only because there was nothing to verify.
 ```
 
-`write_checksums()` edits the file in place when the two cards fit in the
-header's blank padding (no other byte moves). When the header is full it
-writes a copy with one more header block and replaces the file atomically,
-so an interrupted call never leaves a half-shifted file.
+`write_checksums()` edits the header like [`update_header()`](#update_header).
 
 ---
 
@@ -1306,7 +1321,7 @@ so an interrupted call never leaves a half-shifted file.
 | Disk downloads | `torchfits.cache.clear_cache(disk=True)` / `clear_all_caches()` | Everything under the configured cache root; in a `TORCHFITS_REMOTE_CACHE` directory set elsewhere, only the download files torchfits named there |
 | Aggregate statistics | `torchfits.cache.get_cache_stats()` | In-process I/O cache counters, plus remote-cache hits, fetches, bytes, retries and evictions ([Remote](api-remote.md#observability)) |
 | I/O metadata | `get_cache_performance()`, `clear_file_cache(...)` | In-process header / meta / data caches |
-| Shared metadata (C++) | `clear_file_cache(..., cpp=True)` | Per-path metadata across private CFITSIO handles |
+| Native metadata | `clear_file_cache(..., cpp=True)` | Per-path metadata kept by the compiled reader |
 
 ```python
 torchfits.clear_file_cache(data=True, meta=True, hdu_types=True, stats=True, cpp=True)
@@ -1317,28 +1332,26 @@ torchfits.cache.clear_cache()  # in-process only (default)
 torchfits.clear_all_caches()  # in-process + configured disk cache
 ```
 
-`clear_cache()` clears in-process data and metadata caches. Pass
-`disk=True` (or call root `clear_all_caches()`) to also remove downloaded
-files under the configured disk cache root (`TORCHFITS_CACHE_DIR`, the whole
-directory). A `TORCHFITS_REMOTE_CACHE` or `TORCHFITS_SAMPLE_CACHE` directory
-outside that root is never deleted: from the remote one only torchfits'
-own download files (`<hash>.<ext>` and their `.partial` / `.lock`
-siblings) are removed, and the sample one is left untouched, so pointing
-either at a shared directory such as `$HOME` cannot lose your files.
+`clear_file_cache()` takes keyword-only flags, all `True` by default:
+`data`, `meta`, `hdu_types`, `stats`, `cpp`. It clears every file's entries;
+it takes no path.
 
-`clear_file_cache` keyword-only flags (all default `True`): `data`, `meta`,
-`hdu_types`, `stats`, `cpp`. Optional `cpp_module=` overrides the extension
-module used for the C++ clear. The legacy `handles=` flag was removed in
-1.3.0: there is no shared CFITSIO handle pool to clear.
-
-Advanced helpers on `torchfits.io`: `cache_subsystem_policy(name)` /
-`clear_cache_subsystem(name)` (`"all"` clears every subsystem).
+`torchfits.cache.clear_cache()` clears in-process data and metadata caches.
+Pass `disk=True` (or call root `clear_all_caches()`) to also remove
+downloaded files under the configured disk cache root.
 
 ### Disk cache directories
 
 Remote downloads and example samples use
 `TORCHFITS_CACHE_DIR` / `TORCHFITS_REMOTE_CACHE` / `TORCHFITS_SAMPLE_CACHE`
 ([Environment variables](architecture.md#environment-variables)). Those roots
-are separate from `clear_file_cache` / `get_cache_performance`. Remote-capable
-image, tensor, cube, and spectrum datasets accept `cache_dir=` to override the
-remote root; see [Data module](api-data.md#cache-how-and-when).
+are separate from `clear_file_cache` / `get_cache_performance`.
+`clear_cache(disk=True)` and `clear_all_caches()` remove the whole
+`TORCHFITS_CACHE_DIR` directory. A `TORCHFITS_REMOTE_CACHE` or
+`TORCHFITS_SAMPLE_CACHE` directory outside that root is never deleted: from
+the remote one only torchfits' own download files (`<hash>.<ext>` and their
+`.partial` / `.lock` siblings) are removed, and the sample one is left
+untouched, so pointing either at a shared directory such as `$HOME` cannot
+lose your files. Remote-capable image, tensor, cube, and spectrum datasets
+accept `cache_dir=` to override the remote root; see
+[Data module](api-data.md#cache-how-and-when).

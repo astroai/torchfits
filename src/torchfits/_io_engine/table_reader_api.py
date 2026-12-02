@@ -82,7 +82,7 @@ class TableReaderHandle:
         # _move_table_dict also moves the tensors *inside* row-aligned list
         # payloads (VLA / string lists). The hand-written comprehension that
         # used to live here only saw top-level tensors, so a VLA column stayed
-        # on the CPU while its sibling columns moved (r2-020).
+        # on the CPU while its sibling columns moved.
         return _move_table_dict(data, dev_str)
 
 

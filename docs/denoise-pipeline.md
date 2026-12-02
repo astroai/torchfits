@@ -132,9 +132,10 @@ python examples/example_megacam_cr_denoise.py \
   --compare-astroscrappy
 ```
 
-Set `TORCHFITS_EXAMPLE_FAST=1` for a bounded run that trains one epoch,
-evaluates a single CCD, and uses 1024x1024 windows. It still exercises the
-dataset, transform, loader, inference, and reporting paths.
+For a bounded run, set the example script's own switch
+`TORCHFITS_EXAMPLE_FAST=1`: it trains one epoch, evaluates a single CCD and
+uses 1024x1024 windows, still exercising the dataset, transform, loader,
+inference and reporting paths.
 
 Useful options:
 

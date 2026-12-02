@@ -186,15 +186,12 @@ def should_use_cold_nommap(
     cache_capacity: int,
     mmap: bool,
     *,
-    force_cold_nommap: bool = False,
     get_image_meta_func: Callable[[str, int], ImageMeta | None] = get_image_meta,
 ) -> bool:
     """Return whether auto mmap should prefer direct reads for this image."""
     _ = cache_capacity
     if not mmap:
         return False
-    if force_cold_nommap:
-        return True
 
     cached = _sig_get(cold_nommap_cache, (path, hdu))
     if cached is not None:
@@ -205,8 +202,8 @@ def should_use_cold_nommap(
         # "mef.fits[1]" names an HDU of a file that *is* stat-able, but
         # os.path.getsize raises on the whole string, so the size gate below
         # reported "small file" for every such path and the policy came out
-        # opposite to the one the same HDU gets when named without a filter
-        # (r2-024). paths.cfitsio_base_path says so itself: "Existence checks
+        # opposite to the one the same HDU gets when named without a filter.
+        # paths.cfitsio_base_path says so itself: "Existence checks
         # must use the base file, not the filter."
         file_size = os.path.getsize(cfitsio_base_path(path))
         if file_size < (1 << 20):

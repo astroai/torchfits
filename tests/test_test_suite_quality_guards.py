@@ -21,7 +21,7 @@ deliberately not flagged: an ``AssertionError`` still propagates through them.
 for the duration of the block. If nothing outside that block ever mentions
 ``cpp``, no assertion in the test can observe what was patched, and the test
 verifies only its own bookkeeping. This is the pre-fix shape of
-``test_tensor_hdu_concurrent_close_does_not_call_cpp_after_close`` (R2-048):
+``test_tensor_hdu_concurrent_close_does_not_call_cpp_after_close``:
 the mock was built inside the reader thread's ``with`` block and the
 ``RuntimeError`` encoding the refusal was swallowed, leaving ``assert not
 errors`` as the only reachable assertion. The test passed while C++ was being

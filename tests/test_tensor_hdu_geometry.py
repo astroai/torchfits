@@ -10,10 +10,13 @@ int16 pixels was listed as ``(4644, 8) uint8``.
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
+import pytest
 import torch
 
 import torchfits
+from torchfits._fits_structure import FitsStructureError, axis_count
 
 
 def test_compressed_image_hdu_reports_image_shape_and_dtype(tmp_path) -> None:
@@ -42,3 +45,43 @@ def test_uncompressed_image_hdu_geometry_unchanged(tmp_path) -> None:
     with torchfits.open(path) as hdul:
         assert hdul[0].shape_str == "(4, 6, 8)"
         assert hdul[0].dtype_str == "float32"
+
+
+HOSTILE_ZNAXIS = (
+    Path(__file__).parent
+    / "data"
+    / "fuzz_regressions"
+    / "fuzz-hostile-s2026120200092-12-comp_plio-open-hang.fits"
+)
+
+
+def test_axis_count_outside_fits_range_is_refused() -> None:
+    assert axis_count("3") == 3
+    for bad in (2**31, -1, 1000, "x", None):
+        with pytest.raises(FitsStructureError):
+            axis_count(bad, "ZNAXIS")
+
+
+def test_hostile_axis_count_reports_unknown_shape() -> None:
+    # ZNAXIS = 2**31 behind an unparsable XTENSION: repr() and `torchfits
+    # info` looped over two billion header lookups (fuzz nightly 2026-12-02).
+    with torchfits.open(str(HOSTILE_ZNAXIS)) as hdul:
+        hdu = hdul[1]
+        assert hdu.header.get("ZNAXIS") == 2**31
+        assert hdu.shape_str == "unknown"
+        assert "shape=unknown" in repr(hdu)
+
+
+def test_hostile_axis_count_is_refused_before_looping(tmp_path) -> None:
+    from torchfits._decoded import _decompressed_hdu
+    from torchfits.cli.cmds_compress import _image_shape
+
+    with pytest.raises(FitsStructureError):
+        _image_shape({"ZIMAGE": True, "ZNAXIS": 2**31, "ZBITPIX": 32})
+    cards = [
+        "ZIMAGE  =                    T".ljust(80),
+        "ZBITPIX =                   32".ljust(80),
+        f"ZNAXIS  = {2**31:20d}".ljust(80),
+    ]
+    with pytest.raises(FitsStructureError):
+        _decompressed_hdu(tmp_path / "unused.fits", 1, cards)

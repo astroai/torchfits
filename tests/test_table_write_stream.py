@@ -302,7 +302,7 @@ def test_gzip_target_is_gzip(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# FN-10: quantize=, automatic TNULL, append as a new HDU
+# quantize=, automatic TNULL, append as a new HDU
 # ---------------------------------------------------------------------------
 
 

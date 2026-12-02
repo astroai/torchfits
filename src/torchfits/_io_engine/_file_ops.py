@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from typing import Optional, Union
 
 from torchfits import _posix
+from torchfits._env import durable
 from .caches import invalidate_path_caches as _invalidate_io_path_caches
 
 
@@ -133,14 +134,10 @@ def _require_regular_target(mode: int, path: str) -> None:
     )
 
 
-_FSYNC_ENV = "TORCHFITS_FSYNC"
-
-
 def _fsync_requested() -> bool:
     """Whether ``TORCHFITS_FSYNC`` asks for durable publishes (read per write,
     so setting ``os.environ`` at run time takes effect)."""
-    value = os.environ.get(_FSYNC_ENV, "").strip().lower()
-    return value not in ("", "0", "false", "no", "off")
+    return durable()
 
 
 def _sync_before_publish(publish: str) -> bool:

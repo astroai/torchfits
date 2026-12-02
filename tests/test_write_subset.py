@@ -1,4 +1,4 @@
-"""In-place image section updates: ``torchfits.write_subset()`` (FN-4).
+"""In-place image section updates: ``torchfits.write_subset()``.
 
 A box of an uncompressed image is overwritten in the existing file: the new
 pixels go through the HDU's BSCALE/BZERO/BLANK and unsigned conventions, the

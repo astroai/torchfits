@@ -1,4 +1,4 @@
-"""Filesystem source: local disks and shared filesystems (internal, RC-2).
+"""Filesystem source: local disks and shared filesystems (internal).
 
 ``$PROJECT`` / Lustre / GPFS / CephFS / CANFAR ``/arc`` paths are staged to
 node-local storage with large copies: ``copy_file_range`` (in-kernel, and

@@ -1,8 +1,8 @@
-"""The multi-worker `DataLoader` snippet in `docs/quickstart.md` must run.
+"""The multi-worker `DataLoader` snippet in `docs/python-workflows.md` must run.
 
-`docs/quickstart.md` is the first page a reader opens, and section 8 builds a
-`FitsImageDataset` + `make_loader(..., num_workers=4)` pipeline and iterates it.
-Run verbatim as a script on macOS that snippet dies:
+`docs/python-workflows.md` section 6 builds a `FitsImageDataset` +
+`make_loader(..., num_workers=4)` pipeline and iterates it. Run verbatim as a
+script on macOS an unguarded version of that snippet dies:
 
     RuntimeError: DataLoader worker (pid 73282) exited unexpectedly with exit
     code 1. Details are lost due to multiprocessing.
@@ -71,12 +71,12 @@ def _fences_that_iterate_a_multi_worker_loader() -> list[tuple[str, int, str]]:
 @pytest.mark.skipif(
     sys.platform != "darwin", reason="the spawn hazard is macOS's default"
 )
-def test_quickstart_multi_worker_snippet_runs_verbatim(tmp_path: Path) -> None:
+def test_workflows_multi_worker_snippet_runs_verbatim(tmp_path: Path) -> None:
     """The page's own text, run as a script, must exit 0.
 
     Extracting the fence rather than restating it is the point: a fix applied to
-    this file rather than to `docs/quickstart.md` passes while the reader still
-    sees the broken version.
+    this file rather than to `docs/python-workflows.md` passes while the reader
+    still sees the broken version.
     """
     import numpy as np
 
@@ -84,11 +84,11 @@ def test_quickstart_multi_worker_snippet_runs_verbatim(tmp_path: Path) -> None:
 
     blocks = [
         block
-        for block in _fences("quickstart.md")
+        for block in _fences("python-workflows.md")
         if MULTI_WORKER.search(block) and ITERATES_LOADER.search(block)
     ]
     assert len(blocks) == 1, (
-        f"expected exactly one iterating multi-worker snippet in quickstart.md, "
+        f"expected exactly one iterating multi-worker snippet in python-workflows.md, "
         f"found {len(blocks)}; this test needs its target named explicitly"
     )
 
@@ -115,7 +115,7 @@ def test_quickstart_multi_worker_snippet_runs_verbatim(tmp_path: Path) -> None:
         timeout=300,
     )
     assert result.returncode == 0, (
-        "docs/quickstart.md's multi-worker DataLoader snippet does not run as "
+        "docs/python-workflows.md's multi-worker DataLoader snippet does not run as "
         "written. The workers are started with `spawn`, which re-imports the "
         f'module, so the snippet needs `if __name__ == "__main__":` around the\n'
         f"training loop.\n--- stdout ---\n{result.stdout}\n"

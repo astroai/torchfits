@@ -24,7 +24,6 @@ from torchfits.transforms import (
     FITSScaleColumns,
     FITSTransform,
     GlobalScalarNorm,
-    InterquantileNormalize,
     InterquantileScale,
     LogStretch,
     MeshBackgroundSubtract,
@@ -820,7 +819,7 @@ class TestFITSHeaderScale:
 
     @pytest.mark.parametrize("scale", [(2.0, 10.0), (1.0, 0.0)])
     def test_state_is_checked_once_per_call(self, monkeypatch, scale) -> None:
-        """r2a-16: forward() validated a payload's state in forward() and again
+        """forward() used to validate a payload's state there and again
         in view(); each forward/inverse now checks it exactly once."""
         import torchfits.transforms.base as base_mod
         import torchfits.transforms.fits_meta as meta_mod
@@ -1186,9 +1185,6 @@ class TestGlobalScalarNorm:
 
 
 class TestInterquantileScale:
-    def test_alias(self) -> None:
-        assert InterquantileNormalize is InterquantileScale
-
     def test_zero_preserving_scale_roundtrip(self) -> None:
         x = torch.randn(4, 64, 64) * 50.0 + 10.0
         # Include explicit zero to verify it stays zero
@@ -2273,7 +2269,7 @@ def test_compose_accepts_plain_callables() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Inverse statistics travel with a typed Payload (r2a-17 / r2b-12)
+# Inverse statistics travel with a typed Payload
 # ---------------------------------------------------------------------------
 
 
@@ -2352,7 +2348,7 @@ def test_dict_payload_inverse_keeps_instance_statistics() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1.4.0 (ML-1 / ML-4) regressions
+# 1.4.0 regressions
 # ---------------------------------------------------------------------------
 
 

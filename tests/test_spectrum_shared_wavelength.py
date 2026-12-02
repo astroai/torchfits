@@ -3,7 +3,7 @@
 DESI coadds store ``B_FLUX`` as ``(n_target, n_wave)`` rows but
 ``B_WAVELENGTH`` as one 1-D grid. ``row=`` used to reject the 1-D wavelength
 HDU ("needs a multi-row HDU"), so the DESI layout could not be read with its
-wavelengths (plan ML-8 recipes).
+wavelengths.
 """
 
 from __future__ import annotations

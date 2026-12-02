@@ -1,4 +1,4 @@
-"""ML-3: loader batches feed a compiled step without graph breaks.
+"""Loader batches feed a compiled step without graph breaks.
 
 Collation and reads run in DataLoader workers, outside the compiled region;
 what crosses into it is the collated batch (tensor, payload dict or
@@ -88,7 +88,7 @@ def test_elementwise_device_transform_on_image_batch_has_no_breaks(transform):
     model = nn.Sequential(nn.Conv2d(3, 2, 3), nn.Flatten(), nn.Linear(2 * 14 * 14, 4))
     # One eager call first: the transform base class fills a per-class cache
     # with type.__setattr__ on its first call, which dynamo cannot trace
-    # (transforms/base.py, _threaded_attr_names; owned by the ML-1 work).
+    # (transforms/base.py, _threaded_attr_names).
     transform(images)
 
     def step(x, y):

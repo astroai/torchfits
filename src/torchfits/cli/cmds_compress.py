@@ -13,7 +13,7 @@ from typing import Any
 
 import torchfits
 import torchfits.io
-from torchfits._fits_structure import BINARY_TABLE_XTENSIONS
+from torchfits._fits_structure import BINARY_TABLE_XTENSIONS, axis_count
 from torchfits._io_engine._tile_compression import (
     QUANTIZE_METHODS,
     compression_options,
@@ -720,6 +720,7 @@ def _rewrite_one_input_split_hdu(
     batch_inputs: tuple[str, ...] = (),
 ) -> int:
     """Compress/decompress image HDUs from one input; return count written."""
+    from torchfits._io_engine._hdu_rewrite import _image_write_header
     from torchfits._native_arrays import numpy_export
 
     try:
@@ -741,8 +742,8 @@ def _rewrite_one_input_split_hdu(
         try:
             # The pixels only move between files: numpy, no torch import.
             with numpy_export():
-                tensor = torchfits.io.read_tensor(input_path, hdu=index)
-            header = torchfits.read_header(input_path, index)
+                tensor = torchfits.io.read_tensor(input_path, hdu=index, raw_scale=True)
+            header = _image_write_header(torchfits.read_header(input_path, index))
             output_path = _hdu_output_path(out_dir, input_path, index, width=width)
             # A generated split name may coincide with another input of the
             # batch (re-splitting into the same directory): refuse instead of
@@ -801,26 +802,10 @@ def _rewrite_split_hdu(
 def _image_shape(header: Any) -> tuple[int, ...]:
     """Image shape (tensor order) from a plain or tile-compressed header."""
     prefix = "ZNAXIS" if is_compressed_image_header(header) else "NAXIS"
-    naxis = int(header.get(prefix, 0) or 0)
+    naxis = axis_count(header.get(prefix, 0) or 0, prefix)
     return tuple(
         int(header.get(f"{prefix}{axis}", 0) or 0) for axis in range(naxis, 0, -1)
     )
-
-
-# BZERO of the integer conventions torchfits reads as an integer dtype.
-_INTEGER_BZERO = {8: -128.0, 16: 32768.0, 32: 2147483648.0, 64: 9223372036854775808.0}
-
-
-def _reads_as_float(header: Any, bitpix: int) -> bool:
-    """True when the image reads (and so recompresses) as floating point."""
-    if bitpix < 0:
-        return True
-    try:
-        bscale = float(header.get("BSCALE", 1.0))
-        bzero = float(header.get("BZERO", 0.0))
-    except (TypeError, ValueError):
-        return False
-    return bscale != 1.0 or bzero not in (0.0, _INTEGER_BZERO.get(bitpix))
 
 
 def _validate_compression_inputs(
@@ -850,9 +835,7 @@ def _validate_compression_inputs(
                             f"PLIO_1 does not support floating-point image data: {path}:{index}"
                         )
                     # --int-to-float makes every image HDU a float one.
-                    has_float = (
-                        has_float or int_to_float or _reads_as_float(header, bitpix)
-                    )
+                    has_float = has_float or int_to_float or bitpix < 0
                     if tile_shape is not None:
                         try:
                             resolve_tile_dims(tile_shape, shape, algorithm, index)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from torchfits import _posix
 from torchfits._errors import TorchFitsError
+from torchfits._env import durable as durable
 import email.utils
 import errno
 import http.client
@@ -183,7 +184,7 @@ class Source(ABC):
 
 
 # --------------------------------------------------------------------------
-# Secret hygiene (RC-9): cache keys, logs and messages never carry credentials.
+# Secret hygiene: cache keys, logs and messages never carry credentials.
 
 # Query parameters that authenticate rather than select content. A signed
 # URL's identity is the URL without them, so a re-signed URL hits the cache.
@@ -580,23 +581,8 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_drop_inherited_flocks)
 
 
-def durable() -> bool:
-    """``TORCHFITS_FSYNC=1``: ``fsync`` a fetched file before it is published.
-
-    Promotion is an atomic rename either way, so a killed process never leaves
-    a partial entry; like torchfits' own writes, the data is synced to disk
-    only on request (a power loss can otherwise lose a just-cached file).
-    """
-    return os.environ.get("TORCHFITS_FSYNC", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
 # --------------------------------------------------------------------------
-# Transient-failure classification and retry policy (RC-3 / RC-7).
+# Transient-failure classification and retry policy.
 
 _TRANSIENT_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504, 507, 509})
 _TRANSIENT_ERRNO = frozenset(

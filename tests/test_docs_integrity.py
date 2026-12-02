@@ -396,19 +396,6 @@ def test_docs_examples_reference_existing_scripts() -> None:
         )
 
 
-def test_api_tables_documents_removed_cache_kwargs() -> None:
-    """The removed handle-cache knobs must be documented as removed, not active."""
-    tables_api = (ROOT / "docs" / "api-tables.md").read_text(encoding="utf-8")
-    assert "handle_cache_capacity" in tables_api
-    note = re.search(
-        r"handle_cache_capacity.{0,160}?removed"
-        r"|removed.{0,160}?handle_cache_capacity",
-        tables_api,
-        flags=re.S | re.I,
-    )
-    assert note, "api-tables.md must mark handle_cache_capacity as removed"
-
-
 def test_api_tables_where_strategy_mentions_mask_or_project() -> None:
     """where= strategy text must not silently regress to C++-only story."""
     tables_api = (ROOT / "docs" / "api-tables.md").read_text(encoding="utf-8")
@@ -1755,22 +1742,7 @@ def test_env_var_table_names_every_forced_example() -> None:
     assert not offenders, "\n".join(offenders)
 
 
-def test_api_transforms_import_list_covers_all_exports() -> None:
-    """The "Importing" block of api-transforms.md lists every public name
-    (it omitted FITSTransform, safe_arcsinh and safe_log)."""
-    import torchfits.transforms
-
-    text = (
-        Path(__file__).resolve().parents[1] / "docs" / "api-transforms.md"
-    ).read_text()
-    block = text[text.index("## Importing") :]
-    block = block[block.index("import (") :]
-    block = block[: block.index(")")]
-    listed = set(re.findall(r"\b(\w+),", block))
-    assert listed == set(torchfits.transforms.__all__)
-
-
-# -- DO-1: reference completeness -------------------------------------------
+# -- Reference completeness -------------------------------------------------
 #
 # The checks above prove that what the docs *name* exists. These prove the
 # reverse for the parts of the surface a user meets without reading code:

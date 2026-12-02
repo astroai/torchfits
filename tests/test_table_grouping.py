@@ -1,4 +1,4 @@
-"""``torchfits.table.group_members``: the FITS grouping convention (FN-14)."""
+"""``torchfits.table.group_members``: the FITS grouping convention."""
 
 from __future__ import annotations
 

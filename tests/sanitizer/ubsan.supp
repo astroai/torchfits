@@ -13,6 +13,6 @@ shift-base:fits_hdecompress.c
 # The RICE_1 encoder takes pixel differences in int arithmetic
 # (pdiff = nextpix - lastpix, ricecomp.c), which wraps for full-range int32
 # images; the decoder undoes the same wrap. Signed overflow is undefined in
-# C; the coder needs modulo-2**32 arithmetic (an upstream report candidate,
-# docs/work/cfitsio-upstream-reports.md).
+# C; the coder needs modulo-2**32 arithmetic (written up for upstream in
+# extern/patches/UPSTREAM.md section 21).
 signed-integer-overflow:ricecomp.c

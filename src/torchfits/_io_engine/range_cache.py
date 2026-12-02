@@ -1,4 +1,4 @@
-"""On-disk byte-range cache for partial remote reads (RC-5 / PF-3).
+"""On-disk byte-range cache for partial remote reads.
 
 Each remote object gets one **sparse local file** of the object's exact size:
 only the byte ranges that were fetched are written, everything else stays a
@@ -192,7 +192,7 @@ def _offline() -> bool:
 
 
 def _fsync_enabled() -> bool:
-    return os.environ.get("TORCHFITS_FSYNC", "").strip() == "1"
+    return _base.durable()
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +346,7 @@ def _flock(path: Path) -> Iterator[None]:
 
 
 def _with_retries(call: Callable[[], _T], source: RangeSource) -> _T:
-    """*call()* with the fetch retry policy of whole-file downloads (RC-7).
+    """*call()* with the fetch retry policy of whole-file downloads.
 
     Dropped connections, timeouts, throttling (429, honouring
     ``Retry-After``) and 5xx are retried ``TORCHFITS_FETCH_RETRIES`` times

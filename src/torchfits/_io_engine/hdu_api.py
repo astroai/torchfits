@@ -70,7 +70,7 @@ def read_header_fast(file_handle: Any, hdu_index: int, fast_header: bool = True)
             pass
 
     # cpp.read_header keeps LONGSTRN '&' markers and detached CONTINUE cards.
-    # The fast parser joins them; this fallback has to as well (r6a-07).
+    # The fast parser joins them; this fallback has to as well.
     from .._hdu.card import _reassemble_longstr_cards
 
     return _reassemble_longstr_cards(cpp.read_header(file_handle, hdu_index))
@@ -315,7 +315,7 @@ def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDULis
 
     try:
         hdul = HDUList.fromfile(path, mode, inherit=inherit)
-        # r4c-15: join LONGSTRN '&'+CONTINUE chains in place (the object is
+        # join LONGSTRN '&'+CONTINUE chains in place (the object is
         # shared with TensorHDU's DataView) so open() headers carry the same
         # string values read_header produces.
         for i in range(len(hdul)):
@@ -358,9 +358,9 @@ def _resolve_hdu_index(
     if not isinstance(hdu, str):
         raise TypeError(f"hdu must be int, str, None, or 'auto', got {type(hdu)!r}")
 
-    # Name resolution is the only branch that needs the torch-linked extension,
-    # so the import sits here rather than at the top: read_header(path, 0) must
-    # not pay a libtorch dlopen to reach the isinstance(hdu, int) branch above.
+    # Name resolution is the only branch that needs the data extension, so the
+    # import sits here rather than at the top: read_header(path, 0) reaches the
+    # isinstance(hdu, int) branch above without loading it.
     import torchfits._C as cpp
 
     try:
@@ -624,9 +624,9 @@ def get_header(
         return Header(list(cached_cards))
 
     def _read_header(path: str, hdu_index: int) -> Header:
-        # Both probes go through libtorchfits_core, which does not link
-        # libtorch: reading a header is the operation an interactive session
-        # runs first, and it should not pay a ~1 s dlopen to do it.
+        # Both probes go through libtorchfits_core, so reading a header -- the
+        # first thing an interactive session does -- never loads the data
+        # extension.
         fast_failure: Exception | None = None
         try:
             header_string = _core_api.read_header_string(path, hdu_index)

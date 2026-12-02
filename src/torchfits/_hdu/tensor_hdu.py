@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any, Iterator, Optional, Tuple
 
+from .._fits_structure import axis_count
 from .._io_engine.device import to_device
 from ._repr import render_html_table
 from .dataview import DataView, _BITPIX_TO_KIND
@@ -99,9 +100,8 @@ class TensorHDU:
             return to_device(self._data, device)
         return to_device(self._read_native(), device)
 
-    def _read_native(self) -> Any:
-        """Decode the file-backed image (a CPU tensor, or a numpy array
-        inside ``_native_arrays.numpy_export()``)."""
+    def _read_native(self, *, raw_scale: bool = False) -> Any:
+        """Decode a file-backed image, optionally preserving its stored values."""
         with self._io_lock:
             if self._closed:
                 raise RuntimeError(
@@ -112,6 +112,7 @@ class TensorHDU:
                     raise ValueError("No file handle available")
             import torchfits._C as cpp
 
+            read_full = cpp.read_full_raw if raw_scale else cpp.read_full
             # Prefer a private per-call handle: the HDUList's shared FITSFile
             # keeps CFITSIO cursor state that is not safe under concurrent
             # access (H1). Fall back to the shared handle only when the HDU
@@ -126,13 +127,13 @@ class TensorHDU:
                 guard_fits_path(source)
                 handle = cpp.open_fits_file(source, "r")
                 try:
-                    return cpp.read_full(handle, self._hdu_index)
+                    return read_full(handle, self._hdu_index)
                 finally:
                     handle.close()
 
             handle = self._file_handle
             hdu_index = self._hdu_index
-            return cpp.read_full(handle, hdu_index)
+            return read_full(handle, hdu_index)
 
     def chunks(self, chunk_size: Tuple[int, ...]) -> Iterator[Tensor]:
         """Yield row-band slabs of the image lazily (bounded memory).
@@ -210,10 +211,10 @@ class TensorHDU:
         elif self._file_handle or self._source_path:
             naxis_key, _ = _image_geometry_keys(self.header)
             try:
-                naxis = int(self.header.get(naxis_key, 0))
-            except (TypeError, ValueError):
+                naxis = axis_count(self.header.get(naxis_key, 0), naxis_key)
+            except ValueError:
                 return "unknown"
-            if naxis <= 0:
+            if naxis == 0:
                 return "()"
             dims = [
                 str(self.header.get(f"{naxis_key}{i + 1}", 0)) for i in range(naxis)

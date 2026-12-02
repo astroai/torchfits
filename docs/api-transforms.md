@@ -25,8 +25,8 @@ when to introduce a Dataset / `make_loader`.
 
 All transforms implement the `FITSTransform` callable protocol
 (`forward` / `inverse` / `__call__`). They are **not**
-`torch.nn.Module` subclasses — wrap with :func:`as_module` (or
-:class:`AsModule`) for `nn.Sequential`. Inverse state (the statistics a forward pass keeps for
+`torch.nn.Module` subclasses — wrap with `as_module` (or
+`AsModule`) for `nn.Sequential`. Inverse state (the statistics a forward pass keeps for
 `inverse()`) is cached per instance **and per thread**: for a bare tensor or a
 dict payload, `inverse()` uses the calling thread's latest `forward()` on that
 instance, so `forward(a); forward(b); inverse(...)` restores with `b`'s
@@ -58,9 +58,10 @@ unknown dict keys (`wavelength`, `meta`, …) are carried through untouched.
 
 **Inverse variance propagates exactly through affine transforms.** If flux
 becomes `a·x + b`, then `ivar` becomes `ivar / a²` (an additive offset leaves
-the variance alone). This holds for every normalizer, `BackgroundSubtract`,
+the variance alone). This holds for every normalizer except
+`PercentileClipNormalize`, and for `BackgroundSubtract`,
 `MeshBackgroundSubtract`, `AffineTransform`, the header-scaling transforms and
-`SigmaClip`-free pipelines.
+any `Compose` of them.
 
 For the **nonlinear stretches** — `ArcsinhStretch`, `LogStretch`, `SqrtStretch` —
 pass `propagate_ivar=True` to propagate `ivar` by the delta method
@@ -104,8 +105,8 @@ FITSHeaderScale(bscale=0.5)({"flux": counts, "state": "physical"})
 |---|---|---|
 | `torchfits.transforms.DataStateError` | a transform is given a payload whose declared `state` is not one it accepts | `ValueError`, `TorchFitsError` |
 
-Bare tensors carry no declared state and are never rejected, so existing
-pipelines keep working. `calibration_state(header, raw_scale=True)` returns the
+Bare tensors carry no declared state and are never rejected.
+`calibration_state(header, raw_scale=True)` returns the
 state a reader actually produced, and `Payload(flux=..., ivar=..., mask=...,
 state=...)` is the typed equivalent of the dict payload.
 
@@ -123,31 +124,6 @@ and `NORMALIZED` but **refuse `CONTINUUM_NORMALIZED`**: dividing an
 already-continuum-normalized spectrum by another per-spectrum statistic
 discards the common flux scale the normalization established. Clear the state
 if you really mean to rescale such data.
-
-### Masks
-
-Most transforms accept an optional boolean `mask` (`True` = valid).
-`Compose` forwards the same mask to every child:
-
-```python
-pipeline(image, mask=finite_mask)
-pipeline.inverse(normalized, mask=finite_mask)
-```
-
-A mask means **there is no data there**, and every transform that touches the
-data acts on that reading twice over: the pixels are excluded from whatever
-statistics the transform computes, *and* they come back as `NaN` (with `ivar`
-set to `0`). Masking an outlier is the point — a masked pixel would otherwise
-be divided by limits computed without it, which is how a masked artefact of
-`900.0` on a flat `10.0` sky returned `8.9e11` from `RobustNormalize`. A
-payload's own `mask` field counts the same way, and non-finite input is always
-treated as no data.
-
-The exception is a transform that is a *declared* identity for its input:
-`FITSHeaderScale(bscale=1)` and `FITSHeaderNormalize` on a float header with
-`scale_floats=False` return their input untouched, mask included. They have no
-statistic to exclude the pixel from and nothing was amplified, so they do not
-invent one.
 
 ### Batches, axes and devices
 
@@ -257,8 +233,7 @@ Medians, MADs, percentiles and quantiles (every transform built on them:
   returns NaN where `exact=True` is finite. On CUDA/MPS this valid-pixel
   sample is built for every large group (selected per group without a host
   synchronisation), which adds a pass over the frame.
-- `exact=True` uses every pixel: the full-frame result of earlier releases,
-  bit for bit.
+- `exact=True` uses every pixel.
 
 Minima and maxima (`MinMaxNormalize`, the zscale clamps) are always exact,
 `SigmaClip` (mean/std) always reads every pixel, and weighted statistics
@@ -306,21 +281,9 @@ same tensor passes.
 | `RandomCrop`, `RandomCutout`, `IvarNoise` | No |
 | Any transform you instantiate but never call `forward()` on | Raises `RuntimeError` (there are no cached limits yet) |
 
-!!! note "Integer inputs are promoted, never truncated"
-    All stretches promote integer tensors to float32 and return float —
-    `ArcsinhStretch`, `LogStretch` and `SqrtStretch` share one contract, so a
-    `uint16` frame can be stretched directly without collapsing to `0/1/2`.
-    Float64 input stays float64. Non-identity `FITSHeaderScale` /
-    `FITSScaleColumns` also **return float** (physical values) rather than
-    casting back to the storage dtype.
-
 Every transform traces under `torch.compile` without a graph break (also
 inside `Compose` and on `Payload` input); the once-per-instance `ivar`
 warning is only issued outside a compiled region.
-
-The implementation lives under `torchfits.transforms` as a small package
-(`stretch`, `normalize`, `fits_meta`, `clip`, `augment`, `rgb`) re-exported from
-`torchfits.transforms`.
 
 ---
 
@@ -388,7 +351,7 @@ $$\text{output} = \sqrt{\max(x, 0)}$$
 ## Normalizers
 
 Data-dependent — compute statistics from the image and cache them for
-inverse transforms. Require float input; see [Invertibility](#invertibility).
+inverse transforms; see [Invertibility](#invertibility).
 
 ### `ZScaleNormalize(contrast=0.25, dim=(-2, -1), *, algorithm="proxy", weighted=False, exact=False)`
 
@@ -854,7 +817,7 @@ Outliers replaced with the median (`fill="median"`) or NaN (`fill="nan"`).
 
 ---
 
-## Masks & robust statistics
+## Masks
 
 !!! warning "One mask convention everywhere"
     A torchfits mask is a boolean tensor where **`True` means valid**, and
@@ -863,6 +826,29 @@ Outliers replaced with the median (`fill="median"`) or NaN (`fill="nan"`).
     two common shapes — a `DQ` integer extension where set bits flag defects,
     and an `IVAR` extension where `0` means "no data" — so convert before you
     combine.
+
+Most transforms accept an optional `mask=`; `Compose` forwards the same mask to
+every child:
+
+```python
+pipeline(image, mask=finite_mask)
+pipeline.inverse(normalized, mask=finite_mask)
+```
+
+A mask means **there is no data there**, and every transform that touches the
+data acts on that reading twice over: the pixels are excluded from whatever
+statistics the transform computes, *and* they come back as `NaN` (with `ivar`
+set to `0`). Masking an outlier is the point — a masked pixel would otherwise
+be divided by limits computed without it, which is how a masked artefact of
+`900.0` on a flat `10.0` sky returned `8.9e11` from `RobustNormalize`. A
+payload's own `mask` field counts the same way, and non-finite input is always
+treated as no data.
+
+The exception is a transform that is a *declared* identity for its input:
+`FITSHeaderScale(bscale=1)` and `FITSHeaderNormalize` on a float header with
+`scale_floats=False` return their input untouched, mask included. They have no
+statistic to exclude the pixel from and nothing was amplified, so they do not
+invent one.
 
 | Function | Role |
 |---|---|
@@ -881,6 +867,8 @@ valid = combine_masks(
 flux = apply_mask(payload["flux"], valid)
 ```
 
+### Weighted statistics
+
 Transform statistics are mask-aware and inverse-variance aware. Pass
 `mask=` explicitly, or let a dict payload's `mask` field be picked up
 automatically (an explicit `mask=` argument wins). `weighted=True` switches
@@ -888,7 +876,7 @@ the underlying median / mean / quantiles / RMS to inverse-variance weights, so
 low-weight pixels stop dragging the estimate. It is accepted by
 `BackgroundSubtract`, `MeshBackgroundSubtract`, `ZScaleNormalize`,
 `RobustNormalize`, `SigmaNormalize`, `PercentileClipNormalize`,
-`GlobalScalarNorm`, `InterquantileScale`, `InterquantileNormalize`,
+`GlobalScalarNorm`, `InterquantileScale`,
 `AsymmetricSigmaClip` and `estimate_background`; `SigmaClip` and
 `MinMaxNormalize` have no weighted mode.
 
@@ -916,7 +904,7 @@ clean = SigmaNormalize(weighted=True)({"flux": flux, "ivar": ivar, "mask": valid
 
 ## FITS Metadata
 
-### `FITSHeaderScale(bscale=1.0, bzero=0.0)`
+### `FITSHeaderScale(bscale=1.0, bzero=0.0, *, state=None)`
 
 Apply/remove FITS BSCALE/BZERO linear scaling.
 
@@ -928,15 +916,16 @@ $$\text{output} = \text{BSCALE} \cdot x + \text{BZERO}$$
 |---|---|---|
 | `bscale` | `1.0` | FITS BSCALE keyword; must be non-zero |
 | `bzero` | `0.0` | FITS BZERO keyword |
+| `state` | `None` | Keyword-only. Declared [data state](#companions-ivar-mask-and-data-state) of the `forward()` input when the payload carries none; a payload that declares its own must agree |
 
-Factory: `FITSHeaderScale.from_header(header)` — extracts BSCALE/BZERO from
+Factory: `FITSHeaderScale.from_header(header, *, state=None)` — extracts BSCALE/BZERO from
 a FITS header dict.
 
 A bare tensor follows the same missing-data rule as a payload: a `mask=`
 blanks its pixels and non-finite input comes back `NaN` (the identity
 `bscale=1, bzero=0` returns its input untouched).
 
-### `FITSScaleColumns(scales)`
+### `FITSScaleColumns(scales, *, state=None)`
 
 Per-column BSCALE/BZERO for table tensors.
 
@@ -947,10 +936,11 @@ $$\text{output}[c] = \text{TSCAL}_c \cdot x[c] + \text{TZERO}_c$$
 | Param | Default | Description |
 |---|---|---|
 | `scales` | *(required)* | `dict[str, (TSCAL, TZERO)]`; a zero TSCAL is rejected |
+| `state` | `None` | Keyword-only. Declared [data state](#companions-ivar-mask-and-data-state) of the `forward()` input when the payload carries none; a payload that declares its own must agree |
 
-Factory: `FITSScaleColumns.from_header(header)`.
+Factory: `FITSScaleColumns.from_header(header, *, state=None)`.
 
-### `TNullToNan(nulls)`
+### `TNullToNan(nulls, *, state=None)`
 
 Map FITS TNULL sentinels to NaN in table columns.
 
@@ -961,8 +951,9 @@ $$\text{output}[i] = \begin{cases} \text{NaN} & \text{if } x[i] = \text{TNULL} \
 | Param | Default | Description |
 |---|---|---|
 | `nulls` | *(required)* | `dict[str, TNULL_value]` |
+| `state` | `None` | Keyword-only. Declared [data state](#companions-ivar-mask-and-data-state) of the `forward()` input when the payload carries none; a payload that declares its own must agree |
 
-Factory: `TNullToNan.from_header(header)`.
+Factory: `TNullToNan.from_header(header, *, state=None)`.
 
 ### `FITSHeaderNormalize(header, scale_floats=False)`
 
@@ -989,17 +980,6 @@ Chain transforms; `inverse()` unwinds in reverse order. A child that is not a
 `FITSTransform` (a lambda, a class with `__call__`) is called as `t(x)` — it
 gets no `mask=` and has no inverse, so `inverse()` raises `TypeError` on it.
 
-```python
-pipeline = Compose(
-    [
-        BackgroundSubtract(),
-        ArcsinhStretch(a=0.1),
-        ZScaleNormalize(),
-    ]
-)
-normalized = pipeline(image)
-original = pipeline.inverse(normalized)
-```
 ### `FITSTransform`
 
 Base class for custom transforms. Override `forward()` and optionally
@@ -1019,7 +999,7 @@ model = nn.Sequential(as_module(ArcsinhStretch(a=0.1)), nn.Linear(64, 10))
 Only the forward pass is exposed; call `transform.inverse` on the wrapped
 instance for undo.
 
-### `rgb(*bands, *, brightness=0.15, saturation=2.0, scene="auto", weights=None, calibrated=False, zeropoints=None, dtype=None)`
+### `rgb(*bands, brightness=0.15, saturation=2.0, scene="auto", weights=None, calibrated=False, zeropoints=None, dtype=None)`
 
 Auto RGB from 1–7 aligned images (or one `(C, H, W)` cube). Band order is
 **shortest wavelength first**: `rgb(g, r, i)` or `rgb(u, g, r, i, z)`.
@@ -1122,59 +1102,9 @@ Full runnable version, including the `FitsImageDataset` wiring above:
 
 ## Importing
 
-Import transform classes from `torchfits.transforms` (namespace-only since
-0.9.2 — they are not re-exported at the package root):
+Import transform classes and functions from `torchfits.transforms`; they are not
+exported at the package root. `torchfits.transforms.__all__` lists them.
 
-```python
-from torchfits.transforms import (
-    AffineTransform,
-    ArcsinhStretch,
-    AsModule,
-    AsymmetricSigmaClip,
-    BackgroundSubtract,
-    Compose,
-    DataState,
-    DataStateError,
-    FITSScaleColumns,
-    FITSHeaderNormalize,
-    FITSHeaderScale,
-    FITSTransform,
-    GlobalScalarNorm,
-    InterquantileScale,
-    InterquantileNormalize,
-    IvarNoise,
-    LogStretch,
-    MeshBackgroundSubtract,
-    MinMaxNormalize,
-    Payload,
-    PercentileClipNormalize,
-    RandomCrop,
-    RandomCutout,
-    RandomDihedral,
-    RandomFlip,
-    RandomRot90,
-    Rebin,
-    RobustNormalize,
-    SigmaClip,
-    SigmaNormalize,
-    SqrtStretch,
-    TNullToNan,
-    ZScaleNormalize,
-    apply_mask,
-    as_module,
-    calibration_state,
-    combine_masks,
-    estimate_background,
-    lupton_rgb,
-    mask_from_dq,
-    mask_from_ivar,
-    mask_from_nan,
-    rgb,
-    safe_arcsinh,
-    safe_log,
-    zscale_limits,
-)
-```
 See `examples/example_transforms.py` (image pipeline),
 `examples/example_rgb_sky.py` (auto RGB), and
 `examples/example_lupton_rgb_sdss.py` (Lupton RGB) for runnable demos.

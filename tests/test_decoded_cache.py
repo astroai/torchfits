@@ -1,4 +1,4 @@
-"""Decoded cache layouts ``fits`` and ``blocks`` (``torchfits._decoded``, RC-4).
+"""Decoded cache layouts ``fits`` and ``blocks`` (``torchfits._decoded``).
 
 Parity with source reads (every image dtype, scaling, BLANK, NaN, unsigned,
 cubes, tile-compressed and plain), invalidation when the source changes,
@@ -164,6 +164,16 @@ def test_fits_layout_is_standard_uncompressed_fits(shared, tmp_path):
     stored = torchfits.read(str(src), hdu=1, raw_scale=True).numpy()
     start = 2880 * 2
     assert raw[start : start + stored.nbytes] == stored.astype(">i2").tobytes()
+
+
+@pytest.mark.parametrize("name", ["COMPRESSED_IMAGE/SCI", "COMPRESSED_IMAGE'"])
+def test_decoded_fits_preserves_a_real_extension_name(shared, tmp_path, name):
+    src = tmp_path / "named.fits"
+    pixels = torch.arange(256, dtype=torch.int16).reshape(16, 16)
+    torchfits.write(src, pixels, header={"EXTNAME": name}, compress="RICE_1")
+    entry = _derive(src, "fits")
+    assert torchfits.read_header(entry, 1)["EXTNAME"] == name
+    assert torch.equal(torchfits.read(entry, hdu=name), pixels)
 
 
 def test_table_hdus_are_copied_or_skipped_and_gzip_bodies_unwrapped(shared, tmp_path):

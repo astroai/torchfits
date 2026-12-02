@@ -1,4 +1,4 @@
-"""Decoded cache layouts (internal, RC-4).
+"""Decoded cache layouts (internal).
 
 A *derived* cache entry holds a decoded copy of a FITS file so that a warm
 read does no tile decompression, scaling or byte swapping. Two layouts:
@@ -74,10 +74,12 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from torchfits import _posix
 from torchfits import _cache_store as store
+from torchfits._fits_structure import axis_count
 from torchfits._sources.base import (
     CacheFullError,
     IntegrityError,
     SourceVersion,
+    durable,
     is_disk_full,
     redact_uri,
 )
@@ -451,9 +453,10 @@ def _datasum(data: bytes) -> int:
 
 def _image_header(cards: list[str], datasum: int) -> bytes:
     from torchfits._io_engine._hdu_splice import _fixed_card, _pad_header
+    from torchfits.header_parser import FastHeaderParser
 
     zbitpix = int(_card_value(cards, "ZBITPIX") or "0")
-    znaxis = int(_card_value(cards, "ZNAXIS") or "0")
+    znaxis = axis_count(_card_value(cards, "ZNAXIS") or "0", "ZNAXIS")
     out = [
         # Fixed format: a string value's opening quote sits in column 11.
         "XTENSION= 'IMAGE   '           / IMAGE extension".ljust(80),
@@ -471,8 +474,7 @@ def _image_header(cards: list[str], datasum: int) -> bytes:
             continue
         if (
             key == "EXTNAME"
-            and (_card_value([card], "EXTNAME") or "").strip("'").strip()
-            == "COMPRESSED_IMAGE"
+            and FastHeaderParser._parse_card(card)[1] == "COMPRESSED_IMAGE"
         ):
             continue
         out.append(card)
@@ -488,7 +490,7 @@ def _decompressed_hdu(src: Path, index: int, cards: list[str]) -> tuple[bytes, b
     from torchfits import read
 
     zbitpix = int(_card_value(cards, "ZBITPIX") or "0")
-    znaxis = int(_card_value(cards, "ZNAXIS") or "0")
+    znaxis = axis_count(_card_value(cards, "ZNAXIS") or "0", "ZNAXIS")
     shape = tuple(
         int(_card_value(cards, f"ZNAXIS{axis}") or "0") for axis in range(znaxis, 0, -1)
     )
@@ -555,10 +557,7 @@ def write_fits_layout(src: Path, dest: Path) -> None:
 
 
 def _maybe_fsync(handle: Any) -> None:
-    if os.environ.get("TORCHFITS_FSYNC", "").strip().lower() not in (
-        "",
-        *store._OFF,
-    ):
+    if durable():
         handle.flush()
         os.fsync(handle.fileno())
 

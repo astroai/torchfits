@@ -69,7 +69,7 @@ def stream_table(
     # The XTENSION probe must run even when the caller supplied total_rows —
     # otherwise ASCII tables would be routed into the binary mmap path — but
     # only the mmap route reads it, and the same header serves the scaled /
-    # VLA checks below, so it is read once and only for mmap (r5a-14).
+    # VLA checks below, so it is read once and only for mmap.
     probe_failed = False
     ascii_table = False
     if mmap and header is None:

@@ -37,8 +37,7 @@ they read any N-D IMAGE HDU and take every option the image classes take.
 `add_channel_dim=True` by default (plus `FitsImageDataset.from_bands`), and
 `FitsCubeDataset` / `FitsCubeIterableDataset` add leading-axis selection
 (`slice_index=`, `spectral_slice=`); use them when those defaults are what you
-want. Spectra, tables and cutouts have their own readers. Every class above
-stays supported; the presets are not deprecated.
+want. Spectra, tables and cutouts have their own readers.
 
 **Channels:** flux bands / arms / CCDs stack as tensor channels. IVAR and
 mask are companion tensors (or dict fields) — pass `ivar_hdu=` / `mask_hdu=`
@@ -55,24 +54,13 @@ should branch on dict vs tensor if they need mask-aware wiring — see
     `mmap=False` when many workers open the same files, on cold network
     filesystems, and for VLA / scaled tables.
 
-!!! tip "Disk cache (remotes + samples)"
-    HTTP(S)/vos prefetch and example samples write under
-    `TORCHFITS_CACHE_DIR` (default `$XDG_CACHE_HOME/torchfits` or
-    `~/.cache/torchfits`), with `remote/` and `samples/` subdirs. Override
-    with `TORCHFITS_REMOTE_CACHE` / `TORCHFITS_SAMPLE_CACHE`, or pass
-    `cache_dir=` on a remote-capable dataset (image / tensor / cube /
-    spectrum). HTTP auth: `TORCHFITS_HTTP_AUTHORIZATION` or
-    `TORCHFITS_HTTP_TOKEN`. Direct reads of an HTTP(S) URL (`read_subset`,
-    `read`, `table.read`, ...) fetch only the byte ranges they need into
-    `ranges/` (see [Remote files](api-core-io.md#remote-files)); vos paths
-    cache the full file first. An HTTP
-    body that does not start like a FITS file (or a gzip/bzip2/compress/zip
-    wrapper) raises `OSError` naming the URL and is never cached. So does a
-    body that ends before the last HDU its headers declare (a dropped
-    connection-close transfer): plain FITS is checked HDU by HDU, and a
-    gzip/bzip2/zip body sent without `Content-Length` must decompress to the
-    end. An unframed Unix-compress/pack body cannot be checked and is
-    refused. A truncated file already in the cache is fetched again.
+!!! tip "Disk cache"
+    Remote downloads and example samples go under `TORCHFITS_CACHE_DIR`
+    (default `$XDG_CACHE_HOME/torchfits`, or `~/.cache/torchfits`), in
+    `remote/` and `samples/`. Override them with `TORCHFITS_REMOTE_CACHE` /
+    `TORCHFITS_SAMPLE_CACHE`, or pass `cache_dir=` to a dataset. HTTP auth:
+    `TORCHFITS_HTTP_AUTHORIZATION` or `TORCHFITS_HTTP_TOKEN`. How downloads
+    are checked and retried: [Integrity and failures](api-remote.md#integrity-and-failures).
 
 ---
 
@@ -82,9 +70,7 @@ should branch on dict vs tensor if they need mask-aware wiring — see
 |---|---|---|
 | Disk | Remote downloads (HTTP(S), VOSpace, `s3://`, `gs://`, `az://`), example samples | `TORCHFITS_*_CACHE` env / `cache_dir=`; budget, node-local tier and offline mode in [Remote sources and caching](api-remote.md) |
 | I/O metadata | In-process LRUs | `cache.clear_cache()`, `clear_file_cache(...)` |
-| Everything (incl. disk) | Same + the configured cache root (only torchfits download files in a remote override elsewhere) | `clear_all_caches()` / `cache.clear_cache(disk=True)` |
-
-A single-file `read_tensor` does not need warm-up.
+| Everything | In-process caches plus downloaded files | `clear_all_caches()` = `cache.clear_cache(disk=True)` |
 
 ```python
 from torchfits import cache
@@ -92,9 +78,6 @@ from torchfits import cache
 cache.get_cache_stats()
 cache.clear_cache()
 ```
-
-Warm-up helps when a loader iterates many files (remote prefetch, multi-worker
-reads, or repeated mosaic cutouts via `open_subset_reader`).
 
 ---
 
@@ -140,7 +123,7 @@ loader = make_loader(ds, batch_size=32, num_workers=4)
 **Returns per item:** `(payload, label)` where payload is a `Tensor` or
 `{"flux", "ivar"?, "mask"?}` and `label` is a `torch.long` scalar. Without
 `labels=` or `label_key=` the label is still there and is always
-`tensor(0)` — kept so existing `for x, y in loader` loops keep working.
+`tensor(0)`.
 `FitsCutoutDataset`, `FitsSpectrumDataset` and the iterable datasets return
 the payload alone instead when no labels are configured. Pass
 `return_label=False` to get the same payload-only items here:
@@ -152,17 +135,11 @@ images = FitsImageDataset("obs/*.fits", return_label=False)
 x = images[0]  # a Tensor, no (x, tensor(0)) pair
 ```
 
-!!! warning "Masks are validity masks"
-    A `mask_hdu` companion always comes back as a **boolean** tensor where
-    `True` means *valid* — the one convention every transform and statistic in
-    torchfits shares. FITS `DQ` extensions are *bitfields*, so pass
-    `mask_is_dq=True` (with `bad_bits=` naming the fatal bits) to decode them.
-    Read verbatim, a perfectly clean all-zero DQ frame would mark **every**
-    pixel invalid and turn each mask-aware reduction into `NaN`.
-
-    Companions follow the flux rank: with `add_channel_dim=True` a one-band
-    image yields `flux`/`ivar`/`mask` all of shape `[1, H, W]`, so `mask[0]`
-    is channel 0 rather than row 0.
+A `mask_hdu` companion is a boolean validity mask (`True` = valid; see
+[Masks](api-transforms.md#masks)); decode a FITS `DQ` bitfield with
+`mask_is_dq=True` and `bad_bits=`. Companions follow the flux rank: with
+`add_channel_dim=True` a one-band image yields `flux`/`ivar`/`mask` all of
+shape `[1, H, W]`, so `mask[0]` is channel 0 rather than row 0.
 
 !!! info "When to use"
     Use `FitsTensorDataset` when rank/layout is unknown or non-2D. Prefer
@@ -195,19 +172,9 @@ cubes = FitsCubeDataset("cubes/*.fits", hdu=0, slice_index=None)
 | `spectral_slice` | `(int, int)` or `None` | `None` (`Cube` only) | Half-open spectral/channel window on the leading axis; mutually exclusive with `slice_index` |
 | `ivar_hdu` / `mask_hdu` / `label_key` / `labels` / `transform` / `device` / `mmap` / `cache_dir` / `cache_layout` | — | see `FitsTensorDataset` | Passed through unchanged |
 
-!!! info "Empty selections are refused, not tolerated"
-    Every dataset in `torchfits.data` rejects a selection with nothing in it —
-    `paths must be non-empty`, `hdu sequence must be non-empty`,
-    `cutouts must be non-empty`. The reason is that an empty dataset does not
-    fail on its own: `make_loader(..., shuffle=True)` raises from torch's
-    `RandomSampler`, which validates `num_samples > 0`, but `shuffle=False` uses
-    `SequentialSampler`, which does not check — so without the check the same
-    dataset under the same `make_loader` would be either an error or a silent
-    zero-work training loop depending on one flag.
-
-    A **glob that matches nothing is not this case.** It keeps falling back to
-    the literal pattern, so it fails at read time with the path you actually
-    asked for in the message.
+Every dataset in `torchfits.data` refuses an empty selection (`paths must be
+non-empty`, `hdu sequence must be non-empty`, `cutouts must be non-empty`);
+a glob that matches nothing fails at read time, naming the pattern.
 
 **Returns per item:** same as `FitsTensorDataset` — `(payload, label)`, with
 `label == tensor(0)` when no labels are configured; `return_label=False`
@@ -229,8 +196,25 @@ ifs = FitsCubeDataset("cubes/*.fits", spectral_slice=(1200, 2600), label_key="OB
 ```
 
 The same window is applied to companion `ivar` / `mask` extensions, so they stay
-aligned with flux. `FitsCubeIterableDataset(..., spectral_slice=(a, b))` does the
-same while streaming.
+aligned with flux.
+
+### `FitsCubeIterableDataset`
+
+Streaming peer of `FitsCubeDataset`. It takes every
+[`FitsTensorIterableDataset`](#fitstensoriterabledataset) parameter, plus
+`slice_index` / `spectral_slice` (as in `FitsCubeDataset`, mutually exclusive).
+
+```python
+from torchfits.data import FitsCubeIterableDataset
+
+ds = FitsCubeIterableDataset(
+    "cubes/*.fits",
+    hdu=0,
+    spectral_slice=(1200, 2600),  # the same window on flux, ivar and mask
+    shuffle=True,
+    shuffle_buffer_size=100,  # in-flight reservoir shuffle
+)
+```
 
 ### Discovering bands
 
@@ -405,9 +389,42 @@ ds = FitsSpectrumDataset(
 
 **Returns per item:** payload per `layout` (see table above). When `labels=`
 or `label_key=` is given the item becomes `(payload, label)`; otherwise the
-payload is returned alone, so existing call sites are unchanged.
+payload is returned alone.
 
 Synthetic DESI-shaped demo: `examples/desi_shaped_spectrum.py`.
+
+### `FitsSpectrumIterableDataset`
+
+Streaming 1D multi-arm spectra from binary table columns (e.g. DESI, BOSS) or multi-HDU image extensions.
+
+```python
+from torchfits.data import FitsSpectrumIterableDataset
+
+ds = FitsSpectrumIterableDataset(
+    "spectra/*.fits",
+    hdu=["B_FLUX", "R_FLUX", "Z_FLUX"],
+    ivar_hdu=["B_IVAR", "R_IVAR", "Z_IVAR"],
+    layout="stack",  # 'dict', 'stack' [C, nwave], or 'concat'
+)
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `paths` | `str` or `list[str]` | *(required)* | File paths or URLs |
+| `hdu` | `int` or `str` or `sequence` | `0` | Primary spectrum HDU(s) |
+| `ivar_hdu` | `int` or `str` or `sequence` or `None` | `None` | Companion inverse variance HDU(s) |
+| `mask_hdu` | `int` or `str` or `sequence` or `None` | `None` | Companion mask HDU(s) |
+| `column` | `str` or `None` | `None` | Table column name for binary table spectra |
+| `ivar_column` | `str` or `None` | `None` | Table column for companion IVAR |
+| `row` | `int` or `None` | `None` | Optional row index within multi-spectrum HDUs |
+| `layout` | `str` | `"dict"` | Layout format: `"dict"`, `"stack"`, or `"concat"` |
+| `mask_column` / `wavelength_column` / `wavelength_hdu` | `str` / `str` / HDU spec or `None` | `None` | Same companions as `FitsSpectrumDataset` |
+| `mask_is_dq` / `bad_bits` | `bool` / sequence or `None` | `False` / `None` | Interpret the mask source as a `DQ` bitfield |
+| `label_key` / `labels` | `str` / `list[int]` or `None` | `None` | Per-file labels; items become `(payload, label)` |
+| `transform` / `device` / `mmap` / `cache_dir` | | `None` / `"cpu"` / `True` / `None` | As in `FitsSpectrumDataset` |
+| `shuffle` / `seed` | `bool` / `int` | `False` / `0` | Shuffle file order per epoch, from this base seed |
+| `shuffle_buffer_size` | `int` or `None` | `None` | Reservoir shuffle buffer size |
+| `rank` / `world_size` | `int` or `None` | `None` | Distributed shard; `None` resolves automatically (see [Distributed & Worker Sharding](#distributed-worker-sharding)) |
 
 ---
 
@@ -754,7 +771,7 @@ Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
 | `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
 | `bucket_by` | sequence, `callable` or `None` | `None` | Keyword-only. One key per index (or `index -> key`); each batch holds one key only (see [`ShapeBucketBatchSampler`](#shapebucketbatchsampler)); map-style only |
 | `seed` | `int` or `None` | `None` | Keyword-only. Seeds the shuffle order and, through it, each worker's `torch` / `random` / NumPy seeds |
-| `stage` | `bool` or path | `False` | Keyword-only. Stage the dataset's `files` before the first epoch with [`torchfits.stage()`](api-remote.md#stage) (pinned) and point the dataset at the local copies: `True` stages remote URLs into the cache (or the dataset's `cache_dir`) and copies filesystem paths when a node-local tier is detected; a directory stages every file into it. For a dataset with `cache_layout=`, each file's decoded entry is derived (pinned) here too |
+| `stage` | `bool` or path | `False` | Keyword-only. Stage the dataset's `files` (pinned) before the first epoch and point the dataset at the local copies; see [`make_loader(stage=...)`](api-remote.md#stage) |
 | `**loader_kwargs` | | | Passed to `DataLoader` (`collate_fn` defaults to `fits_collate_fn`) |
 
 **Returns:** `torch.utils.data.DataLoader`, or a `DevicePrefetcher` wrapping
@@ -930,74 +947,6 @@ use `drop_last=True`, and `bucket_by=` or a fixed-size `pad=` layout rather
 than ragged batches, so every step has the same input shape. A `Payload`
 crossing the compiled boundary is fine; dict payloads are the cheapest to
 trace.
-
----
-
-## `FitsCubeIterableDataset`
-
-Streaming peer for 3D+ datacubes (e.g. IFUs, velocity cubes, radio cubes).
-Optionally slices along the leading spectral/velocity axis on the fly via `slice_index=`.
-
-```python
-from torchfits.data import FitsCubeIterableDataset
-
-ds = FitsCubeIterableDataset(
-    "cubes/*.fits",
-    hdu=0,
-    slice_index=15,  # Extracts channel 15 on the fly
-    shuffle=True,
-    shuffle_buffer_size=100,  # In-flight reservoir shuffle
-)
-```
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `paths` | `str` or `list[str]` | *(required)* | FITS file paths, glob, or URLs |
-| `hdu` | `int` or `str` or `sequence` | `0` | Primary datacube HDU(s) |
-| `slice_index` | `int` or `None` | `None` | Optional index along the leading channel/spectral axis; must be `>= 0` (a negative index would silently pick a channel from the far end) |
-| `spectral_slice` | `(int, int)` or `None` | `None` | Half-open spectral window on the leading axis (mutually exclusive with `slice_index`) |
-| `add_channel_dim` | `bool` | `False` | Keyword-only. Prepend a channel dimension |
-| `transform` | `callable` or `None` | `None` | Applied to each payload |
-| `shuffle` | `bool` | `False` | Shuffle file order per epoch |
-| `shuffle_buffer_size` | `int` or `None` | `None` | Rolling reservoir buffer for in-flight random mixing |
-| `rank` | `int` or `None` | `None` | Distributed worker rank |
-| `world_size` | `int` or `None` | `None` | Distributed world size |
-| `label_key` / `labels` | `str` / `list[int]` or `Tensor` or `None` | `None` | Per-file labels; items become `(payload, label)` |
-
----
-
-## `FitsSpectrumIterableDataset`
-
-Streaming 1D multi-arm spectra from binary table columns (e.g. DESI, BOSS) or multi-HDU image extensions.
-
-```python
-from torchfits.data import FitsSpectrumIterableDataset
-
-ds = FitsSpectrumIterableDataset(
-    "spectra/*.fits",
-    hdu=["B_FLUX", "R_FLUX", "Z_FLUX"],
-    ivar_hdu=["B_IVAR", "R_IVAR", "Z_IVAR"],
-    layout="stack",  # 'dict', 'stack' [C, nwave], or 'concat'
-)
-```
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `paths` | `str` or `list[str]` | *(required)* | File paths or URLs |
-| `hdu` | `int` or `str` or `sequence` | `0` | Primary spectrum HDU(s) |
-| `ivar_hdu` | `int` or `str` or `sequence` or `None` | `None` | Companion inverse variance HDU(s) |
-| `mask_hdu` | `int` or `str` or `sequence` or `None` | `None` | Companion mask HDU(s) |
-| `column` | `str` or `None` | `None` | Table column name for binary table spectra |
-| `ivar_column` | `str` or `None` | `None` | Table column for companion IVAR |
-| `row` | `int` or `None` | `None` | Optional row index within multi-spectrum HDUs |
-| `layout` | `str` | `"dict"` | Layout format: `"dict"`, `"stack"`, or `"concat"` |
-| `mask_column` / `wavelength_column` / `wavelength_hdu` | `str` / `str` / HDU spec or `None` | `None` | Same companions as `FitsSpectrumDataset` |
-| `mask_is_dq` / `bad_bits` | `bool` / sequence or `None` | `False` / `None` | Interpret the mask source as a `DQ` bitfield |
-| `label_key` / `labels` | `str` / `list[int]` or `None` | `None` | Per-file labels; items become `(payload, label)` |
-| `transform` / `device` / `mmap` / `cache_dir` | | `None` / `"cpu"` / `True` / `None` | As in `FitsSpectrumDataset` |
-| `shuffle` / `seed` | `bool` / `int` | `False` / `0` | Shuffle file order per epoch, from this base seed |
-| `shuffle_buffer_size` | `int` or `None` | `None` | Reservoir shuffle buffer size |
-| `rank` / `world_size` | `int` or `None` | `None` | Distributed shard; `None` resolves automatically (see [Distributed & Worker Sharding](#distributed-worker-sharding)) |
 
 ---
 

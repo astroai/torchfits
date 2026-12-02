@@ -2,7 +2,7 @@
 
 Supported Python versions, PyTorch versions, CUDA flavors, and operating systems for **torchfits**.
 
-For supported FITS formats, HDU types, tile compression, and catalog features, see [Evaluation](evaluation.md).
+Supported FITS structures and conventions are listed under [FITS format coverage](#fits-format-coverage) below.
 
 ---
 
@@ -46,221 +46,114 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 
 ### Known limitations
 
-- **Python 3.15 on macOS needs PyTorch 2.15+:** PyTorch 2.14's cp315 macOS and Windows wheels were built against CPython 3.15.0b3 headers, whose `PyThreadState` layout predates 3.15.0b4. The first Python-level tensor operation outside the main thread then segfaults inside pybind11's `gil_scoped_acquire` ([pytorch/pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)); the Linux cp315 wheels are unaffected. The torchfits `cp312-abi3` wheel installs on macOS Python 3.15; pair it with PyTorch 2.15 or newer, which is the pairing CI and the release wheel tests run on macOS Python 3.15.
-- **No Windows support:** Prebuilt wheels and the required CI lanes are Linux and macOS only; Windows is documented as unsupported (a manual Windows lane builds the port in progress).
+- **Windows is unsupported in 1.4; use WSL2.**
+- **Python 3.15 on macOS needs PyTorch 2.15+:** PyTorch 2.14's cp315 macOS wheels were built against CPython 3.15.0b3 headers and segfault on the first tensor operation outside the main thread ([pytorch/pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)). torchfits requires `torch>=2.15` there, so `pip` installs a working pair.
 - **Runtime env knobs:** every `TORCHFITS_*` variable the library reads, with its default and effect, is listed under [Environment variables](architecture.md#environment-variables). Those knobs are not a stable public API and may change without notice.
 - **`KMP_DUPLICATE_LIB_OK`:** importing `torchfits` runs `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")` before PyTorch loads. macOS otherwise aborts when PyTorch's `libomp` and a second OpenMP runtime (Homebrew or conda) are both mapped. An existing value is left alone. See [Install](install.md) if you import `torch` first.
 - **CFITSIO DNS:** `http`/`https`/`ftp`/`ftps` paths (and CFITSIO's `httpmem://`, `httpfile://`, `root://`, `gsiftp://` and similar driver variants) are classified at guard time: any address that is not globally routable (private, loopback, link-local, shared `100.64.0.0/10`, reserved) is blocked, and a numeric host must be canonical dotted-decimal IPv4 (`0177.0.0.1`, `127.1` or `2130706433` are refused because resolvers disagree on them). Python fetches (`http_open`) dial the addresses from that lookup, or, when `http_proxy`/`https_proxy` applies, connect to the proxy, which resolves the (still guarded) target itself. A URL that CFITSIO opens itself is only checked then; the driver re-resolves the host afterwards (residual TOCTOU, DNS rebinding). CFITSIO follows an `http` 301/302 redirect only when it stays on the same host; a redirect to another host fails the open instead of reaching an unchecked target (libcurl `https` opens never follow redirects). Pinning those connections would need a custom CFITSIO driver and is not implemented.
-- **Removed knobs (1.3.0):** `handle_cache_capacity` on a table read, `handles=` on `clear_file_cache()`, `torchfits.cache.configure_cache()`, `CacheManager.configure_cpp_cache()`, and `TableHDU(col_stats=...)` are gone. `cache_capacity` still controls the read cache and `fast_header` still affects the unified-reader fallback.
 
 ---
 
-## Upgrading from 1.3
+## Upgrading from 1.3 to 1.4 {#upgrading-from-13}
 
-The next release after 1.3.3 (on `main` until it is tagged) changes a few
-results that 1.3 returned silently. Most code needs no change; check the items
-below if you read non-ASCII tables, catch column errors by type, or script the
-CLI.
+Most code needs no change. Check the items below if you read non-ASCII or
+tile-compressed tables, wrote quantized float images with NaN pixels, catch
+errors by type, read remote files, or script the CLI.
 
-**Breaking: string columns decode strictly.** 1.3 decoded character (`A`)
-columns with `errors="ignore"`, so bytes the encoding could not decode
-vanished (`b'caf\xe9'` read as `'caf'`, and `where="NAME == 'caf'"` matched
-it). Every read path -- `table.read` / `scan` / `reader` / `schema`, `where=`
-string comparisons, `TableHDU.get_string_column` and the converters that read
-a path -- now raises `UnicodeDecodeError` naming the column. Pass the encoding
-the file really uses (`encoding="latin-1"`), or `decode_errors="ignore"` for
-the 1.3 result (`"replace"` keeps a U+FFFD per bad byte); see
-[`table.read()`](api-tables.md#tableread). Tensor reads (`read_torch`,
-`scan_torch`, the table datasets) return raw `uint8` bytes and are unaffected,
-except for a `where=` predicate that compares a string column.
+**Strings decode strictly.** A byte the column's encoding cannot decode
+raises `UnicodeDecodeError` naming the column, on every table read path and
+in `where=` string comparisons (1.3 dropped it silently). Pass the encoding
+the file really uses (`encoding="latin-1"`), or `decode_errors="replace"` /
+`"ignore"`; see [`table.read()`](api-tables.md#tableread). Tensor reads
+(`read_torch`, `scan_torch`, the table datasets) return raw `uint8` bytes
+and are unaffected.
+
+**Quantized float images with NaN.** NaN pixels of a float image written
+with a quantizing codec (`RICE_1`, `GZIP_2`, `HCOMPRESS_1`, `BZIP2_1`, or
+any `quantize_level`) are now kept as NaN. Files 1.3 wrote this way hold
+garbage where the NaN were: rewrite them from their source data.
 
 **Tables**
 
-- A tile-compressed table (`ZTABLE`, written by `fpack -table`) reads as the
-  table it stores on every path; 1.3 returned its raw tile columns (one row
-  per tile, byte-array cells). Table mutations refuse such a table, and
-  `table.write` / `table.writer` / `torchfits compress --table` write one; see
-  [Tile-compressed tables](api-tables.md#tile-compressed-tables). Two
-  interoperability limits: `funpack` crashes on a compressed table with a
-  `PA` (string array) column, even its own `fpack` output, and compressing a
-  table drops its `THEAP` card, so a `CHECKSUM` it carried no longer verifies
-  after decompression (refresh it with `torchfits.write_checksums()`).
-- A column whose `TTYPE` repeats an earlier column's name is named `COL<n>` on
-  every path (1.3 dropped it from `read`/`scan` results while `schema()`
-  listed it); see [Column names](api-tables.md#column-names).
-- An unknown column name raises `torchfits.UnknownColumnError` and a new name
-  that is already in use raises `torchfits.ColumnExistsError`. Both subclass
-  `KeyError` and `ValueError`, so existing `except` clauses still catch them.
-- `TableHDU.num_rows` / `TableHDURef.num_rows` raise on a malformed `NAXIS2`
-  or an unreadable header instead of reporting 0 rows.
-- `append_rows` / `insert_rows` fill an omitted float or complex column with
-  NaN (was 0) and store an omitted integer column's `TNULL` unscaled, so it
-  reads back as null.
-- A string clipped to its column width by `table.write(schema=...)`,
-  `insert_column` / `replace_column` or a streamed batch now emits a
-  `RuntimeWarning`, as the row mutations already did.
+- A tile-compressed table (`ZTABLE`, `fpack -table`) reads as the table it
+  stores, not as its raw tile columns; table mutations refuse it. See
+  [Tile-compressed tables](api-tables.md#tile-compressed-tables), including
+  two interoperability limits with `funpack`.
+- A column whose `TTYPE` repeats an earlier name is named `COL<n>` on every
+  path ([Column names](api-tables.md#column-names)).
 - A column with an explicit repeat of 1 (`TFORM = '1E'`) reads as a scalar
-  Arrow array, as `schema()` describes it, instead of `FixedSizeList[1]`.
+  Arrow array, not `FixedSizeList[1]`.
+- `append_rows` / `insert_rows` fill an omitted float or complex column with
+  NaN and an omitted integer column with its `TNULL`, so it reads as null.
 - `table.write` / `table.writer` with `table_type="ascii"` raise
-  `ValueError` for NaN or infinite values (1.3 wrote a file no reader could
-  parse back), for vector or N-D cells (1.3 wrote their elements as extra
-  rows) and for a `tdim` in `schema=`; a `TDIMn` card in `header=` is
-  dropped with a `UserWarning`. Use a binary table for such data.
-- Variable-length columns past a 2 GiB heap are written with 64-bit `Q`
-  descriptors (1.3 stopped with a CFITSIO overflow error), and a `P` table
-  that grows past it through `append_rows` / `insert_rows` / `update_rows` or
-  a streamed batch is widened to `Q` (the row edits on a copy published
-  atomically, the stream in its temp file); every FITS 4.0 reader
-  (astropy, fitsio, CFITSIO) reads `Q`. A `TFORMn` card in `header=` that
-  would change a column's layout is no longer written over it.
-- Streamed table writes (`table.writer`, `table.write` of batches) give an
-  integer column with nulls in its first batch an automatic `TNULL` (1.3
-  raised `ValueError` without `schema=`), accept `quantize=` (1.3 raised
-  `ValueError`) and can append the table as a new HDU of an existing file
-  with `append=True`.
-- `read_torch` row tensors of a variable-length column are views of one
-  buffer per column (1.3 gave each row its own), so a kept row keeps the
-  whole column's values alive; `.clone()` it to keep only the row.
+  `ValueError` for NaN or infinite values, vector or N-D cells and a `tdim`
+  in `schema=`: use a binary table for such data.
+- `read_torch` rows of a variable-length column are views of one buffer per
+  column; `.clone()` a row you keep on its own. `FitsTableDataset` returns
+  such rows as 1-D tensors.
+- `TableHDU.num_rows` raises on a malformed `NAXIS2` instead of reporting 0.
 
-**Images and compression**
+**Images**
 
-- NaN pixels of a float image written with a quantizing codec (`RICE_1`,
-  `GZIP_2`, `HCOMPRESS_1`, `BZIP2_1`, or any `quantize_level`) are kept as
-  NaN. 1.3 stored them as arbitrary integers that every reader decoded as
-  garbage, so rewrite such files from their source data. NaN-free and
-  lossless (`GZIP_1`) images are written exactly as before.
-- A `BZERO` / `BSCALE` in `header=` no longer applies to an `int8` image
-  (1.3 replayed `BZERO = 0` over the signed-byte `BZERO = -128`, shifting
-  every value by 128), as it already did not for unsigned images. `BLANK` in
-  `header=` is dropped from a float image, with a `UserWarning` (FITS allows
-  it only on integer images; fitsverify rejected the file).
-- `compress="PLIO_1"` on a floating-point image raises `ValueError` (still a
-  `RuntimeError`, so `except RuntimeError` keeps catching it) before anything
-  is written; `write()` no longer wraps it in "Failed to write FITS file".
-
-**Remote files**
-
-- `read()`, `read_tensor()`, `read_hdus()`, the header readers
-  (`read_header`, `read_shape`, ...) and the table readers fetch an
-  `http(s)://` URL by HTTP Range requests in Python instead of handing it to
-  CFITSIO's network driver, and fetch only the bytes the call needs (see
-  [Remote files](api-core-io.md#remote-files)); results are unchanged. A
-  failure names the URL and the HTTP status (`OSError`) rather than
-  CFITSIO's error stack, and a redirect is followed the way remote downloads
-  follow it: every hop re-checked by the SSRF guard, credentials dropped when
-  it leaves the origin (CFITSIO refuses cross-host redirects). Set
-  `TORCHFITS_HTTP_PARTIAL=0` for the 1.3 behaviour. A list of URLs given
-  to `read()` or `read_batch()` is read the same way, URL by URL.
-  `torchfits.open()` on an `http(s)://` URL is unchanged (CFITSIO downloads
-  the file); on an object-store or VOSpace URL it opens the whole-file cache
-  entry (1.3 raised "file not found").
-- `open_subset_reader()` on a URL reports the HDU index it resolved in
-  `.hdu` (1.3 returned `-1` for an EXTNAME), and refuses a table HDU with
-  `ValueError` as before.
+- A `BZERO` / `BSCALE` in `header=` no longer applies to an `int8` image,
+  and `BLANK` in `header=` is dropped from a float image with a
+  `UserWarning`.
+- `compress="PLIO_1"` on a floating-point image raises `ValueError` (a
+  `RuntimeError` subclass) before anything is written.
 
 **Datasets and transforms**
 
-- `FitsTableDataset` rows of a variable-length column are 1-D tensors, as
-  `FitsTableIterableDataset` yields them (1.3 returned Python lists). Only the
-  native reader's own I/O errors fall back to pyarrow now, logged at
-  `WARNING`; any other error is raised.
-- `FitsStagedCutoutIterableDataset` raises `ValueError` when a file's flux
-  bands or `ivar_hdu` / `mask_hdu` companions differ in shape (1.3 cut them at
-  the same window anyway).
-- A normalizer's `forward()` on a typed `Payload` records its inverse
-  statistics in `meta["torchfits.inverse_stats"]`; see
-  [Transforms](api-transforms.md).
-- `read_batch(strict=True)` raises the failing file's own error, the one a
-  single `read()` of it raises.
-- `fits_collate_fn` raises `ValueError` naming the field and the shapes for a
-  ragged batch (1.3 let `torch.stack`'s `RuntimeError` through), collates
-  `Payload` samples and payload dicts carrying `state` / `meta` (1.3 raised),
-  and completes a `mask` missing from some samples as all-valid. See
-  [`fits_collate_fn`](api-data.md#fits_collate_fn).
-- Medians, MADs and percentiles of an image (band, or other group) larger
-  than 131,072 pixels come from a fixed, seeded subsample of 131,072 pixels by
-  default, in every robust transform, `estimate_background` and
-  `zscale_limits`; `MeshBackgroundSubtract` reads 4,096 pixels per tile. The
-  results are deterministic and within the tolerances in
-  [Accuracy of the robust statistics](api-transforms.md#accuracy-of-the-robust-statistics);
-  pass `exact=True` for 1.3's full-frame values. Smaller images are
-  unchanged, and so is a large one whose sample holds fewer than 1,024
-  valid pixels: it is summarised from its own valid pixels (exactly, when
-  there are at most 131,072).
 - `float16` / `bfloat16` input returns `float16` / `bfloat16` from every
-  transform (1.3 returned `float32` from the normalizers, clips and mesh
-  background), computed in `float32`; a `float16` result too large for
-  `float16` saturates at ±65504. Cast the output if your model expects
-  `float32`.
-- `FITSHeaderScale` on a bare tensor treats `mask=` and non-finite values as
-  no data (returns `NaN` there), as it always did for payloads.
+  transform. Cast the output if your model expects `float32`.
+- Medians, MADs and percentiles of an image larger than 131,072 pixels come
+  from a fixed, seeded subsample (see
+  [Accuracy of the robust statistics](api-transforms.md#accuracy-of-the-robust-statistics));
+  pass `exact=True` for full-frame values.
+- `fits_collate_fn` raises `ValueError` naming the field for a ragged batch
+  ([`fits_collate_fn`](api-data.md#fits_collate_fn)), and
+  `read_batch(strict=True)` raises the failing file's own error.
+- `FitsStagedCutoutIterableDataset` raises `ValueError` when a file's bands
+  or `ivar_hdu` / `mask_hdu` companions differ in shape.
+- `InterquantileNormalize` is gone, from `torchfits.transforms` and from
+  `torchfits transform`; use `InterquantileScale`, the class it named.
 
 **Remote files and the cache** (see [Remote sources and caching](api-remote.md))
 
-- A fetch that fails transiently (dropped connection, timeout, HTTP 408, 429
-  or 5xx) is retried 3 times with exponential backoff and jitter, honouring
-  `Retry-After`, and resumes from the partial file; 1.3 failed at once. Set
-  `TORCHFITS_FETCH_RETRIES=0` for the 1.3 behaviour. HTTP errors are raised as
+- `http(s)://` reads fetch only the byte ranges a call needs
+  ([Remote files](api-core-io.md#remote-files)). A failure raises
   `FileNotFoundError` (404), `PermissionError` (401/403) or `OSError` naming
-  the status, with credentials redacted from the URL (1.3 raised
-  `urllib.error.HTTPError`, whose message carried the full URL).
-- A fetched FITS file whose `DATASUM` does not match its data is not cached
-  and raises `torchfits.cache.IntegrityError`; `TORCHFITS_CACHE_VERIFY=0`
-  caches it as 1.3 did.
-- A presigned or token-bearing URL is cached under the URL without its
-  signature and token parameters, so a re-signed URL hits the cache; an entry
-  1.3 cached under the full signed URL is fetched once more.
-- Inside a Slurm job (`$SLURM_TMPDIR`), a PBS/LSF/SGE job with a per-job
-  `$TMPDIR`, or a CANFAR session (`/scratch`), remote files are fetched into
-  the shared cache as before and copied to that node-local directory, which
-  is the path datasets read. `TORCHFITS_LOCAL_CACHE=off` keeps the single
-  1.3 cache.
-- Remote datasets prefetch the next 16 files in the background (1.3: 2), at
-  most 32 transfers at a time per process; staged-cutout datasets keep 2.
-- A downloaded file is no longer `fsync`ed before it enters the cache
-  (promotion is still an atomic rename, so a killed process never leaves a
-  partial entry); set `TORCHFITS_FSYNC=1` for 1.3's durability against a
-  power loss.
-- `torchfits.cache.clear_cache(disk=True)` also clears the node-local tier.
-- `TORCHFITS_OFFLINE=1` makes every network fetch, `torchfits.read()` of an
-  `http(s)`/`ftp` URL included, raise `torchfits.cache.OfflineError`.
+  the status, not `urllib.error.HTTPError`: update `except` clauses.
+  `TORCHFITS_HTTP_PARTIAL=0` downloads whole files instead.
+- Transient fetch failures are retried 3 times and resume
+  (`TORCHFITS_FETCH_RETRIES=0` turns this off).
+- A fetched file whose `DATASUM` does not match is not cached and raises
+  `torchfits.cache.IntegrityError` (`TORCHFITS_CACHE_VERIFY=0` caches it).
+- Inside a Slurm, PBS, LSF or SGE job or a CANFAR session, remote files are
+  also copied to node-local storage (`TORCHFITS_LOCAL_CACHE=off` keeps one
+  cache), and `clear_cache(disk=True)` clears that tier too.
+- Downloads are not `fsync`ed; set `TORCHFITS_FSYNC=1` for durability
+  against power loss. `TORCHFITS_OFFLINE=1` makes every network fetch raise
+  `torchfits.cache.OfflineError`.
 
 **CLI** (see [CLI](cli.md))
 
-- Every output (FITS, Parquet, CSV, TSV, Arrow, PNG, `copy`, `setkey -o`) is
-  written to a temporary file and renamed into place: a failure leaves an
-  existing OUTPUT untouched. An OUTPUT that is a hard link to an INPUT is
-  refused (exit `2`); one that is a directory, FIFO, socket or device is
-  refused (exit `3`) and left as it is.
-- `convert --to fits` keeps the table HDU in its stored form (`TFORM`,
-  `TSCAL`/`TZERO`, `TNULL`, `TDIM`, `TUNIT`, `EXTNAME` and other cards) and
-  streams it; 1.3 renamed the HDU and dropped those cards.
-- `arith` is exact for 64-bit integer images and for float operands on
-  integer images, saturating instead of wrapping; a NaN result into an integer
-  image is a usage error (exit `2`). `arith` and `cutout` drop the stale
-  `DATAMIN` / `DATAMAX`; `arith` and `transform` drop `BUNIT` when the unit
-  changes, and `arith` refuses to add or subtract images with different
-  `BUNIT` (exit `2`).
-- `verify` reports a truncated file as an I/O error (exit `3`), even when it
-  carries no checksum keywords; gzip and bzip2 files are decompressed for this
-  check and `http(s)://` URLs are downloaded once to a temporary file (1.3
-  passed a truncated `.gz` file on the HDUs CFITSIO could still read).
-  `verify --strict` adds fitsverify-style standard checks.
-- `copy` refuses an INPUT with a CFITSIO `[...]` filter (exit `2`; 1.3 copied
-  the whole file); `copy -e` extracts HDUs.
-- `compress --out-dir` writes `NAME.fz` and `decompress --out-dir` drops a
-  trailing `.fz` (fpack / funpack naming); 1.3 kept the input file name.
-- `compress` keeps checksums (fpack style, with `ZHECKSUM`/`ZDATASUM`) and
-  `decompress` restores them; 1.3 dropped them. `compress --table-rows`
-  without `--table` / `--table-only` is a usage error (exit `2`).
-- `compress` and `decompress` copy table HDUs byte for byte, as fpack and
-  funpack do (`--table` / `--table-only` still compress them, and
-  `decompress` still expands a tile-compressed one); 1.3 re-encoded them
-  from what it read: a scaled integer column with `TNULL` became `1D`
-  floating point, and a table with a bit (`X`) column made the command fail
-  (exit `3`).
-- `table` previews are strict JSON: complex values are `{"re", "im"}` objects
-  and undecodable bytes become U+FFFD.
+- Outputs are written to a temp file and renamed into place. An OUTPUT that
+  is a hard link to an INPUT is refused (exit `2`); one that is a directory,
+  FIFO, socket or device is refused (exit `3`).
+- `convert --to fits` keeps the table HDU's cards (`TFORM`, `TSCAL`/`TZERO`,
+  `TNULL`, `TDIM`, `TUNIT`, `EXTNAME`, ...).
+- `arith` saturates instead of wrapping on integer images; a NaN result into
+  an integer image, or adding or subtracting images with different `BUNIT`,
+  is a usage error (exit `2`).
+- `verify` reports a truncated file as an I/O error (exit `3`).
+- `copy` refuses an INPUT with a `[...]` filter (exit `2`); use `copy -e` or
+  `cutout`.
+- `compress --out-dir` writes `NAME.fz` and `decompress --out-dir` drops the
+  `.fz`, as fpack and funpack do. `compress` keeps checksums, copies table
+  HDUs byte for byte unless `--table` / `--table-only` is given, and refuses
+  `--table-rows` without them (exit `2`).
+- `table` previews are strict JSON: complex values are `{"re", "im"}`
+  objects and undecodable bytes become U+FFFD.
 
 ---
 
@@ -310,23 +203,25 @@ show. Tests marked `performance` (`test_scale_large.py`) run with
 ## Scale limits
 
 Supported platforms are 64-bit Linux and macOS: file offsets, row counts and
-element counts are 64-bit throughout. These numbers come from
+element counts are 64-bit throughout. These cases run in
 `pixi run test-scale` (`tests/test_scale_large.py`, sparse files) and probes
-on a shared 4-core Linux host; treat them as orders of magnitude.
+on a shared 4-core Linux host; memory figures are orders of magnitude.
+Timings for these cases are in
+[torchfits-harness](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md).
 
-| Case | Tested | Measured |
+| Case | Tested | Result |
 |---|---|---|
-| Image HDU larger than 4 GiB | 4.46 GB int16 primary + extension past the 4 GiB offset | extension read, cutout at the last pixel: < 1 ms; `write_checksums` 3.7 s, `verify_checksums` 1.9 s |
-| Image with more than 2^31 pixels | 2.15 GB uint8, `mmap=True` and `False` | full read 1.6 s, peak RSS ≈ image size |
-| Tile compression of a > 2 GiB image | `torchfits compress --algorithm RICE_1` / `decompress` | ~6 s each, peak RSS ≈ image size + 0.2 GB |
-| Table with more than 2^31 rows | 2^31 + 1000 one-byte rows | `row_slice` / `rows=` / `start_row` at the end: < 0.2 s; `where=` over every row 4.7 s; `scan(where=)` 4.6 s at 0.3 GB RSS |
-| Table larger than 4 GiB | 600 M rows × 12 bytes (7.2 GB) | last-row reads < 1 ms; full `scan` / `scan_torch` 3–4 s at 0.2–0.3 GB RSS |
+| Image HDU larger than 4 GiB | 4.46 GB int16 primary + extension past the 4 GiB offset | extension read, cutout at the last pixel, `write_checksums` and `verify_checksums` work |
+| Image with more than 2^31 pixels | 2.15 GB uint8, `mmap=True` and `False` | full read at peak RSS ≈ image size |
+| Tile compression of a > 2 GiB image | `torchfits compress --algorithm RICE_1` / `decompress` | peak RSS ≈ image size + 0.2 GB |
+| Table with more than 2^31 rows | 2^31 + 1000 one-byte rows | `row_slice` / `rows=` / `start_row` at the end, `where=` over every row; `scan(where=)` at 0.3 GB RSS |
+| Table larger than 4 GiB | 600 M rows × 12 bytes (7.2 GB) | last-row reads; full `scan` / `scan_torch` at 0.2–0.3 GB RSS |
 | Streaming write across 2^31 rows | `table.writer()` in 16 Mi-row batches, then `append_rows`, checksums | peak RSS 0.3 GB |
-| Variable-length heap past 2 GiB | 17 × 128 MiB `PJ` cells: `table.write`; `table.writer()` and `append_rows` crossing 2 GiB | written with `Q` descriptors; widening a 2 GiB `P` table to `Q` mid-stream or on append rewrites its heap once; reads of the last rows < 0.1 s |
-| Streaming image write past 4 GiB | `image.writer()`: 33,000 × 32,768 `float32` (4.3 GB) in 512-row bands; the same mosaic with `compress="RICE_1"` | 7.7 s uncompressed, 18 s RICE_1; peak RSS 0.14 GB above the interpreter's (one 64 MB band in flight); a cutout at the last pixel 10 ms |
-| Tile-compressed table past 2^31 rows | `table.writer(compress=True)`: 2^31 + 5 one-byte rows in 16 Mi-row batches | written in 18 s (9.4 MB `ZTABLE`) at 0.6 GB peak RSS; rows past 2^31 read in 0.25 s (only their tiles are decoded); `scan(where=)` over every tile 11 s |
-| Remote cutout of a 4.46 GB image | 64 × 64 cutout at the far corner of an `int16` image over HTTP (loopback server) | 2 Range requests, 6 MB fetched: the header, then the 64 rows the cutout crosses as one range (the 95 kB skipped per row costs less than another request), not the file |
-| Many HDUs | 10,000-extension file | `torchfits.open` 0.34 s; read of any HDU after the first visit ~0.04 ms; `torchfits info` 0.7 s, `verify` 1.1 s, `stats` 3.7 s; `insert_hdu` / `replace_hdu` / `delete_hdu` rewrite the file: ~0.8 s |
+| Variable-length heap past 2 GiB | 17 × 128 MiB `PJ` cells: `table.write`; `table.writer()` and `append_rows` crossing 2 GiB | written with `Q` descriptors; widening a 2 GiB `P` table to `Q` mid-stream or on append rewrites its heap once |
+| Streaming image write past 4 GiB | `image.writer()`: 33,000 × 32,768 `float32` (4.3 GB) in 512-row bands; the same mosaic with `compress="RICE_1"` | peak RSS 0.14 GB above the interpreter's (one 64 MB band in flight) |
+| Tile-compressed table past 2^31 rows | `table.writer(compress=True)`: 2^31 + 5 one-byte rows in 16 Mi-row batches | 9.4 MB `ZTABLE` at 0.6 GB peak RSS; rows past 2^31 decode only their tiles |
+| Remote cutout of a 4.46 GB image | 64 × 64 cutout at the far corner of an `int16` image over HTTP (loopback server) | 2 Range requests, 6 MB fetched: the header, then the 64 rows the cutout crosses as one range, not the file |
+| Many HDUs | 10,000-extension file | `torchfits.open`, any HDU, `torchfits info` / `verify` / `stats`; `insert_hdu` / `replace_hdu` / `delete_hdu` rewrite the file |
 | Many files | 10,000 files under `ulimit -n 256` | `read`, `read_batch`, datasets and a 4-worker `DataLoader` keep a handful of descriptors open |
 | Repeated calls | 10,000 reads / writes / `where=` / `scan` / streaming writes / compressed reads | no RSS or descriptor growth |
 
@@ -367,10 +262,9 @@ without the GIL. A write (`write`, `write(compress=...)`, `insert_hdu` /
 `replace_hdu`, `table.write`, `append_rows` and the other table mutations,
 `table.writer()`) converts its input with the GIL held and releases it for
 CFITSIO's create, data write (including tile compression) and close; four
-threads writing separate 64 MB images finish about 2× sooner than with the
-GIL held, and compressed writes about 2.4×. Header cards are still written
-with the GIL. Calls under ~100 µs (headers, tiny images) are bound by Python
-overhead and do not speed up with more threads. Because the payload is
+threads writing separate images run in parallel. Header cards are still
+written with the GIL, and calls on headers or tiny images are bound by
+Python overhead and do not speed up with more threads. Because the payload is
 written without a copy, do not resize, `set_()` or otherwise mutate a tensor
 from another thread while it is being written (the same contract as torch's
 own operations): a resize frees the buffer being written and can crash the
@@ -389,21 +283,21 @@ variables are listed with their effect under
 
 | Setting | Default | Why |
 |---|---|---|
-| `mmap=` on image reads | `"auto"` | Memory-maps small files (under 1 MiB), tile-compressed images and `BITPIX` 8 / 64 / -64 images; reads larger `BITPIX` 16 / 32 / -32 images with a direct `pread` into the output tensor. Those need a byte swap anyway, and copying them once into fresh memory avoids faulting in a mapping that the swap would touch a second time. `True` / `False` force one path; `TORCHFITS_COLD_NOMMAP=1` forces the direct read. |
+| `mmap=` on image reads | `"auto"` | Memory-maps small files (under 1 MiB), tile-compressed images and `BITPIX` 8 / 64 / -64 images; reads larger `BITPIX` 16 / 32 / -32 images with a direct `pread` into the output tensor. Those need a byte swap anyway, and copying them once into fresh memory avoids faulting in a mapping that the swap would touch a second time. `True` / `False` force one path. |
 | `mmap=` on table reads | `"auto"` (on) / `True` | Tables are read by column runs over the mapped file with a parallel byte swap; `mmap=False` reads the projection in parallel tiles instead (for filesystems where mapping is slow). |
-| `decode_errors=` | `"strict"` | A byte the encoding cannot decode raises `UnicodeDecodeError` naming the column. 1.3 dropped such bytes silently, which changes string values without telling anyone; `"replace"` / `"ignore"` opt into a lossy decode. |
-| `shape_cells=` | `False` | A `TDIMn` column reads as `(N, prod(cell))`, as in 1.3. **Decision: stays `False` through 1.x**; flipping it would change the shape of every N-D column existing code reads. Revisit for 2.0. |
-| `apply_fits_nulls=` | `True` | `TNULL` cells read as nulls (Arrow) or NaN (scaled columns), never as the sentinel value; `where=` follows SQL three-valued logic. **Decision: `NOT (...)` keeps three-valued logic** (a null row is never selected by a negated predicate, so `NOT (A == 1)` and `A != 1` agree), as documented under [How null rows are filtered](api-tables.md#row-filters-where). |
+| `decode_errors=` | `"strict"` | A byte the encoding cannot decode raises `UnicodeDecodeError` naming the column instead of changing string values silently; `"replace"` / `"ignore"` opt into a lossy decode. |
+| `shape_cells=` | `False` (through 1.x) | A `TDIMn` column reads as `(N, prod(cell))`; `shape_cells=True` gives each cell its `TDIM` shape. |
+| `apply_fits_nulls=` | `True` | `TNULL` cells read as nulls (Arrow) or NaN (scaled columns), never as the sentinel value. `where=` follows SQL three-valued logic, `NOT (...)` included: a null row is never selected by a negated predicate, so `NOT (A == 1)` and `A != 1` agree (see [How null rows are filtered](api-tables.md#row-filters-where)). |
 | `cache_capacity=` (read cache) | `10` results | Repeated reads of the same small HDU are served from memory; entries are dropped when the file changes, and `0` turns the cache off. |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` descriptors | Raw descriptors kept open across reads. Unbounded retention starved every other library in the process (measured: 90 reads at `RLIMIT_NOFILE=64` held all 64 descriptors). Up to 8 table readers per thread are cached on top. |
-| `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | 64 MiB | Header offsets of visited HDUs (8 bytes each), so reaching HDU *n* of a 10,000-HDU file does not walk *n* - 1 headers again (~0.04 ms per read after the first visit). |
+| `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | 64 MiB | Header offsets of visited HDUs (8 bytes each), so reaching HDU *n* of a 10,000-HDU file does not walk *n* - 1 headers again. |
 | `where=` window (`read_torch`) | ~64 MB of rows | Bounds peak memory of a filtered read to the matching rows plus one window (a 2.1 GB column peaks at 0.26 GB RSS). |
 
 ### Threads
 
 | Setting | Default | Why |
 |---|---|---|
-| `TORCHFITS_NUM_THREADS` | hardware concurrency, capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores (a 4096 x 4096 RICE `int16` read takes 38 ms on 4 cores, 115 ms when tiles were decoded serially). One process-wide pool, so `DataLoader` workers and CLI `-J` share it instead of multiplying threads. |
+| `TORCHFITS_NUM_THREADS` | hardware concurrency, capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores. One process-wide pool, so `DataLoader` workers and CLI `-J` share it instead of multiplying threads. |
 | CLI `-j` / `--jobs` | `0` = all cores | Intra-file threads for one file at a time. Output does not depend on it (byte-identical compressed files). |
 | CLI `-J` / `--file-jobs` | `0` = all cores when 2+ files, else 1 | Files are independent; each worker caps PyTorch to one intra-op thread so the two knobs do not oversubscribe. |
 
@@ -413,8 +307,8 @@ variables are listed with their effect under
 |---|---|---|
 | `make_loader(prefetch_factor=)` | `2` | PyTorch's own default: two batches per worker in flight. |
 | `make_loader(prefetch_depth=)` | `1` | One batch copied to the device ahead of the one in use is enough to overlap the copy with a training step; more only holds more pinned memory. |
-| `FitsTableDataset(lazy=True)` `block_rows=` / `cache_blocks=` | `256` / `64` | 16,384 rows cached per process (per worker): ~9 MB on a 2M-row, 8-column table, with sequential access near eager speed (~80-95k vs ~100k rows/s). Uniformly random access misses on most rows whatever the block size (~22k rows/s), so the small block keeps each miss cheap; raise `block_rows` for windowed shuffles (see [lazy tables](api-data.md)). |
-| Remote dataset look-ahead | 16 files, 64 once files are small | Per-file latency dominates small files (staging 128 small files over a 20 ms link: 0.11-0.15 s); large files are bandwidth-bound and need fewer in flight. |
+| `FitsTableDataset(lazy=True)` `block_rows=` / `cache_blocks=` | `256` / `64` | 16,384 rows cached per process (per worker): ~9 MB on a 2M-row, 8-column table, with sequential access near eager speed. Uniformly random access misses on most rows whatever the block size, so the small block keeps each miss cheap; raise `block_rows` for windowed shuffles (see [lazy tables](api-data.md)). |
+| Remote dataset look-ahead | 16 files, 64 once files are small | Per-file latency dominates small files; large files are bandwidth-bound and need fewer in flight. |
 | `TORCHFITS_HTTP_RANGE_WORKERS` | `8` | Concurrent ranged GETs per partial read: enough to fill a high-latency link without opening more keep-alive connections per host than servers usually allow. |
 | `TORCHFITS_RANGE_CACHE_BYTES` / `_TTL` | 256 MiB / 60 s | Partial-read bytes kept on disk, LRU-evicted; a cached file's version is trusted for a minute before one small request re-validates it. |
 | `TORCHFITS_CACHE_MAX_BYTES` | unset (no limit) | The managed cache never evicts unless a budget is set: a silent eviction mid-job would refetch a training set. |
@@ -426,26 +320,5 @@ variables are listed with their effect under
 |---|---|---|
 | `overwrite=` | `False` | An existing file is never replaced by accident. |
 | Atomic publish | always | Every write goes to a temp file renamed into place when complete, so a failure or Ctrl-C never leaves a partial file. |
-| `TORCHFITS_FSYNC` | unset | Atomic but not synced, as in 1.3: an `fsync` per write costs milliseconds; set it to `1` for durability against power loss. |
+| `TORCHFITS_FSYNC` | unset | Atomic but not synced: an `fsync` per write costs a disk flush; set it to `1` for durability against power loss. |
 | `checksum=` | `False` | `DATASUM` / `CHECKSUM` cost a pass over the data; opt in when the file is archived or shared. |
-
-### Platforms
-
-**Windows is unsupported in 1.4.x.** The Python file layer has portable
-fallbacks, and the native Windows port remains exploratory.
-
----
-
-## Verification
-
-To verify that your installation matches your current Python and PyTorch runtime:
-
-```python
-import torch
-import torchfits
-
-print("torchfits version:", torchfits.__version__)
-print("PyTorch version:", torch.__version__)
-print("CUDA GPU available:", torch.cuda.is_available())
-print("Apple MPS available:", torch.backends.mps.is_available())
-```

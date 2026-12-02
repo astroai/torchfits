@@ -1,4 +1,4 @@
-"""Bulk VLA heap decode (PF-5): rows located by their own descriptors.
+"""Bulk VLA heap decode: rows located by their own descriptors.
 
 The heap is read in coalesced runs and split into rows without a per-row
 CFITSIO call. Descriptors may point anywhere: in any order, at shared or

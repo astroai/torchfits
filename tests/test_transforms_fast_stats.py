@@ -1,4 +1,4 @@
-"""Fast robust statistics (plan ML-2): seeded subsampling, exact opt-out,
+"""Fast robust statistics: seeded subsampling, exact opt-out,
 vectorised mesh background and sync-free zscale.
 
 Accuracy targets documented in docs/api-transforms.md ("Accuracy"): groups

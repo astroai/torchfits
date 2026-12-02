@@ -230,7 +230,7 @@ long null_fill_elements(fitsfile* fptr, int colnum, int typecode, long repeat,
 }
 
 // ---------------------------------------------------------------------------
-// 'P' -> 'Q' heap descriptors (FN-2)
+// 'P' -> 'Q' heap descriptors
 // ---------------------------------------------------------------------------
 //
 // A row writer (stream batches, append/insert/update rows) cannot know the
@@ -1080,7 +1080,7 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
         if (commit_status != 0) {
             // Stop at the first failure: CFITSIO returns at once on a
             // poisoned status, so later columns would only be skipped
-            // silently (r8b-09).
+            // silently.
             break;
         }
         if (stored && !col.is_string && !col.writes.empty()) {

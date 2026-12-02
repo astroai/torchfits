@@ -1,3 +1,11 @@
+# torchfits: fix in imcompress.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §5.
+#
+# imcomp_calc_max_elem() had no PLIO_1 case and sized the tile buffer as
+# nx * sizeof(int), but pl_p2li() writes up to three shorts per pixel plus an
+# 8-word header: a line whose every pixel changes by more than 4095 overflowed
+# the heap. The PLIO_1 buffer is now sized for that worst case.
+#
 --- a/imcompress.c	2026-08-01 18:36:17.730103661 +0000
 +++ b/imcompress.c	2026-08-01 18:36:17.730103661 +0000
 @@ -1476,6 +1476,15 @@

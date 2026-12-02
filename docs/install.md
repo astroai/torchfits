@@ -55,10 +55,8 @@ nightly job runs the suite against the newest PyTorch release.
 
 The extension also targets the CPython stable ABI: one `cp312-abi3` wheel per
 platform serves Python 3.12 and every later CPython, and Python 3.11 has its
-own wheel.
-
-!!! warning "Python 3.15 on macOS"
-    PyTorch 2.14's cp315 macOS wheels were built against CPython 3.15.0b3 headers and segfault on the first tensor operation outside the main thread ([pytorch/pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)). On macOS with Python 3.15, use PyTorch 2.15 or newer.
+own wheel. Platform notes (Windows, Python 3.15 on macOS) are under
+[Compatibility → Known limitations](compatibility.md#known-limitations).
 
 ---
 
@@ -94,7 +92,7 @@ platform without a published wheel. The build itself needs no PyTorch.
 
 ### Prerequisites
 - Python 3.11+
-- C++20 compiler (GCC 10+, Clang 14+, MSVC 2019+)
+- C++20 compiler (GCC 10+, Clang 14+)
 - [CMake](https://cmake.org/) 3.21+ and [Ninja](https://ninja-build.org/)
 - At runtime: [PyTorch](https://pytorch.org/) ≥ 2.12, [NumPy](https://numpy.org/) ≥ 2.4.6, and [PyArrow](https://arrow.apache.org/docs/python/) ≥ 26
 
@@ -113,8 +111,7 @@ platform without a published wheel. The build itself needs no PyTorch.
 
 === "Windows"
 
-    Windows is **unsupported**. There are no wheels, and the native extension
-    is not tested with MSVC. Use WSL2, Linux, or macOS.
+    Windows is unsupported in 1.4; use WSL2.
 
 ### Build steps
 
@@ -138,7 +135,7 @@ pip install -e . --no-deps --no-build-isolation --config-settings=cmake.args="-D
 
 ## Development setup (Pixi)
 
-For local development and running the test suite, use [pixi](https://pixi.sh/) `0.82.0` (`requires-pixi` in `pixi.toml`):
+For local development and running the test suite, use [pixi](https://pixi.sh/):
 
 ```bash
 pixi install --locked
@@ -158,6 +155,7 @@ pixi run lint           # ruff linter and formatter
 | `torchfits[test]` | pytest, pytest-cov, psutil | Unit testing extras (`pip install torchfits[test]`); PyArrow comes from the base package |
 | `torchfits[docs]` | zensical | Building the documentation site |
 | `torchfits[examples]` | matplotlib | Running tutorial scripts |
+| `torchfits[cloud]` | obstore | `s3://`, `gs://` and `az://` sources (remote reads, cache, `torchfits.stage`) |
 
 PyArrow is installed automatically for tabular operations (`torchfits.table`). Interoperability with [Pandas](https://pandas.pydata.org/), [Polars](https://pola.rs/), and [DuckDB](https://duckdb.org/) is supported seamlessly:
 
@@ -185,9 +183,8 @@ Linux, older glibc, older macOS, and x86_64 macOS are unsupported.
 
 **`ImportError: torchfits was built for PyTorch 2.x.x but found PyTorch ...`**
 
-Releases before 1.3.3 linked libtorch and only imported under the PyTorch minor
-they were built for. Upgrade torchfits: 1.3.3 and newer work with every
-PyTorch from 2.12 on.
+An old torchfits wheel tied to one PyTorch minor. Upgrade torchfits: current
+wheels work with every PyTorch from 2.12 on.
 
 **`./extern/vendor.sh --cfitsio-version extern/VERSIONS.txt` fails**
 

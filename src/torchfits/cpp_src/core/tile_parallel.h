@@ -2,8 +2,7 @@
 
 #include <utility>
 
-// Parallel tile decoding and encoding for tile-compressed images (plan IDs
-// PF-1 and PF-2).
+// Parallel tile decoding and encoding for tile-compressed images.
 //
 // CFITSIO decodes and encodes the tiles of one compressed HDU one after the
 // other, and a fitsfile handle is not safe to share between threads. Both

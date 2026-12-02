@@ -11,6 +11,8 @@
 # have its file closed. The slot is now released under FFLOCK (recursive,
 # so callers that already hold it are fine) and fileptr is read first.
 #
+# Report draft: extern/patches/UPSTREAM.md §13.
+#
 --- a/drvrmem.c
 +++ b/drvrmem.c
 @@ -548,8 +548,11 @@

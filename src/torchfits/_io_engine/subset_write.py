@@ -1,4 +1,4 @@
-"""In-place image section updates: ``torchfits.write_subset()`` (plan FN-4).
+"""In-place image section updates: ``torchfits.write_subset()``.
 
 The new pixels' big-endian storage values are written over the old ones with
 ``pwrite``; nothing else in the file moves. ``DATASUM`` is updated from the

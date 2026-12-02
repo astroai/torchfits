@@ -1,4 +1,4 @@
-"""No secrets in URLs' cache paths, sidecars, manifests, logs or errors (RC-9).
+"""No secrets in URLs' cache paths, sidecars, manifests, logs or errors.
 
 Fake credentials are planted in the environment and in signed URLs; every
 surface a fetch can write to or raise through is searched for them. The SSRF

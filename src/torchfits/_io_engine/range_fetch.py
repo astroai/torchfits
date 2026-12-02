@@ -1,4 +1,4 @@
-"""Byte-range transport for partial remote reads (RC-5 / PF-3).
+"""Byte-range transport for partial remote reads.
 
 This module is the *seam* between partial remote reads and whatever moves the
 bytes. The range cache (:mod:`._io_engine.range_cache`) only needs an object
@@ -539,7 +539,7 @@ class _ObjectStream:
 
 
 class ObjectStoreRangeSource:
-    """:class:`RangeSource` over an object store (RC-1 + RC-5).
+    """:class:`RangeSource` over an object store.
 
     Ranged GETs pinned to the cached version with ``If-Match`` on the
     object's ETag (a changed object answers 412: :class:`RangeSourceChanged`),

@@ -231,7 +231,7 @@ inline size_t datatype_elem_size(int datatype) {
 // special values), as astropy reads them — so those reads must pass nullptr
 // for Inf / -0 / NaN to survive. A NaN nulval is only for integer storage
 // read as float (BLANK promotion / arbitrary scale), where it marks
-// undefined pixels. The storage BITPIX decides (r9b-01), with one
+// undefined pixels. The storage BITPIX decides, with one
 // exception: a tile-compressed float HDU that declares ZBLANK (a column or
 // keyword; fpack and quantized writes with NaN pixels) stores NaN as that
 // integer code in its quantized tiles, and CFITSIO only maps it back to NaN

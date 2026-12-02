@@ -12,6 +12,8 @@
 # call fits_init_randoms() unconditionally and its fast path is an acquire
 # load, so a thread never reads the table before it is complete.
 #
+# Report draft: extern/patches/UPSTREAM.md §13.
+#
 --- a/imcompress.c
 +++ b/imcompress.c
 @@ -25,6 +25,20 @@ char results[999][30];

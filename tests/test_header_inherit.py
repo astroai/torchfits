@@ -1,4 +1,4 @@
-"""FN-7: the FITS INHERIT convention (read_header / open / CLI ``--inherit``)."""
+"""The FITS INHERIT convention (read_header / open / CLI ``--inherit``)."""
 
 from __future__ import annotations
 

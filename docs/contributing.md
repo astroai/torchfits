@@ -6,33 +6,21 @@
 git clone https://github.com/astroai/torchfits.git
 cd torchfits
 pixi install --locked
-pixi run preflight-push   # quick check while editing
-pixi run test             # full unit suite
+pixi run setup-hooks          # once per clone
+pixi run preflight-push       # quick check while editing
 pixi run current-source-gate  # locked environment + complete local gate
 ```
 
 The project uses [pixi](https://pixi.sh/) for environment management,
 [ruff](https://github.com/astral-sh/ruff) for linting, and
-[pytest](https://docs.pytest.org/) for testing. Detailed coding guidelines live in
-[`AGENTS.md`](https://github.com/astroai/torchfits/blob/main/AGENTS.md).
+[pytest](https://docs.pytest.org/) for testing. `pixi.lock` pins the package
+artifacts. `current-source-gate` re-runs the locked install, then
+`preflight-push` and `ci-local` (rebuild, full suite, `release-gate`).
 
-The workspace pins Pixi `0.82.0` in `pixi.toml`; `pixi.lock` pins the actual
-package artifacts. The reproducible complete local gate is:
-
-```bash
-pixi install --locked
-pixi run current-source-gate
-```
-
-The task repeats the locked install and then runs the full `ci-local` gate.
-
-## Verify tiers
-
-| When | Command |
-|------|---------|
-| During edits | `pixi run preflight-push` |
-| Before push / PR | `pixi run ci-local` |
-| Before tag | `pixi run release-gate` |
+Which check to run when (after a C++ edit, during edits, docs-only, before a
+PR) is the "Build and verify" table in
+[`AGENTS.md`](https://github.com/astroai/torchfits/blob/main/AGENTS.md),
+which also holds the coding guidelines.
 
 ## Dependency policy
 
@@ -79,7 +67,6 @@ src/torchfits/cpp_src/  C++ native extension (nanobind + CFITSIO)
 extern/cfitsio/         Vendored CFITSIO sources (via extern/vendor.sh)
 tests/                  Unit and integration tests
 docs/                   Documentation (zensical)
-docs/work/              Temporary plans and task lists (not published)
 overrides/              Docs theme templates (zensical custom_dir)
 examples/               Runnable example scripts
 scripts/                CI, docs, and release helpers
@@ -91,8 +78,8 @@ Benchmarks, parity checks, and migration notes live in
 Local-only (gitignored): `build/`, `site/`.
 
 Plans and task lists for work in progress go in `docs/work/`, one Markdown
-file each, and are deleted in the commit that finishes them. The docs build
-excludes that directory.
+file each, and are deleted in the commit that finishes them, and before a
+release's final rc. The docs build excludes that directory.
 
 ## Native extension
 
@@ -108,16 +95,11 @@ re-checks it on every configure: in a git checkout a missing or stale stamp
 re-vendors, elsewhere it stops the build. `bash extern/vendor.sh --check-stamp`
 reports the same thing without building.
 
-Rebuild after C++ changes (default and test envs do **not** share the
-extension — rebuild each env you will run):
+Rebuild after C++ changes:
 
 ```bash
-pixi run -- pip install -e . --no-build-isolation
-pixi run -e test -- pip install -e . --no-build-isolation
+pixi run dev
 ```
-
-Or `pixi run dev` when you want the default-env editable install used by
-example verification tasks.
 
 ### C++ code conventions
 
@@ -128,27 +110,44 @@ example verification tasks.
 
 ## Testing
 
-Minimum before a PR:
+While editing, run the tests that cover the change, then the lint gate:
 
 ```bash
+pixi run pytest tests/test_io.py tests/test_release_smoke.py tests/test_cli_startup.py -q
 pixi run preflight-push
-pixi run -e test -- pytest tests/test_api.py tests/test_table.py tests/test_cli.py -q
 ```
 
-Full suite / pre-push:
+Before a PR, `pixi run current-source-gate` (it runs the full suite and
+`release-gate`, the library-contract and docs subset). Upstream parity
+against astropy and fitsio is `pixi run test` in torchfits-harness.
+
+### Examples
+
+`examples/test_examples.py` runs every `examples/*.py` script (not the
+`_`-prefixed helpers) in a subprocess and fails on a non-zero exit;
+`example_ml_galaxyzoo_legacy.py` is optional and may decline with a line
+starting `SKIP:` or time out. `tests/test_examples_runner.py` runs it in the
+full suite and in `release-gate` with `TORCHFITS_EXAMPLE_FAST=1`: no network,
+cached samples only, an example whose sample is missing prints `SKIP:` and
+exits 0, and the training examples run a few steps. The runner also sets it
+under GitHub Actions and always for `example_megacam_cr_denoise.py`.
+`TORCHFITS_EXAMPLE_FAST` is read only by `examples/`, never by `src/`. The
+runner refuses to start under `PYTHONOPTIMIZE` / `-O` and strips it from the
+children, because most examples check their results with `assert`. For the
+full gallery with downloads:
 
 ```bash
-pixi run test
-pixi run current-source-gate
+pixi run python examples/test_examples.py
 ```
 
-Library contract and docs:
+`pixi run docs-contract` copies `examples/` into `docs/published-examples/`
+for the site build; it does not run them.
 
-```bash
-pixi run release-gate
-```
-
-Upstream parity against astropy and fitsio is `pixi run test` in torchfits-harness.
+`tests/test_docs_recipes.py` runs `docs/cookbook.md` and
+`docs/performance.md` top to bottom in one process. The cookbook's astropy and
+fitsio tabs run where those packages are installed (the torchfits-harness env)
+and are only compiled elsewhere, so a comparator block must not define a name
+a later block uses or change a file a later block asserts on.
 
 ### Real-observation tests
 
@@ -160,14 +159,14 @@ CI does not fetch it either, so these suites only ever run locally:
 ```bash
 bash scripts/fetch_cfht_megacam_sample.sh    # ~2.5 GB
 bash scripts/fetch_cfht_megapipe_sample.sh  # ~5 GB
-pixi run -e test -- pytest tests/test_core_library_real_data.py tests/test_real_data_reads.py -q -rs
+pixi run pytest tests/test_core_library_real_data.py tests/test_real_data_reads.py -q -rs
 ```
 
 `tests/test_core_library_real_data.py` is about the **metadata** path: it
-compares `torchfits._core` with the torch-linked `torchfits._C` answer for
-answer on all 409 (frame, HDU) records, and walks the whole 9 GB corpus in a
-fresh interpreter with `torch` and `numpy` both blocked, asserting the
-torch-linked extension module is never imported.
+compares `torchfits._core` with the tensor extension `torchfits._C` answer
+for answer on all 409 (frame, HDU) records, and walks the whole 9 GB corpus in
+a fresh interpreter with `torch` and `numpy` both blocked, asserting `_C` is
+never imported.
 
 Pixel-level agreement with `astropy.io.fits` on those same files is
 `tests/test_reads_real_data.py` in
@@ -203,9 +202,7 @@ runpy.run_path(script, run_name="__main__")
 PY
 ```
 
-Auditing `examples/` this way is how the `where=`-filter leak and the
-`torchfits.open()` import were found. Both are fixed; run the audit when adding
-a new metadata entry point.
+Run this audit when adding a new metadata entry point.
 
 ## Benchmarks
 
@@ -231,7 +228,7 @@ Include benchmark evidence in PRs that touch performance-sensitive paths.
 
 - Keep PRs focused on a single concern.
 - Include tests for behavior changes.
-- Run `pixi run preflight-push` (and `pixi run ci-local` before merge/push).
+- Run `pixi run preflight-push` while editing and `pixi run current-source-gate` before a PR.
 - Do not commit local scratch files, benchmark artifacts, or `.env` files.
 - Docs must match the public façade; do not document env vars absent from `src/`.
 

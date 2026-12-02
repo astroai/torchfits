@@ -509,7 +509,7 @@ def update_rows(
     # check the refusal below was caught by the layout fallback and retried
     # through the writer that grows, so on a 6-row table
     # update_rows(..., slice(4, 10)) with 6 rows of payload silently produced
-    # 10 rows and overwrote the last real value (r2-028). insert_rows and
+    # 10 rows and overwrote the last real value. insert_rows and
     # delete_rows already refuse the same mistake.
     total_rows = _naxis2_row_count(header_map, path)
     # Two branches, one condition: for every reachable window num_rows >= 1
@@ -587,7 +587,7 @@ def _write_row_update(
                 # and truncation is re-raised below rather than masked by a
                 # fallback that could corrupt the file. A row range past the end
                 # is re-raised for the same reason: the fallback writer does not
-                # refuse it, it grows the table (r2-028).
+                # refuse it, it grows the table.
                 lowered = str(exc).lower()
                 if (
                     forced_mmap

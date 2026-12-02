@@ -26,22 +26,21 @@ nav = [
   {"Home" = "index.md"},
   {"Getting Started" = [
     "install.md",
-    "compatibility.md",
     "quickstart.md",
+    "cookbook.md",
     "migrate-astropy.md",
     "migrate-fitsio.md",
+    "compatibility.md",
   ]},
   {"User Guide" = [
+    "python-workflows.md",
     "cli.md",
     "cli-recipes.md",
-    "cookbook.md",
-    "python-workflows.md",
     "performance.md",
     "examples.md",
     "examples-transforms.md",
     "examples-ml.md",
     "denoise-pipeline.md",
-    "evaluation.md",
   ]},
   {"API Reference" = [
     "api.md",
@@ -55,6 +54,7 @@ nav = [
   {"Project" = [
     "changelog.md",
     "roadmap.md",
+    "evaluation.md",
     "contributing.md",
     "release.md",
   ]},

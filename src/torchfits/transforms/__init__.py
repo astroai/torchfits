@@ -50,7 +50,6 @@ from .normalize import (
     AffineTransform,
     BackgroundSubtract,
     GlobalScalarNorm,
-    InterquantileNormalize,
     InterquantileScale,
     MinMaxNormalize,
     PercentileClipNormalize,
@@ -93,7 +92,6 @@ __all__ = [
     "MinMaxNormalize",
     "GlobalScalarNorm",
     "InterquantileScale",
-    "InterquantileNormalize",
     # Augmentation
     "RandomFlip",
     "RandomRot90",

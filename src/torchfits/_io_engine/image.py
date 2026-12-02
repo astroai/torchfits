@@ -162,7 +162,7 @@ def read_hdus(
         raise_lookup_failures(path, resolved_hdus, exc)
         raise
     if len(data) != len(resolved_hdus):
-        # Never pair tensors with the wrong headers (r4a-01).
+        # Never pair tensors with the wrong headers.
         raise RuntimeError(
             f"read_hdus_batch returned {len(data)} of {len(resolved_hdus)} "
             f"results for {path!r} hdus={resolved_hdus}"

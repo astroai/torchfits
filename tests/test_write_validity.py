@@ -1,4 +1,4 @@
-"""Every write path produces valid FITS that other readers agree with (RE-4).
+"""Every write path produces valid FITS that other readers agree with.
 
 Each case writes a file through one public write path -- images of every
 dtype, scaled, tile-compressed with every codec, MEF, in-place HDU and

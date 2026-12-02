@@ -13,6 +13,8 @@
 # standard 1..10000 decodes exactly as before and no seed reads outside the
 # table.
 #
+# Report draft: extern/patches/UPSTREAM.md §23.
+#
 --- a/imcompress.c	2026-11-30 20:18:01.309837830 +0000
 +++ b/imcompress.c	2026-11-30 20:18:01.330057118 +0000
 @@ -6699,17 +6699,17 @@

@@ -1,3 +1,9 @@
+# torchfits: build change in fitsio.h and fitsio2.h, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §15.
+#
+# Wrap NIOBUF and MINDIRECT in #ifndef so the build can set the I/O buffer
+# count and the direct-I/O threshold with -D instead of editing the headers.
+#
 --- a/fitsio.h
 +++ b/fitsio.h
 @@ -204,7 +204,9 @@

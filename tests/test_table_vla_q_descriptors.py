@@ -1,4 +1,4 @@
-"""64-bit 'Q' heap descriptors on write (FN-2) and on every read path.
+"""64-bit 'Q' heap descriptors on write and on every read path.
 
 Writers emitted only 32-bit 'P' descriptors, which cannot address a heap past
 2^31 - 1 bytes. A schema 'Q' must be kept by every writer, and every reader

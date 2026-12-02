@@ -12,6 +12,8 @@
 # GZIP_2 tile-compressed image.
 #
 # Present in cfitsio-4.7.0 and upstream develop as of 2026-11-23 (6b69524).
+#
+# Report draft: extern/patches/UPSTREAM.md §2.
 
 --- a/zcompress.c
 +++ b/zcompress.c

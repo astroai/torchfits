@@ -1,4 +1,4 @@
-"""In-place header edits that never shift a file's bytes (FN-11).
+"""In-place header edits that never shift a file's bytes.
 
 CFITSIO edits a header in place: a card that fits in the blank padding of the
 header's last 2880-byte block is written there, but one that does not makes it

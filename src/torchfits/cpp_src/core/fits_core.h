@@ -163,7 +163,6 @@ extern TORCHFITS_CORE_API std::mutex g_shared_meta_mutex;
 extern TORCHFITS_CORE_API std::unordered_map<std::string, std::shared_ptr<SharedReadMeta>> g_shared_meta;
 extern TORCHFITS_CORE_API std::atomic<uint64_t> g_shared_meta_uid;
 
-extern TORCHFITS_CORE_API const bool kValidateSharedMeta;
 extern TORCHFITS_CORE_API const int64_t kSharedMetaValidateIntervalNs;
 
 TORCHFITS_CORE_API std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& filename);
@@ -181,7 +180,7 @@ TORCHFITS_CORE_API int open_fits_readonly(fitsfile** fptr, const std::string& pa
 // the retry budget so a reader that already holds a handle (and so blocks
 // the writer itself) cannot stall for long. A path that does not stat (URL,
 // extended syntax, missing) registers nothing.
-constexpr int64_t kWriteOpenRetryMs = 2000;
+constexpr int64_t kWriteOpenRetryMs = 10000;
 class TORCHFITS_CORE_API PendingWrite {
 public:
     explicit PendingWrite(const std::string& path);

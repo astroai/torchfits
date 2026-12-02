@@ -1,3 +1,10 @@
+# torchfits: fix in drvrfile.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §9.
+#
+# The output name of "in.fits(out.fits)" went from file_checkfile() (outside
+# FFLOCK) to file_open() (inside it) through one static buffer, so a plain
+# open on another thread could consume it. The buffer is now thread-local.
+#
 --- a/drvrfile.c
 +++ b/drvrfile.c
 @@ -41,7 +41,21 @@

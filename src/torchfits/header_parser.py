@@ -546,7 +546,7 @@ def fast_parse_header_cards(
         if not card or card.isspace():
             continue
         if card.startswith(("HISTORY ", "COMMENT ")) and card[8:9] != "=":
-            # Commentary fast path (PF-10: headers with 100k HISTORY lines):
+            # Commentary fast path (headers with 100k HISTORY lines):
             # the same (keyword, text, "") _parse_card returns, without the
             # value-card machinery. Such a card is never a CONTINUE target.
             if pending_ampersand != -1:

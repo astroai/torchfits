@@ -582,36 +582,31 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
         }
     }
     BScaleGuard guard(fptr_);
-    const bool needs_bscale_guard = (bitpix != FLOAT_IMG && bitpix != DOUBLE_IMG);
-    if (needs_bscale_guard) {
-        int key_status = 0;
-        double bscale = 1.0, bzero = 0.0;
-        fits_read_key(fptr_, TDOUBLE, "BSCALE", &bscale, nullptr, &key_status);
-        if (key_status != 0 && key_status != KEY_NO_EXIST) {
-            char err_text[31];
-            fits_get_errstatus(key_status, err_text);
-            throw std::runtime_error("Error reading BSCALE: status=" + std::to_string(key_status) +
-                                     " msg=" + std::string(err_text));
-        }
-        key_status = 0;
-        fits_read_key(fptr_, TDOUBLE, "BZERO", &bzero, nullptr, &key_status);
-        if (key_status != 0 && key_status != KEY_NO_EXIST) {
-            char err_text[31];
-            fits_get_errstatus(key_status, err_text);
-            throw std::runtime_error("Error reading BZERO: status=" + std::to_string(key_status) +
-                                     " msg=" + std::string(err_text));
-        }
-        guard.bscale = bscale; guard.bzero = bzero;
-        status = 0;
-        fits_set_bscale(fptr_, 1.0, 0.0, &status);
-        if (status != 0) {
-            char err_text[31];
-            fits_get_errstatus(status, err_text);
-            throw std::runtime_error("Error disabling scaling for raw read: status=" +
-                                     std::to_string(status) + " msg=" + std::string(err_text));
-        }
-        guard.active = true;
+    int key_status = 0;
+    fits_read_key(fptr_, TDOUBLE, "BSCALE", &guard.bscale, nullptr, &key_status);
+    if (key_status != 0 && key_status != KEY_NO_EXIST) {
+        char err_text[31];
+        fits_get_errstatus(key_status, err_text);
+        throw std::runtime_error("Error reading BSCALE: status=" + std::to_string(key_status) +
+                                 " msg=" + std::string(err_text));
     }
+    key_status = 0;
+    fits_read_key(fptr_, TDOUBLE, "BZERO", &guard.bzero, nullptr, &key_status);
+    if (key_status != 0 && key_status != KEY_NO_EXIST) {
+        char err_text[31];
+        fits_get_errstatus(key_status, err_text);
+        throw std::runtime_error("Error reading BZERO: status=" + std::to_string(key_status) +
+                                 " msg=" + std::string(err_text));
+    }
+    status = 0;
+    fits_set_bscale(fptr_, 1.0, 0.0, &status);
+    if (status != 0) {
+        char err_text[31];
+        fits_get_errstatus(status, err_text);
+        throw std::runtime_error("Error disabling scaling for raw read: status=" +
+                                 std::to_string(status) + " msg=" + std::string(err_text));
+    }
+    guard.active = true;
     const detail::SiblingOpener siblings = sibling_opener_for(*this);
     detail::read_float_image_pixels(
         fptr_, bitpix, datatype, tensor.data_ptr(), nelements,

@@ -1,4 +1,4 @@
-"""Byte-range cache for partial remote reads (RC-5 / PF-3).
+"""Byte-range cache for partial remote reads.
 
 Covers the interval arithmetic, the sparse on-disk entry (fetch only what is
 missing, coalescing, concurrency, keep-alive), version invalidation and the
@@ -540,7 +540,7 @@ def test_a_forked_child_never_inherits_a_held_range_cache_lock(tmp_path):
 
 
 def test_ranged_reads_reach_get_cache_stats_per_source(server, tmp_path):
-    """RC-8: partial remote reads show up in get_cache_stats() -- request
+    """Partial remote reads show up in get_cache_stats() -- request
     and byte counters, and the source's throughput row."""
     from torchfits import _cache_store
     from torchfits.cache import get_cache_stats

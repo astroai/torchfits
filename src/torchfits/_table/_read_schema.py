@@ -304,7 +304,7 @@ def _can_use_full_read_path(
     for i in range(1, tf_count + 1):
         si = str(i)
         # TTYPE-less (and repeated-name) columns surface in the readers as
-        # COL<i> and still constrain the scalar-only fast paths (r5a-04).
+        # COL<i> and still constrain the scalar-only fast paths.
         name = _reader_column_name(header.get("TTYPE" + si), i, seen)
         if selected is not None and name not in selected:
             continue
@@ -481,7 +481,7 @@ def _validate_projection_columns(
     ``columns=[]`` projects like ``columns=None`` (the engine convention:
     an empty selection means all columns). Unknown names raise
     :class:`UnknownColumnError` naming the column, file and HDU, identically
-    for empty and non-empty results (r5a-03). With ``path`` given, an image
+    for empty and non-empty results. With ``path`` given, an image
     HDU raises :class:`HDUTypeError`.
     """
     if path is not None:

@@ -222,7 +222,7 @@ def _write_single_table(
         # through write()'s temp-file-and-rename wrapper -- and the C++ writer
         # reaches fits_create_file("!path"), which unlinks the target before the
         # payload is validated. A rejected overwrite therefore destroyed the
-        # caller's file (R2-013). Same wrapper, same protection.
+        # caller's file. Same wrapper, same protection.
         from .._io_engine._write_helpers import _replay_cards
 
         with atomic_write_target(path, overwrite) as write_path:

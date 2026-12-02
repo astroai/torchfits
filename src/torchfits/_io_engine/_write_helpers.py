@@ -114,7 +114,7 @@ def _filter_header_cards(
     """Card-faithful copy of *header* minus the matching cards (duplicates and
     card order preserved)."""
     source = header if isinstance(header, Header) else Header(header or {})
-    # One bulk Header build (PF-10: a 100k-card HISTORY block): appending
+    # One bulk Header build (a 100k-card HISTORY block): appending
     # card by card cost ~3 us per card.
     return Header(
         [
@@ -314,7 +314,7 @@ def _preserved_table_tform_cards(
       6J column replaced by a scalar, or a 10A column replaced by int64,
       never gets relabeled (the replay step writes these cards verbatim). A
       column whose data left its storage domain (TSCAL/TZERO-scaled ints
-      decoded to floats) does not keep its TFORM either (r4b-01).
+      decoded to floats) does not keep its TFORM either.
     * ``schema_formats`` -- spellings the writer must lay down itself
       because the derived layout differs in bytes: 'rX' bits from a bool
       payload, a wider 'wA' than the longest string.
@@ -1623,7 +1623,7 @@ def _unsigned_table_storage_for_fits_write(value: Any) -> tuple[Any, str, float]
             raw = value.detach().contiguous().view(torch.uint8) ^ 0x80
             return raw, "B", -128.0
         # value - 2**(bits-1) in signed storage is a sign-bit flip: one
-        # output buffer, no widened temporaries (PF-12).
+        # output buffer, no widened temporaries.
         if value.dtype == torch.uint16:
             raw = value.detach().contiguous().view(torch.int16) ^ -32768
             return raw, "I", 32768.0
@@ -1795,7 +1795,7 @@ def _warn_clipped_string_columns(
     ``'A3'`` ASCII). The row mutations already warn when they clip; the
     whole-table writers (``table.write`` with ``schema=``, ``insert_column`` /
     ``replace_column`` with ``format=``, the first streamed batch) clipped
-    silently (r5b-06). ``data`` is the normalized payload (string columns are
+    silently. ``data`` is the normalized payload (string columns are
     lists of ``str``).
     """
     import warnings

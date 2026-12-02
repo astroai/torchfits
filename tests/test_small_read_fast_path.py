@@ -1,4 +1,4 @@
-"""PF-4: repeated small reads replay a resolved plan instead of full dispatch."""
+"""Repeated small reads replay a resolved plan instead of full dispatch."""
 
 from __future__ import annotations
 

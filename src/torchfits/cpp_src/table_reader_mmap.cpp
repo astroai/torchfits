@@ -541,7 +541,7 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
         throw std::runtime_error("Failed to open file for mmap update");
     }
     // Adopt the descriptor before the extent check, which rejects truncated
-    // files: unwinding does not close a raw int (R2-011).
+    // files: unwinding does not close a raw int.
     MMapHandle fd_owner(nullptr, 0, fd);
 
     struct stat sb;

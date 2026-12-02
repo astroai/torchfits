@@ -260,7 +260,7 @@ def test_stream_writer_and_append_cross_2_31_rows(tmp_path):
     assert torchfits.verify_checksums(path, 1)["ok"] is True
 
 
-# --- variable-length heaps past 2 GiB (FN-2) ---------------------------------
+# --- variable-length heaps past 2 GiB ---------------------------------
 
 # One 128 MiB int32 row shared by many cells: the payload costs 128 MiB of RAM
 # while the heap it writes passes 2^31 bytes after 16 rows.
@@ -364,7 +364,7 @@ def test_ten_thousand_hdu_file(tmp_path, capsys):
     p = str(path)
     torchfits.clear_all_caches()
     # Learned HDU offsets are only recorded for a file version older than
-    # TORCHFITS_HDU_OFFSET_CACHE_MIN_AGE_MS (3 s by default).
+    # the fixed minimum age (3 s).
     time.sleep(3.5)
 
     before = _rchar()
@@ -446,7 +446,7 @@ def test_p_descriptor_heap_between_2_and_4_gib(tmp_path):
     assert T.read(str(path), hdu=1).column("A").to_pylist() == expected
 
 
-# --- out-of-core writers and remote reads (FN-1, FN-3, RC-5) ------------------
+# --- out-of-core writers and remote reads ------------------
 
 
 def test_image_writer_past_4_gib_in_bands(tmp_path):

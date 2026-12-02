@@ -9,6 +9,8 @@
 # table append under RLIMIT_FSIZE: no error, the file truncated mid-HDU.
 # A failed flush now sets WRITE_ERROR when no earlier error is pending.
 #
+# Report draft: extern/patches/UPSTREAM.md §8.
+#
 --- a/buffers.c
 +++ b/buffers.c
 @@ -611,8 +611,18 @@

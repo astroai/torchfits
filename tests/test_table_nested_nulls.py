@@ -1,4 +1,4 @@
-"""FN-9: nulls in vector / N-D Arrow cells keep the fixed TFORM on write."""
+"""Nulls in vector / N-D Arrow cells keep the fixed TFORM on write."""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def test_sentinel_avoids_values_the_column_holds(tmp_path):
 
 
 def test_streaming_writer_keeps_the_fixed_layout_for_vector_nulls(tmp_path):
-    """FN-9 on the streaming path: vector cells with nulls in any batch keep
+    """On the streaming path: vector cells with nulls in any batch keep
     the fixed TFORM, as the one-shot writer does (NaN for floats, a TNULL
     for integers)."""
     import pyarrow as pa

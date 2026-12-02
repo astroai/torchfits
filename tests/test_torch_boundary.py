@@ -137,7 +137,7 @@ _CLI_METADATA_COMMANDS: dict[str, tuple[str, Callable[[Path], list[str]]]] = {
         "table",
         lambda p: ["setkey", str(p), "--key", "TESTKEY", "--value", "7"],
     ),
-    # Pixels as numpy arrays (PF-13; tests/test_cli_startup.py covers the
+    # Pixels as numpy arrays (tests/test_cli_startup.py covers the
     # other pixel-moving commands).
     "stats": ("image", lambda p: ["stats", str(p)]),
 }

@@ -1,4 +1,4 @@
-"""US-4: progress callbacks and cancellation of long operations.
+"""Progress callbacks and cancellation of long operations.
 
 ``progress=`` callbacks receive :class:`torchfits.Progress` events; an
 exception raised from one (``KeyboardInterrupt`` included) or a Ctrl-C in the

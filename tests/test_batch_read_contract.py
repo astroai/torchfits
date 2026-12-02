@@ -1,4 +1,4 @@
-"""A list of paths must obey exactly the same read contract as one path (R2-016).
+"""A list of paths must obey exactly the same read contract as one path.
 
 `read_unified` dispatches on `isinstance(path, (list, tuple))` and returns
 *before* the validation block, so a list ran none of `_validate_single_path_params`
@@ -167,7 +167,7 @@ def test_return_header_is_honoured_for_a_list(images):
 def test_mode_table_on_images_fails_the_same_way_for_a_list(images):
     """mode='table' on image files must raise, not quietly return pixels."""
     single, listed = _both(images, {"mode": "table"})
-    # HDUTypeError is a RuntimeError naming the image HDU (US-1).
+    # HDUTypeError is a RuntimeError naming the image HDU.
     assert single == "HDUTypeError", single
     assert listed == single, f"list form returned {listed!r} for mode='table'"
 
@@ -310,7 +310,6 @@ def test_nondefault_option_uses_equivalent_per_path_dispatch(name, value):
             resolve_image_mmap=lambda *args: True,
             read_check_cache=lambda *args: (False, None, None),
             read_header=lambda *args: {},
-            debug_scale=False,
             read_exc_types=(RuntimeError, OSError, ValueError),
             logger=mock.Mock(),
         )
@@ -350,7 +349,6 @@ def test_batch_recursion_carries_the_complete_options_object():
             resolve_image_mmap=lambda *args: False,
             read_check_cache=lambda *args: (False, None, None),
             read_header=lambda *args: {},
-            debug_scale=False,
             read_exc_types=(RuntimeError, OSError, ValueError),
             logger=mock.Mock(),
         )

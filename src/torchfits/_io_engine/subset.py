@@ -13,7 +13,6 @@ from .device import to_device, validate_device
 from ._hdu_lookup import (
     call_with_lookup,
     raise_hdu_index_error,
-    raise_lookup_failure,
     resolve_hdu_name,
 )
 from .paths import is_remote_read_url, require_bz2_support
@@ -31,62 +30,6 @@ def _remote_helpers() -> tuple[Callable[[str], bool], Callable[..., str]]:
     from torchfits.data.remote import is_remote_url, resolve_local_path
 
     return is_remote_url, resolve_local_path
-
-
-def read_subset(
-    get_cached_handle: Callable[[str], tuple[Any, bool]],
-    path: str,
-    hdu: int | str,
-    x1: int,
-    y1: int,
-    x2: int,
-    y2: int,
-) -> Tensor:
-    """Read a rectangular subset of an image HDU."""
-    from .paths import coerce_fits_path, guard_fits_path
-
-    path = coerce_fits_path(path)
-    # http(s) is fetched in Python below (range read or cached download).
-    guard_fits_path(path, cfitsio_opens=False)
-    source = path
-    if is_remote_read_url(path):
-        is_remote_url, resolve_local_path = _remote_helpers()
-        # Partial read (http(s), object stores): fetch the headers and the
-        # rows (or compressed tiles) the window needs into the range cache,
-        # then cut out locally. Otherwise (VOSpace, no Range support) the
-        # whole file through the remote cache.
-        localized = _localize_subset(path, hdu, x1, y1, x2, y2)
-        if localized is not None:
-            path, hdu = localized
-        elif is_remote_url(path):
-            path = resolve_local_path(path)
-    # Name the URL, not only the cache file, when a downloaded copy fails.
-    label = path if source == path else f"{redact_uri(source)} (cached at {path})"
-
-    if isinstance(hdu, str):
-        hdu = resolve_hdu_name(path, hdu)
-    elif isinstance(hdu, int) and hdu < 0:
-        raise_hdu_index_error(path, hdu)
-    try:
-        file_handle, cached = get_cached_handle(path)
-        try:
-            return cast("Tensor", file_handle.read_subset(hdu, x1, y1, x2, y2))
-        finally:
-            if not cached:
-                try:
-                    file_handle.close()
-                except (OSError, ValueError, RuntimeError):
-                    # Cleanup only: never mask the in-flight error.
-                    pass
-    except Exception as exc:
-        raise_lookup_failure(path, hdu, exc)
-        if not isinstance(exc, OSError):
-            raise RuntimeError(f"Failed to read subset from '{label}': {exc}") from exc
-        # IO errors surface typed; wrapping them in RuntimeError would hide
-        # FileNotFoundError/PermissionError from callers (r4a-05).
-        if source != path:
-            exc.add_note(f"while reading the cached copy of {redact_uri(source)}")
-        raise
 
 
 def _localize_subset(
