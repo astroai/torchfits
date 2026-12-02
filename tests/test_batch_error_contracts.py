@@ -2,7 +2,7 @@
 
 ``read_images_batch``/``read_hdus_batch`` error vectors must propagate as
 ``RuntimeError`` naming the offending path (and HDU), never return shrunken or
-undefined tensors. The Python pipeline adds len-checks on top (r4a-01); this
+undefined tensors. The Python pipeline adds len-checks on top; this
 suite pins the C++ contract directly, reachable without the Python guard.
 """
 

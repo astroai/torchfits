@@ -1,4 +1,4 @@
-"""Tile-parallel decode and encode of tile-compressed images (PF-1, PF-2).
+"""Tile-parallel decode and encode of tile-compressed images.
 
 A compressed image's tiles are decoded in bands on separate read-only CFITSIO
 handles and encoded on the core pool, with the compressed tiles stored in tile

@@ -1,5 +1,5 @@
-"""``torch.compile`` traces the transforms without graph breaks (plan ML-3,
-the transforms side): no host read-back, no class mutation, no warning and no
+"""``torch.compile`` traces the transforms without graph breaks: no host
+read-back, no class mutation, no warning and no
 storage-pointer check inside a traced ``forward``.
 
 ``fullgraph=True`` turns any graph break into an error; the ``eager`` backend

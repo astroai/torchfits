@@ -1,4 +1,4 @@
-"""Tiered, budgeted remote cache (``torchfits._cache_store``, RC-3).
+"""Tiered, budgeted remote cache (``torchfits._cache_store``).
 
 Budget and LRU eviction, pinning, the node-local tier over the shared one,
 offline mode, retries with backoff, a full cache disk, DATASUM integrity,
@@ -631,7 +631,7 @@ def test_remote_counters_reach_get_cache_stats(shared):
 
 
 def test_cache_stats_report_misses_ttfb_and_per_source_throughput(shared, caplog):
-    """RC-8: why is an epoch slow? Misses, time to first byte and the
+    """Why is an epoch slow? Misses, time to first byte and the
     throughput of each source are in get_cache_stats() and the debug log."""
     import logging
 

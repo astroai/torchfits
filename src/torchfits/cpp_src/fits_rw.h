@@ -200,7 +200,7 @@ inline void open_fits_readwrite_raw(fitsfile** fptr, const std::string& path, in
 
 // A failed CFITSIO open can leave *fptr set (e.g. a compression spec that
 // fails to parse after the file was opened); close it so no caller leaks the
-// handle or reads a half-initialized one (r9b-06).
+// handle or reads a half-initialized one.
 inline void drop_failed_open(fitsfile** fptr, int status) {
     if (status != 0 && *fptr != nullptr) {
         int close_status = 0;

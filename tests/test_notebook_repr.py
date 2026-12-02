@@ -1,4 +1,4 @@
-"""US-5: concise reprs for HDUList, HDUs, tables and headers.
+"""Concise reprs for HDUList, HDUs, tables and headers.
 
 ``repr(hdul)`` is the ``hdul.info()`` table; each HDU's repr names its kind,
 geometry and dtype; a tile-compressed image shows the image's shape and

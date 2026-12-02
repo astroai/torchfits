@@ -8,7 +8,7 @@ name: Fuzz nightly
 # undocumented exception is uploaded as an artifact with a note on how to
 # replay it; once the bug is fixed the input goes to
 # tests/data/fuzz_regressions/, which tests/test_fuzz_regressions.py replays
-# on every PR (plan RE-1).
+# on every PR.
 on:
   schedule:
     # 03:17 UTC daily, off the hour (torch-canary 04:41, docs-drift 06:23).

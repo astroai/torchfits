@@ -1,4 +1,4 @@
-"""Decoded cache layouts (internal, RC-4).
+"""Decoded cache layouts (internal).
 
 A *derived* cache entry holds a decoded copy of a FITS file so that a warm
 read does no tile decompression, scaling or byte swapping. Two layouts:

@@ -1,4 +1,4 @@
-"""Partial remote reads (RC-5 / PF-3): parity with full reads, bytes fetched.
+"""Partial remote reads: parity with full reads, bytes fetched.
 
 Every read of an ``http(s)://`` URL here is compared bit for bit with the
 same read of the local file, against an out-of-process loopback server with
@@ -790,7 +790,7 @@ def test_narrow_projection_of_wide_rows_fetches_only_that_column(server, www):
 
 
 def test_legacy_a3dtable_is_read_partially(server, www):
-    """FN-6: XTENSION='A3DTABLE' is a binary table to the partial planner too."""
+    """XTENSION='A3DTABLE' is a binary table to the partial planner too."""
     import torchfits.table as T
 
     base, log = server
@@ -812,7 +812,7 @@ def test_legacy_a3dtable_is_read_partially(server, www):
 
 
 def test_random_groups_read_matches_the_local_read(server, www):
-    """FN-5: a random-groups primary read over HTTP is the local read."""
+    """A random-groups primary read over HTTP is the local read."""
     from test_random_groups import groups_file
 
     rng = np.random.default_rng(3)
@@ -1336,7 +1336,7 @@ def test_p_descriptors_are_unsigned_heap_offsets():
 
 
 # ---------------------------------------------------------------------------
-# RC-7 on the read path: retries with backoff, typed errors
+# On the read path: retries with backoff, typed errors
 # ---------------------------------------------------------------------------
 
 

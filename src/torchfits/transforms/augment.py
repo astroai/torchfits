@@ -1,4 +1,4 @@
-"""Astronomy-aware data augmentation (plan ML-6).
+"""Astronomy-aware data augmentation.
 
 Random flips, quarter turns and the full dihedral group, random crops and
 cutouts, flux-conserving block rebinning and noise injection drawn from the

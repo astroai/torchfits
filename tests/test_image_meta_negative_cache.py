@@ -1,4 +1,4 @@
-"""A failed image-meta probe is cached like a successful one (r4a-12).
+"""A failed image-meta probe is cached like a successful one.
 
 ``get_image_meta`` stores ``None`` when every probe fails, but
 ``signature_cached_get`` used to return ``None`` for a miss too, so the stored

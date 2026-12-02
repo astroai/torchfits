@@ -1,4 +1,4 @@
-"""Hostile-input fuzzing of every read path (plan RE-1).
+"""Hostile-input fuzzing of every read path.
 
 Small valid files (images, scaled and compressed images, binary, ASCII and
 tile-compressed tables) are mutated -- truncated, given hostile structural

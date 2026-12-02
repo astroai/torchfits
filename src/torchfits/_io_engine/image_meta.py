@@ -202,8 +202,8 @@ def should_use_cold_nommap(
         # "mef.fits[1]" names an HDU of a file that *is* stat-able, but
         # os.path.getsize raises on the whole string, so the size gate below
         # reported "small file" for every such path and the policy came out
-        # opposite to the one the same HDU gets when named without a filter
-        # (r2-024). paths.cfitsio_base_path says so itself: "Existence checks
+        # opposite to the one the same HDU gets when named without a filter.
+        # paths.cfitsio_base_path says so itself: "Existence checks
         # must use the base file, not the filter."
         file_size = os.path.getsize(cfitsio_base_path(path))
         if file_size < (1 << 20):

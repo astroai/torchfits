@@ -168,7 +168,7 @@ def test_tnull_and_string_tdim_columns(tmp_path):
     # Without shape_cells a string array reads as one string per row.
     assert T.read(path)["s"].to_pylist() == ["ab   cd", "efghijklmn"]
     got = T.read(path, shape_cells=True)
-    # With it, TDIM = '(5,2)' gives two 5-character strings per row (FN-8).
+    # With it, TDIM = '(5,2)' gives two 5-character strings per row.
     assert got["s"].to_pylist() == [["ab", "cd"], ["efghi", "jklmn"]]
     assert got["v"].to_pylist() == [
         [[1, None, 3], [4, 5, 6]],
@@ -214,7 +214,7 @@ def test_zero_row_mutations_of_nd_cells(tmp_path):
     assert out["img"].shape == (3, 2, 3)
 
 
-# -- string arrays (FN-8) ---------------------------------------------------------
+# -- string arrays ---------------------------------------------------------
 
 WORDS = np.array(
     [

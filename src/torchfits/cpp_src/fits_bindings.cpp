@@ -483,7 +483,7 @@ int resolve_hdu_name_cached(const std::string& path, const std::string& hdu_name
 }
 
 // ---------------------------------------------------------------------------
-// checked_num_hdus — HDU count with a completeness check (r7a-08)
+// checked_num_hdus — HDU count with a completeness check
 // ---------------------------------------------------------------------------
 namespace {
 // fits_get_num_hdus (ffthdu) walks HDU headers and silently stops at the first
@@ -1119,7 +1119,7 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
             n > 0 && nb::isinstance<nb::str>(value)) {
             // A replayed TFORMn may respell the column's format, never
             // relabel its layout: a source '1PJ(7)' card over a column the
-            // writer laid out as '1QJ' (FN-2) would halve its descriptors.
+            // writer laid out as '1QJ' would halve its descriptors.
             int hdutype = 0, st = 0;
             fits_get_hdu_type(fptr, &hdutype, &st);
             char keyname[FLEN_KEYWORD];
@@ -1799,7 +1799,7 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         // payload, because at this point nothing exists on disk yet. Raising
         // from the loop instead left a table that reads back cleanly with the
         // rejected column silently all-zero -- worse than no file, since the
-        // call *did* raise and the caller believes nothing was written (R2-012).
+        // call *did* raise and the caller believes nothing was written.
         // A schema TFORM of 'rX' forces col.datatype = TBIT for any payload
         // dtype and can override col.repeat, so both checks below can fire on
         // a payload that passed everything above. The loop keeps its own copies
@@ -1840,7 +1840,7 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         throw std::runtime_error("write_table_hdu requires at least one column");
     }
 
-    // 64-bit heap descriptors (FN-2). A 'P' descriptor stores the element
+    // 64-bit heap descriptors. A 'P' descriptor stores the element
     // count and heap offset in 32 bits, so CFITSIO refuses (NUM_OVERFLOW) a
     // heap past 2^31 - 1 bytes. The whole heap is known here: when it, or a
     // row's element count, does not fit, every variable-length column is
@@ -1868,7 +1868,7 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
     // The card loop below runs *after* the data, so anything it rejects arrived
     // with a complete table already on disk: measured, a header value this
     // writer refuses left an 8640-byte file whose table read back perfectly and
-    // carried none of the caller's cards (R2-012). Decide all of it here, while
+    // carried none of the caller's cards. Decide all of it here, while
     // nothing exists yet.
     validate_header_values(header);
 
@@ -2085,7 +2085,7 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         if (status != 0) {
             // Stop at the first failed column: every later CFITSIO call
             // would return at once on the poisoned status, and the error
-            // must name the column that failed (r8b-09).
+            // must name the column that failed.
             char err_msg[FLEN_STATUS];
             fits_get_errstatus(status, err_msg);
             throw std::runtime_error("Failed to write table column '" + col.name +

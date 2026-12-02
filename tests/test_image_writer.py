@@ -1,4 +1,4 @@
-"""Out-of-core image writes: ``torchfits.image.writer()`` (FN-3).
+"""Out-of-core image writes: ``torchfits.image.writer()``.
 
 A writer builds one image HDU section by section and publishes the file only
 on a clean close. Every image it writes must read back exactly like

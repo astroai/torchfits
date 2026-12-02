@@ -1,4 +1,4 @@
-"""Stage a working set of FITS files to fast local storage (RC-6).
+"""Stage a working set of FITS files to fast local storage.
 
 :func:`stage` fetches remote URLs (HTTP(S), VOSpace, ``s3://``, ``gs://``,
 ``az://``) and copies shared-filesystem paths into the torchfits cache -- the

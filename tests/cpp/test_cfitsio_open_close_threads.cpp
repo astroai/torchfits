@@ -1,6 +1,6 @@
 // Many threads opening, reading, creating and closing FITS files through
 // CFITSIO at once -- the ThreadSanitizer harness for CFITSIO's own shared
-// state (plan RE-2, PF-14).
+// state.
 //
 // CFITSIO keeps process-wide tables that every open and close touches: the
 // disk driver's handleTable, the shared FITSfile list, the error-message

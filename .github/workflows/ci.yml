@@ -105,7 +105,7 @@ jobs:
         run: pytest tests/ -q -m "not performance"
 
   # Every write path's output must pass fitsverify with zero errors and read
-  # back identically in astropy and fitsio (plan RE-4). The lane also runs in
+  # back identically in astropy and fitsio. The lane also runs in
   # the matrix above, where those checkers are absent and skip; here they
   # are installed and TORCHFITS_WRITE_VALIDITY_STRICT makes a missing one
   # fail instead.
@@ -138,7 +138,7 @@ jobs:
           fitsverify 2>&1 | head -3 || true
           pytest tests/test_write_validity.py -q -rs
 
-  # Line coverage (plan RE-3): Python (pytest-cov) and native (the extension,
+  # Line coverage: Python (pytest-cov) and native (the extension,
   # the torch-free core and vendored CFITSIO, built with
   # -DTORCHFITS_COVERAGE=ON, summarised by gcovr), published as the job
   # summary and as an artifact. Informational: it reports, it does not gate.

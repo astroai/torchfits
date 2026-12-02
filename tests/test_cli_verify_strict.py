@@ -1,5 +1,5 @@
 """``torchfits verify``: structure walk for compressed and remote files, and
-``--strict`` fitsverify-style standard checks (FN-12).
+``--strict`` fitsverify-style standard checks.
 
 Each broken file is a valid FITS file with one byte-level defect, the same
 defects the harness cross-checks against ``fitsverify``: every one of them

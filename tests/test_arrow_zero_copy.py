@@ -232,7 +232,7 @@ def test_arrow_table_keeps_the_native_column_storage_alive(tmp_path):
 
 @pytest.mark.parametrize("tform", ["E", "1E"])
 def test_direct_path_surfaces_a_width_one_scalar_column_as_scalar(tform):
-    # r5c-13: a native (N, 1) payload for a repeat-1 column is scalar, as the
+    # a native (N, 1) payload for a repeat-1 column is scalar, as the
     # header schema maps it -- not FixedSizeList<float>[1].
     values = np.arange(3, dtype=np.float32).reshape(3, 1)
     raw = {

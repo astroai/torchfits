@@ -1,4 +1,4 @@
-"""Decoded cache layouts ``fits`` and ``blocks`` (``torchfits._decoded``, RC-4).
+"""Decoded cache layouts ``fits`` and ``blocks`` (``torchfits._decoded``).
 
 Parity with source reads (every image dtype, scaling, BLANK, NaN, unsigned,
 cubes, tile-compressed and plain), invalidation when the source changes,

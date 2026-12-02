@@ -1,4 +1,4 @@
-"""Multi-band / multi-HDU samples (plan ML-7): FitsMultiBandDataset.
+"""Multi-band / multi-HDU samples: FitsMultiBandDataset.
 
 SCI/IVAR/MASK/DQ planes assembled per sample from one MEF (bands registered by
 EXTNAME/EXTVER) or from several files per sample, with shape validation and

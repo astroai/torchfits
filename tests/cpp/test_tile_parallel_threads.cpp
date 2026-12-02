@@ -1,4 +1,4 @@
-// Concurrent tile-parallel reads and writes of compressed images (PF-1/PF-2).
+// Concurrent tile-parallel reads and writes of compressed images.
 //
 // Six threads read and write RICE / GZIP_1 / GZIP_2 / HCOMPRESS / PLIO images at
 // once through core/tile_parallel's entry points, each of which fans its own

@@ -1,4 +1,4 @@
-"""Batched, device-resident transforms (plan ML-1) and robustness (ML-4).
+"""Batched, device-resident transforms and robustness.
 
 Every public transform runs on ``(B, C, H, W)`` batches with no per-sample
 Python loop and no host synchronisation (checked on CPU by
@@ -151,7 +151,7 @@ class TestGuard:
 
 
 # ---------------------------------------------------------------------------
-# ML-1: batched == stacked per-sample, with no host synchronisation
+# batched == stacked per-sample, with no host synchronisation
 # ---------------------------------------------------------------------------
 
 
@@ -285,7 +285,7 @@ def test_runs_on_the_meta_device() -> None:
 
 
 # ---------------------------------------------------------------------------
-# ML-4: seeded fuzz over transforms x pathologies x dtypes x batch shapes
+# seeded fuzz over transforms x pathologies x dtypes x batch shapes
 # ---------------------------------------------------------------------------
 
 

@@ -549,7 +549,7 @@ def _read_batch_paths(
             data_list = cpp_module.read_images_batch(list(path), hdu, True)
             if len(data_list) != len(path):
                 # Contract enforcement: never surface a silently shrunken or
-                # misaligned batch (r4a-01); per-file reads below attribute
+                # misaligned batch; per-file reads below attribute
                 # any failure to its path.
                 raise RuntimeError(
                     f"read_images_batch returned {len(data_list)} of "
@@ -641,7 +641,7 @@ def _read_batch_hdus(
                 logger.debug("read_hdus_batch failed (%s); falling back per HDU", exc)
         if data is not None:
             if len(data) != len(hdu):
-                # Never pair tensors with the wrong HDUs (r4a-01): fall
+                # Never pair tensors with the wrong HDUs: fall
                 # through to the per-HDU loop, which attributes failures.
                 logger.debug(
                     "read_hdus_batch returned %d of %d results; falling back per HDU",

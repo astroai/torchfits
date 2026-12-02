@@ -1,4 +1,4 @@
-"""CLI commands that only move bytes start without importing PyTorch (PF-13).
+"""CLI commands that only move bytes start without importing PyTorch.
 
 ``import torch`` costs about a second, several times the work of a typical
 ``compress``/``cutout``/``diff``; the classic tools (fpack, imcopy, fitsdiff)

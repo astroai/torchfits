@@ -1,5 +1,5 @@
 // HCOMPRESS_1 tiles decoded and encoded concurrently must match the serial
-// CFITSIO path byte for byte, for every H-compress parameter (PF-1/PF-2).
+// CFITSIO path byte for byte, for every H-compress parameter.
 //
 // CFITSIO's HCOMPRESS coder used to keep its bit-stream state in file-scope
 // statics under the global CFITSIO lock, so the tile-parallel paths ran its

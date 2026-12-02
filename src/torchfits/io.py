@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from .hdu import HDUList, Header
 
 # Nothing below imports ``torch`` or the native extension at module scope.  The
-# extension is linked to libtorch and may be loaded lazily by metadata calls,
-# but it must not initialize the Python ``torch`` module on that path.  The data
+# extension links no libtorch and may be loaded lazily by metadata calls; only a
+# call that returns a tensor imports the Python ``torch`` module.  The data
 # modules (image payloads, the read pipeline, subset/table readers, writes) are
 # imported inside the functions that need them.  ``import torchfits.io`` is
 # therefore cheap even though most of its calls are not.
@@ -71,10 +71,9 @@ _READ_EXC_TYPES = (
 class _LazyNativeModule:
     """Stand-in for ``torchfits._C`` that imports it on first attribute use.
 
-    Importing the extension maps libtorch, but the extension defers importing
-    the Python ``torch`` package until a tensor boundary is used.  It must not
-    happen at module scope regardless, so keeping the ``cpp`` *name* means
-    callers — and ``mock.patch("torchfits.io.cpp")`` — keep working unchanged.
+    ``import torchfits.io`` must not load the extension at module scope, and
+    keeping the ``cpp`` *name* means callers -- and
+    ``mock.patch("torchfits.io.cpp")`` -- resolve it the same way.
     """
 
     def __getattr__(self, name: str) -> Any:
@@ -195,7 +194,7 @@ def read(
                 "read() takes row_slice= or start_row=/num_rows=, not both"
             )
         start_row, num_rows = _rows_of_slice(path, hdu, row_slice)
-    # PF-4 small-call fast path: a plain CPU image read replays the native call
+    # Small-read fast path: a plain CPU image read replays the native call
     # a previous identical read resolved, while the file's native metadata
     # generation is unchanged. Option parsing, path guards, EXTNAME lookup,
     # HDU-type dispatch and the mmap policy were all settled by that read.

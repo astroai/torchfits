@@ -78,8 +78,8 @@ class Header(dict[str, Any]):
                 # goes through _set_mapping_for_card, so a header built here and
                 # one built with add_comment/add_history agree on what the
                 # mapping exposes.
-                # The loop inlines _append_card/_set_mapping_for_card (PF-10:
-                # headers with 100k HISTORY cards are built here).
+                # The loop inlines _append_card/_set_mapping_for_card (headers with
+                # 100k HISTORY cards are built here).
                 card_list = self._cards
                 set_mapping = super().__setitem__
                 plain = (str, bool, int, float)

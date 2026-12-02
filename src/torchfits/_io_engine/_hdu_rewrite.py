@@ -278,7 +278,7 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         scale_cards = _table_schema_scale_header_cards(schema)
         # Source TFORMn spellings (astropy bare 'J'/'I', exotic '8X'/'PJ') are
         # re-added verbatim only for the same column with the same cell
-        # layout; decoded scaled columns re-derive instead (r4b-01). Bit and
+        # layout; decoded scaled columns re-derive instead. Bit and
         # wide string spellings are laid down by the writer via the schema.
         preserved, formats, stale = _preserved_table_tform_cards(hdu.header, raw_data)
         if formats:

@@ -1,4 +1,4 @@
-"""FN-11: HIERARCH / CONTINUE round trips, in-place header edits, big headers."""
+"""HIERARCH / CONTINUE round trips, in-place header edits, big headers."""
 
 from __future__ import annotations
 

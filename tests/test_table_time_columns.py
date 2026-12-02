@@ -1,4 +1,4 @@
-"""``time_columns=``: FITS time columns as Arrow timestamps (FN-13).
+"""``time_columns=``: FITS time columns as Arrow timestamps.
 
 Expected instants were computed with astropy (``Time(ref) + TimeDelta``),
 and the astropy comparison below re-checks them where astropy is installed.

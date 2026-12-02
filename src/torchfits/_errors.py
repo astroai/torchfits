@@ -326,9 +326,7 @@ class _CodecRefusedError(ValueError, RuntimeError, TorchFitsError):
     """A ``compress=`` codec that cannot store the image's pixel type.
 
     For example ``PLIO_1`` on a floating-point image. A ``ValueError`` like
-    the other compression refusals; it also subclasses ``RuntimeError``, the
-    type releases before 1.4.0 raised for it, so ``except RuntimeError``
-    written against those keeps working.
+    the other compression refusals; it also subclasses ``RuntimeError``.
     """
 
 

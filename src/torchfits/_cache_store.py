@@ -1,4 +1,4 @@
-"""Tiered, budgeted disk cache for fetched FITS files (internal, RC-3).
+"""Tiered, budgeted disk cache for fetched FITS files (internal).
 
 Layout. Each managed cache directory (a *tier*) holds flat entries named
 ``<sha256(key)[:32]><suffix>`` -- the names earlier releases used, so existing

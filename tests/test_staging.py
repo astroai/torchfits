@@ -1,4 +1,4 @@
-"""``torchfits.stage`` and ``make_loader(stage=...)`` (RC-6)."""
+"""``torchfits.stage`` and ``make_loader(stage=...)``."""
 
 from __future__ import annotations
 

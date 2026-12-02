@@ -452,7 +452,7 @@ def _read_decoded_images(
     mmap: bool | str,
     fallback: Callable[[], str],
 ) -> list[torch.Tensor]:
-    """IMAGE tensors of *hdus* from a decoded cache entry (RC-4).
+    """IMAGE tensors of *hdus* from a decoded cache entry.
 
     ``blocks``: each array maps the entry's pages (zero copy, no decode or
     byte swap); for a CUDA *device* it is read straight into pinned memory

@@ -1264,7 +1264,7 @@ std::shared_ptr<RawFdHolder> get_shared_raw_fd(
             if (fd == -1) return nullptr;  // callers fall back to their own handle
             meta->raw_fd = std::make_shared<RawFdHolder>(fd);
         }
-        // Open-time snapshot (r9b-06): the fd must describe the same file
+        // Open-time snapshot: the fd must describe the same file
         // generation the shared stat snapshot does. A replacement that has not
         // been observed yet (or a lazy open after one) would otherwise hand
         // another file's bytes to readers holding old-generation metadata.

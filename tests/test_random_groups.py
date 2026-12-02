@@ -1,4 +1,4 @@
-"""FN-5: random-groups primary arrays (``GROUPS = T``, ``NAXIS1 = 0``; UVFITS).
+"""Random-groups primary arrays (``GROUPS = T``, ``NAXIS1 = 0``; UVFITS).
 
 The files are built by hand from the FITS 4.0 §6 layout, so the expected
 values come from NumPy, not from another FITS reader.

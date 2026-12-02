@@ -1,4 +1,4 @@
-"""Torch-free FITS checks behind ``torchfits verify`` (FN-12).
+"""Torch-free FITS checks behind ``torchfits verify``.
 
 Two levels, both on the raw bytes of a local file (plain, gzip or bzip2):
 

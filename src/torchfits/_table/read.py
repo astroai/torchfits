@@ -146,8 +146,7 @@ def _reject_complex_columns(
     """Raise a clear error when the read would surface complex columns.
 
     Column projection past complex columns is fine — only columns the result
-    would actually contain (projection plus WHERE predicates) are checked
-    (r5a-08).
+    would actually contain (projection plus WHERE predicates) are checked.
     """
     from .._where import parse_where_expression, where_columns_from_ast
     from ..fits_schema import complex_column_names
@@ -234,11 +233,11 @@ def _read_prelude(
     """One eager header read validates the projection and rejects complex columns.
 
     Returns the header for reuse by the read bodies (one header read per
-    call, r5a-10). Unknown projected columns raise ``KeyError`` naming the
-    column, identically for empty and non-empty results (r5a-03).
-    ``columns=[]`` projects like ``columns=None`` (r5a-09). Header decode
+    call). Unknown projected columns raise ``KeyError`` naming the
+    column, identically for empty and non-empty results.
+    ``columns=[]`` projects like ``columns=None``. Header decode
     failures skip the checks (the read bodies surface them); IO errors
-    propagate (r5a-05).
+    propagate.
     """
     import torchfits
 
@@ -491,7 +490,7 @@ def read(
         )
 
     # rows= is a scatter selection only the C++ range engine can honor —
-    # route it there for every backend (r5a-01).
+    # route it there for every backend.
     if (
         backend in {"auto", "cpp"} or rows is not None
     ) and not should_skip_cpp_for_where(backend, where):
@@ -691,7 +690,7 @@ def scan_torch(
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     # Torch dict scans serve complex columns, so only the projection is
-    # validated here (r5a-03).
+    # validated here.
     header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
     shapes = _cell_shapes(path, hdu, header, columns) if shape_cells else {}
 
@@ -749,7 +748,7 @@ def reader(
         )
     if isinstance(hdu, str):
         # Resolve now: the empty-result fallback must type the schema from
-        # the requested HDU, not from HDU 1 (r5a-15).
+        # the requested HDU, not from HDU 1.
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
     scan_backend = backend
     batches = scan(

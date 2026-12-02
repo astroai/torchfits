@@ -1,4 +1,4 @@
-"""FN-6: legacy XTENSION='A3DTABLE' (and '3DTABLE') HDUs read as BINTABLE."""
+"""Legacy XTENSION='A3DTABLE' (and '3DTABLE') HDUs read as BINTABLE."""
 
 from __future__ import annotations
 

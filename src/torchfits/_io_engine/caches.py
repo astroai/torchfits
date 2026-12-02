@@ -38,7 +38,8 @@ cold_nommap_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
 auto_mmap_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
 auto_hdu_cache: OrderedDict[Any, Any] = OrderedDict()
 _HEADER_CARDS_CACHE_MAX = 128
-# Resolved plans for repeated plain image reads (PF-4):
+# Resolved plans for repeated plain image reads (the small-read fast path in
+# ``torchfits.io.read``):
 # (path, hdu, mmap, mode) -> (native metadata generation, HDU index or tuple
 # of indices, effective mmap); hdu is the caller's int index, EXTNAME or tuple
 # of them. An index of None marks a generation whose replay failed.

@@ -488,9 +488,9 @@ class _StreamTableWriter(TableWriter):
         return None
 
     def _fill_vector_nulls(self, name: str, col: Any) -> Any:
-        """A vector / N-D numeric column's nulls, stored as ``table.write`` does
-        (FN-9): NaN for floats, a TNULL for integers -- the schema's, or the
-        one this writer chose from the first batch with nulls."""
+        """A vector / N-D numeric column's nulls, stored as ``table.write`` does:
+        NaN for floats, a TNULL for integers -- the schema's, or the one this
+        writer chose from the first batch with nulls."""
         import pyarrow as pa
 
         from ._cell_shape import _has_nulls, fill_cell_nulls

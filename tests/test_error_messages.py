@@ -1,4 +1,4 @@
-"""US-1 error audit: every user-triggerable error names what is wrong.
+"""Error audit: every user-triggerable error names what is wrong.
 
 Each case triggers one user mistake on a public entry point and checks that
 the exception is the documented typed one, is still an instance of the

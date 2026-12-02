@@ -1,4 +1,4 @@
-"""Object-store source through the optional ``obstore`` package (internal, RC-1).
+"""Object-store source through the optional ``obstore`` package (internal).
 
 ``s3://`` (and ``s3a://``), ``gs://`` and ``az://`` / ``abfs[s]://`` URLs go
 through `obstore <https://developmentseed.org/obstore/>`_ (Python bindings to

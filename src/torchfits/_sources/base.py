@@ -184,7 +184,7 @@ class Source(ABC):
 
 
 # --------------------------------------------------------------------------
-# Secret hygiene (RC-9): cache keys, logs and messages never carry credentials.
+# Secret hygiene: cache keys, logs and messages never carry credentials.
 
 # Query parameters that authenticate rather than select content. A signed
 # URL's identity is the URL without them, so a re-signed URL hits the cache.
@@ -582,7 +582,7 @@ if hasattr(os, "register_at_fork"):
 
 
 # --------------------------------------------------------------------------
-# Transient-failure classification and retry policy (RC-3 / RC-7).
+# Transient-failure classification and retry policy.
 
 _TRANSIENT_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504, 507, 509})
 _TRANSIENT_ERRNO = frozenset(

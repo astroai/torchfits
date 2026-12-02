@@ -9,7 +9,7 @@ tries the next one; an "Invalid table/VLA geometry" error always propagates.
 * :func:`read_full_raw` -- the whole table with no decode, null or metadata
   work: the mmap reader first, then the buffered reader.
 * :func:`read_selected_rows` -- a ``rows=`` scatter selection. It has no
-  fallback: the scan path would silently return the full table (r5a-01).
+  fallback: the scan path would silently return the full table.
 * :func:`read_row_window` -- a contiguous ``(start_row, num_rows)`` window:
   the mmap reader first, then the buffered reader.
 """

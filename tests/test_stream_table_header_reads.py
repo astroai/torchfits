@@ -1,4 +1,4 @@
-"""``stream_table`` reads the HDU header at most once, and only when needed (r5a-14).
+"""``stream_table`` reads the HDU header at most once, and only when needed.
 
 With ``total_rows=`` supplied it used to probe the HDU type again (and, for
 ``mmap=True``, read the whole header a second time for the scaled/VLA checks)

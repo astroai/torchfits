@@ -41,7 +41,7 @@ def _read_random_groups(
     start_row: int,
     num_rows: int,
 ) -> Any:
-    """A random-groups primary HDU as ``RandomGroups`` (FN-5)."""
+    """A random-groups primary HDU as ``RandomGroups``."""
     from .._hdu.groups import read_random_groups
     from ..io import read_header as read_header_api
 
@@ -267,7 +267,7 @@ def read_fallback(
 
     except (OSError, HDUNotFoundError):
         # IO and lookup errors surface typed; wrapping them in RuntimeError
-        # would hide FileNotFoundError/PermissionError from callers (r4a-05).
+        # would hide FileNotFoundError/PermissionError from callers.
         raise
     except Exception as exc:
         # Translation boundary: the documented RuntimeError for a failed read.
@@ -305,7 +305,7 @@ def read_fallback_image(
     header_data = None
     # The header is consumed only when the caller asked for it (cache keys
     # include return_header, so discarding it here loses nothing): skip the
-    # read+parse otherwise (r4a-06).
+    # read+parse otherwise.
     if return_header and isinstance(hdu_num, int) and not (fp16 or bf16):
         try:
             header_data = read_header(file_handle, hdu_num, fast_header)
@@ -387,12 +387,12 @@ def read_fallback_table(
     unsupported: list[BaseException] = []
     table_mmap = mmap if isinstance(mmap, bool) else True
 
-    # Opportunistic single-open read (r5a-11) for the mmap stage below: the
+    # Opportunistic single-open read for the mmap stage below: the
     # caller's handle is already open, so try it before the path-based
     # bindings open the file a second time. This attempt is deliberately not
     # part of the reader-compatibility chain: a failed attempt is not
     # recorded and the original readers still run in order, so their
-    # diagnoses surface (truncation identity, r4a-05). IO errors propagate
+    # diagnoses surface (truncation identity). IO errors propagate
     # immediately and are never retried.
     if table_mmap:
         try:
@@ -433,8 +433,8 @@ def read_fallback_table(
         # scratch buffer and the pread fd across calls (steady-state reads
         # stop re-faulting ~24 MiB of anonymous memory per call). This stage
         # stays path-based because that cache is keyed on the path; the
-        # single-open fast attempt above covers the common full-read case
-        # (r5a-11). The from_handle stage below is the last-resort reader.
+        # single-open fast attempt above covers the common full-read case.
+        # The from_handle stage below is the last-resort reader.
         try:
             table_result = cpp_module.read_fits_table_rows(
                 path, hdu_num, col_list, start_row, num_rows, False

@@ -1,4 +1,4 @@
-"""US-3: user code that calls the public API type-checks under ``mypy --strict``.
+"""User code that calls the public API type-checks under ``mypy --strict``.
 
 The package ships ``py.typed`` (``scripts/check_wheel_contents.py`` pins it
 in the wheel). This test runs ``mypy --strict`` on a small user script: a

@@ -1,4 +1,4 @@
-"""Shared engine of the fuzz lane (plan RE-1).
+"""Shared engine of the fuzz lane.
 
 The fuzz tests (``pytest -m fuzz``) are seeded and bounded, so the PR lane is
 deterministic; the nightly workflow (``.github/workflows/fuzz-nightly.yml``)

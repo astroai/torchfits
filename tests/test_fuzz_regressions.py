@@ -1,4 +1,4 @@
-"""Replay every input the fuzzers ever crashed or hung on (plan RE-1).
+"""Replay every input the fuzzers ever crashed or hung on.
 
 ``tests/data/fuzz_regressions/`` holds those inputs, named
 ``<origin>-<input>-<op>-<abort|hang|...>.fits`` after the read path that

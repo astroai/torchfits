@@ -1,5 +1,5 @@
 """Durability of the atomic publish (TORCHFITS_FSYNC) and reclaiming the
-temp files a crashed writer leaves behind (plan PF-9 follow-up)."""
+temp files a crashed writer leaves behind."""
 
 from __future__ import annotations
 

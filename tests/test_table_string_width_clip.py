@@ -3,7 +3,7 @@
 The row mutations warned when they clipped a value to an ``A`` column's
 width, while ``table.write(schema=...)``, ``insert_column`` /
 ``replace_column`` and the first streamed batch clipped it silently, in binary
-and ASCII tables alike (r5b-06). Every whole-table writer now warns the same
+and ASCII tables alike. Every whole-table writer now warns the same
 way; the value is still clipped, as CFITSIO (and astropy) store it.
 """
 

@@ -253,7 +253,7 @@ def quantize_int16_robust(
         if positive.numel() == 0:
             # lo == hi == 0.0 here, so every finite sample other than an exact
             # zero is flattened onto code 0 by the zeros() below. Count them the
-            # way the general path counts (r2-023): reporting only the
+            # way the general path counts: reporting only the
             # non-finite samples told a caller "nothing was clipped" about an
             # array that had been entirely overwritten. blank_code tracks the
             # blanks, not the clip count -- they are no longer the same set.
@@ -299,8 +299,8 @@ def quantize_int16_robust(
             # ``100 - hi_q`` -- 0.1% by default -- measures 0.0 at both ends).
             # That is *not* constant data, and the degenerate branch below
             # then flattened the whole array onto a single code while still
-            # reporting n_clipped == 0, destroying every source in the image
-            # (r2-022). Ask the population, exactly as the keep_zero branch
+            # reporting n_clipped == 0, destroying every source in the image.
+            # Ask the population, exactly as the keep_zero branch
             # already does for ``hi <= 0``.
             lo = float(finite.min())
             hi = float(finite.max())

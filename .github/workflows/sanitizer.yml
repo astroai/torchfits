@@ -1,6 +1,6 @@
 name: Sanitizers
 
-# ASan+UBSan over the native code on every PR (plan RE-2): the standalone C++
+# ASan+UBSan over the native code on every PR: the standalone C++
 # self-checks (tests/cpp), the native-heavy pytest modules, the tests of every
 # patched CFITSIO path (extern/patches) and the PR seeds of the fuzz lane.
 

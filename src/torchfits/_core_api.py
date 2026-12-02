@@ -1,14 +1,13 @@
 """Torch-free path to the native metadata surface.
 
 ``torchfits._core`` is a nanobind module over ``libtorchfits_core``, the half of
-the native stack that links CFITSIO and nothing else. ``torchfits._C`` links
-libtorch as well, so touching it costs a ~1 s cold ``dlopen`` on a process that
-only wants to look at a header. The functions here are the path-based metadata
-probes -- ``read_header_dict``, ``read_nrows``, ``read_colnames``, ``read_keys``,
-``read_shape``, ``read_num_hdus``, ``read_hdu_type``, ``read_table_info``,
-``read_header_string`` -- routed through the core so ``torchfits.read_header``,
-``torchfits.read_nrows`` and ``torchfits.read_colnames`` no longer drag libtorch
-into the process.
+the native stack that links CFITSIO and nothing else; ``torchfits._C`` adds the
+data readers and writers on top of the same library. The functions here are the
+path-based metadata probes -- ``read_header_dict``, ``read_nrows``,
+``read_colnames``, ``read_keys``, ``read_shape``, ``read_num_hdus``,
+``read_hdu_type``, ``read_table_info``, ``read_header_string`` -- routed through
+the core, so ``torchfits.read_header``, ``torchfits.read_nrows`` and
+``torchfits.read_colnames`` never load the data extension.
 
 Handle-based metadata (``FITSFile.get_header`` and friends) stays on ``_C``:
 those handles are passed to the tensor readers, so they must be the same Python
@@ -108,9 +107,9 @@ def verify_core_link(core: _CoreModule) -> None:
     disagrees -- so compare the two before making a call.
 
     ``_C`` embeds the same id (``_C.__core_build_id__``);
-    :func:`torchfits._ensure_runtime_init` checks that side when the torch-linked
-    extension is first loaded, which is why this function must not import ``_C``:
-    doing so would load libtorch and defeat the whole point of the core.
+    :func:`torchfits._ensure_runtime_init` checks that side when the data
+    extension is first loaded. This function must not import ``_C``: the
+    metadata path never loads it.
     """
     module_id = getattr(core, "__build_id__", None)
     library_id = core.core_library_build_id()

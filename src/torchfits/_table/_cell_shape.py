@@ -578,7 +578,7 @@ def _split_metadata_strings(value: Any, tdim: str) -> Any:
     return np.char.rstrip(cells).astype(f"{kind}{width}")
 
 
-# -- nulls in vector / N-D cells (FN-9) -------------------------------------------
+# -- nulls in vector / N-D cells -------------------------------------------
 
 
 def _free_sentinel(values: Any, dtype: Any) -> Optional[int]:

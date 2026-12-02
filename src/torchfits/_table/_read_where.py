@@ -215,7 +215,7 @@ def _torch_cmp_mask(tensor: torch.Tensor, op: str, literal: Any) -> torch.Tensor
     # silently flips the predicate. Promote the tensor to int64 so the literal
     # is compared at full width instead (matching the C++ pushdown, which now
     # also compares integers in int64). uint16/uint32 always compare at int64:
-    # torch has no CPU compare kernels for those dtypes at all (r5a-07).
+    # torch has no CPU compare kernels for those dtypes at all.
     if tensor.dtype in (
         torch.int8,
         torch.int16,
