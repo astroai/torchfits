@@ -48,6 +48,9 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 21 | Undefined behaviour in the RICE and HCOMPRESS coders (UBSan) | none (suppressed in the sanitizer lane) | undefined behaviour |
 | 22 | `ffgttb` returns 0 for a non-integer NAXIS1/NAXIS2: `ffbinit` uses uninitialised TFIELDS | `cfitsio-4.7.0-getkey-naxes-status.patch` | huge allocation, uninitialised read |
 | 23 | `ZDITHER0` near `INT32_MAX` (or negative) reads before the dither table | `cfitsio-4.7.0-zdither0-range.patch` | heap out-of-bounds read (SIGSEGV) |
+| 24 | Absolute quantization: out-of-range casts for large values and all-null tiles; `FnNoise3` miscounts good pixels | `cfitsio-4.7.0-quantize-tile-extrema.patch`, `-quantize-tile-ngood.patch` | wrong pixel values, undefined behaviour |
+| 25 | `hputcom()` parses an unterminated copy of an IRAF header card | `cfitsio-4.7.0-iraffits-terminate-card.patch` | stack out-of-bounds read |
+| 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.7.0-net-address-alignment.patch` | not thread-safe |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1093,3 +1096,205 @@ ERROR: AddressSanitizer: SEGV on unknown address 0x52dfffffcafc
 The distribution's `libcfitsio.so.10` (Ubuntu 24.04) crashes the same way.
 Patched (`ZDITHER0` = 2147483647, -5, 1, 10000): status 0, no sanitizer
 report.
+
+## 24. Absolute quantization: out-of-range casts, all-null tiles, and `FnNoise3`'s good-pixel count
+
+**Patches:** `extern/patches/cfitsio-4.7.0-quantize-tile-extrema.patch` and
+`cfitsio-4.7.0-quantize-tile-ngood.patch` (still in `develop` d462c7e,
+checked 2026-12-02). Run on 2026-12-02. Report them together: the second
+only matters once the first is applied.
+
+**Symptom.** With a negative quantize level (an absolute step,
+`fits_set_quantize_level(f, -q)`), `fits_quantize_double()` /
+`fits_quantize_float()`:
+
+- cast `zeropt / delta + 0.5` to `LONGLONG` without a range check, so a tile
+  of large finite values (1e30 with step 0.5) is stored as garbage: it reads
+  back as 4.6e18, with status 0;
+- for a tile with no good pixels, take `minval = DBL_MAX` and
+  `maxval = -DBL_MAX` from `FnNoise3` (the noise-estimate branch sets dummy
+  extrema; the absolute branch does not), and convert `-inf` to `int` for
+  `*iminval` / `*imaxval`;
+- pass `FnNoise5` / `FnNoise3` an uninitialised `status` and ignore it
+  afterwards, so a `MEMORY_ALLOCATION` from `FnNoise5` is lost.
+
+Also, `FnNoise3_short/int/float/double` skip the good pixels of a row that
+ends before its fourth good pixel. The `continue` statements jump past
+`ngoodpix += nvals + 4`, so `[x, null, y, null, null]` reports `ngood = 0`.
+In 4.7.0 this only means a wrong count. But a fix for the all-null case
+that tests `ngood == 0` (torchfits' first version did) then resets the
+extrema of a tile that has good pixels, and finite pixels read back as NaN.
+torchfits found this with its nightly fuzz run (2026-12-01).
+
+**Reproducer** (`fits_write_imgnull` with a sentinel null, as for any image
+with NaNs):
+
+```c
+/* Absolute quantization (negative quantize level) of GZIP_1 tiles. */
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "fitsio.h"
+
+static int roundtrip(const char *what, double *img, long nx, long ny, float qlevel)
+{
+    fitsfile *f;
+    int status = 0, anynul = 0, bad = 0;
+    long naxes[2] = {nx, ny}, tile[2] = {nx, 1};
+    double out[64], nan = NAN;
+    remove("q.fits");
+    fits_create_file(&f, "q.fits", &status);
+    fits_set_compression_type(f, GZIP_1, &status);
+    fits_set_tile_dim(f, 2, tile, &status);
+    fits_set_quantize_level(f, qlevel, &status);
+    fits_create_img(f, DOUBLE_IMG, 2, naxes, &status);
+    double in[64], null = -9999.;   /* nulls are written as ZBLANK */
+    for (long i = 0; i < nx * ny; i++) in[i] = isnan(img[i]) ? null : img[i];
+    fits_write_imgnull(f, TDOUBLE, 1, nx * ny, in, &null, &status);
+    fits_close_file(f, &status);
+    fits_open_file(&f, "q.fits", READONLY, &status);
+    fits_movabs_hdu(f, 2, NULL, &status);
+    fits_read_img(f, TDOUBLE, 1, nx * ny, &nan, out, &anynul, &status);
+    fits_close_file(f, &status);
+    printf("%s (status %d):\n", what, status);
+    for (long i = 0; i < nx * ny; i++) {
+        int lost = isnan(out[i]) != isnan(img[i]) ||
+                   (!isnan(img[i]) && fabs(out[i] - img[i]) > fabs(qlevel));
+        bad += lost;
+        printf("  %12.4g -> %-12.4g%s\n", img[i], out[i], lost ? "  <-- wrong" : "");
+    }
+    return bad;
+}
+
+int main(void)
+{
+    double n = NAN;
+    /* A tile row with three good pixels among two nulls. */
+    double few[5] = {-9.5455, -8.5650, n, n, -13.6726};
+    /* A tile of finite values too large for an integer zero point. */
+    double huge[5] = {1e30, 1e30, 1e30, 1e30, 1e30};
+    double none[5] = {n, n, n, n, n};
+    int bad = roundtrip("few good pixels, quantize_level -1", few, 5, 1, -1.0f);
+    bad += roundtrip("huge values, quantize_level -0.5", huge, 5, 1, -0.5f);
+    bad += roundtrip("all nulls, quantize_level -1", none, 5, 1, -1.0f);
+    printf("%d wrong pixel(s)\n", bad);
+    return bad != 0;
+}
+```
+
+4.7.0 (ASan + UBSan):
+
+```text
+quantize.c:382:14: runtime error: 2e+30 is outside the range of representable values of type 'long long'
+quantize.c:397:18: runtime error: 2e+30 is outside the range of representable values of type 'int'
+quantize.c:451:21: runtime error: 2e+30 is outside the range of representable values of type 'int'
+quantize.c:453:21: runtime error: -inf is outside the range of representable values of type 'int'
+huge values, quantize_level -0.5 (status 0):
+         1e+30 -> 4.612e+18     <-- wrong   (x5)
+5 wrong pixel(s)
+```
+
+Patched: no sanitizer report, `0 wrong pixel(s)`; the 1e30 tile is stored
+unquantized and reads back exactly.
+
+**Suggested fix.** Initialise `status` and return it when set. Set the dummy extrema for an all-null
+tile in both modes. Store the tile unquantized (return 0) when `delta` or the
+extrema are not finite or `zeropt / delta` does not fit a `LONGLONG`. In
+`FnNoise3_*`, count the good pixels found before each early `continue`.
+
+## 25. `hputcom()` parses an unterminated copy of an IRAF header card
+
+**Patch:** `extern/patches/cfitsio-4.7.0-iraffits-terminate-card.patch`
+(still in `develop` d462c7e). Run on 2026-12-02.
+
+**Symptom.** `hputcom()` in `iraffits.c` copies a card with
+`strncpy(line, v1, 80)` into `char line[100]`. The FITS header it builds
+from an `.imh` file is a run of 80-character cards with no NUL between them,
+so `line` is left unterminated, and `strchr(line, '\'')` and the following
+`strchr` / `strlen` calls read the uninitialised tail and then past the
+array. `iraftofits()` calls `hputcom()` for `BITPIX`, `NAXIS`, `NAXISn`,
+`OBJECT` and more, so every `.imh` open goes through it. `hgets()` in the
+same file already sets `line[80] = 0` after the same copy.
+
+**Reproducer:**
+
+```c
+/* Open a minimal IRAF v2 image (3x4 TY_SHORT); CFITSIO converts its header
+   with iraftofits(), which calls hputcom() for BITPIX, NAXIS, ... */
+#include <stdio.h>
+#include <string.h>
+#include "fitsio.h"
+
+static void be32(unsigned char *p, int v)
+{
+    p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);  p[3] = (unsigned char)v;
+}
+
+int main(void)
+{
+    unsigned char hdr[2047] = {0}, pix[1024 + 24] = {0};
+    fitsfile *f;
+    short img[12];
+    int status = 0, anynul = 0;
+    memcpy(hdr, "imhv2", 5);
+    be32(hdr + 10, 3);               /* TY_SHORT */
+    be32(hdr + 18, 2);               /* naxis */
+    be32(hdr + 22, 3); be32(hdr + 26, 4);   /* naxis[1..2] */
+    be32(hdr + 50, 3); be32(hdr + 54, 4);   /* physical naxis */
+    be32(hdr + 86, 513);             /* pixel offset, 2-byte units */
+    memcpy(hdr + 126, "x.pix", 5);
+    FILE *fp = fopen("x.imh", "wb"); fwrite(hdr, 1, sizeof hdr, fp); fclose(fp);
+    memcpy(pix, "impv2", 5);
+    for (int i = 0; i < 12; i++) pix[1024 + 2 * i + 1] = (unsigned char)i;
+    fp = fopen("x.pix", "wb"); fwrite(pix, 1, sizeof pix, fp); fclose(fp);
+
+    fits_open_file(&f, "x.imh[0]", READONLY, &status);
+    fits_read_img(f, TSHORT, 1, 12, NULL, img, &anynul, &status);
+    fits_close_file(f, &status);
+    if (status) fits_report_error(stderr, status);
+    printf("status=%d last pixel=%d\n", status, img[11]);
+    return status;
+}
+```
+
+4.7.0 built with ASan + UBSan and `-ftrivial-auto-var-init=pattern` (which
+fills the uninitialised tail with a non-NUL pattern, making the overread
+deterministic):
+
+```text
+ERROR: AddressSanitizer: stack-buffer-overflow ... READ of size 101
+    #0 strchr
+    #1 hputcom iraffits.c:2074
+    #2 iraf2mem iraffits.c:240
+    #3 mem_iraf_open drvrmem.c:819
+    #4 ffopen cfileio.c:836
+```
+
+A plain ASan build reads the file without a report (the stack tail held a
+NUL), so the bug shows up only under MSan, valgrind, or the pattern build.
+Patched: `status=0 last pixel=11` in every build.
+
+**Suggested fix.** `line[80] = '\0';` after the `strncpy`, as in `hgets()`.
+
+## 26. `NET_SetSocketAddress` resolves hosts with `gethostbyname`
+
+**Patch:** `extern/patches/cfitsio-4.7.0-net-address-alignment.patch`
+(still in `develop` d462c7e; the patch dates from 2026-12-01). This report
+comes from reading the code and is not reproduced: macOS's
+`gethostbyname` keeps its result per thread, and there is no Linux TSan run
+of it yet.
+
+**Symptom.** `NET_SetSocketAddress()` in `drvrnet.c`, used by every `http://`,
+`ftp://` and `root://` connection, resolves names with `gethostbyname()`.
+POSIX does not require it to be reentrant, and glibc returns a pointer to
+static storage. Two threads opening network files with CFITSIO's
+reentrant build race on that storage, and one can connect to the other's
+host. The function also `strcpy`s `host` into a local before its
+`host == NULL` test. That is a NULL dereference for `INADDR_ANY`; no caller
+in `drvrnet.c` passes NULL today, and `NET_ParseUrl` caps a host at
+`SHORTLEN` (100), so the copy cannot overflow from a URL.
+
+**Suggested fix.** Use `getaddrinfo()` (`AF_INET`, `SOCK_STREAM`), copy
+`sin_addr` from the first result, and `freeaddrinfo()` it. Drop the local
+copy and test `host == NULL` first.
