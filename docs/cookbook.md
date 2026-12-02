@@ -1,17 +1,17 @@
 # Cookbook
 
-The common FITS tasks, each as the shortest torchfits recipe in Python and,
-where there is one, on the command line. The page is a tour: run the blocks
-top to bottom in one directory and each one works on the files the earlier
-ones made. The docs test suite does exactly that (`tests/test_docs_recipes.py`),
-so every recipe here runs as printed.
+The common FITS tasks, each as the shortest torchfits recipe in Python and on
+the command line, next to the astropy and fitsio code that does the same job.
+Run the blocks top to bottom in one directory: each one works on the files
+the earlier ones made. The docs test suite does exactly that
+(`tests/test_docs_recipes.py`); the astropy and fitsio blocks run where those
+packages are installed and are compiled everywhere else.
 
-The task list is the one
-[torchfits-harness](https://github.com/astroai/torchfits-harness) implements
-with astropy, fitsio and the CFITSIO tools (`pixi run cookbook` there),
-recording lines of code and wall time for each library side by side. Moving
-from one of them? The [astropy](migrate-astropy.md) and
-[fitsio](migrate-fitsio.md) guides put the two calls next to each other.
+Moving a codebase over? [Coming from astropy](migrate-astropy.md) and
+[Coming from fitsio](migrate-fitsio.md) list what changes besides the calls:
+types, axis order, scaling, errors. Timings of each task against astropy,
+fitsio and the CFITSIO tools are in the
+[torchfits-harness scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md).
 
 ## Sample files
 
@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 import torchfits
-from torchfits import HDUList, TableHDU, TensorHDU
+from torchfits import HDUList, TensorHDU
 
 rng = np.random.default_rng(0)
 image = torch.from_numpy(rng.normal(100.0, 5.0, (2048, 2048)).astype("float32"))
@@ -57,238 +57,665 @@ for i in range(64):
     torchfits.write(f"stamps/{i:02d}.fits", image[:64, i : i + 64], overwrite=True)
 ```
 
-## Open / inspect
+## Open and inspect
 
-List the HDUs of a multi-extension file.
+List the HDUs of a multi-extension file and read one header.
 
-```python
-import torchfits
+=== "torchfits"
 
-with torchfits.open("mef.fits") as hdul:
-    print(hdul)
-```
+    ```python
+    import torchfits
 
-```bash
-torchfits info mef.fits
-torchfits header mef.fits -e 1 -k 'NAXIS*'
-```
+    with torchfits.open("mef.fits") as hdul:
+        print(hdul)  # one line per HDU, like astropy's hdul.info()
+        header = hdul["CCD3"].header
+    assert header["NAXIS1"] == 256
 
-One header or a few values without opening the whole file:
-`torchfits.read_header(path, hdu)`, `read_keys(path, ["EXPTIME"])`,
-`read_shape(path, hdu)`, `read_nrows(path, hdu)`.
+    # One header or a few values, without opening the file as a whole
+    header = torchfits.read_header("mef.fits", "CCD3")
+    assert torchfits.read_shape("mef.fits", "CCD3") == (-32, (256, 256))  # BITPIX, shape
+    assert torchfits.read_keys("image.fits", ["OBJECT"]) == {"OBJECT": "M31"}
+    assert torchfits.read_nrows("catalog.fits", 1) == 200_000
+    ```
 
-## Read image
+=== "CLI"
 
-A whole image as a `torch.Tensor` (add `device="cuda"` for the GPU).
+    ```bash
+    torchfits info mef.fits
+    torchfits header mef.fits -e 4 -k EXTNAME -k 'NAXIS*'
+    ```
 
-```python
-import torchfits
+=== "astropy"
 
-image = torchfits.read("image.fits")
-assert image.shape == (2048, 2048)
-```
+    ```python
+    from astropy.io import fits
 
-## Cutout
+    with fits.open("mef.fits") as hdul:
+        hdul.info()
+        header = hdul["CCD3"].header
+    ```
 
-64 × 64 pixels at (1000, 1000); the box is `x1, y1, x2, y2`, 0-based and
-half-open.
+=== "fitsio"
 
-```python
-import torchfits
+    ```python
+    import fitsio
 
-stamp = torchfits.read_subset("image.fits", 0, 1000, 1000, 1064, 1064)
-assert stamp.shape == (64, 64)
-```
+    with fitsio.FITS("mef.fits") as fits:
+        print(fits)
+        header = fits["CCD3"].read_header()
+    ```
 
-```bash
-torchfits cutout image.fits stamp.fits --box 1000,1000,1064,1064
-```
+`torchfits.open()` reads headers lazily and maps no data until you ask for
+`.data`. `read_header()`, `read_keys()`, `read_shape()` and `read_nrows()`
+read only what they return.
 
-The same call reads only the touched tiles of a compressed image and only
-the touched byte ranges of an `https://` or `s3://` URL.
+## Read an image
 
-## Read table subset
+A whole image as a `torch.Tensor`.
+
+=== "torchfits"
+
+    ```python
+    import torchfits
+
+    image = torchfits.read("image.fits")  # torch.Tensor, native byte order
+    image, header = torchfits.read("image.fits", return_header=True)
+    assert image.shape == (2048, 2048) and header["OBJECT"] == "M31"
+
+    ccd = torchfits.read("mef.fits", hdu="CCD3")  # by EXTNAME or index
+    ```
+
+=== "astropy"
+
+    ```python
+    import torch
+    from astropy.io import fits
+
+    data, header = fits.getdata("image.fits", header=True)
+    # FITS is big-endian; torch.from_numpy refuses a non-native byte order
+    image = torch.from_numpy(data.astype(data.dtype.newbyteorder("=")))
+    ```
+
+=== "fitsio"
+
+    ```python
+    import fitsio
+    import torch
+
+    data, header = fitsio.read("image.fits", header=True)
+    image = torch.from_numpy(data)
+    ```
+
+`device="cuda"` (or `"mps"`) decodes on the host, then copies the tensor to
+the GPU. `read_tensor()` is the variant that only reads images, and
+`raw_scale=True` returns the stored integers of a scaled image without
+applying `BSCALE`/`BZERO`.
+
+## Cut out a region
+
+64 × 64 pixels with their corner at column 1000, row 500.
+
+=== "torchfits"
+
+    ```python
+    import torch
+
+    import torchfits
+
+    # (x1, y1, x2, y2): 0-based, half-open, x = column
+    stamp = torchfits.read_subset("image.fits", 0, 1000, 500, 1064, 564)
+    assert stamp.shape == (64, 64)
+    assert torch.equal(stamp, torchfits.read("image.fits")[500:564, 1000:1064])
+
+    # Many cutouts of one file: keep it open between them
+    with torchfits.open_subset_reader("image.fits", hdu=0) as reader:
+        stamps = [reader.read_subset(x, 0, x + 64, 64) for x in range(0, 512, 64)]
+    ```
+
+=== "CLI"
+
+    ```bash
+    # 0-based, half-open box x1,y1,x2,y2
+    torchfits cutout image.fits stamp.fits --box 1000,500,1064,564
+    # 1-based, inclusive CFITSIO section: the same pixels
+    torchfits cutout 'image.fits[1001:1064,501:564]' stamp_section.fits
+    ```
+
+=== "astropy"
+
+    ```python
+    from astropy.io import fits
+
+    with fits.open("image.fits") as hdul:
+        stamp = hdul[0].section[500:564, 1000:1064]  # rows, then columns
+    assert stamp.shape == (64, 64)
+    ```
+
+=== "fitsio"
+
+    ```python
+    import fitsio
+
+    with fitsio.FITS("image.fits") as fits:
+        stamp = fits[0][500:564, 1000:1064]
+    ```
+
+`read_subset()` reads only the rows the box covers, only the tiles it
+touches of a compressed image, and only those byte ranges of an `https://`
+or `s3://` URL.
+
+## Read a table subset
 
 Two of eight columns, rows 100,000 to 101,000.
 
-```python
-import torchfits
+=== "torchfits"
 
-subset = torchfits.table.read(
-    "catalog.fits", columns=["RA", "MAG"], row_slice=(100_000, 101_000)
-)
-assert subset.num_rows == 1000
-```
+    ```python
+    import torchfits
 
-```bash
-torchfits convert catalog.fits subset.parquet -c RA,MAG --row-slice 100000:101000
-```
+    subset = torchfits.table.read(
+        "catalog.fits", columns=["RA", "MAG"], row_slice=(100_000, 101_000)
+    )  # pyarrow.Table; rows=[...] takes explicit row indices
+    assert subset.num_rows == 1000 and subset.column_names == ["RA", "MAG"]
 
-`table.read` returns a `pyarrow.Table`; `table.read_torch` a dict of
-tensors, `table.read_polars` a Polars frame.
+    tensors = torchfits.table.read_torch(
+        "catalog.fits", columns=["RA", "MAG"], start_row=100_001, num_rows=1000
+    )  # dict[str, torch.Tensor]; start_row is 1-based, as in CFITSIO
+    assert tensors["RA"].shape == (1000,)
+    ```
 
-## Filter
+=== "CLI"
 
-Rows with `MAG > 25`, evaluated inside the reader.
+    ```bash
+    torchfits convert catalog.fits subset.parquet -c RA,MAG --row-slice 100000:101000
+    ```
 
-```python
-import torchfits
+=== "astropy"
 
-faint = torchfits.table.read("catalog.fits", where="MAG > 25")
-```
+    ```python
+    from astropy.table import Table
 
-```bash
-torchfits convert catalog.fits faint.fits --where "MAG > 25"
-```
+    cat = Table.read("catalog.fits", hdu=1)
+    subset = cat["RA", "MAG"][100_000:101_000]
+    ```
 
-For tables larger than memory, iterate
-`torchfits.table.scan(path, where=...)` instead: one batch at a time.
+=== "fitsio"
+
+    ```python
+    import fitsio
+    import numpy as np
+
+    subset = fitsio.read(
+        "catalog.fits", ext=1, columns=["RA", "MAG"], rows=np.arange(100_000, 101_000)
+    )
+    ```
+
+torchfits reads only the requested columns and rows. Tables come back as
+Arrow (`table.read`), a dict of tensors (`table.read_torch`), Polars
+(`table.read_polars`) or an astropy `Table` (`table.read_astropy`, astropy
+installed).
+
+## Filter rows
+
+Rows with `MAG < 18` and `CLASS == 1`, selected inside the reader.
+
+=== "torchfits"
+
+    ```python
+    import torchfits
+
+    bright = torchfits.table.read("catalog.fits", where="MAG < 18 AND CLASS == 1")
+    assert all(m < 18 for m in bright["MAG"].to_pylist())
+
+    # Larger than memory: one batch at a time
+    total = 0
+    for batch in torchfits.table.scan("catalog.fits", where="MAG < 18 AND CLASS == 1"):
+        total += batch.num_rows
+    assert total == bright.num_rows
+    ```
+
+=== "CLI"
+
+    ```bash
+    torchfits convert catalog.fits bright.fits --where "MAG < 18 AND CLASS == 1"
+    ```
+
+=== "astropy"
+
+    ```python
+    from astropy.table import Table
+
+    cat = Table.read("catalog.fits", hdu=1)
+    bright = cat[(cat["MAG"] < 18) & (cat["CLASS"] == 1)]
+    ```
+
+=== "fitsio"
+
+    ```python
+    import fitsio
+
+    with fitsio.FITS("catalog.fits") as fits:
+        index = fits[1].where("MAG < 18 && CLASS == 1")
+        bright = fits[1].read(rows=index)
+    ```
+
+`where=` takes a SQL-style predicate (`AND`, `OR`, `NOT`, `IN`, `BETWEEN`,
+`IS NULL`; `&&` and `||` are accepted too) and works the same in
+`table.scan()`, `table.read_torch()`, the table datasets and the CLI's
+`convert -w`. Nulls follow SQL rules; see
+[Row filters](api-tables.md#row-filters-where).
 
 ## Convert
 
 The whole catalog to Parquet, and a Parquet file back to FITS (streamed,
 one row group at a time).
 
-```python
-import pyarrow.parquet as pq
+=== "torchfits"
 
-import torchfits
+    ```python
+    import pyarrow.parquet as pq
 
-torchfits.table.write_parquet("catalog.parquet", "catalog.fits")
-torchfits.table.write(
-    "roundtrip.fits", pq.ParquetFile("catalog.parquet").iter_batches()
-)
-```
+    import torchfits
 
-```bash
-torchfits convert catalog.fits catalog_cli.parquet
-torchfits convert catalog.fits catalog.csv -c ID,RA,DEC
-```
+    torchfits.table.write_parquet("catalog.parquet", "catalog.fits")
+    torchfits.table.write(
+        "roundtrip.fits", pq.ParquetFile("catalog.parquet").iter_batches()
+    )
+    ```
 
-`convert` reads FITS and writes Parquet, CSV, TSV, Arrow IPC or FITS
+=== "CLI"
+
+    ```bash
+    torchfits convert catalog.fits catalog_cli.parquet
+    torchfits convert catalog.fits catalog.csv -c ID,RA,DEC
+    ```
+
+=== "astropy"
+
+    ```python
+    from astropy.table import Table
+
+    Table.read("catalog.fits", hdu=1).write(
+        "catalog_astropy.parquet", format="parquet", overwrite=True
+    )
+    ```
+
+`torchfits convert` writes Parquet, CSV, TSV, Arrow IPC, VOTable or FITS
 (the format follows the output's extension, or `--to`).
 
-## Write
+## Write an image and a table
 
-A 1024 × 1024 `float32` image, with a header keyword.
+A 1024 × 1024 `float32` image with a header keyword, and a two-column table.
 
-```python
-import torch
+=== "torchfits"
 
-import torchfits
+    ```python
+    import numpy as np
+    import torch
 
-torchfits.write(
-    "out.fits", torch.zeros(1024, 1024), header={"OBJECT": "M31"}, overwrite=True
-)
-```
+    import torchfits
 
-Tables: `torchfits.table.write(path, columns)` takes a dict of arrays or
-tensors, Arrow, Polars, pandas or an astropy `Table`. For outputs larger
-than memory, `torchfits.image.writer()` and `torchfits.table.writer()`.
+    torchfits.write(
+        "out.fits", torch.zeros(1024, 1024), header={"OBJECT": "M31"}, overwrite=True
+    )
+    torchfits.table.write(
+        "cat.fits",
+        {"RA": np.array([10.0, 11.0]), "DEC": np.array([-5.0, -6.0])},
+        overwrite=True,
+    )
+    assert torchfits.read_nrows("cat.fits", 1) == 2
+    ```
+
+=== "astropy"
+
+    ```python
+    import numpy as np
+    from astropy.io import fits
+    from astropy.table import Table
+
+    hdu = fits.PrimaryHDU(np.zeros((1024, 1024), dtype=np.float32))
+    hdu.header["OBJECT"] = "M31"
+    hdu.writeto("out_astropy.fits", overwrite=True)
+
+    Table({"RA": [10.0, 11.0], "DEC": [-5.0, -6.0]}).write(
+        "cat_astropy.fits", overwrite=True
+    )
+    ```
+
+=== "fitsio"
+
+    ```python
+    import fitsio
+    import numpy as np
+
+    image = np.zeros((1024, 1024), dtype=np.float32)
+    fitsio.write("out_fitsio.fits", image, header={"OBJECT": "M31"}, clobber=True)
+
+    cat = np.zeros(2, dtype=[("RA", "f8"), ("DEC", "f8")])
+    fitsio.write("cat_fitsio.fits", cat, clobber=True)
+    ```
+
+Writes take tensors (on any device) or NumPy arrays, and tables as a dict of
+columns, Arrow, Polars, pandas or an astropy `Table`. Each of these is atomic
+([Atomic writes](api-core-io.md#atomic-writes)) and `overwrite=False`, the
+default, never replaces a file. `torchfits.insert_hdu()` adds an HDU to an
+existing file and `table.writer(path, append=True)` a table HDU. For outputs
+larger than memory, `torchfits.image.writer()` and `torchfits.table.writer()`
+write one section or batch at a time.
 
 ## Compress
 
-A 1024 × 1024 `int16` image with RICE_1 (lossless for integers).
+A 1024 × 1024 `int16` image with RICE_1 (lossless for integers), and the
+float image with fpack's controls.
 
-```python
-import torch
+=== "torchfits"
 
-import torchfits
+    ```python
+    import torch
 
-counts = torch.randint(0, 4000, (1024, 1024), dtype=torch.int16)
-torchfits.write("counts.fits.fz", counts, compress="RICE_1", overwrite=True)
-assert torch.equal(torchfits.read("counts.fits.fz", hdu=1), counts)
-```
+    import torchfits
 
-```bash
-torchfits compress image.fits -o image.fits.fz --algorithm RICE_1
-torchfits decompress image.fits.fz -o image_back.fits
-```
+    counts = torch.randint(0, 4000, (1024, 1024), dtype=torch.int16)
+    torchfits.write("counts.fits.fz", counts, compress="RICE_1", overwrite=True)
+    assert torch.equal(torchfits.read("counts.fits.fz", hdu=1), counts)
 
-## Edit header
+    image = torchfits.read("image.fits")
+    torchfits.write(
+        "image_q.fits.fz",
+        image,
+        compress="RICE_1",
+        tile_shape=(64, 64),
+        quantize_level=16,
+        dither_seed=42,
+        overwrite=True,
+    )
+    assert torchfits.read("image_q.fits.fz", hdu=1).shape == image.shape
+    ```
 
-Set `OBJECT` in the primary header, in place.
+=== "CLI"
 
-```bash
-torchfits setkey image.fits -k OBJECT --value "NGC 224"
-```
+    ```bash
+    torchfits compress image.fits -o image.fits.fz --algorithm RICE_1
+    torchfits decompress image.fits.fz -o image_back.fits
+    ```
 
-```python
-import torchfits
+=== "astropy"
 
-assert torchfits.read_header("image.fits")["OBJECT"] == "NGC 224"
-```
+    ```python
+    from astropy.io import fits
 
-`setkey` writes into the header's spare space when there is room (no data
-byte moves) and keeps checksums valid. Python has no in-place header call:
-read the HDU, edit its `Header`, and write it back.
+    data = fits.getdata("image.fits")
+    comp = fits.CompImageHDU(data, compression_type="RICE_1", tile_shape=(64, 64))
+    fits.HDUList([fits.PrimaryHDU(), comp]).writeto("image_astropy.fits.fz", overwrite=True)
+    ```
 
-## Verify
+=== "fitsio"
+
+    ```python
+    import fitsio
+
+    data = fitsio.read("image.fits")
+    fitsio.write(
+        "image_fitsio.fits.fz", data, compress="rice", tile_dims=[64, 64], clobber=True
+    )
+    ```
+
+RICE, HCOMPRESS and GZIP_2 quantize float images as astropy and fpack do;
+`GZIP_1` is lossless. Tiles are encoded and decoded on all cores, with
+output byte-identical to a one-thread run. Tables compress too
+(`table.write(..., compress=True)`, the tiled-table format of
+`fpack -table`).
+
+## Edit a header keyword
+
+Set keywords in place, without rewriting the data.
+
+=== "torchfits"
+
+    ```python
+    import torchfits
+
+    torchfits.update_header(
+        "image.fits", {"OBSERVER": ("Hubble", "who observed"), "EXPTIME": 300.0}
+    )
+    header = torchfits.read_header("image.fits")
+    assert header["OBSERVER"] == "Hubble" and header["EXPTIME"] == 300.0
+    ```
+
+=== "CLI"
+
+    ```bash
+    torchfits setkey image.fits -k OBJECT --value "NGC 224"
+    torchfits setkey stamps/*.fits -k OBSERVER --value Hubble -J 0
+    ```
+
+=== "astropy"
+
+    ```python
+    from astropy.io import fits
+
+    fits.setval("image.fits", "OBJECT", value="NGC 224")
+    ```
+
+=== "fitsio"
+
+    ```python
+    import fitsio
+
+    with fitsio.FITS("image.fits", "rw") as fits:
+        fits[0].write_key("OBJECT", "NGC 224", comment="target")
+    ```
+
+`update_header(path, {KEY: value or (value, comment)}, hdu=...)` and
+`torchfits setkey` share one code path: they write into the header's spare
+space when there is room (no data byte moves), rewrite the file atomically
+when it must grow, keep checksums valid, and refuse structural keywords
+(`NAXIS`, `BITPIX`, ...). `update_header` also takes `delete=`, `rename=`,
+`history=` and `comment=`; `setkey` takes `--delete`, `--rename` and a
+`--template` file.
+
+## Verify checksums
 
 Stamp, then check the checksums of every HDU of a file; `--strict` adds
 fitsverify's standard checks.
 
-```python
-import torchfits
+=== "torchfits"
 
-torchfits.write(
-    "checked.fits", torchfits.read("image.fits"), checksum=True, overwrite=True
-)
-assert torchfits.verify_checksums("checked.fits")["ok"]
-```
+    ```python
+    import torchfits
 
-```bash
-torchfits setkey mef.fits --checksum -e all
-torchfits verify mef.fits
-torchfits verify --strict mef.fits catalog.fits
-```
+    torchfits.write(
+        "checked.fits", torchfits.read("image.fits"), checksum=True, overwrite=True
+    )
+    assert torchfits.verify_checksums("checked.fits")["ok"]
 
-`torchfits verify` exits `4` on a checksum mismatch or (with `--strict`) a
-standard error, so it works as a gate in scripts.
+    torchfits.write_checksums("catalog.fits", hdu=1)  # stamp an existing file
+    assert torchfits.verify_checksums("catalog.fits", hdu=1)["status"] == "ok"
+    ```
+
+=== "CLI"
+
+    ```bash
+    torchfits setkey mef.fits --checksum -e all
+    torchfits verify mef.fits
+    torchfits verify --strict mef.fits catalog.fits
+    ```
+
+=== "astropy"
+
+    ```python
+    from astropy.io import fits
+
+    with fits.open("image.fits") as hdul:
+        hdul.writeto("checked_astropy.fits", checksum=True, overwrite=True)
+    # A mismatch is a warning when the file is opened with checksum=True
+    with fits.open("checked_astropy.fits", checksum=True) as hdul:
+        hdul[0].data
+    ```
+
+=== "fitsio"
+
+    ```python
+    import fitsio
+
+    with fitsio.FITS("checked.fits", "rw") as fits:
+        fits[0].write_checksum()
+        fits[0].verify_checksum()  # raises on a mismatch
+    ```
+
+`verify_checksums()` returns a verdict instead of warning or raising.
+`torchfits verify` checks every HDU of many files (`-J` in parallel) and
+exits `4` on a checksum mismatch or, with `--strict`, a standard error, so
+it works as a gate in scripts.
 
 ## Append rows
 
 1000 rows to the 200,000-row catalog, in place.
 
-```python
-import numpy as np
+=== "torchfits"
 
-import torchfits
+    ```python
+    import numpy as np
 
-new = {
-    "ID": np.arange(200_000, 201_000),
-    "RA": np.zeros(1000),
-    "DEC": np.zeros(1000),
-    "MAG": np.full(1000, 20.0, dtype="float32"),
-    "MAGERR": np.zeros(1000, dtype="float32"),
-    "FLUX": np.ones(1000, dtype="float32"),
-    "CLASS": np.zeros(1000, dtype="int16"),
-    "FLAGS": np.zeros(1000, dtype="int32"),
-}
-torchfits.table.append_rows("catalog.fits", new)
-assert torchfits.read_nrows("catalog.fits", 1) == 201_000
-```
+    import torchfits
 
-`insert_rows`, `update_rows`, `delete_rows` and the column calls
-(`insert_column`, `rename_columns`, `drop_columns`, ...) edit tables the
-same way.
+    new = {
+        "ID": np.arange(200_000, 201_000),
+        "RA": np.zeros(1000),
+        "DEC": np.zeros(1000),
+        "MAG": np.full(1000, 20.0, dtype="float32"),
+        "MAGERR": np.zeros(1000, dtype="float32"),
+        "FLUX": np.ones(1000, dtype="float32"),
+        "CLASS": np.zeros(1000, dtype="int16"),
+        "FLAGS": np.zeros(1000, dtype="int32"),
+    }
+    torchfits.table.append_rows("catalog.fits", new)
+    assert torchfits.read_nrows("catalog.fits", 1) == 201_000
+    ```
+
+=== "astropy"
+
+    ```python
+    from astropy.table import Table, vstack
+
+    cat = Table.read("catalog.fits", hdu=1)
+    new = Table(
+        {
+            "ID": [201_000],
+            "RA": [1.0],
+            "DEC": [2.0],
+            "MAG": [15.0],
+            "MAGERR": [0.1],
+            "FLUX": [1.0],
+            "CLASS": [0],
+            "FLAGS": [0],
+        }
+    )
+    vstack([cat, new]).write("catalog_astropy.fits", overwrite=True)  # rewrites it all
+    ```
+
+=== "fitsio"
+
+    ```python
+    import shutil
+
+    import fitsio
+    import numpy as np
+
+    shutil.copy("catalog.fits", "catalog_fitsio.fits")  # leave the tour's catalog as is
+    new = np.zeros(
+        1,
+        dtype=[
+            ("ID", "i8"),
+            ("RA", "f8"),
+            ("DEC", "f8"),
+            ("MAG", "f4"),
+            ("MAGERR", "f4"),
+            ("FLUX", "f4"),
+            ("CLASS", "i2"),
+            ("FLAGS", "i4"),
+        ],
+    )
+    with fitsio.FITS("catalog_fitsio.fits", "rw") as fits:
+        fits[1].append(new)
+    ```
+
+Columns are matched by name. `insert_rows`, `update_rows`, `delete_rows`
+and the column calls (`insert_column`, `rename_columns`, `drop_columns`,
+...) edit tables the same way; see
+[Table mutation](api-tables.md#table-mutation).
 
 ## Build a DataLoader
 
 One epoch over the 64 stamp files, batch 16.
 
-```python
-from torchfits.data import FitsImageDataset, make_loader
+=== "torchfits"
 
-loader = make_loader(
-    FitsImageDataset("stamps/*.fits", return_label=False), batch_size=16
-)
+    ```python
+    from torchfits.data import FitsImageDataset, make_loader
 
-if __name__ == "__main__":  # DataLoader workers re-import this module
-    for batch in loader:
-        assert batch.shape == (16, 1, 64, 64)
-```
+    loader = make_loader(
+        FitsImageDataset("stamps/*.fits", return_label=False),
+        batch_size=16,
+        num_workers=2,
+    )
 
-`num_workers=`, `device="cuda"` (batches copied to the GPU one step ahead),
-`pad=` / `bucket_by=` for ragged samples and `stage=True` for remote files
-are arguments of the same call; see [Data Module](api-data.md).
+    if __name__ == "__main__":  # DataLoader workers re-import this module
+        for batch in loader:
+            assert batch.shape == (16, 1, 64, 64)  # (B, C, H, W)
+    ```
+
+=== "astropy"
+
+    ```python
+    import glob
+
+    import torch
+    from astropy.io import fits
+    from torch.utils.data import DataLoader, Dataset
+
+
+    class FitsImages(Dataset):
+        def __init__(self, paths):
+            self.paths = paths
+
+        def __len__(self):
+            return len(self.paths)
+
+        def __getitem__(self, i):
+            data = fits.getdata(self.paths[i])
+            return torch.from_numpy(data.astype(data.dtype.newbyteorder("=")))
+
+
+    loader = DataLoader(FitsImages(sorted(glob.glob("stamps/*.fits"))), batch_size=16)
+    ```
+
+=== "fitsio"
+
+    ```python
+    import glob
+
+    import fitsio
+    import torch
+    from torch.utils.data import DataLoader, Dataset
+
+
+    class FitsImages(Dataset):
+        def __init__(self, paths):
+            self.paths = paths
+
+        def __len__(self):
+            return len(self.paths)
+
+        def __getitem__(self, i):
+            return torch.from_numpy(fitsio.read(self.paths[i]))
+
+
+    loader = DataLoader(FitsImages(sorted(glob.glob("stamps/*.fits"))), batch_size=16)
+    ```
+
+The datasets open files per worker (safe with any `num_workers` and start
+method), read only what an item needs (cutouts, bands, table rows), and
+`make_loader(..., device="cuda")` copies the next batch to the GPU while the
+model runs the current one. `pad=` / `bucket_by=` handle ragged samples and
+`stage=True` remote files; see [Data Module](api-data.md).

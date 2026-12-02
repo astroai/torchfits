@@ -2,7 +2,9 @@
 
 Practical patterns and best practices for working with FITS files in Python with PyTorch, PyArrow, and modern data science tools.
 
-If you are migrating from astropy or fitsio, see [Evaluation](evaluation.md).
+Moving from astropy or fitsio? The [Cookbook](cookbook.md) shows each task
+side by side, and [Coming from astropy](migrate-astropy.md) /
+[Coming from fitsio](migrate-fitsio.md) list what else changes.
 
 ---
 
@@ -17,7 +19,7 @@ If you are migrating from astropy or fitsio, see [Evaluation](evaluation.md).
 | **Catalog columns as Tensors** | `table.read_torch(path, columns=[...])` | Dictionary of PyTorch tensors ready for model inputs | [Tables as Tensors](#tables-as-tensors) |
 | **Stream huge catalogs** | `table.scan(path, batch_size=50_000)` | Out-of-core chunked reader for datasets larger than RAM | [Streaming Large Catalogs](#streaming-large-catalogs) |
 | **Write huge catalogs** | `table.writer(path)` / `table.write(path, batches)` | Out-of-core, atomic table writes (e.g. Parquet → FITS) | [Writing Large Catalogs](#writing-large-catalogs) |
-| **Extract image cutouts** | `read_subset(path, x1, y1, x2, y2)` | Fast bounding box extraction without loading full frame | [Cutouts](#cutouts-and-mefs) |
+| **Extract image cutouts** | `read_subset(path, hdu, x1, y1, x2, y2)` | Fast bounding box extraction without loading full frame | [Cutouts](#cutouts-and-mefs) |
 | **High-throughput cutouts** | `open_subset_reader(path)` | Reuses open file handle across thousands of crops | [Subset Reader](#reusable-subset-reader) |
 | **Multi-Extension FITS (MEF)** | `with torchfits.open(path) as hdul:` | Pythonic HDUList navigation by index or EXTNAME | [HDULists](#mef) |
 | **PyTorch DataLoader pipelines** | `FitsImageDataset` + `make_loader` | Multi-worker parallel data loading for deep learning | [Datasets & Loaders](#datasets-and-loaders) |
@@ -354,17 +356,15 @@ dataset = FitsImageDataset(
     transform=pipeline,
 )
 
-# Build high-throughput DataLoader with multi-processing workers
-loader = make_loader(
-    dataset,
-    batch_size=2,
-    shuffle=False,
-    num_workers=0,
-)
+loader = make_loader(dataset, batch_size=2, num_workers=4, shuffle=True)
 
-# Training loop
-for batch_images, batch_labels in loader:
-    pass
+# Multi-worker loaders need the `__main__` guard: macOS (and any `spawn`
+# start method) re-imports this module in each worker, so an unguarded
+# top-level loop builds a second loader there and the workers die with
+# "DataLoader worker exited unexpectedly".
+if __name__ == "__main__":
+    for batch_images, batch_labels in loader:
+        pass  # training step
 ```
 
 Catalogs have their own datasets: `FitsTableDataset` for shuffled row access
@@ -397,7 +397,7 @@ image = torchfits.read_tensor("science.fits", hdu=0)
 # Apply Arcsinh contrast stretch
 stretched = ArcsinhStretch(a=0.1)(image)
 
-# Apply IRAF-style ZScale normalization
+# Sigma-clip, log-stretch, then scale the 1st-99th percentile to [0, 1]
 transform_pipeline = Compose(
     [
         SigmaClip(n_sigma=3.0),
@@ -418,7 +418,7 @@ lupton = lupton_rgb(i, r, g, Q=8.0, stretch=0.5)
 
 ## Next Steps
 
-- [Quick Start](quickstart.md): Step-by-step introduction to reading, writing, and transforming data.
+- [Cookbook](cookbook.md): Each common task as a runnable recipe, with its CLI, astropy and fitsio equivalents.
 - [API Reference](api.md): Complete module documentation and parameter details.
 - [Transform Gallery](examples-transforms.md): Visual before/after gallery of astronomical transforms.
 - [CLI Reference](cli.md): Fast command-line inspection and batch processing.

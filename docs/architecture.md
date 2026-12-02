@@ -18,14 +18,15 @@ flowchart TB
   ext --> raw
 ```
 
-`io.py` is a thin re-export layer. All real work happens in `_io_engine/`
-(submodules: `_read_pipeline.py`, `table_api.py`, `caches.py`) which call
-into `torchfits._C`. The C++ extension is compiled via scikit-build-core +
-nanobind against the CPython stable ABI; it vendors CFITSIO statically and
-includes or links no libtorch. It decodes into its own buffers
-(`native_tensor.h`) and hands each result to PyTorch as a DLPack capsule
-(`native_py.h`, `torch.utils.dlpack.from_dlpack`, zero copy), so importing it
-never loads torch and one wheel works with every supported PyTorch release.
+`torchfits.io` holds the public read, write and header functions and owns
+`read()` dispatch: HDU-type routing, the mmap policy, and the small-read fast
+path that replays a plan an identical earlier read resolved. It imports its
+data modules inside the functions that need them. `_io_engine/` (about 34
+modules) does the rest: the read pipeline, image, subset and table readers,
+writes and HDU edits, checksums, the in-process caches, and partial remote
+reads. Both call into `torchfits._C`, built by scikit-build-core and nanobind
+against the CPython stable ABI over a statically vendored CFITSIO. It links no
+libtorch (see [PyTorch version compatibility](#pytorch-version-compatibility)).
 
 ---
 
@@ -37,9 +38,9 @@ return type is a `torch.Tensor`, or that takes `device=`.** Nothing before it.
 The rule exists because the cost of violating it is invisible to an
 operation-level benchmark: a header peek reads a 2880-byte block in
 microseconds, while importing the Python tensor runtime costs about a second.
-Before 1.3.3 the extension linked libtorch and checked the PyTorch ABI at the
-tensor boundary; it now links no libtorch, and the first tensor result imports
-`torch.utils.dlpack` to adopt the decoded buffer.
+The first tensor result imports `torch.utils.dlpack` to adopt the decoded
+buffer. `tests/test_package_isolation.py` and `tests/test_cli_startup.py` pin
+the boundary.
 
 | Entry point | Loads torch | Why |
 |---|---|---|
@@ -59,7 +60,8 @@ the native reader exports each decoded column as a read-only buffer (a
 capsule-owned native tensor behind a minimal buffer-protocol type), and
 `pyarrow` wraps that memory with `Array.from_buffers`. Clean numeric and
 fixed-width byte columns therefore go buffer → Arrow with no `bytearray` copy
-and no NumPy hop.
+and no NumPy hop; TNULL masks, unsigned widening, string decoding and bit
+packing still go through NumPy.
 
 The native stack is two modules over one shared library, and neither links
 libtorch:
@@ -90,32 +92,15 @@ both modules, for three reasons:
 2. **`SharedReadMeta` and the handle registry must be one instance.** Two caches
    would both return correct answers and quietly disagree after a file is
    rewritten. `tests/test_core_library.py` asserts a single registry.
-3. **No native target may link libtorch.** A libtorch link ties a wheel to one
-   PyTorch minor's C++ ABI and makes metadata imports load it, so no CMake
-   target links a Torch target (enforced by a configure-time guard), the test
-   suite reads the library's own dependency list with `otool -L` / `ldd`, and
-   the release validator rejects a wheel whose binaries name a libtorch library.
+3. **No native target may link libtorch** (see
+   [PyTorch version compatibility](#pytorch-version-compatibility)): a
+   configure-time guard refuses a Torch target, the test suite reads the
+   library's own dependency list with `otool -L` / `ldd`, and the release
+   validator rejects a wheel whose binaries name a libtorch library.
 
 The core carries a build-id constant stamped into the library, into `_core`,
 and into `_C`; a mismatched pair is rejected with an `ImportError` at the
 boundary instead of misreading data.
-
-### Current status
-
-| Piece | State |
-|---|---|
-| `import torchfits` stays runtime-light | done (pinned by `tests/test_package_isolation.py`) |
-| `import torchfits.hdu` / `import torchfits.io` without torch | done (883 ms → 2.6 ms / 34.6 ms) |
-| `Header` / `Card` usable without torch | done |
-| Metadata *calls* without Python torch | done (fresh-process blocker) |
-| Metadata calls without *libtorch at all* | done (`libtorchfits_core`; 337 ms → 53 ms cold) |
-| Core and extension agree on *real* observations | done (`tests/test_core_library_real_data.py`; 409 real (frame, HDU) records, 0 mismatches) |
-| Reads match `astropy` on *real* observations | done in [torchfits-harness](https://github.com/astroai/torchfits-harness) (`tests/test_reads_real_data.py`; decompressed frames, raw VLA tiles and 435 Mpix of mosaic all exact) |
-| Arrow table destinations without Python torch | done (`table.read` never imports `torch`) |
-| Zero-copy Arrow assembly | done (the extension exports column storage through a read-only buffer view; `Array.from_buffers` wraps it, and clean columns never touch NumPy) |
-| `torchfits.open()` handle on the torch-free path | done (the handle is opened lazily by the first data access) |
-| Image rewrites without Python torch | done (`write` of an HDU list opened from a file, or of NumPy images, moves the decoded pixels as NumPy arrays; the CLI's `compress`, `decompress`, `cutout`, `diff`, `stats` and table `convert` never import `torch`, pinned by `tests/test_cli_startup.py`) |
-| `torchfits.table` without numpy | mostly done (clean numeric and fixed-width byte columns go buffer → Arrow directly; TNULL masks, unsigned widening, string decoding, and bit packing still stage through NumPy, and pyarrow imports it) |
 
 ---
 
@@ -323,8 +308,8 @@ rewrite inside the window, a replace a writer has published but not yet
 invalidated) re-reads its parameters from the handle and, when the path names
 the version it opened, moves the entry over to it; raw `pread`/`mmap` go
 through the handle's own descriptor. So the order of a writer's publish and
-its invalidation does not matter to readers. A Python read plan (PF-4) that
-replays an EXTNAME checks that the native read vouches for the generation the
+its invalidation does not matter to readers. The small-read fast path in
+`torchfits.io.read`, when it replays an EXTNAME, checks that the native read vouches for the generation the
 name was resolved under (`last_read_generation`). The HDU
 offsets are tied to the exact file version they were read from (device, inode,
 size, mtime and ctime of the file the handle opened: `fstat()` of the
@@ -462,9 +447,11 @@ that contains `@` anywhere after the scheme raises `HttpBlockedError`.
 
 ### Batch image reads
 
-`read_images_batch` spawns one `std::thread` per file (after the first).
-Adaptive: if the first read is faster than thread-creation overhead, falls
-back to sequential. Each thread opens its own `FITSFile` independently.
+`read_images_batch` reads the first file on the calling thread. If that read
+took longer than creating a thread, the other files go to a pool of at most
+`hardware_concurrency()` threads, each taking every *k*-th file (strided
+dispatch); otherwise they are read in order on the calling thread. Each read
+opens its own `FITSFile`, and the first failing file, in input order, raises.
 
 ### Parallel byte-swapping
 
@@ -507,22 +494,20 @@ spreads both directions over the core pool without changing a pixel or a byte:
   on pool threads and store the compressed tiles strictly in tile order on the
   caller's handle, so the heap layout and output are byte-identical to the
   serial write. Tile 1 runs first on the live handle, where a clock- or
-  data-derived `ZDITHER0` is chosen and recorded exactly as before; the other
+  data-derived `ZDITHER0` is chosen and recorded as in a serial write; the other
   tiles read a private copy of the settled compression parameters. This path
   mirrors CFITSIO 4.7.0 and is compiled only against the vendored CFITSIO;
   BZIP2 and NOCOMPRESS stay serial.
 
 A request fans out only when it decodes or encodes at least 64 Ki pixels and
 spans two or more tile bands; smaller reads, single-tile reads and calls made
-from a pool thread stay on the calling thread, exactly as before.
+from a pool thread stay on the calling thread.
 `_core.set_tile_parallel_min_pixels()` and `_core.tile_parallel_stats()`
 exist for tests and benchmarks. On a 4-core host, full reads and large cutouts
 of RICE / GZIP / PLIO images run 2.5-3.5x faster and compressed writes
-2-3.5x. HCOMPRESS used to gain little (1.1-1.4x reads), because CFITSIO's
-HCOMPRESS bit coder kept its state in statics under the global CFITSIO lock;
-with that state per call (see "Vendored CFITSIO patches") a 4096x4096 `int16`
-HCOMPRESS read takes 120 ms (was 360 ms with the lock) and a write 90 ms (was
-255 ms). In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
+2-3.5x. HCOMPRESS tiles are coded concurrently too, since the patched coder
+keeps its state per call (see "Vendored CFITSIO patches"): a 4096x4096
+`int16` HCOMPRESS read takes 120 ms and a write 90 ms. In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
 small number) so workers do not each fan out over every core.
 
 ### Tile-compressed tables
@@ -684,42 +669,52 @@ rejects a leading `!` (CFITSIO clobber syntax) with `ValueError`; pass
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies `extern/patches/<tag>-*.patch` to the pinned
-CFITSIO in file-name order. Each file's header names the upstream commit it
-backports, or says that it is a torchfits fix not yet upstream. Apart from
-build changes (bzip2 support, `NIOBUF`/`MINDIRECT` overrides), they harden
-CFITSIO code that torchfits runs on untrusted files:
+`extern/vendor.sh` applies the 36 `extern/patches/<tag>-*.patch` files to the
+pinned CFITSIO in file-name order. Each header says what the patch fixes and
+either names the upstream `develop` commit it backports or says it is a
+torchfits fix, with its drafted report in `extern/patches/UPSTREAM.md`. The
+vendor stamp hashes every patch, so a tree vendored before a patch changed is
+re-vendored (git checkout) or refused by the build.
 
-- tile decompression: truncated or corrupt `RICE_1` and `HCOMPRESS_1` tiles
-  (out-of-bounds reads, division by zero), truncated `GZIP_1`/`GZIP_2` tiles
-  (an endless buffer-growing loop) and the `PLIO_1` compression buffer;
-- tile compression: the `HCOMPRESS_1` encoder writing past its tile buffer on
-  small high-entropy tiles (it now reports the full buffer instead), and a
-  tile buffer sized so that lossless `HCOMPRESS_1` of full-range noise fits
-  (it used to fail with status 413);
-- image headers: `NAXIS` above 99, and image sections (`f.fits[1:10,1:10]`)
-  of images with more than 9 axes;
-- ASCII tables with `TFIELDS` above 999, which now fail to open;
-- the IRAF `.imh` converter that CFITSIO runs for names such as `x.imh[0]`
-  (header and pixel-size bounds, long paths, long headers);
-- the `http://` driver: redirects that leave the host, `user@` inside the
-  path, and responses without a status line;
-- concurrent opens: an `in.fits(out.fits)` copy request is kept per thread,
-  so a plain open on another thread cannot consume it.
+**Backports of upstream commits** (dropped with the first CFITSIO release
+that carries them): `copy-image-section-naxis` and `getcol-ndim` (images with
+more than 9 axes), `getcols-vla-strings` (variable-length string bounds),
+`getkey-tfields` (ASCII tables with `TFIELDS` above 999), `group-grplc-length`
+(`GRPLCn` length), `hdecompress-input-bounds` and `ricecomp-input-bounds`
+(truncated or corrupt `HCOMPRESS_1` and `RICE_1` tiles), and `iraffits-bounds`
+(IRAF `.imh` header and pixel-size bounds).
 
-Such a file now raises `RuntimeError` (or `OSError` from header-only calls)
-instead of crashing the process; `tests/test_cfitsio_backports.py` holds the
-crafted inputs. The vendor stamp covers the patches, so a tree vendored
-before one was added is re-vendored (git checkout) or refused by the build.
+**torchfits fixes for untrusted files**, which now raise `RuntimeError` (or
+`OSError` from header-only calls) instead of crashing or hanging the process:
 
-One more is about writes: `flush-write-error` makes `ffflsh()` report a
-failed system flush. The disk driver writes through `fwrite()`, so a full disk
-or a file-size limit usually surfaces only at the flush, whose result was
-ignored: closing the file reported success with its last blocks never written.
+- tile decoding: `zcompress-truncated-input` (a truncated `GZIP_1`/`GZIP_2`
+  tile looped forever), `znaxis-zero-tiles` (`ZNAXISn = 0` divided by zero on
+  open), `zdither0-range` (a `ZDITHER0` near `INT32_MAX` read before the
+  dither table);
+- tile encoding: `hcompress-bounds` (the `HCOMPRESS_1` encoder wrote past its
+  tile buffer), `hcompress-bufsize` (a buffer large enough for lossless
+  `HCOMPRESS_1` of full-range noise), `plio-cbuf` (the `PLIO_1` buffer),
+  `quantize-tile-extrema` and `quantize-tile-ngood` (absolute quantization
+  of huge or all-null tiles, and the good-pixel count those depend on);
+- headers: `image-naxis-cache` (`NAXIS` above 99), `getkey-naxes-status` (a
+  non-integer `NAXIS1`/`NAXIS2` left `TFIELDS` uninitialised);
+- the IRAF `.imh` converter CFITSIO runs for names such as `x.imh[0]`:
+  `iraffits-header-limits` (long paths, long headers) and
+  `iraffits-terminate-card` (an unterminated card copy);
+- the `http://` driver: `http-redirect-host` (redirects that leave the host),
+  `http-userinfo-authority` (`@` in the path or query), `http-header-recbuf`
+  (responses without a status line).
 
-Seven more make CFITSIO safe to call from several threads at once, which the
-tile-parallel paths and multi-threaded data loaders do (none is upstream yet;
-each patch header says so):
+`tests/test_cfitsio_backports.py` holds the crafted inputs, and
+`tests/data/fuzz_regressions/` the fuzz finds.
+
+**Writes:** `flush-write-error` makes `ffflsh()` report a failed system
+flush. The disk driver writes through `fwrite()`, so a full disk or a
+file-size limit usually surfaces only at the flush, whose result was ignored:
+closing the file reported success with its last blocks never written.
+
+**Threads.** These make CFITSIO safe to call from several threads at once,
+which the tile-parallel paths and multi-threaded data loaders do:
 
 - `hcompress-reentrant`, `hdecompress-reentrant`: the `HCOMPRESS_1` encoder
   and decoder kept their bit-stream state in file-scope statics and held the
@@ -739,13 +734,27 @@ each patch header says so):
   after releasing the slot;
 - `thread-safe-lazy-init`: the "initialised" flag, the stream driver number
   and the decimal-point cache, computed on first use and read without the
-  lock, are published with release/acquire atomics.
+  lock, are published with release/acquire atomics;
+- `drvrfile-outfile-tls`: an `in.fits(out.fits)` copy request is kept per
+  thread, so a plain open on another thread cannot consume it;
+- `net-address-alignment`: network opens resolve hosts with `getaddrinfo()`
+  instead of the non-reentrant `gethostbyname()`.
 
 `tests/cpp/test_cfitsio_open_close_threads.cpp` (concurrent first opens,
 opens, creates and closes) and `tests/cpp/test_tile_parallel_threads.cpp`
 are the ThreadSanitizer harnesses for these: built with CFITSIO compiled
-with `-fsanitize=thread`, they reported 956 and 376 races before the patches
-and none after.
+with `-fsanitize=thread`, they report 956 and 376 races without the patches
+and none with them.
+
+**Build and API:** `bzip2` enables `BZIP2_1` tile compression (and fixes its
+buffer size for float images and its unchecked tile length), `niobuf-guards`
+lets the build set `NIOBUF` and `MINDIRECT`, and `diskfile-fd` adds
+`fits_get_diskfile_fd()`, which ties cached metadata to the open file's
+version.
+
+`src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO 4.7.0's
+`imcomp_compress_tile()` and re-declares CFITSIO internals, so a CFITSIO
+update re-checks it along with the patch set.
 
 ---
 
@@ -849,8 +858,8 @@ the C++/Python boundary instead of typing it as `Any`. It is generated —
 `scripts/gen_native_stub.py` supplies what introspection cannot know:
 
 - return types of the tensor/array/dict-returning functions (the C++ side
-  returns `nb::object` wrapping a `torch::Tensor`, which stubgen can only
-  render as `object`), and
+  returns an `nb::object` holding a tensor adopted from a DLPack capsule,
+  which stubgen can only render as `object`), and
 - the occasional signature nanobind emits that is not legal Python.
 
 ```bash
@@ -913,9 +922,10 @@ promises `torch.Tensor` fails the build.
 ## PyTorch version compatibility
 
 The extension includes and links no libtorch, so it has no PyTorch C++ ABI to
-match: it hands decoded buffers to `torch.utils.dlpack.from_dlpack` as DLPack
-capsules, and device moves (`device="cuda"`, `"mps"`) happen in Python with
-`Tensor.to`. One wheel therefore serves every PyTorch from the supported floor
-(`torch>=2.12`) up, with no upper bound. `scripts/torch_support.json` records
+match. It decodes into its own buffers (`native_tensor.h`) and hands each
+result to `torch.utils.dlpack.from_dlpack` as a DLPack capsule (`native_py.h`,
+zero copy), so importing it never loads torch. Device moves (`device="cuda"`,
+`"mps"`) happen in Python with `Tensor.to`. One wheel therefore serves every
+PyTorch from the supported floor (`torch>=2.12`) up, with no upper bound. `scripts/torch_support.json` records
 the floor and the newest minor CI tests; `scripts/release_lane.py` renders the
 floor into `pyproject.toml`, `pixi.toml` and the conda recipe.

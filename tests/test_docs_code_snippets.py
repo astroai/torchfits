@@ -344,3 +344,7 @@ def test_examples_ml_pipeline_snippet_executes(
     image, label = scope["dataset"][0]
     assert image.shape[-2:] == (16, 16)
     assert int(label) == 0
+    # The loader applies device_transform to batches; run it on a batch of one.
+    out = scope["transform"](image.unsqueeze(0))
+    assert out.shape == (1, *image.shape)
+    assert torch.isfinite(out).all()

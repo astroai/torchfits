@@ -22,7 +22,7 @@ Docs: [stable](https://astroai.github.io/torchfits/) · [edge](https://astroai.g
 pip install torchfits
 ```
 
-Prebuilt wheels decode FITS on the host, then `device="cuda"` / `"mps"` copies the tensor onto the GPU when those runtimes are available. For CPU-only installs, custom CUDA builds, or other PyTorch versions, see the [Installation guide](docs/install.md).
+Prebuilt wheels decode FITS on the host, then `device="cuda"` / `"mps"` copies the tensor onto the GPU when those runtimes are available. `pip install "torchfits[cloud]"` adds `s3://`, `gs://` and `az://` sources. For CPU-only installs, custom CUDA builds, or other PyTorch versions, see the [Installation guide](docs/install.md). Windows is unsupported; use WSL2.
 
 ## At a glance
 
@@ -62,9 +62,10 @@ torchfits cutout 'science.fits[100:256,100:256]' cutout.fits
 | | |
 |---|---|
 | [Documentation](https://astroai.github.io/torchfits/) | Quick start, Python workflows, API, CLI |
+| [Cookbook](https://astroai.github.io/torchfits/cookbook/) | Every common task in torchfits, the CLI, astropy and fitsio, side by side |
 | [Python workflows](https://astroai.github.io/torchfits/python-workflows/) | Which API for images, tables, cutouts, training |
 | [Examples](https://astroai.github.io/torchfits/examples/) | Runnable scripts + transform plots |
-| [Evaluation](https://astroai.github.io/torchfits/evaluation/) | Where parity and benchmark notes live |
+| [torchfits-harness](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md) | Benchmarks against astropy, fitsio and the CFITSIO tools |
 | [Changelog](https://astroai.github.io/torchfits/changelog/) | Release notes |
 
 ## Develop

@@ -3,12 +3,11 @@
 Which call to use for which access pattern. The defaults are chosen to be
 correct first and fast second ([Defaults](compatibility.md#defaults) gives
 the reason for each), so a plain call is rarely slow; this page is about
-choosing between calls. Every claim links to its evidence: a measured number
-on these docs pages or a case of the
-[torchfits-harness scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md),
-which times the same task against astropy, fitsio and the command-line
-tools on one machine. Numbers from a shared 4-core Linux host are orders of
-magnitude, not guarantees for your filesystem.
+choosing between calls. Each piece of advice names the case of the
+[torchfits-harness scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md)
+that measures it, against astropy, fitsio and the command-line tools on one
+machine; the timings live there. Memory bounds are from
+[Scale limits](compatibility.md#scale-limits).
 
 The blocks below run top to bottom (`tests/test_docs_recipes.py`); the
 ones that need a network or a GPU are only compiled. Sample files:
@@ -48,7 +47,7 @@ torchfits.table.write(
 | A catalog for shuffled training | `FitsTableDataset` (eager), `lazy=True` past RAM | a per-row `read()` | [Lazy mode](api-data.md#lazy-mode) table |
 | One cutout or header of a big remote file | the same calls on the URL (partial reads) | `stage()` / a download | harness: `http_cutout_rice_cold`, `http_header_cold`, `http_table_rows_cold` |
 | A remote working set read every epoch | `stage()` or `make_loader(..., stage=True)` | partial reads per item | harness: `http_loader_epoch_cold` / `_warm`, `http_small_files_cold` |
-| Compressed inputs, many epochs | `stage(..., decode="blocks")` / `cache_layout="blocks"` | decoding every epoch | [Decoded cache layouts](api-remote.md#decoded-cache-layouts): 303 ms -> 55 ms per epoch |
+| Compressed inputs, many epochs | `stage(..., decode="blocks")` / `cache_layout="blocks"` | decoding every epoch | [Decoded cache layouts](api-remote.md#decoded-cache-layouts) |
 
 ## Images
 
@@ -56,7 +55,7 @@ torchfits.table.write(
 is the fast path. `torchfits.open()` is for exploring a file:
 it parses headers lazily, and `.data` adds a dispatch per access. Evidence:
 the image `read_full` cases of the harness scorecard
-([image categories](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#fits-image-io)).
+([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
 
 ```python
 full = torchfits.read("mosaic.fits")
@@ -88,10 +87,10 @@ with torchfits.open_subset_reader("mosaic.fits", hdu=0) as reader:
 ```
 
 **Compressed images.** Tiles are decoded and encoded on all cores
-(`TORCHFITS_NUM_THREADS`, default: every core up to 64): a 4096 x 4096 RICE
-`int16` read takes 38 ms on 4 cores against 115 ms decoding serially
-([Defaults → Threads](compatibility.md#threads)), and output is
-byte-identical to a one-thread run.
+(`TORCHFITS_NUM_THREADS`, default: every core up to 64;
+[Defaults → Threads](compatibility.md#threads)), and output is
+byte-identical to a one-thread run. Evidence: harness compressed-image cases
+([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
 
 **On the GPU.** `device="cuda"` reads into host memory and copies once;
 there is no GPU decode in 1.4. For training, prefer a loader that copies
@@ -103,7 +102,7 @@ batches ahead of the model (below). Evidence: harness
 **Read what you need.** `columns=`, `row_slice=` / `rows=` and `where=`
 are applied inside the reader, so unread columns and rows cost nothing.
 Evidence: harness `projection`, `row_slice` and `predicate_filter` cases
-([table categories](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#fits-table-io)).
+([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
 
 ```python
 window = torchfits.table.read(
@@ -137,12 +136,12 @@ copies.
 ## Datasets and loaders
 
 **Eager or lazy tables.** An eager `FitsTableDataset` loads the table once
-and serves rows from memory; `num_workers=0` is usually fastest for it, and
-with `fits_collate_fn` a 256-row batch costs about 0.1 ms instead of 2 ms
+and serves rows from memory; `num_workers=0` is usually fastest for it,
+with `fits_collate_fn` to build batches
 ([`FitsTableDataset`](api-data.md#fitstabledataset)). `lazy=True` holds
 `cache_blocks x block_rows` rows per process: about 9 MB instead of
-89-162 MB on a 2M-row table, at eager speed for sequential or windowed
-access and 4-5x slower for uniformly random access
+89-162 MB on a 2M-row table, near eager speed for sequential or windowed
+access and slower for uniformly random access
 ([Lazy mode](api-data.md#lazy-mode)). Raise `block_rows` for windowed
 shuffles.
 
@@ -188,10 +187,9 @@ Evidence: harness remote lane cases `http_header_cold`,
 **Stage a working set.** For files read in full, every epoch, copy them to
 node-local storage once: `torchfits.stage()` or
 `make_loader(..., stage=True)` fetch in parallel, one fetch per node, with a
-manifest ([`stage()`](api-remote.md#stage)). Staging 128 small files over a
-20 ms link takes 0.11-0.15 s
-([Defaults → Datasets, loaders and remote files](compatibility.md#datasets-loaders-and-remote-files));
-harness cases `http_small_files_cold`, `s3_small_files_cold`,
+manifest ([`stage()`](api-remote.md#stage),
+[Defaults → Datasets, loaders and remote files](compatibility.md#datasets-loaders-and-remote-files)).
+Harness cases `http_small_files_cold`, `s3_small_files_cold`,
 `http_loader_epoch_cold` / `_warm` and `fs_stage_small_files` compare it with
 fsspec, s5cmd, rclone, `cp` and `rsync`.
 
@@ -203,9 +201,8 @@ staged = torchfits.stage(urls, workers=16, pin=True)
 
 **Decode once.** For compressed inputs read for many epochs, keep a decoded
 copy in the cache: `stage(..., decode="blocks")` or
-`cache_layout="blocks"` on the image datasets. An epoch over 48 RICE
-1024 x 1024 images took 303 ms decoding each time, 155 ms from `"fits"` and
-55 ms from `"blocks"`, the speed of an in-memory list of tensors
+`cache_layout="blocks"` on the image datasets. Warm epochs then skip tile
+decompression and read at about the speed of an in-memory list of tensors
 ([Decoded cache layouts](api-remote.md#decoded-cache-layouts)).
 
 ## Writes
@@ -215,18 +212,18 @@ copy in the cache: `stage(..., decode="blocks")` or
   table write across 2^31 rows peaks at 0.3 GB RSS,
   [Scale limits](compatibility.md#scale-limits)).
 - **Compression** encodes tiles on all cores, like reads.
-- **Threads.** Writes release the GIL for CFITSIO's work: four threads
-  writing separate 64 MB images finish about 2x sooner than with the GIL
-  held ([Scale limits](compatibility.md#scale-limits)).
+- **Threads.** Writes release the GIL for CFITSIO's work, so threads
+  writing separate files run in parallel
+  ([Scale limits](compatibility.md#scale-limits)).
 - **Durability costs.** `checksum=True` is one more pass over the data;
   `TORCHFITS_FSYNC=1` costs a disk flush per write
   ([Defaults → Writing](compatibility.md#writing)).
 
 ## Shell or Python
 
-A `torchfits` command pays for starting Python (about 0.15 s) and, for
-commands that touch pixels, importing PyTorch (about 1.1 s); the metadata
-commands (`info`, `header`, `verify`, `table`, `setkey`, `copy`) skip the
-latter ([CLI recipes → Timings](cli-recipes.md#timings)). Batch files in one
-command (`-J`) rather than one command per file, and use the Python API
-inside loops.
+Only `arith`, `transform` and `convert --to png` import PyTorch; every other
+`torchfits` command starts without it
+([Shell CLI vs Python API](cli.md#performance-shell-cli-vs-python-api)).
+Each command still pays for starting Python, so batch files in one command
+(`-J`) rather than one command per file, and use the Python API inside
+loops. The harness times each command against the classic tool it replaces.

@@ -55,7 +55,7 @@ Shared flags (availability varies by subcommand):
 | Flag | Name | Purpose | Default | Available on |
 |---|---|---|---|---|
 | `-e` | `--hdu` | Target HDU index (e.g. `-e 0`, `-e 1,2`, or `-e all` for `setkey`); a repeated index (`-e 0,0`) is a usage error | All HDUs or 0/1 depending on command | every subcommand except `diff`; table-only on `convert`, local-only on `probe` and `copy`, and requires `--split hdu` on compression commands |
-| `-f` | `--format` | Output format: `text`, `json`, or `jsonl` (aliases `--json`, `--jsonl`) | `text` | `info`, `header`, `verify`, `stats`, `table`, `probe` |
+| `-f` | `--format` | Output format: `text`, `json`, or `jsonl` (aliases `--json`, `--jsonl`) | `text` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `compress` (with `-T`) |
 | `-o` | `--out` | Output path (alias of the positional `OUTPUT`) | positional `OUTPUT` | `convert`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 | `--out-dir` | `--out-dir` | Output directory for batch file processing | unset (required for multi-input batches) | `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 | `--stdin` | `--stdin` | Read input file paths from standard input (stdin is also read implicitly when no paths are given and stdin is not a terminal) | `False` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `setkey` |
@@ -74,21 +74,17 @@ So `-j 8 one.fits out.fits` runs with 8 intra-op threads, while `-j 8 -J 4 a.fit
 
 ### Performance: Shell CLI vs Python API
 
-Importing PyTorch takes about a second, more than the whole job of a typical
-`fpack`-style command. Every command whose work does not compute on tensors
-therefore starts without importing Python `torch`: `info`, `header`, `probe`,
-`verify`, `table`, `copy`, `setkey`, `diff`, `stats`, `cutout`, `compress`,
-`decompress` and `convert` (to FITS, Parquet, CSV/TSV and Arrow). Their pixels
-move as NumPy arrays over the same decoded buffers, and the tile codecs run
-natively, so the files they write are byte-identical to what a tensor round
-trip produces. Only `arith`, `transform` and `convert --to png` load PyTorch,
-and pay its import once per process. One exception: `compress`/`decompress`
-of a file whose *uncompressed* binary tables are rewritten (not `--table`/
-`--table-only`, not tile-compressed tables) still loads PyTorch to decode them.
-For shell automation, scripting, and file management, this keeps commands
-lightweight; for tight computational loops (such as dataset iterators and
-deep learning training pipelines), use the in-process Python API
-([Python workflows](python-workflows.md)).
+Importing PyTorch can take longer than the whole job of a typical
+`fpack`-style command. Only `arith`, `transform` and `convert --to png`
+import it; every other command (`info`, `header`, `probe`, `verify`,
+`table`, `copy`, `setkey`, `diff`, `stats`, `cutout`, `compress`,
+`decompress`, `cache`, and `convert` to FITS, Parquet, CSV/TSV, Arrow or
+VOTable) starts without it. Their pixels move as NumPy arrays over the same
+decoded buffers, and the tile codecs run natively, so the files they write
+are byte-identical to what a tensor round trip produces. Batch many files
+into one command (`-J`) rather than one command per file, and use the
+in-process Python API ([Python workflows](python-workflows.md)) inside
+loops such as dataset iterators.
 
 ---
 
@@ -109,7 +105,7 @@ every output is written to a temp file next to it and renamed into place when
 finished, so the files already done are whole and the one in progress is
 discarded.
 
-A downstream consumer that closes the pipe early (`torchfits info many.fits | head -1`) is **not** an error: the output is truncated and the command still exits `0`. Without this, a block-buffered stdout would only fail during interpreter shutdown, which CPython reports as an undocumented exit `120` plus `Exception ignored on flushing sys.stdout` noise on stderr.
+A downstream consumer that closes the pipe early (`torchfits info many.fits | head -1`) is **not** an error: the output is truncated and the command exits `0`.
 
 ---
 
@@ -472,7 +468,7 @@ torchfits convert g.fits r.fits i.fits -o preview.png --to png
 # Four filters, photometric zeropoints (AB mag of 1 count)
 torchfits convert u.fits g.fits i.fits z.fits -o preview.png --zeropoints 30,30,30,30
 
-# Astropy-parity Lupton (reddest file first; same as 1.0)
+# Astropy-parity Lupton (reddest file first)
 torchfits convert r.fits g.fits b.fits -o preview.png --to png --recipe lupton --q 8.0 --stretch 0.5
 
 # Cube or MEF: HDU list is shortest → longest
@@ -736,10 +732,9 @@ one), and fpack's default `EXTNAME = 'COMPRESSED_IMAGE'` is dropped, as
 Applies a registered astronomical normalization or stretch transform directly
 from the shell. Supported names are `AffineTransform`, `ArcsinhStretch`,
 `AsymmetricSigmaClip`, `BackgroundSubtract`, `GlobalScalarNorm`,
-`InterquantileScale`, `LogStretch`,
-`MeshBackgroundSubtract`, `MinMaxNormalize`, `PercentileClipNormalize`,
-`RobustNormalize`, `SigmaClip`, `SigmaNormalize`, `SqrtStretch`, and
-`ZScaleNormalize`. Constructor values after `:` are parsed as booleans,
+`InterquantileScale`, `LogStretch`, `MeshBackgroundSubtract`,
+`MinMaxNormalize`, `PercentileClipNormalize`, `RobustNormalize`, `SigmaClip`,
+`SigmaNormalize`, `SqrtStretch`, and `ZScaleNormalize`. Constructor values after `:` are parsed as booleans,
 integers, floats, or strings; duplicate and unknown names are usage errors.
 
 ```bash
@@ -833,9 +828,8 @@ on a copy that atomically replaces the file, never by shifting the data
 inside it; the replaced file has a new inode.
 
 !!! note "Card comments"
-    `setkey` writes the value only; it cannot set a card's comment text. Use a
-    full header edit (`torchfits header`, or `HDUList` / `Header` in Python)
-    when the card's comment matters.
+    `-k`/`--value` keeps the existing comment; set one with `--template` or
+    `update_header(path, {K: (v, comment)})`.
 
 ```bash
 # Set or update keyword
@@ -938,24 +932,9 @@ torchfits cache prune --layout raw
 
 ## Familiar-Tool Mapping
 
-| torchfits command | Closest classic tools | Purpose & Description |
-|---|---|---|
-| `info` | [`fitsinfo`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitsinfo) (Astropy) | Overview of HDU extensions, dimensions, and data types |
-| `header` | [`fitsheader`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitsheader) (Astropy), [`dfits` / `fitsort`](https://www.eso.org/sci/software/eclipse/eug/eug/node13.html) (ESO Eclipse) | Dump header cards; filter by keyword; multi-file summary tables |
-| `verify` | [`fitscheck`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitscheck) (Astropy), [`fitsverify`](https://heasarc.gsfc.nasa.gov/docs/software/ftools/fitsverify/) (NASA HEASARC) | Check file structure and `DATASUM` / `CHECKSUM` integrity; `--strict` for fitsverify's header and structure checks |
-| `diff` | [`fitsdiff`](https://docs.astropy.org/en/stable/io/fits/usage/scripts.html#fitsdiff) (Astropy) | Compare headers, image pixels, and table data between two FITS files |
-| `stats` | [`imstat`](https://iraf.net/irafdocs/imstat.php) (IRAF), [`aststatistics`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-aststatistics.html) (Gnuastro) | Compute min, max, mean, standard deviation, and median pixel values |
-| `table` | [`asttable`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-asttable.html) (Gnuastro), `tablist` (NASA HEASARC FTOOLS) | Preview binary/ASCII table schema and row values |
-| `cutout` | [`astcrop`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-astcrop.html) (Gnuastro), CFITSIO image sections | Extract sub-regions using pixel ranges (`[x1:x2, y1:y2]`) or bounding boxes |
-| `convert` | [`astconvertt`](https://www.gnu.org/software/gnuastro/manual/html_node/Invoking-astconvertt.html) (Gnuastro), [`STILTS`](https://www.star.bristol.ac.uk/~mbt/stilts/) (Starlink) | Export tables to Parquet/CSV/Arrow with SQL filters; render 1–7 band RGB PNGs |
-| `copy` | [`fitscopy` / `imcopy`](https://heasarc.gsfc.nasa.gov/fitsio/fpack/) (CFITSIO) | Byte-identical copy of a file or of selected HDUs (not an HDU rewrite) |
-| `arith` | [`imarith`](https://iraf.net/irafdocs/imarith.php) (IRAF) | Perform scalar or image-to-image addition, subtraction, multiplication, division |
-| `compress` / `decompress` | [`fpack` / `funpack`](https://heasarc.gsfc.nasa.gov/fitsio/fpack/) (NASA HEASARC) | Lossless / lossy tile compression (Rice, Gzip, Hcompress) and expansion |
-| `transform` | [`imfunction`](https://iraf.net/irafdocs/imfunction.php) (IRAF) | Apply astronomical stretches (Arcsinh, Sqrt, Log) and ZScale / percentile scaling |
-| `setkey` | [`hedit`](https://iraf.net/irafdocs/hedit.php) (IRAF), `modhead` (WCSTools) | Insert, update, rename, or delete header keywords across single or multiple files |
-| `probe` | HTTP Range peek | Inspect remote FITS headers over HTTP(S) or VOSpace without downloading whole files |
-
-For practical examples, see [CLI recipes](cli-recipes.md).
+[CLI recipes](cli-recipes.md) maps the commands of fpack, funpack, imcopy,
+fitscopy, fitsverify, fitsdiff, ftools, astropy scripts, STILTS, IRAF and
+Gnuastro to the `torchfits` command that does the same job.
 
 ## Scripting notes
 

@@ -59,48 +59,15 @@ title: FITS I/O for PyTorch Tensors and Tables
     print("Object:", header.get("OBJECT"))
     ```
 
-=== "Catalog Filtering & DataFrames"
+=== "Catalogs to DataFrames"
 
     ```python
-    import torchfits
-
-    table = torchfits.table.read(
-        "catalog.fits",
-        hdu=1,
-        columns=["RA", "DEC", "MAG_G"],
-        where="MAG_G < 20.0 AND CLASS_STAR > 0.8",
-    )
-
     import polars as pl
 
-    df = pl.from_arrow(table)
-    ```
-
-=== "Cutouts"
-
-    ```python
     import torchfits
 
-    # Single bounding box cutout [x1, y1, x2, y2)
-    stamp = torchfits.read_subset("mosaic.fits", hdu=0, x1=100, y1=100, x2=228, y2=228)
-
-    # High-throughput batch cutouts using reusable file handle
-    with torchfits.open_subset_reader("survey_mosaic.fits", hdu=0) as reader:
-        stamp_a = reader.read_subset(100, 100, 228, 228)
-        stamp_b = reader.read_subset(500, 500, 628, 628)
-    ```
-
-=== "Shell CLI Tool"
-
-    ```bash
-    # Inspect extensions, shapes, and data types
-    torchfits info science.fits
-
-    # Dump header keywords or build cross-file summary catalogs
-    torchfits header *.fits --keyword-table -k OBJECT -k FILTER
-
-    # Filter binary tables and export directly to Apache Parquet
-    torchfits convert catalog.fits bright.parquet -e 1 -w "MAG_G < 18.0"
+    table = torchfits.table.read("catalog.fits", where="MAG_G < 20.0")
+    df = pl.from_arrow(table)
     ```
 
 ---
@@ -111,12 +78,14 @@ title: FITS I/O for PyTorch Tensors and Tables
 |---|---|---|
 | **GPU Tensor Placement** | Manual host read $\rightarrow$ `.to(device)` copy | Host decode, then `device="cuda"` / `"mps"` places the tensor |
 | **Catalog Query & Slicing** | Load full table to Python $\rightarrow$ boolean mask | C++ in-engine `where=` pushdown to PyArrow |
-| **Mosaic Cutouts** | Section indexing or full-frame slicing | Zero-overhead `read_subset` & `open_subset_reader` |
+| **Mosaic Cutouts** | Section indexing or full-frame slicing | `read_subset` & `open_subset_reader` read only the rows a box covers |
 | **Machine Learning Pipelines** | Custom boilerplate wrapper classes | Native `FitsImageDataset` + multi-worker `make_loader` |
-| **Command-Line Suite** | Disparate tools (`fitsinfo`, `imstat`, `fpack`) | Unified, multi-core `torchfits` CLI suite |
+| **Command-Line Suite** | Disparate tools (`fitsinfo`, `fitsverify`, `fpack`) | One multi-core CLI: `torchfits info *.fits`, `torchfits verify --strict *.fits`, `torchfits compress *.fits --out-dir packed` |
 | **Packaging & Installation** | May require local C compilation | Prebuilt wheels with vendored CFITSIO |
 
-Benchmarks, parity, and migration notes are in [Evaluation](evaluation.md).
+Moving from astropy or fitsio? The [Cookbook](cookbook.md) shows each task
+side by side. Benchmarks against them are in
+[torchfits-harness](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md).
 
 ---
 
@@ -129,19 +98,19 @@ Benchmarks, parity, and migration notes are in [Evaluation](evaluation.md).
     ---
 
     - [Installation Guide](install.md) — Prebuilt wheels, CPU-only, CUDA builds, and source.
-    - [Quick Start](quickstart.md) — 5-minute tour of core operations.
-    - [Compatibility Matrix](compatibility.md) — Python, PyTorch, and platform support.
-    - [Coming from astropy](migrate-astropy.md) / [fitsio, CFITSIO and the FITS tools](migrate-fitsio.md) — Task-by-task migration guides.
+    - [Quick Start](quickstart.md) — Install, read an image and a table, the CLI.
+    - [Cookbook](cookbook.md) — The common FITS tasks as runnable recipes, with the CLI, astropy and fitsio equivalents.
+    - [Coming from astropy](migrate-astropy.md) / [fitsio, CFITSIO and the FITS tools](migrate-fitsio.md) — What changes besides the calls.
+    - [Compatibility Matrix](compatibility.md) — Python, PyTorch, platforms, FITS format coverage, upgrading.
 
 -   **User Guides**
 
     ---
 
     - [Python Workflows](python-workflows.md) — Best practices for images, tables, and datasets.
-    - [CLI Guide](cli.md) — Complete 15-command shell reference.
-    - [CLI Recipes](cli-recipes.md) — Practical, copy-pasteable shell workflows.
-    - [Cookbook](cookbook.md) — The common FITS tasks, each as a runnable recipe.
-    - [Performance Guide](performance.md) — Which call for which access pattern, with the evidence.
+    - [CLI Guide](cli.md) — Every command and flag.
+    - [CLI Recipes](cli-recipes.md) — The classic FITS tool commands and their `torchfits` equivalents.
+    - [Performance Guide](performance.md) — Which call for which access pattern.
     - [Transforms Gallery](examples-transforms.md) — Astronomical stretch and normalization gallery.
 
 -   **Reference & Internals**
@@ -150,7 +119,7 @@ Benchmarks, parity, and migration notes are in [Evaluation](evaluation.md).
 
     - [API Reference](api.md) — Full signatures, parameters, and return types.
     - [Core I/O](api-core-io.md) & [Tables API](api-tables.md) — Detailed class & function docs.
-    - [Evaluation](evaluation.md) — Benchmarks, parity, and migration notes.
+    - [Evaluation](evaluation.md) — Where benchmarks and parity runs live.
 
 </div>
 

@@ -136,19 +136,30 @@ Corresponding script: [`example_time_series.py`](published-examples/example_time
 
 ## 4. FITS Header-Driven Linear Calibration
 
-When FITS tables or arrays encode physical quantities using standard `BSCALE` and `BZERO` keywords ($y = \text{BZERO} + x \times \text{BSCALE}$):
+Table columns stored as scaled integers carry `TSCALn` / `TZEROn`
+(physical = `TZERO + TSCAL × stored`). `FITSScaleColumns.from_header` reads
+them from the table header and scales each column of a stored-value dict
+(from another reader, or built by hand; `table.read` already applies them):
 
 ```python
 import torch
-from torchfits.transforms import FITSHeaderScale
+from torchfits.transforms import FITSScaleColumns
 
-# Linear scaling transform from BSCALE and BZERO
-scaler = FITSHeaderScale(bscale=0.0036, bzero=32768.0)
-raw_counts = torch.tensor([100.0, 200.0, 300.0], dtype=torch.float32)
-physical_flux = scaler(raw_counts)
+# The table HDU's header, e.g. torchfits.read_header("catalog.fits", hdu=1)
+hdr = {"TFIELDS": 1, "TTYPE1": "FLUX", "TFORM1": "J", "TSCAL1": 0.001, "TZERO1": 10.0}
+scale = FITSScaleColumns.from_header(hdr)
+
+stored = {"FLUX": torch.tensor([1000, 2000, 3000], dtype=torch.int32)}
+physical = scale(stored)  # {"FLUX": tensor([11., 12., 13.], dtype=torch.float64)}
 ```
 
 ![FITS Scale Columns](assets/gallery/table_fits_scale_columns.png)
+
+`FITSHeaderScale.from_header(hdr)` does the same for an image's `BSCALE` /
+`BZERO`. Image data needs `read_tensor(..., raw_scale=True)` first: the
+default reader already applies `BSCALE` / `BZERO`.
+
+Corresponding script: [`gallery_tables_lc.py`](published-examples/gallery_tables_lc.py).
 
 ---
 
@@ -160,19 +171,15 @@ pass, on whatever device the batch lives on — so the natural place for a
 pipeline is right after the batch reaches the GPU:
 
 ```python
-import torch
-from torch.utils.data import DataLoader, TensorDataset
-
+from torchfits.data import FitsImageDataset, make_loader
 from torchfits.transforms import ArcsinhStretch, Compose, RobustNormalize
 
-cutouts = 100.0 + torch.randn(256, 3, 64, 64)  # stand-in for a FITS dataset
-loader = DataLoader(TensorDataset(cutouts), batch_size=64)
-device = "cuda" if torch.cuda.is_available() else "cpu"
+ds = FitsImageDataset("data/survey/*.fits", return_label=False)
 pipeline = Compose([ArcsinhStretch(a=0.1), RobustNormalize()])
+loader = make_loader(ds, batch_size=64, device="cuda", device_transform=pipeline)
 
-for (batch,) in loader:  # (B, C, H, W) cutouts
-    batch = batch.to(device, non_blocking=True)
-    x = pipeline(batch)  # no per-sample loop, no host synchronisation
+for x in loader:  # (B, C, H, W), on the GPU and normalized
+    ...  # no per-sample loop, no host synchronisation
 ```
 
 Large frames (more than 131,072 pixels per image and band) take their
@@ -182,36 +189,24 @@ median/MAD/percentiles from a fixed, seeded subsample by default; pass
 
 ---
 
-## 6. Building Custom Transforms
+## 6. Noise Augmentation
 
-You can create custom transforms by subclassing `FITSTransform`. This integrates directly into `Compose`, PyTorch `Dataset` classes, and GPU training pipelines:
+`IvarNoise` adds noise drawn from each pixel's own inverse variance
+(`scale=1` doubles the variance) and updates `ivar` to match:
 
 ```python
 import torch
-from torchfits.transforms import Compose, FITSTransform, ZScaleNormalize
+from torchfits.transforms import Compose, IvarNoise, ZScaleNormalize
 
+flux = 100.0 + torch.randn(8, 3, 64, 64)
+batch = {"flux": flux, "ivar": torch.full_like(flux, 4.0)}
 
-class SkyNoiseInjector(FITSTransform):
-    """Add synthetic Gaussian sky noise for data augmentation."""
-
-    def __init__(self, std: float = 0.05):
-        super().__init__()
-        self.std = std
-
-    def forward(
-        self, tensor: torch.Tensor, mask: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        noise = torch.randn_like(tensor) * self.std
-        return tensor + noise
-
-
-# Chain custom transform in a pipeline
-aug_pipeline = Compose(
-    [
-        SkyNoiseInjector(std=0.02),
-        ZScaleNormalize(),
-    ]
-)
+noisy = IvarNoise(0.5)(batch)  # noisy["ivar"] == 4 / (1 + 0.5**2) == 3.2
+augment = Compose([IvarNoise(0.5), ZScaleNormalize()])  # noise, then normalize
+model_input = augment(batch)
 ```
+
+To write your own transform, see
+[Writing a custom transform](api-transforms.md#writing-a-custom-transform).
 
 Corresponding script: [`example_custom_transform.py`](published-examples/example_custom_transform.py).

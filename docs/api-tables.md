@@ -3,16 +3,9 @@
 FITS tables are columnar catalogs. Read them as Arrow (`table.read`), as a
 column → tensor map (`table.read_torch`), or as Polars (`table.read_polars`).
 
-Arrow is the **contract**, not the native representation. The C++ engine
-exports each column as a Python-owned read-only buffer without constructing a
-Python tensor or importing Python `torch`. Clean numeric or
-fixed-width byte columns go straight into `pa.Array.from_buffers`. See
-[Architecture](architecture.md#the-torch-boundary) for the boundary and what is
-still to move.
-
 | Destination | Call | Returns |
 |---|---|---|
-| Arrow table | `table.read` / `table.read_arrow` | `pyarrow.Table` |
+| Arrow table | `table.read` | `pyarrow.Table` |
 | Column → tensor map | `table.read_torch` | `dict[str, torch.Tensor]` (VLA columns use list/tuple values) |
 | Astropy Table | `table.read_astropy` | `astropy.table.Table` |
 | Polars | `table.read_polars` | `FITSPolarsFrame` wrapper around `pl.DataFrame` |
@@ -20,13 +13,13 @@ still to move.
 Supports `where=` filters, column projection, streaming, mutations, and
 handoff to Astropy, Polars, DuckDB, Pandas, and PyArrow.
 
-Every table reader and mutator raises `FileNotFoundError` for a missing local
-file and `torchfits.HDUNotFoundError` (a `KeyError`, `IndexError`,
-`ValueError` and `RuntimeError`) for an `hdu` index or EXTNAME the file does not have; see
-[Missing files and HDUs](api-core-io.md#missing-files-and-hdus).
+### Column errors
+
+Table calls raise the exceptions listed in [Errors](api-core-io.md#errors).
+Two are about columns.
 
 A column name the table does not have raises `torchfits.UnknownColumnError`
-(a `KeyError` and a `ValueError`) from every reader's `columns=` and
+from every reader's `columns=` and
 `where=`, every mutation helper, and the `TableHDU` / `TableHDURef` column
 accessors (`hdu[name]`, `select`, `drop_columns`, `rename_column`,
 `append_rows`). The message names the file and HDU, lists the table's
@@ -42,13 +35,8 @@ except torchfits.UnknownColumnError as exc:
     # the table has 3 columns: RA, DEC, FLUX; did you mean 'FLUX'?
 ```
 
-A table reader pointed at an image HDU (one with pixels) raises
-`torchfits.HDUTypeError` (a `TypeError` and a `RuntimeError`) naming the
-HDU and the call that reads it. An unparseable `where=` expression raises
-`ValueError` quoting the expression.
-
 A new column name the table already has raises `torchfits.ColumnExistsError`
-(also a `KeyError` and a `ValueError`) from `insert_column`, from
+from `insert_column`, from
 `rename_columns` when a target name collides with a column that is not being
 renamed, and from `TableHDU.add_column` / `TableHDU.rename_column`:
 
@@ -60,6 +48,9 @@ except torchfits.ColumnExistsError as exc:
     # Column 'RA' already exists in HDU 1 of catalog.fits; choose a new name,
     # or use torchfits.table.replace_column() to overwrite it
 ```
+
+An unparseable `where=` expression raises `ValueError` quoting the
+expression.
 
 ### Column names
 
@@ -192,6 +183,8 @@ torchfits.table.read_torch(
     num_rows=-1,
     device="cpu",
     mmap="auto",
+    cache_capacity=10,
+    fast_header=True,
     return_header=False,
     where=None,
     *,
@@ -206,18 +199,15 @@ torchfits.table.read_torch(
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Columns to return (`None` = all) |
 | `row_slice` | `slice`, `(start, stop)` or `None` | `None` | 0-based row window, the same argument `table.read`, `table.scan`, `table.scan_torch` and `table.reader` take; a window past the last row is empty |
-| `start_row` | `int` | `1` | 1-based first row (older spelling: `row_slice=(a, b)` is `start_row=a + 1, num_rows=b - a`; pass one form or the other) |
+| `start_row` | `int` | `1` | 1-based first row; `row_slice=(a, b)` equals `start_row=a+1, num_rows=b-a`; pass one or the other |
 | `num_rows` | `int` | `-1` | Row count (`-1` = through end; `0` returns every column empty, with its usual dtype, as a 0-row table does) |
 | `device` | `str` | `"cpu"` | `"cpu"`, `"cuda"`, `"mps"` |
 | `mmap` | `bool` or `str` | `"auto"` | `True` / `False` / `"auto"` (`"auto"` → mmap on) |
+| `cache_capacity` | `int` | `10` | Read-cache capacity; `0` disables the cache (as in [`read()`](api-core-io.md#read)) |
+| `fast_header` | `bool` | `True` | As in [`read()`](api-core-io.md#read) |
 | `return_header` | `bool` | `False` | Also return the HDU `Header` |
 | `where` | `str` or `None` | `None` | Simple numeric filter (see below) |
 | `shape_cells` | `bool` | `False` | Return a multi-axis `TDIMn` column as `(N, *cell)`; see [N-D cells](#n-d-cells-tdim) |
-
-`cache_capacity` controls the read cache (`0` disables it) and `fast_header`
-only affects the unified-reader fallback. The Arrow path (`table.read`) takes
-neither. `handle_cache_capacity` was removed in 1.3.0, along with
-`clear_file_cache(handles=)` and `configure_cache()`.
 
 **Returns:** `dict[str, torch.Tensor]` (scalar columns; VLA columns use
 list/tuple values), or `(dict, Header)` when `return_header=True`.
@@ -601,7 +591,7 @@ without changing what any reader returns. Refused, naming the column:
   `ValueError`;
 - a null inside a variable-length boolean cell (ragged cells, or an Arrow
   `list` column): `ValueError` -- a whole null cell there is written as an
-  empty cell, as before;
+  empty cell;
 - boolean nulls written to a bit (`X`) column, which has no null value:
   `ValueError` from `table.write` and `table.writer`, `TypeError` from the
   row mutations;
@@ -654,11 +644,11 @@ with torchfits.table.writer(
         w.write(batch)
 ```
 
-- **Atomic.** Rows go to a temp file next to `path`, published only when
-  `close()` succeeds. An exception in the producer, a batch that fails to
-  write (which abandons the stream), or `abort()` leaves an existing `path`
-  byte-identical and no partial file behind. `overwrite=False` refuses an
-  existing `path` up front, before any batch is consumed.
+- **Atomic.** The file is published only when `close()` succeeds; an
+  exception in the producer, a batch that fails to write (which abandons
+  the stream), or `abort()` publishes nothing (see
+  [Atomic writes](api-core-io.md#atomic-writes)). `overwrite=False` refuses
+  an existing `path` up front, before any batch is consumed.
 - **Bounded memory.** One batch is converted and written at a time on a
   single open file handle (the native writes run without the GIL); `NAXIS2`
   is fixed up when the stream closes, and `checksum=True` stamps
@@ -716,9 +706,8 @@ with torchfits.table.writer(
   rows and the heap written so far), so a stream is not limited to a 2 GiB
   heap. `append_rows`, `insert_rows` and `update_rows` widen an existing
   table too, but not in place: the edit is made on a temp copy next to the
-  file, widened there, and published atomically (`TORCHFITS_FSYNC=1` syncs
-  it first), so a crash or a full disk mid-widening leaves the original
-  table as it was. That call costs a copy of the file and the free space for
+  file, widened there, and [published atomically](api-core-io.md#atomic-writes),
+  so a crash or a full disk mid-widening leaves the original table as it was. That call costs a copy of the file and the free space for
   it, and the file is replaced by a new one (hard links to it keep the old
   contents); edits that need no widening stay in place.
 - **Compression.** `compress=` / `tile_rows=` (as for `write()`) write a
@@ -882,11 +871,8 @@ the Arrow evaluator; both give the same rows and values.
 
     `TNULLn` is the stored value, compared before `TSCALn`/`TZEROn` as in
     the FITS standard: on a `uint16` column (`TZERO = 32768`) `TNULL = 0`
-    marks cells that read as `32768`. Files written by torchfits 1.3.1 stored
-    an unsigned-column `TNULL` as the value instead (`TNULL = 65535` on that
-    `uint16` column). A `TNULL` that cannot be a stored value (outside the
-    stored integer range) but is a valid value of the column dtype is read
-    that way, so those nulls still read as nulls.
+    marks cells that read as `32768`. A `TNULL` outside the stored range but
+    valid for the column dtype is read as a value-space null.
 
 ### `backend=` on `table.read` / `table.scan`
 
@@ -896,9 +882,8 @@ the Arrow evaluator; both give the same rows and values.
 | `"cpp"` | Prefer C++ column / pushdown paths when safe |
 | `"torch"` | Chunked path via `table.scan_torch` |
 
-Table reads open a private CFITSIO handle per call. Disk cache roots and
-shared metadata use the `TORCHFITS_*` variables in
-[Architecture](architecture.md) and [Core I/O](api-core-io.md).
+Disk cache roots use the `TORCHFITS_*` variables in
+[Environment variables](architecture.md#environment-variables).
 
 ---
 
@@ -927,15 +912,16 @@ backslash is an ordinary character.
 Rewrite helpers on an existing table HDU:
 
 ```python
-torchfits.table.append_rows(path, rows, hdu=1)
-torchfits.table.insert_rows(path, rows, row=0, hdu=1)
-torchfits.table.update_rows(path, rows, row_slice, hdu=1, mmap="auto")
-torchfits.table.delete_rows(path, row_slice, hdu=1)
-
-torchfits.table.insert_column(
+# torchfits.table
+def append_rows(path, rows, hdu=1): ...
+def insert_rows(path, rows, *, row, hdu=1): ...
+def update_rows(path, rows, row_slice, hdu=1, *, mmap="auto"): ...
+def delete_rows(path, row_slice, *, hdu=1): ...
+def insert_column(
     path,
     name,
     values,
+    *,
     hdu=1,
     index=None,
     format=None,
@@ -944,11 +930,12 @@ torchfits.table.insert_column(
     tnull=None,
     tscal=None,
     tzero=None,
-)
-torchfits.table.replace_column(
+): ...
+def replace_column(
     path,
     name,
     values,
+    *,
     hdu=1,
     format=None,
     unit=None,
@@ -956,13 +943,14 @@ torchfits.table.replace_column(
     tnull=None,
     tscal=None,
     tzero=None,
-)
-torchfits.table.rename_columns(path, {"old_name": "new_name"}, hdu=1)
-torchfits.table.drop_columns(path, ["col_a", "col_b"], hdu=1)
+): ...
+def rename_columns(path, mapping, hdu=1): ...  # mapping: {"old": "new"}
+def drop_columns(path, columns, hdu=1): ...
 ```
 
-`row_slice` is a `slice` or `(start, stop)` tuple (0-based Python style for
-update/delete). `insert_rows` requires keyword `row=` (0-based insert index).
+`row_slice` is a `slice` or `(start, stop)` tuple (0-based, Python style);
+`delete_rows` also takes a single row index. `insert_rows` requires the
+keyword `row=` (0-based insert index; no default).
 
 `append_rows` / `insert_rows` accept a subset of the columns. On a binary
 table an omitted column is filled with its undefined value: `TNULL` for an
@@ -1053,19 +1041,66 @@ is clipped with a `RuntimeWarning`.
 
 ### Convert to Parquet, CSV or Arrow
 
-One call converts a FITS table: `write_parquet`, `write_csv`, `write_ipc` and
-`write_votable` take the FITS path as their data argument and forward `hdu=`, `columns=` and
-`where=` to the read (the same path as `torchfits convert`). `stream=True`
-converts batch by batch for a table larger than memory.
+```python
+# torchfits.table
+def write_parquet(
+    dest, data, *, stream=False, compression="zstd", row_group_size=None, **read_kwargs
+): ...
+def write_csv(dest, data, *, delimiter=",", stream=False, **read_kwargs): ...
+def write_ipc(dest, data, *, stream=False, compression="zstd", **read_kwargs): ...
+def write_votable(dest, data, *, stream=False, name=None, **read_kwargs): ...
+```
+
+`dest` is the output path. `data` is a FITS path, an Arrow table, a
+record-batch reader, a batch iterable, or a column dict as `table.write`
+accepts. For a FITS path, read keywords (`hdu`, `columns`, `where`, ...) are
+forwarded to `table.read` (or `table.reader` with `stream=True`), the same
+path as `torchfits convert`; they are rejected for any other input.
+`stream=True` writes batch by batch without materializing the table.
+
+| Function | Writes | Own options |
+|---|---|---|
+| `write_parquet` | Parquet | `compression="zstd"` (a pyarrow Parquet codec), `row_group_size=None` (pyarrow's default) |
+| `write_csv` | CSV | `delimiter=","` (`"\t"` for TSV) |
+| `write_ipc` | Arrow IPC / Feather V2 | `compression="zstd"` (`None` for uncompressed) |
+| `write_votable` | VOTable 1.4 (`TABLEDATA`) | `name=None` (`<TABLE name=>`; default: a FITS input's `EXTNAME`) |
 
 ```python
 torchfits.table.write_parquet("catalog.parquet", "catalog.fits")
+torchfits.table.write_parquet("bright.parquet", "catalog.fits", where="MAG < 20")
 torchfits.table.write_csv(
     "bright.csv", "catalog.fits", columns=["RA", "MAG"], where="MAG < 20"
 )
+torchfits.table.write_csv("bright.tsv", "catalog.fits", delimiter="\t")
+torchfits.table.write_ipc("bright.arrow", "catalog.fits", where="MAG < 20")
+torchfits.table.write_votable("bright.vot", "catalog.fits", where="MAG < 20")
+torchfits.table.write_parquet("cols.parquet", {"RA": [10.0, 11.0], "ID": [1, 2]})
+torchfits.table.write_parquet("big.parquet", "big.fits", stream=True)
 ```
 
-See [Additional Utilities](#additional-utilities) for the arguments.
+A local `dest` is [published atomically](api-core-io.md#atomic-writes): a
+failed export leaves an existing `dest` unchanged. The bytes are published
+as written (a `.gz` name is not gzip-wrapped).
+
+**VOTable.** `write_votable` writes a VOTable 1.4 document (`TABLEDATA`),
+to a path or a text file object. Each column is declared with the
+VOTable `datatype` that holds it exactly (`boolean`, `unsignedByte`, `short`,
+`int`, `long`, `float`, `double`; `char` for the text of a FITS column,
+`unicodeChar` for other text; timestamps as UTC ISO 8601 `char` with
+`xtype="timestamp"`, a time-zone-aware one converted to UTC), with `unit`
+from `TUNITn` and `arraysize` from vector cells (their `TDIMn` shape when
+they have one); a null scalar is an empty cell and float NaN is `NaN`.
+Inside an array cell a null boolean is `?` and a null integer is the
+column's `TNULLn`, declared as `<VALUES null=...>` (an integer array with
+nulls and no unscaled `TNULLn` raises `ValueError` naming the column).
+Characters XML 1.0 cannot carry (control characters other than tab, line
+feed and carriage return; U+FFFE, U+FFFF) are written as U+FFFD, the
+replacement character. A column VOTable cannot hold (a
+decimal, an array of strings -- a FITS `nA` column with a `TDIMn` of two or
+more axes too) raises `TypeError` naming it before anything is written, and
+a `uint64` value past `2**63 - 1` raises `ValueError` naming the column when
+its batch is reached. Written to a path, a failed export publishes nothing;
+a text file object keeps what was written before the error.
 
 ### Astropy
 
@@ -1111,7 +1146,7 @@ polars_df = torchfits.to_polars(table_dict, decode_bytes=False)
 
 !!! info "rechunk=False default"
     All Polars conversion functions default to `rechunk=False`. Pass
-    `rechunk=True` to restore the old chunk-concatenation behavior.
+    `rechunk=True` to concatenate chunks.
 
 ### DuckDB
 
@@ -1224,53 +1259,9 @@ for member in torchfits.table.group_members("observation.fits"):
 ds = torchfits.table.dataset("catalog.fits", hdu=1)
 sc = torchfits.table.scanner("catalog.fits", columns=["RA", "DEC"])
 
-# Parquet export -- `dest` is the output path; I/O kwargs (columns, where,
-# hdu, ...) are forwarded to the read, so exports can be filtered and
-# projected without materialising the whole table first.
-torchfits.table.write_parquet("out.parquet", "catalog.fits", hdu=1)
-torchfits.table.write_parquet("bright.parquet", "catalog.fits", where="MAG < 20")
-torchfits.table.write_csv("bright.csv", "catalog.fits", where="MAG < 20")
-torchfits.table.write_ipc("bright.arrow", "catalog.fits", where="MAG < 20")
-torchfits.table.write_votable("bright.vot", "catalog.fits", where="MAG < 20")
-torchfits.table.write_parquet("cols.parquet", {"RA": [10.0, 11.0], "ID": [1, 2]})
-
 # Cache cleanup
 torchfits.table.clear_cache()
 ```
 
 The public constant `torchfits.table.TABLE_BACKENDS` lists recognized table
 backend names for callers that select an explicit backend.
-
-`torchfits.table.write_ipc(dest, data, *, stream=False, compression="zstd",
-**read_kwargs)` writes Arrow IPC/Feather V2. `data` may be a FITS path, Arrow
-table, record-batch reader, batch iterable, or a column dict as accepted by
-`table.write` (same for `write_parquet` and `write_csv`). For a FITS path, read keywords
-such as `hdu`, `columns`, and `where` are forwarded to `table.read` or
-`table.reader`; keywords are rejected for already-materialized input. Set
-`stream=True` to write batches without materializing the full table.
-
-`torchfits.table.write_votable(dest, data, *, stream=False, name=None,
-**read_kwargs)` writes a VOTable 1.4 document (`TABLEDATA`) from the same
-inputs, to a path or a text file object. Each column is declared with the
-VOTable `datatype` that holds it exactly (`boolean`, `unsignedByte`, `short`,
-`int`, `long`, `float`, `double`; `char` for the text of a FITS column,
-`unicodeChar` for other text; timestamps as UTC ISO 8601 `char` with
-`xtype="timestamp"`, a time-zone-aware one converted to UTC), with `unit`
-from `TUNITn` and `arraysize` from vector cells (their `TDIMn` shape when
-they have one); a null scalar is an empty cell and float NaN is `NaN`.
-Inside an array cell a null boolean is `?` and a null integer is the
-column's `TNULLn`, declared as `<VALUES null=...>` (an integer array with
-nulls and no unscaled `TNULLn` raises `ValueError` naming the column).
-Characters XML 1.0 cannot carry (control characters other than tab, line
-feed and carriage return; U+FFFE, U+FFFF) are written as U+FFFD, the replacement character. `name` sets `<TABLE name=>`
-(default: a FITS input's `EXTNAME`). A column VOTable cannot hold (a
-decimal, an array of strings -- a FITS `nA` column with a `TDIMn` of two or
-more axes too) raises `TypeError` naming it before anything is written, and
-a `uint64` value past `2**63 - 1` raises `ValueError` naming the column when
-its batch is reached. Written to a path, a failed export publishes nothing
-(below); a text file object keeps what was written before the error.
-
-`write_parquet`, `write_csv`, `write_ipc` and `write_votable` write a local `dest` to a
-hidden temp file beside it and rename it into place only once the write
-finishes, so a failed export leaves an existing `dest` unchanged. The bytes
-are published as written (a `.gz` name is not gzip-wrapped).

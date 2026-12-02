@@ -2,18 +2,7 @@
 
 Training deep learning models directly on astronomical FITS files with native PyTorch datasets, astronomical preprocessing transforms, and high-throughput multi-worker loaders.
 
-For full API signatures, see the [Data Module Reference](api-data.md) and [Transforms Reference](api-transforms.md).
-
----
-
-## Why Train Directly on FITS?
-
-Traditional computer vision pipelines often convert astronomical images into 8-bit PNGs or JPEGs before training. For scientific astronomy and astrophysics, training directly on raw FITS tensors provides crucial advantages:
-
-1. **Full Dynamic Range:** Preserves 16-bit and 32-bit floating-point dynamic ranges (from faint $28^{\text{th}}$ magnitude diffuse sky emissions to bright saturated stars) rather than clipping into $[0, 255]$.
-2. **True Sky Noise Statistics:** Retains Gaussian and Poisson background noise profiles, including negative sky-subtracted pixel counts essential for unbiased flux measurement.
-3. **Multi-Band & Multi-Channel Stacks:** Seamlessly handles arbitrary filter combinations ($u, g, r, i, z, Y, J, H, K$, narrowband emission lines, variance maps, and bitmasks) as multi-channel $[C, H, W]$ tensors.
-4. **Zero Intermediate Disk Footprint:** Eliminates the need to export terabytes of PNG derivatives before training.
+For full API signatures, see the [Data Module Reference](api-data.md) and [Transforms Reference](api-transforms.md); to pick a dataset class, see [Choosing a Dataset](api-data.md#choosing-a-dataset).
 
 ---
 
@@ -47,8 +36,7 @@ from torchfits.transforms import (
 
 
 # Compose also accepts plain callables: they are called as t(x), without
-# mask= and without an inverse. Use a top-level def rather than a lambda so
-# DataLoader workers can pickle the pipeline.
+# mask= and without an inverse.
 def nan_to_zero(x):
     return torch.nan_to_num(x, nan=0.0)
 
@@ -57,9 +45,9 @@ def nan_to_zero(x):
 transform = Compose(
     [
         nan_to_zero,  # Replace off-footprint survey boundary NaNs
-        BackgroundSubtract(),  # Estimate and subtract local sky background
+        BackgroundSubtract(),  # Subtract the median sky (one value per image and band)
         ArcsinhStretch(a=0.1),  # Reveal faint spiral arm features
-        ZScaleNormalize(),  # Map pixel dynamic range to standard normal scale
+        ZScaleNormalize(),  # Map the zscale range [z1, z2] to [0, 1]
     ]
 )
 
@@ -68,16 +56,16 @@ dataset = FitsImageDataset(
     file_paths,
     hdu=0,
     labels=target_labels,  # 0: Spiral, 1: Elliptical
-    transform=transform,
 )
 
-# 3. Create high-throughput multi-worker DataLoader
+# 3. Batches arrive on the GPU and are preprocessed there, per image and band
 loader = make_loader(
     dataset,
     batch_size=32,
     shuffle=True,
     num_workers=4,
-    pin_memory=True,
+    device="cuda",
+    device_transform=transform,
 )
 ```
 
@@ -106,12 +94,9 @@ model = GalaxyClassifier().cuda()
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 criterion = torch.nn.CrossEntropyLoss()
 
-# Training epoch
+# Training epoch: images and labels are already on the GPU
 model.train()
-for batch_images, batch_labels in loader:
-    images = batch_images.cuda()
-    labels = batch_labels.cuda()
-
+for images, labels in loader:
     optimizer.zero_grad()
     outputs = model(images)
     loss = criterion(outputs, labels)
@@ -137,21 +122,10 @@ python examples/example_megacam_cr_denoise.py \
   --compare-astroscrappy
 ```
 
-The final dark exposure is reserved as a real test-set frame. The output reports
-held-out-dark RMS and CR-like suppression, science source/background
-preservation diagnostics, and—when Astro-SCRAPPY is installed—the same
-measurements for a classical baseline. Astro-SCRAPPY is optional and is not a
-`torchfits` dependency.
-
-The generated gallery is an artifact-focused 512x512 crop selected for its
-CR-like pixel count, not a claim that the scene is a stellar cluster. Display
-panels use percentile stretches, while the Markdown and JSON reports contain
-the quantitative diagnostics. A “CR removed” percentage refers to pixels that
-were flagged by the before-image heuristic and are no longer flagged by that
-same heuristic after cleaning; it is not supervised detection accuracy.
-
-For the implementation rationale, limitations, output files, and full
-end-to-end walkthrough, see the [Denoise Pipeline Case Study](denoise-pipeline.md).
+The last dark exposure is held out as a test frame; the reports compare RMS,
+CR-like suppression and source/background preservation, optionally against
+Astro-SCRAPPY. How to read the figure, the limitations and the full
+walkthrough: [Denoise Pipeline Case Study](denoise-pipeline.md).
 
 Corresponding script: [`example_megacam_cr_denoise.py`](published-examples/example_megacam_cr_denoise.py).
 
@@ -172,29 +146,11 @@ python examples/example_megapipe_cutout_collage.py
 `torchfits.open_subset_reader` maps the uncompressed data segment once and
 performs row-level slicing and endian swapping into PyTorch tensors, so a
 training loop does not reopen the mosaic on every stamp. Time a given mosaic
-on your host with `examples/example_megapipe_cutout_collage.py`; published
-MegaCam cutout CSVs under `docs/assets/bench/` are 40 Rice CCD stamps, not
-this 1.74 GB stack.
+on your host with `examples/example_megapipe_cutout_collage.py`.
 
 ![MegaPipe multi-band cutout collage](assets/gallery/megapipe_cutout_collage.png)
 
 Corresponding script: [`example_megapipe_cutout_collage.py`](published-examples/example_megapipe_cutout_collage.py).
-
----
-
-## Dataset Selection Guide {#choosing-a-dataset}
-
-The `torchfits.data` module provides specialized PyTorch `Dataset` implementations tailored for astronomical data structures:
-
-| Dataset Class | Input Source | Primary Use Case | Output Item Shape |
-|---|---|---|---|
-| `FitsImageDataset` | File paths or glob pattern (`"*.fits"`) | 2D/3D images, multi-band stacks, supervised vision models | `(tensor, label)`; label is `tensor(0)` without `labels=`/`label_key=`; `tensor` alone with `return_label=False` |
-| `FitsCutoutDataset` | Mosaic path + list of coordinate bounding boxes | On-the-fly stamp extraction from large survey images | `cutout_tensor` |
-| `FitsCubeDataset` | 3D datacubes (radio/IFU/spectral) | Spectral line classification, velocity channel modeling | `(slice_tensor, label)`; same label rules as `FitsImageDataset` |
-| `FitsSpectrumDataset` | 1D FITS tables or spectral arrays | Stellar/galactic spectral classification (e.g. DESI/SDSS) | `{"flux", …}` dict; `(dict, label)` with `labels=` or `label_key=` |
-| `FitsTableDataset` | FITS binary/ASCII table | Tabular catalog features in RAM for ML models | `(row_dict, label)`; label is `tensor(0)` without `labels=`; `row_dict` alone with `return_label=False` |
-| `FitsTableIterableDataset` | Massive multi-million row table | Out-of-core streaming iteration without loading to RAM | `row_dict` |
-| `FitsImageIterableDataset` | Sharded list of 100k+ files | Distributed training across cluster filesystems | `tensor`; `(tensor, label)` with `labels=` or `label_key=` |
 
 ---
 
@@ -219,9 +175,7 @@ dataset = FitsImageDataset.from_bands("cutout_*.fits", labels=labels)
 dataset.band_zeropoints()  # {'G': 26.0, 'R': 26.0, 'Z': 26.0}
 ```
 
-A `*_DQ` companion is a FITS **bitfield**, not a validity mask, so `from_bands`
-decodes it through `mask_from_dq` (name the fatal bits with `bad_bits=`). Every
-payload then carries `mask` as a boolean tensor where `True` means valid.
+`from_bands` decodes a `*_DQ` bitfield into a validity mask (`bad_bits=` names the fatal bits); see [Masks](api-transforms.md#masks).
 
 ### 2. Preprocess with masks and IVAR intact
 
@@ -335,8 +289,6 @@ loader = make_loader(
 |---|---|---|
 | **Multi-worker FITS Collation** | Requires custom `collate_fn` | Built-in `fits_collate_fn` handles tensors, payload dicts and `Payload` |
 | **Variable-shape spectra / cutouts** | Custom padding `collate_fn` | `pad=True` (validity mask) or `bucket_by=` |
-| **Collation and shuffle defaults** | Manual implementation | Supplied by `make_loader` |
-| **Remote HTTP URL Handling** | Dataset-specific | Dataset-specific caching and range reads |
 | **Memory Pinning** | `pin_memory=False` by default | Pinned automatically with `device="cuda"` |
 | **Host-to-device overlap** | Manual CUDA stream code | `device=` (copy stream + events), `device_transform=` on the copy |
 
@@ -384,15 +336,31 @@ runs all of them on small synthetic files laid out like each archive's
 products (no network), checks the payloads and prints the loader throughput.
 
 ```python
-from torchfits.data import Band, Ext
+from torch.utils.data import ConcatDataset
+
+from torchfits.data import Band, Ext, FitsMultiBandDataset
 from torchfits.transforms import Compose, RandomDihedral, RobustNormalize
 
-# HST _flt.fits: SCI/ERR/DQ per chip, chips told apart by EXTVER.
+# HST _flt.fits: SCI/ERR/DQ per chip, chips told apart by EXTVER; each chip
+# is its own sample, so build one dataset per chip and concatenate them.
 # DQ 4 = bad detector pixel, 16 = hot, 256 = saturated: bits 2, 4, 8.
-hst = [
-    Band("F814W", sci=("SCI", v), sigma=("ERR", v), dq=("DQ", v), bad_bits=[2, 4, 8])
-    for v in (1, 2)  # one dataset per chip, then ConcatDataset
-]
+hst = ConcatDataset(
+    [
+        FitsMultiBandDataset(
+            "hst/*_flt.fits",
+            [
+                Band(
+                    "F814W",
+                    sci=("SCI", v),
+                    sigma=("ERR", v),
+                    dq=("DQ", v),
+                    bad_bits=[2, 4, 8],
+                )
+            ],
+        )
+        for v in (1, 2)
+    ]
+)
 
 # JWST _cal.fits, one file per filter: SCI/ERR/DQ, DQ bit 0 is DO_NOT_USE.
 jwst = [

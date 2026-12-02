@@ -43,6 +43,13 @@ local_paths = list(staged)  # staged.mapping[url] for one source
 From the shell: `torchfits cache stage @files.txt -j 16 --pin` (see
 [`torchfits cache`](cli.md#cache)).
 
+Without staging, a dataset over remote URLs fetches each file on first
+access and prefetches the next ones in the background: 16 ahead, or 64 once
+the files turn out to be small (1 MiB or less, where the link's latency
+rather than its bandwidth sets the pace), at most 64 transfers per process.
+HTTP(S) files reuse keep-alive connections (no TCP/TLS handshake per file),
+each still dialled at the addresses the SSRF guard checked.
+
 ---
 
 ## `stage()`
@@ -166,7 +173,7 @@ entry serves its source on its own, offline included (a table's `"blocks"`
 entry keeps the table's header for that), so the raw entry can be pruned
 (`torchfits cache prune --layout raw`). Only a read the entry cannot serve
 -- a variable-length table column -- needs the source's copy, which is then
-fetched again (offline: `OfflineError`).
+fetched again (offline: `torchfits.OfflineError`).
 
 **Datasets.** `FitsTensorDataset`, `FitsImageDataset`, `FitsCubeDataset`,
 `FitsMultiBandDataset`, `FitsTableDataset` and their iterable peers take
@@ -187,8 +194,7 @@ cache warm, `make_loader(batch_size=32)`): 48 RICE-compressed 1024 × 1024
 list of tensors); 512 RICE `int16` 128 × 128 cutouts scaled to `float32`
 took 91 ms, 34 ms and 25 ms.
 
-**The `blocks` format** (version 1), for tools that read it directly (2.0's
-GPU-direct path reads this layout):
+**The `blocks` format** (version 1), for tools that read it directly:
 
 | Bytes | Field |
 |---|---|
@@ -204,11 +210,16 @@ The arrays start at byte 4096; each starts on a 4096-byte boundary (2 MiB
 for arrays of 64 MiB or more) and is split into row bands (slices along the
 first axis) of about 4 MiB. The index (UTF-8 JSON, after the last array) has
 `format`, `version`, `byteorder`, `values` (`"physical"`), `checksum`
-(`"crc32"`), the source's `uri`, `key_sha256` and `origin` version, and per
-HDU `index`, `kind` (`image`, or `table` / `unreadable` for HDUs not
-stored), `names` (`EXTNAME`, `HDUNAME`), `dtype` (a `torch` dtype name),
-`shape`, `offset`, `nbytes`, `block_rows` and `blocks` (`[offset, nbytes,
-crc32]` each). The file is padded to a multiple of 4096 bytes.
+(`"crc32"`), the source's `uri`, `key_sha256` and `origin` version, and one
+entry per HDU with its `index`, `names` (`EXTNAME`, `HDUNAME`) and `kind`:
+
+| `kind` | Further fields |
+|---|---|
+| `image` | `dtype` (a `torch` dtype name), `shape`, `offset`, `nbytes`, `block_rows`, `blocks` (`[offset, nbytes, crc32]` each) |
+| `table` | `columns` (column name → the same `dtype`, `shape` (`[nrows, *cell]`), `offset`, `nbytes`, `block_rows`, `blocks` fields), `nrows`, `complete` (`false` when a column is not stored: variable-length columns, or a table the reader refuses), `column_order` (every column name, in table order), `header` (the table's header cards; the uncompressed header of a `ZTABLE`) |
+| `unreadable` | none: the HDU is not stored, and reads of it go to the source |
+
+The file is padded to a multiple of 4096 bytes.
 
 **Integrity.** Every block's CRC-32 is checked the first time an entry is
 used and the result is recorded in its sidecar, so later processes (each
@@ -217,22 +228,13 @@ skips the check. A truncated entry or a failed check drops the entry, the
 read falls back to the source, and the next use derives it again.
 `torchfits cache verify` re-checks every block.
 
-Image HDUs only in this release: tables are copied as they are into
-`"fits"` entries and not stored in `"blocks"` entries.
-
-Without staging, a dataset over remote URLs fetches each file on first
-access and prefetches the next ones in the background: 16 ahead, or 64 once
-the files turn out to be small (1 MiB or less, where the link's latency
-rather than its bandwidth sets the pace), at most 64 transfers per process.
-HTTP(S) files reuse keep-alive connections (no TCP/TLS handshake per file),
-each still dialled at the addresses the SSRF guard checked.
-
 ---
 
 ## Cache layout and tiers
 
 The *shared* tier is `TORCHFITS_REMOTE_CACHE`, or `remote/` under
-`TORCHFITS_CACHE_DIR` (default `~/.cache/torchfits`). Point it at a project
+`TORCHFITS_CACHE_DIR` (default `$XDG_CACHE_HOME/torchfits`, or
+`~/.cache/torchfits` when `XDG_CACHE_HOME` is unset). Point it at a project
 filesystem on a cluster (`TORCHFITS_CACHE_DIR=$PROJECT/torchfits-cache`) so
 every job and node reuses what one of them fetched.
 
@@ -285,11 +287,11 @@ local tier).
   `torchfits cache pin`) so eviction never removes it from under a job.
 - **Full disk.** `ENOSPC`/`EDQUOT` during a fetch removes the partial file,
   evicts least recently used entries and retries once; then it raises
-  `torchfits.cache.CacheFullError`.
+  `torchfits.CacheFullError`.
 - **Offline.** With `TORCHFITS_OFFLINE=1`, cached entries are served (a
   shared-tier hit is still copied to an empty local tier), and any fetch --
   dataset, `stage()`, `torchfits.read()` of a URL, `torchfits probe` -- raises
-  `torchfits.cache.OfflineError` instead of touching the network.
+  `torchfits.OfflineError` instead of touching the network.
 
 ## Observability
 
@@ -343,7 +345,7 @@ an exclusive `flock` on the entry, then promotes it with an atomic rename only
 once it is proven complete: the transfer length matched (Content-Length,
 Content-Range, object size, file size), every HDU its headers declare is
 present, and every `DATASUM` in the file matches its data. A body that fails
-is never cached; a `DATASUM` mismatch raises `torchfits.cache.IntegrityError`
+is never cached; a `DATASUM` mismatch raises `torchfits.IntegrityError`
 (`TORCHFITS_CACHE_VERIFY=0` skips that check). A process killed at any point
 leaves the previous state or a resumable partial file, never a corrupt entry.
 Like torchfits' writes, a promoted file is atomic but not synced to disk
