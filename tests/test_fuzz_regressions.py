@@ -18,7 +18,10 @@ cfitsio-4.7.0-znaxis-zero-tiles.patch;
 ``fuzz-hostile-s2026113000117-10-comp_gz2-read1-segv``: ZDITHER0 = 2**31 - 1
 read before CFITSIO's dither table, intermittently, extern/patches/
 cfitsio-4.7.0-zdither0-range.patch -- test_cfitsio_backports pins it
-deterministically).
+deterministically;
+``fuzz-hostile-s2026120200092-12-comp_plio-open-hang``: ZNAXIS = 2**31
+behind an unparsable XTENSION, which ``repr()`` and ``torchfits info``
+looped over, ``_fits_structure.axis_count``).
 """
 
 from __future__ import annotations

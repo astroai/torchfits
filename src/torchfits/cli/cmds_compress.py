@@ -13,7 +13,7 @@ from typing import Any
 
 import torchfits
 import torchfits.io
-from torchfits._fits_structure import BINARY_TABLE_XTENSIONS
+from torchfits._fits_structure import BINARY_TABLE_XTENSIONS, axis_count
 from torchfits._io_engine._tile_compression import (
     QUANTIZE_METHODS,
     compression_options,
@@ -802,7 +802,7 @@ def _rewrite_split_hdu(
 def _image_shape(header: Any) -> tuple[int, ...]:
     """Image shape (tensor order) from a plain or tile-compressed header."""
     prefix = "ZNAXIS" if is_compressed_image_header(header) else "NAXIS"
-    naxis = int(header.get(prefix, 0) or 0)
+    naxis = axis_count(header.get(prefix, 0) or 0, prefix)
     return tuple(
         int(header.get(f"{prefix}{axis}", 0) or 0) for axis in range(naxis, 0, -1)
     )

@@ -13,7 +13,7 @@ from torchfits._errors import TorchFitsError
 import bz2
 import gzip
 from dataclasses import dataclass
-from typing import IO, Iterator
+from typing import IO, Any, Iterator
 
 FITS_BLOCK = 2880
 FITS_CARD = 80
@@ -25,6 +25,24 @@ ByteStream = IO[bytes] | gzip.GzipFile | bz2.BZ2File
 
 class FitsStructureError(ValueError, TorchFitsError):
     """A body that does not hold every HDU its own headers declare."""
+
+
+MAX_NAXIS = 999  # FITS 4.0 section 4.4.1.1
+
+
+def axis_count(value: Any, key: str = "NAXIS") -> int:
+    """``NAXIS`` / ``ZNAXIS`` as an int in 0..999, else FitsStructureError.
+
+    Callers loop over the axes, so a hostile count such as 2**31 must not
+    reach them.
+    """
+    try:
+        naxis = int(value)
+    except (TypeError, ValueError):
+        raise FitsStructureError(f"{key} is not an integer: {value!r}") from None
+    if not 0 <= naxis <= MAX_NAXIS:
+        raise FitsStructureError(f"{key} = {naxis} is outside 0-{MAX_NAXIS}")
+    return naxis
 
 
 def header_int(cards: dict[str, bytes], key: str, default: int | None = None) -> int:

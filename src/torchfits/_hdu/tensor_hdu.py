@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any, Iterator, Optional, Tuple
 
+from .._fits_structure import axis_count
 from .._io_engine.device import to_device
 from ._repr import render_html_table
 from .dataview import DataView, _BITPIX_TO_KIND
@@ -210,10 +211,10 @@ class TensorHDU:
         elif self._file_handle or self._source_path:
             naxis_key, _ = _image_geometry_keys(self.header)
             try:
-                naxis = int(self.header.get(naxis_key, 0))
-            except (TypeError, ValueError):
+                naxis = axis_count(self.header.get(naxis_key, 0), naxis_key)
+            except ValueError:
                 return "unknown"
-            if naxis <= 0:
+            if naxis == 0:
                 return "()"
             dims = [
                 str(self.header.get(f"{naxis_key}{i + 1}", 0)) for i in range(naxis)

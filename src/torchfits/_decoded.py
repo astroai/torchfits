@@ -74,6 +74,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from torchfits import _posix
 from torchfits import _cache_store as store
+from torchfits._fits_structure import axis_count
 from torchfits._sources.base import (
     CacheFullError,
     IntegrityError,
@@ -455,7 +456,7 @@ def _image_header(cards: list[str], datasum: int) -> bytes:
     from torchfits.header_parser import FastHeaderParser
 
     zbitpix = int(_card_value(cards, "ZBITPIX") or "0")
-    znaxis = int(_card_value(cards, "ZNAXIS") or "0")
+    znaxis = axis_count(_card_value(cards, "ZNAXIS") or "0", "ZNAXIS")
     out = [
         # Fixed format: a string value's opening quote sits in column 11.
         "XTENSION= 'IMAGE   '           / IMAGE extension".ljust(80),
@@ -489,7 +490,7 @@ def _decompressed_hdu(src: Path, index: int, cards: list[str]) -> tuple[bytes, b
     from torchfits import read
 
     zbitpix = int(_card_value(cards, "ZBITPIX") or "0")
-    znaxis = int(_card_value(cards, "ZNAXIS") or "0")
+    znaxis = axis_count(_card_value(cards, "ZNAXIS") or "0", "ZNAXIS")
     shape = tuple(
         int(_card_value(cards, f"ZNAXIS{axis}") or "0") for axis in range(znaxis, 0, -1)
     )
