@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Wait for slow readers before mutating
 - cfitsio: Terminate IRAF header cards before parsing
 - cli: Avoid loading HTTP modules for local writes
+- hdu: Bound header axis counts before looping over them
+- cfitsio: Count every good pixel of a short quantized tile row
 ### Docs
 - changelog: Curate the 1.4 release highlights
 
