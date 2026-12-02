@@ -114,6 +114,8 @@ garbage where the NaN were: rewrite them from their source data.
   `read_batch(strict=True)` raises the failing file's own error.
 - `FitsStagedCutoutIterableDataset` raises `ValueError` when a file's bands
   or `ivar_hdu` / `mask_hdu` companions differ in shape.
+- `InterquantileNormalize` is gone, from `torchfits.transforms` and from
+  `torchfits transform`; use `InterquantileScale`, the class it named.
 
 **Remote files and the cache** (see [Remote sources and caching](api-remote.md))
 

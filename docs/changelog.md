@@ -7,25 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### Docs
-- work: Record the rc2 to rc3 state in the 1.4.0 handoff
-- work: Draft CFITSIO reports for the four patches added in rc3
-
 ## [1.4.0rc3] — 2026-12-02
+
+### Changed
+- **Breaking:** transforms: Remove the InterquantileNormalize alias
 
 ### Fixed
 - transforms: Compute the mesh median without sorting on MPS
 - cache: Preserve quoted decoded FITS extension names
 - image: Preserve stored pixels and scaling in lossless rewrites
 - cfitsio: Guard network resolution and quantization
-
 - table: Wait for slow readers before mutating
 - cfitsio: Terminate IRAF header cards before parsing
 - cli: Avoid loading HTTP modules for local writes
 - hdu: Bound header axis counts before looping over them
 - cfitsio: Count every good pixel of a short quantized tile row
+
 ### Docs
 - changelog: Curate the 1.4 release highlights
+- Consolidate the guides around a tabbed cookbook and trim the references
+- work: Record the rc2 to rc3 state in the 1.4.0 handoff
+- work: Draft CFITSIO reports for the four patches added in rc3
+- changelog: Fold the cleanup into the 1.4.0rc3 notes
 
 ## [1.4.0rc2] — 2026-11-30
 
