@@ -888,7 +888,7 @@ the underlying median / mean / quantiles / RMS to inverse-variance weights, so
 low-weight pixels stop dragging the estimate. It is accepted by
 `BackgroundSubtract`, `MeshBackgroundSubtract`, `ZScaleNormalize`,
 `RobustNormalize`, `SigmaNormalize`, `PercentileClipNormalize`,
-`GlobalScalarNorm`, `InterquantileScale`, `InterquantileNormalize`,
+`GlobalScalarNorm`, `InterquantileScale`,
 `AsymmetricSigmaClip` and `estimate_background`; `SigmaClip` and
 `MinMaxNormalize` have no weighted mode.
 
@@ -1141,7 +1141,6 @@ from torchfits.transforms import (
     FITSTransform,
     GlobalScalarNorm,
     InterquantileScale,
-    InterquantileNormalize,
     IvarNoise,
     LogStretch,
     MeshBackgroundSubtract,

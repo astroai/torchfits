@@ -843,6 +843,3 @@ class InterquantileScale(FITSTransform):
             f"dim={self.dim}, zero_preserving={self.zero_preserving}, "
             f"weighted={self.weighted}, exact={self.exact})"
         )
-
-
-InterquantileNormalize = InterquantileScale

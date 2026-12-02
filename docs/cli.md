@@ -736,7 +736,7 @@ one), and fpack's default `EXTNAME = 'COMPRESSED_IMAGE'` is dropped, as
 Applies a registered astronomical normalization or stretch transform directly
 from the shell. Supported names are `AffineTransform`, `ArcsinhStretch`,
 `AsymmetricSigmaClip`, `BackgroundSubtract`, `GlobalScalarNorm`,
-`InterquantileNormalize`, `InterquantileScale`, `LogStretch`,
+`InterquantileScale`, `LogStretch`,
 `MeshBackgroundSubtract`, `MinMaxNormalize`, `PercentileClipNormalize`,
 `RobustNormalize`, `SigmaClip`, `SigmaNormalize`, `SqrtStretch`, and
 `ZScaleNormalize`. Constructor values after `:` are parsed as booleans,
