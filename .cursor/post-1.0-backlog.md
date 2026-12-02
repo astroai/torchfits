@@ -12,7 +12,8 @@ that closed them. Reconciled 2026-12-02, before the final 1.4.0 rc.
   sent to HEASARC. Send them, and record each issue or PR link in its report.
   Each 1.4.x CFITSIO update drops the patches the new upstream release
   carries (and re-checks `src/torchfits/cpp_src/core/tile_parallel.cpp`).
-- **Post-1.4.0 validation** (runs on the rc; does not block the final tag):
+- **rc3 validation** (blocks the final 1.4.0 tag: every result re-measured on
+  rc3 and published in the harness and torchfits docs):
   - GPU paths no CPU-only run has exercised: the `DevicePrefetcher` CUDA
     stream and event; `blocks` -> pinned -> CUDA
     (`test_blocks_to_cuda_through_the_prefetcher`); batched transform and
@@ -73,8 +74,12 @@ that closed them. Reconciled 2026-12-02, before the final 1.4.0 rc.
   loader, with no more DataLoader workers than CPU cores.
 - **Comparators** are those installable from conda-forge or PyPI; no
   Java/Rust/Julia lanes.
-- **CANFAR validation** (GPU paths, remote lane, scorecard re-run) runs on
-  the rc and does not block the final tag; CI is the gate.
+- **No 1.4.0 without fresh evidence** (2026-12-02). The final tag waits
+  until every benchmark and validation run (scorecards on Linux x86_64,
+  macOS arm64 and Linux aarch64, the exhaustive CPU/CUDA/MPS runs, the GPU
+  paths and the remote lane) has run on the last rc and the harness and
+  torchfits docs cite those results. A bug or regression they find is fixed
+  in a new rc first.
 - **Harness PR #6** merges after 1.4.0 is on PyPI (its smoke job installs
   the PyPI release).
 - **CLI trim: keep `compress` / `decompress` / `arith`.** Decided 2026-11-28.
