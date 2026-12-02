@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Docs
 - work: Record the rc2 to rc3 state in the 1.4.0 handoff
+- work: Draft CFITSIO reports for the four patches added in rc3
 
 ## [1.4.0rc3] — 2026-12-02
 
