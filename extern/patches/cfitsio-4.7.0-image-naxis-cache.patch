@@ -9,6 +9,8 @@
 # every open of a primary array or IMAGE extension.
 #
 # Present in cfitsio-4.7.0 and upstream develop as of 2026-11-23 (6b69524).
+#
+# Report draft: extern/patches/UPSTREAM.md §1.
 
 --- a/fitscore.c
 +++ b/fitscore.c

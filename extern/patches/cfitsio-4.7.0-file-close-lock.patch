@@ -7,6 +7,8 @@
 # it on concurrent open/close of disk files). The slot is now released under
 # FFLOCK; the mutex is recursive, so callers that already hold it are fine.
 #
+# Report draft: extern/patches/UPSTREAM.md §13.
+#
 --- a/drvrfile.c
 +++ b/drvrfile.c
 @@ -737,7 +737,12 @@ int file_close(int handle)

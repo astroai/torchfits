@@ -1,3 +1,11 @@
+# torchfits: build change and fix in imcompress.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §6.
+#
+# Enable BZIP2_1 tile compression (the BZ2_bzBuffTo* calls are commented out
+# upstream), guarded by HAVE_BZIP2. Fixes the two bugs that exposes: the
+# BZIP2_1 tile buffer was sized from the signed zbitpix (negative for float
+# images), and a decompressed stream shorter than the tile was not an error.
+#
 --- a/imcompress.c
 +++ b/imcompress.c
 @@ -6,6 +6,9 @@

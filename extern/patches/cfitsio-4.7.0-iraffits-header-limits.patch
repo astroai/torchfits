@@ -19,6 +19,8 @@
 #
 # torchfits reaches the converter when a name that goes through CFITSIO's
 # extended filename syntax ends in ".imh", e.g. torchfits.read("x.imh[0]").
+#
+# Report draft: extern/patches/UPSTREAM.md §7.
 
 --- a/iraffits.c
 +++ b/iraffits.c

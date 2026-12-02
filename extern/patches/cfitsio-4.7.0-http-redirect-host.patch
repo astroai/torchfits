@@ -1,3 +1,11 @@
+# torchfits: fix in drvrnet.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §11.
+#
+# On a 30x response the target URL was found with strstr(), so a relative
+# Location whose query contained "http://" was followed to that host. The
+# scheme is now matched at the start of Location only, and a redirect that
+# leaves the requested host is refused (torchfits validates the host first).
+#
 --- a/drvrnet.c
 +++ b/drvrnet.c
 @@ -167,6 +167,7 @@

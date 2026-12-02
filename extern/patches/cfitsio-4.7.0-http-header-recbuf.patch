@@ -1,3 +1,10 @@
+# torchfits: fix in drvrnet.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §12.
+#
+# When an HTTP server closed before sending a status line, the error message
+# formatted recbuf without it ever being written (uninitialised read).
+# recbuf is now cleared before the fgets().
+#
 --- a/drvrnet.c
 +++ b/drvrnet.c
 @@ -941,6 +941,9 @@

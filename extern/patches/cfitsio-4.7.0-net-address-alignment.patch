@@ -1,3 +1,11 @@
+# torchfits: fix in drvrnet.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §26.
+#
+# NET_SetSocketAddress() (every http://, ftp:// and root:// connection)
+# resolved hosts with gethostbyname(), which returns static storage: two
+# threads opening network files could connect to each other's host. It now
+# uses getaddrinfo(), and no longer strcpy()s host before its NULL test.
+#
 --- a/drvrnet.c
 +++ b/drvrnet.c
 @@ -4105,11 +4105,7 @@

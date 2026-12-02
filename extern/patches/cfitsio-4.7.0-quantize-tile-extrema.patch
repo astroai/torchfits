@@ -1,3 +1,13 @@
+# torchfits: fix in quantize.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §24.
+#
+# With an absolute quantize step, fits_quantize_float/double cast
+# zeropt / delta + 0.5 to LONGLONG without a range check (huge finite values
+# were stored as garbage), converted the DBL_MAX extrema of an all-null tile
+# to int, and ignored the status of FnNoise3/FnNoise5. Out-of-range tiles are
+# now left unquantized, all-null tiles get valid extrema, and the status is
+# checked.
+#
 --- a/quantize.c
 +++ b/quantize.c
 @@ -107,7 +107,7 @@

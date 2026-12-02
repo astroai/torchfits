@@ -1,3 +1,12 @@
+# torchfits: fix in quantize.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §24.
+#
+# FnNoise3_short/int/float/double skipped the good pixels of a row that ends
+# before its fourth good pixel (the continue jumps past the ngoodpix update),
+# so with quantize-tile-extrema applied a tile with a few good pixels was
+# treated as all-null and its finite pixels read back as NaN. The count now
+# includes those rows. Applies on top of cfitsio-4.7.0-quantize-tile-extrema.
+#
 --- a/quantize.c
 +++ b/quantize.c
 @@ -2386,7 +2386,10 @@

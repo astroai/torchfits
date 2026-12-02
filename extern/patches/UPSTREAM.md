@@ -1,11 +1,12 @@
-# CFITSIO upstream reports (RE-5)
+# CFITSIO upstream reports
 
 Draft bug reports for HEASARC's CFITSIO issue tracker
-(github.com/HEASARC/cfitsio), one per CFITSIO defect torchfits patches in
-`extern/patches/` and not yet fixed upstream, plus three `fpack -table` /
-`funpack` defects torchfits works around without a patch. Nothing here has been sent. When an upstream
-release carries a fix, drop the patch from `extern/patches/` with that
-re-vendor (plan RE-5; `docs/release.md`).
+(github.com/HEASARC/cfitsio): one per CFITSIO defect that a patch in this
+directory fixes and upstream `develop` does not, plus three `fpack -table` /
+`funpack` defects torchfits works around without a patch. None has been
+sent yet. Each torchfits-only patch header names its report (`§N`). When an
+upstream release carries a fix, the 1.4.x release that vendors it drops the
+patch ([`docs/release.md`](../../docs/release.md)).
 
 Every reproducer below was run on 2026-11-29 against an **unpatched
 cfitsio-4.7.0** (the tarball `extern/VERSIONS.txt` pins, built with

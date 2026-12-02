@@ -13,6 +13,8 @@
 # (GCC / Clang atomics; plain accesses elsewhere, as before). The values,
 # and when they are computed, are unchanged.
 #
+# Report draft: extern/patches/UPSTREAM.md §13.
+#
 --- a/cfileio.c
 +++ b/cfileio.c
 @@ -147,7 +147,7 @@ int ffomem(fitsfile **fptr,      /* O - FITS file pointer                   */

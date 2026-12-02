@@ -10,6 +10,8 @@
 # fuzz-hostile-s1060-15-comp_rice-num_hdus-sigfpe.fits). A tile count below 1
 # and a negative ZTILEn now fail with DATA_DECOMPRESSION_ERR.
 #
+# Report draft: extern/patches/UPSTREAM.md §20.
+#
 --- a/imcompress.c
 +++ b/imcompress.c
 @@ -5461,6 +5461,12 @@

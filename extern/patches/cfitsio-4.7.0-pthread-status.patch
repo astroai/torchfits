@@ -8,6 +8,8 @@
 # variable; the result is now discarded. The variable itself is kept, so
 # code that links against it still does.
 #
+# Report draft: extern/patches/UPSTREAM.md §13.
+#
 --- a/fitsio2.h
 +++ b/fitsio2.h
 @@ -22,8 +22,13 @@
