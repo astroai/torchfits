@@ -13,9 +13,8 @@ pure-Python checks do not exercise native changes.
 |---|---|
 | After editing C++, CMake, or `extern/vendor.sh` | `pixi run dev` |
 | During edits | `pixi run preflight-push` |
-| Docs-only change | `pixi run docs-contract`, then `pixi run docs-links` |
-| Before push / PR | `pixi run ci-local` |
-| Before a tag | `pixi run release-gate` |
+| Docs-only change | `pixi run docs-contract`, `pixi run docs-links`, `pixi run pytest tests/test_docs_code_snippets.py -q` |
+| Before push, PR or tag | `pixi run current-source-gate` |
 
 - `pixi run dev` rebuilds and reinstalls the extension in editable mode.
   `pixi run test` does it for you; `preflight-push` does not, so running pytest
@@ -29,7 +28,10 @@ pure-Python checks do not exercise native changes.
   suite at fixed seeds; `pixi run test-fuzz` runs ten times the cases, and
   `.github/workflows/fuzz-nightly.yml` runs them nightly from a date seed.
   A fixed crash's input goes to `tests/data/fuzz_regressions/`.
-- `pixi run ci-local-fast` is the short loop; `pixi run ci-local` is the gate.
+- `current-source-gate` installs the locked environment, then runs
+  `preflight-push` and `ci-local` (rebuild, full suite, `release-gate` with
+  `docs-contract` and `docs-links`). `pixi run ci-local-fast` is the short
+  loop (lint and `docs-contract`, no build or tests).
 
 ## Generated and vendored files
 
@@ -58,7 +60,7 @@ must exist in `src/`.
 - `pixi run docs-contract` and `pixi run docs-links` are part of every docs
   change, not just the pre-push gate.
 
-Pre-tag public-API audit:
+Public-API audit before a minor release's first rc:
 [`.cursor/skills/release-api-freeze-review/SKILL.md`](.cursor/skills/release-api-freeze-review/SKILL.md).
 
 ## Commits and PRs
@@ -71,7 +73,7 @@ Pre-tag public-API audit:
   public-API contract, or a measurement from torchfits-harness (same host,
   same `case_id`).
 - Smallest correct diff. No new dependencies without a clear need, no SemVer
-  bumps, no force-push.
+  bumps, no force-push. 1.4.x takes only bug fixes and CFITSIO updates.
 - Out of scope unless a human labels the issue: HTML / `repr_html` cosmetics,
   markdown wording, or "clean up" without a reproduction.
 
@@ -90,6 +92,7 @@ gh api repos/astroai/torchfits/compare/main...sfabbro:main --jq '.status'
 ```
 
 Anyone who cloned `astroai/torchfits` should branch and open a PR instead.
+Releases: [`docs/release.md`](docs/release.md).
 
 ## Automated PR agents
 
@@ -108,8 +111,10 @@ this repo; `to_astropy` stays a lazy optional converter.
 ## Notes and agent tooling
 
 Temporary plans and task lists live in `docs/work/`, one Markdown file each,
-and are deleted in the commit that finishes them. `docs/work/` is excluded
-from the published docs site (`exclude_docs` in `zensical.toml`). Do not put
+and are deleted in the commit that finishes them, and always before a
+release's final rc: after it only the version and changelog files may change
+(`scripts/check_release_rc.py`). `docs/work/` is excluded from the published
+docs site (`exclude_docs` in `zensical.toml`). Do not put
 plans under `.cursor/` or other dot-directories. Agent state, trajectories and
 the playbook stay under `.cursor/harness/` (local-only where `.gitignore` says
 so). Deferred product work:

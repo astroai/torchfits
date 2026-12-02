@@ -1,12 +1,13 @@
 ---
 name: release-api-freeze-review
-description: Pre-release feature and public API freeze audit for torchfits. Inventories exports, cross-checks docs/parity/examples against code and tests, verifies release gates and benchmark claims. Use for feature freeze, API freeze, 0.5.0b4, pre-release review, or public API audit before tagging.
+description: Pre-release feature and public API freeze audit for torchfits. Inventories exports, cross-checks docs/parity/examples against code and tests, verifies release gates and benchmark claims. Use for feature freeze, API freeze, a minor release's first rc, pre-release review, or public API audit before tagging.
 disable-model-invocation: true
 ---
 
 # Release API freeze review (torchfits)
 
-Use before tagging a beta/final when the release claims **feature-freeze** and **API-freeze**.
+Use before a minor release's first rc (`X.Y.0rc1`), when the release claims
+**feature-freeze** and **API-freeze**. Patch releases add no public API.
 
 ## Outputs
 
@@ -22,14 +23,14 @@ Write findings to `.cursor/reviews/release-api-freeze-<version>.md`
 ## Phase 1 — Public surface inventory
 
 ```bash
-python .cursor/skills/release-api-freeze-review/scripts/inventory_public_api.py
+pixi run --frozen python .cursor/skills/release-api-freeze-review/scripts/inventory_public_api.py
 ```
 
 - Compare script output to `docs/api.md` Quick Paths and `src/torchfits/__init__.py` `__all__`
 - Flag: undocumented exports, documented-but-missing symbols, deprecated aliases without notice
-- Check every lazy namespace in `_NAMESPACES` (`src/torchfits/__init__.py`) —
-  this list has grown (`transforms`, `data`, `where`, `hdu` are not in it),
-  so read it from the source rather than from this file
+- Check every lazy namespace in `_NAMESPACES` and every root function in
+  `_ROOT_FUNCTIONS` (`src/torchfits/__init__.py`); read both from the source,
+  not from this file
 
 ## Phase 2 — Docs contract
 
@@ -37,12 +38,12 @@ Read and cross-check:
 
 | Doc | Check |
 |---|---|
-| `README.md` | No out-of-scope claims; performance claims link to `docs/benchmarks.md` rather than restating numbers |
+| `README.md` | No out-of-scope claims; performance claims link to torchfits-harness rather than restating numbers |
 | `docs/api.md` | Every Quick Path entry resolves; env vars documented |
 | `docs/compatibility.md` | The format coverage table is generated (`scripts/format_coverage.py --check`) and each **Supported** row names passing tests |
 | `docs/examples.md` | Every example path exists and runs |
 | `docs/changelog.md` | Unreleased section matches diff |
-| `docs/release.md` | Version triplet matches `pyproject.toml`, `pixi.toml`, `__init__.py` |
+| Version files | `pyproject.toml`, `pixi.toml`, `packaging/conda/recipe.yaml` and `src/torchfits/__init__.py` agree with `scripts/torch_support.json` (`pixi run check-lane`) |
 
 Run: `pixi run pytest tests/test_docs_integrity.py -q`
 
@@ -58,20 +59,14 @@ Audit high-impact defaults (breaking if changed post-freeze):
 ## Phase 4 — Release gates
 
 ```bash
-pixi run release-gate
-pixi run -e bench-gpu release-gate   # when CUDA available
-pixi run pytest tests/test_examples_runner.py -q
+pixi run release-gate   # includes tests/test_examples_runner.py, docs-contract, docs-links
 ```
 
 ## Phase 5 — Benchmark claims
 
-- Every run ID cited in `docs/benchmarks.md` has a directory under
-  `docs/assets/bench/`, and every directory there belongs to a cited run ID.
-  The published CSVs live there, not in `benchmarks_results/` — that is local
-  scratch and is gitignored, so a clean clone has none of it.
-  (`tests/test_docs_integrity.py::test_benchmark_run_ids_match_published_assets`
-  enforces this; run it rather than eyeballing the tables.)
-- Deficit count documented honestly
+- Every performance number in `README.md` and `docs/` cites a
+  torchfits-harness run (same host, same `case_id`); this repo publishes no
+  benchmark tables of its own.
 
 ## Phase 6 — Freeze verdict
 
@@ -79,15 +74,15 @@ pixi run pytest tests/test_examples_runner.py -q
 |---|---|
 | No undocumented public exports | |
 | Parity Supported rows backed by tests | |
-| release-gate green (CPU + GPU if available) | |
+| release-gate green | |
 | Examples runnable | |
 | Version/changelog aligned | |
 | No README/docs scope creep (WCS/sphere/HEALPix) | |
 
-**API-freeze rule:** After this review passes, only bugfixes and doc corrections until tag — no new public symbols or signature changes without bumping beta suffix and changelog entry.
+**API-freeze rule:** After this review passes, only bugfixes and doc corrections until tag — no new public symbols or signature changes without a new rc and a changelog entry.
 
 ## Companion reviews (run separately)
 
-- `/thermo-nuclear-code-quality-review` — maintainability (not API surface)
-- `/review-bugbot` — diff bugs
-- `/review-security` — security on branch diff
+- A bug review and a security review of the diff since the last release tag,
+  with whatever review tool the agent provides; this skill covers the API
+  surface only.

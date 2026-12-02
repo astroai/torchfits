@@ -21,11 +21,11 @@ Research (≥30 min of reading before coding):
 - Recent commits / CHANGELOG / roadmap deferred items
 - Failures or flaky tests; open issues labeled bug/perf
 - Hot paths: src/torchfits/_io_engine/, _table/, data/, transforms/, CLI probe/remote
-- Existing benches under benchmarks/ — pick ONE concrete case if optimizing
+- Benchmarks live in torchfits-harness (github.com/astroai/torchfits-harness) — pick ONE concrete case_id there if optimizing
 
 Then do EXACTLY ONE of:
 A) Correctness: one real bug with a minimal failing test (or assert) that fails before and passes after
-B) Performance: one optimization with before/after numbers from an existing pixi bench task (same host, same case_id)
+B) Performance: one optimization with before/after numbers from a torchfits-harness case (same host, same case_id)
 
 Rules:
 - No a11y, HTML polish, renames, comment-only, docstring-only, or "refactor for clarity"
