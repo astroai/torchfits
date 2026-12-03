@@ -135,10 +135,10 @@ private:
     // per column back to back; a futex wake per worker per column cost about
     // 8 us per call (measured: 10-column, 10k-row window 0.31 ms vs 0.23 ms
     // serial) while the work per chunk is a few microseconds. On a busy
-    // shared host a wake costs far more: on CANFAR (8-CPU quota on a 64-CPU
-    // node) a 100 us spin left a filtered 200k-row read 1.21x slower than
-    // 1.3.3 on ATen's OpenMP pool (which spins 200 ms); 2 ms tied it (1.02x)
-    // and kept the RICE cutout gain (0.62 vs 1.13 ms), in one session.
+    // shared host a wake costs far more: on CANFAR (an 8-CPU quota on a
+    // 192-CPU node) a 100 us spin left a filtered 200k-row read 1.21x slower
+    // than 1.3.3; 2 ms tied it (1.02x) and kept the RICE cutout gain (0.62 vs
+    // 1.13 ms), in one session.
     static constexpr auto kSpin = std::chrono::milliseconds(2);
 
     bool try_pop(Task& task) {

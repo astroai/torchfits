@@ -32,7 +32,7 @@ namespace core {
 // CPUs this process may run on (>= 1). hardware_concurrency() counts every
 // online CPU of the machine; a container or batch job is usually granted
 // fewer. On Linux this is also bounded by the affinity mask and the cgroup CPU
-// quota, rounded up: an 8-CPU CANFAR session on a 64-CPU node is 8, not 64.
+// quota, rounded up: an 8-CPU CANFAR session on a 192-CPU node is 8, not 192.
 TORCHFITS_CORE_API int usable_cpus();
 
 // Effective worker count (>= 1). Resolved once per process.

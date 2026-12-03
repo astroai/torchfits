@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - parallel: Size the native pool by the CPUs the process may use
   (on Linux the affinity mask and the cgroup CPU quota, not every CPU of the
-  node: an 8-CPU container on a 64-CPU node ran a 64-thread pool, and
+  node: an 8-CPU container on a 192-CPU node ran a 64-thread pool, the cap, and
   tile-compressed cutouts there were 1.7x slower than in 1.3.3)
 - build: Link the conda libbz2 when the system has none
   (a source build in a conda or pixi environment on Linux without
