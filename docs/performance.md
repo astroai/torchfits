@@ -87,7 +87,7 @@ with torchfits.open_subset_reader("mosaic.fits", hdu=0) as reader:
 ```
 
 **Compressed images.** Tiles are decoded and encoded on all cores
-(`TORCHFITS_NUM_THREADS`, default: every core up to 64;
+(`TORCHFITS_NUM_THREADS`, default: every CPU the process may use, up to 64;
 [Defaults → Threads](compatibility.md#threads)), and output is
 byte-identical to a one-thread run. Evidence: harness compressed-image cases
 ([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).

@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -489,172 +488,7 @@ def test_sync_docs_examples_script_copies_tree() -> None:
     assert (dest / "README.md").is_file()
 
 
-def test_untracked_client_trees_do_not_shadow_tracked_copies() -> None:
-    """`.agents/` and `.codex/` may not hold a divergent copy of tracked files.
-
-    `.cursor/` is the canonical, tracked home for the agent skills
-    (`AGENTS.md:47`, `docs/release.md`, `docs/changelog.md` and the skills
-    themselves all reference it; nothing tracked references `.agents/` or
-    `.codex/`). An untracked copy of the same file is worse than no copy at all,
-    because which behaviour a client gets then depends on which tree it happens
-    to load. Both trees started byte-identical to the tracked originals; the
-    review fixes in `.cursor/skills/release-api-freeze-review/…` and
-    `.cursor/hooks/harness-stop.sh` left the copies behind, so the 41-of-45
-    inventory bug and the state-losing Stop hook are still live under the same
-    names.
-
-    This is a forcing function, not a cleanup. It stays red until the duplicates
-    are deleted or gitignored -- deliberately, because a skip or a warning is
-    the quiet failure this project has been fixing all along. Deleting the
-    owner's untracked files is not a review's call, so the test names the exact
-    commands that satisfy it instead of running them.
-    """
-    mirrors = (
-        (ROOT / ".agents" / "skills", ROOT / ".cursor" / "skills"),
-        (ROOT / ".codex" / "hooks", ROOT / ".cursor" / "hooks"),
-    )
-    problems: list[str] = []
-    for shadow_root, canonical in mirrors:
-        if not shadow_root.is_dir():
-            continue
-        for shadow in sorted(shadow_root.rglob("*")):
-            if not shadow.is_file():
-                continue
-            relative = shadow.relative_to(shadow_root)
-            if "__pycache__" in relative.parts or relative.suffix == ".pyc":
-                continue  # interpreter cache, not content
-            tracked = canonical / relative
-            label = f"{shadow_root.relative_to(ROOT)}/{relative}"
-            if not tracked.is_file():
-                problems.append(
-                    f"{label} has no tracked counterpart at "
-                    f"{tracked.relative_to(ROOT)} -- commit it there or remove it"
-                )
-            elif shadow.read_bytes() != tracked.read_bytes():
-                problems.append(
-                    f"{label} differs from the canonical tracked "
-                    f"{tracked.relative_to(ROOT)}; the duplicate carries stale "
-                    f"behaviour under the same name"
-                )
-    assert not problems, (
-        "untracked client-tree copies diverge from the tracked tree:\n  "
-        + "\n  ".join(problems)
-        + "\n\nResolve with one of:\n"
-        "  rm -rf .agents .codex            # .cursor/ is canonical\n"
-        "  printf '\\n.agents/\\n.codex/\\n' >> .gitignore   # keep them local, untracked\n"
-        "  cp -a .cursor/skills/. .agents/skills/ && \\\n"
-        "    cp -a .cursor/hooks/. .codex/hooks/          # re-sync the copies"
-    )
-
-
-def test_harness_verify_full_tier_type_checks() -> None:
-    """No verify tier may be the *only* one that skips the type checker.
-
-    `.cursor/harness/config.json` names three tiers and
-    `.cursor/harness/playbook.md` (bullet 2 of 12, so injected into every
-    session by the SessionStart hook) described them as
-    "verify_fast / verify / verify_full only when human opts in". Measured, the
-    three commands were not nested at all:
-
-    | tier | task | mypy | tests |
-    |---|---|---|---|
-    | verify_fast | preflight-push | yes | none |
-    | verify | ci-local | **no** | 20 of 139 files |
-    | verify_full | pre-commit | **no** | none |
-
-    So the tier called *full* was the only one that never type-checked and the
-    only one that ran no test at all, and the `ci-parity` bullet claimed
-    "local ci-local = preflight-push + pixi test" when ci-local calls neither.
-    A human opting into `verify_full` got the weakest gate in the repo under the
-    most reassuring name.
-
-    `verify_full` is now `ci-local` + `pre-commit`, which makes the three tiers
-    genuinely nested. This asserts the nesting holds: every tier's commands must
-    reach the type checker, directly or through preflight-push.
-    """
-    cfg = json.loads(
-        (ROOT / ".cursor" / "harness" / "config.json").read_text(encoding="utf-8")
-    )
-    tasks = tomllib.loads((ROOT / "pixi.toml").read_text(encoding="utf-8"))["tasks"]
-    tiers = {k: v for k, v in cfg.items() if k.startswith("verify")}
-    assert set(tiers) == {"verify_fast", "verify", "verify_full"}, (
-        f"unexpected verify tiers in config.json: {sorted(tiers)}"
-    )
-
-    def type_checks(commands: list[str]) -> bool:
-        """True when any command in the tier runs mypy, directly or via a task."""
-        for command in commands:
-            if "mypy" in command:
-                return True
-            for task in re.findall(r"pixi run ([a-z0-9-]+)", command):
-                if "mypy" in tasks.get(task, ""):
-                    return True
-        return False
-
-    silent = [tier for tier, cmds in tiers.items() if not type_checks(cmds)]
-    assert not silent, (
-        f"verify tier(s) {silent} never run mypy, so the tier that a human opts "
-        f"into for maximum assurance may be the only one that never "
-        f"type-checks. Tiers: {tiers}"
-    )
-
-    # Nesting is what makes the names mean anything: a wider tier must run every
-    # command a narrower one does.
-    def flatten(commands: list[str]) -> set[str]:
-        out: set[str] = set()
-        for command in commands:
-            out.update(re.findall(r"pixi run ([a-z0-9-]+)", command))
-        return out
-
-    assert flatten(tiers["verify"]) <= flatten(tiers["verify_full"]), (
-        "verify_full must be at least as thorough as verify"
-    )
-    assert flatten(tiers["verify_fast"]) <= flatten(tiers["verify"]), (
-        "verify must be at least as thorough as verify_fast"
-    )
-
-
-def test_harness_task_references_resolve() -> None:
-    """Every `pixi run <task>` in a tracked `.cursor/` file must be a real task.
-
-    The injected playbook and the release skill both drive agents by task name,
-    and a task that has been renamed or deleted turns into a command that fails
-    at the moment an agent needs it. `pixi run` falls back to executing a same-named
-    binary from the environment when no task matches, so `pixi run pytest …` works
-    by accident -- which is exactly why the reference is worth pinning rather
-    than eyeballing.
-    """
-    tasks = tomllib.loads((ROOT / "pixi.toml").read_text(encoding="utf-8"))["tasks"]
-    # cwd=ROOT: without it these two tests silently skip whenever the suite is
-    # started from anywhere but the repo root (a CI runner, the CANFAR matrix,
-    # an IDE), which reads as "green" while the check never ran.
-    listed = subprocess.run(
-        ["git", "ls-files", ".cursor"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if listed.returncode != 0:
-        pytest.skip(f"not a git checkout: {listed.stderr.strip()}")
-    missing: list[str] = []
-    for relative in listed.stdout.split():
-        path = ROOT / relative
-        if path.suffix not in {".md", ".json", ".sh"}:
-            continue
-        for match in re.finditer(
-            r"pixi run (?:-e\s+\S+\s+)?([a-z][a-z0-9-]*(?:-[a-z0-9]+)+)",
-            path.read_text(encoding="utf-8", errors="ignore"),
-        ):
-            name = match.group(1)
-            if name not in tasks:
-                missing.append(f"{relative}: pixi run {name}")
-    assert not missing, "these task references do not exist in pixi.toml: " + "; ".join(
-        missing
-    )
-
-
-def test_release_skill_inventory_sees_every_public_export() -> None:
+def test_api_inventory_sees_every_public_export() -> None:
     """The API-freeze inventory tool must see every name in `__all__`.
 
     The tool is what a release review runs to catch an export that never made it
@@ -671,23 +505,12 @@ def test_release_skill_inventory_sees_every_public_export() -> None:
 
     import torchfits
 
-    tool = ROOT / ".cursor" / "skills" / "release-api-freeze-review"
-    script = tool / "scripts" / "inventory_public_api.py"
-    assert script.is_file(), (
-        f"the API-freeze review skill lost its inventory tool: {script}"
-    )
+    script = ROOT / "scripts" / "inventory_public_api.py"
+    assert script.is_file(), f"the API inventory tool is missing: {script}"
     spec = importlib.util.spec_from_file_location("tf_inventory_public_api", script)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    # Loading by path would drop a __pycache__ into the skill tree on every
-    # run, which then shows up as a second "divergent copy" in the shadow test
-    # above. The tool is loaded read-only here, so nothing needs caching.
-    previous = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = previous
+    spec.loader.exec_module(module)
 
     seen = set(module.load_all_from_init())
     missing = set(torchfits.__all__) - seen
@@ -968,8 +791,6 @@ def test_owed_behavior_notes_match_the_implementation() -> None:
     setkey = cli.split("### `setkey`", 1)[1].split("### `", 1)[0]
     assert "--comment" not in setkey
 
-    import json
-
     support = json.loads(
         (ROOT / "scripts" / "torch_support.json").read_text(encoding="utf-8")
     )
@@ -1014,8 +835,6 @@ def test_documented_vendor_commands_pass_the_versions_file() -> None:
     )
     for relative in _tracked_files():
         if not relative.startswith(surfaces) and "/" in relative:
-            continue
-        if relative.startswith(".cursor/"):
             continue
         try:
             text = (ROOT / relative).read_text(encoding="utf-8")
@@ -1205,7 +1024,6 @@ def test_docs_state_the_real_torch_floor() -> None:
     into pyproject; the prose has no renderer, so a floor move must not leave a
     page advertising another range (or the old per-minor lane).
     """
-    import json
 
     floor = json.loads(
         (ROOT / "scripts" / "torch_support.json").read_text(encoding="utf-8")

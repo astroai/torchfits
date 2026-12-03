@@ -642,6 +642,32 @@ def test_thread_pool_is_bounded_and_pinned(sample) -> None:
     assert probe.stdout.strip().splitlines()[-1] == "3"
 
 
+@pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="Linux affinity API")
+def test_thread_pool_follows_the_cpus_the_process_may_use() -> None:
+    """A container or batch job sees every CPU of its node but may use fewer;
+    the pool is sized by the CPUs it may use, not the ones it can see."""
+    assert 1 <= core.usable_cpus() <= (os.cpu_count() or 1)
+    assert core.usable_cpus() <= len(os.sched_getaffinity(0))
+
+    cpu = min(os.sched_getaffinity(0))
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import os; os.sched_setaffinity(0, {{{cpu}}}); "
+            "import torchfits._core as c; print(c.usable_cpus(), c.thread_count())",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={k: v for k, v in os.environ.items() if k != "TORCHFITS_NUM_THREADS"},
+    )
+    assert probe.returncode == 0, (
+        f"child failed (rc={probe.returncode})\n{probe.stdout}\n{probe.stderr}"
+    )
+    assert probe.stdout.split() == ["1", "1"]
+
+
 def test_parallel_signbit_xor_matches_a_single_threaded_read(tmp_path) -> None:
     """The core's own pool must chunk the sign-bit XOR exactly like a serial run.
 

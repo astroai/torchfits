@@ -61,7 +61,7 @@ must exist in `src/`.
   change, not just the pre-push gate.
 
 Public-API audit before a minor release's first rc:
-[`.cursor/skills/release-api-freeze-review/SKILL.md`](.cursor/skills/release-api-freeze-review/SKILL.md).
+`python scripts/inventory_public_api.py`, then reconcile `docs/api*.md`.
 
 ## Commits and PRs
 
@@ -94,13 +94,6 @@ gh api repos/astroai/torchfits/compare/main...sfabbro:main --jq '.status'
 Anyone who cloned `astroai/torchfits` should branch and open a PR instead.
 Releases: [`docs/release.md`](docs/release.md).
 
-## Automated PR agents
-
-Read [`.cursor/jules-ledger.md`](.cursor/jules-ledger.md) and search recently
-merged PRs first — do not repeat a theme that already landed. The weekly prompt
-is [`.cursor/jules.md`](.cursor/jules.md). If research finds nothing serious,
-open no PR.
-
 ## Evaluation
 
 Benchmarks, upstream parity, migration notes, and CANFAR evaluation live in
@@ -108,23 +101,16 @@ Benchmarks, upstream parity, migration notes, and CANFAR evaluation live in
 harness code from `src/torchfits`. Astropy and fitsio are not dependencies of
 this repo; `to_astropy` stays a lazy optional converter.
 
-## Notes and agent tooling
+## Plans and backlog
 
 Temporary plans and task lists live in `docs/work/`, one Markdown file each,
 and are deleted in the commit that finishes them, and always before a
 release's final rc: after it only the version and changelog files may change
 (`scripts/check_release_rc.py`). `docs/work/` is excluded from the published
 docs site (`exclude_docs` in `zensical.toml`). Do not put
-plans under `.cursor/` or other dot-directories. Agent state, trajectories and
-the playbook stay under `.cursor/harness/` (local-only where `.gitignore` says
-so). Deferred product work:
-[`.cursor/post-1.0-backlog.md`](.cursor/post-1.0-backlog.md).
-
-`.cursor/skills/` and `.cursor/hooks/` are canonical and tracked. `.agents/` and
-`.codex/` are installed copies that `.gitignore` excludes. After editing the
-canonical tree run `pixi run agent-home` so a client never loads a stale skill
-or hook under the same name; `pixi run agent-home-check` is the gate, and a
-pre-commit hook runs the sync.
+plans or agent state in dot-directories (`.gitignore` excludes `.cursor/`,
+`.agents/`, `.codex/` and `.jules/`). Deferred product work and decisions are
+GitHub issues on `astroai/torchfits`.
 
 ## Environment hygiene
 

@@ -4,12 +4,17 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -129,10 +134,12 @@ private:
     // sleeps on the condition variable. Table decodes issue one parallel_for
     // per column back to back; a futex wake per worker per column cost about
     // 8 us per call (measured: 10-column, 10k-row window 0.31 ms vs 0.23 ms
-    // serial) while the work per chunk is a few microseconds. ATen's OpenMP
-    // pool, which the decoders used before, spins for 200 ms by default; a
-    // short spin keeps the back-to-back case fast without holding idle cores.
-    static constexpr auto kSpin = std::chrono::microseconds(100);
+    // serial) while the work per chunk is a few microseconds. On a busy
+    // shared host a wake costs far more: on CANFAR (an 8-CPU quota on a
+    // 192-CPU node) a 100 us spin left a filtered 200k-row read 1.21x slower
+    // than 1.3.3; 2 ms tied it (1.02x) and kept the RICE cutout gain (0.62 vs
+    // 1.13 ms), in one session.
+    static constexpr auto kSpin = std::chrono::milliseconds(2);
 
     bool try_pop(Task& task) {
         if (pending_.load(std::memory_order_acquire) == 0) return false;
@@ -182,6 +189,57 @@ private:
     int sleepers_ = 0;              // workers in work_cv_.wait (under mutex_)
 };
 
+}  // namespace
+
+#ifdef __linux__
+namespace {
+
+// The CPU quota of this process's cgroup, rounded up: cgroup v2 cpu.max
+// ("<quota> <period>" or "max <period>"), else v1 cfs_quota_us / cfs_period_us
+// (-1: none). 0 when there is no quota or it cannot be read.
+int cgroup_cpu_quota() {
+    long long quota = 0;
+    long long period = 0;
+    if (std::FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        char q[32] = {0};
+        const bool ok = std::fscanf(f, "%31s %lld", q, &period) == 2;
+        std::fclose(f);
+        if (!ok || std::strcmp(q, "max") == 0) return 0;
+        quota = std::atoll(q);
+    } else {
+        std::FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r");
+        std::FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r");
+        const bool ok = fq && fp && std::fscanf(fq, "%lld", &quota) == 1 &&
+                        std::fscanf(fp, "%lld", &period) == 1;
+        if (fq) std::fclose(fq);
+        if (fp) std::fclose(fp);
+        if (!ok) return 0;
+    }
+    if (quota <= 0 || period <= 0) return 0;
+    return static_cast<int>((quota + period - 1) / period);
+}
+
+}  // namespace
+#endif
+
+int usable_cpus() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    int cpus = hw > 0 ? static_cast<int>(hw) : 1;
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        const int allowed = CPU_COUNT(&set);
+        if (allowed > 0) cpus = std::min(cpus, allowed);
+    }
+    const int quota = cgroup_cpu_quota();
+    if (quota > 0) cpus = std::min(cpus, quota);
+#endif
+    return std::max(cpus, 1);
+}
+
+namespace {
+
 // Resolve TORCHFITS_NUM_THREADS once (PyTorch's own thread settings do not
 // size this pool).
 int resolve_thread_count() {
@@ -193,10 +251,7 @@ int resolve_thread_count() {
             threads = 0;
         }
     }
-    if (threads <= 0) {
-        const unsigned hw = std::thread::hardware_concurrency();
-        threads = hw > 0 ? static_cast<int>(hw) : 1;
-    }
+    if (threads <= 0) threads = usable_cpus();
     if (threads > 64) threads = 64;
     if (threads < 1) threads = 1;
     return threads;

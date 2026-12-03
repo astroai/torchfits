@@ -6,8 +6,8 @@
 // inclusive/exclusive range [begin, end), a grain size in work units, and a
 // body invoked as body(begin, end) that must be safe to run concurrently.
 //
-// Thread count: TORCHFITS_NUM_THREADS when set, otherwise the hardware
-// concurrency, clamped to [1, 64].  A single caller thread plus the pool
+// Thread count: TORCHFITS_NUM_THREADS when set, otherwise usable_cpus(),
+// clamped to [1, 64].  A single caller thread plus the pool
 // workers means at most `thread_count()` threads are ever running user code.
 //
 // The calling thread claims chunks alongside the workers, so a call never
@@ -28,6 +28,12 @@
 
 namespace torchfits {
 namespace core {
+
+// CPUs this process may run on (>= 1). hardware_concurrency() counts every
+// online CPU of the machine; a container or batch job is usually granted
+// fewer. On Linux this is also bounded by the affinity mask and the cgroup CPU
+// quota, rounded up: an 8-CPU CANFAR session on a 192-CPU node is 8, not 192.
+TORCHFITS_CORE_API int usable_cpus();
 
 // Effective worker count (>= 1). Resolved once per process.
 TORCHFITS_CORE_API int thread_count();

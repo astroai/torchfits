@@ -377,7 +377,12 @@ else()
             if(_TORCHFITS_BZIP2_ROOT AND EXISTS "${_TORCHFITS_BZIP2_ROOT}/lib/libbz2.a")
                 set(USE_BZIP2 ON CACHE BOOL "Enable bzip2 support" FORCE)
                 set(BZIP2_INCLUDE_DIR "${_TORCHFITS_BZIP2_ROOT}/include" CACHE FILEPATH "bzip2 include dir" FORCE)
-                set(BZIP2_LIBRARY "${_TORCHFITS_BZIP2_ROOT}/lib/libbz2.a" CACHE FILEPATH "bzip2 library" FORCE)
+                # FindBZip2 rebuilds BZIP2_LIBRARY from BZIP2_LIBRARY_RELEASE
+                # (select_library_configurations), so a BZIP2_LIBRARY hint is
+                # discarded and the archive is only used if the system search
+                # finds a libbz2 too: a Linux host without libbz2-dev then
+                # fails CFITSIO's FIND_PACKAGE(BZip2 REQUIRED).
+                set(BZIP2_LIBRARY_RELEASE "${_TORCHFITS_BZIP2_ROOT}/lib/libbz2.a" CACHE FILEPATH "bzip2 library" FORCE)
             else()
                 find_package(BZip2 QUIET)
                 if(BZIP2_FOUND)

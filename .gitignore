@@ -50,12 +50,8 @@ benchmarks_data/
 docs/published-examples/
 docs/assets/gallery/_rgb_demo/
 
-# Agent tooling (installed skills and per-run scratch), not project code.
-# .cursor/ is the canonical tracked tree; the agent-home installer fans these out.
+# Coding-agent and editor state, not project code.
 .agents/
 .codex/
 .jules/
-.cursor/reviews/
-.cursor/harness/failures/
-.cursor/harness/state/
-.cursor/harness/trajectories/
+.cursor/

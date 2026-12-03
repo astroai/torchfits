@@ -449,7 +449,7 @@ that contains `@` anywhere after the scheme raises `HttpBlockedError`.
 
 `read_images_batch` reads the first file on the calling thread. If that read
 took longer than creating a thread, the other files go to a pool of at most
-`hardware_concurrency()` threads, each taking every *k*-th file (strided
+one thread per CPU the process may use, each taking every *k*-th file (strided
 dispatch); otherwise they are read in order on the calling thread. Each read
 opens its own `FITSFile`, and the first failing file, in input order, raises.
 
@@ -463,9 +463,10 @@ grain (`native::parallel_for` in `native_tensor.h`). Work smaller than one grain
 runs inline on the calling thread. Otherwise the caller claims chunks alongside
 the workers (so a nested `parallel_for` on the calling thread cannot deadlock
 on workers the outer call owns, and a slow or late worker just takes fewer
-chunks), and idle workers poll for about 100 µs before sleeping, so the
-one-call-per-column pattern of a table decode does not pay a thread wake-up per
-column. The XOR parallel branch starts at 256 KiB and uses 1 MiB chunks.
+chunks), and idle workers poll for about 2 ms before sleeping, so the
+one-call-per-column pattern of a table decode, and the scan-then-gather of a
+filtered read, do not pay a thread wake-up per call (on a busy shared host a
+wake-up costs more than the work). The XOR parallel branch starts at 256 KiB and uses 1 MiB chunks.
 `TORCHFITS_NUM_THREADS` sizes the core pool; `torch.set_num_threads` does not
 affect it. `torchfits._core.set_thread_limit(n)` caps how many of its threads one
 call may use at run time (the CLI's `-j` sets it; `0` removes the cap).
@@ -810,7 +811,7 @@ logging to diagnose scaling.
 | `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | SharedReadMeta validation interval |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` | Raw descriptors SharedReadMeta keeps open across reads, LRU-evicted. The table is per-process, so an unbounded cache starves every other library in it (measured: 90 reads at `RLIMIT_NOFILE=64` left 64/64 descriptors held and 199/200 further opens failing with EMFILE). `0` restores unbounded retention |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` (64 MiB) | Process-wide budget for the HDU header offsets read-only handles learn (8 bytes per HDU, one table per path); a table that does not fit is not recorded. `0` disables the cache, so reaching HDU *n* always walks the *n*-1 headers before it |
-| `TORCHFITS_NUM_THREADS` | hardware concurrency (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
+| `TORCHFITS_NUM_THREADS` | CPUs the process may use: affinity mask and cgroup CPU quota on Linux (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
 
 ### Debug / bench-only
 

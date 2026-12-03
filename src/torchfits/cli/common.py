@@ -483,9 +483,9 @@ def configure_torch_jobs(jobs: int) -> int:
     global _TORCH_THREADS
     if jobs < 0:
         raise UsageError("--jobs must be >= 0 (0 = CPU count)")
-    resolved = max(1, os.cpu_count() or 1) if jobs == 0 else jobs
     from torchfits import _core
 
+    resolved = _core.usable_cpus() if jobs == 0 else jobs
     _core.set_thread_limit(resolved)
     _TORCH_THREADS = resolved
     torch = sys.modules.get("torch")
@@ -609,7 +609,9 @@ def resolve_file_jobs(jobs: int, n_paths: int) -> int:
     if n_paths <= 1:
         return 1
     if jobs == 0:
-        return max(1, os.cpu_count() or 1)
+        from torchfits import _core
+
+        return _core.usable_cpus()
     return min(jobs, n_paths)
 
 
