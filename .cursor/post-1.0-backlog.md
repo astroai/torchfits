@@ -12,8 +12,9 @@ that closed them. Reconciled 2026-12-02, before the final 1.4.0 rc.
   sent to HEASARC. Send them, and record each issue or PR link in its report.
   Each 1.4.x CFITSIO update drops the patches the new upstream release
   carries (and re-checks `src/torchfits/cpp_src/core/tile_parallel.cpp`).
-- **rc3 validation** (blocks the final 1.4.0 tag: every result re-measured on
-  rc3 and published in the harness and torchfits docs):
+- **rc4 validation** (blocks the final 1.4.0 tag: every result re-measured on
+  the final rc and published in the harness and torchfits docs; rc3's x86_64
+  CANFAR scorecard found the oversized native pool fixed in rc4):
   - GPU paths no CPU-only run has exercised: the `DevicePrefetcher` CUDA
     stream and event; `blocks` -> pinned -> CUDA
     (`test_blocks_to_cuda_through_the_prefetcher`); batched transform and
@@ -27,6 +28,13 @@ that closed them. Reconciled 2026-12-02, before the final 1.4.0 rc.
     VOSpace (`vos:`), and staging `/arc/projects/<project>` -> `/scratch`
     (harness `canfar_remote_lane.sh`, `TFH_FS_SOURCE`); `$PROJECT` ->
     `$SLURM_TMPDIR` on an Alliance cluster if one is available.
+  - Filtered reads on CPU-limited shared hosts: on CANFAR (8-CPU quota on a
+    64-CPU node) `table_large_where` is 1.2-1.5x slower than 1.3.3 at the
+    rc4 default of 8 threads, and faster with 1-2 (1.47 / 1.26 / 1.67 ms at
+    1 / 2 / 8 threads, harness `thread-sweep` lane). GitHub x86_64, aarch64
+    and macOS show rc3 faster than 1.3.3. Suspect: the pool's 100 us spin
+    then sleep, against 1.3.3's ATen OpenMP pool spinning 200 ms. A fix found
+    before 1.4.0 means an rc5.
   - Scorecards: re-run harness `final-1.4.0` on the final rc (it measured a
     pre-rc1 tree, so the `cli_*` cases predate the lazy CLI imports), and
     full scorecards on macOS arm64 and Linux aarch64
