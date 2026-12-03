@@ -117,6 +117,48 @@ def _expand_directories(items: list[str]) -> list[str]:
     return out
 
 
+# (source, cache root) -> its cache entry path, for warm calls; see
+# _verified_hits. Bounded: cleared past 65536 sources.
+_entries: dict[tuple[str, str], Path] = {}
+
+
+def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
+    """Each item's cache entry under *root*, when every item is a remote
+    source whose entry this process proved complete and that is unchanged
+    since (one ``stat`` each, like ``resolve_local_path``'s warm path).
+    ``None`` sends the call down the regular path.
+
+    A warm ``stage([url])`` paid ~160 us in the regular path (a sidecar read,
+    a magic read, three stats) where 1.3.3's ``resolve_local_path`` paid 8 us,
+    and a cached two-column table read over HTTP was 1.17x slower than 1.3.3.
+    """
+    from torchfits import _cache_store as store
+    from torchfits._sources import is_fetchable_url, open_source
+
+    key_root = os.fspath(root)
+    hits: dict[str, Path] = {}
+    for item in items:
+        if not is_fetchable_url(item):
+            return None
+        dest = _entries.get((item, key_root))
+        if dest is None:
+            source = open_source(item)
+            try:
+                dest = store.entry_path(source.cache_key, root)
+            finally:
+                source.release()
+            if len(_entries) > 65536:
+                _entries.clear()
+            _entries[(item, key_root)] = dest
+        if not store.is_verified(dest):
+            return None
+        hits[item] = dest
+    for dest in hits.values():
+        store.touch(dest)
+        store.count("remote_hits")
+    return {item: str(dest) for item, dest in hits.items()}
+
+
 def _local_rank() -> int:
     for name in ("LOCAL_RANK", "SLURM_LOCALID", "OMPI_COMM_WORLD_LOCAL_RANK"):
         raw = os.environ.get(name, "")
@@ -227,9 +269,27 @@ def stage(
         items = [os.fspath(s) for s in sources]
     unique = list(dict.fromkeys(_expand_directories(items)))
     root = Path(to).expanduser() if to is not None else None
-    if root is not None:
-        root.mkdir(parents=True, exist_ok=True)
     target_root = root if root is not None else store.tiers()[0].root
+    if (
+        not (pin or refresh or manifest or cleanup or progress is not None)
+        and layout is None
+        and (root is not None or len(store.tiers()) == 1)
+    ):
+        started = time.perf_counter()
+        hits = _verified_hits(unique, target_root)
+        if hits is not None:
+            return StageResult(
+                hits,
+                root=str(target_root),
+                fetched=[],
+                bytes_fetched=0,
+                seconds=time.perf_counter() - started,
+                manifest=None,
+                cleanup=False,
+                created=[],
+            )
+    if root is not None and not root.is_dir():
+        root.mkdir(parents=True, exist_ok=True)
 
     lock = threading.Lock()
     results: dict[str, str] = {}
@@ -255,24 +315,29 @@ def stage(
         if error is None:
             assert path is not None
             try:
-                fresh = store.fresh_sidecar(path) if fetched else None
-                meta = fresh if fresh is not None else store.read_sidecar(path)
+                # The sidecar is read only for a pin or a manifest record: on
+                # a warm hit it cost more than the rest of the call.
+                meta: dict[str, Any] = {}
+                if pin or manifest:
+                    fresh = store.fresh_sidecar(path) if fetched else None
+                    meta = fresh if fresh is not None else store.read_sidecar(path)
                 if pin:
                     if not meta.get("pinned"):
                         store.set_pinned(path, True)
                         meta = store.read_sidecar(path)  # the sidecar just changed
                 elif not fetched:
                     store.touch(path)  # a fresh entry's sidecar is already new
-                size = meta.get("size")
-                record = {
-                    "source": shown,
-                    "path": str(path),
-                    "size": size if isinstance(size, int) else path.stat().st_size,
-                    "version": meta.get("version"),
-                    "datasum": meta.get("datasum"),
-                    "fetched": fetched,
-                    "pinned": bool(meta.get("pinned")),
-                }
+                if manifest:
+                    size = meta.get("size")
+                    record = {
+                        "source": shown,
+                        "path": str(path),
+                        "size": size if isinstance(size, int) else path.stat().st_size,
+                        "version": meta.get("version"),
+                        "datasum": meta.get("datasum"),
+                        "fetched": fetched,
+                        "pinned": bool(meta.get("pinned")),
+                    }
                 if layout is not None:
                     from torchfits import _decoded
 

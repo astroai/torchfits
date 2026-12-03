@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+- staging: Serve warm stage() hits with one stat each
+  (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
+  resolve_local_path, and a cached two-column table read over HTTP was 1.17x
+  slower than in 1.3.3)
+
 ## [1.4.0rc4] — 2026-12-03
 
 ### Changed

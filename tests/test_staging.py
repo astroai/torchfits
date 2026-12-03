@@ -433,3 +433,53 @@ def test_warm_resolve_of_a_verified_entry_reads_nothing(tmp_path, caches):
     ) as checked:
         assert remote.resolve_local_path(url) == local
     assert checked.call_count == 1
+
+
+def test_warm_stage_of_verified_entries_reads_nothing(tmp_path, caches):
+    """A warm ``stage(urls)`` returns entries this process proved complete
+    with one stat each (no sidecar or magic read, no transfer); a pin, a
+    changed file or a vanished one goes down the regular path."""
+    import os
+
+    from torchfits import staging
+
+    sources = _write_images(tmp_path / "srv", 2)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    urls = [f"https://example.test/{p.name}" for p in sources]
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        first = torchfits.stage(urls)
+    assert len(hits) == 2
+    with (
+        mock.patch.object(store, "ensure", side_effect=AssertionError("ensure")),
+        mock.patch.object(store, "read_sidecar", side_effect=AssertionError("read")),
+        mock.patch.object(
+            store, "looks_like_fits_payload", side_effect=AssertionError("magic")
+        ),
+    ):
+        warm = torchfits.stage(urls)
+    assert warm.paths == first.paths and warm.fetched == []
+
+    fast: list[object] = []
+    real = staging._verified_hits
+
+    def spy(items, root):
+        fast.append(real(items, root))
+        return fast[-1]
+
+    with mock.patch.object(staging, "_verified_hits", side_effect=spy):
+        torchfits.stage(urls, pin=True)
+        assert fast == []  # a pin writes sidecars: never the fast path
+        assert store.read_sidecar(Path(first.paths[0]))["pinned"] is True
+
+        changed = Path(first.paths[0])
+        st = changed.stat()
+        os.utime(changed, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        assert torchfits.stage(urls).paths == first.paths
+        assert fast[-1] is None  # one changed entry: the whole call re-checks
+
+        os.unlink(first.paths[1])
+        with _serve(blobs, hits):
+            again = torchfits.stage(urls)
+        assert fast[-1] is None
+    assert again.fetched == [urls[1]] and Path(again.paths[1]).is_file()

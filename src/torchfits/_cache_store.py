@@ -1655,7 +1655,11 @@ def fill(
 
 def entry_is_complete_for(source: Source, entry: Path) -> bool:
     """A cached *entry* is usable for *source* (complete; current for files)."""
-    if source.require_fits_magic or looks_like_fits_payload(entry):
+    # An entry this process proved complete and that has not changed since
+    # (one stat) needs no magic read: warm stage() hits were paying one.
+    if not is_verified(entry) and (
+        source.require_fits_magic or looks_like_fits_payload(entry)
+    ):
         if not entry_is_complete(entry):
             return False
     from torchfits._sources.fs import FileSource
@@ -1695,7 +1699,11 @@ def ensure(
     """
     root = cache_dir if cache_dir is not None else tiers()[0].root
     dest = entry_path(source.cache_key, root)
-    if not refresh and dest.is_file() and entry_is_complete_for(source, dest):
+    if (
+        not refresh
+        and (is_verified(dest) or dest.is_file())
+        and entry_is_complete_for(source, dest)
+    ):
         touch(dest)
         count("remote_hits")
         return dest, False
