@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.4.0rc4] — 2026-12-03
+
+### Changed
+- Gather filtered rows on the calling thread unless there are many
+  (the revert of the Performance entry below, before release: it did not
+  change filtered-read timings on CANFAR or macOS, so 1.4.0 does not have it)
 ### Fixed
 - staging: Serve warm stage() hits with one stat each
   (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
@@ -18,14 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the operator resolved once per scan. On a CANFAR Xeon, where= on 200k
   rows timed 0.91-1.08x of 1.3.3 against 1.00-1.28x for rc4 built the same
   way, in all six paired runs)
-
-## [1.4.0rc4] — 2026-12-03
-
-### Changed
-- Gather filtered rows on the calling thread unless there are many
-  (the revert of the Performance entry below, before release: it did not
-  change filtered-read timings on CANFAR or macOS, so 1.4.0 does not have it)
-### Fixed
 - parallel: Size the native pool by the CPUs the process may use
   (on Linux the affinity mask and the cgroup CPU quota, not every CPU of the
   node: an 8-CPU container on a 192-CPU node ran a 64-thread pool, the cap, and
