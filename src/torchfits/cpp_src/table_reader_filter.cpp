@@ -16,6 +16,14 @@
 
 namespace torchfits {
 
+namespace {
+// Matching rows gathered per pool chunk. A gather is a few nanoseconds per
+// row, so a chunk of 2048 rows was cheaper than waking the worker that ran
+// it: on an 8-CPU container a 16k-row gather fanned out to 8 threads ran
+// slower than on one. Gathers this small now stay on the calling thread.
+constexpr long kGatherGrainRows = 1L << 15;
+}  // namespace
+
 // Filtered reading over the row window [start_row, start_row + num_rows)
 // (1-based; num_rows = -1 means through the last row). The predicate is
 // evaluated only inside the window, so a windowed scan maps and compares
@@ -697,7 +705,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         if (col.type == FITSColumnType::LOGICAL) {
             bool* out_bool = static_cast<bool*>(out_tensor.data_ptr());
             const long repeat = std::max(1L, (long)col.repeat);
-            native::parallel_for(0, num_valid, 2048, [&](long start, long end) {
+            native::parallel_for(0, num_valid, kGatherGrainRows, [&](long start, long end) {
                 for (long k = start; k < end; k++) {
                     const uint8_t* src =
                         data_ptr + valid_indices[k] * row_width_bytes_ + col.byte_offset;
@@ -715,7 +723,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         if (col.type == FITSColumnType::BIT) {
             bool* out_bool = static_cast<bool*>(out_tensor.data_ptr());
             const long repeat = std::max(1L, (long)col.repeat);
-            native::parallel_for(0, num_valid, 2048, [&](long start, long end) {
+            native::parallel_for(0, num_valid, kGatherGrainRows, [&](long start, long end) {
                 for (long k = start; k < end; k++) {
                     const uint8_t* row_in =
                         data_ptr + valid_indices[k] * row_width_bytes_ + col.byte_offset;
@@ -733,7 +741,7 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         // Parallel gathering with contiguous block detection.
         // Each thread processes a disjoint range of valid_indices and writes
         // to output at deterministic offsets, so no synchronization needed.
-        native::parallel_for(0, num_valid, 2048, [&](long start, long end) {
+        native::parallel_for(0, num_valid, kGatherGrainRows, [&](long start, long end) {
             long k = start;
             while (k < end) {
                 long run_start_k = k;
