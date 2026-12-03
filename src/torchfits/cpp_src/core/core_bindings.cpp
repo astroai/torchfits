@@ -95,6 +95,8 @@ NB_MODULE(_core, m) {
     // differ from the identity the module itself was compiled with.
     m.def("core_library_build_id", []() { return std::string(d::core_library_build_id()); });
     m.def("thread_count", []() { return c::thread_count(); });
+    // CPUs this process may run on: affinity mask and cgroup quota on Linux.
+    m.def("usable_cpus", []() { return c::usable_cpus(); });
     // Run-time cap on the threads one native parallel loop may use (CLI -j;
     // 0 removes it). Process-wide; the pool keeps its size.
     m.def("set_thread_limit", [](int threads) { c::set_thread_limit(threads); },

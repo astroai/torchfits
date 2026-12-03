@@ -595,11 +595,10 @@ std::vector<native::Tensor> read_images_batch(const std::vector<std::string>& pa
         }
     } else {
         // Cap workers: one thread per file exhausts threads/stack on large
-        // batches (10k files = 10k threads). Strided dispatch over a
-        // hardware-sized pool; error scan below stays index-ordered, so the
+        // batches (10k files = 10k threads). Strided dispatch over one thread
+        // per usable CPU; error scan below stays index-ordered, so the
         // reported failure is identical to the serial path.
-        size_t max_workers = std::thread::hardware_concurrency();
-        if (max_workers == 0) max_workers = 4;
+        size_t max_workers = static_cast<size_t>(core::usable_cpus());
         max_workers = std::min(max_workers, n - 1);
         std::vector<std::thread> threads;
         threads.reserve(max_workers);

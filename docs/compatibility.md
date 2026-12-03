@@ -297,7 +297,7 @@ variables are listed with their effect under
 
 | Setting | Default | Why |
 |---|---|---|
-| `TORCHFITS_NUM_THREADS` | hardware concurrency, capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores. One process-wide pool, so `DataLoader` workers and CLI `-J` share it instead of multiplying threads. |
+| `TORCHFITS_NUM_THREADS` | the CPUs the process may use (on Linux the affinity mask and cgroup CPU quota, so a container's share, not its node's), capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores. One process-wide pool, so `DataLoader` workers and CLI `-J` share it instead of multiplying threads. |
 | CLI `-j` / `--jobs` | `0` = all cores | Intra-file threads for one file at a time. Output does not depend on it (byte-identical compressed files). |
 | CLI `-J` / `--file-jobs` | `0` = all cores when 2+ files, else 1 | Files are independent; each worker caps PyTorch to one intra-op thread so the two knobs do not oversubscribe. |
 
