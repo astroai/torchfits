@@ -99,8 +99,13 @@ platform without a published wheel. The build itself needs no PyTorch.
 === "Linux"
 
     ```bash
-    sudo apt install build-essential cmake ninja-build
+    sudo apt install build-essential cmake ninja-build zlib1g-dev
+    # optional: BZIP2_1 and .bz2 files, https/ftps URLs
+    sudo apt install libbz2-dev libcurl4-openssl-dev
     ```
+
+    CFITSIO needs the zlib headers. In a conda or pixi environment, its
+    `zlib` and `bzip2` packages serve instead.
 
 === "macOS"
 
