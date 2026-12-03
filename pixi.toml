@@ -103,11 +103,6 @@ check-stub = "python scripts/gen_native_stub.py --check"
 wheel-smoke = "rm -rf dist/wheel-smoke && python -m pip wheel . --no-build-isolation --no-deps -w dist/wheel-smoke && python scripts/check_wheel_contents.py dist/wheel-smoke/*.whl"
 # Verify the committed version and PyTorch floor match scripts/torch_support.json.
 check-lane = "python scripts/release_lane.py --check"
-# `.cursor/skills` and `.cursor/hooks` are canonical and tracked; `.agents/` and
-# `.codex/` are installed copies that .gitignore excludes. Run this after editing
-# the canonical tree so a client never loads a stale skill under the same name.
-agent-home = "python scripts/sync_agent_home.py"
-agent-home-check = "python scripts/sync_agent_home.py --check"
 # Merge conventional commits into the changelog's Unreleased section
 # (scripts/update_changelog.py --release stamps it when cutting a release).
 changelog-update = "python scripts/update_changelog.py"

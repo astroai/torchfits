@@ -48,10 +48,6 @@ jobs:
       # somebody wrote a bad sentence.
       - name: Docs integrity
         run: pytest tests/test_docs_integrity.py tests/test_package_isolation.py -q
-      # `.agents/` and `.codex/` are installed, gitignored copies of the
-      # tracked `.cursor/` tree; drift means a client would load a stale skill.
-      - name: Agent-home copies match .cursor
-        run: python scripts/sync_agent_home.py --check
       # check_docs_links.py crawls site/. The push jobs build it first; this
       # scheduled job was calling the checker against a checkout that has no site/.
       - name: Zensical build

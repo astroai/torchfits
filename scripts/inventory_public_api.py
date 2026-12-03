@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[1]
 
 # Doc symbols that belong to a submodule rather than the root package. Names
 # absent from docs/api.md never reach this filter, so most entries here are inert

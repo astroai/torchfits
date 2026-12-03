@@ -126,8 +126,8 @@ suite, then `release-gate`, which includes `docs-contract` and `docs-links`).
 CI tests `torch_tested` (`TORCH_TESTED_PIN`) on every Python and the floor
 (`TORCH_MIN_PIN`) on Python 3.13.
 
-Before a minor release's first rc, run the public-API freeze review
-(`.cursor/skills/release-api-freeze-review/`) and fix drift between
+Before a minor release's first rc, list the public API
+(`python scripts/inventory_public_api.py`) and fix drift between
 `docs/api*.md` and the exported surface.
 
 ## 4. Benchmark evidence
