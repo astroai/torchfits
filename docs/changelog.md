@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
   resolve_local_path, and a cached two-column table read over HTTP was 1.17x
   slower than in 1.3.3)
+- table: Store only the matching rows of a where= scan
+  (the native scan value-initialized a 512 KB index block per call and
+  stored an index for every scanned row; it now builds a 64-row match mask
+  with the operator resolved once per scan. On a CANFAR Xeon, where= on 200k
+  rows timed 0.91-1.08x of 1.3.3 against 1.00-1.28x for rc4 built the same
+  way, in all six paired runs)
 
 ## [1.4.0rc4] — 2026-12-03
 

@@ -3,10 +3,13 @@
 // matching rows of each output column are gathered with their byte swap.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -15,6 +18,68 @@
 #include "hardware.h"
 
 namespace torchfits {
+
+namespace {
+
+// Appends to out[n...] the rows of [start, end) for which match(i) holds,
+// ascending. The predicate fills a 64-row mask with no branch on its result,
+// and only the set bits are stored: a selective filter writes its matches,
+// not one slot per scanned row.
+template <class Match>
+inline void emit_rows(long start, long end, long* out, size_t& n, Match match) {
+    long i = start;
+    for (; i + 64 <= end; i += 64) {
+        uint64_t mask = 0;
+        for (int b = 0; b < 64; ++b) {
+            mask |= static_cast<uint64_t>(match(i + b)) << b;
+        }
+        while (mask != 0) {
+            out[n++] = i + std::countr_zero(mask);
+            mask &= mask - 1;
+        }
+    }
+    for (; i < end; ++i) {
+        out[n] = i;
+        n += match(i) ? 1 : 0;
+    }
+}
+
+// emit_rows for `load(i) <op> target`, with the operator chosen once per
+// call rather than per row. A float NE excludes NaN (IEEE NaN != x is true;
+// SQL leaves that comparison unknown).
+template <class Load, class T>
+inline void emit_compare(FilterOp op, long start, long end, long* out, size_t& n,
+                         Load load, T target) {
+    switch (op) {
+        case FilterOp::EQ:
+            emit_rows(start, end, out, n, [&](long i) { return load(i) == target; });
+            break;
+        case FilterOp::NE:
+            if constexpr (std::is_floating_point_v<T>) {
+                emit_rows(start, end, out, n, [&](long i) {
+                    const T v = load(i);
+                    return (v != target) & (v == v);
+                });
+            } else {
+                emit_rows(start, end, out, n, [&](long i) { return load(i) != target; });
+            }
+            break;
+        case FilterOp::GT:
+            emit_rows(start, end, out, n, [&](long i) { return load(i) > target; });
+            break;
+        case FilterOp::LT:
+            emit_rows(start, end, out, n, [&](long i) { return load(i) < target; });
+            break;
+        case FilterOp::GE:
+            emit_rows(start, end, out, n, [&](long i) { return load(i) >= target; });
+            break;
+        case FilterOp::LE:
+            emit_rows(start, end, out, n, [&](long i) { return load(i) <= target; });
+            break;
+    }
+}
+
+}  // namespace
 
 // Filtered reading over the row window [start_row, start_row + num_rows)
 // (1-based; num_rows = -1 means through the last row). The predicate is
@@ -417,201 +482,89 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         // Scan body over rows [start, end): appends the matching row indices,
         // ascending, at out[n...] (room for end - start of them). The blocks
         // below run it in parallel and join the blocks in row order, which
-        // the result assembly relies on.
+        // the result assembly relies on. Each comparison feeds emit_rows, so
+        // only matching rows are stored and no branch depends on a row.
         auto scan_chunk = [&](long start, long end, long* out, size_t& n) {
-            if (ctx.is_int) {
-                if (op == FilterOp::EQ || op == FilterOp::NE) {
-                    // Raw-byte EQ/NE is exact only when the literal fits
-                    // int32 storage; an out-of-range literal can never equal
-                    // (EQ) / always differs from (NE) any int32 cell.
-                    if (!ctx.target_fits_storage) {
-                        if (op == FilterOp::NE) {
-                            for (long i = start; i < end; i++) out[n++] = i;
-                        }
-                    } else {
-                        const int32_t pre_swapped = (int32_t)pre_swapped_target_int;
-                        if (op == FilterOp::EQ) {
-                            for (long i = start; i < end; i++) {
-                                const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                                uint32_t raw; std::memcpy(&raw, val_ptr, 4);
-                                out[n] = i; n += (raw == (uint32_t)pre_swapped) ? 1 : 0;
-                            }
-                        } else {
-                            for (long i = start; i < end; i++) {
-                                const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                                uint32_t raw; std::memcpy(&raw, val_ptr, 4);
-                                out[n] = i; n += (raw != (uint32_t)pre_swapped) ? 1 : 0;
-                            }
-                        }
-                    }
+            auto cell = [&](long i) -> const uint8_t* {
+                return data_ptr + i * row_width_bytes_ + offset;
+            };
+            auto raw16 = [&](long i) { uint16_t v; std::memcpy(&v, cell(i), 2); return v; };
+            auto raw32 = [&](long i) { uint32_t v; std::memcpy(&v, cell(i), 4); return v; };
+            auto raw64 = [&](long i) { uint64_t v; std::memcpy(&v, cell(i), 8); return v; };
+            const bool eq_ne = op == FilterOp::EQ || op == FilterOp::NE;
+            if ((ctx.is_int || ctx.is_short) && eq_ne && !ctx.target_fits_storage) {
+                // Raw-byte EQ/NE is exact only when the literal fits the
+                // integer storage; an out-of-range literal can never equal
+                // (EQ) / always differs from (NE) any cell.
+                if (op == FilterOp::NE) {
+                    for (long i = start; i < end; i++) out[n++] = i;
+                }
+            } else if (ctx.is_int) {
+                if (eq_ne) {
+                    // EQ/NE on the raw big-endian bytes against the
+                    // pre-swapped literal: no per-row byte swap.
+                    emit_compare(op, start, end, out, n, raw32,
+                                 (uint32_t)(int32_t)pre_swapped_target_int);
                 } else {
                     // Ordering: promote both sides to int64 so an out-of-range
                     // literal and unsigned offsets compare exactly (no int32
                     // truncation of the filter literal).
-                    const int64_t target = ctx.target_i;
-                    for (long i = start; i < end; i++) {
-                        const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                        uint32_t tmp; std::memcpy(&tmp, val_ptr, 4);
-                        const int64_t val = (int64_t)(int32_t)bswap_32(tmp);
-                        bool match = false;
-                        switch (op) {
-                            case FilterOp::GT: match = (val > target); break;
-                            case FilterOp::LT: match = (val < target); break;
-                            case FilterOp::GE: match = (val >= target); break;
-                            case FilterOp::LE: match = (val <= target); break;
-                            default: break;
-                        }
-                        out[n] = i; n += (match) ? 1 : 0;
-                    }
+                    emit_compare(op, start, end, out, n,
+                                 [&](long i) { return (int64_t)(int32_t)bswap_32(raw32(i)); },
+                                 ctx.target_i);
                 }
             } else if (ctx.is_short) {
-                if (op == FilterOp::EQ || op == FilterOp::NE) {
-                    // See the is_int branch: out-of-range literals make EQ
-                    // vacuously false and NE vacuously true.
-                    if (!ctx.target_fits_storage) {
-                        if (op == FilterOp::NE) {
-                            for (long i = start; i < end; i++) out[n++] = i;
-                        }
-                    } else {
-                        const int16_t pre_swapped = (int16_t)pre_swapped_target_int;
-                        if (op == FilterOp::EQ) {
-                            for (long i = start; i < end; i++) {
-                                const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                                uint16_t raw; std::memcpy(&raw, val_ptr, 2);
-                                out[n] = i; n += (raw == (uint16_t)pre_swapped) ? 1 : 0;
-                            }
-                        } else {
-                            for (long i = start; i < end; i++) {
-                                const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                                uint16_t raw; std::memcpy(&raw, val_ptr, 2);
-                                out[n] = i; n += (raw != (uint16_t)pre_swapped) ? 1 : 0;
-                            }
-                        }
-                    }
+                if (eq_ne) {
+                    emit_compare(op, start, end, out, n, raw16,
+                                 (uint16_t)(int16_t)pre_swapped_target_int);
                 } else {
-                    const int64_t target = ctx.target_i;
-                    for (long i = start; i < end; i++) {
-                        const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                        uint16_t tmp; std::memcpy(&tmp, val_ptr, 2);
-                        const int64_t val = (int64_t)(int16_t)bswap_16(tmp);
-                        bool match = false;
-                        switch (op) {
-                            case FilterOp::GT: match = (val > target); break;
-                            case FilterOp::LT: match = (val < target); break;
-                            case FilterOp::GE: match = (val >= target); break;
-                            case FilterOp::LE: match = (val <= target); break;
-                            default: break;
-                        }
-                        out[n] = i; n += (match) ? 1 : 0;
-                    }
+                    emit_compare(op, start, end, out, n,
+                                 [&](long i) { return (int64_t)(int16_t)bswap_16(raw16(i)); },
+                                 ctx.target_i);
                 }
             } else if (ctx.is_long) {
                 // int64 storage always fits the literal (val_i is int64); the
                 // uint16/uint32 TZERO convention never applies to LONG.
-                const int64_t pre_swapped = pre_swapped_target_int;
-                if (op == FilterOp::EQ) {
-                    for (long i = start; i < end; i++) {
-                        const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                        uint64_t raw; std::memcpy(&raw, val_ptr, 8);
-                        out[n] = i; n += (raw == (uint64_t)pre_swapped) ? 1 : 0;
-                    }
-                } else if (op == FilterOp::NE) {
-                    for (long i = start; i < end; i++) {
-                        const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                        uint64_t raw; std::memcpy(&raw, val_ptr, 8);
-                        out[n] = i; n += (raw != (uint64_t)pre_swapped) ? 1 : 0;
-                    }
+                if (eq_ne) {
+                    emit_compare(op, start, end, out, n, raw64,
+                                 (uint64_t)pre_swapped_target_int);
                 } else {
-                    const int64_t target = ctx.target_i;
-                    for (long i = start; i < end; i++) {
-                        const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                        uint64_t tmp; std::memcpy(&tmp, val_ptr, 8);
-                        const int64_t val = (int64_t)bswap_64(tmp);
-                        bool match = false;
-                        switch (op) {
-                            case FilterOp::GT: match = (val > target); break;
-                            case FilterOp::LT: match = (val < target); break;
-                            case FilterOp::GE: match = (val >= target); break;
-                            case FilterOp::LE: match = (val <= target); break;
-                            default: break;
-                        }
-                        out[n] = i; n += (match) ? 1 : 0;
-                    }
+                    emit_compare(op, start, end, out, n,
+                                 [&](long i) { return (int64_t)bswap_64(raw64(i)); },
+                                 ctx.target_i);
                 }
             } else if (ctx.is_float) {
-                const float target = (float)ctx.filter->val_d;
-                for (long i = start; i < end; i++) {
-                    uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                    uint32_t tmp; std::memcpy(&tmp, val_ptr, 4);
-                    tmp = bswap_32(tmp);
-                    float val; std::memcpy(&val, &tmp, 4);
-                    bool match = false;
-                    switch (op) {
-                        case FilterOp::EQ: match = (val == target); break;
-                        // IEEE NaN != x is true; SQL leaves that comparison unknown.
-                        case FilterOp::NE: match = (val != target) && (val == val); break;
-                        case FilterOp::GT: match = (val > target); break;
-                        case FilterOp::LT: match = (val < target); break;
-                        case FilterOp::GE: match = (val >= target); break;
-                        case FilterOp::LE: match = (val <= target); break;
-                    }
-                    out[n] = i; n += (match) ? 1 : 0;
-                }
+                emit_compare(op, start, end, out, n, [&](long i) {
+                    const uint32_t v = bswap_32(raw32(i));
+                    float f; std::memcpy(&f, &v, 4);
+                    return f;
+                }, (float)ctx.filter->val_d);
             } else if (ctx.is_double) {
-                const double target = ctx.filter->val_d;
-                for (long i = start; i < end; i++) {
-                    uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
-                    uint64_t tmp; std::memcpy(&tmp, val_ptr, 8);
-                    tmp = bswap_64(tmp);
-                    double val; std::memcpy(&val, &tmp, 8);
-                    bool match = false;
-                    switch (op) {
-                        case FilterOp::EQ: match = (val == target); break;
-                        case FilterOp::NE: match = (val != target) && (val == val); break;
-                        case FilterOp::GT: match = (val > target); break;
-                        case FilterOp::LT: match = (val < target); break;
-                        case FilterOp::GE: match = (val >= target); break;
-                        case FilterOp::LE: match = (val <= target); break;
-                    }
-                    out[n] = i; n += (match) ? 1 : 0;
-                }
-            } else {
-                // Fallback for byte type
-                for (long i = start; i < end; i++) {
-                    uint8_t* row_ptr = data_ptr + i * row_width_bytes_;
-                    uint8_t* val_ptr = row_ptr + ctx.offset;
-                    bool match = false;
-                    if (ctx.is_byte) {
-                        uint8_t val = *val_ptr;
-                        int64_t target = ctx.target_i;
-                        switch (op) {
-                            case FilterOp::EQ: match = (val == target); break;
-                            case FilterOp::NE: match = (val != target); break;
-                            case FilterOp::GT: match = (val > target); break;
-                            case FilterOp::LT: match = (val < target); break;
-                            case FilterOp::GE: match = (val >= target); break;
-                            case FilterOp::LE: match = (val <= target); break;
-                        }
-                    }
-                    out[n] = i; n += (match) ? 1 : 0;
-                }
+                emit_compare(op, start, end, out, n, [&](long i) {
+                    const uint64_t v = bswap_64(raw64(i));
+                    double d; std::memcpy(&d, &v, 8);
+                    return d;
+                }, ctx.filter->val_d);
+            } else if (ctx.is_byte) {
+                emit_compare(op, start, end, out, n,
+                             [&](long i) { return (int64_t)*cell(i); }, ctx.target_i);
             }
         };
 
         // Blocks of rows scanned in parallel, each into its own index list,
         // joined in block order (ascending rows, no sort or lock). The first
         // filter runs its typed scan; the others refine the rows it kept.
-        // Rows are emitted branch-free (a 50 % predicate made a per-row
-        // push_back a coin-flip branch).
+        // A worker's scratch block is left uninitialized: scan_chunk writes
+        // every slot it later reads.
         constexpr long kBlockRows = 1L << 16;
         const long nblocks = (row_end - row_begin + kBlockRows - 1) / kBlockRows;
         std::vector<std::vector<long>> block_hits(static_cast<size_t>(std::max(0L, nblocks)));
         native::parallel_for(0, nblocks, 1, [&](long first_block, long last_block) {
-            std::vector<long> block(static_cast<size_t>(kBlockRows));
+            std::unique_ptr<long[]> block(new long[static_cast<size_t>(kBlockRows)]);
             for (long bi = first_block; bi < last_block; ++bi) {
                 const long blk = row_begin + bi * kBlockRows;
                 size_t n = 0;
-                scan_chunk(blk, std::min(row_end, blk + kBlockRows), block.data(), n);
+                scan_chunk(blk, std::min(row_end, blk + kBlockRows), block.get(), n);
                 // AND: every further filter narrows the rows the first kept.
                 for (size_t c = 1; c < ctxs.size() && n > 0; ++c) {
                     size_t kept = 0;
@@ -622,16 +575,19 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                     }
                     n = kept;
                 }
-                block_hits[static_cast<size_t>(bi)].assign(
-                    block.begin(), block.begin() + static_cast<std::ptrdiff_t>(n));
+                block_hits[static_cast<size_t>(bi)].assign(block.get(), block.get() + n);
             }
         });
-        size_t total_hits = 0;
-        for (const auto& hits : block_hits) total_hits += hits.size();
-        valid_indices.reserve(total_hits);
-        for (auto& hits : block_hits) {
-            valid_indices.insert(valid_indices.end(), hits.begin(), hits.end());
-            std::vector<long>().swap(hits);
+        if (block_hits.size() == 1) {
+            valid_indices = std::move(block_hits[0]);
+        } else {
+            size_t total_hits = 0;
+            for (const auto& hits : block_hits) total_hits += hits.size();
+            valid_indices.reserve(total_hits);
+            for (auto& hits : block_hits) {
+                valid_indices.insert(valid_indices.end(), hits.begin(), hits.end());
+                std::vector<long>().swap(hits);
+            }
         }
     }
 
