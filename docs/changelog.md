@@ -18,8 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (on Linux the affinity mask and the cgroup CPU quota, not every CPU of the
   node: an 8-CPU container on a 64-CPU node ran a 64-thread pool, and
   tile-compressed cutouts there were 1.7x slower than in 1.3.3)
+- build: Link the conda libbz2 when the system has none
+  (a source build in a conda or pixi environment on Linux without
+  libbz2-dev failed to configure the vendored CFITSIO)
 ### Performance
 - table: Gather filtered rows on the calling thread unless there are many
+- parallel: Idle pool workers spin 2 ms before sleeping
+  (on a busy shared host a 100 us spin made each call of a table decode or
+  filtered read pay a thread wake-up: `where` filters on CANFAR were 1.2x
+  slower than in 1.3.3, and are level with it now)
 
 ## [1.4.0rc3] — 2026-12-02
 

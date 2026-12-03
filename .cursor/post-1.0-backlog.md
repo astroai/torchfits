@@ -28,13 +28,12 @@ that closed them. Reconciled 2026-12-02, before the final 1.4.0 rc.
     VOSpace (`vos:`), and staging `/arc/projects/<project>` -> `/scratch`
     (harness `canfar_remote_lane.sh`, `TFH_FS_SOURCE`); `$PROJECT` ->
     `$SLURM_TMPDIR` on an Alliance cluster if one is available.
-  - Filtered reads on CPU-limited shared hosts: on CANFAR (8-CPU quota on a
-    64-CPU node) `table_large_where` is 1.2-1.5x slower than 1.3.3 at the
-    rc4 default of 8 threads, and faster with 1-2 (1.47 / 1.26 / 1.67 ms at
-    1 / 2 / 8 threads, harness `thread-sweep` lane). GitHub x86_64, aarch64
-    and macOS show rc3 faster than 1.3.3. Suspect: the pool's 100 us spin
-    then sleep, against 1.3.3's ATen OpenMP pool spinning 200 ms. A fix found
-    before 1.4.0 means an rc5.
+  - Filtered reads on CPU-limited shared hosts: resolved in rc4. On CANFAR
+    (8-CPU quota on a 64-CPU node) `table_large_where` was 1.2-1.5x slower
+    than 1.3.3: the pool's 100 us spin made each call pay a thread wake-up,
+    which costs more than the work on a busy shared node. The 2 ms spin
+    brings it level (1.02x; 100 us 1.21x, 20 ms 0.99x, 200 ms 0.92x in one
+    session, harness `thread-sweep` lane). Confirm on the rc4 scorecard.
   - Scorecards: re-run harness `final-1.4.0` on the final rc (it measured a
     pre-rc1 tree, so the `cli_*` cases predate the lazy CLI imports), and
     full scorecards on macOS arm64 and Linux aarch64
