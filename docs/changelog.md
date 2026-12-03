@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.4.0rc4] — 2026-12-03
+
+### Changed
+- Gather filtered rows on the calling thread unless there are many
+  (the revert of the Performance entry below, before release: it did not
+  change filtered-read timings on CANFAR or macOS, so 1.4.0 does not have it)
+### Fixed
+- parallel: Size the native pool by the CPUs the process may use
+  (on Linux the affinity mask and the cgroup CPU quota, not every CPU of the
+  node: an 8-CPU container on a 64-CPU node ran a 64-thread pool, and
+  tile-compressed cutouts there were 1.7x slower than in 1.3.3)
+### Performance
+- table: Gather filtered rows on the calling thread unless there are many
+
 ## [1.4.0rc3] — 2026-12-02
 
 ### Changed
@@ -2128,7 +2142,8 @@ README, API reference, roadmap, and parity matrix for supported behavior.
 [0.2.1]: https://github.com/astroai/torchfits/releases/tag/v0.2.1
 [0.3.0]: https://github.com/astroai/torchfits/releases/tag/v0.3.0
 [0.3.1]: https://github.com/astroai/torchfits/releases/tag/v0.3.1
-[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.0rc3...HEAD
+[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.0rc4...HEAD
+[1.4.0rc4]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc4
 [1.4.0rc3]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc3
 [1.4.0rc2]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc2
 [1.4.0rc1]: https://github.com/sfabbro/torchfits/tree/v1.4.0rc1
