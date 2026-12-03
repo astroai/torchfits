@@ -463,9 +463,10 @@ grain (`native::parallel_for` in `native_tensor.h`). Work smaller than one grain
 runs inline on the calling thread. Otherwise the caller claims chunks alongside
 the workers (so a nested `parallel_for` on the calling thread cannot deadlock
 on workers the outer call owns, and a slow or late worker just takes fewer
-chunks), and idle workers poll for about 100 µs before sleeping, so the
-one-call-per-column pattern of a table decode does not pay a thread wake-up per
-column. The XOR parallel branch starts at 256 KiB and uses 1 MiB chunks.
+chunks), and idle workers poll for about 2 ms before sleeping, so the
+one-call-per-column pattern of a table decode, and the scan-then-gather of a
+filtered read, do not pay a thread wake-up per call (on a busy shared host a
+wake-up costs more than the work). The XOR parallel branch starts at 256 KiB and uses 1 MiB chunks.
 `TORCHFITS_NUM_THREADS` sizes the core pool; `torch.set_num_threads` does not
 affect it. `torchfits._core.set_thread_limit(n)` caps how many of its threads one
 call may use at run time (the CLI's `-j` sets it; `0` removes the cap).
