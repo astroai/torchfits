@@ -34,8 +34,6 @@ header_cards_cache: OrderedDict[
     tuple[str, int], tuple[Any, tuple[tuple[str, Any, str], ...]]
 ] = OrderedDict()
 hdu_type_cache: OrderedDict[tuple[str, int], str | None] = OrderedDict()
-cold_nommap_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
-auto_mmap_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
 auto_hdu_cache: OrderedDict[Any, Any] = OrderedDict()
 _HEADER_CARDS_CACHE_MAX = 128
 # Resolved plans for repeated plain image reads (the small-read fast path in
@@ -671,10 +669,6 @@ def _invalidate_path_caches_locked(path: str) -> None:
         header_cards_cache.pop(key, None)
     for key in [key for key in hdu_type_cache.keys() if _same_file(key[0])]:
         hdu_type_cache.pop(key, None)
-    for key in [key for key in cold_nommap_cache.keys() if _same_file(key[0])]:
-        cold_nommap_cache.pop(key, None)
-    for key in [key for key in auto_mmap_cache.keys() if _same_file(key[0])]:
-        auto_mmap_cache.pop(key, None)
     _drop_small_read_plans(_same_file)
 
     for key in [
@@ -729,8 +723,6 @@ def clear_python_caches(
         if meta:
             image_meta_cache.clear()
             header_cards_cache.clear()
-            cold_nommap_cache.clear()
-            auto_mmap_cache.clear()
             small_read_plans.clear()
             from . import gz_index
 

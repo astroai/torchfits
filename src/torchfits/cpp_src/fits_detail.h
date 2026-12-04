@@ -416,34 +416,64 @@ inline native::Tensor read_tensor_canonical(
         }
     }
 
-    // Multi-byte mmap fast path — SIMD endian convert while copying (all sizes).
-    const bool multi_byte_mmap_ok =
-        use_mmap && !compressed &&
+    // Multi-byte uncompressed pixels, raw or under an unsigned BZERO
+    // convention: big-endian to host order (plus the unsigned offset) with
+    // the SIMD kernels, from a pread into the tensor (in place) or from a
+    // mapping of the file. Either beats CFITSIO's fits_read_img, which reads
+    // through its 2880-byte buffers and converts BZERO-unsigned pixels in a
+    // scalar loop (2.3x the SIMD path for uint16 on arm64).
+    size_t elem_size = 0;
+    switch (bitpix) {
+        case SHORT_IMG: elem_size = sizeof(uint16_t); break;
+        case LONG_IMG:
+        case FLOAT_IMG: elem_size = sizeof(uint32_t); break;
+        case LONGLONG_IMG:
+        case DOUBLE_IMG: elem_size = sizeof(uint64_t); break;
+        default: break;
+    }
+    const bool multi_byte_raw_ok =
+        elem_size > 0 && raw_fd != -1 && !compressed &&
         (!scaled || unsigned_short || unsigned_long || unsigned_longlong) &&
         !has_cfitsio_extended_filename_syntax(path);
-    if (multi_byte_mmap_ok) {
-        size_t elem_size = 0;
-        switch (bitpix) {
-            case SHORT_IMG: elem_size = sizeof(uint16_t); break;
-            // LONG_IMG: enable for both plain int32 and unsigned_long.
-            // The unsigned offset (+2147483648u) is applied only when
-            // unsigned_long is true — see the bswap dispatch below.
-            case LONG_IMG: elem_size = sizeof(uint32_t); break;
-            case LONGLONG_IMG: elem_size = sizeof(uint64_t); break;
-            // FLOAT_IMG: bswap_32 is identical to int32 — the raw bits are
-            // the same 4-byte big-endian pattern regardless of interpretation.
-            case FLOAT_IMG: elem_size = sizeof(uint32_t); break;
-            case DOUBLE_IMG: elem_size = sizeof(uint64_t); break;
-            default: break;
-        }
-        if (elem_size > 0) {
-            int status = 0;
-            LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-            fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-            if (status == 0 && data_offset > 0 && raw_fd != -1) {
-                const size_t nbytes = static_cast<size_t>(nelements) * elem_size;
+    if (multi_byte_raw_ok) {
+        const size_t n = static_cast<size_t>(nelements);
+        const size_t nbytes = n * elem_size;
+        auto convert = [&](const void* src, void* dst) {
+            if (host_is_little_endian()) {
+                if (elem_size == sizeof(uint16_t)) {
+                    if (unsigned_short) {
+                        internal::bswap16_copy_u16_offset(src, dst, n, static_cast<uint16_t>(32768));
+                    } else {
+                        internal::bswap16_copy(src, dst, n);
+                    }
+                } else if (elem_size == sizeof(uint32_t)) {
+                    if (unsigned_long) {
+                        internal::bswap32_copy_u32_offset(src, dst, n, 2147483648u);
+                    } else {
+                        internal::bswap32_copy(src, dst, n);
+                    }
+                } else {
+                    internal::bswap64_copy(src, dst, n);
+                }
+            } else if (src != dst) {
+                std::memcpy(dst, src, nbytes);
+            }
+            if (unsigned_longlong) {
+                flip_sign_bit_u64(static_cast<uint64_t*>(dst), n);
+            }
+        };
+        int status = 0;
+        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
+        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
+        if (status == 0 && data_offset > 0 && nbytes > 0) {
+            if (!use_mmap) {
+                if (read_region_via_fd(raw_fd, static_cast<off_t>(data_offset), tensor.data_ptr(), nbytes)) {
+                    convert(tensor.data_ptr(), tensor.data_ptr());
+                    return tensor;
+                }
+            } else {
                 struct stat sb {};
-                if (nbytes > 0 && fstat(raw_fd, &sb) == 0 &&
+                if (fstat(raw_fd, &sb) == 0 &&
                     static_cast<size_t>(sb.st_size) >= static_cast<size_t>(data_offset) + nbytes) {
                     static const long kPageSize = sysconf(_SC_PAGESIZE);
                     const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
@@ -457,46 +487,8 @@ inline native::Tensor read_tensor_canonical(
 #if defined(MADV_WILLNEED)
                         madvise(map_ptr, map_len, MADV_WILLNEED);
 #endif
-                        const size_t src_offset = static_cast<size_t>(data_offset - page_offset);
-                        if (host_is_little_endian()) {
-                            if (elem_size == sizeof(uint16_t)) {
-                                const auto* src = reinterpret_cast<const uint16_t*>(
-                                    static_cast<const uint8_t*>(map_ptr) + src_offset);
-                                auto* dst = static_cast<uint16_t*>(tensor.data_ptr());
-                                if (unsigned_short) {
-                                    internal::bswap16_copy_u16_offset(
-                                        src, dst, static_cast<size_t>(nelements),
-                                        static_cast<uint16_t>(32768));
-                                } else {
-                                    internal::bswap16_copy(
-                                        src, dst, static_cast<size_t>(nelements));
-                                }
-                            } else if (elem_size == sizeof(uint32_t)) {
-                                const auto* src = reinterpret_cast<const uint32_t*>(
-                                    static_cast<const uint8_t*>(map_ptr) + src_offset);
-                                auto* dst = static_cast<uint32_t*>(tensor.data_ptr());
-                                if (unsigned_long) {
-                                    internal::bswap32_copy_u32_offset(
-                                        src, dst, static_cast<size_t>(nelements),
-                                        2147483648u);
-                                } else {
-                                    internal::bswap32_copy(
-                                        src, dst, static_cast<size_t>(nelements));
-                                }
-                            } else if (elem_size == sizeof(uint64_t)) {
-                                const auto* src = reinterpret_cast<const uint64_t*>(
-                                    static_cast<const uint8_t*>(map_ptr) + src_offset);
-                                auto* dst = static_cast<uint64_t*>(tensor.data_ptr());
-                                internal::bswap64_copy(
-                                    src, dst, static_cast<size_t>(nelements));
-                            }
-                        } else {
-                            std::memcpy(tensor.data_ptr(), static_cast<const uint8_t*>(map_ptr) + src_offset, nbytes);
-                        }
-                        if (unsigned_longlong) {
-                            flip_sign_bit_u64(static_cast<uint64_t*>(tensor.data_ptr()),
-                                              static_cast<size_t>(nelements));
-                        }
+                        convert(static_cast<const uint8_t*>(map_ptr) + (data_offset - page_offset),
+                                tensor.data_ptr());
                         munmap(map_ptr, map_len);
                         return tensor;
                     }

@@ -283,7 +283,7 @@ variables are listed with their effect under
 
 | Setting | Default | Why |
 |---|---|---|
-| `mmap=` on image reads | `"auto"` | Memory-maps small files (under 1 MiB), tile-compressed images and `BITPIX` 8 / 64 / -64 images; reads larger `BITPIX` 16 / 32 / -32 images with a direct `pread` into the output tensor. Those need a byte swap anyway, and copying them once into fresh memory avoids faulting in a mapping that the swap would touch a second time. `True` / `False` force one path. |
+| `mmap=` on image reads | `"auto"` | Reads an uncompressed image with one `pread` into the output tensor and converts it in place (byte swap, unsigned offset). Tile-compressed images are decoded from CFITSIO reads and never mapped. `True` maps an uncompressed image and converts while copying; `False` is the same as `"auto"`. |
 | `mmap=` on table reads | `"auto"` (on) / `True` | Tables are read by column runs over the mapped file with a parallel byte swap; `mmap=False` reads the projection in parallel tiles instead (for filesystems where mapping is slow). |
 | `decode_errors=` | `"strict"` | A byte the encoding cannot decode raises `UnicodeDecodeError` naming the column instead of changing string values silently; `"replace"` / `"ignore"` opt into a lossy decode. |
 | `shape_cells=` | `False` (through 1.x) | A `TDIMn` column reads as `(N, prod(cell))`; `shape_cells=True` gives each cell its `TDIM` shape. |

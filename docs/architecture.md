@@ -110,16 +110,18 @@ Three distinct paths, selected automatically:
 
 ```mermaid
 flowchart LR
-  call["read_tensor / read"] --> decide{"uncompressed<br/>and mmap?"}
-  decide -->|yes| mmap["mmap fast path<br/>fd + byte-swap"]
+  call["read_tensor / read"] --> decide{"uncompressed,<br/>raw or unsigned?"}
+  decide -->|yes| raw["raw fast path<br/>pread or mmap + byte-swap"]
   decide -->|no| cfitsio["CFITSIO fallback<br/>fits_read_img"]
-  mmap --> tensor["torch.Tensor"]
+  raw --> tensor["torch.Tensor"]
   cfitsio --> tensor
 ```
 
-### 1. mmap fast path (default for uncompressed images)
+### 1. Raw fast path (uncompressed images)
 
-Used when the image is uncompressed and `mmap=True`.
+Used for every uncompressed image whose pixels need at most a byte swap
+and an unsigned offset: `pread` into the tensor by default (`mmap="auto"`
+or `False`), a mapping of the file with `mmap=True`.
 
 1. Open raw fd (`O_RDONLY | O_CLOEXEC`)
 2. Call `fits_get_hduaddrll` to get the data offset within the file
@@ -146,7 +148,8 @@ Used when:
 
 - Image is compressed (`fits_is_compressed_image` returns true)
 - File path contains `[` (multi-extension syntax)
-- mmap fails or is disabled
+- The image is scaled other than by an unsigned-integer `BZERO`
+- The raw read fails (no descriptor, short file)
 - `read_subset` on a compressed image
 
 Calls `fits_read_img` in 128 MB chunks for large images. For compressed

@@ -57,7 +57,6 @@ from ._io_engine.hdu_api import read_table_info as _read_table_info_impl
 from ._io_engine.image_meta import (
     get_image_meta as _get_image_meta_impl,
     resolve_image_mmap as _resolve_image_mmap_impl,
-    should_use_cold_nommap as _should_use_cold_nommap_impl,
 )
 
 _log = _stdlib_logging.getLogger(__name__)
@@ -126,29 +125,10 @@ def _get_image_meta(path: str, hdu: int) -> Any:
     return _get_image_meta_impl(path, hdu, cpp_module=_cpp_module())
 
 
-def _should_use_cold_nommap(
-    path: str, hdu: int, cache_capacity: int, mmap: bool
-) -> bool:
-    return _should_use_cold_nommap_impl(
-        path,
-        hdu,
-        cache_capacity,
-        mmap,
-        get_image_meta_func=_get_image_meta,
-    )
-
-
 def _resolve_image_mmap(
     path: str, hdu: int, mmap: bool | str, cache_capacity: int
 ) -> Any:
-    return _resolve_image_mmap_impl(
-        path,
-        hdu,
-        mmap,
-        cache_capacity,
-        get_image_meta_func=_get_image_meta,
-        should_use_cold_nommap_func=_should_use_cold_nommap,
-    )
+    return _resolve_image_mmap_impl(path, hdu, mmap, cache_capacity)
 
 
 def read(
@@ -223,7 +203,7 @@ def read(
             or (type(hdu) is str and hdu.strip().lower() not in ("", "auto"))
             or (
                 (type(hdu) is list or type(hdu) is tuple)
-                and type(mmap) is bool
+                and (type(mmap) is bool or mmap == "auto")
                 and 0 < len(hdu) <= 64
                 and all(
                     (type(h) is int and h >= 0) or (type(h) is str and h) for h in hdu
@@ -359,7 +339,11 @@ def _record_small_read_plan(
             )
         except (*_READ_EXC_TYPES, TypeError):
             return
-        plan: tuple[int, Any, bool] = (generation, indices, bool(mmap))
+        plan: tuple[int, Any, bool] = (
+            generation,
+            indices,
+            bool(_resolve_image_mmap(path, indices[0], mmap, 0)),
+        )
     elif type(hdu) is int:
         # Served by the dispatcher's plain CPU image path, which reported the
         # mmap it used; any other route leaves the sink empty.
