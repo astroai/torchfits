@@ -94,6 +94,33 @@ def _shard_sequence(seq: list[Any], rank: int, world_size: int) -> list[Any]:
     return seq[rank::world_size]
 
 
+# The WorkerInfo of the DataLoader worker this process last shared its CPUs
+# for: one check per worker process, then an identity test per item.
+_SHARED_FOR: Any = None
+
+
+def _share_cpus_in_worker() -> None:
+    """In a DataLoader worker, cap torchfits' native threads at this worker's
+    share of the CPUs (at least one), unless ``TORCHFITS_NUM_THREADS`` is set.
+
+    PyTorch runs each worker with one intra-op thread: the workers are the
+    parallelism. torchfits' own pool would otherwise decode with every CPU
+    the process may use in each worker, N workers running N times that many
+    threads (four workers on a 4-CPU runner read RICE frames 1.1x slower than
+    1.3.3, which decoded them on one thread).
+    """
+    global _SHARED_FOR
+    info = torch.utils.data.get_worker_info()
+    if info is None or info is _SHARED_FOR:
+        return
+    _SHARED_FOR = info
+    if os.environ.get("TORCHFITS_NUM_THREADS"):
+        return
+    from torchfits import _core
+
+    _core.set_thread_limit(max(1, _core.usable_cpus() // max(1, info.num_workers)))
+
+
 def _worker_shard(
     seq: list[Any], rank: int, world_size: int, seed: int
 ) -> tuple[list[Any], list[int], int]:
@@ -233,6 +260,7 @@ class _EpochStream:
         raise NotImplementedError
 
     def __iter__(self) -> Iterator[Any]:
+        _share_cpus_in_worker()
         self._epoch = self._epoch_seed.next()
         stream = self._generate()
         if self.shuffle_buffer_size is not None and self.shuffle_buffer_size > 1:
@@ -1082,6 +1110,7 @@ class FitsTensorDataset(Dataset[Any]):
         )
 
     def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
         decoded = _decoded_item(
             self, self.files[idx], lambda _item: _item_read_path(self, idx)
         )
@@ -1106,6 +1135,7 @@ class FitsTensorDataset(Dataset[Any]):
         assembly); every other case, and a subclass that changes how an item
         is read, goes through ``__getitem__``. The items are the same.
         """
+        _share_cpus_in_worker()
         files = self.files
         local = self.__dict__.get("_all_local_files")
         if (
@@ -1712,6 +1742,8 @@ class FitsSpectrumDataset(Dataset[Any]):
         return out
 
     def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
+
         def load(path: str) -> Any:
             if self.column is not None:
                 return self._read_table_arm(path)

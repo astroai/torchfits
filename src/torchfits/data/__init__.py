@@ -46,6 +46,7 @@ from .datasets import (
     _label_tensor,
     _EpochStream,
     _resolve_rank_and_world_size,
+    _share_cpus_in_worker,
     discover_bands,
 )
 from .collate import ShapeBucketBatchSampler, fits_collate_fn
@@ -319,6 +320,7 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
         return self._n_rows
 
     def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
         if not -self._n_rows <= idx < self._n_rows:
             raise IndexError(f"index {idx} out of range for {self._n_rows} rows")
         if self._lazy_blocks is not None:
@@ -341,6 +343,7 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
         they are, and any other ``collate_fn`` still sees an ordinary list
         of per-row items.
         """
+        _share_cpus_in_worker()
         if self._lazy_blocks is not None or self.transform is not None:
             return [self[i] for i in indices]
         n = self._n_rows
@@ -1586,6 +1589,7 @@ class FitsCutoutDataset(Dataset[Any]):
         return len(self.cutouts)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
+        _share_cpus_in_worker()
         from torchfits import read_subset
 
         path, hdu, x1, y1, x2, y2 = self.cutouts[idx]

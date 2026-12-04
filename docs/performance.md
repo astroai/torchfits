@@ -154,10 +154,13 @@ row, _label = lazy[123]  # (columns, label), as in eager mode
 assert torch.equal(row["MAG"], eager[123][0]["MAG"])
 ```
 
-**Workers and threads.** Each `DataLoader` worker that reads compressed
-images fans out over the shared native pool; with many workers set
-`TORCHFITS_NUM_THREADS=1` (or a small number) so they do not each use every
-core ([Tile-compressed images](architecture.md#tile-compressed-images)).
+**Workers and threads.** Each `DataLoader` worker has its own native pool.
+torchfits' datasets cap it at the worker's share of the CPUs (the CPUs the
+process may use divided by `num_workers`, at least one), so four workers on
+four CPUs decode on one thread each instead of four; an explicit
+`TORCHFITS_NUM_THREADS` is left alone. A dataset of your own that reads with
+torchfits in workers can set `TORCHFITS_NUM_THREADS=1` (or a small number)
+([Tile-compressed images](architecture.md#tile-compressed-images)).
 
 **Device prefetch.** `make_loader(dataset, device="cuda")` pins host
 batches and copies the next one on a side stream while the model runs the

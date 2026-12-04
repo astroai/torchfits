@@ -508,8 +508,13 @@ exist for tests and benchmarks. On a 4-core host, full reads and large cutouts
 of RICE / GZIP / PLIO images run 2.5-3.5x faster and compressed writes
 2-3.5x. HCOMPRESS tiles are coded concurrently too, since the patched coder
 keeps its state per call (see "Vendored CFITSIO patches"): a 4096x4096
-`int16` HCOMPRESS read takes 120 ms and a write 90 ms. In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
-small number) so workers do not each fan out over every core.
+`int16` HCOMPRESS read takes 120 ms and a write 90 ms. In a `DataLoader`
+worker, torchfits' datasets cap the pool at that worker's share of the CPUs
+(the CPUs the process may use divided by `num_workers`, at least one), as
+PyTorch runs its workers on one intra-op thread: the workers are the
+parallelism. An explicit `TORCHFITS_NUM_THREADS` is left alone; a dataset of
+your own that reads with torchfits in workers can set it to 1 (or a small
+number) so the workers do not each fan out over every core.
 
 ### Tile-compressed tables
 

@@ -30,6 +30,7 @@ from .datasets import (
     _read_image,
     _read_images,
     _resolve_paths,
+    _share_cpus_in_worker,
 )
 
 __all__ = ["Band", "Ext", "FitsMultiBandDataset"]
@@ -549,6 +550,7 @@ class FitsMultiBandDataset(Dataset[Any]):
         return valid
 
     def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
         payload: Any = self._assemble(idx)
         if self.transform is not None:
             payload = self.transform(payload)
