@@ -7,13 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### Performance
-- transforms: SigmaClip over a stack's frames without vector_norm
-- table: Cut read_torch(where=) overhead on small tables
-- read: Pread multi-byte images with SIMD convert; "auto" never maps
-- read: Replay planned image reads for a device too
-- read: One-shot cutouts pread their window instead of mapping the image
-
 ## [1.4.0rc4] — 2026-12-03
 
 ### Changed
@@ -56,6 +49,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (on a busy shared host a 100 us spin made each call of a table decode or
   filtered read pay a thread wake-up: `where` filters on CANFAR were 1.2x
   slower than in 1.3.3, and are level with it now)
+- transforms: SigmaClip over a stack's frames without vector_norm
+  (the norm over the strided frame axis of a stack was 25x slower than a sum
+  of squares: reject_clip on a 10x1024x2048 stack took 633 ms against 411 ms
+  for astropy, 219 ms now)
+- table: Cut read_torch(where=) overhead on small tables
+  (a filtered read of a narrow 10k-row table took 115 us against 220 us for
+  fitsio, 50 us now)
+- read: Pread multi-byte images with SIMD convert; "auto" never maps
+  (unmapped uint16/uint32 images went through CFITSIO's scalar BZERO
+  conversion: a 2048x2048 uint16 read took 3.0 ms on arm64, 1.17 ms now; and
+  mmap="auto" mapped files that a read beats, 3-26% slower below 1 MB on
+  macOS and at every size on CANFAR)
+- read: Replay planned image reads for a device too
+  (read(device=...) ran the whole dispatcher on every call: a small CUDA read
+  took 0.13-0.19 ms against 0.11-0.14 ms for fitsio)
+- read: One-shot cutouts pread their window instead of mapping the image
+  (mapping a 16 MiB image with MADV_WILLNEED cost 17 us per cutout on a
+  CANFAR host, where a 64x64 cutout lost to fitsio 1.24-1.32x; 67-72 us
+  against fitsio's 104-112 us now)
 ### Docs
 - install: List the zlib headers a Linux source build needs
 - changelog: Rc4 carries the build fix and the pool spin
