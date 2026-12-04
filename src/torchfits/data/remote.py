@@ -472,8 +472,7 @@ def prefetch_urls(
     With *scope*, the transfers can later be cancelled together by
     :func:`retire_prefetches` (their results and errors are then dropped).
     """
-    if _store.offline():
-        return  # serve-from-cache only: misses surface at resolve time
+    offline: bool | None = None
     for url in urls:
         if not is_remote_url(url):
             continue
@@ -483,6 +482,10 @@ def prefetch_urls(
         # Warm epochs: an entry this process verified needs no stat.
         if _store.probably_cached(dest):
             continue
+        if offline is None:
+            offline = _store.offline()
+        if offline:
+            return  # serve-from-cache only: misses surface at resolve time
         key = _state_key(cache_key, dest)
         with _prefetch_lock:
             existing = _prefetch_threads.get(key)

@@ -1129,46 +1129,54 @@ class FitsTensorDataset(Dataset[Any]):
     def __getitems__(self, indices: Sequence[int]) -> list[Any]:
         """``[self[i] for i in indices]``, for ``DataLoader``'s batched fetch.
 
-        The common case -- local files, one flux HDU, no companions, no
-        decoded cache layout -- reads each item without the per-item
-        dispatch of ``__getitem__`` (remote resolution, layout, payload
-        assembly); every other case, and a subclass that changes how an item
-        is read, goes through ``__getitem__``. The items are the same.
+        The common case -- one flux HDU, no companions, no decoded cache
+        layout -- reads each item without the per-item dispatch of
+        ``__getitem__`` (layout, payload assembly); a remote item still
+        resolves its cached copy (and prefetches ahead) first. Every other
+        case, and a subclass that changes how an item is read, goes through
+        ``__getitem__``. The items are the same.
         """
         _share_cpus_in_worker()
-        files = self.files
-        local = self.__dict__.get("_all_local_files")
         if (
-            local is None
-            or local[0] is not files
-            or local[1] != len(files)
-            or not local[2]
-            or self.__dict__.get("cache_layout") is not None
+            self.__dict__.get("cache_layout") is not None
             or self.ivar_hdus is not None
             or self.mask_hdus is not None
             or len(self.hdus) != 1
             or type(self).__getitem__ is not FitsTensorDataset.__getitem__
             or type(self)._load is not FitsTensorDataset._load
         ):
-            # The first item through __getitem__ records whether every file
-            # is local; later batches can then take the fast path.
             return [self[i] for i in indices]
         from torchfits import read
 
+        files = self.files
+        # Once every file is known local (recorded by _item_read_path), an
+        # item is read from its path without resolving it.
+        local = self.__dict__.get("_all_local_files")
+        all_local = (
+            local is not None
+            and local[0] is files
+            and local[1] == len(files)
+            and local[2]
+        )
         hdu, device, mmap = self.hdus[0], self.device, self.mmap
         add_channel_dim, transform = self.add_channel_dim, self.transform
         labels = self._labels if self._return_label else None
-        out: list[Any] = []
-        for i in indices:
-            path = files[i]
-            if is_remote_url(path):  # an entry edited in place since
-                out.append(self[i])
-                continue
+
+        def load(path: str) -> torch.Tensor:
             flux = read(path, hdu=hdu, mode="image", device=device, mmap=mmap)
             if not isinstance(flux, torch.Tensor):
                 raise TypeError(
                     f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(flux)}"
                 )
+            return flux
+
+        out: list[Any] = []
+        for i in indices:
+            path = files[i]
+            if all_local and not is_remote_url(path):
+                flux = load(path)
+            else:
+                flux = _read_item(self, i, load)
             if add_channel_dim and flux.ndim == 2:
                 flux = flux.unsqueeze(0)
             payload = flux if transform is None else transform(flux)

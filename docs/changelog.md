@@ -69,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CANFAR host, where a 64x64 cutout lost to fitsio 1.24-1.32x; the 64 rows
   of such a cutout read through an unadvised map in 2.5-8 us on GitHub
   runners, 14-44 us as row preads)
+- data: Batched fetches read remote items without the per-item dispatch
+  (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
+  per item more than over local files on GitHub runners, 6.6-18.6 us now:
+  0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
 ### Docs
 - install: List the zlib headers a Linux source build needs
 - changelog: Rc4 carries the build fix and the pool spin
