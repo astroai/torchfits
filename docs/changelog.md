@@ -13,17 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gather filtered rows on the calling thread unless there are many
   (the revert of the Performance entry below, before release: it did not
   change filtered-read timings on CANFAR or macOS, so 1.4.0 does not have it)
+- Store only the matching rows of a where= scan
+  (the revert of the Fixed entry below, before release: on a CANFAR Xeon the
+  match mask was no faster than rc4's scan at 5-95% keep on 200k- and 1M-row
+  tables, and up to 1.35x slower on dense float64 filters of 1M rows, so
+  1.4.0 keeps rc4's scan, which reads those filters 1.6-4.4x faster than 1.3.3)
 ### Fixed
 - staging: Serve warm stage() hits with one stat each
   (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
   resolve_local_path, and a cached two-column table read over HTTP was 1.17x
   slower than in 1.3.3)
 - table: Store only the matching rows of a where= scan
-  (the native scan value-initialized a 512 KB index block per call and
-  stored an index for every scanned row; it now builds a 64-row match mask
-  with the operator resolved once per scan. On a CANFAR Xeon, where= on 200k
-  rows timed 0.91-1.08x of 1.3.3 against 1.00-1.28x for rc4 built the same
-  way, in all six paired runs)
+  (a 64-row match mask in place of an index per scanned row; reverted
+  before release, see Changed)
 - parallel: Size the native pool by the CPUs the process may use
   (on Linux the affinity mask and the cgroup CPU quota, not every CPU of the
   node: an 8-CPU container on a 192-CPU node ran a 64-thread pool, the cap, and
