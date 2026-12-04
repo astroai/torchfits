@@ -64,10 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - read: Replay planned image reads for a device too
   (read(device=...) ran the whole dispatcher on every call: a small CUDA read
   took 0.13-0.19 ms against 0.11-0.14 ms for fitsio)
-- read: One-shot cutouts pread their window instead of mapping the image
+- read: One-shot cutouts map the image without advice
   (mapping a 16 MiB image with MADV_WILLNEED cost 17 us per cutout on a
-  CANFAR host, where a 64x64 cutout lost to fitsio 1.24-1.32x; 67-72 us
-  against fitsio's 104-112 us now)
+  CANFAR host, where a 64x64 cutout lost to fitsio 1.24-1.32x; the 64 rows
+  of such a cutout read through an unadvised map in 2.5-8 us on GitHub
+  runners, 14-44 us as row preads)
 ### Docs
 - install: List the zlib headers a Linux source build needs
 - changelog: Rc4 carries the build fix and the pool spin

@@ -163,7 +163,8 @@ class SubsetReader:
         one_shot: bool = False,
     ):
         """``one_shot``: the reader serves one cutout, so the native reader
-        skips the whole-image mapping that pays off over many."""
+        maps the image on its read, without the advice that pays off over
+        many."""
         import torchfits._C as cpp
         from .paths import coerce_fits_path, guard_fits_path
 

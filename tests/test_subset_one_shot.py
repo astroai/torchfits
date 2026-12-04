@@ -1,9 +1,8 @@
-"""read_subset reads its window with row preads; a subset reader maps the image.
+"""read_subset maps the image on its read; a subset reader maps it when opened.
 
 Both must return the same pixels for every stored type and FITS integer
 convention, in the primary HDU and in an extension, for windows inside the
-image, full-width windows (one contiguous pread), windows clamped at the
-edges, and single pixels.
+image, full-width windows, windows clamped at the edges, and single pixels.
 """
 
 import numpy as np

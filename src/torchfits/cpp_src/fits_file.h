@@ -256,8 +256,9 @@ private:
 
 class SubsetReader {
 public:
-    // one_shot: the reader serves a single cutout (read_subset), so it skips
-    // the whole-image mapping a persistent reader sets up for many.
+    // one_shot: the reader serves a single cutout (read_subset), so it maps
+    // the image on its read, without the advice a persistent reader sets up
+    // for many.
     SubsetReader(const std::string& filename, int hdu_num = 0, bool one_shot = false);
     ~SubsetReader();
     native::Tensor read(long x1, long y1, long x2, long y2);
@@ -269,9 +270,8 @@ private:
     void init_from_hdu();
     bool ensure_data_mmap();
     bool try_read_via_mmap(long x1, long y1, long x2, long y2, native::Tensor& out);
-    bool try_read_via_pread(long x1, long y1, long x2, long y2, native::Tensor& out);
     // Big-endian pixels at src to host values at dst (n elements, the FITS
-    // integer convention applied); src == dst converts in place.
+    // integer convention applied).
     void convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) const;
     void release_data_mmap();
     bool one_shot_ = false;

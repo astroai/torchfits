@@ -1613,9 +1613,7 @@ void SubsetReader::init_from_hdu() {
             data_offset_ = data_offset;
             raw_fast_ok_ = true;
             // Amortize first-cutout latency for the open_subset_reader hot path.
-            // A one-shot reader preads its window instead: mapping the image
-            // costs more than one cutout reads (on Linux, WILLNEED walks every
-            // page of the image).
+            // A one-shot reader maps on its read, without advice.
             if (!one_shot_) (void)ensure_data_mmap();
         }
     }
@@ -1675,14 +1673,20 @@ bool SubsetReader::ensure_data_mmap() {
         raw_fd_holder_.reset();
         return false;
     }
+    // One cutout touches a few pages of the mapping, and WILLNEED walks every
+    // page of the image: 17 us for 16 MiB on a CANFAR host (Linux 5.14), up to
+    // 13 us on GitHub runners, more than the cutout. A persistent reader pays
+    // it once for many cutouts.
+    if (!one_shot_) {
 #if defined(MADV_RANDOM)
-    madvise(map_ptr_, map_len_, MADV_RANDOM);
+        madvise(map_ptr_, map_len_, MADV_RANDOM);
 #endif
 #if defined(MADV_WILLNEED)
-    // Light prefetch hint for mosaic cutouts; separate call because advice
-    // is a single enum (RANDOM|WILLNEED would collapse to WILLNEED).
-    madvise(map_ptr_, map_len_, MADV_WILLNEED);
+        // Light prefetch hint for mosaic cutouts; separate call because advice
+        // is a single enum (RANDOM|WILLNEED would collapse to WILLNEED).
+        madvise(map_ptr_, map_len_, MADV_WILLNEED);
 #endif
+    }
     pixel_base_ = static_cast<const uint8_t*>(map_ptr_) +
                   (static_cast<off_t>(data_offset_) - map_page_offset_);
     return true;
@@ -1701,7 +1705,7 @@ void SubsetReader::release_data_mmap() {
 void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) const {
     const bool swap = host_is_little_endian() && elem_bytes_ > 1;
     if (elem_bytes_ == 1) {
-        if (src != dst) std::memcpy(dst, src, n);
+        std::memcpy(dst, src, n);
         if (mmap_conv_ == MmapConv::SignedByte) detail::xor_sign_bit_u8(dst, n);
     } else if (elem_bytes_ == 2) {
         auto* dst16 = reinterpret_cast<uint16_t*>(dst);
@@ -1714,7 +1718,7 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
             }
         } else if (swap) {
             internal::bswap16_copy(src16, dst16, n);
-        } else if (src != dst) {
+        } else {
             std::memcpy(dst, src, n * 2);
         }
     } else if (elem_bytes_ == 4) {
@@ -1728,12 +1732,12 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
             }
         } else if (swap) {
             internal::bswap32_copy(src32, dst32, n);
-        } else if (src != dst) {
+        } else {
             std::memcpy(dst, src, n * 4);
         }
     } else if (swap) {
         internal::bswap64_copy(src, dst, n);
-    } else if (src != dst) {
+    } else {
         std::memcpy(dst, src, n * 8);
     }
 }
@@ -1751,48 +1755,6 @@ bool SubsetReader::try_read_via_mmap(
             pixel_base_ + (static_cast<size_t>(y) * naxis1 + static_cast<size_t>(x1)) * elem_bytes_;
         convert_pixels(src, base + static_cast<size_t>(y - y1) * row_bytes, n);
     }
-    return true;
-}
-
-// One cutout: pread each row of the window into the output, then convert it
-// in place. Maps nothing, so none of the per-page work a whole-image mapping
-// costs (its WILLNEED walks every page of the image, its munmap the ones
-// touched).
-bool SubsetReader::try_read_via_pread(
-    long x1, long y1, long x2, long y2, native::Tensor& out
-) {
-    if (!raw_fast_ok_ || elem_bytes_ == 0 || data_offset_ <= 0 || !shared_meta_) return false;
-    if (!raw_fd_holder_) {
-        raw_fd_holder_ = detail::get_shared_raw_fd(shared_meta_, filename_);
-        // The shared fd follows the path; once the file was replaced it is not
-        // the file this reader's handle (and data_offset_) describe.
-        if (!raw_fd_holder_ || raw_fd_holder_->fd < 0 || !file_.shares_current_file()) {
-            raw_fd_holder_.reset();
-            return false;
-        }
-    }
-    const int fd = raw_fd_holder_->fd;
-    const size_t naxis1 = static_cast<size_t>(naxes_[0]);
-    const size_t n = static_cast<size_t>(x2 - x1);
-    const size_t rows = static_cast<size_t>(y2 - y1);
-    uint8_t* base = static_cast<uint8_t*>(out.data_ptr());
-    // Full-width windows are one contiguous run of the file.
-    const size_t run_bytes = (n == naxis1 ? n * rows : n) * elem_bytes_;
-    const size_t runs = n == naxis1 ? 1 : rows;
-    for (size_t r = 0; r < runs; ++r) {
-        const size_t first = (static_cast<size_t>(y1) + r) * naxis1 + static_cast<size_t>(x1);
-        const off_t off = static_cast<off_t>(data_offset_) + static_cast<off_t>(first * elem_bytes_);
-        uint8_t* dst = base + r * run_bytes;
-        size_t done = 0;
-        while (done < run_bytes) {
-            const ssize_t got = ::pread(fd, dst + done, run_bytes - done, off + static_cast<off_t>(done));
-            if (got < 0 && errno == EINTR) continue;
-            // A short file: fits_read_subset reports it.
-            if (got <= 0) return false;
-            done += static_cast<size_t>(got);
-        }
-    }
-    convert_pixels(base, base, n * rows);
     return true;
 }
 
@@ -1818,8 +1780,7 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
     shape.push_back(height);
     shape.push_back(width);
     auto tensor = native::empty(shape, native::TensorOptions().dtype(dtype_));
-    if (one_shot_ ? try_read_via_pread(x1, y1, x2, y2, tensor)
-                  : try_read_via_mmap(x1, y1, x2, y2, tensor)) {
+    if (try_read_via_mmap(x1, y1, x2, y2, tensor)) {
         return tensor;
     }
     std::vector<long> fpixel(naxis_, 1);
