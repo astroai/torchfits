@@ -378,11 +378,10 @@ def _read_unified(
             mmap=mmap,
         )
 
-    # --- strategy 1: CPU image fast path ---
+    # --- strategy 1: image fast path (host read; a device read then moves it) ---
     if (
         scale_on_device
         and not raw_scale
-        and device == "cpu"
         and not return_header
         and isinstance(hdu, int)
         and columns is None
@@ -406,7 +405,11 @@ def _read_unified(
             plan_sink=plan_sink,
         )
         if not fallback:
-            return result
+            # One transfer of the logical host tensor, as the generic path's
+            # device branch did; io.read replays it like a CPU read.
+            return (
+                result if device == "cpu" else to_device(cast(Tensor, result), device)
+            )
         skip_generic_image_fast_path = True
 
     # --- strategy 2: generic image fast path ---

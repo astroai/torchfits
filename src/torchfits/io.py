@@ -174,17 +174,19 @@ def read(
                 "read() takes row_slice= or start_row=/num_rows=, not both"
             )
         start_row, num_rows = _rows_of_slice(path, hdu, row_slice)
-    # Small-read fast path: a plain CPU image read replays the native call
-    # a previous identical read resolved, while the file's native metadata
+    # Small-read fast path: a plain image read replays the native call a
+    # previous identical read resolved, while the file's native metadata
     # generation is unchanged. Option parsing, path guards, EXTNAME lookup,
     # HDU-type dispatch and the mmap policy were all settled by that read.
+    # A device read replays the same host read, then moves the tensor in one
+    # transfer (the dispatcher's own device route).
     plan_key: Any = None
     if (
         type(path) is str
         # A URL is read through its partial local copy (or CFITSIO's
         # network driver): there is no local file generation to replay on.
         and "://" not in path
-        and device == "cpu"
+        and (device == "cpu" or (type(device) is str and _plannable_device(device)))
         and (mode == "auto" or mode == "image")
         and (mmap is True or mmap is False or mmap == "auto")
         and not return_header
@@ -203,6 +205,7 @@ def read(
             or (type(hdu) is str and hdu.strip().lower() not in ("", "auto"))
             or (
                 (type(hdu) is list or type(hdu) is tuple)
+                and device == "cpu"
                 and (type(mmap) is bool or mmap == "auto")
                 and 0 < len(hdu) <= 64
                 and all(
@@ -264,13 +267,20 @@ def read(
                         # check -- the read itself is consistent.
                         raise RuntimeError("file changed under a planned read")
                     _count_plain_read()
-                    return data
+                    if device == "cpu":
+                        return data
                 except _READ_EXC_TYPES:
                     # The full dispatcher below raises the typed error (or
                     # serves what the replay could not); remember not to
                     # replay this generation again.
                     _small_read_plans[plan_key] = (generation, None, False)
                     plan_key = None
+                else:
+                    # Outside the try: a device that cannot take the tensor
+                    # raises its own error and leaves the plan intact.
+                    from ._io_engine.device import to_device
+
+                    return to_device(data, device)
 
     from ._io_engine._read_pipeline import read_unified as _read_unified_impl
     from ._io_engine.image import batch_to_device as _batch_to_device_impl
@@ -309,6 +319,17 @@ def read(
     if plan_key is not None:
         _record_small_read_plan(plan_key, generation, plan_sink, result)
     return result
+
+
+def _plannable_device(device: str) -> bool:
+    """A device string the dispatcher accepts, for replayed device reads.
+
+    Anything else takes the dispatcher, which raises its ``ValueError``.
+    """
+    if device in ("cuda", "mps"):
+        return True
+    kind, _, index = device.partition(":")
+    return kind in ("cuda", "mps") and index.isascii() and index.isdigit()
 
 
 def _record_small_read_plan(
