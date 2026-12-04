@@ -73,9 +73,9 @@ class TestIORead:
             io.read("file.fits", device="invalid_device")
 
     def test_read_basic(self, mock_cpp):
-        """Test basic single file read."""
+        """A single file read with the default mmap="auto" reads without a mapping."""
         io.read("file.fits", hdu=0, scale_on_device=False)
-        mock_cpp.read_full.assert_called_once_with("file.fits", 0, True)
+        mock_cpp.read_full.assert_called_once_with("file.fits", 0, False)
 
     def test_read_batch_paths(self, mock_cpp):
         """Test reading a list of paths."""
@@ -112,7 +112,7 @@ class TestIORead:
         """Test scale_on_device uses thin read_full (scale applied in C++)."""
         mock_cpp.read_full.return_value = torch.full((10, 10), 3.0)
         res = io.read("file.fits", hdu=0, scale_on_device=True, raw_scale=False)
-        mock_cpp.read_full.assert_called_once_with("file.fits", 0, True)
+        mock_cpp.read_full.assert_called_once_with("file.fits", 0, False)
         assert res.dtype == torch.float32
         assert torch.all(res == 3.0)
 
@@ -120,21 +120,21 @@ class TestIORead:
         """Test scale_on_device thin path when values need no host rescale."""
         mock_cpp.read_full.return_value = torch.zeros((10, 10))
         io.read("file.fits", hdu=0, scale_on_device=True, raw_scale=False)
-        mock_cpp.read_full.assert_called_once_with("file.fits", 0, True)
+        mock_cpp.read_full.assert_called_once_with("file.fits", 0, False)
 
     def test_read_use_cache_raw_scale(self, mock_cpp):
-        """Test use_cache=True and raw_scale=True."""
+        """use_cache=True, raw_scale=True: mmap="auto" reads raw without a mapping."""
         io.read(
             "file.fits", hdu=0, use_cache=True, raw_scale=True, scale_on_device=False
         )
-        mock_cpp.read_full_raw.assert_called_once_with("file.fits", 0, True)
+        mock_cpp.read_full_unmapped_raw.assert_called_once_with("file.fits", 0)
 
     def test_read_use_cache_no_raw_scale(self, mock_cpp):
-        """Test use_cache=True and raw_scale=False."""
+        """use_cache=True, raw_scale=False: mmap="auto" reads without a mapping."""
         io.read(
             "file.fits", hdu=0, use_cache=True, raw_scale=False, scale_on_device=False
         )
-        mock_cpp.read_full.assert_called_once_with("file.fits", 0, True)
+        mock_cpp.read_full.assert_called_once_with("file.fits", 0, False)
 
     def test_read_no_cache_raw_scale_nommap(self, mock_cpp):
         """Test use_cache=False, raw_scale=True, mmap=False."""
