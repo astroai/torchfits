@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Performance
+- transforms: SigmaClip over a stack's frames without vector_norm
+- table: Cut read_torch(where=) overhead on small tables
+- read: Pread multi-byte images with SIMD convert; "auto" never maps
+
 ## [1.4.0rc4] — 2026-12-03
 
 ### Changed
