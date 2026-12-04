@@ -149,17 +149,30 @@ class SigmaClip(FITSTransform):
             weight = keep.to(data.dtype)
             dev = torch.empty_like(clean)
             # Sum and sum of squares about a per-group point near the mean
-            # (a sampled median) are well conditioned in one pass.
-            center = _flatten_dims(
-                _median(data, dims, mask=valid, max_samples=4096), dims
-            )
+            # are well conditioned in one pass. The first pass returns the
+            # exact mean whatever that point is, so a group's lower median
+            # (nanmedian: half the cost of the interpolated one) serves;
+            # groups over 4096 pixels use a sampled median.
+            if 0 < x_flat.shape[-1] <= 4096:
+                center = (
+                    torch.where(keep, x_flat, float("nan"))
+                    .nanmedian(dim=-1, keepdim=True)
+                    .values
+                )
+            else:
+                center = _flatten_dims(
+                    _median(data, dims, mask=valid, max_samples=4096), dims
+                )
             center = torch.where(torch.isfinite(center), center, 0.0)
 
             def moments(c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
                 n = torch.clamp_min(weight.sum(dim=-1, keepdim=True), 1.0)
                 torch.sub(clean, c, out=dev).mul_(weight)
                 m1 = dev.sum(dim=-1, keepdim=True) / n
-                m2 = torch.linalg.vector_norm(dev, dim=-1, keepdim=True).square() / n
+                # Squared in place (dev is scratch): linalg.vector_norm over
+                # a strided axis, such as the frames of a (N, H, W) stack
+                # clipped over dim 0, ran 25x slower than square + sum.
+                m2 = dev.square_().sum(dim=-1, keepdim=True) / n
                 return c + m1, torch.clamp_min(m2 - m1 * m1, 0.0)
 
             for _ in range(self.max_iter):
