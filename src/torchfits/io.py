@@ -510,8 +510,9 @@ def read_subset(
     y2: int,
 ) -> Tensor:
     """Read a rectangular subset from an image HDU: box corners (x1, y1)-(x2, y2), half-open."""
-    with open_subset_reader(path, hdu=hdu) as reader:
-        return reader.read_subset(x1, y1, x2, y2)
+    from ._io_engine.subset import read_subset_once
+
+    return read_subset_once(path, hdu, x1, y1, x2, y2)
 
 
 def write_subset(

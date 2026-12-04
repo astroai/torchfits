@@ -2235,7 +2235,8 @@ void bind_fits(nb::module_& m) {
         });
 
     nb::class_<SubsetReader>(m, "SubsetReader")
-        .def(nb::init<const std::string&, int>(), nb::arg("filename"), nb::arg("hdu_num") = 0)
+        .def(nb::init<const std::string&, int, bool>(), nb::arg("filename"), nb::arg("hdu_num") = 0,
+             nb::arg("one_shot") = false)
         .def("read", [](SubsetReader& self, long x1, long y1, long x2, long y2) {
             native::Tensor tensor;
             {

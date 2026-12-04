@@ -1527,8 +1527,8 @@ void FITSFile::close_raw_fd() {
 // ===========================================================================
 // SubsetReader implementation
 // ===========================================================================
-SubsetReader::SubsetReader(const std::string& filename, int hdu_num)
-    : file_(filename.c_str(), 0), filename_(filename), hdu_num_(hdu_num) {
+SubsetReader::SubsetReader(const std::string& filename, int hdu_num, bool one_shot)
+    : one_shot_(one_shot), file_(filename.c_str(), 0), filename_(filename), hdu_num_(hdu_num) {
     if (hdu_num_ < 0) throw std::runtime_error("HDU index must be non-negative");
     shared_meta_ = detail::get_shared_meta_for_path(filename_);
     init_from_hdu();
@@ -1613,7 +1613,10 @@ void SubsetReader::init_from_hdu() {
             data_offset_ = data_offset;
             raw_fast_ok_ = true;
             // Amortize first-cutout latency for the open_subset_reader hot path.
-            (void)ensure_data_mmap();
+            // A one-shot reader preads its window instead: mapping the image
+            // costs more than one cutout reads (on Linux, WILLNEED walks every
+            // page of the image).
+            if (!one_shot_) (void)ensure_data_mmap();
         }
     }
 }
@@ -1695,76 +1698,101 @@ void SubsetReader::release_data_mmap() {
     }
 }
 
+void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) const {
+    const bool swap = host_is_little_endian() && elem_bytes_ > 1;
+    if (elem_bytes_ == 1) {
+        if (src != dst) std::memcpy(dst, src, n);
+        if (mmap_conv_ == MmapConv::SignedByte) detail::xor_sign_bit_u8(dst, n);
+    } else if (elem_bytes_ == 2) {
+        auto* dst16 = reinterpret_cast<uint16_t*>(dst);
+        const auto* src16 = reinterpret_cast<const uint16_t*>(src);
+        if (mmap_conv_ == MmapConv::UInt16) {
+            if (swap) {
+                internal::bswap16_copy_u16_offset(src16, dst16, n, static_cast<uint16_t>(32768));
+            } else {
+                for (size_t i = 0; i < n; ++i) dst16[i] = static_cast<uint16_t>(src16[i] + 32768);
+            }
+        } else if (swap) {
+            internal::bswap16_copy(src16, dst16, n);
+        } else if (src != dst) {
+            std::memcpy(dst, src, n * 2);
+        }
+    } else if (elem_bytes_ == 4) {
+        auto* dst32 = reinterpret_cast<uint32_t*>(dst);
+        const auto* src32 = reinterpret_cast<const uint32_t*>(src);
+        if (mmap_conv_ == MmapConv::UInt32) {
+            if (swap) {
+                internal::bswap32_copy_u32_offset(src32, dst32, n, 2147483648u);
+            } else {
+                for (size_t i = 0; i < n; ++i) dst32[i] = src32[i] + 2147483648u;
+            }
+        } else if (swap) {
+            internal::bswap32_copy(src32, dst32, n);
+        } else if (src != dst) {
+            std::memcpy(dst, src, n * 4);
+        }
+    } else if (swap) {
+        internal::bswap64_copy(src, dst, n);
+    } else if (src != dst) {
+        std::memcpy(dst, src, n * 8);
+    }
+}
+
 bool SubsetReader::try_read_via_mmap(
     long x1, long y1, long x2, long y2, native::Tensor& out
 ) {
     if (!ensure_data_mmap()) return false;
-
-    const long width = x2 - x1;
-    const long height = y2 - y1;
-    const long naxis1 = naxes_[0];
-    const size_t row_bytes = static_cast<size_t>(width) * elem_bytes_;
+    const size_t naxis1 = static_cast<size_t>(naxes_[0]);
+    const size_t n = static_cast<size_t>(x2 - x1);
+    const size_t row_bytes = n * elem_bytes_;
     uint8_t* base = static_cast<uint8_t*>(out.data_ptr());
-    const bool swap = host_is_little_endian() && elem_bytes_ > 1;
-    const size_t n = static_cast<size_t>(width);
-
     for (long y = y1; y < y2; ++y) {
         const uint8_t* src =
-            pixel_base_ +
-            (static_cast<size_t>(y) * static_cast<size_t>(naxis1) + static_cast<size_t>(x1)) *
-                elem_bytes_;
-        uint8_t* dst_row = base + static_cast<size_t>(y - y1) * row_bytes;
-        if (elem_bytes_ == 1) {
-            std::memcpy(dst_row, src, row_bytes);
-            if (mmap_conv_ == MmapConv::SignedByte) {
-                detail::xor_sign_bit_u8(dst_row, row_bytes);
-            }
-        } else if (elem_bytes_ == 2) {
-            auto* dst16 = reinterpret_cast<uint16_t*>(dst_row);
-            const auto* src16 = reinterpret_cast<const uint16_t*>(src);
-            if (mmap_conv_ == MmapConv::UInt16) {
-                if (swap) {
-                    internal::bswap16_copy_u16_offset(
-                        src16, dst16, n, static_cast<uint16_t>(32768));
-                } else {
-                    for (size_t i = 0; i < n; ++i) {
-                        dst16[i] = static_cast<uint16_t>(src16[i] + 32768);
-                    }
-                }
-            } else if (swap) {
-                internal::bswap16_copy(src16, dst16, n);
-            } else {
-                std::memcpy(dst_row, src, row_bytes);
-            }
-        } else if (elem_bytes_ == 4) {
-            auto* dst32 = reinterpret_cast<uint32_t*>(dst_row);
-            const auto* src32 = reinterpret_cast<const uint32_t*>(src);
-            if (mmap_conv_ == MmapConv::UInt32) {
-                if (swap) {
-                    internal::bswap32_copy_u32_offset(src32, dst32, n, 2147483648u);
-                } else {
-                    for (size_t i = 0; i < n; ++i) {
-                        dst32[i] = src32[i] + 2147483648u;
-                    }
-                }
-            } else if (swap) {
-                internal::bswap32_copy(src32, dst32, n);
-            } else {
-                std::memcpy(dst_row, src, row_bytes);
-            }
-        } else if (elem_bytes_ == 8) {
-            if (swap) {
-                internal::bswap64_copy(
-                    reinterpret_cast<const uint64_t*>(src),
-                    reinterpret_cast<uint64_t*>(dst_row),
-                    n);
-            } else {
-                std::memcpy(dst_row, src, row_bytes);
-            }
-        } else {
+            pixel_base_ + (static_cast<size_t>(y) * naxis1 + static_cast<size_t>(x1)) * elem_bytes_;
+        convert_pixels(src, base + static_cast<size_t>(y - y1) * row_bytes, n);
+    }
+    return true;
+}
+
+// One cutout: pread each row of the window into the output, then convert it
+// in place. Maps nothing, so none of the per-page work a whole-image mapping
+// costs (its WILLNEED walks every page of the image, its munmap the ones
+// touched).
+bool SubsetReader::try_read_via_pread(
+    long x1, long y1, long x2, long y2, native::Tensor& out
+) {
+    if (!raw_fast_ok_ || elem_bytes_ == 0 || data_offset_ <= 0 || !shared_meta_) return false;
+    if (!raw_fd_holder_) {
+        raw_fd_holder_ = detail::get_shared_raw_fd(shared_meta_, filename_);
+        // The shared fd follows the path; once the file was replaced it is not
+        // the file this reader's handle (and data_offset_) describe.
+        if (!raw_fd_holder_ || raw_fd_holder_->fd < 0 || !file_.shares_current_file()) {
+            raw_fd_holder_.reset();
             return false;
         }
     }
+    const int fd = raw_fd_holder_->fd;
+    const size_t naxis1 = static_cast<size_t>(naxes_[0]);
+    const size_t n = static_cast<size_t>(x2 - x1);
+    const size_t rows = static_cast<size_t>(y2 - y1);
+    uint8_t* base = static_cast<uint8_t*>(out.data_ptr());
+    // Full-width windows are one contiguous run of the file.
+    const size_t run_bytes = (n == naxis1 ? n * rows : n) * elem_bytes_;
+    const size_t runs = n == naxis1 ? 1 : rows;
+    for (size_t r = 0; r < runs; ++r) {
+        const size_t first = (static_cast<size_t>(y1) + r) * naxis1 + static_cast<size_t>(x1);
+        const off_t off = static_cast<off_t>(data_offset_) + static_cast<off_t>(first * elem_bytes_);
+        uint8_t* dst = base + r * run_bytes;
+        size_t done = 0;
+        while (done < run_bytes) {
+            const ssize_t got = ::pread(fd, dst + done, run_bytes - done, off + static_cast<off_t>(done));
+            if (got < 0 && errno == EINTR) continue;
+            // A short file: fits_read_subset reports it.
+            if (got <= 0) return false;
+            done += static_cast<size_t>(got);
+        }
+    }
+    convert_pixels(base, base, n * rows);
     return true;
 }
 
@@ -1790,7 +1818,8 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
     shape.push_back(height);
     shape.push_back(width);
     auto tensor = native::empty(shape, native::TensorOptions().dtype(dtype_));
-    if (try_read_via_mmap(x1, y1, x2, y2, tensor)) {
+    if (one_shot_ ? try_read_via_pread(x1, y1, x2, y2, tensor)
+                  : try_read_via_mmap(x1, y1, x2, y2, tensor)) {
         return tensor;
     }
     std::vector<long> fpixel(naxis_, 1);

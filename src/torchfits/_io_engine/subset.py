@@ -154,7 +154,16 @@ class _RemoteSubset:
 class SubsetReader:
     """Persistent subset reader for repeated cutouts on one image HDU."""
 
-    def __init__(self, path: str, hdu: int | str = 0, device: str = "cpu"):
+    def __init__(
+        self,
+        path: str,
+        hdu: int | str = 0,
+        device: str = "cpu",
+        *,
+        one_shot: bool = False,
+    ):
+        """``one_shot``: the reader serves one cutout, so the native reader
+        skips the whole-image mapping that pays off over many."""
         import torchfits._C as cpp
         from .paths import coerce_fits_path, guard_fits_path
 
@@ -185,7 +194,9 @@ class SubsetReader:
         if isinstance(hdu, str):
             hdu = resolve_hdu_name(path, hdu)
 
-        self._reader = call_with_lookup(path, hdu, cpp.SubsetReader, path, int(hdu))
+        self._reader = call_with_lookup(
+            path, hdu, cpp.SubsetReader, path, int(hdu), one_shot
+        )
 
     @property
     def hdu(self) -> int:
@@ -234,3 +245,11 @@ def open_subset_reader(
 ) -> SubsetReader:
     """Open a persistent cutout reader for repeated subsets on one HDU."""
     return SubsetReader(path=path, hdu=hdu, device=device)
+
+
+def read_subset_once(
+    path: str, hdu: int | str, x1: int, y1: int, x2: int, y2: int
+) -> Tensor:
+    """One cutout of an image HDU, through a one-shot native reader."""
+    with SubsetReader(path, hdu, one_shot=True) as reader:
+        return reader.read_subset(x1, y1, x2, y2)

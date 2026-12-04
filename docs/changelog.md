@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Cut read_torch(where=) overhead on small tables
 - read: Pread multi-byte images with SIMD convert; "auto" never maps
 - read: Replay planned image reads for a device too
+- read: One-shot cutouts pread their window instead of mapping the image
 
 ## [1.4.0rc4] — 2026-12-03
 
