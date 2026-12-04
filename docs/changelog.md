@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
   resolve_local_path, and a cached two-column table read over HTTP was 1.17x
   slower than in 1.3.3)
+- staging: Copy into a new file instead of truncating one
+  (ext4 writes a file truncated to length 0 back to disk at close(), so each
+  staged file of 1 MiB or more waited on the disk: staging four files of 55 MB
+  took 135-185 ms against 14-20 ms for cp on GitHub runners, and 7-11 ms with
+  the fix)
 - table: Store only the matching rows of a where= scan
   (a 64-row match mask in place of an index per scanned row; reverted
   before release, see Changed)

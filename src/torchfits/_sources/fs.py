@@ -123,9 +123,16 @@ class FileSource(Source):
             elif size >= CHUNK_BYTES:  # smaller copies restart, never resume
                 meta_path.write_text(json.dumps(version.to_json()))
             flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC
+            if start == 0:
+                # A new file, never one cut to length 0: ext4 writes a file
+                # truncated to 0 back to disk at close() (auto_da_alloc), so
+                # every staged copy waited on the disk (185 ms against 15 ms
+                # for cp on a GitHub runner, 55 MB).
+                tmp.unlink(missing_ok=True)
             dst = _posix.open(tmp, flags, 0o644)
             try:
-                os.ftruncate(dst, start)
+                if start:
+                    os.ftruncate(dst, start)
                 if progress is not None and start:
                     progress(start)
                 if parallel:
