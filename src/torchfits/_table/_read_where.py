@@ -169,6 +169,25 @@ def _uint64_cmp_mask(tensor: torch.Tensor, op: str, literal: Any) -> torch.Tenso
     return fn(keys, target)
 
 
+# Boolean indexing (nonzero, then a gather) costs 2-6x masked_select's
+# single pass below about 64k rows; above it the parallel gather wins.
+_MASKED_SELECT_MAX_ROWS = 1 << 16
+
+
+def _masked_rows(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """The rows of ``values`` where the 1-D row ``mask`` is true."""
+    import torch
+
+    if (
+        values.dim() == 1
+        and values.shape[0] <= _MASKED_SELECT_MAX_ROWS
+        # masked_select has no kernel for the bare unsigned types.
+        and values.dtype not in (torch.uint16, torch.uint32, torch.uint64)
+    ):
+        return torch.masked_select(values, mask)
+    return values[mask]
+
+
 def _torch_cmp_mask(tensor: torch.Tensor, op: str, literal: Any) -> torch.Tensor:
     import torch
 
@@ -395,7 +414,7 @@ def _try_torch_tensor_where_filter(
         value = chunk.get(name)
         if not isinstance(value, torch.Tensor):
             return None
-        filtered = value[mask]
+        filtered = _masked_rows(value, mask)
         with column_decode_context(name):
             arrays.append(
                 _tensor_to_arrow_array(

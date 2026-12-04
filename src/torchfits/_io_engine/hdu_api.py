@@ -5,18 +5,18 @@ from __future__ import annotations
 import logging
 import os
 import warnings
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Union, cast
 
 from ..header_parser import fast_parse_header, fast_parse_header_cards
 from ..hdu import HDUList, Header
 
 from .caches import (
-    _HEADER_CARDS_CACHE_MAX,
+    _HEADER_CACHE_MAX,
     auto_hdu_cache,
     cache_lock,
     get_cached_handle,
     get_cached_hdu_type,
-    header_cards_cache,
+    header_cache,
     path_signature,
     set_cached_hdu_type,
     signature_cached_get,
@@ -611,17 +611,18 @@ def get_header(
     path = coerce_fits_path(path)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
-    sig = path_signature(path)
     cache_key = (path, hdu_index)
     # Signature validation (stored != current) lives in exactly one place:
-    # signature_cached_get. header_cards_cache stores the same (signature, cards)
+    # signature_cached_get. header_cache stores the same (signature, value)
     # shape it validates, so this used to be a third hand-written copy of a rule
     # that has to tell a permanently-unstattable extended-syntax path from a file
     # that no longer exists -- and it used to answer for the deleted one.
-    cached_cards = signature_cached_get(header_cards_cache, cache_key)
-    if cached_cards is not None:
-        # Fresh Header so callers can mutate without poisoning the cache.
-        return Header(list(cached_cards))
+    cached = signature_cached_get(header_cache, cache_key)
+    if cached is not None:
+        # A clone, so callers can mutate without poisoning the cache.
+        return cast(Header, cached)._clone()
+    # Stat before reading: a write racing the read leaves a stale signature.
+    sig = path_signature(path)
 
     def _read_header(path: str, hdu_index: int) -> Header:
         # Both probes go through libtorchfits_core, so reading a header -- the
@@ -631,13 +632,13 @@ def get_header(
         try:
             header_string = _core_api.read_header_string(path, hdu_index)
             if header_string:
-                cards = fast_parse_header_cards(header_string)
+                header = Header(fast_parse_header_cards(header_string))
                 with cache_lock:
-                    header_cards_cache[cache_key] = (sig, tuple(cards))
-                    header_cards_cache.move_to_end(cache_key)
-                    while len(header_cards_cache) > _HEADER_CARDS_CACHE_MAX:
-                        header_cards_cache.popitem(last=False)
-                return Header(cards)
+                    header_cache[cache_key] = (sig, header)
+                    header_cache.move_to_end(cache_key)
+                    while len(header_cache) > _HEADER_CACHE_MAX:
+                        header_cache.popitem(last=False)
+                return header._clone()
         except Exception as exc:
             fast_failure = exc
         try:

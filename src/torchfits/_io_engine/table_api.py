@@ -228,7 +228,7 @@ def _filter_where_rows(
     """
     import numpy as np
 
-    from torchfits._table._read_where import _not_null, _torch_cmp_mask
+    from torchfits._table._read_where import _masked_rows, _not_null, _torch_cmp_mask
 
     mask: torch.Tensor | None = None
     for col, op, lit in predicates:
@@ -265,12 +265,12 @@ def _filter_where_rows(
         if k not in keep_cols:
             continue
         if isinstance(v, torch.Tensor):
-            filtered[k] = v[mask]
+            filtered[k] = _masked_rows(v, mask)
         elif isinstance(v, np.ndarray):
             # Buffered reads return numpy columns; gather with the torch
             # mask (numpy fancy indexing is several× slower for the same
             # work) and keep read_torch's tensor contract.
-            filtered[k] = torch.as_tensor(v)[mask]
+            filtered[k] = _masked_rows(torch.as_tensor(v), mask)
         elif isinstance(v, list):
             assert keep_idx is not None
             filtered[k] = [v[i] for i in keep_idx]
@@ -318,6 +318,7 @@ def _read_where_windowed(
     predicates: Any,
     tnull_map: dict[str, Any],
     header: Any,
+    flat_vla: tuple[list[str], list[str]],
     start_row: int,
     num_rows: int,
     mmap: Union[bool, str],
@@ -332,16 +333,14 @@ def _read_where_windowed(
     if bounds is None:
         return None
     first, last, window = bounds
-    order, flat_vla = _flat_vla_outputs(header, read_cols, predicates)
+    order, flat = flat_vla
     parts: dict[str, list[Any]] = {}
     row = first
     while row <= last:
         size = min(window, last - row + 1)
         try:
-            if flat_vla:
-                chunk = _read_window_flat_vla(
-                    path, hdu, order, flat_vla, row, size, mmap
-                )
+            if flat:
+                chunk = _read_window_flat_vla(path, hdu, order, flat, row, size, mmap)
             else:
                 chunk = _thin_read_table_torch(
                     path,
@@ -515,6 +514,8 @@ class _WherePlan(NamedTuple):
     tnull_map: dict[str, Any]
     native_cols: list[str]
     native_filters: Optional[list[tuple[str, str, Any]]]
+    # _flat_vla_outputs of the request: (read order, VLA columns read flat).
+    flat_vla: tuple[list[str], list[str]]
 
 
 # Plans of recent read_torch(where=) calls, keyed by request and validated
@@ -531,8 +532,18 @@ _WHERE_PLANS_LOCK = threading.Lock()
 
 
 def _where_plan(
-    path: str, hdu: int, columns: Optional[list[str]], where: str
+    path: str,
+    hdu: int,
+    columns: Optional[list[str]],
+    where: str,
+    read_cols: Optional[list[str]],
+    predicates: Any,
 ) -> _WherePlan:
+    """The cached plan of a read_torch(where=) request.
+
+    ``read_cols`` and ``predicates`` derive from ``columns`` and ``where``,
+    which (with the file version) key the plan.
+    """
     import torchfits
     from torchfits.fits_schema import column_null_sentinel_map
     from torchfits._table._read_where import _native_where_output_columns
@@ -555,6 +566,7 @@ def _where_plan(
         native_filters=(
             _native_torch_where_filters(header, where, out_cols) if out_cols else None
         ),
+        flat_vla=_flat_vla_outputs(header, read_cols, predicates),
     )
     if version is not None:
         with _WHERE_PLANS_LOCK:
@@ -683,7 +695,7 @@ def read_table(
 
         import torchfits
 
-        plan = _where_plan(path, hdu, columns, str(where))
+        plan = _where_plan(path, hdu, columns, str(where), read_cols, predicates)
         tnull_map = plan.tnull_map
         # The caller owns a returned header: never hand out the cached one.
         header = torchfits.read_header(path, hdu=hdu) if return_header else plan.header
@@ -707,6 +719,7 @@ def read_table(
                 predicates=predicates,
                 tnull_map=tnull_map,
                 header=header,
+                flat_vla=plan.flat_vla,
                 start_row=start_row,
                 num_rows=num_rows,
                 mmap=mmap,

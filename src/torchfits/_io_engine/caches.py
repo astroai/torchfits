@@ -29,13 +29,13 @@ cache_stats: dict[str, int] = dict(_CACHE_STATS_DEFAULT)
 cache_lock = RLock()
 file_cache: OrderedDict[Any, Any] = OrderedDict()
 image_meta_cache: OrderedDict[tuple[str, int], Any] = OrderedDict()
-# (path, hdu) -> (path_signature, cards tuple) for repeated read_header.
-header_cards_cache: OrderedDict[
-    tuple[str, int], tuple[Any, tuple[tuple[str, Any, str], ...]]
-] = OrderedDict()
+# (path, hdu) -> (path_signature, parsed Header) for repeated read_header.
+# The cached Header is never handed out or changed: read_header returns a
+# clone of it.
+header_cache: OrderedDict[tuple[str, int], tuple[Any, Any]] = OrderedDict()
 hdu_type_cache: OrderedDict[tuple[str, int], str | None] = OrderedDict()
 auto_hdu_cache: OrderedDict[Any, Any] = OrderedDict()
-_HEADER_CARDS_CACHE_MAX = 128
+_HEADER_CACHE_MAX = 128
 # Resolved plans for repeated plain image reads (the small-read fast path in
 # ``torchfits.io.read``):
 # (path, hdu, mmap, mode) -> (native metadata generation, HDU index or tuple
@@ -665,8 +665,8 @@ def _invalidate_path_caches_locked(path: str) -> None:
 
     for key in [key for key in image_meta_cache.keys() if _same_file(key[0])]:
         image_meta_cache.pop(key, None)
-    for key in [key for key in header_cards_cache.keys() if _same_file(key[0])]:
-        header_cards_cache.pop(key, None)
+    for key in [key for key in header_cache.keys() if _same_file(key[0])]:
+        header_cache.pop(key, None)
     for key in [key for key in hdu_type_cache.keys() if _same_file(key[0])]:
         hdu_type_cache.pop(key, None)
     _drop_small_read_plans(_same_file)
@@ -722,7 +722,7 @@ def clear_python_caches(
 
         if meta:
             image_meta_cache.clear()
-            header_cards_cache.clear()
+            header_cache.clear()
             small_read_plans.clear()
             from . import gz_index
 

@@ -364,7 +364,8 @@ def test_plan_cache_is_safe_under_concurrent_readers(monkeypatch, tmp_path):
     def worker(t: int) -> None:
         try:
             for i in range(3000):
-                table_api._where_plan(path, 1, ["A"], f"A > {t * 100000 + i}")
+                where = f"A > {t * 100000 + i}"
+                table_api._where_plan(path, 1, ["A"], where, ["A"], ())
         except BaseException as exc:  # noqa: BLE001 - reported below
             errors.append(exc)
 
