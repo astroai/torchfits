@@ -82,8 +82,8 @@ def _fits_bytes(cards: list[str], data_be: bytes) -> bytes:
 @pytest.mark.parametrize("size", ["small", "pool"], ids=str)
 def test_scaled_float_images_stay_float32(tmp_path, size):
     """A BITPIX -32 image with BSCALE/BZERO reads as float32 with the scale
-    applied (in double, then rounded), small or large: the large-image pread
-    only takes unscaled floats."""
+    applied (in double, then rounded), small or large, through every full
+    read entry: the raw paths only take unscaled floats."""
     raw = _image(torch.float32, SIZES[size]).numpy()
     rows, width = raw.shape
     path = tmp_path / "scaled.fits"
@@ -98,10 +98,18 @@ def test_scaled_float_images_stay_float32(tmp_path, size):
     ]
     path.write_bytes(_fits_bytes(cards, raw.astype(">f4").tobytes()))
     want = torch.from_numpy((raw.astype(np.float64) * 2.5 - 3.0).astype(np.float32))
-    for mmap in (False, True):
-        got = torchfits.read(str(path), mmap=mmap)
-        assert got.dtype == torch.float32
-        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    from torchfits import _C
+
+    readers = {
+        "read": lambda mmap: torchfits.read(str(path), mmap=mmap),
+        "read_full_cached": lambda mmap: _C.read_full_cached(str(path), 0, mmap),
+        "read_full_nocache": lambda mmap: _C.read_full_nocache(str(path), 0, mmap),
+    }
+    for name, read in readers.items():
+        for mmap in (False, True, False):  # the third read is served from caches
+            got = read(mmap)
+            assert got.dtype == torch.float32, name
+            torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)

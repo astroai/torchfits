@@ -349,6 +349,35 @@ inline bool float_image_has_scale(fitsfile* fptr) {
     return false;
 }
 
+// A float image read by CFITSIO into its own width (float32 or float64),
+// which applies any BSCALE/BZERO and its null handling: the raw paths do
+// neither. Throws on a read error.
+inline native::Tensor read_float_image_via_cfitsio(
+    fitsfile* fptr, int bitpix, int naxis, const std::array<LONGLONG, 9>& naxes_ll
+) {
+    const LONGLONG nelements = checked_nelements_product(naxes_ll.data(), naxis);
+    ensure_image_data_within_file(fptr, bitpix, nelements);
+    int64_t torch_shape[9];
+    for (int i = 0; i < naxis; ++i)
+        torch_shape[i] = static_cast<int64_t>(naxes_ll[naxis - 1 - i]);
+    const auto dtype = (bitpix == FLOAT_IMG) ? native::kFloat32 : native::kFloat64;
+    const int datatype = (bitpix == FLOAT_IMG) ? TFLOAT : TDOUBLE;
+    auto tensor = native::empty(
+        torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
+    int status = 0;
+    read_float_image_pixels(
+        fptr, bitpix, datatype, tensor.data_ptr(), nelements,
+        [&](void* nulval, void* out, int* st) {
+            int anynul = 0;
+            read_image_pixels(fptr, datatype, 1, nelements, nulval, out, &anynul, st);
+        },
+        &status);
+    if (status != 0) {
+        throw std::runtime_error("Error reading image data: " + image_read_status(status, fptr));
+    }
+    return tensor;
+}
+
 // Reads the nbytes at offset of fd into dst and calls convert(bytes, n) on
 // them. From core::kParallelReadBytes up, with more than one thread available,
 // the bytes go in 512 KiB pieces to the core pool, one contiguous run per

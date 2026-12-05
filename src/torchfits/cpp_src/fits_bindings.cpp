@@ -298,7 +298,8 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
         if (local->has_scale) return;
         get_image_info();
         if (local->bitpix == FLOAT_IMG || local->bitpix == DOUBLE_IMG) {
-            local->scaled = false;
+            // Scaled floats are read by CFITSIO below (keeping their width).
+            local->scaled = d::float_image_has_scale(fptr);
             local->trusted = true;
             local->bscale = 1.0;
             local->bzero = 0.0;
@@ -354,6 +355,11 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
     }
 
     get_scale();
+    if (local->scaled && (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG)) {
+        auto tensor = d::read_float_image_via_cfitsio(fptr, bitpix, naxis, naxes_ll);
+        tl_last_read_generation = meta_is_current() ? generation : 0;
+        return tensor;
+    }
     const bool scaled = local->scaled;
     const double bscale = local->bscale;
     const double bzero = local->bzero;
@@ -796,28 +802,7 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
         // Float/double (incl. CompImage): direct CFITSIO→tensor, no mmap/scale probes.
         const bool float_like = (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG);
         if (float_like) {
-            LONGLONG nelements = d::checked_nelements_product(naxes_ll.data(), naxis);
-            d::ensure_image_data_within_file(fptr, bitpix, nelements);
-            int64_t torch_shape[9];
-            for (int i = 0; i < naxis; ++i)
-                torch_shape[i] = static_cast<int64_t>(naxes_ll[naxis - 1 - i]);
-            const auto dtype = (bitpix == FLOAT_IMG) ? native::kFloat32 : native::kFloat64;
-            const int datatype = (bitpix == FLOAT_IMG) ? TFLOAT : TDOUBLE;
-            auto tensor = native::empty(
-                torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
-            status = 0;
-            d::read_float_image_pixels(
-                fptr, bitpix, datatype, tensor.data_ptr(), nelements,
-                [&](void* nulval, void* out, int* st) {
-                    int anynul = 0;
-                    d::read_image_pixels(fptr, datatype, 1, nelements, nulval, out, &anynul, st);
-                },
-                &status);
-            if (status != 0) {
-                close_guard();
-                throw std::runtime_error(
-                    "Error reading image data: " + d::image_read_status(status, fptr));
-            }
+            auto tensor = d::read_float_image_via_cfitsio(fptr, bitpix, naxis, naxes_ll);
             note_read();
             close_guard();
             return tensor;

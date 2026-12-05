@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tables, and up to 1.35x slower on dense float64 filters of 1M rows, so
   1.4.0 keeps rc4's scan, which reads those filters 1.6-4.4x faster than 1.3.3)
 ### Fixed
+- read: Apply BSCALE/BZERO to float images read by _C.read_full_cached
+  (it read a scaled BITPIX -32 or -64 image raw, like an unscaled one; it now
+  reads it through CFITSIO, as read_full_nocache and torchfits.read do)
 - staging: Serve warm stage() hits with one stat each
   (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
   resolve_local_path, and a cached two-column table read over HTTP was 1.17x
