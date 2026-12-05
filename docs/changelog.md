@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
   per item more than over local files on GitHub runners, 6.6-18.6 us now:
   0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
+- data: Trust a dataset's verified cached copies without a stat per item
+  (a warm DataLoader epoch over 128 remote 64x64 stamps still spent 6.3-10.9
+  us per item more than over local files on GitHub's x86_64 runners and
+  19-20 us on aarch64; 3.7-5.7 us and 13.4 us now, 0.71-0.83x of fitsio
+  reading staged copies)
 - cfitsio: Decode RICE_1 tiles a 64-bit word at a time
   (CFITSIO's decoders refill their bit buffer a byte at a time: a 16-bit
   tile of noise decoded at 410-530 MB/s on GitHub's x86_64 runners and

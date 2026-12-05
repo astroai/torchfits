@@ -19,6 +19,7 @@ from torch.utils.data import Dataset, IterableDataset
 
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from .remote import (
+    _quiet_cached_path,
     cleanup_downloaded_file,
     ephemeral_scratch_dir,
     is_remote_url,
@@ -350,13 +351,22 @@ def _local_read_path(
     prefetch_ahead: Sequence[str] | None = None,
     cache_dir: Path | None = None,
     scope: PrefetchScope | None = None,
+    quiet: bool = False,
 ) -> str:
+    """Local path of *path*, after prefetching *prefetch_ahead*. With
+    *quiet*, a copy this process verified is trusted without a ``stat``
+    while its directory is unchanged (``remote._quiet_cached_path``): only
+    for callers that resolve again when the copy has vanished."""
     if prefetch_ahead:
         prefetch_urls(prefetch_ahead, cache_dir=cache_dir, scope=scope)
+    if quiet:
+        cached = _quiet_cached_path(path, cache_dir)
+        if cached is not None:
+            return cached
     return resolve_local_path(path, cache_dir=cache_dir)
 
 
-def _item_read_path(dataset: Any, idx: int) -> str:
+def _item_read_path(dataset: Any, idx: int, *, quiet: bool = False) -> str:
     """Local path of map-style item *idx*, prefetching the next remote files.
 
     Whether *this* item is remote is checked on every call (a prefix test),
@@ -388,6 +398,7 @@ def _item_read_path(dataset: Any, idx: int) -> str:
         path,
         prefetch_ahead=files[start:end],
         cache_dir=dataset.cache_dir,
+        quiet=quiet,
     )
 
 
@@ -398,8 +409,8 @@ def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
     """``load(local path of item idx)``, resolving a remote item once more if
     its cached copy vanished in between (evicted or removed by another
     process): warm epochs trust entries this process verified without a
-    ``stat`` per item (see ``_cache_store.is_verified``)."""
-    path = _item_read_path(dataset, idx)
+    ``stat`` per item (see ``_cache_store.quietly_verified``)."""
+    path = _item_read_path(dataset, idx, quiet=True)
     try:
         return load(path)
     except FileNotFoundError:

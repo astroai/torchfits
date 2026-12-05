@@ -713,3 +713,25 @@ def test_forked_child_does_not_inherit_a_held_entry_lock(shared):
     if child.exitcode is None:
         child.kill()
     assert child.exitcode == 0 and out.get(timeout=5) == "locked"
+
+
+def test_touch_takes_an_entry_path_or_its_str(tmp_path, monkeypatch):
+    """touch() marks an entry used by its sidecar's mtime, else its own,
+    given a Path or (the warm resolve path) a str."""
+    monkeypatch.setattr(store, "_touched", {})
+    bare = tmp_path / "bare.fits"
+    bare.write_bytes(b"x")
+    with_side = tmp_path / "side.fits"
+    with_side.write_bytes(b"x")
+    side = store.sidecar_path(with_side)
+    side.write_text("{}")
+    for p in (bare, side, with_side):
+        os.utime(p, ns=(0, 0))
+    store.touch(str(bare))
+    store.touch(with_side)
+    assert bare.stat().st_mtime_ns > 0
+    assert side.stat().st_mtime_ns > 0
+    assert with_side.stat().st_mtime_ns == 0  # the sidecar carries the mark
+    os.utime(bare, ns=(0, 0))
+    store.touch(str(bare))  # within the interval: no second utime
+    assert bare.stat().st_mtime_ns == 0

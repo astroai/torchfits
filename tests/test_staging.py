@@ -413,8 +413,8 @@ def test_stage_copies_large_filesystem_files_side_by_side(
 
 
 def test_warm_resolve_of_a_verified_entry_reads_nothing(tmp_path, caches):
-    """A dataset's warm epoch resolves an entry this process already proved
-    complete with one stat; a file changed since is checked again."""
+    """A warm resolve_local_path of an entry this process already proved
+    complete costs one stat; a file changed since is checked again."""
     (src,) = _write_images(tmp_path / "srv", 1)
     url = f"https://example.test/{src.name}"
     hits: list[str] = []
@@ -433,6 +433,39 @@ def test_warm_resolve_of_a_verified_entry_reads_nothing(tmp_path, caches):
     ) as checked:
         assert remote.resolve_local_path(url) == local
     assert checked.call_count == 1
+
+
+def test_quiet_cached_path_trusts_an_unchanged_directory(tmp_path, caches, monkeypatch):
+    """A dataset item's warm resolve (remote._quiet_cached_path) trusts an
+    entry this process proved complete with neither a read nor a stat of it
+    while its directory is unchanged: entries are only renamed into place,
+    never rewritten. An entry replaced since, one never verified and a local
+    path are left to resolve_local_path."""
+    import os
+
+    (src,) = _write_images(tmp_path / "srv", 1)
+    url = f"https://example.test/{src.name}"
+    hits: list[str] = []
+    assert remote._quiet_cached_path(url) is None
+    assert remote._quiet_cached_path(str(src)) is None
+    with _serve({src.name: src.read_bytes()}, hits):
+        local = remote.resolve_local_path(url)
+    monkeypatch.setattr(store, "_DIR_RECHECK_S", 0.0)  # see every directory change
+    assert remote._quiet_cached_path(url) == local  # learns the directory signature
+    # An in-place mtime change (what touch() does to an entry with no
+    # sidecar) leaves the directory alone: still trusted, without a stat.
+    st = Path(local).stat()
+    os.utime(local, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    with mock.patch.object(store, "is_verified", side_effect=AssertionError("stat")):
+        assert remote._quiet_cached_path(url) == local
+    # Replaced the way the store writes an entry: renamed over it.
+    tmp = Path(local).with_name(".replacement.tmp")
+    tmp.write_bytes(Path(local).read_bytes())
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns + 2 * 10**9))
+    os.replace(tmp, local)
+    parent = Path(local).parent.stat()  # coarse timestamps: make the change visible
+    os.utime(Path(local).parent, ns=(parent.st_atime_ns, parent.st_mtime_ns + 10**9))
+    assert remote._quiet_cached_path(url) is None
 
 
 def test_warm_stage_of_verified_entries_reads_nothing(tmp_path, caches):
