@@ -13,8 +13,9 @@ which ranges are present and which version of the object they belong to::
 
 * **Coalescing**: requested ranges are merged with their neighbours (gaps up
   to ``gap`` bytes are fetched too, to save round trips), cached ranges are
-  subtracted, and what is left is fetched by a bounded thread pool in chunks
-  of at most :data:`CHUNK_BYTES` over keep-alive connections.
+  subtracted, and what is left is split into pieces fetched concurrently by
+  a bounded thread pool over keep-alive connections: one round of requests
+  where the pool allows (see :func:`piece_bytes`).
 * **File identity**: every data file gets a random nonce in its name, so a
   file evicted and re-created by another process (same object, same version)
   is a different file; a warm entry checks that the file it trusts is still
@@ -83,8 +84,11 @@ _T = TypeVar("_T")
 DEFAULT_BUDGET_BYTES = 256 * 1024 * 1024
 DEFAULT_TTL_S = 60.0
 DEFAULT_WORKERS = 8
-# Largest single ranged GET; bigger spans are split and fetched concurrently.
+# Smallest piece a span is split into for concurrent ranged GETs.
 CHUNK_BYTES = 8 * 1024 * 1024
+# Largest piece: bounds the bytes a fetch holds in memory (one piece per
+# worker in flight).
+MAX_PIECE_BYTES = 4 * CHUNK_BYTES
 # Gaps up to this size between wanted ranges are fetched rather than paying
 # for another request. Requests run concurrently, so a gap costs bandwidth
 # while a request mostly costs server work; 64 KiB merges row-by-row and
@@ -175,6 +179,18 @@ def range_cache_budget() -> int:
 def range_cache_ttl() -> float:
     """Seconds an entry's version is trusted (``TORCHFITS_RANGE_CACHE_TTL``)."""
     return _env_number("TORCHFITS_RANGE_CACHE_TTL", DEFAULT_TTL_S)
+
+
+def piece_bytes(total: int, workers: int) -> int:
+    """Size of the pieces *total* missing bytes are fetched in.
+
+    Pieces of ``ceil(total / workers)`` bytes, clamped to
+    [:data:`CHUNK_BYTES`, :data:`MAX_PIECE_BYTES`]: a span of up to
+    ``workers * MAX_PIECE_BYTES`` takes one round of concurrent requests and
+    no request waits for a free worker. Fixed 8 MiB pieces left a 75 MB HDU
+    one piece more than eight workers, fetched alone after the others.
+    """
+    return min(MAX_PIECE_BYTES, max(CHUNK_BYTES, -(-total // max(1, workers))))
 
 
 def range_fetch_workers() -> int:
@@ -905,6 +921,7 @@ class RangeEntry:
                 missing = coalesce(missing, gap=g)
             # The open-ended response of open(), if the first span it can
             # serve starts at (or just past) its position: read it there.
+            piece = piece_bytes(total_bytes(missing), range_fetch_workers())
             stream_job: Range | None = None
             if self._stream is not None and defer:
                 self.close_stream()
@@ -912,8 +929,17 @@ class RangeEntry:
                 at = self._stream[1]
                 for i, (start, end) in enumerate(missing):
                     if end > at and start - at <= g:
-                        stream_job = (at, end)
-                        del missing[i]
+                        # The stream serves the span's first piece without a
+                        # new request; ranged GETs fetch the rest alongside
+                        # it. A whole 75 MB HDU on the one stream ran at a
+                        # single connection's rate: 4.8 s from CANFAR to S3
+                        # us-east-1, where staging the whole 224 MB file with
+                        # concurrent requests took 4.1 s.
+                        stream_job = (at, min(end, at + piece))
+                        if stream_job[1] < end:
+                            missing[i] = (stream_job[1], end)
+                        else:
+                            del missing[i]
                         break
                     if start > at:
                         break
@@ -923,7 +949,7 @@ class RangeEntry:
             for start, end in missing:
                 pos = start
                 while pos < end:
-                    stop = min(end, pos + CHUNK_BYTES)
+                    stop = min(end, pos + piece)
                     jobs.append((pos, stop))
                     pos = stop
             fd = self._open_fd()

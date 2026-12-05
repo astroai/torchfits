@@ -86,6 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
   per item more than over local files on GitHub runners, 6.6-18.6 us now:
   0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
+- remote: Fetch a large missing span in one round of even pieces
+  (a cold read of a 75 MB HDU of an HST file on S3 rode the response
+  opened for its headers alone: 4.8 s from a CANFAR session, where staging
+  the whole 224 MB file with concurrent ranged GETs took 4.1 s; the open
+  response now serves the first piece and the rest is split so every
+  worker takes one, at least 8 MiB and at most 32 MiB each)
 - Read scaled integer images in pieces on the core pool
   (a 1024x1024 int16 image with BSCALE/BZERO, read as float32, was one
   CFITSIO read and conversion on the calling thread, 1.17x slower than

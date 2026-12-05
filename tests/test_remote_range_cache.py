@@ -112,14 +112,55 @@ def test_large_spans_fetch_concurrently_on_keep_alive_connections(
     entry = _entry(cache, f"{base}/c.bin")
     before = len(range_server.settled_log(log))
     head = range_cache.OPEN_HEAD_BYTES
+    workers = range_cache.range_fetch_workers()
     assert entry.ensure([(0, len(blob))]) == len(blob) - head
-    want = -(-(len(blob) - head) // (256 * 1024))
+    # One round: as many even pieces as there are workers, none waiting.
+    piece = range_cache.piece_bytes(len(blob) - head, workers)
+    assert piece > 256 * 1024
+    want = -(-(len(blob) - head) // piece)
+    assert want == workers
     hits = range_server.wait_log(log, before + want)[before:]
     assert len(hits) == want
     assert all(status == 206 for _p, status, *_ in hits)
-    # Pooled keep-alive: far fewer TCP connections than requests.
     ports = {h[3] for h in hits}
-    assert len(ports) <= range_cache.range_fetch_workers()
+    assert len(ports) <= workers
+    assert entry.read(0, len(blob)) == blob
+
+    # Past workers * MAX_PIECE_BYTES the pieces stop growing.
+    monkeypatch.setattr(range_cache, "MAX_PIECE_BYTES", 512 * 1024)
+    (root / "c2.bin").write_bytes(blob)
+    entry = _entry(cache, f"{base}/c2.bin")
+    before = len(range_server.settled_log(log))
+    assert entry.ensure([(0, len(blob))]) == len(blob) - head
+    want = -(-(len(blob) - head) // (512 * 1024))
+    assert want > workers
+    assert len(range_server.wait_log(log, before + want)[before:]) == want
+    assert entry.read(0, len(blob)) == blob
+
+
+def test_open_stream_serves_the_first_piece_and_ranges_the_rest(
+    server, tmp_path, monkeypatch
+):
+    root, base, log = server
+    blob = _blob(4 * 1024 * 1024 + 77)
+    (root / "s.bin").write_bytes(blob)
+    monkeypatch.setattr(range_cache, "CHUNK_BYTES", 256 * 1024)
+    cache = RangeCache(tmp_path / "cs", budget=1 << 30)
+    entry = cache.entry(HttpRangeSource(f"{base}/s.bin"))
+    before = len(range_server.settled_log(log))
+    entry.open(stream=True)
+    head = range_cache.OPEN_HEAD_BYTES
+    assert entry.ensure([(0, len(blob))]) == len(blob) - head
+    piece = range_cache.piece_bytes(len(blob) - head, range_cache.range_fetch_workers())
+    # The open-ended GET of open() serves the first piece (its log line
+    # lands only once the server finishes it); one ranged GET per further
+    # piece.
+    want = -(-(len(blob) - head - piece) // piece)
+    hits = range_server.wait_log(log, before + want)[before:]
+    ranged = sorted(
+        int(h[4].split("=")[1].split("-")[0]) for h in hits if h[4] != "bytes=0-"
+    )
+    assert ranged == [head + piece * (k + 1) for k in range(want)]
     assert entry.read(0, len(blob)) == blob
 
 
