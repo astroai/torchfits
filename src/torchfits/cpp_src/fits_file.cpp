@@ -1612,8 +1612,8 @@ void SubsetReader::init_from_hdu() {
         if (status == 0 && data_offset > 0) {
             data_offset_ = data_offset;
             raw_fast_ok_ = true;
-            // Amortize first-cutout latency for the open_subset_reader hot path.
-            // A one-shot reader maps on its read, without advice.
+            // A persistent reader maps at construction, a one-shot reader on
+            // its read.
             if (!one_shot_) (void)ensure_data_mmap();
         }
     }
@@ -1673,20 +1673,11 @@ bool SubsetReader::ensure_data_mmap() {
         raw_fd_holder_.reset();
         return false;
     }
-    // One cutout touches a few pages of the mapping, and WILLNEED walks every
-    // page of the image: 17 us for 16 MiB on a CANFAR host (Linux 5.14), up to
-    // 13 us on GitHub runners, more than the cutout. A persistent reader pays
-    // it once for many cutouts.
-    if (!one_shot_) {
-#if defined(MADV_RANDOM)
-        madvise(map_ptr_, map_len_, MADV_RANDOM);
-#endif
-#if defined(MADV_WILLNEED)
-        // Light prefetch hint for mosaic cutouts; separate call because advice
-        // is a single enum (RANDOM|WILLNEED would collapse to WILLNEED).
-        madvise(map_ptr_, map_len_, MADV_WILLNEED);
-#endif
-    }
+    // No advice. MADV_RANDOM turns off read-around, so a cold cutout faults
+    // in one page per round trip: an 88 MiB band of a mosaic took 75 s on
+    // CephFS (CANFAR /arc) and 0.44 s on local ext4, against 0.70 s and
+    // 0.05 s unadvised. MADV_WILLNEED reads only the first read-ahead window
+    // of the image and walks every page of it (17 us for 16 MiB).
     pixel_base_ = static_cast<const uint8_t*>(map_ptr_) +
                   (static_cast<off_t>(data_offset_) - map_page_offset_);
     return true;

@@ -257,8 +257,7 @@ private:
 class SubsetReader {
 public:
     // one_shot: the reader serves a single cutout (read_subset), so it maps
-    // the image on its read, without the advice a persistent reader sets up
-    // for many.
+    // the image on its read instead of at construction.
     SubsetReader(const std::string& filename, int hdu_num = 0, bool one_shot = false);
     ~SubsetReader();
     native::Tensor read(long x1, long y1, long x2, long y2);

@@ -163,8 +163,7 @@ class SubsetReader:
         one_shot: bool = False,
     ):
         """``one_shot``: the reader serves one cutout, so the native reader
-        maps the image on its read, without the advice that pays off over
-        many."""
+        maps the image on its read instead of when opened."""
         import torchfits._C as cpp
         from .paths import coerce_fits_path, guard_fits_path
 
