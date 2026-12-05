@@ -383,16 +383,28 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
     meta.naxis = naxis;
     meta.naxes_ll = naxes_ll;
 
-    // Float/double: always thin CFITSIO→tensor. CompImage cannot mmap; uncompressed
-    // float mmap+bswap is rarely worth the probe tax on the CompImage scorecard path.
+    // Float/double: thin CFITSIO→tensor, without the scale and compression
+    // probes a data loader's small stamps would feel. From 2 MiB up, with
+    // more than one thread, an uncompressed, unscaled image takes the raw
+    // pread below instead, in pieces on the core pool. (On one thread
+    // CFITSIO's read and swap were 7-14% faster than one pread and a swap
+    // on macOS; a scaled image stays float32 through CFITSIO.)
     const bool float_like = (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG);
-    if (float_like) {
+    auto read_float_thin = [&] {
         meta.scaled = false;
         meta.bscale = 1.0;
         meta.bzero = 0.0;
         meta.compressed = false;
         return detail::read_tensor_canonical(
             fptr_, filename_, meta, /*use_mmap=*/false, /*raw_fd=*/-1, /*use_chunking=*/false);
+    };
+    if (float_like) {
+        const size_t nbytes = static_cast<size_t>(detail::checked_nelements_product(naxes_ll.data(), naxis)) *
+                              (bitpix == FLOAT_IMG ? sizeof(float) : sizeof(double));
+        if (nbytes < detail::kParallelReadBytes || core::available_threads() <= 1 ||
+            is_compressed_image_cached(hdu_num) || detail::float_image_has_scale(fptr_)) {
+            return read_float_thin();
+        }
     }
 
     image_info_cache_[hdu_num] = std::make_tuple(bitpix, naxis, naxes_ll);
@@ -1687,18 +1699,6 @@ bool on_network_filesystem(int fd) {
     return network;
 }
 
-bool pread_full(int fd, uint8_t* dst, size_t n, off_t off) {
-    while (n > 0) {
-        const ssize_t got = ::pread(fd, dst, n, off);
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) return false;  // a short file: fits_read_subset reports it
-        dst += got;
-        off += got;
-        n -= static_cast<size_t>(got);
-    }
-    return true;
-}
-
 bool preadv_full(int fd, struct iovec* iov, int count, off_t off) {
     while (count > 0) {
         const ssize_t got = ::preadv(fd, iov, count, off);
@@ -1903,7 +1903,7 @@ bool SubsetReader::try_read_via_pread(
             bool good = true;
             if (gap == 0) {
                 // Full-width rows: one contiguous run of the file.
-                good = pread_full(fd, base + r0 * seg, static_cast<size_t>(r1 - r0) * seg,
+                good = detail::pread_full(fd, base + r0 * seg, static_cast<size_t>(r1 - r0) * seg,
                                   first + static_cast<off_t>(r0 * stride));
             } else if (gap <= kPreadMergeGap) {
                 sink.resize(gap);
@@ -1919,7 +1919,7 @@ bool SubsetReader::try_read_via_pread(
                 }
             } else {
                 for (int64_t r = r0; good && r < r1; ++r) {
-                    good = pread_full(fd, base + r * seg, seg, first + static_cast<off_t>(r * stride));
+                    good = detail::pread_full(fd, base + r * seg, seg, first + static_cast<off_t>(r * stride));
                 }
             }
             if (!good) {

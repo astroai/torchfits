@@ -34,6 +34,7 @@
 // in libtorchfits_core. They are declared in the same namespace, so every call
 // site below is unchanged.
 #include "core/fits_core.h"
+#include "core/parallel.h"
 #include "core/tile_parallel.h"
 #include "internal_utils.h"
 #include "hardware.h"
@@ -320,6 +321,77 @@ inline void read_float_image_pixels(
     }
 }
 
+// pread() all n bytes at off into dst; false on an error or a short file.
+inline bool pread_full(int fd, uint8_t* dst, size_t n, off_t off) {
+    while (n > 0) {
+        const ssize_t got = ::pread(fd, dst, n, off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        dst += got;
+        off += got;
+        n -= static_cast<size_t>(got);
+    }
+    return true;
+}
+
+// BSCALE or BZERO on a floating-point image (rare, but legal): CFITSIO's
+// reads apply them, a raw pread does not. detect_scale_info_fast treats
+// float images as unscaled, so the raw float path checks with this first.
+inline bool float_image_has_scale(fitsfile* fptr) {
+    const struct { const char* key; double identity; } keys[] = {{"BSCALE", 1.0}, {"BZERO", 0.0}};
+    for (const auto& k : keys) {
+        int status = 0;
+        double value = k.identity;
+        fits_read_key(fptr, TDOUBLE, k.key, &value, nullptr, &status);
+        if (status == KEY_NO_EXIST) continue;
+        if (status != 0 || value != k.identity) return true;
+    }
+    return false;
+}
+
+// Images this large are read in pieces on the core pool (pread_converted).
+constexpr size_t kParallelReadBytes = 2 * 1024 * 1024;
+
+// Reads the nbytes at offset of fd into dst and calls convert(bytes, n) on
+// them. From kParallelReadBytes up, with more than one thread available,
+// the bytes go in 512 KiB pieces to the core pool, one contiguous run per
+// thread, each piece converted while still in cache: the copies out of the
+// page cache, the page faults of a new tensor and the conversions all run
+// in parallel. On four-CPU GitHub runners, against one pread and one
+// conversion pass: 2 MiB 1.3-1.6x as fast on x86_64 (level on aarch64),
+// 16 MiB 1.8-2.2x on x86_64 and 2.3x on aarch64, 64 MiB 2.7-3x. On one
+// thread it is one pread and one pass: pieces there were never faster, and
+// up to 10% slower on macOS. False on a read error or a short file (some
+// bytes then are not read).
+template <typename Convert>
+inline bool pread_converted(int fd, off_t offset, uint8_t* dst, size_t nbytes, Convert&& convert) {
+    constexpr size_t kPiece = 512 * 1024;  // a multiple of every pixel size
+#if defined(__linux__)
+    (void)::posix_fadvise(fd, offset, static_cast<off_t>(nbytes), POSIX_FADV_WILLNEED);
+#endif
+    const int64_t threads = nbytes >= kParallelReadBytes ? core::available_threads() : 1;
+    if (threads <= 1) {
+        if (!pread_full(fd, dst, nbytes, offset)) return false;
+        convert(dst, nbytes);
+        return true;
+    }
+    const int64_t pieces = static_cast<int64_t>((nbytes + kPiece - 1) / kPiece);
+    std::atomic<bool> ok{true};
+    core::parallel_for(0, pieces, (pieces + threads - 1) / threads, [&](int64_t p0, int64_t p1) {
+        for (int64_t p = p0; p < p1; ++p) {
+            if (!ok.load(std::memory_order_relaxed)) return;
+            const size_t at = static_cast<size_t>(p) * kPiece;
+            const size_t len = std::min(kPiece, nbytes - at);
+            if (!pread_full(fd, dst + at, len, offset + static_cast<off_t>(at))) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            convert(dst + at, len);
+        }
+    });
+    return ok.load(std::memory_order_relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // read_tensor_canonical — shared core for all image read paths
 // ---------------------------------------------------------------------------
@@ -405,14 +477,13 @@ inline native::Tensor read_tensor_canonical(
         int status = 0;
         LONGLONG headstart = 0, data_offset = 0, dataend = 0;
         fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0) {
-            const size_t nbytes = static_cast<size_t>(nelements);
-            const int fd = raw_fd;
-            if (fd != -1 && read_region_via_fd(fd, static_cast<off_t>(data_offset), tensor.data_ptr(), nbytes)) {
-                if (signed_byte_scaled)
-                    xor_sign_bit_u8(static_cast<uint8_t*>(tensor.data_ptr()), nbytes);
-                return tensor;
-            }
+        if (status == 0 && data_offset > 0 && raw_fd != -1 &&
+            pread_converted(raw_fd, static_cast<off_t>(data_offset),
+                            static_cast<uint8_t*>(tensor.data_ptr()), static_cast<size_t>(nelements),
+                            [&](uint8_t* piece, size_t bytes) {
+                                if (signed_byte_scaled) xor_sign_bit_u8(piece, bytes);
+                            })) {
+            return tensor;
         }
     }
 
@@ -438,28 +509,29 @@ inline native::Tensor read_tensor_canonical(
     if (multi_byte_raw_ok) {
         const size_t n = static_cast<size_t>(nelements);
         const size_t nbytes = n * elem_size;
-        auto convert = [&](const void* src, void* dst) {
+        // count pixels from src to dst (the same buffer, or not).
+        auto convert = [&](const void* src, void* dst, size_t count) {
             if (host_is_little_endian()) {
                 if (elem_size == sizeof(uint16_t)) {
                     if (unsigned_short) {
-                        internal::bswap16_copy_u16_offset(src, dst, n, static_cast<uint16_t>(32768));
+                        internal::bswap16_copy_u16_offset(src, dst, count, static_cast<uint16_t>(32768));
                     } else {
-                        internal::bswap16_copy(src, dst, n);
+                        internal::bswap16_copy(src, dst, count);
                     }
                 } else if (elem_size == sizeof(uint32_t)) {
                     if (unsigned_long) {
-                        internal::bswap32_copy_u32_offset(src, dst, n, 2147483648u);
+                        internal::bswap32_copy_u32_offset(src, dst, count, 2147483648u);
                     } else {
-                        internal::bswap32_copy(src, dst, n);
+                        internal::bswap32_copy(src, dst, count);
                     }
                 } else {
-                    internal::bswap64_copy(src, dst, n);
+                    internal::bswap64_copy(src, dst, count);
                 }
             } else if (src != dst) {
-                std::memcpy(dst, src, nbytes);
+                std::memcpy(dst, src, count * elem_size);
             }
             if (unsigned_longlong) {
-                flip_sign_bit_u64(static_cast<uint64_t*>(dst), n);
+                flip_sign_bit_u64(static_cast<uint64_t*>(dst), count);
             }
         };
         int status = 0;
@@ -467,8 +539,11 @@ inline native::Tensor read_tensor_canonical(
         fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
         if (status == 0 && data_offset > 0 && nbytes > 0) {
             if (!use_mmap) {
-                if (read_region_via_fd(raw_fd, static_cast<off_t>(data_offset), tensor.data_ptr(), nbytes)) {
-                    convert(tensor.data_ptr(), tensor.data_ptr());
+                if (pread_converted(raw_fd, static_cast<off_t>(data_offset),
+                                    static_cast<uint8_t*>(tensor.data_ptr()), nbytes,
+                                    [&](uint8_t* piece, size_t bytes) {
+                                        convert(piece, piece, bytes / elem_size);
+                                    })) {
                     return tensor;
                 }
             } else {
@@ -488,7 +563,7 @@ inline native::Tensor read_tensor_canonical(
                         madvise(map_ptr, map_len, MADV_WILLNEED);
 #endif
                         convert(static_cast<const uint8_t*>(map_ptr) + (data_offset - page_offset),
-                                tensor.data_ptr());
+                                tensor.data_ptr(), n);
                         munmap(map_ptr, map_len);
                         return tensor;
                     }

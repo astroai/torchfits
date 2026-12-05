@@ -121,13 +121,20 @@ flowchart LR
 
 Used for every uncompressed image whose pixels need at most a byte swap
 and an unsigned offset: `pread` into the tensor by default (`mmap="auto"`
-or `False`), a mapping of the file with `mmap=True`.
+or `False`), a mapping of the file with `mmap=True`. Float images under
+2 MiB, read on one thread or with `BSCALE`/`BZERO` go to CFITSIO instead,
+which needs no scale or compression lookup first (a data loader's small
+stamps would pay for one).
 
 1. Open raw fd (`O_RDONLY | O_CLOEXEC`)
 2. Call `fits_get_hduaddrll` to get the data offset within the file
-3. Copy the data region into a freshly allocated tensor (`pread`, or a
-   page-aligned `mmap()` + copy) — CFITSIO is **not** used for pixel reads
-4. Byte-swap in parallel on the core thread pool using `__builtin_bswap16/32/64`
+3. Copy the data region into a freshly allocated tensor — CFITSIO is
+   **not** used for pixel reads: one `pread`, or from 2 MiB up 512 KiB
+   pieces spread over the core thread pool (the copies, the new tensor's
+   page faults and the conversions then run in parallel); with `mmap=True`
+   a page-aligned `mmap()`
+4. Byte-swap (SIMD) and add an unsigned `BZERO` offset (2^15, 2^31 or
+   2^63): each pool piece while it is still in cache, otherwise one pass
 5. Apply BSCALE/BZERO in the same parallel pass or on-device (controlled by
    `scale_on_device`)
 6. Return the tensor. It owns its memory: no mapping stays alive, and

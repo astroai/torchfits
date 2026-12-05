@@ -62,10 +62,11 @@ full = torchfits.read("mosaic.fits")
 also_full = torchfits.read_tensor("mosaic.fits", hdu=0)
 ```
 
-**mmap or not.** Leave `mmap="auto"`: it reads an uncompressed image with
-one `pread` into the output tensor and converts it there, which is as fast
-as a mapping or faster (on Linux at every size; on macOS a map, its page
-faults and its unmap cost 5-15 us a file below 1 MB)
+**mmap or not.** Leave `mmap="auto"`: it `pread`s an uncompressed image
+into the output tensor and converts each piece as it arrives (on the core
+thread pool from 2 MiB up), which is as fast as a mapping or faster (on
+Linux at every size; on macOS a map, its page faults and its unmap cost
+5-15 us a file below 1 MB)
 ([Defaults → Reading](compatibility.md#reading)). `mmap=True` maps the file
 instead; the scorecard runs every case with mmap on and off
 ([transport matrix](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#io-transport-and-backend)).

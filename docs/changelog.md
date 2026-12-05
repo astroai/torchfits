@@ -83,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
   per item more than over local files on GitHub runners, 6.6-18.6 us now:
   0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
+- Read large uncompressed images in pieces on the core pool
+  (a 16 MiB image was one pread and one byte-swap pass, floats a CFITSIO
+  read and swap, on the calling thread: 2.3-2.6 ms on GitHub's x86_64
+  runners and 1.1-1.3 ms on aarch64, slower there than converting a mapping
+  of the file, 0.6 ms; from 2 MiB up, 512 KiB pieces are now read and
+  swapped in cache by every pool thread: 1.8-2.2x as fast on x86_64 and
+  2.3x on aarch64 with four threads, 2.7-3x at 64 MiB)
 - data: Trust a dataset's verified cached copies without a stat per item
   (a warm DataLoader epoch over 128 remote 64x64 stamps still spent 6.3-10.9
   us per item more than over local files on GitHub's x86_64 runners and
