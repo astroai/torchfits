@@ -108,5 +108,19 @@ TORCHFITS_CORE_API void set_current_progress_slot(ProgressSlot* slot);
 // at once (tiles are stored in order, so faster encoders' tiles wait).
 TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();
 
+// fits_read_img(fptr, datatype, 1, nelements, NaN, out) of the current,
+// uncompressed integer image HDU (BITPIX 8 or 16 as TFLOAT, 32 or 64 as
+// TDOUBLE): its BSCALE/BZERO applied and its BLANK pixels NaN. The stored
+// pixels are pread from `fd` at `data_offset` in pieces on the core pool, and
+// each piece is swapped and converted by the routines fits_read_img calls
+// (ffswap2..8, fffi1r4/fffi2r4/fffi4r8/fffi8r8) with the HDU's own scale,
+// zero and null value, so the pixels are the same. Only from
+// core::kParallelReadBytes of stored pixels up and with two or more threads;
+// false otherwise, or on a read error (the caller then reads through
+// CFITSIO).
+TORCHFITS_CORE_API bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset,
+                                                 int bitpix, int datatype, LONGLONG nelements,
+                                                 void* out);
+
 }  // namespace detail
 }  // namespace torchfits

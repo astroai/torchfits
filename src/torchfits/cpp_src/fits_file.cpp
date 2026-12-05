@@ -401,7 +401,7 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
     if (float_like) {
         const size_t nbytes = static_cast<size_t>(detail::checked_nelements_product(naxes_ll.data(), naxis)) *
                               (bitpix == FLOAT_IMG ? sizeof(float) : sizeof(double));
-        if (nbytes < detail::kParallelReadBytes || core::available_threads() <= 1 ||
+        if (nbytes < core::kParallelReadBytes || core::available_threads() <= 1 ||
             is_compressed_image_cached(hdu_num) || detail::float_image_has_scale(fptr_)) {
             return read_float_thin();
         }

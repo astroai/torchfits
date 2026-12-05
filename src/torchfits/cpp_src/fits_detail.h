@@ -349,11 +349,8 @@ inline bool float_image_has_scale(fitsfile* fptr) {
     return false;
 }
 
-// Images this large are read in pieces on the core pool (pread_converted).
-constexpr size_t kParallelReadBytes = 2 * 1024 * 1024;
-
 // Reads the nbytes at offset of fd into dst and calls convert(bytes, n) on
-// them. From kParallelReadBytes up, with more than one thread available,
+// them. From core::kParallelReadBytes up, with more than one thread available,
 // the bytes go in 512 KiB pieces to the core pool, one contiguous run per
 // thread, each piece converted while still in cache: the copies out of the
 // page cache, the page faults of a new tensor and the conversions all run
@@ -369,7 +366,7 @@ inline bool pread_converted(int fd, off_t offset, uint8_t* dst, size_t nbytes, C
 #if defined(__linux__)
     (void)::posix_fadvise(fd, offset, static_cast<off_t>(nbytes), POSIX_FADV_WILLNEED);
 #endif
-    const int64_t threads = nbytes >= kParallelReadBytes ? core::available_threads() : 1;
+    const int64_t threads = nbytes >= core::kParallelReadBytes ? core::available_threads() : 1;
     if (threads <= 1) {
         if (!pread_full(fd, dst, nbytes, offset)) return false;
         convert(dst, nbytes);
@@ -569,6 +566,19 @@ inline native::Tensor read_tensor_canonical(
                     }
                 }
             }
+        }
+    }
+
+    // Scaled integer pixels (BSCALE/BZERO, or BLANK read as NaN): from 2 MiB
+    // up, pieces on the core pool, converted by CFITSIO's own routines.
+    if (scaled && !compressed && raw_fd != -1 && !has_cfitsio_extended_filename_syntax(path)) {
+        int status = 0;
+        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
+        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
+        if (status == 0 && data_offset > 0 &&
+            read_scaled_image_pieces(fptr, raw_fd, data_offset, bitpix, datatype, nelements,
+                                     tensor.data_ptr())) {
+            return tensor;
         }
     }
 

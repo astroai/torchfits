@@ -83,6 +83,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
   per item more than over local files on GitHub runners, 6.6-18.6 us now:
   0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
+- Read scaled integer images in pieces on the core pool
+  (a 1024x1024 int16 image with BSCALE/BZERO, read as float32, was one
+  CFITSIO read and conversion on the calling thread, 1.17x slower than
+  fitsio and 1.5-1.6x slower than CFITSIO called directly in a CANFAR
+  session; from 2 MiB of stored pixels up, every pool thread now preads a
+  piece and converts it with CFITSIO's own routines, the same pixels bit
+  for bit: 0.86 ms to 0.40 ms on an Apple M2, 3.45 ms to 1.4 ms at
+  2048x2048)
 - Read large uncompressed images in pieces on the core pool
   (a 16 MiB image was one pread and one byte-swap pass, floats a CFITSIO
   read and swap, on the calling thread: 2.3-2.6 ms on GitHub's x86_64

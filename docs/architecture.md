@@ -155,12 +155,20 @@ Used when:
 
 - Image is compressed (`fits_is_compressed_image` returns true)
 - File path contains `[` (multi-extension syntax)
-- The image is scaled other than by an unsigned-integer `BZERO`
+- The image is scaled other than by an unsigned-integer `BZERO` (below
+  2 MiB, or on one thread; see below)
 - The raw read fails (no descriptor, short file)
 - `read_subset` on a compressed image
 
 Calls `fits_read_img` in 128 MB chunks for large images. For compressed
 images, CFITSIO handles decompression internally.
+
+A scaled integer image (`BSCALE`/`BZERO`, or a `BLANK` read as NaN) of
+2 MiB or more of stored pixels, uncompressed, is read in pieces on the core
+thread pool instead (`read_scaled_image_pieces`): each thread `pread`s a
+piece and converts it with the routines `fits_read_img` itself calls
+(`fffi2r4` and its siblings), with the HDU's own scale, zero and null value,
+so the pixels are bit for bit CFITSIO's.
 
 ---
 
