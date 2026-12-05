@@ -74,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per round trip: an 88 MiB band of a mosaic on CANFAR's /arc (CephFS) took
   75 s, against 0.72 s for fitsio, and 0.44 s on local ext4, against 0.06 s;
   1.3.3's read_subset did the same on every call)
+- read: Cutouts on network file systems read with concurrent preads
+  (a page fault there is a round trip to a server: on CANFAR's /arc
+  (CephFS), cold, a 2048x2048 window of a mosaic took 1.0 s through a
+  mapping and 1.7 s with fitsio, a 256x256 one 223 ms and 100 ms; eight
+  concurrent reads take 0.20 s and 50-64 ms)
 - data: Batched fetches read remote items without the per-item dispatch
   (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
   per item more than over local files on GitHub runners, 6.6-18.6 us now:

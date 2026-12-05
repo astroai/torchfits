@@ -14,12 +14,21 @@
 #include <limits>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <climits>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/param.h>
+#include <sys/mount.h>
+#endif
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
@@ -40,6 +49,7 @@
 #include "fits_rw.h"
 #include "internal_utils.h"
 #include "nb_ndarray_utils.h"
+#include "core/parallel.h"
 
 namespace torchfits {
 
@@ -1613,10 +1623,129 @@ void SubsetReader::init_from_hdu() {
             data_offset_ = data_offset;
             raw_fast_ok_ = true;
             // A persistent reader maps at construction, a one-shot reader on
-            // its read.
-            if (!one_shot_) (void)ensure_data_mmap();
+            // its read; on a network file system neither maps.
+            if (!one_shot_ && ensure_raw_fd() && !network_fs_) (void)ensure_data_mmap();
         }
     }
+}
+
+namespace {
+
+// Network file systems, where a page fault or a read is a round trip to a
+// server.
+bool statfs_is_network(int fd) {
+#if defined(__linux__)
+    struct statfs st {};
+    if (fstatfs(fd, &st) != 0) return false;
+    switch (static_cast<uint32_t>(st.f_type)) {
+        case 0x00c36400u:  // CephFS
+        case 0x00006969u:  // NFS
+        case 0x0000517bu:  // SMB
+        case 0xff534d42u:  // CIFS
+        case 0xfe534d42u:  // SMB2
+        case 0x65735546u:  // FUSE (ceph-fuse, sshfs, s3fs, ...)
+        case 0x0bd00bd0u:  // Lustre
+        case 0x47504653u:  // GPFS
+        case 0x5346414fu:  // AFS
+        case 0x6b414653u:  // kAFS
+        case 0x01021997u:  // 9p
+        case 0x19830326u:  // BeeGFS
+        case 0xaad7aaeau:  // PanFS
+            return true;
+        default:
+            return false;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    struct statfs st {};
+    if (fstatfs(fd, &st) != 0) return false;
+    return (st.f_flags & MNT_LOCAL) == 0;
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+// Remembered per device: statfs on CephFS asks the cluster's monitors.
+// TORCHFITS_NETWORK_FS set true counts every file system as a network one,
+// set false none; unset (or anything else) detects.
+bool on_network_filesystem(int fd) {
+    constexpr const char* kForce = "TORCHFITS_NETWORK_FS";
+    if (internal::env_flag_default_false(kForce)) return true;
+    if (!internal::env_flag_default_true(kForce)) return false;
+    struct stat sb {};
+    if (fstat(fd, &sb) != 0) return false;
+    static std::mutex known_mutex;
+    static std::unordered_map<dev_t, bool> known;
+    {
+        std::lock_guard<std::mutex> lock(known_mutex);
+        auto it = known.find(sb.st_dev);
+        if (it != known.end()) return it->second;
+    }
+    const bool network = statfs_is_network(fd);
+    std::lock_guard<std::mutex> lock(known_mutex);
+    known.emplace(sb.st_dev, network);
+    return network;
+}
+
+bool pread_full(int fd, uint8_t* dst, size_t n, off_t off) {
+    while (n > 0) {
+        const ssize_t got = ::pread(fd, dst, n, off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;  // a short file: fits_read_subset reports it
+        dst += got;
+        off += got;
+        n -= static_cast<size_t>(got);
+    }
+    return true;
+}
+
+bool preadv_full(int fd, struct iovec* iov, int count, off_t off) {
+    while (count > 0) {
+        const ssize_t got = ::preadv(fd, iov, count, off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        off += got;
+        size_t left = static_cast<size_t>(got);
+        while (count > 0 && left >= iov->iov_len) {
+            left -= iov->iov_len;
+            ++iov;
+            --count;
+        }
+        if (count > 0 && left > 0) {
+            iov->iov_base = static_cast<uint8_t*>(iov->iov_base) + left;
+            iov->iov_len -= left;
+        }
+    }
+    return true;
+}
+
+// Concurrent preads a network-file-system cutout is split into: on CephFS
+// eight in flight read windows 2-5x faster than one (probe-arc lane, CANFAR).
+constexpr int64_t kPreadStreams = 8;
+// Rows of a window this close together are read as one request, the bytes
+// between them into a scratch sink: on CephFS reading 256 KiB more costs
+// about as much as one more request.
+constexpr size_t kPreadMergeGap = 256 * 1024;
+#if defined(IOV_MAX)
+constexpr int64_t kIovRows = (IOV_MAX + 1) / 2;
+#else
+constexpr int64_t kIovRows = 8;
+#endif
+
+}  // namespace
+
+bool SubsetReader::ensure_raw_fd() {
+    if (raw_fd_holder_) return true;
+    if (!raw_fast_ok_ || elem_bytes_ == 0 || data_offset_ <= 0 || !shared_meta_) return false;
+    raw_fd_holder_ = detail::get_shared_raw_fd(shared_meta_, filename_);
+    // The shared fd follows the path; once the file was replaced it is not
+    // the file this reader's handle (and data_offset_) describe.
+    if (!raw_fd_holder_ || raw_fd_holder_->fd < 0 || !file_.shares_current_file()) {
+        raw_fd_holder_.reset();
+        return false;
+    }
+    network_fs_ = on_network_filesystem(raw_fd_holder_->fd);
+    return true;
 }
 
 bool SubsetReader::ensure_data_mmap() {
@@ -1632,14 +1761,7 @@ bool SubsetReader::ensure_data_mmap() {
     if (w * eb > SIZE_MAX / h) return false;
     const size_t nbytes = static_cast<size_t>(w * h * eb);
     if (nbytes == 0) return false;
-    raw_fd_holder_ = detail::get_shared_raw_fd(meta, filename_);
-    if (!raw_fd_holder_ || raw_fd_holder_->fd < 0) return false;
-    // The shared fd follows the path; once the file was replaced it is not
-    // the file this reader's handle (and data_offset_) describe.
-    if (!file_.shares_current_file()) {
-        raw_fd_holder_.reset();
-        return false;
-    }
+    if (!ensure_raw_fd()) return false;
 
     // Never map beyond the actual file: header-claimed sizes on truncated or
     // corrupt files would SIGBUS on first touch. Fall back to fits_read_subset.
@@ -1696,7 +1818,7 @@ void SubsetReader::release_data_mmap() {
 void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) const {
     const bool swap = host_is_little_endian() && elem_bytes_ > 1;
     if (elem_bytes_ == 1) {
-        std::memcpy(dst, src, n);
+        if (src != dst) std::memcpy(dst, src, n);
         if (mmap_conv_ == MmapConv::SignedByte) detail::xor_sign_bit_u8(dst, n);
     } else if (elem_bytes_ == 2) {
         auto* dst16 = reinterpret_cast<uint16_t*>(dst);
@@ -1709,7 +1831,7 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
             }
         } else if (swap) {
             internal::bswap16_copy(src16, dst16, n);
-        } else {
+        } else if (src != dst) {
             std::memcpy(dst, src, n * 2);
         }
     } else if (elem_bytes_ == 4) {
@@ -1723,12 +1845,12 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
             }
         } else if (swap) {
             internal::bswap32_copy(src32, dst32, n);
-        } else {
+        } else if (src != dst) {
             std::memcpy(dst, src, n * 4);
         }
     } else if (swap) {
         internal::bswap64_copy(src, dst, n);
-    } else {
+    } else if (src != dst) {
         std::memcpy(dst, src, n * 8);
     }
 }
@@ -1747,6 +1869,67 @@ bool SubsetReader::try_read_via_mmap(
         convert_pixels(src, base + static_cast<size_t>(y - y1) * row_bytes, n);
     }
     return true;
+}
+
+// A cutout on a network file system: up to kPreadStreams groups of rows read
+// concurrently into the output, each group converted in place once read.
+// Through a mapping every page fault is a synchronous round trip; on CephFS
+// (CANFAR /arc) eight concurrent reads took an 88 MiB band in 0.18-0.20 s and
+// a 64x64 window in 25 ms, against 0.70 s and 81 ms unadvised-mapped and
+// 0.72 s and 98 ms for fitsio.
+bool SubsetReader::try_read_via_pread(
+    long x1, long y1, long x2, long y2, native::Tensor& out
+) {
+    const int fd = raw_fd_holder_->fd;
+    const size_t naxis1 = static_cast<size_t>(naxes_[0]);
+    const size_t n = static_cast<size_t>(x2 - x1);
+    const size_t seg = n * elem_bytes_;
+    const size_t stride = naxis1 * elem_bytes_;
+    const size_t gap = stride - seg;
+    const int64_t rows = y2 - y1;
+    uint8_t* base = static_cast<uint8_t*>(out.data_ptr());
+    const off_t first = static_cast<off_t>(data_offset_) + static_cast<off_t>(
+        (static_cast<size_t>(y1) * naxis1 + static_cast<size_t>(x1)) * elem_bytes_);
+    const int64_t streams = std::min<int64_t>(rows, kPreadStreams);
+    const int64_t per = (rows + streams - 1) / streams;
+    std::atomic<bool> ok{true};
+    core::parallel_for(0, streams, 1, [&](int64_t s0, int64_t s1) {
+        std::vector<uint8_t> sink;
+        std::vector<struct iovec> iov;
+        for (int64_t s = s0; s < s1 && ok.load(std::memory_order_relaxed); ++s) {
+            const int64_t r0 = s * per;
+            const int64_t r1 = std::min(rows, r0 + per);
+            if (r0 >= r1) continue;
+            bool good = true;
+            if (gap == 0) {
+                // Full-width rows: one contiguous run of the file.
+                good = pread_full(fd, base + r0 * seg, static_cast<size_t>(r1 - r0) * seg,
+                                  first + static_cast<off_t>(r0 * stride));
+            } else if (gap <= kPreadMergeGap) {
+                sink.resize(gap);
+                for (int64_t r = r0; good && r < r1; r += kIovRows) {
+                    const int64_t take = std::min<int64_t>(r1 - r, kIovRows);
+                    iov.clear();
+                    for (int64_t k = 0; k < take; ++k) {
+                        iov.push_back({base + (r + k) * seg, seg});
+                        if (k + 1 < take) iov.push_back({sink.data(), gap});
+                    }
+                    good = preadv_full(fd, iov.data(), static_cast<int>(iov.size()),
+                                       first + static_cast<off_t>(r * stride));
+                }
+            } else {
+                for (int64_t r = r0; good && r < r1; ++r) {
+                    good = pread_full(fd, base + r * seg, seg, first + static_cast<off_t>(r * stride));
+                }
+            }
+            if (!good) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            convert_pixels(base + r0 * seg, base + r0 * seg, static_cast<size_t>(r1 - r0) * n);
+        }
+    });
+    return ok.load();
 }
 
 native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
@@ -1771,7 +1954,8 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
     shape.push_back(height);
     shape.push_back(width);
     auto tensor = native::empty(shape, native::TensorOptions().dtype(dtype_));
-    if (try_read_via_mmap(x1, y1, x2, y2, tensor)) {
+    if (ensure_raw_fd() && (network_fs_ ? try_read_via_pread(x1, y1, x2, y2, tensor)
+                                        : try_read_via_mmap(x1, y1, x2, y2, tensor))) {
         return tensor;
     }
     std::vector<long> fpixel(naxis_, 1);

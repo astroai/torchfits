@@ -389,6 +389,13 @@ serve, download into the remote cache first, then cut out locally.
 stamp = torchfits.read_subset("mosaic.fits", hdu=0, x1=0, y1=0, x2=256, y2=256)
 ```
 
+A local uncompressed image is cut out of a memory mapping. On a network file
+system (CephFS such as CANFAR's `/arc`, NFS, SMB, Lustre, GPFS, BeeGFS, FUSE)
+every page fault is a round trip to a server, so the window is read instead
+with up to eight concurrent `pread` calls straight into the result: rows
+close together in one request each, full-width rows as one run.
+`TORCHFITS_NETWORK_FS=1` takes that path on any file system, `=0` never.
+
 CFITSIO image sections on the path (1-based inclusive) work the same way
 users expect from `imcopy` / CFITSIO, e.g.
 `read_tensor("mosaic.fits[1:256,1:256]")` or
@@ -430,7 +437,8 @@ with torchfits.open_subset_reader("mosaic.fits", hdu=0) as reader:
 
 !!! info "When to use"
     Many cutouts from the same large mosaic without reopening the file each
-    time.
+    time. Each cutout is read as by `read_subset`, through one mapping made
+    when the reader opens, or with preads on a network file system.
 
 ---
 

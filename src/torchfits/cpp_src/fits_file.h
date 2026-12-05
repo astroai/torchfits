@@ -257,7 +257,8 @@ private:
 class SubsetReader {
 public:
     // one_shot: the reader serves a single cutout (read_subset), so it maps
-    // the image on its read instead of at construction.
+    // the image on its read instead of at construction. On a network file
+    // system neither maps: cutouts are read with concurrent preads.
     SubsetReader(const std::string& filename, int hdu_num = 0, bool one_shot = false);
     ~SubsetReader();
     native::Tensor read(long x1, long y1, long x2, long y2);
@@ -267,10 +268,14 @@ public:
     int hdu() const { return hdu_num_; }
 private:
     void init_from_hdu();
+    // The shared raw descriptor of the uncompressed 2D fast path; also
+    // decides network_fs_.
+    bool ensure_raw_fd();
     bool ensure_data_mmap();
     bool try_read_via_mmap(long x1, long y1, long x2, long y2, native::Tensor& out);
+    bool try_read_via_pread(long x1, long y1, long x2, long y2, native::Tensor& out);
     // Big-endian pixels at src to host values at dst (n elements, the FITS
-    // integer convention applied).
+    // integer convention applied); src may equal dst.
     void convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) const;
     void release_data_mmap();
     bool one_shot_ = false;
@@ -287,6 +292,9 @@ private:
     LONGLONG data_offset_ = 0;
     size_t elem_bytes_ = 0;
     bool raw_fast_ok_ = false;
+    // The file is on a network file system (CephFS, NFS, Lustre, FUSE...),
+    // where a page fault is a synchronous round trip: read with preads.
+    bool network_fs_ = false;
     bool closed_ = false;
     // FITS integer conventions applied after mmap endian swap (0 = none).
     // signed-byte: XOR 0x80; uint16: +32768; uint32: +2147483648.
