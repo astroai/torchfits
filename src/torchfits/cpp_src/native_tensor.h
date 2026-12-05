@@ -23,11 +23,18 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
+
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "internal_utils.h"
 
 #include "core/parallel.h"
 
@@ -175,10 +182,114 @@ struct TensorOptions {
 
 namespace detail {
 
+// Blocks of at least kLargeBlockBytes are mapped directly and, once their
+// last tensor dies, kept in a small per-process cache for the next block of
+// about their size. glibc serves such a block from fresh pages whenever it
+// maps it or has trimmed its heap, and whether it has depends on everything
+// else the process allocated: a 100k-row, 8.4 MB table read took 2.3-2.6 ms
+// instead of 1.1-1.3 ms through whole benchmark runs in CANFAR sessions, and
+// a warm 16 MB image read on a GitHub x86_64 runner 3.3-4.5 ms instead of
+// 1.5 ms in two calls out of three. A reused block is already faulted in.
+// Fresh blocks of 4 MiB and more are advised as huge pages on Linux, as numpy
+// does for its arrays. TORCHFITS_BLOCK_CACHE_BYTES bounds the bytes kept.
+constexpr size_t kLargeBlockBytes = size_t{1} << 20;
+constexpr size_t kHugePageAdviseBytes = size_t{4} << 20;
+constexpr size_t kDefaultBlockCacheBytes = size_t{64} << 20;
+
+class BlockCache {
+public:
+    // Never destroyed: tensors (and their deleters) may outlive static
+    // destruction at interpreter exit.
+    static BlockCache& get() {
+        static BlockCache* cache = new BlockCache();
+        return *cache;
+    }
+
+    size_t page_round(size_t nbytes) const {
+        return (nbytes + page_ - 1) / page_ * page_;
+    }
+
+    // A cached block of at least *size* bytes and at most a quarter more,
+    // the most recently returned first; *size* becomes the block's size.
+    void* take(size_t& size) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = blocks_.size(); i-- > 0;) {
+            const size_t have = blocks_[i].second;
+            if (have >= size && have - size <= size / 4) {
+                void* p = blocks_[i].first;
+                blocks_.erase(blocks_.begin() + static_cast<std::ptrdiff_t>(i));
+                held_ -= have;
+                size = have;
+                return p;
+            }
+        }
+        return nullptr;
+    }
+
+    void give(void* p, size_t size) {
+        std::vector<std::pair<void*, size_t>> drop;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (size <= limit_) {
+                blocks_.emplace_back(p, size);
+                held_ += size;
+                while (held_ > limit_) {
+                    drop.push_back(blocks_.front());
+                    held_ -= blocks_.front().second;
+                    blocks_.erase(blocks_.begin());
+                }
+            } else {
+                drop.emplace_back(p, size);
+            }
+        }
+        for (const auto& b : drop) ::munmap(b.first, b.second);
+    }
+
+private:
+    BlockCache() {
+        const long page = ::sysconf(_SC_PAGESIZE);
+        page_ = page > 0 ? static_cast<size_t>(page) : 4096;
+        limit_ = static_cast<size_t>(torchfits::internal::env_nonnegative_int(
+            "TORCHFITS_BLOCK_CACHE_BYTES", static_cast<int64_t>(kDefaultBlockCacheBytes)));
+        // A fork while another thread holds the lock would leave the child's
+        // copy locked. The child forgets the parent's blocks: unmapping them
+        // there would only drop its copy-on-write view of them.
+        ::pthread_atfork([] { get().mutex_.lock(); }, [] { get().mutex_.unlock(); },
+                         [] {
+                             BlockCache& c = get();
+                             c.mutex_.unlock();
+                             c.blocks_.clear();
+                             c.held_ = 0;
+                         });
+    }
+
+    std::mutex mutex_;
+    std::vector<std::pair<void*, size_t>> blocks_;  // oldest first
+    size_t held_ = 0;
+    size_t limit_ = 0;
+    size_t page_ = 4096;
+};
+
+inline std::shared_ptr<void> allocate_large(size_t nbytes) {
+    BlockCache& cache = BlockCache::get();
+    size_t size = cache.page_round(nbytes);
+    void* p = cache.take(size);
+    if (p == nullptr) {
+        p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (size >= kHugePageAdviseBytes) (void)::madvise(p, size, MADV_HUGEPAGE);
+#endif
+    }
+    return std::shared_ptr<void>(p, [size](void* q) { BlockCache::get().give(q, size); });
+}
+
 // 64-byte alignment, the same as c10's CPU allocator, so SIMD byte-swap loops
-// and downstream torch kernels see the alignment they always had. Contents are
-// left uninitialized, like torch::empty.
+// and downstream torch kernels see the alignment they always had (a mapped
+// large block is page-aligned). Contents are left uninitialized, like
+// torch::empty.
 inline std::shared_ptr<void> allocate(size_t nbytes) {
+    if (nbytes >= kLargeBlockBytes) return allocate_large(nbytes);
     void* p = nullptr;
     if (posix_memalign(&p, 64, nbytes == 0 ? 1 : nbytes) != 0 || p == nullptr) {
         throw std::bad_alloc();

@@ -86,6 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
   per item more than over local files on GitHub runners, 6.6-18.6 us now:
   0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
+- native: Reuse the storage of large tensors once they die
+  (glibc served an 8.4 MB table or 16 MB image from fresh pages whenever it
+  had mapped the block or trimmed its heap, which depends on everything else
+  the process allocated: a 100k-row table read took 2.3-2.6 ms instead of
+  1.1-1.3 ms through whole CANFAR benchmark runs, 1.3-1.4x slower than
+  1.3.3, and a warm 16 MB image read on a GitHub x86_64 runner 3.3-4.5 ms
+  instead of 1.5 ms in two calls of three, slower than astropy; storage of
+  1 MiB and more is now mapped directly, kept for the next tensor of about
+  its size up to TORCHFITS_BLOCK_CACHE_BYTES, and advised as huge pages on
+  Linux from 4 MiB, as numpy does)
 - remote: Fetch a large missing span in one round of even pieces
   (a cold read of a 75 MB HDU of an HST file on S3 rode the response
   opened for its headers alone: 4.8 s from a CANFAR session, where staging
