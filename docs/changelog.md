@@ -83,6 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
   per item more than over local files on GitHub runners, 6.6-18.6 us now:
   0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
+- cfitsio: Decode RICE_1 tiles a 64-bit word at a time
+  (CFITSIO's decoders refill their bit buffer a byte at a time: a 16-bit
+  tile of noise decoded at 410-530 MB/s on GitHub's x86_64 runners and
+  440-590 MB/s on aarch64; with GCC and Clang builds the vendored decoders
+  now run 1.5-1.7x and 1.8-2x as fast, and return the same pixels, status
+  and messages on every stream, valid or corrupt)
 ### Docs
 - install: List the zlib headers a Linux source build needs
 - changelog: Rc4 carries the build fix and the pool spin

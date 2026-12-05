@@ -1,10 +1,11 @@
 # `tests/cpp` — standalone C++ self-checks
 
-Ten small programs that exercise C++ behaviour the Python suite cannot reach
+Eleven small programs that exercise C++ behaviour the Python suite cannot reach
 directly: SIMD byte-swaps, the `parallel_for` pool (nesting and fork safety),
 CFITSIO's open-mode conflict contract, `FitsReader`'s thread safety, the
 shared read cache's descriptor handling, tile-parallel compression (HCOMPRESS
-parameters the Python API does not expose) and CFITSIO's own thread safety.
+parameters the Python API does not expose), CFITSIO's own thread safety and
+the vendored RICE_1 decoders against CFITSIO's.
 
 Each is a plain `main()` that **counts** its failures and returns non-zero,
 deliberately framework-free so it can be compiled and run against a header or a
@@ -65,8 +66,10 @@ check hang rather than fail.
   links it against the built core library and runs it.
 - `test_cfitsio_open_close_threads.cpp` — `tests/test_core_library.py::test_cfitsio_survives_concurrent_first_opens`
   links it against the built core library and runs it.
+- `test_rice_decode_reference.cpp` — `tests/test_core_library.py::test_rice_decoders_match_cfitsio`
+  links it against the built core library and runs it.
 
-The four `test_core_library.py` drivers need the `build/` tree that `pixi run dev`
+The five `test_core_library.py` drivers need the `build/` tree that `pixi run dev`
 writes, and skip with that reason when it is absent (a plain `pip install`
 links CFITSIO statically into the extension and keeps no build tree).
 
@@ -97,6 +100,7 @@ Throughput and upstream-parity checks live in
 | `test_tile_parallel_threads.cpp` | six threads reading and writing tile-compressed images through `core/tile_parallel` (PF-1/PF-2) at once: every read equals the source pixels and every write the serial bytes. The sanitizer harness for that code (its header gives the `-fsanitize=thread` build); the same behaviour runs under pytest as `tests/test_tile_parallel.py::test_concurrent_compressed_reads_and_writes`. | no (writes its own files) |
 | `test_hcompress_parallel.cpp` | `HCOMPRESS_1` through `core/tile_parallel` at one thread and on the pool, for the scale (0, 2.5 relative, -8 absolute) and smooth parameters the Python API does not expose, on `int16`, `int32` (the 64-bit coder) and dithered `float32`: identical file bytes, identical full and cutout pixels (smoothing runs on read), lossless images unchanged, and the lossy parameters demonstrably applied. Linked against a CFITSIO whose HCOMPRESS coder still shares its statics (lock removed), it fails. | no (writes its own files) |
 | `test_cfitsio_open_close_threads.cpp` | eight threads whose first CFITSIO calls -- dithered reads, so the dither table is first filled concurrently -- start together, then open, read, create, reopen, delete and fail to open files in a loop, and create and read back memory, `mem://` and gzip files. The ThreadSanitizer harness for CFITSIO's process-wide state (its header gives the build): before `extern/patches/cfitsio-4.7.0-pthread-status`, `-file-close-lock`, `-randoms-publish` and `-thread-safe-lazy-init` it reported ~950 races, after them none; with every patch but `-mem-close-lock` the memory-file round reports 143, with it none. Without a sanitizer it checks that every read agrees across threads and every file reads back. | no (writes its own files, in a forked child) |
+| `test_rice_decode_reference.cpp` | the RICE_1 decoders `extern/patches/cfitsio-4.7.0-ricecomp-word-decode` gives GCC and Clang builds, against a copy of CFITSIO's byte-wise decoders, on ~250k streams of 8-, 16- and 32-bit pixels: valid ones from `fits_rcomp*` (constant, noise, full range, extremes, ramps, cosmic-ray spikes; 0-4097 pixels, six block sizes), every prefix of them, trailing junk, random and corrupt streams (block sizes 0 and -1), long zero runs. Every call must agree on status, CFITSIO messages and output bytes, leave its input unchanged, and valid streams must give their pixels back. A decoder that trusts one bit too many of its register fails 3,738 of them. | no |
 | `test_raw_fd_retry.cpp` | that `get_shared_raw_fd` does not memoise a *failed* open: `chmod` the file unreadable (which leaves inode, size and mtime — the identity the invalidation watches — untouched), then make it readable again and require a live descriptor on the next call. Skips as root, where `chmod` cannot make `open` fail. | yes |
 
 `test_parallel_for_nesting`, `test_fork_after_pool`, `test_fitsreader_threads`

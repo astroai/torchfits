@@ -678,7 +678,7 @@ rejects a leading `!` (CFITSIO clobber syntax) with `ValueError`; pass
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 36 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 37 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes and
 either names the upstream `develop` commit it backports or says it is a
 torchfits fix, with its drafted report in `extern/patches/UPSTREAM.md`. The
@@ -754,6 +754,17 @@ opens, creates and closes) and `tests/cpp/test_tile_parallel_threads.cpp`
 are the ThreadSanitizer harnesses for these: built with CFITSIO compiled
 with `-fsanitize=thread`, they report 956 and 376 races without the patches
 and none with them.
+
+**Decoding speed:** `ricecomp-word-decode` makes the `RICE_1` decoders
+read the bit stream a 64-bit word at a time instead of a byte at a time, with
+one count-leading-zeros per code instead of a table lookup per byte. Noisy
+tiles decode 1.5-1.7x as fast on x86_64 and 1.8-2x on aarch64 (GCC and Clang
+builds; other compilers keep CFITSIO's decoders). The last bytes of a tile,
+long codes and corrupt FS codes take a checked path that never reads past the
+tile. On every stream, valid or corrupt, the decoders return the same status,
+queue the same messages and write the same pixels as CFITSIO's:
+`tests/cpp/test_rice_decode_reference.cpp` compares them on about 250k
+streams.
 
 **Build and API:** `bzip2` enables `BZIP2_1` tile compression (and fixes its
 buffer size for float images and its unchecked tile length), `niobuf-guards`

@@ -52,6 +52,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 24 | Absolute quantization: out-of-range casts for large values and all-null tiles; `FnNoise3` miscounts good pixels | `cfitsio-4.7.0-quantize-tile-extrema.patch`, `-quantize-tile-ngood.patch` | wrong pixel values, undefined behaviour |
 | 25 | `hputcom()` parses an unterminated copy of an IRAF header card | `cfitsio-4.7.0-iraffits-terminate-card.patch` | stack out-of-bounds read |
 | 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.7.0-net-address-alignment.patch` | not thread-safe |
+| 27 | RICE_1 decoders read the bit stream one byte at a time | `cfitsio-4.7.0-ricecomp-word-decode.patch` | performance |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1299,3 +1300,47 @@ in `drvrnet.c` passes NULL today, and `NET_ParseUrl` caps a host at
 **Suggested fix.** Use `getaddrinfo()` (`AF_INET`, `SOCK_STREAM`), copy
 `sin_addr` from the first result, and `freeaddrinfo()` it. Drop the local
 copy and test `host == NULL` first.
+
+## 27. The RICE_1 decoders read the bit stream one byte at a time
+
+**Patch:** `cfitsio-4.7.0-ricecomp-word-decode.patch` (on top of the
+`ricecomp-input-bounds` backport). Not a defect: a speed-up, measured on
+2026-12-04 on GitHub-hosted runners with `-O3`.
+
+**Symptom.** `fits_rdecomp`, `fits_rdecomp_short` and `fits_rdecomp_byte`
+keep a bit buffer of at most one byte past the current code. Every code
+needs a loop that refills it a byte at a time, and the leading zeros of a
+code are counted with the `nonzero_count[]` table one byte at a time. Each
+step waits on the previous one, so decoding a noisy tile is bound by load
+latency: 16-bit tiles of Gaussian noise (sigma 10) decode at 410-530 MB/s
+on x86_64 (Xeon 6975P, EPYC 9V74) and 440-590 MB/s on aarch64 (Neoverse N2,
+V3). Reading a RICE_1 image spends most of its time in these loops.
+
+**Measurements.** Median speedups of the patched decoders on 10000-pixel
+tiles of Gaussian noise, sigma 1 to 30000, all three pixel widths:
+
+| Compiler | x86_64 | aarch64 |
+|---|---|---|
+| GCC 13 | 1.45-1.64x | 1.79-2.02x |
+| Clang 18 | 1.51-1.63x (Xeon 6975P), about 1.25x (EPYC 7763) | 1.65-1.94x |
+| MSVC (Windows) | 0.8x: not enabled | |
+
+Constant tiles, already decoded at 10-50 GB/s, run 0.9-1.3x.
+
+**Correctness.** `tests/cpp/test_rice_decode_reference.cpp` decodes about
+250k streams with both the patched decoders and a copy of 4.7.0's (valid
+streams of 9 kinds of data at 9 sizes and 6 block sizes, every prefix of
+each, trailing bytes, 100k random and corrupt streams, long zero runs) and
+requires the same status, the same queued messages, the same pixels
+(including those written before an error) and an unchanged input buffer.
+It ran clean under ASan and UBSan with GCC and Clang on x86_64 and aarch64.
+
+**Suggested change.** Keep up to 63 bits of the stream in a 64-bit
+register, refilled with one unaligned big-endian load (`memcpy` plus a byte
+swap) while 8 whole bytes remain, and find each code's leading one with
+`__builtin_clzll` (`_BitScanReverse64` / C23 `stdc_leading_zeros` where
+available). Decode the last 8 bytes, codes longer than the register and
+FS values above the maximum on a checked byte-wise path, which keeps
+4.7.0's messages and its handling of corrupt streams. Raw (FS = max)
+blocks read each pixel with its own load. Leave the coders' output format
+unchanged.
