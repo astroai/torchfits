@@ -30,6 +30,7 @@ from ._read_schema import (
     schema,
 )
 from ._read_where import _read_table_with_where
+from .._worker_threads import share_cpus_in_worker
 
 
 def _localize_remote_table(
@@ -300,6 +301,7 @@ def scan(
     time_columns: TimeColumnsSpec = None,
 ) -> Iterator[Any]:
     # Eager guard: a generator body would defer this until first next().
+    share_cpus_in_worker()
     path = coerce_fits_path(path)
     guard_fits_path(path)
     if _wants_time_columns(time_columns):
@@ -422,6 +424,7 @@ def read(
     shape_cells: bool = False,
     time_columns: TimeColumnsSpec = None,
 ) -> Any:
+    share_cpus_in_worker()
     path = coerce_fits_path(path)
     guard_fits_path(path)
     if _wants_time_columns(time_columns):
@@ -589,6 +592,7 @@ def read_torch(
     tensor of shape ``(nrows, *cell)``: ``TDIM = '(a,b)'`` gives
     ``(nrows, b, a)``.
     """
+    share_cpus_in_worker()
     if row_slice is not None:
         if start_row != 1 or num_rows != -1:
             raise ValueError(
@@ -667,6 +671,7 @@ def scan_torch(
     shape_cells: bool = False,
 ) -> Iterator[dict[str, Any]]:
     # Eager guard: a generator body would defer this until first next().
+    share_cpus_in_worker()
     path = coerce_fits_path(path)
     guard_fits_path(path)
     _validate_scan_request(row_slice=row_slice, batch_size=batch_size, device=device)
@@ -736,6 +741,7 @@ def reader(
     shape_cells: bool = False,
     time_columns: TimeColumnsSpec = None,
 ) -> Any:
+    share_cpus_in_worker()
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
     path = coerce_fits_path(path)
@@ -826,6 +832,7 @@ def scanner(
     use_threads: bool = True,
     **kwargs: Any,
 ) -> Any:
+    share_cpus_in_worker()
     try:
         import pyarrow.dataset as ds
     except ImportError as exc:

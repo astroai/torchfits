@@ -58,6 +58,7 @@ from ._io_engine.image_meta import (
     get_image_meta as _get_image_meta_impl,
     resolve_image_mmap as _resolve_image_mmap_impl,
 )
+from ._worker_threads import share_cpus_in_worker
 
 _log = _stdlib_logging.getLogger(__name__)
 _READ_EXC_TYPES = (
@@ -168,6 +169,7 @@ def read(
     :func:`torchfits.table.read` or :func:`torchfits.table.read_polars`.
     For explicit image tensors, prefer :func:`read_tensor`.
     """
+    share_cpus_in_worker()
     if row_slice is not None:
         if start_row != 1 or num_rows != -1:
             raise ValueError(
@@ -461,6 +463,7 @@ def read_tensor(
     fallback_get_header: Any = None,
 ) -> Tensor | tuple[Tensor, Header]:
     """Read an N-dimensional array directly to a PyTorch Tensor."""
+    share_cpus_in_worker()
     from ._io_engine.image import read_image as _read_image_impl
 
     fallback = fallback_get_header if fallback_get_header is not None else read_header
@@ -486,6 +489,7 @@ def read_hdus(
     return_header: bool = False,
 ) -> list[Any]:
     """Read multiple HDUs from a single FITS file. Returns a list of tensors."""
+    share_cpus_in_worker()
     from ._io_engine.image import read_hdus as _read_hdus_impl
 
     result: list[Any] = _read_hdus_impl(
@@ -510,6 +514,7 @@ def read_subset(
     y2: int,
 ) -> Tensor:
     """Read a rectangular subset from an image HDU: box corners (x1, y1)-(x2, y2), half-open."""
+    share_cpus_in_worker()
     from ._io_engine.subset import read_subset_once
 
     return read_subset_once(path, hdu, x1, y1, x2, y2)
@@ -544,6 +549,7 @@ def open_subset_reader(
     path: str, hdu: int | str = 0, device: str = "cpu"
 ) -> SubsetReader:
     """Open a reusable subset reader for repeated cutout access on an image HDU."""
+    share_cpus_in_worker()
     from ._io_engine.subset import open_subset_reader as _open_subset_reader_impl
 
     return _open_subset_reader_impl(path, hdu=hdu, device=device)
@@ -555,6 +561,7 @@ def open_table_reader(path: str, hdu: int | str = 1) -> TableReaderHandle:
     Filtered reads (``where=``) are not supported on the persistent reader;
     use :func:`torchfits.table.read_torch` with ``where=`` instead.
     """
+    share_cpus_in_worker()
     from ._io_engine.table_reader_api import (
         open_table_reader as _open_table_reader_impl,
     )
@@ -568,6 +575,7 @@ def open(path: str, mode: str = "r", *, inherit: bool = False) -> HDUList:
     ``inherit=True`` merges the primary header into each extension header
     that has ``INHERIT = T`` (see :func:`read_header`).
     """
+    share_cpus_in_worker()
     return _open_hdulist_impl(path, mode=mode, inherit=inherit)
 
 
@@ -872,6 +880,7 @@ def read_batch(
     preceded it; with ``strict=True`` the original exception propagates
     unchanged.
     """
+    share_cpus_in_worker()
     from ._io_engine.batch import read_batch as _read_batch_impl
 
     return _read_batch_impl(

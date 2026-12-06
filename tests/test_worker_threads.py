@@ -1,15 +1,17 @@
 """DataLoader workers share the CPUs: torchfits' native threads per worker.
 
-PyTorch runs each DataLoader worker with one intra-op thread. torchfits'
-datasets cap the native pool in a worker at its share of the CPUs the process
-may use, and leave an explicit ``TORCHFITS_NUM_THREADS`` and the main process
-alone.
+PyTorch runs each DataLoader worker with one intra-op thread. torchfits caps
+the native pool in a worker at its share of the CPUs the process may use, on
+the first read the worker makes through torchfits' datasets or any public read
+function, and leaves an explicit ``TORCHFITS_NUM_THREADS`` and the main
+process alone.
 """
 
 from __future__ import annotations
 
 import multiprocessing as mp
 
+import numpy as np
 import pytest
 import torch
 from torch.utils.data import DataLoader
@@ -61,3 +63,58 @@ def test_an_explicit_thread_count_is_left_alone(files, monkeypatch):
     monkeypatch.setenv("TORCHFITS_NUM_THREADS", "3")
     ds = FitsImageDataset(files, hdu=0, return_label=False)
     assert _worker_limits(ds, 2) == {_core.thread_limit()}
+
+
+class _PlainDataset(torch.utils.data.Dataset):
+    """A user's dataset: a torchfits read in ``__getitem__``, no torchfits
+    dataset class around it."""
+
+    def __init__(self, paths, read):
+        self.paths = paths
+        self.read = read
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, i):
+        return self.read(self.paths[i])
+
+
+def _table_file(tmp_path):
+    path = tmp_path / "t.fits"
+    torchfits.table.write(str(path), {"A": np.arange(16, dtype=np.int64)})
+    return [str(path)] * 4
+
+
+@pytest.mark.parametrize(
+    ("kind", "read"),
+    [
+        ("image", torchfits.read),
+        ("image", torchfits.read_tensor),
+        ("image", lambda p: torchfits.read_subset(p, 0, 0, 0, 4, 4)),
+        ("image", lambda p: torchfits.open_subset_reader(p, 0)(0, 0, 4, 4)),
+        ("image", lambda p: torchfits.open(p)[0].data),
+        ("table", lambda p: torchfits.table.read(p, hdu=1)),
+        ("table", lambda p: torchfits.table.read_torch(p, hdu=1)),
+    ],
+    ids=[
+        "read",
+        "read_tensor",
+        "read_subset",
+        "open_subset_reader",
+        "open",
+        "table.read",
+        "table.read_torch",
+    ],
+)
+def test_a_plain_dataset_reads_on_its_share_of_the_cpus(
+    files, tmp_path, monkeypatch, kind, read
+):
+    """Eight workers in an 8-CPU session, each calling ``torchfits.read()``
+    from such a dataset, ran eight 8-thread pools and read RICE frames at
+    0.58x of fitsio's rate."""
+    monkeypatch.delenv("TORCHFITS_NUM_THREADS", raising=False)
+    before = _core.thread_limit()
+    ds = _PlainDataset(_table_file(tmp_path) if kind == "table" else files, read)
+    assert _worker_limits(ds, 2) == {max(1, _core.usable_cpus() // 2)}
+    assert _core.thread_limit() == before
