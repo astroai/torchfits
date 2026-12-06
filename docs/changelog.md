@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.4.0] — 2026-12-06
+
+Final release of 1.4.0rc4, with no code changes. The full wheel matrix was
+built and validated from the candidate:
+- Linux x86_64 and aarch64, and macOS arm64;
+- one `cp311` wheel and one `cp312-abi3` wheel per platform.
+
+The candidate wheels were installed and tested on PyTorch 2.12 and 2.15.
+See **1.4.0rc1** below for what 1.4 adds, and **1.4.0rc2** to **1.4.0rc4** for
+the fixes and speed-ups found while the candidates were evaluated. The
+benchmark evidence for this release is published in
+[torchfits-harness](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md).
+
 ## [1.4.0rc4] — 2026-12-03
 
 ### Changed
@@ -2280,7 +2293,8 @@ README, API reference, roadmap, and parity matrix for supported behavior.
 [0.2.1]: https://github.com/astroai/torchfits/releases/tag/v0.2.1
 [0.3.0]: https://github.com/astroai/torchfits/releases/tag/v0.3.0
 [0.3.1]: https://github.com/astroai/torchfits/releases/tag/v0.3.1
-[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.0rc4...HEAD
+[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0
 [1.4.0rc4]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc4
 [1.4.0rc3]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc3
 [1.4.0rc2]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc2
