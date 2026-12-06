@@ -145,6 +145,7 @@ def test_open_stream_serves_the_first_piece_and_ranges_the_rest(
     blob = _blob(4 * 1024 * 1024 + 77)
     (root / "s.bin").write_bytes(blob)
     monkeypatch.setattr(range_cache, "CHUNK_BYTES", 256 * 1024)
+    monkeypatch.setattr(range_cache, "MAX_PIECE_BYTES", 1024 * 1024)
     cache = RangeCache(tmp_path / "cs", budget=1 << 30)
     entry = cache.entry(HttpRangeSource(f"{base}/s.bin"))
     before = len(range_server.settled_log(log))
@@ -598,3 +599,23 @@ def test_ranged_reads_reach_get_cache_stats_per_source(server, tmp_path):
     row = stats["remote_sources"][base]
     assert row["bytes"] == stats["range_bytes_fetched"] and row["transfers"] >= 2
     assert row["mean_ttfb_seconds"] is None
+
+
+def test_open_stream_serves_a_span_up_to_the_largest_piece_whole(
+    server, tmp_path, monkeypatch
+):
+    root, base, log = server
+    blob = _blob(4 * 1024 * 1024 + 77)
+    (root / "w.bin").write_bytes(blob)
+    monkeypatch.setattr(range_cache, "CHUNK_BYTES", 256 * 1024)
+    monkeypatch.setattr(range_cache, "MAX_PIECE_BYTES", 8 * 1024 * 1024)
+    cache = RangeCache(tmp_path / "cw", budget=1 << 30)
+    entry = cache.entry(HttpRangeSource(f"{base}/w.bin"))
+    before = len(range_server.settled_log(log))
+    entry.open(stream=True)
+    head = range_cache.OPEN_HEAD_BYTES
+    assert entry.ensure([(0, len(blob))]) == len(blob) - head
+    # Nothing but the open-ended GET of open(): no ranged request.
+    hits = range_server.settled_log(log)[before:]
+    assert all(h[4] == "bytes=0-" for h in hits)
+    assert entry.read(0, len(blob)) == blob

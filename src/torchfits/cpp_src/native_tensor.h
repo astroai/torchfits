@@ -186,12 +186,12 @@ namespace detail {
 // last tensor dies, kept in a small per-process cache for the next block of
 // about their size. glibc serves such a block from fresh pages whenever it
 // maps it or has trimmed its heap, and whether it has depends on everything
-// else the process allocated: a 100k-row, 8.4 MB table read took 2.3-2.6 ms
-// instead of 1.1-1.3 ms through whole benchmark runs in CANFAR sessions, and
-// a warm 16 MB image read on a GitHub x86_64 runner 3.3-4.5 ms instead of
-// 1.5 ms in two calls out of three. A reused block is already faulted in.
-// Fresh blocks of 4 MiB and more are advised as huge pages on Linux, as numpy
-// does for its arrays. TORCHFITS_BLOCK_CACHE_BYTES bounds the bytes kept.
+// else the process allocated: a warm 16 MB image read over HTTP on a GitHub
+// x86_64 runner took 3.3-4.5 ms instead of 1.5 ms in two calls out of three,
+// slower than astropy (2.5 ms); with the cache, 1.46 ms. A reused block is
+// already faulted in. Fresh blocks of 4 MiB and more are advised as huge
+// pages on Linux, as numpy does for its arrays. TORCHFITS_BLOCK_CACHE_BYTES
+// bounds the bytes kept.
 constexpr size_t kLargeBlockBytes = size_t{1} << 20;
 constexpr size_t kHugePageAdviseBytes = size_t{4} << 20;
 constexpr size_t kDefaultBlockCacheBytes = size_t{64} << 20;

@@ -87,21 +87,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per item more than over local files on GitHub runners, 6.6-18.6 us now:
   0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
 - native: Reuse the storage of large tensors once they die
-  (glibc served an 8.4 MB table or 16 MB image from fresh pages whenever it
-  had mapped the block or trimmed its heap, which depends on everything else
-  the process allocated: a 100k-row table read took 2.3-2.6 ms instead of
-  1.1-1.3 ms through whole CANFAR benchmark runs, 1.3-1.4x slower than
-  1.3.3, and a warm 16 MB image read on a GitHub x86_64 runner 3.3-4.5 ms
-  instead of 1.5 ms in two calls of three, slower than astropy; storage of
-  1 MiB and more is now mapped directly, kept for the next tensor of about
-  its size up to TORCHFITS_BLOCK_CACHE_BYTES, and advised as huge pages on
-  Linux from 4 MiB, as numpy does)
+  (glibc served a large block from fresh pages whenever it had mapped the
+  block or trimmed its heap, which depends on everything else the process
+  allocated: a warm 16 MB image read over HTTP on a GitHub x86_64 runner
+  took 3.3-4.5 ms instead of 1.5 ms in two calls of three, slower than
+  astropy's 2.5-2.8 ms, and is 1.46 ms now; a 3 MB int16 cube read to MPS
+  took 0.69 ms, 0.50 ms now. Storage of 1 MiB and more is mapped directly,
+  kept for the next tensor of about its size up to
+  TORCHFITS_BLOCK_CACHE_BYTES, and advised as huge pages on Linux from
+  4 MiB, as numpy does)
 - remote: Fetch a large missing span in one round of even pieces
   (a cold read of a 75 MB HDU of an HST file on S3 rode the response
   opened for its headers alone: 4.8 s from a CANFAR session, where staging
-  the whole 224 MB file with concurrent ranged GETs took 4.1 s; the open
-  response now serves the first piece and the rest is split so every
-  worker takes one, at least 8 MiB and at most 32 MiB each)
+  the whole 224 MB file with concurrent ranged GETs took 4.1 s; past
+  32 MiB the open response now serves the first piece and the rest is
+  split so every worker takes one, at least 8 MiB and at most 32 MiB each:
+  1.6 s in the harness's CANFAR remote lane, where fitsio reading a staged
+  copy takes 3.5 s)
+- remote: Keep spans up to 32 MiB on the open response
+  (splitting every span of 8 MiB and more cost a cold 16 MB image over the
+  harness's simulated WAN 219 ms against 188 ms on the one response: on a
+  shared link more connections only add their handshakes and slow starts)
 - Read scaled integer images in pieces on the core pool
   (a 1024x1024 int16 image with BSCALE/BZERO, read as float32, was one
   CFITSIO read and conversion on the calling thread, 1.17x slower than

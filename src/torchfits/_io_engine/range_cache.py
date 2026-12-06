@@ -929,13 +929,19 @@ class RangeEntry:
                 at = self._stream[1]
                 for i, (start, end) in enumerate(missing):
                     if end > at and start - at <= g:
-                        # The stream serves the span's first piece without a
-                        # new request; ranged GETs fetch the rest alongside
-                        # it. A whole 75 MB HDU on the one stream ran at a
-                        # single connection's rate: 4.8 s from CANFAR to S3
-                        # us-east-1, where staging the whole 224 MB file with
-                        # concurrent requests took 4.1 s.
-                        stream_job = (at, min(end, at + piece))
+                        # The stream serves a span of up to MAX_PIECE_BYTES
+                        # whole: more connections only pay their handshakes
+                        # and slow starts on a link they share (a cold 16 MB
+                        # image over the harness's simulated WAN: 219 ms
+                        # split, 188 ms on the stream). A larger span's first
+                        # piece comes from the stream and ranged GETs fetch
+                        # the rest alongside it: a whole 75 MB HDU on the one
+                        # stream ran at a single connection's rate, 4.8 s
+                        # from CANFAR to S3 us-east-1, where staging the
+                        # whole 224 MB file with concurrent requests took
+                        # 4.1 s.
+                        whole = end - at <= MAX_PIECE_BYTES
+                        stream_job = (at, end if whole else min(end, at + piece))
                         if stream_job[1] < end:
                             missing[i] = (stream_job[1], end)
                         else:
