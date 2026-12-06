@@ -47,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   four workers on a 4-CPU runner decoded RICE frames on sixteen threads and
   an epoch was 1.09-1.16x slower than in 1.3.3, which decoded them on one
   thread; with the cap it is 1.01x on aarch64 and 0.96-0.98x on x86_64)
+- data: Cap the native threads of a DataLoader worker on any read
+  (only torchfits' datasets applied the cap above: a Dataset whose
+  __getitem__ calls torchfits.read() ran a pool as large as the CPUs in
+  every worker, and eight such workers in an 8-CPU CANFAR session read
+  2048x2048 RICE frames at 0.58x of fitsio's rate and uncompressed ones at
+  0.87x)
 - table: Store only the matching rows of a where= scan
   (a 64-row match mask in place of an index per scanned row; reverted
   before release, see Changed)
