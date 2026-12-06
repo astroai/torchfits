@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CANFAR host, where a 64x64 cutout lost to fitsio 1.24-1.32x; the 64 rows
   of such a cutout read through an unadvised map in 2.5-8 us on GitHub
   runners, 14-44 us as row preads)
+- read: One-shot cutouts pread their window instead of mapping the image
+  (one pread per row of the window; replaced before release by the entry
+  above, as the row preads made cutout_large_64 slower than 1.3.3 on GitHub's
+  aarch64 runner: 31.5 against 24.7 us)
 - read: Subset readers map the image without advice
   (open_subset_reader set MADV_RANDOM, so a cold cutout faulted in one page
   per round trip: an 88 MiB band of a mosaic on CANFAR's /arc (CephFS) took
