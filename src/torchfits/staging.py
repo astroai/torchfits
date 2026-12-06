@@ -142,7 +142,12 @@ def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
             return None
         dest = _entries.get((item, key_root))
         if dest is None:
-            source = open_source(item)
+            try:
+                source = open_source(item)
+            except Exception:
+                # The regular path stages the other items, then reports
+                # this one in the error's ``failures``.
+                return None
             try:
                 dest = store.entry_path(source.cache_key, root)
             finally:

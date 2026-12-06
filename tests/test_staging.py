@@ -516,3 +516,20 @@ def test_warm_stage_of_verified_entries_reads_nothing(tmp_path, caches):
             again = torchfits.stage(urls)
         assert fast[-1] is None
     assert again.fetched == [urls[1]] and Path(again.paths[1]).is_file()
+
+
+def test_a_bad_url_among_warm_hits_fails_after_the_rest(tmp_path, caches):
+    """The warm fast path must not raise for an item it cannot open: the
+    regular path stages the rest and reports that item in ``failures``."""
+    sources = _write_images(tmp_path / "srv", 1)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    url = f"https://example.test/{sources[0].name}"
+    bad = "s3://onlybucket"
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        torchfits.stage([url])
+        with pytest.raises(ValueError) as info:
+            torchfits.stage([url, bad])
+    assert bad in info.value.failures  # type: ignore[attr-defined]
+    staged = info.value.stage_result  # type: ignore[attr-defined]
+    assert Path(staged.mapping[url]).read_bytes() == sources[0].read_bytes()
