@@ -735,3 +735,18 @@ def test_touch_takes_an_entry_path_or_its_str(tmp_path, monkeypatch):
     os.utime(bare, ns=(0, 0))
     store.touch(str(bare))  # within the interval: no second utime
     assert bare.stat().st_mtime_ns == 0
+
+
+def test_fresh_sidecar_ignores_a_record_of_an_older_copy(tmp_path):
+    """A thread's record of the sidecar it wrote counts only while the entry
+    is that file: another thread may have fetched the entry again since, and
+    a manifest must then record the sidecar on disk."""
+    entry = tmp_path / "entry.fits"
+    entry.write_bytes(b"a" * 10)
+    store._fresh.entry = (str(entry), store._mark_verified(entry), {"size": 10})
+    assert store.fresh_sidecar(entry) == {"size": 10}
+    assert store.fresh_sidecar(entry) is None  # consumed
+    store._fresh.entry = (str(entry), store._mark_verified(entry), {"size": 10})
+    entry.unlink()
+    entry.write_bytes(b"b" * 20)  # fetched again, elsewhere
+    assert store.fresh_sidecar(entry) is None

@@ -945,12 +945,22 @@ _fresh = threading.local()
 
 def fresh_sidecar(entry: Path) -> dict[str, Any] | None:
     """The sidecar this thread just wrote for *entry* when it fetched it, so
-    a caller recording the fetch need not read it back; else ``None``."""
+    a caller recording the fetch need not read it back; else ``None``.
+
+    The record is this thread's last fetch, which may be an older copy of
+    *entry*: another thread can have fetched it again since. It counts only
+    while the entry is the file it describes (same size and mtime)."""
     last = getattr(_fresh, "entry", None)
     _fresh.entry = None
-    if last is not None and last[0] == str(entry):
-        return dict(last[1])
-    return None
+    if last is None or last[0] != str(entry):
+        return None
+    try:
+        st = os.stat(last[0])
+    except OSError:
+        return None
+    if last[1] != (st.st_size, st.st_mtime_ns):
+        return None
+    return dict(last[2])
 
 
 def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> None:
@@ -1290,8 +1300,7 @@ def fetch_once(
             _unlink(str(tmp) + ".meta")
         meta = _entry_meta(source, result, size, datasum, pinned=False)
         write_sidecar(dest, meta, fresh=True)
-        _fresh.entry = (str(dest), meta)
-        _mark_verified(dest)
+        _fresh.entry = (str(dest), _mark_verified(dest), meta)
         return dest
     finally:
         if lockless:
@@ -1315,11 +1324,14 @@ def _entry_meta(
     }
 
 
-def _mark_verified(entry: Path) -> None:
-    """*entry* was just validated: skip its completeness walk until it changes."""
+def _mark_verified(entry: Path) -> tuple[int, int]:
+    """*entry* was just validated: skip its completeness walk until it
+    changes. Returns its (size, mtime) stamp."""
     st = os.stat(entry)
+    stamp = (st.st_size, st.st_mtime_ns)
     with _verified_lock:
-        _verified[str(entry)] = (st.st_size, st.st_mtime_ns)
+        _verified[str(entry)] = stamp
+    return stamp
 
 
 def _record_fetch(
