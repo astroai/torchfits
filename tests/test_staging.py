@@ -413,8 +413,8 @@ def test_stage_copies_large_filesystem_files_side_by_side(
 
 
 def test_warm_resolve_of_a_verified_entry_reads_nothing(tmp_path, caches):
-    """A dataset's warm epoch resolves an entry this process already proved
-    complete with one stat; a file changed since is checked again."""
+    """A warm resolve_local_path of an entry this process already proved
+    complete costs one stat; a file changed since is checked again."""
     (src,) = _write_images(tmp_path / "srv", 1)
     url = f"https://example.test/{src.name}"
     hits: list[str] = []
@@ -433,3 +433,103 @@ def test_warm_resolve_of_a_verified_entry_reads_nothing(tmp_path, caches):
     ) as checked:
         assert remote.resolve_local_path(url) == local
     assert checked.call_count == 1
+
+
+def test_quiet_cached_path_trusts_an_unchanged_directory(tmp_path, caches, monkeypatch):
+    """A dataset item's warm resolve (remote._quiet_cached_path) trusts an
+    entry this process proved complete with neither a read nor a stat of it
+    while its directory is unchanged: entries are only renamed into place,
+    never rewritten. An entry replaced since, one never verified and a local
+    path are left to resolve_local_path."""
+    import os
+
+    (src,) = _write_images(tmp_path / "srv", 1)
+    url = f"https://example.test/{src.name}"
+    hits: list[str] = []
+    assert remote._quiet_cached_path(url) is None
+    assert remote._quiet_cached_path(str(src)) is None
+    with _serve({src.name: src.read_bytes()}, hits):
+        local = remote.resolve_local_path(url)
+    monkeypatch.setattr(store, "_DIR_RECHECK_S", 0.0)  # see every directory change
+    assert remote._quiet_cached_path(url) == local  # learns the directory signature
+    # An in-place mtime change (what touch() does to an entry with no
+    # sidecar) leaves the directory alone: still trusted, without a stat.
+    st = Path(local).stat()
+    os.utime(local, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    with mock.patch.object(store, "is_verified", side_effect=AssertionError("stat")):
+        assert remote._quiet_cached_path(url) == local
+    # Replaced the way the store writes an entry: renamed over it.
+    tmp = Path(local).with_name(".replacement.tmp")
+    tmp.write_bytes(Path(local).read_bytes())
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns + 2 * 10**9))
+    os.replace(tmp, local)
+    parent = Path(local).parent.stat()  # coarse timestamps: make the change visible
+    os.utime(Path(local).parent, ns=(parent.st_atime_ns, parent.st_mtime_ns + 10**9))
+    assert remote._quiet_cached_path(url) is None
+
+
+def test_warm_stage_of_verified_entries_reads_nothing(tmp_path, caches):
+    """A warm ``stage(urls)`` returns entries this process proved complete
+    with one stat each (no sidecar or magic read, no transfer); a pin, a
+    changed file or a vanished one goes down the regular path."""
+    import os
+
+    from torchfits import staging
+
+    sources = _write_images(tmp_path / "srv", 2)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    urls = [f"https://example.test/{p.name}" for p in sources]
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        first = torchfits.stage(urls)
+    assert len(hits) == 2
+    with (
+        mock.patch.object(store, "ensure", side_effect=AssertionError("ensure")),
+        mock.patch.object(store, "read_sidecar", side_effect=AssertionError("read")),
+        mock.patch.object(
+            store, "looks_like_fits_payload", side_effect=AssertionError("magic")
+        ),
+    ):
+        warm = torchfits.stage(urls)
+    assert warm.paths == first.paths and warm.fetched == []
+
+    fast: list[object] = []
+    real = staging._verified_hits
+
+    def spy(items, root):
+        fast.append(real(items, root))
+        return fast[-1]
+
+    with mock.patch.object(staging, "_verified_hits", side_effect=spy):
+        torchfits.stage(urls, pin=True)
+        assert fast == []  # a pin writes sidecars: never the fast path
+        assert store.read_sidecar(Path(first.paths[0]))["pinned"] is True
+
+        changed = Path(first.paths[0])
+        st = changed.stat()
+        os.utime(changed, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        assert torchfits.stage(urls).paths == first.paths
+        assert fast[-1] is None  # one changed entry: the whole call re-checks
+
+        os.unlink(first.paths[1])
+        with _serve(blobs, hits):
+            again = torchfits.stage(urls)
+        assert fast[-1] is None
+    assert again.fetched == [urls[1]] and Path(again.paths[1]).is_file()
+
+
+def test_a_bad_url_among_warm_hits_fails_after_the_rest(tmp_path, caches):
+    """The warm fast path must not raise for an item it cannot open: the
+    regular path stages the rest and reports that item in ``failures``."""
+    sources = _write_images(tmp_path / "srv", 1)
+    blobs = {p.name: p.read_bytes() for p in sources}
+    url = f"https://example.test/{sources[0].name}"
+    bad = "s3://onlybucket"
+    hits: list[str] = []
+    with _serve(blobs, hits):
+        torchfits.stage([url])
+        with pytest.raises(ValueError) as info:
+            torchfits.stage([url, bad])
+    assert bad in info.value.failures  # type: ignore[attr-defined]
+    staged = info.value.stage_result  # type: ignore[attr-defined]
+    assert Path(staged.mapping[url]).read_bytes() == sources[0].read_bytes()

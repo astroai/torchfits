@@ -51,6 +51,11 @@ TORCHFITS_CORE_API int thread_limit();
 // handle per thread for tile decoding) size it with this.
 TORCHFITS_CORE_API int available_threads();
 
+// Images whose stored pixels take at least this many bytes are read in
+// pieces on the pool (pread_converted in fits_detail.h, and
+// read_scaled_image_pieces in tile_parallel.h).
+constexpr std::size_t kParallelReadBytes = 2 * 1024 * 1024;
+
 namespace detail {
 
 // Type-erased chunk runner. The template wrapper below adapts a lambda to this

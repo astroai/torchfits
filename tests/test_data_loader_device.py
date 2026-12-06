@@ -411,7 +411,9 @@ def test_item_edited_to_a_remote_url_in_place_is_fetched(tmp_path, monkeypatch):
     ds[0]
     resolved = []
 
-    def fake_resolve(path, *, prefetch_ahead=None, cache_dir=None, scope=None):
+    def fake_resolve(
+        path, *, prefetch_ahead=None, cache_dir=None, scope=None, quiet=False
+    ):
         resolved.append(path)
         return ds.files[0]
 

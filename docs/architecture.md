@@ -110,22 +110,31 @@ Three distinct paths, selected automatically:
 
 ```mermaid
 flowchart LR
-  call["read_tensor / read"] --> decide{"uncompressed<br/>and mmap?"}
-  decide -->|yes| mmap["mmap fast path<br/>fd + byte-swap"]
+  call["read_tensor / read"] --> decide{"uncompressed,<br/>raw or unsigned?"}
+  decide -->|yes| raw["raw fast path<br/>pread or mmap + byte-swap"]
   decide -->|no| cfitsio["CFITSIO fallback<br/>fits_read_img"]
-  mmap --> tensor["torch.Tensor"]
+  raw --> tensor["torch.Tensor"]
   cfitsio --> tensor
 ```
 
-### 1. mmap fast path (default for uncompressed images)
+### 1. Raw fast path (uncompressed images)
 
-Used when the image is uncompressed and `mmap=True`.
+Used for every uncompressed image whose pixels need at most a byte swap
+and an unsigned offset: `pread` into the tensor by default (`mmap="auto"`
+or `False`), a mapping of the file with `mmap=True`. Float images under
+2 MiB, read on one thread or with `BSCALE`/`BZERO` go to CFITSIO instead,
+which needs no scale or compression lookup first (a data loader's small
+stamps would pay for one).
 
 1. Open raw fd (`O_RDONLY | O_CLOEXEC`)
 2. Call `fits_get_hduaddrll` to get the data offset within the file
-3. Copy the data region into a freshly allocated tensor (`pread`, or a
-   page-aligned `mmap()` + copy) — CFITSIO is **not** used for pixel reads
-4. Byte-swap in parallel on the core thread pool using `__builtin_bswap16/32/64`
+3. Copy the data region into a freshly allocated tensor — CFITSIO is
+   **not** used for pixel reads: one `pread`, or from 2 MiB up 512 KiB
+   pieces spread over the core thread pool (the copies, the new tensor's
+   page faults and the conversions then run in parallel); with `mmap=True`
+   a page-aligned `mmap()`
+4. Byte-swap (SIMD) and add an unsigned `BZERO` offset (2^15, 2^31 or
+   2^63): each pool piece while it is still in cache, otherwise one pass
 5. Apply BSCALE/BZERO in the same parallel pass or on-device (controlled by
    `scale_on_device`)
 6. Return the tensor. It owns its memory: no mapping stays alive, and
@@ -146,11 +155,20 @@ Used when:
 
 - Image is compressed (`fits_is_compressed_image` returns true)
 - File path contains `[` (multi-extension syntax)
-- mmap fails or is disabled
+- The image is scaled other than by an unsigned-integer `BZERO` (below
+  2 MiB, or on one thread; see below)
+- The raw read fails (no descriptor, short file)
 - `read_subset` on a compressed image
 
 Calls `fits_read_img` in 128 MB chunks for large images. For compressed
 images, CFITSIO handles decompression internally.
+
+A scaled integer image (`BSCALE`/`BZERO`, or a `BLANK` read as NaN) of
+2 MiB or more of stored pixels, uncompressed, is read in pieces on the core
+thread pool instead (`read_scaled_image_pieces`): each thread `pread`s a
+piece and converts it with the routines `fits_read_img` itself calls
+(`fffi2r4` and its siblings), with the HDU's own scale, zero and null value,
+so the pixels are bit for bit CFITSIO's.
 
 ---
 
@@ -508,8 +526,13 @@ exist for tests and benchmarks. On a 4-core host, full reads and large cutouts
 of RICE / GZIP / PLIO images run 2.5-3.5x faster and compressed writes
 2-3.5x. HCOMPRESS tiles are coded concurrently too, since the patched coder
 keeps its state per call (see "Vendored CFITSIO patches"): a 4096x4096
-`int16` HCOMPRESS read takes 120 ms and a write 90 ms. In data-loader worker processes set `TORCHFITS_NUM_THREADS=1` (or a
-small number) so workers do not each fan out over every core.
+`int16` HCOMPRESS read takes 120 ms and a write 90 ms. In a `DataLoader`
+worker, torchfits' datasets cap the pool at that worker's share of the CPUs
+(the CPUs the process may use divided by `num_workers`, at least one), as
+PyTorch runs its workers on one intra-op thread: the workers are the
+parallelism. An explicit `TORCHFITS_NUM_THREADS` is left alone; a dataset of
+your own that reads with torchfits in workers can set it to 1 (or a small
+number) so the workers do not each fan out over every core.
 
 ### Tile-compressed tables
 
@@ -670,7 +693,7 @@ rejects a leading `!` (CFITSIO clobber syntax) with `ValueError`; pass
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 36 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 37 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes and
 either names the upstream `develop` commit it backports or says it is a
 torchfits fix, with its drafted report in `extern/patches/UPSTREAM.md`. The
@@ -747,6 +770,17 @@ are the ThreadSanitizer harnesses for these: built with CFITSIO compiled
 with `-fsanitize=thread`, they report 956 and 376 races without the patches
 and none with them.
 
+**Decoding speed:** `ricecomp-word-decode` makes the `RICE_1` decoders
+read the bit stream a 64-bit word at a time instead of a byte at a time, with
+one count-leading-zeros per code instead of a table lookup per byte. Noisy
+tiles decode 1.5-1.7x as fast on x86_64 and 1.8-2x on aarch64 (GCC and Clang
+builds; other compilers keep CFITSIO's decoders). The last bytes of a tile,
+long codes and corrupt FS codes take a checked path that never reads past the
+tile. On every stream, valid or corrupt, the decoders return the same status,
+queue the same messages and write the same pixels as CFITSIO's:
+`tests/cpp/test_rice_decode_reference.cpp` compares them on about 250k
+streams.
+
 **Build and API:** `bzip2` enables `BZIP2_1` tile compression (and fixes its
 buffer size for float images and its unchecked tile length), `niobuf-guards`
 lets the build set `NIOBUF` and `MINDIRECT`, and `diskfile-fd` adds
@@ -811,6 +845,8 @@ logging to diagnose scaling.
 | `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | SharedReadMeta validation interval |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` | Raw descriptors SharedReadMeta keeps open across reads, LRU-evicted. The table is per-process, so an unbounded cache starves every other library in it (measured: 90 reads at `RLIMIT_NOFILE=64` left 64/64 descriptors held and 199/200 further opens failing with EMFILE). `0` restores unbounded retention |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` (64 MiB) | Process-wide budget for the HDU header offsets read-only handles learn (8 bytes per HDU, one table per path); a table that does not fit is not recorded. `0` disables the cache, so reaching HDU *n* always walks the *n*-1 headers before it |
+| `TORCHFITS_BLOCK_CACHE_BYTES` | `67108864` (64 MiB) | Bytes of freed tensor storage the extension keeps for reuse. Storage of 1 MiB and more is mapped directly; when its last tensor dies it is kept, oldest dropped first, and the next tensor of about its size (at most a quarter smaller) reuses it, already faulted in. `0` unmaps every block when its tensor dies. Per process: a forked worker starts with none |
+| `TORCHFITS_NETWORK_FS` | detected (`statfs`, once per device) | `1` (or `true`, `yes`, `on`): read cutouts (`read_subset`, `open_subset_reader`) with concurrent preads, as on a network file system (CephFS, NFS, SMB, Lustre, GPFS, BeeGFS, PanFS, AFS, 9p, FUSE), on every file system; `0` (or `false`, `no`, `off`): through a memory mapping everywhere |
 | `TORCHFITS_NUM_THREADS` | CPUs the process may use: affinity mask and cgroup CPU quota on Linux (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
 
 ### Debug / bench-only

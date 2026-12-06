@@ -11,6 +11,12 @@
 #include <vector>
 
 #include <sys/stat.h>
+#include <unistd.h>
+
+#include <bit>
+#include <cerrno>
+#include <climits>
+#include <cmath>
 
 #include "core/fits_core.h"
 #include "core/parallel.h"
@@ -61,6 +67,17 @@ int compress2mem_from_mem(char* inmemptr, size_t inmemsize, char** buffptr, size
 void ffswap2(short* values, long nvalues);
 void ffswap4(int* values, long nvalues);
 void ffswap8(double* values, long nvalues);
+// The conversions fits_read_img applies to integer pixels read as float or
+// double (getcole.c, getcold.c).
+int fffi1r4(unsigned char* input, long ntodo, double scale, double zero, int nullcheck,
+            unsigned char tnull, float nullval, char* nullarray, int* anynull, float* output,
+            int* status);
+int fffi2r4(short* input, long ntodo, double scale, double zero, int nullcheck, short tnull,
+            float nullval, char* nullarray, int* anynull, float* output, int* status);
+int fffi4r8(int* input, long ntodo, double scale, double zero, int nullcheck, int tnull,
+            double nullval, char* nullarray, int* anynull, double* output, int* status);
+int fffi8r8(LONGLONG* input, long ntodo, double scale, double zero, int nullcheck, LONGLONG tnull,
+            double nullval, char* nullarray, int* anynull, double* output, int* status);
 }
 
 namespace torchfits {
@@ -1198,6 +1215,96 @@ uint64_t tile_parallel_reads() { return g_parallel_reads.load(std::memory_order_
 uint64_t tile_parallel_writes() { return g_parallel_writes.load(std::memory_order_relaxed); }
 int64_t tile_parallel_last_write_pending_peak() {
     return g_last_write_pending_peak.load(std::memory_order_relaxed);
+}
+
+bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset, int bitpix,
+                              int datatype, LONGLONG nelements, void* out) {
+    if (fptr == nullptr || fptr->Fptr == nullptr || fd < 0 || data_offset < 0 || nelements <= 0)
+        return false;
+    const FITSfile* f = fptr->Fptr;
+    if (f->compressimg || fptr->HDUposition != f->curhdu || f->hdutype != IMAGE_HDU ||
+        f->tableptr == nullptr)
+        return false;
+    const bool to_float = datatype == TFLOAT && (bitpix == BYTE_IMG || bitpix == SHORT_IMG);
+    const bool to_double = datatype == TDOUBLE && (bitpix == LONG_IMG || bitpix == LONGLONG_IMG);
+    if (!to_float && !to_double) return false;
+    const size_t in_size = static_cast<size_t>(bitpix / 8);
+    const int threads = core::available_threads();
+    if (static_cast<size_t>(nelements) * in_size < core::kParallelReadBytes || threads < 2)
+        return false;
+
+    // What ffgcle / ffgcld take from the HDU (the image array is its second
+    // column; the first holds random-groups parameters), and when they check
+    // for nulls (a NaN nulval is never 0: only a missing or impossible BLANK).
+    const tcolumn* image = f->tableptr + 1;
+    const double scale = image->tscale;
+    const double zero = image->tzero;
+    const LONGLONG tnull = image->tnull;
+    int nullcheck = 1;
+    if (tnull == 1234554321 /* NULL_UNDEFINED */) {
+        nullcheck = 0;
+    } else if (bitpix == SHORT_IMG && (tnull > SHRT_MAX || tnull < SHRT_MIN)) {
+        nullcheck = 0;
+    } else if (bitpix == BYTE_IMG && (tnull > 255 || tnull < 0)) {
+        nullcheck = 0;
+    }
+    const float fnull = NAN;
+    const double dnull = NAN;
+    constexpr bool kSwap = std::endian::native == std::endian::little;
+
+    constexpr LONGLONG kPiecePixels = 128 * 1024;  // 128-512 KiB stored
+    const int64_t pieces = (nelements + kPiecePixels - 1) / kPiecePixels;
+    std::atomic<bool> ok{true};
+    core::parallel_for(0, pieces, (pieces + threads - 1) / threads, [&](int64_t p0, int64_t p1) {
+        std::vector<unsigned char> raw(static_cast<size_t>(kPiecePixels) * in_size);
+        for (int64_t p = p0; p < p1 && ok.load(std::memory_order_relaxed); ++p) {
+            const LONGLONG first = p * kPiecePixels;
+            const long n = static_cast<long>(std::min(kPiecePixels, nelements - first));
+            unsigned char* dst = raw.data();
+            size_t left = static_cast<size_t>(n) * in_size;
+            off_t at = static_cast<off_t>(data_offset + first * static_cast<LONGLONG>(in_size));
+            while (left > 0) {
+                const ssize_t got = ::pread(fd, dst, left, at);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                dst += got;
+                at += got;
+                left -= static_cast<size_t>(got);
+            }
+            int anynul = 0;
+            int status = 0;
+            switch (bitpix) {
+                case BYTE_IMG:
+                    fffi1r4(raw.data(), n, scale, zero, nullcheck, static_cast<unsigned char>(tnull),
+                            fnull, nullptr, &anynul, static_cast<float*>(out) + first, &status);
+                    break;
+                case SHORT_IMG: {
+                    auto* in = reinterpret_cast<short*>(raw.data());
+                    if (kSwap) ffswap2(in, n);
+                    fffi2r4(in, n, scale, zero, nullcheck, static_cast<short>(tnull), fnull, nullptr,
+                            &anynul, static_cast<float*>(out) + first, &status);
+                    break;
+                }
+                case LONG_IMG: {
+                    auto* in = reinterpret_cast<int*>(raw.data());
+                    if (kSwap) ffswap4(in, n);
+                    fffi4r8(in, n, scale, zero, nullcheck, static_cast<int>(tnull), dnull, nullptr,
+                            &anynul, static_cast<double*>(out) + first, &status);
+                    break;
+                }
+                default: {
+                    if (kSwap) ffswap8(reinterpret_cast<double*>(raw.data()), n);
+                    fffi8r8(reinterpret_cast<LONGLONG*>(raw.data()), n, scale, zero, nullcheck, tnull,
+                            dnull, nullptr, &anynul, static_cast<double*>(out) + first, &status);
+                    break;
+                }
+            }
+        }
+    });
+    return ok.load(std::memory_order_relaxed);
 }
 
 }  // namespace detail

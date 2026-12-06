@@ -13,7 +13,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gather filtered rows on the calling thread unless there are many
   (the revert of the Performance entry below, before release: it did not
   change filtered-read timings on CANFAR or macOS, so 1.4.0 does not have it)
+- Store only the matching rows of a where= scan
+  (the revert of the Fixed entry below, before release: on a CANFAR Xeon the
+  match mask was no faster than rc4's scan at 5-95% keep on 200k- and 1M-row
+  tables, and up to 1.35x slower on dense float64 filters of 1M rows, so
+  1.4.0 keeps rc4's scan, which reads those filters 1.6-4.4x faster than 1.3.3)
 ### Fixed
+- read: Apply BSCALE/BZERO to float images read by _C.read_full_cached
+  (it read a scaled BITPIX -32 or -64 image raw, like an unscaled one; it now
+  reads it through CFITSIO, as read_full_nocache and torchfits.read do)
+- read: Apply BSCALE/BZERO to cutouts of scaled float images
+  (read_subset, open_subset_reader and FitsCutoutDataset returned the stored
+  values of a BITPIX -32 or -64 image with BSCALE/BZERO, as 1.3.3 did, where
+  torchfits.read returns the scaled ones; such an image's cutouts now go
+  through CFITSIO)
+- staging: Report an unopenable source among warm hits after the rest
+  (stage() raised at once, with no failures attribute and nothing staged,
+  when a list of cached sources held one it could not open)
+- staging: Record the sidecar on disk in a manifest after a refetch
+  (stage(manifest=True) could record the size and version of an older copy
+  this thread had fetched, when another thread fetched the entry again)
+- staging: Serve warm stage() hits with one stat each
+  (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
+  resolve_local_path, and a cached two-column table read over HTTP was 1.17x
+  slower than in 1.3.3)
+- staging: Copy into a new file instead of truncating one
+  (ext4 writes a file truncated to length 0 back to disk at close(), so each
+  staged file of 1 MiB or more waited on the disk: staging four files of 55 MB
+  took 135-185 ms against 14-20 ms for cp on GitHub runners, and 7-11 ms with
+  the fix)
+- data: Decode on each DataLoader worker's share of the CPUs
+  (every worker ran a native pool as large as the CPUs the process may use:
+  four workers on a 4-CPU runner decoded RICE frames on sixteen threads and
+  an epoch was 1.09-1.16x slower than in 1.3.3, which decoded them on one
+  thread; with the cap it is 1.01x on aarch64 and 0.96-0.98x on x86_64)
+- table: Store only the matching rows of a where= scan
+  (a 64-row match mask in place of an index per scanned row; reverted
+  before release, see Changed)
 - parallel: Size the native pool by the CPUs the process may use
   (on Linux the affinity mask and the cgroup CPU quota, not every CPU of the
   node: an 8-CPU container on a 192-CPU node ran a 64-thread pool, the cap, and
@@ -27,6 +63,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (on a busy shared host a 100 us spin made each call of a table decode or
   filtered read pay a thread wake-up: `where` filters on CANFAR were 1.2x
   slower than in 1.3.3, and are level with it now)
+- transforms: SigmaClip over a stack's frames without vector_norm
+  (the norm over the strided frame axis of a stack was 25x slower than a sum
+  of squares: reject_clip on a 10x1024x2048 stack took 633 ms against 411 ms
+  for astropy, 219 ms now)
+- table: Cut read_torch(where=) overhead on small tables
+  (a filtered read of a narrow 10k-row table took 115 us against 220 us for
+  fitsio, 50 us now)
+- read: Pread multi-byte images with SIMD convert; "auto" never maps
+  (unmapped uint16/uint32 images went through CFITSIO's scalar BZERO
+  conversion: a 2048x2048 uint16 read took 3.0 ms on arm64, 1.17 ms now; and
+  mmap="auto" mapped files that a read beats, 3-26% slower below 1 MB on
+  macOS and at every size on CANFAR)
+- read: Replay planned image reads for a device too
+  (read(device=...) ran the whole dispatcher on every call: a small CUDA read
+  took 0.13-0.19 ms against 0.11-0.14 ms for fitsio)
+- read: One-shot cutouts map the image without advice
+  (mapping a 16 MiB image with MADV_WILLNEED cost 17 us per cutout on a
+  CANFAR host, where a 64x64 cutout lost to fitsio 1.24-1.32x; the 64 rows
+  of such a cutout read through an unadvised map in 2.5-8 us on GitHub
+  runners, 14-44 us as row preads)
+- read: One-shot cutouts pread their window instead of mapping the image
+  (one pread per row of the window; replaced before release by the entry
+  above, as the row preads made cutout_large_64 slower than 1.3.3 on GitHub's
+  aarch64 runner: 31.5 against 24.7 us)
+- read: Subset readers map the image without advice
+  (open_subset_reader set MADV_RANDOM, so a cold cutout faulted in one page
+  per round trip: an 88 MiB band of a mosaic on CANFAR's /arc (CephFS) took
+  75 s, against 0.72 s for fitsio, and 0.44 s on local ext4, against 0.06 s;
+  1.3.3's read_subset did the same on every call)
+- read: Cutouts on network file systems read with concurrent preads
+  (a page fault there is a round trip to a server: on CANFAR's /arc
+  (CephFS), cold, a 2048x2048 window of a mosaic took 1.0 s through a
+  mapping and 1.7 s with fitsio, a 256x256 one 223 ms and 100 ms; eight
+  concurrent reads take 0.20 s and 50-64 ms)
+- data: Batched fetches read remote items without the per-item dispatch
+  (a warm DataLoader epoch over 128 remote 64x64 stamps spent 8.6-26.6 us
+  per item more than over local files on GitHub runners, 6.6-18.6 us now:
+  0.80-0.85x of fitsio reading staged copies, from 0.85-0.92x)
+- native: Reuse the storage of large tensors once they die
+  (glibc served a large block from fresh pages whenever it had mapped the
+  block or trimmed its heap, which depends on everything else the process
+  allocated: a warm 16 MB image read over HTTP on a GitHub x86_64 runner
+  took 3.3-4.5 ms instead of 1.5 ms in two calls of three, slower than
+  astropy's 2.5-2.8 ms, and is 1.46 ms now; a 3 MB int16 cube read to MPS
+  took 0.69 ms, 0.50 ms now. Storage of 1 MiB and more is mapped directly,
+  kept for the next tensor of about its size up to
+  TORCHFITS_BLOCK_CACHE_BYTES, and advised as huge pages on Linux from
+  4 MiB, as numpy does)
+- remote: Fetch a large missing span in one round of even pieces
+  (a cold read of a 75 MB HDU of an HST file on S3 rode the response
+  opened for its headers alone: 4.8 s from a CANFAR session, where staging
+  the whole 224 MB file with concurrent ranged GETs took 4.1 s; past
+  32 MiB the open response now serves the first piece and the rest is
+  split so every worker takes one, at least 8 MiB and at most 32 MiB each:
+  1.6 s in the harness's CANFAR remote lane, where fitsio reading a staged
+  copy takes 3.5 s)
+- remote: Keep spans up to 32 MiB on the open response
+  (splitting every span of 8 MiB and more cost a cold 16 MB image over the
+  harness's simulated WAN 219 ms against 188 ms on the one response: on a
+  shared link more connections only add their handshakes and slow starts)
+- Read scaled integer images in pieces on the core pool
+  (a 1024x1024 int16 image with BSCALE/BZERO, read as float32, was one
+  CFITSIO read and conversion on the calling thread, 1.17x slower than
+  fitsio and 1.5-1.6x slower than CFITSIO called directly in a CANFAR
+  session; from 2 MiB of stored pixels up, every pool thread now preads a
+  piece and converts it with CFITSIO's own routines, the same pixels bit
+  for bit: 0.86 ms to 0.40 ms on an Apple M2, 3.45 ms to 1.4 ms at
+  2048x2048)
+- Read large uncompressed images in pieces on the core pool
+  (a 16 MiB image was one pread and one byte-swap pass, floats a CFITSIO
+  read and swap, on the calling thread: 2.3-2.6 ms on GitHub's x86_64
+  runners and 1.1-1.3 ms on aarch64, slower there than converting a mapping
+  of the file, 0.6 ms; from 2 MiB up, 512 KiB pieces are now read and
+  swapped in cache by every pool thread: 1.8-2.2x as fast on x86_64 and
+  2.3x on aarch64 with four threads, 2.7-3x at 64 MiB)
+- data: Trust a dataset's verified cached copies without a stat per item
+  (a warm DataLoader epoch over 128 remote 64x64 stamps still spent 6.3-10.9
+  us per item more than over local files on GitHub's x86_64 runners and
+  19-20 us on aarch64; 3.7-5.7 us and 13.4 us now, 0.71-0.83x of fitsio
+  reading staged copies)
+- cfitsio: Decode RICE_1 tiles a 64-bit word at a time
+  (CFITSIO's decoders refill their bit buffer a byte at a time: a 16-bit
+  tile of noise decoded at 410-530 MB/s on GitHub's x86_64 runners and
+  440-590 MB/s on aarch64; with GCC and Clang builds the vendored decoders
+  now run 1.5-1.7x and 1.8-2x as fast, and return the same pixels, status
+  and messages on every stream, valid or corrupt)
 ### Docs
 - install: List the zlib headers a Linux source build needs
 - changelog: Rc4 carries the build fix and the pool spin

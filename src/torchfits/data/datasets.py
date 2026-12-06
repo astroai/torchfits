@@ -19,6 +19,7 @@ from torch.utils.data import Dataset, IterableDataset
 
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from .remote import (
+    _quiet_cached_path,
     cleanup_downloaded_file,
     ephemeral_scratch_dir,
     is_remote_url,
@@ -92,6 +93,33 @@ def _shard_sequence(seq: list[Any], rank: int, world_size: int) -> list[Any]:
     if world_size <= 1 or not seq:
         return seq
     return seq[rank::world_size]
+
+
+# The WorkerInfo of the DataLoader worker this process last shared its CPUs
+# for: one check per worker process, then an identity test per item.
+_SHARED_FOR: Any = None
+
+
+def _share_cpus_in_worker() -> None:
+    """In a DataLoader worker, cap torchfits' native threads at this worker's
+    share of the CPUs (at least one), unless ``TORCHFITS_NUM_THREADS`` is set.
+
+    PyTorch runs each worker with one intra-op thread: the workers are the
+    parallelism. torchfits' own pool would otherwise decode with every CPU
+    the process may use in each worker, N workers running N times that many
+    threads (four workers on a 4-CPU runner read RICE frames 1.1x slower than
+    1.3.3, which decoded them on one thread).
+    """
+    global _SHARED_FOR
+    info = torch.utils.data.get_worker_info()
+    if info is None or info is _SHARED_FOR:
+        return
+    _SHARED_FOR = info
+    if os.environ.get("TORCHFITS_NUM_THREADS"):
+        return
+    from torchfits import _core
+
+    _core.set_thread_limit(max(1, _core.usable_cpus() // max(1, info.num_workers)))
 
 
 def _worker_shard(
@@ -233,6 +261,7 @@ class _EpochStream:
         raise NotImplementedError
 
     def __iter__(self) -> Iterator[Any]:
+        _share_cpus_in_worker()
         self._epoch = self._epoch_seed.next()
         stream = self._generate()
         if self.shuffle_buffer_size is not None and self.shuffle_buffer_size > 1:
@@ -322,13 +351,22 @@ def _local_read_path(
     prefetch_ahead: Sequence[str] | None = None,
     cache_dir: Path | None = None,
     scope: PrefetchScope | None = None,
+    quiet: bool = False,
 ) -> str:
+    """Local path of *path*, after prefetching *prefetch_ahead*. With
+    *quiet*, a copy this process verified is trusted without a ``stat``
+    while its directory is unchanged (``remote._quiet_cached_path``): only
+    for callers that resolve again when the copy has vanished."""
     if prefetch_ahead:
         prefetch_urls(prefetch_ahead, cache_dir=cache_dir, scope=scope)
+    if quiet:
+        cached = _quiet_cached_path(path, cache_dir)
+        if cached is not None:
+            return cached
     return resolve_local_path(path, cache_dir=cache_dir)
 
 
-def _item_read_path(dataset: Any, idx: int) -> str:
+def _item_read_path(dataset: Any, idx: int, *, quiet: bool = False) -> str:
     """Local path of map-style item *idx*, prefetching the next remote files.
 
     Whether *this* item is remote is checked on every call (a prefix test),
@@ -360,6 +398,7 @@ def _item_read_path(dataset: Any, idx: int) -> str:
         path,
         prefetch_ahead=files[start:end],
         cache_dir=dataset.cache_dir,
+        quiet=quiet,
     )
 
 
@@ -370,8 +409,8 @@ def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
     """``load(local path of item idx)``, resolving a remote item once more if
     its cached copy vanished in between (evicted or removed by another
     process): warm epochs trust entries this process verified without a
-    ``stat`` per item (see ``_cache_store.is_verified``)."""
-    path = _item_read_path(dataset, idx)
+    ``stat`` per item (see ``_cache_store.quietly_verified``)."""
+    path = _item_read_path(dataset, idx, quiet=True)
     try:
         return load(path)
     except FileNotFoundError:
@@ -1004,7 +1043,7 @@ class FitsTensorDataset(Dataset[Any]):
         labels: list[int] | None = None,
         transform: Callable[..., Any] | None = None,
         device: str = "cpu",
-        mmap: bool | str = True,
+        mmap: bool | str = "auto",
         add_channel_dim: bool = False,
         cache_dir: str | Path | None = None,
         *,
@@ -1082,6 +1121,7 @@ class FitsTensorDataset(Dataset[Any]):
         )
 
     def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
         decoded = _decoded_item(
             self, self.files[idx], lambda _item: _item_read_path(self, idx)
         )
@@ -1100,45 +1140,54 @@ class FitsTensorDataset(Dataset[Any]):
     def __getitems__(self, indices: Sequence[int]) -> list[Any]:
         """``[self[i] for i in indices]``, for ``DataLoader``'s batched fetch.
 
-        The common case -- local files, one flux HDU, no companions, no
-        decoded cache layout -- reads each item without the per-item
-        dispatch of ``__getitem__`` (remote resolution, layout, payload
-        assembly); every other case, and a subclass that changes how an item
-        is read, goes through ``__getitem__``. The items are the same.
+        The common case -- one flux HDU, no companions, no decoded cache
+        layout -- reads each item without the per-item dispatch of
+        ``__getitem__`` (layout, payload assembly); a remote item still
+        resolves its cached copy (and prefetches ahead) first. Every other
+        case, and a subclass that changes how an item is read, goes through
+        ``__getitem__``. The items are the same.
         """
-        files = self.files
-        local = self.__dict__.get("_all_local_files")
+        _share_cpus_in_worker()
         if (
-            local is None
-            or local[0] is not files
-            or local[1] != len(files)
-            or not local[2]
-            or self.__dict__.get("cache_layout") is not None
+            self.__dict__.get("cache_layout") is not None
             or self.ivar_hdus is not None
             or self.mask_hdus is not None
             or len(self.hdus) != 1
             or type(self).__getitem__ is not FitsTensorDataset.__getitem__
             or type(self)._load is not FitsTensorDataset._load
         ):
-            # The first item through __getitem__ records whether every file
-            # is local; later batches can then take the fast path.
             return [self[i] for i in indices]
         from torchfits import read
 
+        files = self.files
+        # Once every file is known local (recorded by _item_read_path), an
+        # item is read from its path without resolving it.
+        local = self.__dict__.get("_all_local_files")
+        all_local = (
+            local is not None
+            and local[0] is files
+            and local[1] == len(files)
+            and local[2]
+        )
         hdu, device, mmap = self.hdus[0], self.device, self.mmap
         add_channel_dim, transform = self.add_channel_dim, self.transform
         labels = self._labels if self._return_label else None
-        out: list[Any] = []
-        for i in indices:
-            path = files[i]
-            if is_remote_url(path):  # an entry edited in place since
-                out.append(self[i])
-                continue
+
+        def load(path: str) -> torch.Tensor:
             flux = read(path, hdu=hdu, mode="image", device=device, mmap=mmap)
             if not isinstance(flux, torch.Tensor):
                 raise TypeError(
                     f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(flux)}"
                 )
+            return flux
+
+        out: list[Any] = []
+        for i in indices:
+            path = files[i]
+            if all_local and not is_remote_url(path):
+                flux = load(path)
+            else:
+                flux = _read_item(self, i, load)
             if add_channel_dim and flux.ndim == 2:
                 flux = flux.unsqueeze(0)
             payload = flux if transform is None else transform(flux)
@@ -1339,7 +1388,7 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
         mask_hdu: HduSpec | None = None,
         transform: Callable[..., Any] | None = None,
         device: str = "cpu",
-        mmap: bool | str = True,
+        mmap: bool | str = "auto",
         shuffle: bool = False,
         shuffle_buffer_size: int | None = None,
         seed: int = 0,
@@ -1539,7 +1588,7 @@ class FitsSpectrumDataset(Dataset[Any]):
         labels: list[int] | None = None,
         transform: Callable[..., Any] | None = None,
         device: str = "cpu",
-        mmap: bool | str = True,
+        mmap: bool | str = "auto",
         cache_dir: str | Path | None = None,
         *,
         mask_is_dq: bool = False,
@@ -1712,6 +1761,8 @@ class FitsSpectrumDataset(Dataset[Any]):
         return out
 
     def __getitem__(self, idx: int) -> Any:
+        _share_cpus_in_worker()
+
         def load(path: str) -> Any:
             if self.column is not None:
                 return self._read_table_arm(path)
@@ -1751,7 +1802,7 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
         labels: list[int] | None = None,
         transform: Callable[..., Any] | None = None,
         device: str = "cpu",
-        mmap: bool | str = True,
+        mmap: bool | str = "auto",
         shuffle: bool = False,
         shuffle_buffer_size: int | None = None,
         seed: int = 0,

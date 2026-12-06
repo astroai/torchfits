@@ -2,21 +2,17 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from .caches import (
     MISSING,
-    auto_mmap_cache,
-    cold_nommap_cache,
     image_meta_cache,
     signature_cached_get,
     signature_cached_set,
     path_signature,
     UNSET_SIGNATURE,
 )
-from .paths import cfitsio_base_path
 from ..hdu import Header
 
 
@@ -180,116 +176,20 @@ def get_image_meta_from_handle(
     return meta
 
 
-def should_use_cold_nommap(
-    path: str,
-    hdu: int,
-    cache_capacity: int,
-    mmap: bool,
-    *,
-    get_image_meta_func: Callable[[str, int], ImageMeta | None] = get_image_meta,
-) -> bool:
-    """Return whether auto mmap should prefer direct reads for this image."""
-    _ = cache_capacity
-    if not mmap:
-        return False
-
-    cached = _sig_get(cold_nommap_cache, (path, hdu))
-    if cached is not None:
-        return bool(cached)
-
-    try:
-        # cfitsio_base_path, not path: a CFITSIO extended-syntax path such as
-        # "mef.fits[1]" names an HDU of a file that *is* stat-able, but
-        # os.path.getsize raises on the whole string, so the size gate below
-        # reported "small file" for every such path and the policy came out
-        # opposite to the one the same HDU gets when named without a filter.
-        # paths.cfitsio_base_path says so itself: "Existence checks
-        # must use the base file, not the filter."
-        file_size = os.path.getsize(cfitsio_base_path(path))
-        if file_size < (1 << 20):
-            _sig_set(cold_nommap_cache, (path, hdu), False, 512)
-            return False
-    except OSError:
-        _sig_set(cold_nommap_cache, (path, hdu), False, 512)
-        return False
-
-    meta = _sig_get(image_meta_cache, (path, hdu))
-    if meta is None:
-        meta = get_image_meta_func(path, hdu)
-    if not meta:
-        _sig_set(cold_nommap_cache, (path, hdu), False, 512)
-        return False
-
-    try:
-        bitpix = int(meta[0])
-    except (TypeError, ValueError):
-        _sig_set(cold_nommap_cache, (path, hdu), False, 512)
-        return False
-
-    is_compressed = False
-    if len(meta) >= 6:
-        try:
-            is_compressed = bool(meta[5])
-        except (TypeError, ValueError):
-            is_compressed = False
-    if is_compressed:
-        _sig_set(cold_nommap_cache, (path, hdu), False, 512)
-        return False
-
-    if bitpix in (16, 32, -32):
-        _sig_set(cold_nommap_cache, (path, hdu), True, 512)
-        return True
-
-    _sig_set(cold_nommap_cache, (path, hdu), False, 512)
-    return False
-
-
 def resolve_image_mmap(
-    path: str,
-    hdu: int,
-    mmap: bool | str,
-    cache_capacity: int,
-    *,
-    get_image_meta_func: Callable[[str, int], ImageMeta | None] = get_image_meta,
-    should_use_cold_nommap_func: Callable[[str, int, int, bool], bool] | None = None,
+    path: str, hdu: int, mmap: bool | str, cache_capacity: int
 ) -> bool:
-    """Resolve bool/'auto' mmap policy for image reads."""
+    """Resolve the image ``mmap`` argument: ``"auto"`` reads without mmap.
+
+    A plain read of an uncompressed image (pread into the tensor, converted
+    in place) is as fast as mapping the file or faster: measured on Linux
+    (CANFAR) at every size and on macOS below 1 MB, where a map, its page
+    faults and its unmap cost 5-15 us a file. Compressed images never map.
+    ``path``, ``hdu`` and ``cache_capacity`` are unused.
+    """
+    _ = path, hdu, cache_capacity
     if isinstance(mmap, bool):
         return mmap
-
-    if isinstance(mmap, str):
-        mode = mmap.strip().lower()
-        if mode != "auto":
-            raise ValueError("mmap must be bool or 'auto'")
-
-        sig = (path, hdu)
-        cached = _sig_get(auto_mmap_cache, sig)
-        if cached is not None:
-            return bool(cached)
-
-        meta = _sig_get(image_meta_cache, (path, hdu))
-        if meta is None:
-            meta = get_image_meta_func(path, hdu)
-
-        if meta is not None and len(meta) >= 6:
-            try:
-                if bool(meta[5]):
-                    _sig_set(auto_mmap_cache, sig, False, 512)
-                    return False
-            except (TypeError, ValueError):
-                pass
-
-        if should_use_cold_nommap_func is None:
-            resolved = not should_use_cold_nommap(
-                path,
-                hdu,
-                cache_capacity,
-                True,
-                get_image_meta_func=get_image_meta_func,
-            )
-        else:
-            resolved = not should_use_cold_nommap_func(path, hdu, cache_capacity, True)
-        _sig_set(auto_mmap_cache, sig, bool(resolved), 512)
-        return bool(resolved)
-
+    if isinstance(mmap, str) and mmap.strip().lower() == "auto":
+        return False
     raise ValueError("mmap must be bool or 'auto'")

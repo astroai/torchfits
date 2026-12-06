@@ -24,9 +24,7 @@ from torchfits._io_engine import table_api
 N = 41
 
 
-@pytest.fixture(scope="module")
-def typed_table(tmp_path_factory) -> str:
-    path = str(tmp_path_factory.mktemp("native_where") / "typed.fits")
+def _typed_columns() -> dict[str, Any]:
     rng = np.random.default_rng(11)
     i = np.arange(N)
     tnulled = (i % 9 - 4).astype(np.int32)
@@ -36,29 +34,54 @@ def typed_table(tmp_path_factory) -> str:
     f32[7] = 16777217.0  # not exactly representable: 2**24 + 1 rounds
     f64 = rng.normal(scale=1e3, size=N)
     f64[9] = 2.0**53
-    torchfits.table.write(
-        path,
-        {
-            "I8": (i % 256 - 128).astype(np.int8),
-            "U8": (i * 6 % 256).astype(np.uint8),
-            "I16": (i * 1600 - 32000).astype(np.int16),
-            "U16": (i * 1600).astype(np.uint16),
-            "I32": (i * 100_000_000 - 2_000_000_000).astype(np.int32),
-            "U32": (i * 100_000_000).astype(np.uint32),
-            "I64": (i.astype(np.int64) - 20) * 2**58,
-            "U64": np.uint64(2**63) + (i.astype(np.uint64) - 20) * np.uint64(2**57),
-            "F32": f32,
-            "F64": f64,
-            "TN": tnulled,
-            "SC": (i % 11).astype(np.int16),
-            "L": i % 3 == 0,
-            "S": np.array([f"row{k}" for k in i]),
-            "V": np.arange(N * 3, dtype=np.float32).reshape(N, 3),
-            "VLA": [np.arange(k % 4, dtype=np.int16) for k in i],
-        },
-        schema={"TN": {"tnull": -999}, "SC": {"bscale": 0.5, "bzero": 3.0}},
-        overwrite=True,
-    )
+    return {
+        "I8": (i % 256 - 128).astype(np.int8),
+        "U8": (i * 6 % 256).astype(np.uint8),
+        "I16": (i * 1600 - 32000).astype(np.int16),
+        "U16": (i * 1600).astype(np.uint16),
+        "I32": (i * 100_000_000 - 2_000_000_000).astype(np.int32),
+        "U32": (i * 100_000_000).astype(np.uint32),
+        "I64": (i.astype(np.int64) - 20) * 2**58,
+        "U64": np.uint64(2**63) + (i.astype(np.uint64) - 20) * np.uint64(2**57),
+        "F32": f32,
+        "F64": f64,
+        "TN": tnulled,
+        "SC": (i % 11).astype(np.int16),
+        "L": i % 3 == 0,
+        "S": np.array([f"row{k}" for k in i]),
+        "V": np.arange(N * 3, dtype=np.float32).reshape(N, 3),
+        "VLA": [np.arange(k % 4, dtype=np.int16) for k in i],
+    }
+
+
+_SCHEMA = {"TN": {"tnull": -999}, "SC": {"bscale": 0.5, "bzero": 3.0}}
+
+
+@pytest.fixture(scope="module")
+def typed_table(tmp_path_factory) -> str:
+    path = str(tmp_path_factory.mktemp("native_where") / "typed.fits")
+    torchfits.table.write(path, _typed_columns(), schema=_SCHEMA, overwrite=True)
+    return path
+
+
+# Rows past two scan blocks (65536 rows each) and not a multiple of the
+# 64-row match mask, so every predicate meets full mask words, a partial
+# tail and a block edge.
+LONG_N = 2 * 65536 + 77
+FIXED_NUMERIC = ["I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "F32", "F64"]
+FIXED_NUMERIC += ["TN"]
+
+
+@pytest.fixture(scope="module")
+def long_typed_table(tmp_path_factory) -> str:
+    path = str(tmp_path_factory.mktemp("native_where") / "long.fits")
+    pick = np.random.default_rng(5).integers(0, N, size=LONG_N)
+    columns = {
+        name: values[pick]
+        for name, values in _typed_columns().items()
+        if name in FIXED_NUMERIC
+    }
+    torchfits.table.write(path, columns, schema={"TN": _SCHEMA["TN"]}, overwrite=True)
     return path
 
 
@@ -174,6 +197,23 @@ FIXED += ["TN", "L", "S", "V"]
 @pytest.mark.parametrize("columns", [FIXED, ["I32", "S", "V", "L", "U64", "F32"]])
 def test_native_scan_matches_torch_evaluator(monkeypatch, typed_table, where, columns):
     kwargs = {"path": typed_table, "hdu": 1, "columns": columns, "where": where}
+    want = _torch_evaluator(monkeypatch, **kwargs)
+    calls = _native_calls(monkeypatch)
+    got = torchfits.table.read_torch(**kwargs)
+    assert calls, f"{where!r} did not use the native scan"
+    _assert_same(got, want)
+
+
+@pytest.mark.parametrize("where", NATIVE)
+def test_native_scan_matches_torch_evaluator_past_blocks(
+    monkeypatch, long_typed_table, where
+):
+    kwargs = {
+        "path": long_typed_table,
+        "hdu": 1,
+        "columns": FIXED_NUMERIC,
+        "where": where,
+    }
     want = _torch_evaluator(monkeypatch, **kwargs)
     calls = _native_calls(monkeypatch)
     got = torchfits.table.read_torch(**kwargs)
@@ -324,7 +364,8 @@ def test_plan_cache_is_safe_under_concurrent_readers(monkeypatch, tmp_path):
     def worker(t: int) -> None:
         try:
             for i in range(3000):
-                table_api._where_plan(path, 1, ["A"], f"A > {t * 100000 + i}")
+                where = f"A > {t * 100000 + i}"
+                table_api._where_plan(path, 1, ["A"], where, ["A"], ())
         except BaseException as exc:  # noqa: BLE001 - reported below
             errors.append(exc)
 

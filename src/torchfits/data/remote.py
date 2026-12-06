@@ -156,8 +156,8 @@ def _make_dir(directory: Path, scope: PrefetchScope | None) -> None:
         scope.make_dir(directory)
 
 
-def _state_key(cache_key: str, dest: Path) -> _StateKey:
-    return (cache_key, str(dest))
+def _state_key(cache_key: str, dest: Path | str) -> _StateKey:
+    return (cache_key, os.fspath(dest))
 
 
 def is_http_url(path: str) -> bool:
@@ -241,15 +241,18 @@ _CACHE_ENV = (
     "TMPDIR",
     "HOME",
 )
-_placements: dict[tuple[object, ...], tuple[str, Path]] = {}
+_placements: dict[tuple[object, ...], tuple[str, Path, str]] = {}
 
 
-def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path]:
-    """``(cache key, entry path)`` of *url*, memoized per cache configuration.
+def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path, str]:
+    """``(cache key, entry path, entry path as str)`` of *url*, memoized per
+    cache configuration.
 
     Datasets resolve every item (and its look-ahead window) through here on
     every epoch; the URL parsing, hashing and tier probing behind the answer
-    only change with the URL, ``cache_dir`` and the cache environment.
+    only change with the URL, ``cache_dir`` and the cache environment. The
+    str form keys the store's per-entry state without a ``Path`` conversion
+    per call.
     """
     # An explicit cache_dir makes the answer independent of the environment.
     memo_key: tuple[object, ...] = (
@@ -261,7 +264,8 @@ def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path]:
     if hit is not None:
         return hit
     key = _cache_key(url)
-    out = (key, _store.entry_path(key, cache_dir or _default_cache_dir()))
+    dest = _store.entry_path(key, cache_dir or _default_cache_dir())
+    out = (key, dest, str(dest))
     if len(_placements) > 65536:
         _placements.clear()
     _placements[memo_key] = out
@@ -398,6 +402,35 @@ def _cleanup_state(key: _StateKey) -> None:
         _prefetch_scopes.pop(key, None)
 
 
+def _serve_cached(cache_key: str, dest: str) -> str:
+    """Count and return the verified cached copy *dest*, dropping any
+    finished prefetch state for it."""
+    _store.touch(dest)
+    _store.count("remote_hits")
+    if _prefetch_threads or _prefetch_errors:
+        key = _state_key(cache_key, dest)
+        if key in _prefetch_threads or key in _prefetch_errors:
+            _cleanup_state(key)
+    return dest
+
+
+def _quiet_cached_path(path: str, cache_dir: Path | None = None) -> str | None:
+    """The cached copy of remote *path* if this process verified it and its
+    directory has not changed since, found without a ``stat`` of it
+    (:func:`_cache_store.quietly_verified`); else ``None``.
+
+    A copy another process removed within the last second is still
+    returned, so only a caller that resolves *path* again when the copy
+    fails to open uses this (``datasets._read_item``).
+    """
+    if not is_remote_url(path):
+        return None
+    cache_key, _dest, dest_str = _placement(path, cache_dir)
+    if not _store.quietly_verified(dest_str):
+        return None
+    return _serve_cached(cache_key, dest_str)
+
+
 def resolve_local_path(
     path: str,
     *,
@@ -413,16 +446,12 @@ def resolve_local_path(
         return path
     # Cache key: normalized vos URI so short and long forms share one file;
     # signed-URL signatures are not part of it.
-    cache_key, dest = _placement(path, cache_dir)
-    key = _state_key(cache_key, dest)
-    if _store.is_verified(dest):
+    cache_key, dest, dest_str = _placement(path, cache_dir)
+    if _store.is_verified(dest_str):
         # Warm epochs: an entry this process already proved complete and
         # that has not changed since (one stat).
-        _store.touch(dest)
-        _store.count("remote_hits")
-        if key in _prefetch_threads or key in _prefetch_errors:
-            _cleanup_state(key)
-        return str(dest)
+        return _serve_cached(cache_key, dest_str)
+    key = _state_key(cache_key, dest)
     if dest.is_file():
         if not _store.entry_is_complete_for(open_source(path), dest):
             # Poisoned by an earlier release that cached any 200 body, or a
@@ -472,17 +501,20 @@ def prefetch_urls(
     With *scope*, the transfers can later be cancelled together by
     :func:`retire_prefetches` (their results and errors are then dropped).
     """
-    if _store.offline():
-        return  # serve-from-cache only: misses surface at resolve time
+    offline: bool | None = None
     for url in urls:
         if not is_remote_url(url):
             continue
         if scope is not None and scope.cancelled:
             return
-        cache_key, dest = _placement(url, cache_dir)
+        cache_key, dest, dest_str = _placement(url, cache_dir)
         # Warm epochs: an entry this process verified needs no stat.
-        if _store.probably_cached(dest):
+        if _store.probably_cached(dest_str):
             continue
+        if offline is None:
+            offline = _store.offline()
+        if offline:
+            return  # serve-from-cache only: misses surface at resolve time
         key = _state_key(cache_key, dest)
         with _prefetch_lock:
             existing = _prefetch_threads.get(key)

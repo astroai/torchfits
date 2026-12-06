@@ -62,6 +62,25 @@ def test_read_header_result_pickles(tmp_path):
     assert back.get_history() == ["h1", "h2"]
 
 
+def test_mutating_a_read_header_result_leaves_the_cache_alone(tmp_path):
+    """read_header serves clones of one cached parse: a caller's edits to the
+    returned header (mapping and card list) never reach the next read."""
+    path = str(tmp_path / "cached.fits")
+    torchfits.write(path, torch.zeros(2, 2), header=_header(), overwrite=True)
+    first = torchfits.read_header(path)
+    first["OBJECT"] = "M33"
+    first["NEW"] = 1
+    del first["EXPTIME"]
+    first.add_history("h3")
+    again = torchfits.read_header(path)
+    assert again is not first
+    assert again["OBJECT"] == "M31"
+    assert again["EXPTIME"] == 30.0
+    assert "NEW" not in again
+    assert again.get_history() == ["h1", "h2"]
+    assert copy.copy(again).cards == again.cards
+
+
 def test_copy_method_returns_header_with_cards():
     original = _header()
     twin = original.copy()

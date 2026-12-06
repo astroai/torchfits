@@ -504,6 +504,23 @@ def test_hcompress_tiles_are_byte_identical_in_parallel(tmp_path: Path) -> None:
     assert "all checks passed" in result.stdout
 
 
+def test_rice_decoders_match_cfitsio(tmp_path: Path) -> None:
+    """The vendored RICE_1 decoders behave exactly like CFITSIO's own.
+
+    ``extern/patches/cfitsio-4.7.0-ricecomp-word-decode`` decodes the bit
+    stream a 64-bit word at a time (GCC and Clang). The probe runs it against
+    a copy of CFITSIO's byte-wise decoders on valid, truncated, padded,
+    corrupt and random streams of 8-, 16- and 32-bit pixels and requires the
+    same status, messages and output bytes from every call. Measured: a
+    decoder that trusts one bit too many of its register fails it.
+    """
+    result = _run_core_probe("test_rice_decode_reference", tmp_path)
+    assert result.returncode == 0, (
+        f"RICE_1 decoders differ from CFITSIO's:\n{result.stdout}\n{result.stderr}"
+    )
+    assert "all checks passed" in result.stdout
+
+
 def test_cfitsio_survives_concurrent_first_opens(tmp_path: Path) -> None:
     """Eight threads start CFITSIO together, then open/create/close in a loop.
 

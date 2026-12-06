@@ -122,6 +122,19 @@ class Header(dict[str, Any]):
     def __copy__(self) -> "Header":
         return type(self)(list(self._cards))
 
+    def _clone(self) -> "Header":
+        """A copy that shares the (immutable) cards instead of re-parsing them.
+
+        For a header whose mapping was built from its cards and never changed
+        since, such as the parsed-header cache's entries: about 1 us instead
+        of 6 us for a 17-card header.
+        """
+        new = type(self).__new__(type(self))
+        dict.update(new, self)
+        new._version = 0
+        new._cards = list(self._cards)
+        return new
+
     def __deepcopy__(self, memo: dict[int, Any]) -> "Header":
         import copy as _copy
 

@@ -50,9 +50,10 @@ should branch on dict vs tensor if they need mask-aware wiring — see
 [custom transforms](api-transforms.md#writing-a-custom-transform).
 
 !!! tip "When to mmap"
-    Good for large local IMAGE HDUs and repeated cutouts. Prefer
-    `mmap=False` when many workers open the same files, on cold network
-    filesystems, and for VLA / scaled tables.
+    The default, `mmap="auto"`, reads images with one `pread` into the
+    output tensor and maps tables. `mmap=True` maps images too; prefer
+    `mmap=False` for tables when many workers open the same files, on cold
+    network filesystems, and for VLA / scaled tables.
 
 !!! tip "Disk cache"
     Remote downloads and example samples go under `TORCHFITS_CACHE_DIR`
@@ -95,7 +96,7 @@ ds = FitsTensorDataset(
     label_key="CLASS",  # header keyword → int label
     transform=None,  # optional callable
     device="cpu",
-    mmap=True,
+    mmap="auto",
     add_channel_dim=False,  # Tensor default: leave rank alone
     cache_dir=None,  # optional remote materialization dir
     cache_layout=None,  # or "blocks" / "fits": read a decoded cache entry
@@ -112,7 +113,7 @@ loader = make_loader(ds, batch_size=32, num_workers=4)
 | `labels` | `list[int]` or `None` | `None` | Explicit per-file labels (overrides `label_key`) |
 | `transform` | `callable` or `None` | `None` | Applied to each payload |
 | `device` | `str` | `"cpu"` | Torch device |
-| `mmap` | `bool` or `str` | `True` | Memory-mapped reads |
+| `mmap` | `bool` or `str` | `"auto"` | `"auto"`: images read with `pread`, tables mapped; `True` / `False` force one path |
 | `add_channel_dim` | `bool` | `False` | Prepend channel dim for 2D |
 | `cache_dir` | `str` or `Path` or `None` | `None` | Override remote prefetch directory |
 | `mask_is_dq` | `bool` | `False` | Decode `mask_hdu` as a FITS `DQ` bitfield via `mask_from_dq` |
@@ -284,7 +285,7 @@ ds = FitsMultiBandDataset(
     return_label=None,  # None: pair a label exactly when labels= is given
     keep_dq=False,  # True: also return the raw (C, H, W) bitfields
     device="cpu",
-    mmap=True,
+    mmap="auto",
     cache_dir=None,
     cache_layout=None,  # or "blocks" / "fits": read a decoded cache entry
 )
@@ -307,7 +308,7 @@ legacy = FitsMultiBandDataset(samples, [g])
 | `return_label` | `bool` or `None` | `None` | `None`: items are `(payload, label)` exactly when `labels=` is given |
 | `keep_dq` | `bool` | `False` | Also return the raw DQ bitfields under `"dq"` (zeros for a band without one), e.g. for augmentations that carry them |
 | `device` | `str` | `"cpu"` | Torch device |
-| `mmap` | `bool` or `str` | `True` | Memory-mapped reads |
+| `mmap` | `bool` or `str` | `"auto"` | `"auto"`: images read with `pread`, tables mapped; `True` / `False` force one path |
 | `cache_dir` | `str` or `Path` or `None` | `None` | Override remote prefetch directory |
 | `cache_layout` | `"blocks"`, `"fits"` or `None` | `None` | Keyword-only. Read each of the sample's files through a [decoded cache entry](api-remote.md#decoded-cache-layouts), as in `FitsTensorDataset` (one entry per file, multi-file samples included). Items are identical to plain reads |
 
@@ -384,7 +385,7 @@ ds = FitsSpectrumDataset(
 | `layout` | `str` | `"dict"` | `"dict"`, `"stack"`, or `"concat"` |
 | `transform` | `callable` or `None` | `None` | Applied to the laid-out payload |
 | `device` | `str` | `"cpu"` | Torch device |
-| `mmap` | `bool` or `str` | `True` | Memory-mapped reads |
+| `mmap` | `bool` or `str` | `"auto"` | `"auto"`: images read with `pread`, tables mapped; `True` / `False` force one path |
 | `cache_dir` | `str` or `Path` or `None` | `None` | Override remote prefetch directory |
 
 **Returns per item:** payload per `layout` (see table above). When `labels=`
@@ -421,7 +422,7 @@ ds = FitsSpectrumIterableDataset(
 | `mask_column` / `wavelength_column` / `wavelength_hdu` | `str` / `str` / HDU spec or `None` | `None` | Same companions as `FitsSpectrumDataset` |
 | `mask_is_dq` / `bad_bits` | `bool` / sequence or `None` | `False` / `None` | Interpret the mask source as a `DQ` bitfield |
 | `label_key` / `labels` | `str` / `list[int]` or `None` | `None` | Per-file labels; items become `(payload, label)` |
-| `transform` / `device` / `mmap` / `cache_dir` | | `None` / `"cpu"` / `True` / `None` | As in `FitsSpectrumDataset` |
+| `transform` / `device` / `mmap` / `cache_dir` | | `None` / `"cpu"` / `"auto"` / `None` | As in `FitsSpectrumDataset` |
 | `shuffle` / `seed` | `bool` / `int` | `False` / `0` | Shuffle file order per epoch, from this base seed |
 | `shuffle_buffer_size` | `int` or `None` | `None` | Reservoir shuffle buffer size |
 | `rank` / `world_size` | `int` or `None` | `None` | Distributed shard; `None` resolves automatically (see [Distributed & Worker Sharding](#distributed-worker-sharding)) |
@@ -454,7 +455,7 @@ ds = FitsTensorIterableDataset(
 | `ivar_hdu` / `mask_hdu` | same arity as `hdu` | `None` | Companion HDUs (not flux channels) |
 | `transform` | `callable` or `None` | `None` | Applied to each payload |
 | `device` | `str` | `"cpu"` | Torch device |
-| `mmap` | `bool` or `str` | `True` | Memory-mapped reads |
+| `mmap` | `bool` or `str` | `"auto"` | `"auto"`: images read with `pread`, tables mapped; `True` / `False` force one path |
 | `shuffle` | `bool` | `False` | Shuffle file order; a **different permutation each epoch** |
 | `shuffle_buffer_size` | `int` or `None` | `None` | Reservoir shuffle buffer (see [Distributed & Worker Sharding](#distributed-worker-sharding)) |
 | `seed` | `int` | `0` | Base seed for shuffling — the same `seed` replays the same *sequence* of epochs |

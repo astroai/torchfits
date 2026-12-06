@@ -1,7 +1,8 @@
 """Per-item overhead cuts in the image datasets return the same items.
 
-``FitsTensorDataset.__getitems__`` (DataLoader's batched fetch) reads plain
-local single-HDU items without ``__getitem__``'s dispatch, the single-HDU
+``FitsTensorDataset.__getitems__`` (DataLoader's batched fetch) reads
+single-HDU items (a remote one once its cached copy is resolved) without
+``__getitem__``'s dispatch, the single-HDU
 payload skips the general assembly, and integer labels use
 ``torch.scalar_tensor``. Each must be indistinguishable from the general path.
 """
@@ -126,3 +127,63 @@ def test_iterable_dataset_single_hdu_payloads_unchanged(stamps) -> None:
     got = sorted(((int(y), x) for x, y in items), key=lambda t: t[0])
     for (label, x), i in zip(got, range(10)):
         assert label == i and _same(x, mapped[i][0])
+
+
+class _Resp:
+    def __init__(self, body: bytes):
+        self.status = 200
+        self.headers = {"Content-Length": str(len(body)), "ETag": '"e"'}
+        self._body = body
+
+    def read(self, n: int = -1) -> bytes:
+        out, self._body = self._body[:n], self._body[n:]
+        return out
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_batched_fetch_reads_remote_items_without_getitem(
+    tmp_path, stamps, monkeypatch
+) -> None:
+    """A remote item resolves its cached copy, then is read like a local one:
+    the same items as ``__getitem__``, without its payload dispatch, and a
+    warm batch fetches nothing."""
+    import torchfits._sources.http as http_source
+    from torchfits.data import datasets
+
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    blobs = {Path(p).name: Path(p).read_bytes() for p in stamps}
+    fetched: list[str] = []
+
+    def fake(url, *, headers=None, timeout=None):
+        fetched.append(url)
+        return _Resp(blobs[url.rsplit("/", 1)[1]])
+
+    monkeypatch.setattr(http_source, "http_open", fake)
+    urls = [f"https://example.test/{Path(p).name}" for p in stamps]
+    ds = FitsImageDataset(urls, hdu=0, return_label=False)
+    indices = [3, 0, 9, 3]
+    cold = ds.__getitems__(indices)
+    expect = [ds[i] for i in indices]
+    dispatched: list[str] = []
+    real = datasets._load_image_payload
+
+    def spy(path, **kwargs):
+        dispatched.append(path)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(datasets, "_load_image_payload", spy)
+    fetched.clear()
+    warm = ds.__getitems__(indices)
+    assert fetched == [] and dispatched == []
+    for got in (cold, warm):
+        assert all(_same(a, b) for a, b in zip(got, expect))
+    assert [t[0, 0, 0].item() for t in warm] == [3.0, 0.0, 9.0, 3.0]

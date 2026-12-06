@@ -62,13 +62,13 @@ full = torchfits.read("mosaic.fits")
 also_full = torchfits.read_tensor("mosaic.fits", hdu=0)
 ```
 
-**mmap or not.** Leave `mmap="auto"`: it maps small files, compressed
-images and images that need no byte swap (`BITPIX` 8, 64, -64), and reads
-the others with one `pread` into the output tensor, because the byte swap
-would touch every mapped page a second time
-([Defaults → Reading](compatibility.md#reading)). Force `mmap=False` only on
-filesystems where mapping is slow (some network mounts); the scorecard runs
-every case with mmap on and off
+**mmap or not.** Leave `mmap="auto"`: it `pread`s an uncompressed image
+into the output tensor and converts each piece as it arrives (on the core
+thread pool from 2 MiB up), which is as fast as a mapping or faster (on
+Linux at every size; on macOS a map, its page faults and its unmap cost
+5-15 us a file below 1 MB)
+([Defaults → Reading](compatibility.md#reading)). `mmap=True` maps the file
+instead; the scorecard runs every case with mmap on and off
 ([transport matrix](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#io-transport-and-backend)).
 A mapped read counts the file's pages in RSS; the kernel reclaims them like
 page cache ([Scale limits](compatibility.md#scale-limits)).
@@ -154,10 +154,13 @@ row, _label = lazy[123]  # (columns, label), as in eager mode
 assert torch.equal(row["MAG"], eager[123][0]["MAG"])
 ```
 
-**Workers and threads.** Each `DataLoader` worker that reads compressed
-images fans out over the shared native pool; with many workers set
-`TORCHFITS_NUM_THREADS=1` (or a small number) so they do not each use every
-core ([Tile-compressed images](architecture.md#tile-compressed-images)).
+**Workers and threads.** Each `DataLoader` worker has its own native pool.
+torchfits' datasets cap it at the worker's share of the CPUs (the CPUs the
+process may use divided by `num_workers`, at least one), so four workers on
+four CPUs decode on one thread each instead of four; an explicit
+`TORCHFITS_NUM_THREADS` is left alone. A dataset of your own that reads with
+torchfits in workers can set `TORCHFITS_NUM_THREADS=1` (or a small number)
+([Tile-compressed images](architecture.md#tile-compressed-images)).
 
 **Device prefetch.** `make_loader(dataset, device="cuda")` pins host
 batches and copies the next one on a side stream while the model runs the

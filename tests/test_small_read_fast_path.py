@@ -57,6 +57,42 @@ def test_dataset_style_read_is_planned(tmp_path, monkeypatch):
     assert torch.equal(out, data)
 
 
+def _accelerator() -> str | None:
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return None
+
+
+@pytest.mark.skipif(_accelerator() is None, reason="needs CUDA or MPS")
+def test_device_read_replays_the_host_plan(tmp_path, monkeypatch):
+    """A device read takes the planned host read and one transfer: the full
+    dispatcher (tens of us a call on a GPU host) runs once per file."""
+    device = _accelerator()
+    path = str(tmp_path / "dev.fits")
+    data = torch.arange(64, dtype=torch.int16).reshape(8, 8)
+    _write(path, data)
+    first = torchfits.read(path, device=device)
+    assert first.device.type == device
+    _forbid_dispatch(monkeypatch)
+    again = torchfits.read(path, device=device)
+    assert again.device.type == device
+    assert torch.equal(again.cpu(), data)
+    assert torch.equal(torchfits.read(path), data)  # the same plan serves CPU
+
+
+def test_invalid_device_still_raises_with_a_plan(tmp_path):
+    path = str(tmp_path / "img.fits")
+    _write(path, torch.zeros(4, 4))
+    torchfits.read(path)
+    with pytest.raises(ValueError, match="device must be"):
+        torchfits.read(path, device="gpu")
+    with pytest.raises(ValueError, match="device must be"):
+        torchfits.read(path, device="cuda:x")
+    assert torch.equal(torchfits.read(path), torch.zeros(4, 4))
+
+
 def test_plan_retired_by_torchfits_rewrite(tmp_path):
     path = str(tmp_path / "img.fits")
     _write(path, torch.zeros(4, 4))

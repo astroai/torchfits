@@ -408,9 +408,14 @@ class ObjectStoreSource(Source):
             # Resume state only where a retry would otherwise refetch parts;
             # a one-request object simply restarts.
             meta_path.write_text(json.dumps({"etag": etag}))
+        if start == 0:
+            # A new file, never one cut to length 0: ext4 writes a file
+            # truncated to 0 back to disk at close() (auto_da_alloc).
+            tmp.unlink(missing_ok=True)
         fd = _posix.open(tmp, os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
         try:
-            os.ftruncate(fd, start)
+            if start:
+                os.ftruncate(fd, start)
             if progress is not None and start:
                 progress(start)
             first_end = min(size, start + PARALLEL_MIN_BYTES)

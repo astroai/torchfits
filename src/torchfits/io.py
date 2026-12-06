@@ -57,7 +57,6 @@ from ._io_engine.hdu_api import read_table_info as _read_table_info_impl
 from ._io_engine.image_meta import (
     get_image_meta as _get_image_meta_impl,
     resolve_image_mmap as _resolve_image_mmap_impl,
-    should_use_cold_nommap as _should_use_cold_nommap_impl,
 )
 
 _log = _stdlib_logging.getLogger(__name__)
@@ -126,29 +125,10 @@ def _get_image_meta(path: str, hdu: int) -> Any:
     return _get_image_meta_impl(path, hdu, cpp_module=_cpp_module())
 
 
-def _should_use_cold_nommap(
-    path: str, hdu: int, cache_capacity: int, mmap: bool
-) -> bool:
-    return _should_use_cold_nommap_impl(
-        path,
-        hdu,
-        cache_capacity,
-        mmap,
-        get_image_meta_func=_get_image_meta,
-    )
-
-
 def _resolve_image_mmap(
     path: str, hdu: int, mmap: bool | str, cache_capacity: int
 ) -> Any:
-    return _resolve_image_mmap_impl(
-        path,
-        hdu,
-        mmap,
-        cache_capacity,
-        get_image_meta_func=_get_image_meta,
-        should_use_cold_nommap_func=_should_use_cold_nommap,
-    )
+    return _resolve_image_mmap_impl(path, hdu, mmap, cache_capacity)
 
 
 def read(
@@ -194,17 +174,19 @@ def read(
                 "read() takes row_slice= or start_row=/num_rows=, not both"
             )
         start_row, num_rows = _rows_of_slice(path, hdu, row_slice)
-    # Small-read fast path: a plain CPU image read replays the native call
-    # a previous identical read resolved, while the file's native metadata
+    # Small-read fast path: a plain image read replays the native call a
+    # previous identical read resolved, while the file's native metadata
     # generation is unchanged. Option parsing, path guards, EXTNAME lookup,
     # HDU-type dispatch and the mmap policy were all settled by that read.
+    # A device read replays the same host read, then moves the tensor in one
+    # transfer (the dispatcher's own device route).
     plan_key: Any = None
     if (
         type(path) is str
         # A URL is read through its partial local copy (or CFITSIO's
         # network driver): there is no local file generation to replay on.
         and "://" not in path
-        and device == "cpu"
+        and (device == "cpu" or (type(device) is str and _plannable_device(device)))
         and (mode == "auto" or mode == "image")
         and (mmap is True or mmap is False or mmap == "auto")
         and not return_header
@@ -223,7 +205,8 @@ def read(
             or (type(hdu) is str and hdu.strip().lower() not in ("", "auto"))
             or (
                 (type(hdu) is list or type(hdu) is tuple)
-                and type(mmap) is bool
+                and device == "cpu"
+                and (type(mmap) is bool or mmap == "auto")
                 and 0 < len(hdu) <= 64
                 and all(
                     (type(h) is int and h >= 0) or (type(h) is str and h) for h in hdu
@@ -284,13 +267,20 @@ def read(
                         # check -- the read itself is consistent.
                         raise RuntimeError("file changed under a planned read")
                     _count_plain_read()
-                    return data
+                    if device == "cpu":
+                        return data
                 except _READ_EXC_TYPES:
                     # The full dispatcher below raises the typed error (or
                     # serves what the replay could not); remember not to
                     # replay this generation again.
                     _small_read_plans[plan_key] = (generation, None, False)
                     plan_key = None
+                else:
+                    # Outside the try: a device that cannot take the tensor
+                    # raises its own error and leaves the plan intact.
+                    from ._io_engine.device import to_device
+
+                    return to_device(data, device)
 
     from ._io_engine._read_pipeline import read_unified as _read_unified_impl
     from ._io_engine.image import batch_to_device as _batch_to_device_impl
@@ -331,6 +321,17 @@ def read(
     return result
 
 
+def _plannable_device(device: str) -> bool:
+    """A device string the dispatcher accepts, for replayed device reads.
+
+    Anything else takes the dispatcher, which raises its ``ValueError``.
+    """
+    if device in ("cuda", "mps"):
+        return True
+    kind, _, index = device.partition(":")
+    return kind in ("cuda", "mps") and index.isascii() and index.isdigit()
+
+
 def _record_small_read_plan(
     plan_key: tuple[str, Any, Any, str],
     generation: int,
@@ -359,7 +360,11 @@ def _record_small_read_plan(
             )
         except (*_READ_EXC_TYPES, TypeError):
             return
-        plan: tuple[int, Any, bool] = (generation, indices, bool(mmap))
+        plan: tuple[int, Any, bool] = (
+            generation,
+            indices,
+            bool(_resolve_image_mmap(path, indices[0], mmap, 0)),
+        )
     elif type(hdu) is int:
         # Served by the dispatcher's plain CPU image path, which reported the
         # mmap it used; any other route leaves the sink empty.
@@ -505,8 +510,9 @@ def read_subset(
     y2: int,
 ) -> Tensor:
     """Read a rectangular subset from an image HDU: box corners (x1, y1)-(x2, y2), half-open."""
-    with open_subset_reader(path, hdu=hdu) as reader:
-        return reader.read_subset(x1, y1, x2, y2)
+    from ._io_engine.subset import read_subset_once
+
+    return read_subset_once(path, hdu, x1, y1, x2, y2)
 
 
 def write_subset(

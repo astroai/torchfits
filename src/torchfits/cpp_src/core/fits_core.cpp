@@ -1281,41 +1281,6 @@ std::shared_ptr<RawFdHolder> get_shared_raw_fd(
     return holder;
 }
 
-bool read_region_via_fd(int fd, off_t offset, void* dst_void, size_t nbytes) {
-    if (fd == -1 || !dst_void || nbytes == 0) return false;
-    // Hint the kernel to start async page-in before the synchronous pread loop.
-    // This overlaps I/O with any preceding computation on the calling thread.
-#if defined(__linux__)
-    (void)::posix_fadvise(fd, offset, static_cast<off_t>(nbytes), POSIX_FADV_WILLNEED);
-#endif
-    uint8_t* dst = static_cast<uint8_t*>(dst_void);
-    size_t remaining = nbytes;
-    off_t off = offset;
-    while (remaining > 0) {
-        ssize_t got = ::pread(fd, dst, remaining, off);
-        if (got < 0) { if (errno == EINTR) continue; break; }
-        if (got == 0) break;
-        dst += static_cast<size_t>(got);
-        off += static_cast<off_t>(got);
-        remaining -= static_cast<size_t>(got);
-    }
-    if (remaining == 0) return true;
-    struct stat sb {};
-    if (fstat(fd, &sb) != 0) return false;
-    if (offset < 0) return false;
-    if (static_cast<size_t>(sb.st_size) < static_cast<size_t>(offset) + nbytes) return false;
-    static const long kPageSize = sysconf(_SC_PAGESIZE);
-    const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
-    const off_t page_offset = offset & ~page_mask;
-    const size_t map_len = static_cast<size_t>(nbytes + (offset - page_offset));
-    void* map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, page_offset);
-    if (map_ptr == MAP_FAILED) return false;
-    const uint8_t* src = static_cast<const uint8_t*>(map_ptr) + (offset - page_offset);
-    std::memcpy(dst_void, src, nbytes);
-    munmap(map_ptr, map_len);
-    return true;
-}
-
 // Drops every entry that reads the same local file as `filename`, under any
 // spelling: the canonical base and its extended-syntax names ("f.fits[1]",
 // "f.fits(out.fits)[2]"), since a write to f.fits changes what they all read.

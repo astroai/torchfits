@@ -204,6 +204,32 @@ def test_file_source_resumes_a_matching_partial(tmp_path, monkeypatch):
     assert seen[0] == 2880 * 3
 
 
+def test_file_source_copies_into_a_new_file_never_one_cut_to_zero(
+    tmp_path, monkeypatch
+):
+    """On ext4 a file truncated to length 0 is written back to disk at
+    close(), so a fresh copy (or a restart over a stale partial) must create
+    the partial, not truncate it: that made each staged file wait on the disk."""
+    monkeypatch.setattr(fs_source, "SMALL_BYTES", 0)  # the streaming copy
+    payload = _fits_bytes(50_000)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(payload)
+    cuts: list[int] = []
+    real = os.ftruncate
+
+    def ftruncate(fd, length):
+        cuts.append(length)
+        real(fd, length)
+
+    monkeypatch.setattr(fs_source.os, "ftruncate", ftruncate)
+    tmp = tmp_path / "out.partial"
+    FileSource(str(src_path)).download(tmp)
+    tmp.write_bytes(b"stale, with no resume record")
+    FileSource(str(src_path)).download(tmp)
+    assert tmp.read_bytes() == payload
+    assert 0 not in cuts
+
+
 def test_file_changed_during_copy_is_not_kept(tmp_path, monkeypatch):
     monkeypatch.setattr(fs_source, "SMALL_BYTES", 0)  # the streaming copy
     payload = _fits_bytes(10_000)

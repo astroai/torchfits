@@ -799,8 +799,9 @@ _verified_lock = threading.Lock()
 # directory and second instead of stat-ing every file.
 _DIR_RECHECK_S = 1.0
 _dir_sigs: dict[str, tuple[tuple[int, int] | None, float]] = {}
-# Entry -> the directory signature under which it was last found unchanged.
-_quiet_since: dict[str, tuple[int, int]] = {}
+# Entry -> (its directory, the directory signature under which it was last
+# found unchanged). Every removal from _verified removes the entry here too.
+_quiet_since: dict[str, tuple[str, tuple[int, int]]] = {}
 
 
 def _dir_sig(directory: str) -> tuple[int, int] | None:
@@ -834,24 +835,34 @@ def is_verified(dest: Path | str) -> bool:
     return stamp == (st.st_size, st.st_mtime_ns)
 
 
+def quietly_verified(dest: Path | str) -> bool:
+    """:func:`is_verified`, without the ``stat`` while *dest*'s directory has
+    not changed since the entry was last found unchanged (see
+    :func:`_dir_sig`): one ``stat`` of the directory a second, not one per
+    entry. An entry removed in that second is still answered verified; its
+    reader then fails to open it and resolves it again."""
+    key = os.fspath(dest)
+    quiet = _quiet_since.get(key)
+    if quiet is not None and _dir_sig(quiet[0]) == quiet[1]:
+        return True
+    if key not in _verified:
+        return False
+    directory = os.path.dirname(key)
+    sig = _dir_sig(directory)
+    if not is_verified(key):
+        return False
+    if sig is not None:
+        if len(_quiet_since) > 65536:
+            _quiet_since.clear()
+        _quiet_since[key] = (directory, sig)
+    return True
+
+
 def probably_cached(dest: Path | str) -> bool:
     """Cheap hint that *dest* is a complete entry, for look-ahead prefetch
-    (a wrong answer only costs a missed prefetch): an entry this process
-    verified, with no ``stat`` while its directory has not changed (see
-    :func:`_dir_sig`), else a ``stat`` of the file."""
-    key = os.fspath(dest)
-    stamp = _verified.get(key)
-    if stamp is not None:
-        sig = _dir_sig(os.path.dirname(key))
-        if sig is not None and _quiet_since.get(key) == sig:
-            return True
-        if is_verified(key):
-            if sig is not None:
-                if len(_quiet_since) > 65536:
-                    _quiet_since.clear()
-                _quiet_since[key] = sig
-            return True
-    return os.path.isfile(key)
+    (a wrong answer only costs a missed prefetch): :func:`quietly_verified`,
+    else a ``stat`` of the file."""
+    return quietly_verified(dest) or os.path.isfile(os.fspath(dest))
 
 
 def forget_verified(dest: Path | str) -> None:
@@ -934,12 +945,22 @@ _fresh = threading.local()
 
 def fresh_sidecar(entry: Path) -> dict[str, Any] | None:
     """The sidecar this thread just wrote for *entry* when it fetched it, so
-    a caller recording the fetch need not read it back; else ``None``."""
+    a caller recording the fetch need not read it back; else ``None``.
+
+    The record is this thread's last fetch, which may be an older copy of
+    *entry*: another thread can have fetched it again since. It counts only
+    while the entry is the file it describes (same size and mtime)."""
     last = getattr(_fresh, "entry", None)
     _fresh.entry = None
-    if last is not None and last[0] == str(entry):
-        return dict(last[1])
-    return None
+    if last is None or last[0] != str(entry):
+        return None
+    try:
+        st = os.stat(last[0])
+    except OSError:
+        return None
+    if last[1] != (st.st_size, st.st_mtime_ns):
+        return None
+    return dict(last[2])
 
 
 def write_sidecar(entry: Path, data: dict[str, Any], *, fresh: bool = False) -> None:
@@ -987,17 +1008,18 @@ _TOUCH_INTERVAL = 60.0
 _touched: dict[str, float] = {}
 
 
-def touch(entry: Path) -> None:
+def touch(entry: Path | str) -> None:
     """Mark *entry* recently used (sidecar mtime), at most once a minute."""
     now = time.monotonic()
-    key = str(entry)
+    key = os.fspath(entry)
     last = _touched.get(key)
     if last is not None and now - last < _TOUCH_INTERVAL:
         return
     _touched[key] = now
-    side = sidecar_path(entry)
+    path = Path(key)
+    side = sidecar_path(path)
     try:
-        os.utime(side if side.exists() else entry)
+        os.utime(side if side.exists() else path)
     except OSError:
         pass
 
@@ -1278,8 +1300,7 @@ def fetch_once(
             _unlink(str(tmp) + ".meta")
         meta = _entry_meta(source, result, size, datasum, pinned=False)
         write_sidecar(dest, meta, fresh=True)
-        _fresh.entry = (str(dest), meta)
-        _mark_verified(dest)
+        _fresh.entry = (str(dest), _mark_verified(dest), meta)
         return dest
     finally:
         if lockless:
@@ -1303,11 +1324,14 @@ def _entry_meta(
     }
 
 
-def _mark_verified(entry: Path) -> None:
-    """*entry* was just validated: skip its completeness walk until it changes."""
+def _mark_verified(entry: Path) -> tuple[int, int]:
+    """*entry* was just validated: skip its completeness walk until it
+    changes. Returns its (size, mtime) stamp."""
     st = os.stat(entry)
+    stamp = (st.st_size, st.st_mtime_ns)
     with _verified_lock:
-        _verified[str(entry)] = (st.st_size, st.st_mtime_ns)
+        _verified[str(entry)] = stamp
+    return stamp
 
 
 def _record_fetch(
@@ -1655,7 +1679,11 @@ def fill(
 
 def entry_is_complete_for(source: Source, entry: Path) -> bool:
     """A cached *entry* is usable for *source* (complete; current for files)."""
-    if source.require_fits_magic or looks_like_fits_payload(entry):
+    # An entry this process proved complete and that has not changed since
+    # (one stat) needs no magic read: warm stage() hits were paying one.
+    if not is_verified(entry) and (
+        source.require_fits_magic or looks_like_fits_payload(entry)
+    ):
         if not entry_is_complete(entry):
             return False
     from torchfits._sources.fs import FileSource
@@ -1695,7 +1723,11 @@ def ensure(
     """
     root = cache_dir if cache_dir is not None else tiers()[0].root
     dest = entry_path(source.cache_key, root)
-    if not refresh and dest.is_file() and entry_is_complete_for(source, dest):
+    if (
+        not refresh
+        and (is_verified(dest) or dest.is_file())
+        and entry_is_complete_for(source, dest)
+    ):
         touch(dest)
         count("remote_hits")
         return dest, False
