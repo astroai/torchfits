@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
+import time
 
+import numpy as np
 import pytest
 import torch
 
@@ -55,15 +58,30 @@ def test_a_forked_child_allocates_after_the_parent_cached_blocks(tmp_path):
         x = torchfits.read(path)
         del x
     held = torchfits.read(path)
+    expected = data.numpy()
     pid = os.fork()
     if pid == 0:  # pragma: no cover - child
+        # Compare with numpy: a torch op that starts an OpenMP team in a
+        # child forked after the parent ran one hangs with GNU libgomp.
         try:
-            ok = all(torch.equal(torchfits.read(path), data) for _ in range(4))
-            ok = ok and torch.equal(held, data)
+            torch.set_num_threads(1)
+            ok = all(
+                np.array_equal(torchfits.read(path).numpy(), expected) for _ in range(4)
+            )
+            ok = ok and np.array_equal(held.numpy(), expected)
             os._exit(0 if ok else 1)
         except BaseException:
             os._exit(2)
-    _, status = os.waitpid(pid, 0)
+    deadline = time.monotonic() + 60
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            pytest.fail("the forked child hung")
+        time.sleep(0.05)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
     assert torch.equal(held, data)
 
