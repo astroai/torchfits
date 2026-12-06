@@ -22,6 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - read: Apply BSCALE/BZERO to float images read by _C.read_full_cached
   (it read a scaled BITPIX -32 or -64 image raw, like an unscaled one; it now
   reads it through CFITSIO, as read_full_nocache and torchfits.read do)
+- read: Apply BSCALE/BZERO to cutouts of scaled float images
+  (read_subset, open_subset_reader and FitsCutoutDataset returned the stored
+  values of a BITPIX -32 or -64 image with BSCALE/BZERO, as 1.3.3 did, where
+  torchfits.read returns the scaled ones; such an image's cutouts now go
+  through CFITSIO)
+- staging: Report an unopenable source among warm hits after the rest
+  (stage() raised at once, with no failures attribute and nothing staged,
+  when a list of cached sources held one it could not open)
+- staging: Record the sidecar on disk in a manifest after a refetch
+  (stage(manifest=True) could record the size and version of an older copy
+  this thread had fetched, when another thread fetched the entry again)
 - staging: Serve warm stage() hits with one stat each
   (a warm stage([url]) cost ~160 us against 8 us for 1.3.3's
   resolve_local_path, and a cached two-column table read over HTTP was 1.17x

@@ -1610,6 +1610,14 @@ void SubsetReader::init_from_hdu() {
         dtype_ = native::kFloat32; datatype_ = TFLOAT; return;
     } else if (scale.scaled) {
         dtype_ = native::kFloat64; datatype_ = TDOUBLE; return;
+    } else if ((bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
+               detail::float_image_has_scale(file_.get_fptr())) {
+        // The scale info treats float images as unscaled, and the pread and
+        // mapped paths copy stored values: CFITSIO's subset read applies
+        // BSCALE/BZERO, as read() does for the whole image.
+        dtype_ = bitpix == FLOAT_IMG ? native::kFloat32 : native::kFloat64;
+        datatype_ = bitpix == FLOAT_IMG ? TFLOAT : TDOUBLE;
+        return;
     } else {
         switch (bitpix) {
             case BYTE_IMG:     dtype_ = native::kUInt8;  datatype_ = TBYTE;      elem_bytes_ = 1; break;
