@@ -6,8 +6,10 @@ on:
       - main
   # Do not deploy from tags: github-pages env only allows `main`, and a tag
   # push would cancel the concurrent main deploy (see /edge/ 404 after rc2).
-  # Stable docs are still built from the latest v* tag via build_docs_pages.sh
-  # whenever main runs after a release.
+  # Stable docs are the newest final v* tag. This workflow starts on the
+  # release push, often before that tag exists, so the build refreshes tags
+  # and publishes the release commit itself when the tag is not visible yet
+  # (scripts/docs_pages.py).
   workflow_dispatch:
 
 permissions:
@@ -27,12 +29,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # fetch-depth 0 is documented as fetching tags; ask explicitly so a
+          # runner that only fetches commits cannot leave stable on an older tag.
+          fetch-tags: true
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - run: pip install "zensical>=0.1.4"
       - name: Build Pages tree (stable=/ edge=/edge/)
-        run: bash scripts/build_docs_pages.sh
+        run: |
+          # The v* tag is created just after this workflow starts. Refresh so
+          # a tag that landed during checkout is visible to docs_pages.py.
+          git fetch origin --tags --force || echo "::warning::could not refresh tags; stable docs use the tags from checkout"
+          bash scripts/build_docs_pages.sh
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site_pages

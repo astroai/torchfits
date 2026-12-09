@@ -272,8 +272,10 @@ them only after the tagged release and its package/docs deployments exist.
 - [ ] `pip install torchfits==X.Y.Z` works in a fresh environment.
 - [ ] `import torchfits; print(torchfits.__version__)` shows correct version.
 - [ ] `torchfits.read(...)` runs without import errors.
-- [ ] [Stable docs](https://astroai.github.io/torchfits/) load (latest `v*` tag,
-      built when `main` runs `docs.yml` after the release push).
+- [ ] [Stable docs](https://astroai.github.io/torchfits/) load. They are built
+      from the newest final `v*` tag reachable from `main`. The release
+      commit itself is published on that `docs.yml` run when the tag is not
+      visible yet, so the new changelog is not left on the previous release.
 - [ ] [Edge docs](https://astroai.github.io/torchfits/edge/) load (tip of `main`).
   Docs deploy only from `main` (not from the tag event) so Pages protection and
   concurrency do not cancel the post-release publish.
