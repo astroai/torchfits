@@ -25,10 +25,8 @@ from .._int_codes import (
     ascii_iw_bounds,
 )
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
-from .._table.utils import (
-    _arrow_column_to_python,
-    _parse_tform,
-)
+from .._table.utils import _arrow_column_to_python
+from ..fits_schema import parse_tform
 from ._scaled_int import count_outside_int64, exact_stored_codes
 
 # -- module-level dtype maps (populated once on first use) -----------------------
@@ -171,11 +169,10 @@ def _default_table_column_values(
 
     _ensure_dtype_maps()
 
-    is_vla, code, repeat = _parse_tform(tform)
-    if repeat <= 0:
-        repeat = 1
+    info = parse_tform(tform)
+    code, repeat = info.code or "", max(info.repeat, 1)
 
-    if is_vla:
+    if info.vla:
         dtype = _VLA_DTYPE_MAP.get(code, np.float32)
         return [np.asarray([], dtype=dtype) for _ in range(num_rows)]
 
@@ -277,8 +274,9 @@ def _check_numeric_coercion(
     """
     if not tform:
         return None
-    is_vla, code, _repeat = _parse_tform(str(tform))
-    if is_vla or code not in {"B", "I", "J", "K"}:
+    info = parse_tform(tform)
+    code = "" if info.vla else info.code or ""
+    if code not in CODE_RANGE:
         return None
     if arr.dtype.kind not in {"f", "i", "u"}:
         return None
@@ -374,12 +372,12 @@ def _fills_as_undefined(tform: str, tnull: Any) -> bool:
     """
     if not tform:
         return False
-    is_vla, code, _repeat = _parse_tform(tform)
-    if is_vla:
+    info = parse_tform(tform)
+    if info.vla:
         return False
-    if code in {"E", "D", "C", "M"}:
+    if info.code in {"E", "D", "C", "M"}:
         return True
-    return code in {"B", "I", "J", "K"} and tnull is not None
+    return info.code in CODE_RANGE and tnull is not None
 
 
 def _normalize_mutation_rows(
@@ -422,13 +420,14 @@ def _normalize_mutation_rows(
         tform = tform_map.get(col_name, "")
         if not tform:
             continue
-        is_vla, code, repeat = _parse_tform(tform)
-        if is_vla:
+        info = parse_tform(tform)
+        code = info.code or ""
+        if info.vla:
             vla_codes[col_name] = code
         elif code in _COMPLEX_TFORM_CODES:
             complex_codes[col_name] = code
         elif code == "A":
-            string_widths[col_name] = repeat
+            string_widths[col_name] = info.repeat
 
     normalized: dict[str, Any] = {}
     expected_rows: Optional[int] = None
@@ -537,8 +536,8 @@ def _is_logical_tform(tform: Any) -> int:
     """The repeat of a fixed-width logical (``L``) TFORM, else 0."""
     if not tform:
         return 0
-    is_vla, code, repeat = _parse_tform(str(tform))
-    return int(repeat or 1) if not is_vla and code == "L" else 0
+    info = parse_tform(tform)
+    return int(info.repeat or 1) if not info.vla and info.code == "L" else 0
 
 
 class _UpdateColumnCodes(NamedTuple):
@@ -556,13 +555,14 @@ def _update_column_codes(tform_map: dict[str, Any]) -> _UpdateColumnCodes:
     for name, tform in tform_map.items():
         if not tform:
             continue
-        is_vla, code, repeat = _parse_tform(tform)
-        if is_vla:
+        info = parse_tform(tform)
+        code = info.code or ""
+        if info.vla:
             codes.vla[name] = code
         elif code in _COMPLEX_TFORM_CODES:
             codes.complex[name] = code
         elif code == "A":
-            codes.string_widths[name] = repeat
+            codes.string_widths[name] = info.repeat
     return codes
 
 
@@ -1165,7 +1165,7 @@ def _replacement_column_layout(
     code, offset = OFFSET_CONVENTION[dtype.name]
 
     if format is None:
-        _vla, old_code, _repeat = _parse_tform(str(existing_meta.get("format", "")))
+        old_code = parse_tform(existing_meta.get("format", "")).code
         old_bzero = existing_meta.get("bzero")
         old_bscale = existing_meta.get("bscale")
         already = (
@@ -1179,8 +1179,9 @@ def _replacement_column_layout(
         # The values' dtype wins: replace the layout as table.write would.
         return _infer_binary_column_format(name, values), values, True
 
-    is_vla, fmt_code, _repeat = _parse_tform(format)
-    if is_vla:
+    parsed = parse_tform(format)
+    fmt_code = parsed.code or ""
+    if parsed.vla:
         return None, values, False
     if fmt_code == code:
         # Same storage code: the TZERO convention for that code applies.
@@ -1255,10 +1256,11 @@ def _physical_to_stored_column(
         # ASCII TFORMs are Iw / Fw.d / Ew.d / Dw.d; integers are stored as
         # text, so int64 bounds them, and there is no unsigned convention.
         first = str(fmt).strip().upper()[:1]
-        is_vla, code = False, {"I": "K", "F": "D", "E": "D", "D": "D"}.get(first, "")
+        code = {"I": "K", "F": "D", "E": "D", "D": "D"}.get(first, "")
     else:
-        is_vla, code, _repeat = _parse_tform(fmt)
-    if is_vla or code not in {"B", "I", "J", "K", "E", "D"}:
+        parsed = parse_tform(fmt)
+        code = "" if parsed.vla else parsed.code or ""
+    if code not in {"B", "I", "J", "K", "E", "D"}:
         return arr
     where = f"Column '{name}' (TFORM {fmt}, TSCAL={bscale:g}, TZERO={bzero_raw})"
 
@@ -1405,11 +1407,10 @@ def _normalize_column_values_for_format(
 ) -> Any:
     import numpy as np
 
-    is_vla, code, repeat = _parse_tform(fmt)
-    if repeat <= 0:
-        repeat = 1
+    info = parse_tform(fmt)
+    code, repeat = info.code or "", max(info.repeat, 1)
 
-    if is_vla:
+    if info.vla:
         return _coerce_table_vla_values(name, values, code, expected_rows=expected_rows)
 
     if code == "A":

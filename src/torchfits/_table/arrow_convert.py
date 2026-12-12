@@ -10,7 +10,8 @@ if TYPE_CHECKING:
 
 # -- imported from the parent table module (resolved via bottom-of-file import) -----
 
-from .._table.utils import _fits_tform_is_bit, _parse_tform, _require_pyarrow  # noqa: E402
+from .._table.utils import _fits_tform_is_bit, _require_pyarrow  # noqa: E402
+from ..fits_schema import parse_tform  # noqa: E402
 
 # Dtypes supported by the torch buffer-protocol fast path. Tensor values keep
 # their explicit torch boundary; raw native columns use the string map below.
@@ -256,8 +257,7 @@ def _tform_code(tform: Any) -> Optional[str]:
     """TFORM repeat code (``A``, ``B``, ``X``, …) or None when unknown."""
     if not tform:
         return None
-    _vla, code, _repeat = _parse_tform(tform)
-    return code or None
+    return parse_tform(tform).code or None
 
 
 def _tform_is_scalar(tform: Any) -> bool:
@@ -268,11 +268,11 @@ def _tform_is_scalar(tform: Any) -> bool:
     """
     if not tform:
         return False
-    vla, code, repeat = _parse_tform(tform)
+    info = parse_tform(tform)
     return (
-        not vla
-        and repeat == 1
-        and code in {"L", "B", "I", "J", "K", "E", "D", "C", "M"}
+        not info.vla
+        and info.repeat == 1
+        and info.code in {"L", "B", "I", "J", "K", "E", "D", "C", "M"}
     )
 
 

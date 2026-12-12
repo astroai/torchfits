@@ -39,11 +39,6 @@ def _write_header_cards_if_supported(path: str, hdu: int, hdr: Any) -> None:
     write_hdr(path, hdu, hdr)
 
 
-def _parse_tform(tform: str) -> tuple[bool, str, int]:
-    info = fits_schema.parse_tform(tform)
-    return info.vla, info.code or "", info.repeat
-
-
 def _column_tnull_map(header_map: dict[str, Any]) -> dict[str, Any]:
     return fits_schema.column_tnull_map(header_map)
 
