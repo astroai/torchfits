@@ -323,6 +323,16 @@ def test_refuses_every_whole_file_compression(tmp_path):
     assert zipped.read_bytes() == blob
 
 
+def test_a_tab_before_a_scheme_is_part_of_a_local_name(tmp_path, monkeypatch):
+    # CFITSIO skips leading spaces only, so "\thttp://h/x.fits" is the local
+    # file every other torchfits call opens; write_subset refused it as a URL.
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("\thttp:/h")
+    torchfits.write("\thttp:/h/x.fits", torch.zeros(4, 4))
+    torchfits.write_subset("\thttp://h/x.fits", torch.ones(1, 1), (1, 2))
+    assert torchfits.read("\thttp://h/x.fits")[1, 2] == 1.0
+
+
 def test_zero_datasum_falls_back_to_a_full_recompute(tmp_path, monkeypatch):
     # 0 mod 2**32-1 has two encodings (+0 for an all-zero data unit, -0
     # otherwise); the incremental update cannot tell them apart.

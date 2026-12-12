@@ -218,6 +218,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Index only gzip names that open() and CFITSIO read alike
 - io: Validate Python caches against the file CFITSIO opens
 - io: Treat only a leading scheme as a URL on the read side
+- io: Treat only a leading scheme as a URL on the write side
 
 ## [1.4.0] — 2026-12-06
 

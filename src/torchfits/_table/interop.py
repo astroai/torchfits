@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 # -- helpers shared with table.py ------------------------------------------------
 
+from .._io_engine.paths import has_url_scheme  # noqa: E402
 from .._table.utils import _require_pyarrow, _TABLE_IO_KEYS  # noqa: E402
 from .._table.read import read, scan, reader  # noqa: E402
 
@@ -60,7 +61,7 @@ def _atomic_output(dest: Any) -> Iterator[Any]:
     Arrow streams and filesystem URIs are passed through unchanged.
     """
     path = _as_input_path(dest)
-    if path is None or "://" in path:
+    if path is None or has_url_scheme(path):
         yield dest
         return
     from .._io_engine._file_ops import atomic_write_target
@@ -368,7 +369,7 @@ def write_votable(
     if out_target is None:  # a text file object
         votable.write_batches(dest, schema, batches, name=name)  # type: ignore[arg-type]
         return
-    if "://" in out_target:
+    if has_url_scheme(out_target):
         raise ValueError("write_votable writes a local path or a text file object")
     with _atomic_output(dest) as temp_path:
         with open(temp_path, "w", encoding="utf-8", newline="\n") as out:

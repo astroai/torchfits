@@ -268,3 +268,12 @@ def test_convert_names_a_complex_column_as_a_usage_error(tmp_path, capsys):
     assert main(["convert", str(path), str(tmp_path / "c.vot")]) == 2
     assert "'C'" in capsys.readouterr().err
     assert main(["convert", str(path), str(tmp_path / "c.vot"), "-c", "X"]) == 0
+
+
+def test_a_scheme_inside_a_local_path_is_a_local_destination(tmp_path):
+    # Only a leading scheme is a URL: "d/http://t.vot" is the local file
+    # d/http:/t.vot, which any "://" refused as a URL destination.
+    folder = tmp_path / "d" / "http:"
+    folder.mkdir(parents=True)
+    torchfits.table.write_votable(f"{tmp_path}/d/http://t.vot", pa.table({"a": [1]}))
+    assert _parse((folder / "t.vot").read_text())[3] == [["1"]]
