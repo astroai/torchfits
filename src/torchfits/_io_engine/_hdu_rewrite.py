@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
 from .._int_codes import CONVENTION_OFFSET
+from .._hdu.dataview import repeated_scale_cards
 from .._hdu.tensor_hdu import _image_geometry_keys
 from .._native_arrays import (
     LazyModule,
@@ -220,13 +221,27 @@ def _is_table_hdu_instance(hdu: Any) -> bool:
 
 
 def _image_write_header(header: Header) -> Header:
-    """Use the image's BITPIX when the source HDU stores a table of tiles."""
+    """The header to write a source HDU's stored pixels under.
+
+    A tile-compressed source gives its image's BITPIX. Of a repeated BSCALE
+    or BZERO the writer keeps the first card: the one a tile-compressed
+    image is read with, but an image is read with the last, so only that
+    one stays.
+    """
     _, bitpix_key = _image_geometry_keys(header)
     if bitpix_key == "BITPIX":
-        return header
+        return _last_scale_cards(header)
     image_header = Header(header)
     image_header["BITPIX"] = header[bitpix_key]
     return image_header
+
+
+def _last_scale_cards(header: Header) -> Header:
+    """*header* without the cards of a repeated BSCALE / BZERO but its last."""
+    last = repeated_scale_cards(header)
+    if not last:
+        return header
+    return Header([card for card in header.cards if last.get(card.key, card) is card])
 
 
 def _image_write_payload(

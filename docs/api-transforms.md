@@ -921,9 +921,10 @@ $$\text{output} = \text{BSCALE} \cdot x + \text{BZERO}$$
 | `state` | `None` | Keyword-only. Declared [data state](#companions-ivar-mask-and-data-state) of the `forward()` input when the payload carries none; a payload that declares its own must agree |
 
 Factory: `FITSHeaderScale.from_header(header, *, state=None)` — extracts BSCALE/BZERO from
-a FITS header dict, as the image read takes them. A card the read takes as no
-number (`BSCALE = F`, a quoted `'2.0'`: it applies 1 for BSCALE, 0 for
-BZERO) raises `ValueError`, here and in `FITSHeaderNormalize`.
+a FITS header dict, as the image read takes them (of a repeated card, the one
+the pixels are read with: see [`read_keys`](api-core-io.md#read_keys)). A card
+the read takes as no number (`BSCALE = F`, a quoted `'2.0'`: it applies 1 for
+BSCALE, 0 for BZERO) raises `ValueError`, here and in `FITSHeaderNormalize`.
 
 A bare tensor follows the same missing-data rule as a payload: a `mask=`
 blanks its pixels and non-finite input comes back `NaN` (the identity

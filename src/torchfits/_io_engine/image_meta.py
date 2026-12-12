@@ -14,7 +14,7 @@ from .caches import (
     path_signature,
     UNSET_SIGNATURE,
 )
-from .._hdu.dataview import ABSENT, scale_card_number
+from .._hdu.dataview import ABSENT, scale_card_number, scale_card_values
 from ..hdu import Header
 from ..header_parser import _type_value
 
@@ -89,7 +89,7 @@ def _parse_image_meta(header_data: Mapping[str, Any]) -> ImageMeta:
         k in header_data for k in ("ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZTILE1")
     )
     is_compressed = bool(zimage) or (xtension == "BINTABLE" and has_compression_keys)
-    scale_cards = [header_data.get(k, ABSENT) for k in ("BSCALE", "BZERO")]
+    scale_cards = list(scale_card_values(header_data, compressed=is_compressed))
     if isinstance(bitpix_raw, str):
         # A Header of read_header_dict's value texts: type them as a parsed
         # header would.
@@ -109,20 +109,22 @@ def _gz_image_meta(path: str, hdu: int) -> ImageMeta | None:
     geometry lives in Z* cards) still go through CFITSIO.
     """
     from . import gz_index
-    from ..header_parser import fast_parse_header
+    from ..header_parser import fast_parse_header_cards
 
     text = gz_index.header_string(path, hdu)
     if text is None:
         return None
     try:
-        meta = _parse_image_meta(fast_parse_header(text))
+        # A Header, whose cards show a repeated BSCALE / BZERO.
+        meta = _parse_image_meta(Header(fast_parse_header_cards(text)))
     except (TypeError, ValueError):
         return None
     return None if meta[5] else meta
 
 
 def _skinny_image_meta(path: str, hdu: int, cpp_module: Any) -> ImageMeta | None:
-    """Build ImageMeta via skinny CFITSIO queries (no full header dump)."""
+    """Build ImageMeta via skinny CFITSIO queries (no full header dump, but
+    for an image with a BSCALE or BZERO card: see below)."""
     try:
         bitpix, torch_shape = cpp_module.read_shape(path, hdu)
     except (RuntimeError, TypeError, ValueError):
@@ -146,9 +148,17 @@ def _skinny_image_meta(path: str, hdu: int, cpp_module: Any) -> ImageMeta | None
         _key(k, None) is not None for k in ("ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZTILE1")
     )
     is_compressed = bool(zimage) or (xtension == "BINTABLE" and has_compression_keys)
-    bscale, bzero = _scale_pair(
-        _key("BSCALE", ABSENT), _key("BZERO", ABSENT), compressed=is_compressed
-    )
+    cards = (_key("BSCALE", ABSENT), _key("BZERO", ABSENT))
+    if not is_compressed and (cards[0] is not ABSENT or cards[1] is not ABSENT):
+        # read_keys finds the first card of a repeated name, and an image is
+        # read with the last: the header's cards show it.
+        from ..io import read_header
+
+        try:
+            cards = scale_card_values(read_header(path, hdu))
+        except (RuntimeError, TypeError, ValueError):
+            pass  # read_keys' values: right unless a name repeats
+    bscale, bzero = _scale_pair(*cards, compressed=is_compressed)
     return (bitpix, naxis, dims, bscale, bzero, is_compressed)
 
 

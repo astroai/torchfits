@@ -469,10 +469,17 @@ def _image_header(cards: list[str], datasum: int) -> bytes:
         out.append(_fixed_card(f"NAXIS{axis}", value, f"length of data axis {axis}"))
     out.append(_fixed_card("PCOUNT", "0", "required keyword; must = 0"))
     out.append(_fixed_card("GCOUNT", "1", "required keyword; must = 1"))
+    # The tiles were read with the first card of a repeated BSCALE / BZERO
+    # (fits_read_key); a plain image is read with the last.
+    scale_seen: set[str] = set()
     for card in cards:
         key = card[:8].rstrip()
         if _dropped(key):
             continue
+        if key in ("BSCALE", "BZERO"):
+            if key in scale_seen:
+                continue
+            scale_seen.add(key)
         if (
             key == "EXTNAME"
             and FastHeaderParser._parse_card(card)[1] == "COMPRESSED_IMAGE"

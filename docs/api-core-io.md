@@ -672,6 +672,14 @@ complex number, `5 junk` stays text). A name `read_header` does not hold is
 matched regardless of case, and `"HIERARCH ESO DET TEMP"` names
 `"ESO DET TEMP"`.
 
+The scale of a repeated `BSCALE` or `BZERO` is its last card, as CFITSIO
+applies it to an image (a tile-compressed image takes its first card), while
+the header mapping and `read_keys` show the first. Everything that derives a
+scale takes the card the pixels are read with: `read()`, `DataView.dtype`,
+`FITSHeaderScale` and `FITSHeaderNormalize`, `write_subset`, and the writes
+that copy an HDU's stored pixels (`write()` of an opened `HDUList`,
+`torchfits compress --split hdu`).
+
 ```python
 meta = torchfits.read_keys("image.fits", ["BITPIX", "NAXIS1", "NAXIS2"], hdu=0)
 ```

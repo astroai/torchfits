@@ -20,6 +20,7 @@ from .._compression import open_wrapped, sniff
 from .._fits_structure import FitsStructureError, iter_fits_hdus
 from .._int_codes import CODE_BITPIX, CONVENTION_DTYPE, CONVENTION_OFFSET
 from ._repr import render_html_table
+from .dataview import ABSENT, scale_card_values
 from .header import Header
 
 if TYPE_CHECKING:
@@ -266,8 +267,15 @@ def read_random_groups(
         par = np.ascontiguousarray(params)
 
     data = raw[:, geo.pcount :]
-    bscale = _float(header, "BSCALE", 1.0)
-    bzero = _float(header, "BZERO", 0.0)
+    # A repeated BSCALE / BZERO scales by its last card, as CFITSIO reads the
+    # array (ffgphd); the header mapping shows the first.
+    scale_cards = {
+        name: value
+        for name, value in zip(("BSCALE", "BZERO"), scale_card_values(header))
+        if value is not ABSENT
+    }
+    bscale = _float(scale_cards, "BSCALE", 1.0)
+    bzero = _float(scale_cards, "BZERO", 0.0)
     integer = geo.bitpix > 0
     blank = header.get("BLANK") if integer else None
     # A logical BLANK (T/F) is not a pixel code: bool is an int subclass,
