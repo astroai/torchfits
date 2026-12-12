@@ -12,7 +12,12 @@ from threading import RLock
 from typing import Any
 
 from .device import move_table_columns, to_device
-from .paths import cfitsio_base_path, cfitsio_open_name, has_url_scheme
+from .paths import (
+    cfitsio_base_path,
+    cfitsio_open_name,
+    file_url_local_path,
+    has_url_scheme,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -133,7 +138,13 @@ def _stat_target(path: str) -> str | None:
     file that can be stat'ed; treating them as unstattable kept their cache
     entries alive across rewrites. Network URLs have no local identity at all.
     """
-    path = cfitsio_open_name(os.fspath(path))  # callers may pass pathlib.Path
+    try:
+        # The name the readers hand CFITSIO (guard_fits_path): a file: URL's
+        # local path, so file://localhost/x, file:/x and %20 name it too.
+        path = file_url_local_path(os.fspath(path))  # callers may pass a Path
+    except ValueError:  # a file URL for another host: never opened
+        return None
+    path = cfitsio_open_name(path)
     target = path[len("file://") :] if path.startswith("file://") else path
     if has_url_scheme(target):
         return None

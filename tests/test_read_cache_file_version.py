@@ -129,6 +129,34 @@ def test_header_rewritten_with_size_and_mtime_kept_is_read_again(
     assert torchfits.read_header(str(path), 0)["OBJECT"] == "BBB"
 
 
+@pytest.mark.parametrize(
+    "spell",
+    [
+        lambda p: "file://localhost" + p,
+        lambda p: "file:" + p,
+        lambda p: "file://" + p.replace(" ", "%20"),
+    ],
+    ids=["localhost", "one-slash", "percent-encoded"],
+)
+def test_header_read_through_a_file_url_sees_a_replace(tmp_path, spell) -> None:
+    """These file URLs open the file they name, but the header cache stat'ed
+    "localhost/...", "file:/..." or the undecoded "%20" name: a name that
+    can never be stat'ed keeps its entry, so the old header was served for
+    good after the file was replaced."""
+    import torch
+
+    import torchfits
+
+    path = tmp_path / "a b.fits"
+    torchfits.write(path, torch.ones(2), header={"OBJECT": "old"})
+    url = spell(str(path))
+    assert torchfits.read_header(url, 0)["OBJECT"] == "old"
+    scratch = tmp_path / "new.fits"
+    torchfits.write(scratch, torch.ones(2), header={"OBJECT": "new"})
+    os.replace(scratch, path)
+    assert torchfits.read_header(url, 0)["OBJECT"] == "new"
+
+
 def test_extname_swap_inside_window_is_not_cached_under_new_version(tmp_path) -> None:
     script = """
     p, scratch = sys.argv[1], sys.argv[2]
