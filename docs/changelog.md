@@ -268,6 +268,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Compare TFORM V cells as unsigned in the filtered scan
 - table: Gather TFORM V columns on the buffered table read
 - table: Accept read-only arrays in append, insert and update rows
+- table: Store scaled variable-length row edits as their stored codes
 
 ## [1.4.0] — 2026-12-06
 

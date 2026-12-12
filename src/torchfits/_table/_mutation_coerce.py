@@ -1115,14 +1115,17 @@ def _coerce_vla_rows(
     -128``, uint16 / uint32 / uint64 in ``PI`` / ``PJ`` / ``PK``) are values
     of that dtype, turned into its stored codes here: the writers handed
     the values' raw bytes to CFITSIO, which then subtracted TZERO again
-    (int8 -1 failed with "datatype conversion overflow").
+    (int8 -1 failed with "datatype conversion overflow"). So are the
+    physical values of any other scaled integer column (``_scaled_vla_codes``).
     """
     import numpy as np
 
     from .._io_engine._write_helpers import _convention_storage
 
     code = (parse_tform(tform).code or "").upper()
-    if unsigned_dtype is None or scaling is not None or code not in CODE_RANGE:
+    if scaling is not None and code in CODE_RANGE:
+        return _scaled_vla_codes(name, value, tform, scaling, expected_rows), True
+    if unsigned_dtype is None or code not in CODE_RANGE:
         cells = _coerce_table_vla_values(name, value, code, expected_rows=expected_rows)
         return cells, False
     dtype = np.dtype(unsigned_dtype)
@@ -1138,6 +1141,81 @@ def _coerce_vla_rows(
         assert converted is not None  # a cell of the convention's dtype
         out.append(converted[0])
     return out, True
+
+
+def _scaled_vla_codes(
+    name: str,
+    value: Any,
+    tform: str,
+    scaling: tuple[float, float],
+    expected_rows: Optional[int],
+) -> list[Any]:
+    """The physical values of a scaled (``TSCAL`` / ``TZERO``) integer
+    variable-length column as its stored codes, ``(value - TZERO) / TSCAL``
+    rounded half away from zero, as CFITSIO rounds them.
+
+    Cast to the stored dtype first, the values lost their fraction before
+    CFITSIO scaled them: 10.5 in a ``PI`` column with ``TSCAL = 0.5``,
+    ``TZERO = 10`` read back 10.0. A value whose code the column cannot
+    hold raises ValueError; nothing is written.
+    """
+    import numpy as np
+
+    code = (parse_tform(tform).code or "").upper()
+    scale, zero = scaling
+    stored_dtype = np.dtype(CODE_DTYPE[code])
+    low, high = CODE_RANGE[code]
+    items = _vla_items(name, value)
+    if expected_rows is not None and len(items) != expected_rows:
+        raise ValueError(
+            f"Column '{name}' has {len(items)} rows, expected {expected_rows}"
+        )
+    where = f"Column '{name}' (TFORM {tform}, TSCAL={scale:g}, TZERO={zero:g})"
+    out: list[Any] = []
+    for item in items:
+        if isinstance(item, torch.Tensor):
+            item = item.detach().cpu().numpy()
+        arr = np.asarray([] if item is None else item)
+        if arr.dtype == np.object_:
+            arr = np.asarray(item, dtype=np.float64)
+        arr = arr.reshape(-1)
+        if arr.dtype.kind == "b":
+            arr = arr.astype(np.uint8)
+        if arr.dtype.kind not in "iuf":
+            raise TypeError(
+                f"{where} holds numbers; got variable-length cells of dtype {arr.dtype}"
+            )
+        exact = exact_stored_codes(arr, scale, zero) if code == "K" else None
+        if exact is not None:
+            # Integers past 2**53: their exact codes (see exact_stored_codes).
+            if count_outside_int64(exact):
+                raise ValueError(
+                    f"{where}: a value falls outside the column's stored range; "
+                    "nothing was written"
+                )
+            out.append(np.array(exact, dtype=np.int64))
+            continue
+        values = arr.astype(np.float64)
+        if not np.isfinite(values).all():
+            raise ValueError(
+                f"{where}: a non-finite value cannot be stored in its integer "
+                "variable-length cells; nothing was written"
+            )
+        if scale == 0.0 and values.size:
+            raise ValueError(
+                f"{where}: TSCAL = 0 maps every code to TZERO, so no value can "
+                "be stored; nothing was written"
+            )
+        stored = (values - zero) / scale if values.size else values
+        stored = np.where(stored >= 0, np.floor(stored + 0.5), np.ceil(stored - 0.5))
+        # float(2**63 - 1) is 2**63: the int64 bound is checked as >= max + 1.
+        if np.any((stored < low) | (stored >= float(high) + 1.0)):
+            raise ValueError(
+                f"{where}: a value falls outside the column's stored range "
+                f"[{low}, {high}] once scaled; nothing was written"
+            )
+        out.append(np.ascontiguousarray(stored.astype(stored_dtype)))
+    return out
 
 
 def _round_half_away(item: Any) -> Any:
