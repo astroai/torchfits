@@ -227,6 +227,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - hdu: Count only an integer BLANK as a code in the dtype label
 - remote: Retry transient vos client failures; type missing and refused ones
 
+### Added
+- header: Read a tile-compressed image's own header with read_header(decompress=True)
+
 ## [1.4.0] — 2026-12-06
 
 Final release of 1.4.0rc4, with no code changes. The full wheel matrix was

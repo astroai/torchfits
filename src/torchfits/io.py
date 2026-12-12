@@ -768,7 +768,9 @@ def delete_hdu(
     return _delete_hdu_impl(path, hdu, compress=compress)
 
 
-def read_header(path: str, hdu: Any = 0, *, inherit: bool = False) -> Header:
+def read_header(
+    path: str, hdu: Any = 0, *, inherit: bool = False, decompress: bool = False
+) -> Header:
     """Read the FITS header for the given HDU as a Header dict-like object.
 
     Default ``hdu=0``. Pass ``hdu=None`` or ``hdu="auto"`` to autodetect.
@@ -776,8 +778,16 @@ def read_header(path: str, hdu: Any = 0, *, inherit: bool = False) -> Header:
     with ``INHERIT = T`` also carries the primary header's keywords (its own
     values win; mandatory/structural keywords, ``CHECKSUM``/``DATASUM`` and
     ``COMMENT``/``HISTORY`` are not inherited) and reads back ``INHERIT = F``.
+    ``decompress=True`` returns a tile-compressed image's own header (the
+    one funpack restores: ``BITPIX``/``NAXISn`` of the image, no table or
+    compression cards) instead of the stored ``BINTABLE`` header; other HDUs
+    are unaffected.
     """
     header = _get_header_impl(path, hdu, autodetect_hdu=_autodetect_hdu_impl)
+    if decompress:
+        from ._hdu.header import decompressed_image_header
+
+        header = decompressed_image_header(header)
     if inherit and "XTENSION" in header:
         from ._hdu.header import _header_flag, merge_inherited
 

@@ -534,6 +534,61 @@ def _header_flag(value: Any) -> bool:
     return False
 
 
+def decompressed_image_header(header: Header) -> Header:
+    """The image header of a tile-compressed HDU, as funpack restores it.
+
+    A tile-compressed image is stored as a ``BINTABLE`` of tiles: its
+    ``BITPIX``/``NAXISn`` describe the tile table and the image's own live in
+    ``ZBITPIX``/``ZNAXISn`` (FITS 4.0 section 10.1). The result has
+    ``XTENSION = 'IMAGE'``, ``BITPIX = ZBITPIX``, ``NAXISn = ZNAXISn``,
+    ``PCOUNT = 0`` and ``GCOUNT = 1``, then every other card in order except
+    the table and compression cards (CFITSIO ``imcomp_copy_comp2img``, the
+    rule the decoded cache uses) and the default ``EXTNAME =
+    'COMPRESSED_IMAGE'``; ``ZHECKSUM``/``ZDATASUM`` come back as
+    ``CHECKSUM``/``DATASUM``. A header without ``ZIMAGE = T`` is returned as
+    a copy. Raises ``ValueError`` when ``ZBITPIX`` or a ``ZNAXISn`` is
+    missing or not an integer.
+    """
+    if not _header_flag(header.get("ZIMAGE")):
+        return Header(header)
+    from .._decoded import _dropped
+
+    try:
+        bitpix = int(header["ZBITPIX"])
+        naxis = int(header["ZNAXIS"])
+        axes = [int(header[f"ZNAXIS{axis}"]) for axis in range(1, naxis + 1)]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"tile-compressed HDU without valid ZBITPIX/ZNAXISn cards ({exc})"
+        ) from None
+    cards = [
+        Card("XTENSION", "IMAGE", "IMAGE extension"),
+        Card("BITPIX", bitpix, "number of bits per data pixel"),
+        Card("NAXIS", naxis, "number of data axes"),
+    ]
+    cards += [
+        Card(f"NAXIS{axis}", length, f"length of data axis {axis}")
+        for axis, length in enumerate(axes, start=1)
+    ]
+    cards += [
+        Card("PCOUNT", 0, "required keyword; must = 0"),
+        Card("GCOUNT", 1, "required keyword; must = 1"),
+    ]
+    restored = {"ZHECKSUM": "CHECKSUM", "ZDATASUM": "DATASUM"}
+    sums = []
+    for card in header.cards:
+        key = str(card.key)
+        if key in restored:
+            sums.append(Card(restored[key], card.value, card.comment))
+            continue
+        if _dropped(key):
+            continue
+        if key == "EXTNAME" and str(card.value).strip() == "COMPRESSED_IMAGE":
+            continue
+        cards.append(card)
+    return Header(cards + sums)
+
+
 def merge_inherited(primary: Any, extension: Header) -> Header:
     """Apply the FITS ``INHERIT`` convention to an extension header.
 

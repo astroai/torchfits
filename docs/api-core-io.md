@@ -589,7 +589,7 @@ hdul.write("m31.fits", overwrite=True)
 Read only the FITS header from an HDU.
 
 ```python
-torchfits.read_header(path, hdu=0, *, inherit=False)
+torchfits.read_header(path, hdu=0, *, inherit=False, decompress=False)
 ```
 
 **Returns:** `Header` (dict-like). Default `hdu=0`; pass `hdu=None` / `"auto"`
@@ -616,6 +616,23 @@ extension without `INHERIT = T`, and the data read are unaffected.
 ```python
 hdr = torchfits.read_header("hst_flt.fits", "SCI", inherit=True)
 hdr["TELESCOP"]  # from the primary header
+```
+
+**Tile-compressed images.** A tile-compressed image is stored as a
+`BINTABLE` of tiles, and its stored header says so: `ZIMAGE = T`, `BITPIX`
+and `NAXISn` of the tile table, the image's own in `ZBITPIX` and `ZNAXISn`.
+That is what `read_header()` returns by default. With `decompress=True` it
+returns the image's header as funpack restores it: `XTENSION = 'IMAGE'`,
+`BITPIX`/`NAXISn` of the image, `PCOUNT = 0`, `GCOUNT = 1`, every other card
+in order without the table and compression cards (`ZIMAGE`, `ZCMPTYPE`,
+`ZTILEn`, `TTYPEn`, ...) and without the default `EXTNAME =
+'COMPRESSED_IMAGE'`; `ZHECKSUM`/`ZDATASUM` come back as `CHECKSUM`/`DATASUM`.
+Build a WCS or size a cutout from this header. Other HDUs read the same
+either way.
+
+```python
+hdr = torchfits.read_header("calexp.fits.fz", 1, decompress=True)
+hdr["NAXIS1"], hdr["NAXIS2"]  # the image's width and height
 ```
 
 For bloated headers when you only need a few cards or the row count, prefer
