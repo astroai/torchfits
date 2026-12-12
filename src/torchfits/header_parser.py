@@ -59,6 +59,10 @@ class FastHeaderParser:
         """
         Parse a FITS header string into a dictionary.
 
+        The mapping the Header of read_header gives for the same text: a
+        repeated keyword keeps its first value, COMMENT and HISTORY their
+        latest line. A value card's comment also shows, as ``KEY_COMMENT``.
+
         Args:
             header_string: Raw header string from fits_hdr2str()
 
@@ -68,55 +72,33 @@ class FastHeaderParser:
         Raises:
             ValueError: If header string is malformed
         """
-        if not header_string:
-            return {}
-
         header: Dict[str, Any] = {}
-        startswith = str.startswith
-        isspace = str.isspace
-
-        # The keyword whose string value the next CONTINUE card extends.
-        # FITS CONTINUE cards continue the string value of the preceding
-        # string-valued card in the logical record. "" for a repeated
-        # keyword's string, which is dropped with its CONTINUE cards.
-        last_string_keyword: Optional[str] = None
-
-        # LONGSTRN '&' continuation: a quoted value whose field ends with '&'
-        # is continued by the following CONTINUE card(s); the '&' is dropped
-        # and restored only if no CONTINUE card actually follows.
-        pending_ampersand_keyword: Optional[str] = None
-
-        # Pre-calculate string lengths and slices outside the loop
-        str_len = len(header_string)
-
-        # Iterate directly over the string by 80-character chunks
-        # instead of building an intermediate list of cards
-        for i in range(0, str_len, 80):
+        # The keyword whose string value a CONTINUE card extends: None makes
+        # the card an orphan, "" drops it with a repeated keyword's value.
+        target: Optional[str] = None
+        # A string whose LONGSTRN '&' was dropped for a CONTINUE card that
+        # should follow; restored when none does.
+        pending: Optional[str] = None
+        for i in range(0, len(header_string), 80):
             card = header_string[i : i + 80]
-            keyword = None
-
-            # Any card that is not a CONTINUE card ends a LONGSTRN '&' chain:
-            # the '&' then belongs to the value itself. ``CONTINUE= `` is a
-            # value card, not a segment (CFITSIO reads it so).
-            if not startswith(card, "CONTINUE") or card[8:9] == "=":
-                if pending_ampersand_keyword is not None:
-                    prev_val = header.get(pending_ampersand_keyword)
-                    if isinstance(prev_val, str):
-                        header[pending_ampersand_keyword] = prev_val + "&"
-                    pending_ampersand_keyword = None
-                # ... and any card that is not CONTINUE retires the target: a
-                # CONTINUE after a number, COMMENT or blank card is an orphan,
-                # not more text for an earlier string. Re-set below only for
-                # a string-valued card.
-                last_string_keyword = None
-
-            # Bolt optimization: stop parsing immediately at first END card.
-            # FITS headers are padded with 2880-byte blocks of spaces. Breaking
-            # early avoids thousands of redundant regex/string checks on empty padding.
-            if startswith(card, "END     "):
+            if card.startswith("CONTINUE") and card[8:9] != "=":
+                if target:
+                    text, marker, _comment = _continue_segment(card)
+                    header[target] += text
+                    pending = target if marker else None
+                elif target is None and "CONTINUE" not in header:
+                    # An orphan keeps its own card: its segment, first wins.
+                    header["CONTINUE"] = cls._parse_card(card)[1]
+                continue
+            # Any other card ends the chain: a pending '&' is text after all.
+            if pending is not None:
+                header[pending] += "&"
+                pending = None
+            target = None
+            # Stop at the END card, before the blank padding after it.
+            if card.startswith("END     "):
                 break
-
-            if not card or isspace(card):
+            if not card or card.isspace():
                 continue
             if card[0] == " ":
                 # Not a keyword (a keyword starts in column 1): text under
@@ -124,103 +106,53 @@ class FastHeaderParser:
                 if "" not in header:
                     header[""] = card[8:].rstrip()
                 continue
-
-            if startswith(card, ("COMMENT ", "HISTORY ")):
+            if card.startswith(("COMMENT ", "HISTORY ")):
                 # Commentary, even with '=' in column 9 (as CFITSIO reads
                 # it): the mapping shows the latest line.
                 header[card[:7]] = card[8:].strip()
                 continue
-
             if len(card) < 80:
                 card = card.ljust(80)
-
-            # Most FITS cards have an '=' at index 8.
             if card[8] == "=":
-                # strip(), not rstrip(), as _parse_card: a keyword may not
-                # start with a tab, but a file can hold one.
                 keyword = card[:8].strip()
-                value_comment = card[9:]
-                # The comment separator, inline for a field without quotes.
-                idx = value_comment.find("/")
+                field = card[9:]
+                # The comment split, inline for a field without quotes.
+                idx = field.find("/")
                 if idx == -1:
-                    value_str = value_comment.strip()
+                    value, marker = _type_value(field.strip(), keyword)
                     comment = None
-                elif value_comment.find("'", 0, idx) == -1:
-                    value_str = value_comment[:idx].strip()
-                    comment = value_comment[idx + 1 :].strip()
+                elif field.find("'", 0, idx) == -1:
+                    value, marker = _type_value(field[:idx].strip(), keyword)
+                    comment = field[idx + 1 :].strip()
                 else:
-                    value_str, comment = _split_value_comment(value_comment)
-                # LONGSTRN marker: the '&' is stripped; a CONTINUE card must
-                # follow (restored if it does not).
-                value, value_ends_ampersand = _type_value(value_str, keyword)
-
-                # A repeated keyword keeps its first value, as read_header
-                # and CFITSIO's keyword reads do.
-                if keyword not in header:
-                    header[keyword] = value
-                    # A blank name is no CONTINUE target, as in read_header.
-                    if keyword and isinstance(value, str):
-                        last_string_keyword = keyword
-                        # A quoted value ending in '&' expects a CONTINUE card
-                        # next; a non-string value cannot start a chain.
-                        pending_ampersand_keyword = (
-                            keyword if value_ends_ampersand else None
-                        )
-                    else:
-                        pending_ampersand_keyword = None
-                    if comment:
-                        header[f"{keyword}_COMMENT"] = comment
-                elif keyword and isinstance(value, str):
-                    last_string_keyword = ""
-            elif startswith(card, "CONTINUE"):
-                if last_string_keyword:
-                    # CONTINUE: append the segment to the preceding string
-                    # value. Per the FITS standard, trailing blanks of each
-                    # segment are dropped before concatenation.
-                    segment_raw = card[8:]
-                    comment_start = _find_comment_separator(segment_raw)
-                    if comment_start != -1:
-                        segment = segment_raw[:comment_start].strip()
-                    else:
-                        segment = segment_raw.strip()
-                    # The marker means "more coming": it is notation, not
-                    # content (a comment after the quote must not hide it
-                    # — detection uses the stripped value field).
-                    seg_value, has_marker = _split_longstr(segment)
-                    prev = header.get(last_string_keyword)
-                    if isinstance(prev, str):
-                        header[last_string_keyword] = prev + seg_value
-                    # Each non-final LONGSTRN segment itself ends in '&', so
-                    # the chain stays open only while that marker is present
-                    # on the just-consumed card; a blank segment closes it.
-                    pending_ampersand_keyword = (
-                        last_string_keyword if has_marker else None
-                    )
-                elif last_string_keyword is None and "CONTINUE" not in header:
-                    # An orphan keeps its own card: its segment, first wins.
-                    header["CONTINUE"] = cls._parse_card(card)[1]
+                    value_str, comment = _split_value_comment(field)
+                    value, marker = _type_value(value_str, keyword)
+            elif card.startswith("HIERARCH") and "=" in card:
+                # ESO convention: the full long keyword with a typed value,
+                # without a KEY_COMMENT.
+                keyword, value, marker, _comment = _hierarch_value(card[8:])
+                comment = None
             else:
-                # No equals sign - might be a comment-only keyword
+                # A text card without a value: a repeat keeps the first.
                 keyword = card[:8].strip()
-                if keyword == "HIERARCH" and "=" in card[8:]:
-                    # ESO convention: the full long keyword with a typed
-                    # value, as _parse_hierarch_card gives it.
-                    hier_key, value, marker, _comment = _hierarch_value(card[8:])
-                    if hier_key not in header:
-                        header[hier_key] = value
-                        if isinstance(value, str):
-                            last_string_keyword = hier_key
-                            if marker:
-                                pending_ampersand_keyword = hier_key
-                    elif isinstance(value, str):
-                        last_string_keyword = ""
-                elif keyword and keyword not in header:
-                    # A text card without a value: a repeat keeps the first.
+                if keyword and keyword not in header:
                     header[keyword] = card[8:].strip()
-
-        if pending_ampersand_keyword is not None:
+                continue
+            # A string value is a CONTINUE target unless its name is blank,
+            # as for read_header.
+            if keyword not in header:
+                header[keyword] = value
+                if comment:
+                    header[f"{keyword}_COMMENT"] = comment
+                if keyword and isinstance(value, str):
+                    target = keyword
+                    if marker:
+                        pending = keyword
+            elif keyword and isinstance(value, str):
+                target = ""
+        if pending is not None:
             # Text without an END card: no CONTINUE card followed either.
-            header[pending_ampersand_keyword] += "&"
+            header[pending] += "&"
         return header
 
     @classmethod
@@ -258,26 +190,18 @@ class FastHeaderParser:
 
         keyword = card[:8].strip()
         if keyword == "CONTINUE":
-            # A long string segment: unquoted, its comment split off.
-            segment, comment = _split_value_comment(card[8:])
-            return keyword, _parse_string_value(segment), comment
-        if keyword == "HIERARCH":
+            # A long string segment, alone: it keeps its '&'.
+            text, marker, comment = _continue_segment(card)
+            return keyword, text + "&" if marker else text, comment
+        if keyword == "HIERARCH" and "=" in card:
             # ESO convention: ``HIERARCH ESO TEL AMBI TEMP = 12.5 / c``
             # exposes the full dotted name as the keyword with a typed
             # value, instead of a raw "HIERARCH" -> text mapping.
-            return cls._parse_hierarch_card(card)
+            key, value, marker, comment = _hierarch_value(card[8:])
+            return key, value + "&" if marker else value, comment
         if keyword:
             return keyword, card[8:].strip(), None
         return None, None, None
-
-    @classmethod
-    def _parse_hierarch_card(cls, card: str) -> tuple[str, Any, Optional[str]]:
-        """Parse an ESO HIERARCH card into ``(full_keyword, value, comment)``."""
-        rest = card[8:]
-        if "=" not in rest:
-            return "HIERARCH", rest.strip(), None
-        key, value, marker, comment = _hierarch_value(rest)
-        return key, value + "&" if marker else value, comment
 
     @classmethod
     def _find_comment_separator(cls, value_comment: str) -> int:
@@ -450,6 +374,19 @@ def _split_longstr(field: str) -> tuple[str, bool]:
     return value, False
 
 
+def _continue_segment(card: str) -> tuple[str, bool, Optional[str]]:
+    """``(text, marker, comment)`` of a CONTINUE card's long string segment.
+
+    ``marker`` is whether the segment ends in the LONGSTRN ``&``, which
+    ``text`` then lacks (see _split_longstr). Per the FITS standard the
+    trailing blanks of a segment are dropped before concatenation; a blank
+    segment carries no marker, so it closes the chain.
+    """
+    segment, comment = _split_value_comment(card[8:])
+    text, marker = _split_longstr(segment)
+    return text, marker, comment
+
+
 def _complex_part(text: str) -> float:
     """One part of a complex pair, a FITS number (``-2.5D-1`` included)."""
     number = _parse_fits_number(text)
@@ -471,19 +408,6 @@ def fast_parse_header(header_string: str) -> Dict[str, Any]:
     return FastHeaderParser.parse_header_string(header_string)
 
 
-def _value_field(card: str) -> Optional[str]:
-    """Value text (comment removed) of a ``KEY = ...`` or HIERARCH card, else None."""
-    if len(card) > 8 and card[8] == "=":
-        raw = card[9:]
-    elif card.startswith("HIERARCH") and "=" in card[8:]:
-        rest = card[8:]
-        raw = rest[rest.find("=") + 1 :]
-    else:
-        return None
-    cpos = FastHeaderParser._find_comment_separator(raw)
-    return (raw[:cpos] if cpos != -1 else raw).strip()
-
-
 def fast_parse_header_cards(
     header_string: str,
 ) -> list[tuple[str, Any, str]]:
@@ -497,90 +421,71 @@ def fast_parse_header_cards(
         when no comment separator was found on the card.
     """
     cards: list[tuple[str, Any, str]] = []
-    str_len = len(header_string)
-    # Index into cards of the last string-valued card; LONGSTRN '&' chains
-    # and bare CONTINUE cards extend its value.
-    last_value_index = -1
-    # Index of a card whose quoted value ended in '&' (LONGSTRN marker). The
-    # marker is dropped and restored only if no CONTINUE card follows.
-    pending_ampersand = -1
-    for i in range(0, str_len, 80):
+    append = cards.append
+    # Index of the card whose string value a CONTINUE card extends; -1 makes
+    # the card an orphan. Only the card right before can be the target: a
+    # number, COMMENT or blank card in between makes it an orphan.
+    target = -1
+    # Index of a card whose LONGSTRN '&' was dropped for a CONTINUE card that
+    # should follow; restored when none does.
+    pending = -1
+    for i in range(0, len(header_string), 80):
         card = header_string[i : i + 80]
+        if card.startswith("CONTINUE") and card[8:9] != "=":
+            text, marker, comment = _continue_segment(card)
+            if target == -1:
+                # Orphan CONTINUE card (malformed): keep it visible as is.
+                append(("CONTINUE", text + "&" if marker else text, comment or ""))
+                continue
+            key, value, note = cards[target]
+            # A comment on a CONTINUE card belongs to the keyword (writers
+            # put a long value's comment on the last segment).
+            if comment:
+                note = f"{note} {comment}" if note else comment
+            cards[target] = (key, value + text, note)
+            pending = target if marker else -1
+            continue
+        # Any other card ends the chain: a pending '&' is text after all.
+        if pending != -1:
+            key, value, note = cards[pending]
+            cards[pending] = (key, value + "&", note)
+            pending = -1
+        target = -1
         if card.startswith("END     "):
             break
-        # A long string segment; ``CONTINUE= `` is a value card (CFITSIO).
-        segment_card = card.startswith("CONTINUE") and card[8:9] != "="
-        if not segment_card:
-            # Only the card right before a CONTINUE can be its target: a
-            # number, COMMENT or blank card in between makes it an orphan.
-            last_value_index = -1
         if not card or card.isspace():
             continue
+        if card[0] == " ":
+            # A keyword starts in column 1 (FITS 4.0 §4.1.2.1): `` BSCALE =``
+            # is commentary with a blank name, as CFITSIO reads it.
+            append(("", card[8:].rstrip(), ""))
+            continue
         if card.startswith(("HISTORY ", "COMMENT ")):
-            # Commentary, even with '=' in column 9 (as CFITSIO reads it):
-            # the same (keyword, text, "") _parse_card returns, without the
-            # value-card machinery (headers with 100k HISTORY lines). Such a
-            # card is never a CONTINUE target.
-            if pending_ampersand != -1:
-                pk, pv, pc = cards[pending_ampersand]
-                cards[pending_ampersand] = (pk, pv + "&", pc)
-                pending_ampersand = -1
-            cards.append((card[:7], card[8:].strip(), ""))
+            # Commentary, even with '=' in column 9 (as CFITSIO reads it).
+            append((card[:7], card[8:].strip(), ""))
             continue
         if len(card) < 80:
             card = card.ljust(80)
-        kw, val, comment = FastHeaderParser._parse_card(card)
-        if kw is None:
+        if card[8] == "=":
+            keyword = card[:8].strip()
+            value_str, comment = _split_value_comment(card[9:])
+            value, marker = _type_value(value_str, keyword)
+        elif card.startswith("HIERARCH") and "=" in card:
+            keyword, value, marker, comment = _hierarch_value(card[8:])
+        else:
+            # A text card without a value; a blank name is no card at all.
+            keyword = card[:8].strip()
+            if keyword:
+                append((keyword, card[8:].strip(), ""))
             continue
-
-        if segment_card:
-            if last_value_index != -1 and isinstance(cards[last_value_index][1], str):
-                pk, pv, pc = cards[last_value_index]
-                # Chain state must be decided on the VALUE field only: a
-                # trailing comment (``CONTINUE 'more &' / note``) must not
-                # hide the LONGSTRN ``&'`` marker.
-                raw_field = card[8:]
-                cpos = FastHeaderParser._find_comment_separator(raw_field)
-                seg_field = (raw_field[:cpos] if cpos != -1 else raw_field).strip()
-                # A segment that continues the chain: its own marker is
-                # notation, not content.
-                seg_val, has_marker = _split_longstr(seg_field)
-                # A comment on a CONTINUE card belongs to the keyword (writers
-                # put a long value's comment on the last segment).
-                if comment:
-                    pc = f"{pc} {comment}" if pc else str(comment)
-                cards[last_value_index] = (pk, pv + seg_val, pc)
-                pending_ampersand = last_value_index if has_marker else -1
-            else:
-                # Orphan CONTINUE card (malformed): keep it visible as-is.
-                cards.append((kw, val, "" if comment is None else str(comment)))
-            continue
-
-        if pending_ampersand != -1:
-            # The '&' was not continued: it is part of the value.
-            pk, pv, pc = cards[pending_ampersand]
-            cards[pending_ampersand] = (pk, pv + "&", pc)
-            pending_ampersand = -1
-        cards.append((kw, val, "" if comment is None else str(comment)))
-        # Value cards only (``KEY = ...`` or ``HIERARCH ... = ...``): COMMENT,
-        # HISTORY and other text cards are never continued.
-        value_field = _value_field(card)
-        if kw and isinstance(val, str) and value_field is not None:
-            last_value_index = len(cards) - 1
-            # LONGSTRN marker detection on the VALUE field only: a comment
-            # after the closing quote must not hide the ``&'`` marker.
-            stripped, has_marker = _split_longstr(value_field)
-            if has_marker:
-                # Drop the '&' from the stored value; a CONTINUE card must
-                # follow (restored if it does not).
-                cards[last_value_index] = (
-                    kw,
-                    stripped,
-                    "" if comment is None else str(comment),
-                )
-                pending_ampersand = last_value_index
-    if pending_ampersand != -1:
-        # The '&' was not continued: it is part of the value.
-        pk, pv, pc = cards[pending_ampersand]
-        cards[pending_ampersand] = (pk, pv + "&", pc)
+        append((keyword, value, comment or ""))
+        # A blank name is no CONTINUE target.
+        if keyword and isinstance(value, str):
+            target = len(cards) - 1
+            if marker:
+                pending = target
+    if pending != -1:
+        # Text without an END card: no CONTINUE card followed either.
+        key, value, note = cards[pending]
+        cards[pending] = (key, value + "&", note)
     return cards
