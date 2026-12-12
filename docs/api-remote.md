@@ -289,6 +289,12 @@ local tier).
   being fetched are never evicted. A reader that already opened an evicted
   file keeps reading it; pin a working set (`stage(pin=True)`,
   `torchfits cache pin`) so eviction never removes it from under a job.
+- **Damaged entries.** Each resolve checks an entry's size and modification
+  time, and walks its headers again when they changed. A torchfits dataset
+  skips that check on warm epochs while the entry's directory is unchanged.
+  Instead, when its read finds the entry gone (`FileNotFoundError`) or cut
+  short in place (`TruncatedFITSError`), it resolves the entry again, which
+  fetches it again, and retries the read once.
 - **Full disk.** `ENOSPC`/`EDQUOT` during a fetch removes the partial file,
   evicts least recently used entries and retries once; then it raises
   `torchfits.CacheFullError`.

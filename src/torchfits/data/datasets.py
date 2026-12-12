@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator, Sequence, TypeVar
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
+from .._errors import TruncatedFITSError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from .._worker_threads import share_cpus_in_worker
 from .remote import (
@@ -382,12 +383,17 @@ _R = TypeVar("_R")
 def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
     """``load(local path of item idx)``, resolving a remote item once more if
     its cached copy vanished in between (evicted or removed by another
-    process): warm epochs trust entries this process verified without a
-    ``stat`` per item (see ``_cache_store.quietly_verified``)."""
+    process) or was cut short in place.
+
+    Warm epochs trust entries this process verified without a ``stat`` per
+    item (see ``_cache_store.quietly_verified``), and a copy cut in place
+    keeps its directory's signature. The resolve that follows checks the
+    copy again, so a cut one is fetched again instead of failing every
+    later read (GitHub #298)."""
     path = _item_read_path(dataset, idx, quiet=True)
     try:
         return load(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, TruncatedFITSError):
         source = dataset.files[idx]
         if path == source or not is_remote_url(source):
             raise

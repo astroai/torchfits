@@ -837,6 +837,34 @@ def test_warm_epochs_trust_verified_entries_and_survive_their_removal(
     assert np.asarray(got).shape[-1] == 3002
 
 
+def test_a_verified_entry_cut_in_place_is_fetched_again(server, cache, monkeypatch):
+    """A cached copy cut short in place keeps its directory's signature, so
+    warm epochs still trust it. The dataset's read raises TruncatedFITSError
+    on it, and the dataset drops the copy and fetches it again, as it does
+    for a copy that vanished. Before the fix, every later read of the item
+    raised TruncatedFITSError (GitHub #298)."""
+    from torchfits.data import FitsImageDataset
+
+    base, log = server
+    urls = [f"{base}/cut{i}.fits?k=61&size={3000 + i}" for i in range(3)]
+    ds = FitsImageDataset(urls, hdu=0, return_label=False)
+    first = [ds[i] for i in range(3)]
+    monkeypatch.setattr(store, "_DIR_RECHECK_S", 3600.0)
+    [ds[i] for i in range(3)]  # warm: the directory signature is learned
+    hits = len(fault.hits(log))
+    entry = Path(remote.cache_path_for_url(urls[1]))
+    assert entry.stat().st_size == 3 * 2880
+    with entry.open("r+b") as handle:
+        handle.truncate(2880 + 1000)  # inside the data, in place
+    assert store.quietly_verified(entry)  # its directory did not change
+
+    assert torch_equal(ds[1], first[1])
+    assert len(fault.hits(log)) == hits + 1
+    assert entry.stat().st_size == 3 * 2880
+    assert torch_equal(ds[1], first[1])
+    assert len(fault.hits(log)) == hits + 1  # trusted again, not fetched
+
+
 def torch_equal(a, b) -> bool:
     import torch
 

@@ -826,10 +826,12 @@ _verified: dict[str, tuple[int, int]] = {}
 _verified_lock = threading.Lock()
 
 
-# Entries are only ever created, replaced (rename) or removed -- never
-# rewritten in place -- so while a tier directory's own (inode, mtime) is
-# unchanged, no entry in it changed either. Warm epochs check that once per
-# directory and second instead of stat-ing every file.
+# torchfits only ever creates, replaces (rename) or removes entries, never
+# rewrites one in place, so while a tier directory's own (inode, mtime) is
+# unchanged, no entry in it was replaced or removed. Warm epochs check that
+# once per directory and second instead of stat-ing every file. Another
+# program can still cut an entry short in place; datasets._read_item then
+# resolves it again when its read fails (GitHub #298).
 _DIR_RECHECK_S = 1.0
 _dir_sigs: dict[str, tuple[tuple[int, int] | None, float]] = {}
 # Entry -> (its directory, the directory signature under which it was last
@@ -872,8 +874,9 @@ def quietly_verified(dest: Path | str) -> bool:
     """:func:`is_verified`, without the ``stat`` while *dest*'s directory has
     not changed since the entry was last found unchanged (see
     :func:`_dir_sig`): one ``stat`` of the directory a second, not one per
-    entry. An entry removed in that second is still answered verified; its
-    reader then fails to open it and resolves it again."""
+    entry. An entry removed in that second, or cut short in place at any
+    time, is still answered verified; its reader then fails to read it and
+    resolves it again."""
     key = os.fspath(dest)
     quiet = _quiet_since.get(key)
     if quiet is not None and _dir_sig(quiet[0]) == quiet[1]:
