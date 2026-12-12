@@ -862,7 +862,7 @@ Set them before starting workers, so every process inherits the same policy.
 | `TORCHFITS_RANGE_CACHE_TTL` | `60` | Seconds a cached remote file's version (size, `ETag`, `Last-Modified`) is trusted before the next read re-validates it with one small request; `0` re-validates on every read. Every ranged fetch also carries `If-Range` |
 | `TORCHFITS_HTTP_PARTIAL` | `1` | `0` turns partial HTTP(S) reads off: reads of an `http(s)://` URL download the whole file again (CFITSIO's driver, or the remote cache for cutouts) |
 | `TORCHFITS_HTTP_RANGE_WORKERS` | `8` | Concurrent ranged GETs one partial read issues (keep-alive connections per host) |
-| `TORCHFITS_HTTP_TIMEOUT` | `120` | HTTP(S) download / Range timeout in seconds. Must be a positive, finite number; anything else (a typo like `30s`, or `0`, a negative, `nan`, `inf`) is ignored with a `UserWarning` naming the value and the fallback |
+| `TORCHFITS_HTTP_TIMEOUT` | `120` | HTTP(S) download / Range timeout in seconds, and how long a `vos:` / `vault:` transfer or node lookup may go without progress. Must be a positive, finite number; anything else (a typo like `30s`, or `0`, a negative, `nan`, `inf`) is ignored with a `UserWarning` naming the value and the fallback |
 | `TORCHFITS_HTTP_AUTHORIZATION` | unset | Full `Authorization` header value for remotes (wins over `_TOKEN`) |
 | `TORCHFITS_HTTP_TOKEN` | unset | Sent as `Authorization: Bearer <token>` when `_AUTHORIZATION` is unset |
 | `TORCHFITS_LOCAL_CACHE` | auto-detected | Node-local fast cache tier for remote files. Unset: `$SLURM_TMPDIR/torchfits-cache`, the per-job `$TMPDIR` under PBS/LSF/SGE, or CANFAR `/scratch/torchfits-cache`, else none. A path forces one; `off` disables it (see [Remote sources and caching](api-remote.md)) |

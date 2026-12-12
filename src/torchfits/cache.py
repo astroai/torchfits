@@ -230,7 +230,8 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 # Names data.remote creates: ``<sha256[:32]><suffix>`` plus its
-# ``.partial``/``.partial.meta`` siblings and the ``.<name>.lock`` file.
+# ``.partial``/``.partial.meta`` siblings, the ``.<name>.lock`` file and a
+# vos download's ``.<name>.partial.work`` directory.
 _REMOTE_DOWNLOAD_NAME = re.compile(r"^\.?[0-9a-f]{32}\.[^/]+$")
 
 
@@ -240,12 +241,19 @@ def _remove_remote_downloads(directory: Path) -> None:
         entries = list(directory.iterdir())
     except OSError:
         return
+    from torchfits._sources.base import WORK_SUFFIX
+
     for entry in entries:
         if not _REMOTE_DOWNLOAD_NAME.match(entry.name):
             continue
         try:
-            if entry.is_file() and not entry.is_symlink():
+            if entry.is_symlink():
+                continue
+            if entry.is_file():
                 entry.unlink()
+            elif entry.name.endswith(WORK_SUFFIX) and entry.is_dir():
+                # A vos download's attempts (see _sources.base.work_root).
+                shutil.rmtree(entry, ignore_errors=True)
         except OSError:
             pass
 

@@ -21,7 +21,9 @@ import http.client
 import os
 import random
 import re
+import shutil
 import socket
+import stat as stat_module
 import threading
 import time
 import urllib.error
@@ -436,6 +438,42 @@ def write_resume_state(path: Path, text: str) -> None:
         os.close(fd)
 
 
+#: This host's name, reduced to characters safe in a file name: partial
+#: downloads on a shared filesystem carry it.
+HOST_TOKEN = "".join(
+    c if c.isalnum() or c in "-_" else "_" for c in socket.gethostname()
+)[:64]
+
+#: Suffix of a partial download's work root (see :func:`work_root`).
+WORK_SUFFIX = ".work"
+
+
+def work_root(tmp: Path) -> Path:
+    """The hidden directory beside the partial download *tmp* where a source
+    whose client writes files of its own (``vos``) keeps one directory per
+    attempt. The cache store counts its bytes with the partial's and removes
+    it with the partial (``remove_work_root``)."""
+    return tmp.with_name(f".{tmp.name}{WORK_SUFFIX}")
+
+
+def remove_work_root(tmp: Path) -> None:
+    shutil.rmtree(work_root(tmp), ignore_errors=True)
+
+
+def tree_bytes(path: str | os.PathLike[str]) -> int:
+    """Bytes in the regular files under *path* (0 when it is gone)."""
+    total = 0
+    for top, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(top, name))
+            except OSError:
+                continue
+            if stat_module.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
 _checked_dirs: set[str] = set()
 
 # flock() errors meaning "this filesystem has no flock" (Lustre mounted with
@@ -657,6 +695,12 @@ def http_status(exc: BaseException) -> int | None:
     return None
 
 
+def is_transient_status(status: int) -> bool:
+    """An HTTP status a retry may cure: 408, 425, 429, 500, 502, 503,
+    504, 507 or 509."""
+    return status in _TRANSIENT_HTTP
+
+
 def is_transient(exc: BaseException) -> bool:
     """True for failures a retry may cure: dropped connections, timeouts,
     throttling and 5xx. Never for SSRF blocks, 4xx, integrity failures, or
@@ -669,7 +713,7 @@ def is_transient(exc: BaseException) -> bool:
         return True
     status = http_status(exc)
     if status is not None:
-        return status in _TRANSIENT_HTTP
+        return is_transient_status(status)
     if isinstance(exc, (http.client.IncompleteRead, http.client.RemoteDisconnected)):
         return True
     if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):

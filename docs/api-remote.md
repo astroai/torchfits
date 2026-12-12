@@ -371,7 +371,17 @@ so a changed source restarts instead of mixing versions). Missing objects,
 once with `FileNotFoundError` or `PermissionError`. VOSpace (`vos:`,
 `vault:`) copies follow the same policy: the `vos` client's transfer errors,
 dropped connections, timeouts and `5xx` are retried, a missing node raises
-`FileNotFoundError` and refused credentials `SourceAuthError`.
+`FileNotFoundError` and refused credentials `SourceAuthError`, and what still
+fails after the retries raises `torchfits.TransientFetchError` naming the URI
+and the host that failed. The `vos` client and cadcutils set no overall
+deadline and retry a `503` for minutes on their own, so torchfits also bounds
+a `vos:` or `vault:` transfer, and the node lookup before it: one that makes
+no progress for `TORCHFITS_HTTP_TIMEOUT` seconds is abandoned and retried.
+The client writes its own partial file, and resumes it where the service
+allows: each attempt keeps it in a directory of its own beside the entry
+(`.<entry>.partial.work/`), so a transfer that failed, or whose process was
+killed, resumes on the next attempt, and one that was abandoned, which may
+still be writing, is never resumed.
 The byte-range requests of partial reads (`torchfits.read(url)`,
 `read_subset`, the header readers, table reads and scans) follow the same
 policy: a dropped connection, a truncated or stalled body, `429` and `5xx`

@@ -6,11 +6,13 @@ caches stay valid -- where ``key`` is the source's canonical, secret-free URI.
 Beside an entry live its hidden sidecar ``.<name>.json`` (source URI, the
 version it was fetched at, size, pin flag; its mtime is the LRU clock), its
 lock ``.<name>.lock`` and, while a transfer runs, ``<name>[.<host>].partial``
-plus ``.partial.meta`` (resume validators). An entry is identified by its
-source URI and validated against the source version recorded in the sidecar;
-a filesystem copy is validated by its own size and mtime (stamped with the
-source's, see :func:`file_entry_is_current`), and a small FITS one has no
-sidecar unless pinned and no lock file of its own (:func:`fill_small_file`).
+plus ``.partial.meta`` (resume validators), or for a ``vos`` transfer the
+``.<partial name>.work`` directory of its attempts (``_sources.base.work_root``).
+An entry is identified by its source URI and validated against the source
+version recorded in the sidecar; a filesystem copy is validated by its own
+size and mtime (stamped with the source's, see :func:`file_entry_is_current`),
+and a small FITS one has no sidecar unless pinned and no lock file of its own
+(:func:`fill_small_file`).
 
 Tiers. The *shared* tier is :func:`torchfits.cache.remote_cache_root`
 (``TORCHFITS_REMOTE_CACHE`` or ``$TORCHFITS_CACHE_DIR/remote``): it persists
@@ -46,7 +48,6 @@ import json
 import logging
 import os
 import secrets
-import socket
 import stat as stat_module
 import threading
 import time
@@ -435,9 +436,7 @@ def lock_path(entry: Path) -> Path:
     return entry.parent / f".{entry.name}.lock"
 
 
-_HOST_TOKEN = "".join(
-    c if c.isalnum() or c in "-_" else "_" for c in socket.gethostname()
-)[:64]
+_HOST_TOKEN = _base.HOST_TOKEN
 
 
 def partial_path(entry: Path) -> Path:
@@ -1130,7 +1129,12 @@ def tier_usage(tier: Tier) -> int:
     except OSError:
         return 0
     for item in scan:
-        if item.name.startswith(".") or len(item.name) < 33:
+        if item.name.startswith("."):
+            # A vos download's attempts (_base.work_root) hold its partial.
+            if item.name.endswith(_base.WORK_SUFFIX):
+                total += _base.tree_bytes(item.path)
+            continue
+        if len(item.name) < 33:
             continue
         try:
             if item.is_file(follow_symlinks=False):
@@ -1223,6 +1227,7 @@ def set_pinned(entry: Path, pinned: bool) -> None:
 def _cleanup_partial(tmp: Path) -> None:
     tmp.unlink(missing_ok=True)
     Path(str(tmp) + ".meta").unlink(missing_ok=True)
+    _base.remove_work_root(tmp)
 
 
 # fetch_with_retries() installs a per-thread hook here that every

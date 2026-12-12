@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Raise TruncatedFITSError for a cut table data unit
 - io: Check a compressed cutout against its table's extent
 - data: Fetch again a cached copy cut short in place (#298)
+- remote: Bound vos transfers and type their transient errors (#290)
 
 ## [1.4.1rc1] — 2026-12-12
 

@@ -1400,7 +1400,8 @@ are separate from `clear_file_cache` / `get_cache_performance`.
 `TORCHFITS_CACHE_DIR` directory. A `TORCHFITS_REMOTE_CACHE` or
 `TORCHFITS_SAMPLE_CACHE` directory outside that root is never deleted: from
 the remote one only torchfits' own download files (`<hash>.<ext>` and their
-`.partial` / `.lock` siblings) are removed, and the sample one is left
+`.partial` / `.lock` siblings, and a `vos` transfer's `.partial.work`
+directory) are removed, and the sample one is left
 untouched, so pointing either at a shared directory such as `$HOME` cannot
 lose your files. Remote-capable image, tensor, cube, and spectrum datasets
 accept `cache_dir=` to override the remote root; see

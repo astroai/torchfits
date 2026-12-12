@@ -223,6 +223,15 @@ Check the items below if you read ASCII tables, unsigned images that have a
 
 **Errors**
 
+- A `vos:` or `vault:` transfer, or the node lookup before it, that makes no
+  progress for `TORCHFITS_HTTP_TIMEOUT` seconds (default 120) is abandoned
+  and retried. Dropped connections, timeouts and `5xx` answers are retried
+  like those of other sources, and what still fails raises
+  `TransientFetchError` naming the URI and the host. A missing node raises
+  `FileNotFoundError` and a refused credential `SourceAuthError` (a
+  `PermissionError`). 1.4.0 raised the `vos` client's or cadcutils' own
+  exception, or waited on cadcutils' own retries, which take many minutes
+  on a dead service.
 - `write_subset` on a zip-, pack- or LZH-compressed file raises
   `ValueError` naming the compression, as `update_header` does; 1.4.0
   raised `RuntimeError("Failed to open FITS file")`. Reading such a file
