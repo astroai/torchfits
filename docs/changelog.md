@@ -197,6 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Check a binary I8 column as a 16-bit integer
 - table: Honour a caller TZERO on int8 variable-length cells
 - table: Keep a caller's TZERO on every batch of a table stream
+- table: Insert int8 and unsigned columns into ASCII tables
 
 ## [1.4.0] — 2026-12-06
 

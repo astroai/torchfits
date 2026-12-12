@@ -62,12 +62,41 @@ def test_replace_column_infers_offset_convention(tmp_path, dt, tform, tzero, tdt
     assert got.tolist() == _values(dt)[::-1].tolist()
 
 
-@pytest.mark.parametrize("dt", [np.uint16, np.int8])
-def test_ascii_table_still_refuses_offset_dtypes(tmp_path, dt):
+@pytest.mark.parametrize(
+    ("dt", "values", "tform"),
+    [
+        (np.int8, [-128, 1, 127], "I6"),
+        (np.uint16, [0, 1, 65535], "I11"),
+        (np.uint32, [0, 1, 2**32 - 1], "I20"),
+        (np.uint64, [0, 1, 2**40], "I20"),
+    ],
+)
+@pytest.mark.parametrize("as_torch", [False, True])
+def test_ascii_table_takes_offset_dtypes_as_table_write_does(
+    tmp_path, dt, values, tform, as_torch
+):
+    # insert_column refused these on an ASCII table, although table.write
+    # writes them: their values, in a signed Iw field (no TZERO convention).
+    arr = np.array(values, dtype=dt)
+    column = torch.from_numpy(arr) if as_torch else arr
     path = str(tmp_path / "a.fits")
     table.write(path, {"X": np.arange(3)}, table_type="ascii")
-    with pytest.raises(ValueError, match="ASCII table"):
-        table.insert_column(path, "U", _values(dt))
+    table.insert_column(path, "U", column)
+    written = str(tmp_path / "w.fits")
+    table.write(written, {"X": np.arange(3), "U": column}, table_type="ascii")
+    for p in (path, written):
+        header = torchfits.read_header(p, 1)
+        assert (header["TFORM2"], header.get("TZERO2")) == (tform, None)
+        assert table.read(p).column("U").to_pylist() == values
+
+
+def test_ascii_table_refuses_uint64_past_int64_as_table_write_does(tmp_path):
+    path = str(tmp_path / "a.fits")
+    table.write(path, {"X": np.arange(2)}, table_type="ascii")
+    before = open(path, "rb").read()
+    with pytest.raises(ValueError, match="ASCII table holds integers up to"):
+        table.insert_column(path, "U", np.array([0, 2**64 - 1], np.uint64))
+    assert open(path, "rb").read() == before
 
 
 def test_insert_column_infers_a_uint8_matrix_as_bytes(tmp_path):

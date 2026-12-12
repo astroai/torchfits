@@ -974,6 +974,9 @@ the values. As in `table.write`, `uint16` / `uint32` / `uint64` values become
 `B` with `TZERO = -128`. On an ASCII table (`XTENSION = 'TABLE'`) the inferred format is an
 ASCII one (`I6`, `I11`, `E25.15`, `A8`, ...); values an ASCII table cannot
 hold (booleans, vectors, complex) raise `ValueError` asking for `format=`.
+An ASCII field has no `TZERO` convention: as in `table.write`, `int8` values
+take `I6`, `uint16` `I11` and `uint32` / `uint64` `I20`, holding the values
+themselves (`uint64` values past `2**63 - 1` raise `ValueError`).
 
 Without `format=`, `replace_column` keeps the column's TFORM unless the new
 values are `uint16` / `uint32` / `uint64` / `int8` and the column does not

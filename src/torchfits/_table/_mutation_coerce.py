@@ -1109,22 +1109,18 @@ def _infer_column_format_for_insert(
     fmt = _infer_binary_column_format(name, values)
     if not ascii_table:
         return fmt
-    dtype = _offset_convention_dtype(values)
-    if dtype is not None:
-        # The TZERO convention is a binary-table one, and the column's
-        # ASCII TFORM is the caller's to give.
-        raise ValueError(
-            f"Column '{name}' has dtype {dtype}, which an ASCII table cannot hold "
-            "without a TZERO offset. Pass format= with an ASCII TFORM (e.g. "
-            "'I11') and values of a signed dtype."
-        )
     # An ASCII table holds scalar I/F/E/D/A fields only; a binary TFORM such
     # as '1D' made the rewrite fail with "Failed to create table".
     repeat, code = fmt[:-1], fmt[-1]
     if code == "A":
         return f"A{repeat or 1}"
     if repeat in ("", "1"):
-        storage = ascii_integer_storage(CODE_DTYPE.get(code, ""))
+        # int8 and the unsigned dtypes (inferred above as their binary TZERO
+        # convention) take the field table.write gives them.
+        dtype = _offset_convention_dtype(values)
+        storage = ascii_integer_storage(
+            CODE_DTYPE.get(code, "") if dtype is None else dtype.name
+        )
         if storage is not None:
             return storage[1]
         if code in _ASCII_FLOAT_TFORM:
