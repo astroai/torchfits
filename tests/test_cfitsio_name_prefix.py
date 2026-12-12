@@ -134,6 +134,37 @@ def test_a_bang_name_is_revalidated_against_the_file_it_reads(tmp_path):
     assert proc.stdout.strip() == "2"
 
 
+_INVALIDATE_BANG_SCRIPT = """
+import os, shutil, sys, torch, torchfits
+import torchfits._C as cpp
+os.chdir(sys.argv[1])
+torchfits.write("one.fits.gz", torch.ones(3))
+shutil.copyfile("one.fits.gz", "!")
+torchfits.write("two.fits.gz", torch.ones(5))
+torchfits.insert_hdu("two.fits.gz", torch.zeros(7), 1)
+assert torchfits.read_num_hdus("!") == 1
+os.replace("two.fits.gz", "!")
+cpp.invalidate_path_caches("!")
+print(torchfits.read_num_hdus("!"))
+"""
+
+
+def test_an_invalidation_of_a_file_named_bang_drops_its_metadata(tmp_path):
+    # "!" opens the file "!" and creates nothing: the invalidation gave up on
+    # the empty name a create would read and kept the opened file's entry.
+    env = dict(os.environ, TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS="3600000")
+    proc = subprocess.run(
+        [sys.executable, "-c", _INVALIDATE_BANG_SCRIPT, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "2"
+
+
 def test_a_header_read_through_a_space_prefixed_name_sees_a_rewrite(
     tmp_path, monkeypatch
 ):

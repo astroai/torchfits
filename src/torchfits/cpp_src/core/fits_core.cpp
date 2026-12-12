@@ -1304,10 +1304,12 @@ void invalidate_shared_meta_for_path(const std::string& filename) {
     std::string bases[2];
     for (const bool created : {false, true}) {
         const std::string stat_path = cfitsio_stat_path(filename, created);
-        if (stat_path.empty()) return;  // URLs are never registered
+        // A URL is never registered; "!" opens a file but creates none.
+        if (stat_path.empty()) continue;
         const std::string spelled = absolute_spelling(stat_path);
         bases[created] = resolve_local_path(spelled.empty() ? stat_path : spelled);
     }
+    if (bases[0].empty() && bases[1].empty()) return;
     std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
     forget_resolved_names();
     g_shared_meta_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1315,7 +1317,7 @@ void invalidate_shared_meta_for_path(const std::string& filename) {
     for (auto it = g_shared_meta.begin(); it != g_shared_meta.end();) {
         const std::string& key = it->first;
         const auto reads = [&key](const std::string& base) {
-            return key.compare(0, base.size(), base) == 0 &&
+            return !base.empty() && key.compare(0, base.size(), base) == 0 &&
                    (key.size() == base.size() || key[base.size()] == '[' ||
                     key[base.size()] == '(');
         };
