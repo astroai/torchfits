@@ -341,6 +341,21 @@ def test_an_edit_opens_a_bang_name_as_a_file_of_that_name(tmp_path, monkeypatch,
     _check_edit(tmp_path, edit, "!x.fits", "!x.fits", "x.fits")
 
 
+@pytest.mark.parametrize("name", ["x.fits ", "x.fits+1", "file:x.fits"])
+@pytest.mark.parametrize("edit", list(_EDITS.values()), ids=list(_EDITS))
+def test_an_edit_changes_the_file_a_read_of_its_name_opens(
+    tmp_path, monkeypatch, edit, name
+):
+    # A read opens these literally (fits_open_diskfile), as a create names
+    # them. The native edits opened them through fits_open_file's extended
+    # syntax instead -- trailing blanks dropped, "+1" as HDU 1, "file:" as
+    # the file driver -- and so changed x.fits.
+    monkeypatch.chdir(tmp_path)
+    _fits_pair(name, "x.fits")
+    assert torchfits.read(name).tolist() == [1.0] * 4
+    _check_edit(tmp_path, edit, name, name, "x.fits")
+
+
 def test_an_append_that_creates_its_file_still_refuses_a_bang(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="starts with '!'"):

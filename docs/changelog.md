@@ -285,6 +285,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - transforms: Read BSCALE and BZERO in header transforms as the read does
 - io: Invert in write_subset the scale the image read applies
 - io: Store NaN in write_subset only as a BLANK the read can null
+- io: Open a plain local name for an edit as a read opens it
 
 ## [1.4.0] — 2026-12-06
 
