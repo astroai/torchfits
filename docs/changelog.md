@@ -189,6 +189,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Read ASCII integer fields with TZERO = 32768 as scaled, not uint16
 - release: Append a changelog bullet before the blank line ending its section
 - io: Keep a bzip2 file compressed when an edit rewrites it
+- cache: Derive the fits layout from a bzip2-wrapped file
 
 ## [1.4.0] — 2026-12-06
 

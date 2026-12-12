@@ -204,6 +204,30 @@ def test_table_hdus_are_copied_or_skipped_and_gzip_bodies_unwrapped(shared, tmp_
     assert _derive(gz, "fits").read_bytes() == plain.read_bytes()
 
 
+def test_stage_decode_fits_unwraps_a_bzip2_body(shared, tmp_path):
+    # The fits layout took plain and gzip sources only: stage(decode="fits")
+    # of x.fits.bz2 raised "needs a plain or gzip FITS file", although
+    # read(), decode="blocks" and the HDU scan all open bzip2.
+    import bz2
+
+    from torchfits._io_engine._hdu_splice import scan_hdus
+    from torchfits._io_engine.paths import has_bz2_support
+
+    if not has_bz2_support():
+        pytest.skip("torchfits built without bzip2 support")
+    plain = tmp_path / "plain.fits"
+    torchfits.write(str(plain), torch.arange(12, dtype=torch.int16).reshape(3, 4))
+    torchfits.insert_hdu(str(plain), torch.rand(30, 20), index=1, compress="RICE_1")
+    src = tmp_path / "plain.fits.bz2"
+    src.write_bytes(bz2.compress(plain.read_bytes()))
+    staged = torchfits.stage(str(src), to=tmp_path / "out", decode="fits")
+    entry = Path(staged.decoded[str(src)])
+    start = scan_hdus(str(plain))[1][0]
+    assert entry.read_bytes()[:start] == plain.read_bytes()[:start]
+    assert "ZIMAGE" not in torchfits.read_header(str(entry), 1)
+    assert _same(torchfits.read(str(entry), hdu=1), torchfits.read(str(plain), hdu=1))
+
+
 def test_blocks_layout_geometry_and_index(shared, tmp_path):
     src = tmp_path / "big.fits"
     data = torch.arange(300 * 1000, dtype=torch.float32).reshape(300, 1000)
@@ -387,19 +411,19 @@ def test_truncated_or_foreign_entries_are_rederived(shared, tmp_path):
     assert _decoded.ensure_derived(_decoded.origin_of(str(src)), "fits")[1]
 
 
-def test_underivable_source_falls_back_to_plain_reads(shared, tmp_path, caplog):
-    import bz2
+def test_underivable_source_falls_back_to_plain_reads(
+    shared, tmp_path, caplog, monkeypatch
+):
+    # A source the layout cannot be derived from (a Unix-compress .Z file,
+    # which CFITSIO reads by name) is still read.
+    def underivable(src, dest):
+        raise ValueError(f"{src}: cannot be decoded")
 
     src = tmp_path / "a.fits"
     torchfits.write(str(src), torch.arange(6.0).reshape(2, 3))
-    bz = tmp_path / "a.fits.bz2"
-    bz.write_bytes(bz2.compress(src.read_bytes()))
-    try:
-        expect = torchfits.read(str(bz))
-    except Exception:
-        pytest.skip("this build cannot read .bz2")
-    ds = FitsImageDataset([str(bz)], cache_layout="fits", return_label=False)
-    assert torch.equal(ds[0], expect.unsqueeze(0))
+    monkeypatch.setattr(_decoded, "write_fits_layout", underivable)
+    ds = FitsImageDataset([str(src)], cache_layout="fits", return_label=False)
+    assert torch.equal(ds[0], torchfits.read(str(src)).unsqueeze(0))
     assert "cannot derive" in caplog.text
 
 

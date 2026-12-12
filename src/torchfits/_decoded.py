@@ -74,6 +74,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from torchfits import _posix
 from torchfits import _cache_store as store
+from torchfits._compression import STREAMED, wrapper_of
 from torchfits._fits_structure import axis_count
 from torchfits._sources.base import (
     CacheFullError,
@@ -522,16 +523,16 @@ def write_fits_layout(src: Path, dest: Path) -> None:
 
     with open(src, "rb") as probe:
         head = probe.read(9)
-    if not (head.startswith(b"SIMPLE  =") or head.startswith(b"\x1f\x8b")):
+    plain_src = head.startswith(b"SIMPLE  =")
+    if not (plain_src or wrapper_of(head) in STREAMED):
         raise ValueError(
-            f"{src}: the 'fits' cache layout needs a plain or gzip FITS file"
+            f"{src}: the 'fits' cache layout needs a plain, gzip or bzip2 FITS file"
         )
     spans = scan_hdus(str(src))
     if not spans:
         raise ValueError(f"{src}: no HDU found")
     from torchfits._table import ztable
 
-    plain_src = head.startswith(b"SIMPLE  =")
     with open(dest, "wb") as out, open_fits_bytes(str(src)) as fh:
         for index, (start, _data_start, end, raw) in enumerate(spans):
             cards = _header_cards(raw)
