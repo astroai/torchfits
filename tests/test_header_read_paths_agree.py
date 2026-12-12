@@ -1,0 +1,304 @@
+"""Every header read path gives the same values and cards for the same text.
+
+A corpus of tricky cards goes through read_header, read(return_header=True)
+(the dict parser), open() HDU headers, their Card lists, the single-card
+parser and an in-place header edit. Each path must agree with read_header,
+and a few values are pinned outright.
+"""
+
+from __future__ import annotations
+
+import shutil
+
+import numpy as np
+import pytest
+
+import torchfits
+import torchfits._core as core
+from torchfits.hdu import Header
+from torchfits.header_parser import (
+    FastHeaderParser,
+    fast_parse_header,
+    fast_parse_header_cards,
+)
+
+CASES: dict[str, list[str | bytes]] = {
+    "complex": [
+        "CPLX1   = (1.0, 2.0)",
+        "CPLX2   = (1.0D0, -2.5D-1)",
+        "CPLX3   = (1, 2) / ints",
+        "CPLX4   = ( 1.5 , -2 )",
+        "CPLX5   = (1.0, abc)",
+        "CPLX6   = (1.0, 2.0, 3.0)",
+        "CPLX7   = (1.0 2.0)",
+        "CPLX8   = '(1.0, 2.0)'",
+        "CPLX9   = (1.0, 2.0) junk",
+        "CPLX10  = ()",
+    ],
+    "numbers": [
+        "DEXP1   = 1.5D3",
+        "DEXP2   = 1D5",
+        "DEXP3   = -2.5d-2",
+        "DEXP4   = 1.5D",
+        "BIGINT  = 123456789012345678901234567890",
+        "NEGZERO = -0",
+        "PLUSINT = +5",
+        "FDOT    = 5.",
+        "DOTF    = .5",
+        "EXPONLY = 1E5",
+        "HEXLIKE = 0x10",
+        "UNDERSC = 1_000",
+        "SPACED  = 1 000",
+        "LEADZ   = 007",
+        "DOTONLY = .",
+        "SIGNONLY= -",
+        "NOSPACE =5",
+        "TRAIL   = 1.0 /",
+        "SLASHES = 1 / c / d",
+    ],
+    "inf_nan": [
+        "INFTOK  = INF",
+        "NANTOK  = NaN",
+        "PINF    = +inf",
+        "NINF    = -Infinity",
+        "QINF    = 'INF'",
+        "HIERARCH ESO INF = INF",
+    ],
+    "logical": [
+        "LOGT    = T",
+        "LOGF    = F / false",
+        "LOGLOW  = t",
+        "LOGTRUE = TRUE",
+        "TELESCOP= T",
+        "OBJECT  = F",
+    ],
+    "strings": [
+        "QUOTE1  = 'O''Brien'",
+        "QUOTE2  = ''''",
+        "QUOTE3  = 'a''b''c' / com",
+        "QUOTE4  = 'slash/in' / comment",
+        "QUOTE5  = 'with ''/'' slash' / c",
+        "EMPTYSTR= ''",
+        "BLANKSTR= '   '",
+        "LEADSP  = '  lead'",
+        "NOCLOSE = 'unterminated",
+        "QJUNK   = 'abc' junk",
+        "QSLASH  = 'a'/c",
+        "QQ      = 'it''s' / it''s",
+        "Q2Q     = '''a'''",
+    ],
+    "empty_values": [
+        "EMPTY   =",
+        "EMPTY2  =                    / only comment",
+        "EMPTY3  = /",
+    ],
+    "string_keywords": [
+        "OBJECT  = M31",
+        "EXTNAME = 12",
+        "CTYPE1  = 5",
+        "DATE    = 2020",
+        "ORIGIN  = (1, 2)",
+        "INSTRUME= 1.5D0",
+    ],
+    "amp_chain": ["AMP     = 'abc&'", "CONTINUE  'def'"],
+    "amp_then_blanks": ["AMP     = 'abc& '", "CONTINUE  'def& '", "CONTINUE  'ghi'"],
+    "amp_not_continued": ["AMP     = 'abc&'", "NEXT    = 1"],
+    "amp_comments": ["AMP     = 'abc&' / first", "CONTINUE  'def' / second"],
+    "amp_empty_segment": ["AMP     = 'a&'", "CONTINUE  ''", "AFTER   = 2"],
+    "amp_at_end": ["AMP     = 'a&'", "CONTINUE  'b&'"],
+    "bare_continue": ["AMP     = 'x'", "CONTINUE  'y'"],
+    "amp_twice": ["AMP     = 'a&&'", "CONTINUE  'b'"],
+    "amp_only": ["AMP     = '&'", "CONTINUE  'b'"],
+    "amp_numeric_text": ["AMP     = '12345&'", "CONTINUE  '678'"],
+    "amp_complex_text": ["AMP     = '(1,2)&'", "CONTINUE  'x'"],
+    "amp_unquoted_segment": ["AMP     = 'a&'", "CONTINUE  b c"],
+    "amp_quoted_segment": ["AMP     = 'a&'", "CONTINUE  'it''s'"],
+    "amp_slash_segment": ["AMP     = 'a&'", "CONTINUE  'x/y' / c"],
+    "amp_string_keyword": ["OBJECT  = 'long object &'", "CONTINUE  'name'"],
+    "amp_repeated_first": [
+        "AMP     = 'first&'",
+        "CONTINUE  'more'",
+        "AMP     = 'second'",
+    ],
+    "continue_after_unquoted": ["OBJECT  = M31", "CONTINUE  'more'"],
+    "hierarch": [
+        "HIERARCH ESO A = 1.5",
+        "HIERARCH ESO B = 'str' / c",
+        "HIERARCH ESO C = (1.0, 2.0)",
+        "HIERARCH ESO D = (1.0D0, 2D0)",
+        "HIERARCH ESO E = '(1.0, 2.0)'",
+        "HIERARCH ESO INS FILT1(2) NAME = 'R'",
+        "HIERARCH ESO G = T",
+        "HIERARCH TELESCOP X = 1.5",
+        "HIERARCH ESO L= 5",
+        "HIERARCH  ESO M = 5",
+        "HIERARCH ESO N = 'a/b' / c",
+        "HIERARCH ESO O = 1 / c / d",
+        "HIERARCH ESO P = 'x' = 'y'",
+        "HIERARCH ESO Q = 1D3",
+        "HIERARCH ESO R(1) = (1, 2)",
+        "HIERARCH ESO S = ( 1 , 2 ) / c",
+        "HIERARCH ESO T = 'it''s'",
+        "HIERARCH ESO V = 5 junk",
+        "HIERARCH ESO W = F",
+        "HIERARCH ESO X = t",
+        "HIERARCH ESO Y = ''",
+    ],
+    "hierarch_text": ["HIERARCH NOEQUALS"],
+    "hierarch_chain": ["HIERARCH ESO LONG = 'hier &'", "CONTINUE  'tail' / c"],
+    "hierarch_repeated": ["HIERARCH ESO DUP = 1", "HIERARCH ESO DUP = 2"],
+    "repeated_values": [
+        "DUPKEY  = 1",
+        "DUPKEY  = 2",
+        "DUPSTR  = 'a'",
+        "DUPSTR  = 'b'",
+    ],
+    "high_bit": [
+        b"HIGHV   = 'caf\xe9'",
+        b"HIGHC   = 1 / caf\xe9",
+        b"HIGHN   = 1\xe9",
+        b"HIGHK\xe9  = 1",
+        b"HIGHT     text \xe9 here",
+    ],
+    "text_cards": [
+        "NOVALUE   just text",
+        "lower   = 5",
+        "MIXED   = 'Ok' / C",
+        "KEY_X   = 1",
+        "KEY-Y   = 2",
+    ],
+}
+
+# Values every path must produce, not merely agree on.
+EXPECTED: dict[str, dict[str, object]] = {
+    "complex": {
+        "CPLX2": complex(1.0, -0.25),
+        "CPLX3": complex(1, 2),
+        "CPLX5": "(1.0, abc)",
+        "CPLX8": "(1.0, 2.0)",
+    },
+    "numbers": {
+        "DEXP1": 1500.0,
+        "DEXP2": 100000.0,
+        "DEXP4": "1.5D",
+        "BIGINT": 123456789012345678901234567890,
+    },
+    "inf_nan": {"INFTOK": "INF", "PINF": "+inf", "ESO INF": "INF"},
+    "logical": {"LOGT": True, "LOGF": False, "TELESCOP": "T", "OBJECT": "F"},
+    "strings": {
+        "QUOTE1": "O'Brien",
+        "QUOTE2": "'",
+        "QUOTE5": "with '/' slash",
+        "BLANKSTR": "",
+        "LEADSP": "  lead",
+    },
+    "empty_values": {"EMPTY": None, "EMPTY2": None},
+    "string_keywords": {"EXTNAME": "12", "OBJECT": "M31"},
+    "hierarch": {
+        "ESO C": complex(1.0, 2.0),
+        "ESO D": complex(1.0, 2.0),
+        "ESO E": "(1.0, 2.0)",
+        "ESO INS FILT1(2) NAME": "R",
+        "TELESCOP X": 1.5,
+        "ESO R(1)": complex(1, 2),
+        "ESO Y": "",
+    },
+    "repeated_values": {"DUPKEY": 1, "DUPSTR": "a"},
+    "hierarch_repeated": {"ESO DUP": 1},
+    "high_bit": {"HIGHV": "caf", "HIGHN": 1},
+}
+
+CHAINS = {
+    "amp_chain": "abcdef",
+    "amp_then_blanks": "abcdefghi",
+    "amp_not_continued": "abc&",
+    "amp_comments": "abcdef",
+    "amp_empty_segment": "a",
+    "amp_at_end": "ab&",
+    "bare_continue": "xy",
+    "amp_twice": "a&b",
+    "amp_only": "b",
+    "amp_numeric_text": "12345678",
+    "amp_complex_text": "(1,2)x",
+    "amp_unquoted_segment": "ab c",
+    "amp_quoted_segment": "ait's",
+    "amp_slash_segment": "ax/y",
+    "amp_repeated_first": "firstmore",
+}
+
+PRIMARY = [
+    "SIMPLE  =                    T",
+    "BITPIX  =                   16",
+    "NAXIS   =                    1",
+    "NAXIS1  =                    2",
+]
+
+
+def _write(path, cards) -> str:
+    raw = b"".join(
+        (c if isinstance(c, bytes) else c.encode("ascii")).ljust(80)
+        for c in [*PRIMARY, *cards, "END"]
+    )
+    raw += b" " * (-len(raw) % 2880)
+    path.write_bytes(raw + np.array([3, 4], ">i2").tobytes().ljust(2880, b"\0"))
+    return str(path)
+
+
+def _typed(mapping) -> dict:
+    # 1, 1.0 and True compare equal: compare the types too.
+    return {k: (type(v).__name__, v) for k, v in mapping.items()}
+
+
+def _without_comment_keys(mapping) -> dict:
+    # The dict parser also exposes each card comment as KEY_COMMENT.
+    return {k: v for k, v in mapping.items() if not k.endswith("_COMMENT")}
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_every_read_path_agrees(tmp_path, name):
+    path = _write(tmp_path / f"{name}.fits", CASES[name])
+    text = core.read_header_string(path, 0)
+
+    header = torchfits.read_header(path)
+    want = _typed(header)
+    cards = [tuple(c) for c in header.cards]
+
+    # The parsers behind read(return_header=True) and read_header.
+    assert _typed(_without_comment_keys(fast_parse_header(text))) == want
+    assert [tuple(c) for c in fast_parse_header_cards(text)] == cards
+    assert _typed(Header(fast_parse_header_cards(text))) == want
+
+    _data, from_read = torchfits.read(path, return_header=True)
+    assert _typed(_without_comment_keys(from_read)) == want
+
+    with torchfits.open(path) as hdul:
+        opened = hdul[0].header
+        assert _typed(opened) == want
+        assert [tuple(c) for c in opened.cards] == cards
+
+    edited = tmp_path / f"{name}.edited.fits"
+    shutil.copy(path, edited)
+    torchfits.update_header(str(edited), {"ZZEDIT": 1})
+    after = torchfits.read_header(str(edited))
+    assert [tuple(c) for c in after.cards if c.key != "ZZEDIT"] == cards
+
+    for key, value in EXPECTED.get(name, {}).items():
+        assert _typed({key: header[key]}) == _typed({key: value}), key
+    if name in CHAINS:
+        assert header[CASES[name][0][:8].rstrip()] == CHAINS[name]
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_single_card_parser_agrees(name):
+    """_parse_card types a lone value card as the header parsers do."""
+    for card in CASES[name]:
+        if isinstance(card, bytes) or card.startswith("CONTINUE"):
+            continue
+        text = "".join(c.ljust(80) for c in [*PRIMARY, card, "END"])
+        key, value, comment = FastHeaderParser._parse_card(card.ljust(80))
+        (parsed,) = [c for c in fast_parse_header_cards(text)[4:]]
+        assert (key, _typed({0: value}), comment or "") == (
+            parsed[0],
+            _typed({0: parsed[1]}),
+            parsed[2],
+        )
