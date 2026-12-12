@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 import torch
@@ -156,3 +158,29 @@ def test_file_url_for_another_host_is_not_a_local_file(tmp_path):
     _grouping(group, [("IMAGE", "D", 0, 0, f"file://not-a-host{decoy}", "URL")])
     with pytest.raises(ValueError, match="not-a-host"):
         torchfits.table.group_members(str(group))
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_a_scheme_inside_a_location_is_a_local_member(tmp_path, absolute):
+    # Only a leading scheme is a URL. Any "://" made a location absolute
+    # (a relative one was not joined to the grouping file's directory) and
+    # its member remote, so the EXTNAME was never looked up.
+    folder = tmp_path / "d" / "http:"
+    folder.mkdir(parents=True)
+    flat = folder / "flat.fits"
+    torchfits.write(
+        str(flat),
+        torchfits.HDUList(
+            [
+                torchfits.TensorHDU(header=torchfits.Header({})),
+                _image(9.0, EXTNAME="FLAT"),
+            ]
+        ),
+    )
+    group = tmp_path / "g.fits"
+    torchfits.write(str(group), torchfits.HDUList([_image(0.0)]))
+    location = f"{tmp_path}/d/http://flat.fits" if absolute else "d/http://flat.fits"
+    _grouping(group, [("IMAGE", "FLAT", 0, 0, location, "URL")])
+    (member,) = torchfits.table.group_members(str(group))
+    assert os.path.realpath(member.path) == str(flat)
+    assert member.hdu == 1

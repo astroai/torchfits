@@ -327,3 +327,16 @@ def test_vos_uri_read_is_not_replayed_from_a_same_named_local_file(
     )
     sums = [float(torchfits.read("vault:img.fits").sum()) for _ in range(3)]
     assert sums == [144.0, 144.0, 144.0]
+
+
+def test_a_scheme_inside_a_local_path_is_planned(tmp_path, monkeypatch):
+    # Only a leading scheme is a URL: "d/http://img.fits" reads the local
+    # file d/http:/img.fits, which any "://" kept off the fast path.
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("d/http:")
+    data = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    _write("d/http:/img.fits", data)
+    path = "d/http://img.fits"
+    assert torch.equal(torchfits.read(path), data)
+    _forbid_dispatch(monkeypatch)
+    assert torch.equal(torchfits.read(path), data)

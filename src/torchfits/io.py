@@ -54,7 +54,7 @@ from ._io_engine.hdu_api import read_nrows as _read_nrows_impl
 from ._io_engine.hdu_api import read_num_hdus as _read_num_hdus_impl
 from ._io_engine.hdu_api import read_shape as _read_shape_impl
 from ._io_engine.hdu_api import read_table_info as _read_table_info_impl
-from ._io_engine.paths import is_remote_read_url
+from ._io_engine.paths import has_url_scheme, is_remote_read_url
 from ._io_engine.image_meta import (
     get_image_meta as _get_image_meta_impl,
     resolve_image_mmap as _resolve_image_mmap_impl,
@@ -190,7 +190,7 @@ def read(
         # network driver): there is no local file generation to replay on.
         # ``vos:``/``vault:`` URIs have no "://" but are localized too; the
         # local file that shares their name is not the file they read.
-        and "://" not in path
+        and not has_url_scheme(path)
         and not is_remote_read_url(path)
         and (device == "cpu" or (type(device) is str and _plannable_device(device)))
         and (mode == "auto" or mode == "image")

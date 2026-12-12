@@ -13,7 +13,7 @@ import os
 import urllib.parse
 from typing import Any, NamedTuple
 
-from .._io_engine.paths import coerce_fits_path, file_url_local_path
+from .._io_engine.paths import coerce_fits_path, file_url_local_path, has_url_scheme
 
 _MEMBER_COLUMNS = (
     "MEMBER_XTENSION",
@@ -76,9 +76,9 @@ def _member_path(base: str, location: str | None, uri_type: str | None) -> str:
     # file:///abs, file://localhost/abs and file:/abs name /abs; a file URL
     # for another host is not a local file and raises.
     location = file_url_local_path(location)
-    if "://" in location or os.path.isabs(location):
+    if has_url_scheme(location) or os.path.isabs(location):
         return location
-    if "://" in base:
+    if has_url_scheme(base):
         return urllib.parse.urljoin(base, location)
     return os.path.normpath(os.path.join(os.path.dirname(base), location))
 
@@ -89,7 +89,7 @@ def _find_hdu(
     """Index of the HDU named *name* (and *version*, *xtension*) in *path*."""
     import torchfits
 
-    if "://" in path or not os.path.isfile(path):
+    if has_url_scheme(path) or not os.path.isfile(path):
         # A remote member is not opened (that would download it whole); the
         # caller falls back to MEMBER_POSITION or the EXTNAME.
         return None

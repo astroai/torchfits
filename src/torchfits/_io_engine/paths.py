@@ -216,9 +216,12 @@ _TLS_URL_PREFIXES = ("https", "ftps")
 
 def require_curl_support(path: str) -> None:
     """Raise the actionable error for TLS URLs on builds without libcurl."""
-    lowered = split_clobber_prefix(str(path))[1].lower()
-    scheme, sep, _ = lowered.partition("://")
-    if sep and scheme.startswith(_TLS_URL_PREFIXES) and not has_curl_support():
+    match = _URL_SCHEME.match(split_clobber_prefix(str(path))[1])
+    if (
+        match is not None
+        and match.group(1).lower().startswith(_TLS_URL_PREFIXES)
+        and not has_curl_support()
+    ):
         raise ValueError(
             f"{path}: this torchfits build's CFITSIO was compiled without "
             "libcurl, so https:// and ftps:// URLs cannot be opened. Download "

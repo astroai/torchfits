@@ -6,7 +6,12 @@ import itertools
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
-from .._io_engine.paths import coerce_fits_path, guard_fits_path, is_remote_read_url
+from .._io_engine.paths import (
+    coerce_fits_path,
+    guard_fits_path,
+    has_url_scheme,
+    is_remote_read_url,
+)
 
 if TYPE_CHECKING:
     from .time_columns import TimeColumnsSpec
@@ -742,7 +747,7 @@ def reader(
     time_header = _time_header(path, hdu) if _wants_time_columns(time_columns) else None
     # A compressed table is decoded here, so the empty-result fallback below
     # types its schema from the uncompressed header.
-    if not (isinstance(path, str) and "://" in path):  # URLs: scan() decodes
+    if not (isinstance(path, str) and has_url_scheme(path)):  # URLs: scan() decodes
         path, hdu = _localize_compressed_table(
             path, hdu, columns=columns, row_slice=row_slice, where=where
         )
