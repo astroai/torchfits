@@ -144,3 +144,18 @@ def test_u_column_under_the_tzero_convention_keeps_its_values(tmp_path):
         assert got.dtype == torch.uint16 and got.tolist() == want
     got = torchfits.table.read_torch(path, hdu=1, where="U > 32768")["U"]
     assert got.tolist() == [u for u in want if u > 32768]
+
+
+@pytest.mark.parametrize("mmap", [True, "auto"])
+@pytest.mark.parametrize("cards", [(), (_card("TZERO1", 32768),)], ids=["", "tzero"])
+def test_update_rows_writes_back_the_uint16_a_read_returns(tmp_path, mmap, cards):
+    # The mmap writer took uint16 only under the TZERO convention, so writing
+    # back what a read returns raised "update_rows mmap dtype mismatch for U"
+    # (mmap="auto" then fell back to CFITSIO, which has no U writer).
+    path = _u_table(tmp_path / "u.fits", cards=cards)
+    before = torchfits.table.read_torch(path)["U"].tolist()
+    payload = torch.tensor([50000, 3], dtype=torch.uint16)
+    torchfits.table.update_rows(path, {"U": payload}, row_slice=slice(1, 3), mmap=mmap)
+    got = torchfits.table.read_torch(path)["U"]
+    assert got.dtype == torch.uint16
+    assert got.tolist() == [before[0], 50000, 3, *before[3:]]

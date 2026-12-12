@@ -281,6 +281,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Read TFORM U columns as uint16 on every path
 - table: Read 'PU', 'PV' and 'PW' cells in their unsigned dtype
 - io: Read a '/' inside a filter section as part of the filter
+- table: Write back 'U' and 'V' cells in the dtype reads return
 
 ## [1.4.0] — 2026-12-06
 

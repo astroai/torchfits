@@ -45,11 +45,14 @@ bool mmap_update_dtype_accepted(
         case FITSColumnType::BIT:
             return is(code::Bool, 8) || is(code::UInt, 8);
         // Unsigned-convention columns also take their physical unsigned
-        // dtype (the write loop flips the sign bit).
+        // dtype (the write loop flips the sign bit), and 'U' / 'V' columns
+        // the uint16 / uint32 their reads return.
         case FITSColumnType::SHORT:
-            return is(code::Int, 16) || (col.is_unsigned_int && is(code::UInt, 16));
+            return is(code::Int, 16) ||
+                   ((col.is_unsigned_int || col.fits_typecode == TUSHORT) && is(code::UInt, 16));
         case FITSColumnType::INT:
-            return is(code::Int, 32) || (col.is_unsigned_int && is(code::UInt, 32));
+            return is(code::Int, 32) ||
+                   ((col.is_unsigned_int || col.fits_typecode == TULONG) && is(code::UInt, 32));
         case FITSColumnType::LONG:
             return is(code::Int, 64) || (col.is_unsigned_int && is(code::UInt, 64));
         case FITSColumnType::FLOAT: return is(code::Float, 32);
@@ -683,10 +686,11 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                     }
                     case FITSColumnType::SHORT: {
                         // An unsigned column also takes its physical
-                        // uint16 values; storage is value XOR sign bit.
+                        // uint16 values; storage is value XOR sign bit
+                        // (a 'U' column stores them as they are).
                         const bool u16_payload =
-                            col->is_unsigned_int &&
-                            dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 16;
+                            dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 16 &&
+                            (col->is_unsigned_int || col->fits_typecode == TUSHORT);
                         if (!u16_payload &&
                             !(dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 16)) {
                             munmap(map_ptr, sb.st_size);
@@ -696,7 +700,9 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                         uint16_t v;
                         if (u16_payload) {
                             std::memcpy(&v, &src_i16[idx], sizeof(uint16_t));
-                            v ^= 0x8000u;
+                            if (col->is_unsigned_int) {
+                                v ^= 0x8000u;
+                            }
                         } else {
                             int32_t phys = src_i16[idx];
                             if (col->is_unsigned_int) {
@@ -710,9 +716,11 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                         break;
                     }
                     case FITSColumnType::INT: {
+                        // As SHORT: a 'V' column stores uint32 values as
+                        // they are.
                         const bool u32_payload =
-                            col->is_unsigned_int &&
-                            dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 32;
+                            dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 32 &&
+                            (col->is_unsigned_int || col->fits_typecode == TULONG);
                         if (!u32_payload &&
                             !(dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 32)) {
                             munmap(map_ptr, sb.st_size);
@@ -722,7 +730,9 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
                         uint32_t v;
                         if (u32_payload) {
                             std::memcpy(&v, &src_i32[idx], sizeof(uint32_t));
-                            v ^= 0x80000000u;
+                            if (col->is_unsigned_int) {
+                                v ^= 0x80000000u;
+                            }
                         } else {
                             int64_t phys = src_i32[idx];
                             if (col->is_unsigned_int) {

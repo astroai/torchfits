@@ -216,3 +216,15 @@ def test_v_cells_read_with_buffered_reads_off(tmp_path):
     ).stdout.split(" ", 1)
     assert out[0] == "torch.uint32"
     assert out[1].strip() == f"{V_VALUES[1:4]} {V_VALUES} {I_VALUES}"
+
+
+@pytest.mark.parametrize("mmap", [True, "auto"])
+def test_update_rows_writes_back_the_uint32_a_read_returns(tmp_path, mmap):
+    # The mmap writer took uint32 only under the TZERO convention: writing
+    # back what a read returns raised "update_rows mmap dtype mismatch for V".
+    path = _v_table(tmp_path / "v.fits")
+    payload = torch.tensor([4_000_000_000, 3], dtype=torch.uint32)
+    torchfits.table.update_rows(path, {"V": payload}, row_slice=slice(1, 3), mmap=mmap)
+    got = torchfits.table.read_torch(path)["V"]
+    assert got.dtype == torch.uint32
+    assert got.tolist() == [V_VALUES[0], 4_000_000_000, 3, *V_VALUES[3:]]
