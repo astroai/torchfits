@@ -7,6 +7,155 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.4.1rc1] — 2026-12-12
+
+### Changes from 1.4.0
+
+1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
+reviews of those fixes: about 240 fixes, each with a test that failed
+before it. The public API is unchanged. Some reads
+of valid files now return different values or dtypes. Those changes are
+listed under **Results that change** below.
+
+### Results that change
+
+- ASCII table fields are typed by their width, as CFITSIO does: `Iw` is
+  int16 up to 4 digits, int32 up to 9 and int64 beyond, and wide `Fw.d` and
+  `Ew.d` fields are float64. `I10` and wider fields, read as int32 before,
+  read as int64. The schema and empty reads, which typed a field by its
+  binary-table code, now agree with full reads.
+- `TZERO = 32768` on an ASCII field of 5 or more digits is a plain scale:
+  `table.read` returns float64, as tensor reads did, instead of a uint16 that
+  wrapped values past 65535. Integers beyond 2^53 in magnitude are refused
+  for ASCII tables, which CFITSIO stores through float64.
+- Integer images with an unsigned offset (`BZERO` of 32768, 2^31, 2^63 or
+  -128) and an integer `BLANK` read as float with NaN at the blank pixels.
+  `BLANK` is compared with the stored code. Previously the blank pixel came
+  back as a valid unsigned value.
+- `TFORM U` columns read as uint16 and `TFORM V` columns as uint32 on
+  every path, and filters compare them unsigned: 1.4.0 read 40000 in a `U`
+  column as -25536. `PU`, `PV` and `PW` cells read as uint16, uint32 and
+  uint64; 1.4.0 read `PV` cells as float32 and refused `PU` cells.
+  `TFORM S` columns read as the int8 bytes they store, and filters compare
+  them as int8. `1PK` columns with `TZERO = 2**63` read as uint64, like
+  fixed `K` columns.
+- Variable-length columns with an offset convention read in their integer
+  dtype (`1PB` with `TZERO = -128` as int8, `1PI` with 32768 as uint16,
+  `1PJ` with 2^31 as uint32), not float64. int8 variable-length cells are
+  written with `TZERO = -128` and read back signed; 1.4.0 stored them as
+  uint8, so -1 read back as 255.
+- A `BSCALE` or `BZERO` that is no number (`BSCALE = F`, a quoted `'2.0'`)
+  is read as CFITSIO reads it on every path: it counts as 1 or 0, and the
+  other card still applies. 1.4.0 applied `BZERO` on some paths only.
+- Headers: `read_header`, `open()` and `read(..., return_header=True)` map
+  every card alike. A repeated keyword keeps its first value everywhere, an
+  unquoted `+inf` or `nan` stays text, HIERARCH values are typed the same on
+  every path, `COMMENT =` cards are commentary and a `CONTINUE=` card is a
+  value card, as in CFITSIO. `read_keys` returns what `read_header` returns
+  for every key, `read(..., fast_header=False)` returns the same typed
+  header as the default, and every writer writes a repeated keyword with
+  the first value, the one `read_header` shows. A repeated `BSCALE` or
+  `BZERO` scales an image by the card CFITSIO and astropy apply (the last,
+  or the first in a tile-compressed image); 1.4.0 read the image with the
+  first. `DataView.dtype`, the image metadata, the header transforms and
+  copies of the image use the same card, and copies and random groups null
+  pixels by the last of a repeated `BLANK`, as reads do.
+- Paths: a name with leading spaces reads, writes and edits the one file
+  CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
+  created a file whose name began with the spaces. Edits open a plain local
+  name as reads do: 1.4.0 edited `x.fits` for `"x.fits "`, `"file:x.fits"`
+  and `"x.fits+1"` (HDU 1 of it for the last).
+- Data loading: `fits_collate_fn(pad=True)` pads in the samples' promoted
+  dtype. A multiband flux with an integer band wider than 2 bytes is
+  float64, so large integers stay exact.
+
+### Highlights
+
+- Tables: Fixed TNULL and bit-column handling, time-column references
+  (`TIMEOFFS`, `DATEREF` leap seconds, split `MJDREF`/`JDREF`), cut
+  compressed heaps, and `THEAP` checks. Fixed variable-length int8, ASCII
+  `uint16`/`int8` widths, and None or zero-size strings on write. Schema
+  repeats that differ from the payload are now refused. Row updates keep
+  Python ints beyond int64 exact and check a binary `I8` column as int16.
+  A caller's `TZERO` holds for every batch of a table stream and for int8
+  variable-length cells, and `insert_column` takes int8 and unsigned columns
+  into ASCII tables as `table.write` does. `uint16`, `uint32` and `uint64`
+  variable-length cells are written with their offset conventions, and
+  `table.writer` honours a header `TZEROn` as `table.write` does. Table
+  streams check every variable-length cell of every batch against the
+  column's dtype; 1.4.0 checked the first non-empty cell, so 2.5 was stored
+  as 2 in an `int16` column. Row edits round scaled integer cells as
+  `table.write` does and take read-only NumPy arrays and Arrow columns. A
+  table HDU read from a file keeps its string columns when written again,
+  and an all-null Arrow list column is written as variable-length cells.
+- Headers: Indented cards, LONGSTRN continuations, complex values with `D`
+  exponents, high-bit bytes and card comments are read as FITS defines them.
+  `KEY_COMMENT` entries hold the comment of the card the mapping shows, and
+  `torchfits probe` reads a remote header as `read_header` does.
+- Images and HDUs: `.fits.gz` images are read through CFITSIO, not as gzip
+  bytes. Random groups now follow the image dtype and BLANK rules and can be
+  written with zero groups. `write(compress="NONE")` is a plain write.
+  `TensorHDU` dtypes and chunks match `to_tensor`. A mapped file that
+  shrinks raises instead of crashing with SIGBUS. An image with
+  random-groups parameters is checked for truncation with them counted, and
+  its remote cutouts and `write_subset` boxes start after them.
+  `write_subset` inverts the scale the read applies, whatever form the
+  `BSCALE`, `BZERO` and `BLANK` cards take, and stores NaN only as a
+  `BLANK` the read can null; 1.4.0 wrapped an out-of-range `BLANK` to a
+  number.
+- Compressed files: An edit that rewrites a `.fits.bz2` file keeps it
+  bzip2-compressed; 1.4.0 wrote plain FITS under the `.bz2` name.
+  `stage(decode="fits")` and `cache_layout="fits"` accept bzip2 files.
+  In-place edits (`write_subset`, `update_header` and row edits) refuse every
+  whole-file compression with a `ValueError` naming it, and reading a zip,
+  pack or LZH file names the compression in its error. Header transforms
+  normalize a tile-compressed image by its `ZBITPIX`, not its table's
+  `BITPIX` of 8.
+- Paths and remote reads: A name is read as CFITSIO reads it: leading spaces
+  are skipped, a tab is part of the name, at most one `!` replaces a file,
+  and only a leading scheme makes a URL (`d/http://x.fits` is a local file);
+  a URL after leading spaces is read as that URL. A `/` inside a filter
+  section is part of the filter, so `t.fits[1][X/2 > 3]` reads `t.fits`.
+  Caches follow the file CFITSIO opens, and every export refuses a leading
+  `!`. Fixed `file:` URLs and filtered names. Range reads now refuse short or
+  invalid bodies, pin cached ranges to strong ETags only, and keep
+  object-store and VOSpace credentials, version ids and signed query
+  parameters intact. Staged and cached copies compare mtimes to the
+  nanosecond and include ctime in the file identity, so `stage()` copies a
+  source again when a file with the same size and mtime takes its place.
+  Editors open `"!x.fits"` as a file of that name, as CFITSIO does, and
+  `table.writer(compress=...)` checks its target like every writer. A
+  DataLoader worker forked during a VOSpace transfer no longer deadlocks.
+- Data loading and transforms: A uint16 band stacks beside int16 and uint8
+  bands. Fixed multiband EXTVER selection, image companions, cutouts, labels
+  from named HDUs, uint4 batches, masked complex data, DQ bits, Lupton RGB
+  shapes and weighted interquantile scaling. `FITSHeaderScale` and
+  `FITSHeaderNormalize` read `BSCALE` and `BZERO` as the image read does.
+  Inverse-variance weights and the log and arcsinh stretches are computed in
+  float64, so large float32 values no longer overflow. Outputs keep their
+  input dtype.
+- CLI: `transform` and `arith` keep int64 pixels exact. `diff`, header
+  output, cutouts of scaled images, `setkey`, `compress`/`decompress`
+  output names, cache pruning and DATASUM checks of cache entries are fixed.
+  `cache verify` judges an entry by its source, so `--remove` keeps good
+  copies of non-FITS files and catches a zeroed `x.fits.gz` or `x.fits.fz`.
+  `probe` reports a missing `vos` package before it starts a worker.
+- Release tooling: The sdist, wheel-matrix and changelog checks are
+  stricter, and stable docs publish from the release commit.
+- Performance: ASCII tables are read a row block at a time and converted as
+  CFITSIO does. Binary-table row windows are read in 128 KiB tiles. A list
+  of HDUs is read with one open under `mmap="auto"`. Data loader workers
+  send a batch's small tensors in one buffer and stack large ones in shared
+  memory. VOSpace clients are pooled, and small local files are staged
+  without a lock or sidecar each. A table stream extends its table once
+  per batch: with a variable-length column first, 200,000 cells took 24 s
+  in 1.4.0 and take 2 s now. `read_header` and `open()` parse a header
+  20 to 30% faster: each card is typed once.
+
+The [upgrade guide](compatibility.md#upgrading-from-140) describes the
+results that change. The benchmark evidence for this release is published in
+[torchfits-harness](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md).
+
 ### Performance
 - staging: Copy small filesystem files without a lock or sidecar each
 - remote: Pool VOSpace clients instead of making one per file
@@ -2580,7 +2729,8 @@ README, API reference, roadmap, and parity matrix for supported behavior.
 [0.2.1]: https://github.com/astroai/torchfits/releases/tag/v0.2.1
 [0.3.0]: https://github.com/astroai/torchfits/releases/tag/v0.3.0
 [0.3.1]: https://github.com/astroai/torchfits/releases/tag/v0.3.1
-[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.1rc1...HEAD
+[1.4.1rc1]: https://github.com/astroai/torchfits/compare/v1.4.0...v1.4.1rc1
 [1.4.0]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0
 [1.4.0rc4]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc4
 [1.4.0rc3]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc3
