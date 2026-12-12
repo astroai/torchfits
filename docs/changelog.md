@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
 - table: Raise TruncatedFITSError for a cut table data unit
+- io: Check a compressed cutout against its table's extent
 
 ## [1.4.1rc1] — 2026-12-12
 

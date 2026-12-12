@@ -179,21 +179,66 @@ inline LONGLONG checked_nelements_product(const std::vector<DimT>& naxes) {
 }
 
 
-// Refuse an uncompressed image whose header declares more data than the file
-// holds before a buffer of that size is allocated: a corrupt or truncated
-// header claiming a huge NAXIS product on a small file raised a bare
-// MemoryError (std::bad_alloc) instead of saying the file is truncated, and a
-// cutout of it failed with CFITSIO's "tried to move past end of file". Like
-// the table readers, the whole declared data unit (without the final block
-// padding) must be present. `fptr` must be positioned on the image HDU.
-// Tile-compressed images are not checked here: their pixel count does not
-// bound the stored bytes.
+// A tile-compressed image's pixel count does not bound its stored bytes, but
+// its binary table's extent does: NAXIS1 x NAXIS2 bytes of rows and PCOUNT
+// bytes of heap, the extent TableReader::validate_physical_table_extent and
+// the HDU walkers check. Without this, a cutout that needs only intact tiles
+// read a cut file without an error, where an uncompressed cutout refuses it.
+// CFITSIO keeps PCOUNT as heapsize when it opens the HDU (ffbinit) and
+// changes it only when it writes the heap; reading the keyword on every call
+// cost a cutout about 25 us.
+inline void ensure_compressed_tiles_within_file(fitsfile* fptr, LONGLONG datastart) {
+    const FITSfile* file = fptr->Fptr;
+    if (file->hdutype != BINARY_TBL || file->rowlength < 0 || file->numrows < 0 ||
+        file->heapsize < 0) {
+        return;
+    }
+    const LONGLONG pcount = file->heapsize;
+    const LONGLONG filesize = file->logfilesize;
+    const unsigned long long room =
+        static_cast<unsigned long long>(std::numeric_limits<LONGLONG>::max()) -
+        static_cast<unsigned long long>(datastart);
+    const unsigned long long width = static_cast<unsigned long long>(file->rowlength);
+    const unsigned long long rows = static_cast<unsigned long long>(file->numrows);
+    const unsigned long long heap = static_cast<unsigned long long>(pcount);
+    const bool overflow = heap > room || (width != 0 && rows > (room - heap) / width);
+    if (!overflow && static_cast<LONGLONG>(width * rows + heap) + datastart <= filesize) {
+        return;
+    }
+    throw std::runtime_error(
+        "FITS image is truncated: its compressed tiles declare " +
+        (overflow ? std::string("more data than can be addressed")
+                  : std::to_string(width * rows + heap) + " data bytes through offset " +
+                        std::to_string(static_cast<long long>(width * rows + heap) + datastart)) +
+        " but the file holds only " + std::to_string(static_cast<long long>(filesize)) +
+        " bytes; the copy is incomplete or the header is corrupt");
+}
+
+// Refuse an image whose header declares more data than the file holds before
+// a buffer of that size is allocated: a corrupt or truncated header claiming
+// a huge NAXIS product on a small file raised a bare MemoryError
+// (std::bad_alloc) instead of saying the file is truncated, and a cutout of
+// it failed with CFITSIO's "tried to move past end of file". Like the table
+// readers, the whole declared data unit (without the final block padding)
+// must be present. `fptr` must be positioned on the image HDU. A
+// tile-compressed image is checked by its table's extent (above).
 inline void ensure_image_data_within_file(fitsfile* fptr, int bitpix, LONGLONG nelements) {
     if (fptr == nullptr || fptr->Fptr == nullptr || nelements <= 0) {
         return;
     }
     int status = 0;
-    if (fits_is_compressed_image(fptr, &status) != 0 || status != 0) {
+    const int compressed = fits_is_compressed_image(fptr, &status);
+    if (status != 0) {
+        return;
+    }
+    if (compressed != 0) {
+        LONGLONG headstart = 0;
+        LONGLONG datastart = 0;
+        LONGLONG dataend = 0;
+        fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &status);
+        if (status == 0 && datastart >= 0) {
+            ensure_compressed_tiles_within_file(fptr, datastart);
+        }
         return;
     }
     LONGLONG headstart = 0;

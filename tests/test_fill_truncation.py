@@ -9,7 +9,9 @@ Before 1.4.1:
 - small and scaled images and cutouts failed with ``status=108``, because
   CFITSIO loads its I/O buffer a whole record at a time
   (extern/patches/cfitsio-4.7.0-partial-final-record.patch);
-- the table readers raised a bare RuntimeError for a cut data unit.
+- the table readers raised a bare RuntimeError for a cut data unit;
+- a compressed cutout of a file cut inside its tiles returned the pixels
+  of the tiles that were whole.
 """
 
 from __future__ import annotations
@@ -260,6 +262,22 @@ def test_ascii_table_cut_inside_its_fill(tmp_path: Path) -> None:
     for read in (table.read, torchfits.read):
         with pytest.raises(TruncatedFITSError):
             read(cuts["data"], hdu=1)
+
+
+def test_compressed_image_cut_inside_its_tiles_is_truncated(tmp_path: Path) -> None:
+    img = (np.arange(16 * 16) % 50).reshape(16, 16).astype(np.int16)
+    path = tmp_path / "rice.fits"
+    torchfits.write(str(path), torch.from_numpy(img), compress="RICE", overwrite=True)
+    cuts = _cuts(path)
+    for name in ("fill", "unfilled"):
+        np.testing.assert_array_equal(torchfits.read(cuts[name], hdu=1).numpy(), img)
+        np.testing.assert_array_equal(
+            torchfits.read_subset(cuts[name], 1, 2, 2, 6, 6).numpy(), img[2:6, 2:6]
+        )
+    with pytest.raises(TruncatedFITSError):
+        torchfits.read(cuts["data"], hdu=1)
+    with pytest.raises(TruncatedFITSError):
+        torchfits.read_subset(cuts["data"], 1, 2, 2, 6, 6)
 
 
 def test_random_groups_cut_inside_their_fill(tmp_path: Path) -> None:

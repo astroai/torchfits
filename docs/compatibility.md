@@ -216,6 +216,10 @@ Check the items below if you read ASCII tables, unsigned images that have a
   `read_astropy`, `scan`, `scan_torch`, `reader`, and `where=` and `rows=`
   reads. 1.4.0 raised a bare `RuntimeError`. `TruncatedFITSError` is a
   `RuntimeError`, and its message still contains "Invalid table geometry".
+- A cutout (`read_subset`) of a tile-compressed image whose tiles run past
+  the end of the file raises `TruncatedFITSError`, as a cutout of an
+  uncompressed image does. 1.4.0 returned the cutout when the tiles it
+  needed were whole.
 
 **Errors**
 
