@@ -119,7 +119,7 @@ build-dir = "build/{wheel_tag}"
 
 # GitHub Release may attach an sdist; PyPI does not (pip must not compile).
 [tool.scikit-build.sdist]
-exclude = [".cursor/**", ".pixi/**", ".github/**"]
+exclude = [".cursor/**", ".pixi/**", ".github/**", "paper/**"]
 force-include = { "extern/cfitsio" = "extern/cfitsio" }
 
 # Published wheels: Linux glibc x86_64 + aarch64, macOS arm64. CPython 3.12+
