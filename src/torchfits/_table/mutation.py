@@ -309,18 +309,12 @@ def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
         _atomic_replace_target,
         _invalidate_written_target,
     )
-    from .._io_engine._hdu_splice import open_fits_bytes
 
+    # A compressed file never gets here: CFITSIO refuses to open one for
+    # writing, so the first call raised.
     target = os.path.realpath(path)
     with _atomic_replace_target(path, target=target) as temp_path:
-        with open(target, "rb") as probe:
-            gzipped = probe.read(2) == b"\x1f\x8b"
-        if gzipped:
-            # Edited as plain FITS; the publish gzips it again.
-            with open_fits_bytes(target) as src, open(temp_path, "xb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-        else:
-            shutil.copyfile(target, temp_path)
+        shutil.copyfile(target, temp_path)
         if not write(temp_path, True):  # pragma: no cover - widen_in_place=True
             raise RuntimeError("table row write refused on its temp copy")
     _invalidate_written_target(path, target)
