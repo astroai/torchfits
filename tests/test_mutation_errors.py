@@ -378,3 +378,28 @@ def test_ascii_integer_field_range_holds_at_float_precision_and_tzero(tmp_path):
             path, {"u": np.array([-70000], dtype=np.int64)}, slice(0, 1)
         )
     assert open(path, "rb").read() == before
+
+
+@pytest.mark.parametrize("op", ["update", "append", "insert"])
+def test_binary_i8_column_is_checked_as_16_bit(tmp_path, op):
+    # In a binary table 'I8' is one 16-bit integer (rTa: the characters after
+    # the code are reserved). It was checked as an ASCII 8-digit field, so
+    # 100000 reached CFITSIO, which failed with an opaque overflow error, and
+    # update_rows had already stored 32767 in the row.
+    path = str(tmp_path / "bin.fits")
+    torchfits.table.write(
+        path,
+        {"n": np.array([1, 2, 3], dtype=np.int16)},
+        schema={"n": {"format": "I8"}},
+        overwrite=True,
+    )
+    before = open(path, "rb").read()
+    big = {"n": np.array([100000])}
+    with pytest.raises(ValueError, match=r"outside \[-32768, 32767\]"):
+        if op == "update":
+            torchfits.table.update_rows(path, big, slice(0, 1))
+        elif op == "append":
+            torchfits.table.append_rows(path, big)
+        else:
+            torchfits.table.insert_rows(path, big, row=0)
+    assert open(path, "rb").read() == before

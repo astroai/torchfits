@@ -484,7 +484,12 @@ def update_rows(
         return
 
     normalized, expected_rows, stored = _normalize_update_rows(
-        rows, codes, tform_map, unsigned_names, scaling
+        rows,
+        codes,
+        tform_map,
+        unsigned_names,
+        scaling,
+        ascii_table=not _is_binary_table(header_map),
     )
     if expected_rows is None:
         return

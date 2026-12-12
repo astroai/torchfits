@@ -234,8 +234,9 @@ def _column_scaling_map(
     return out
 
 
-# An ASCII-table integer field: the code-first ``Iw`` spelling. A binary
-# TFORM puts its repeat first (``1I``), so ``I8`` is not a 16-bit integer.
+# An ASCII-table integer field, ``Iw``. Only the table type tells it apart:
+# in a binary table ``I8`` is one 16-bit integer (``rTa``, the characters
+# after the code reserved).
 _ASCII_INTEGER_TFORM = re.compile(r"\s*I\s*(\d+)\s*", re.IGNORECASE)
 
 
@@ -255,6 +256,7 @@ def _check_numeric_coercion(
     unsigned_dtype: str | None = None,
     scaling: tuple[float, float] | None = None,
     *,
+    ascii_table: bool = False,
     stacklevel: int = 3,
 ) -> Any:
     """Check *arr* against an integer-TFORM column before anything is written.
@@ -285,7 +287,8 @@ def _check_numeric_coercion(
     # The range the column holds: stored codes (an ASCII field's width, or
     # the binary code's range) for a scaled column, else the values: the
     # codes shifted by an unsigned convention's TZERO.
-    low, high = _ascii_integer_field_bounds(tform) or CODE_RANGE[code]
+    field = _ascii_integer_field_bounds(tform) if ascii_table else None
+    low, high = field or CODE_RANGE[code]
     if scaling is not None:
         scale, zero = scaling
         label = (
@@ -486,6 +489,7 @@ def _normalize_mutation_rows(
                 tform_map.get(col_name),
                 (unsigned_dtypes or {}).get(col_name),
                 (scaling or {}).get(col_name),
+                ascii_table=not binary_table,
                 stacklevel=4,
             )
             if exact is not None:
@@ -572,6 +576,8 @@ def _normalize_update_rows(
     tform_map: dict[str, Any],
     unsigned_names: dict[str, str],
     scaling: dict[str, Any],
+    *,
+    ascii_table: bool = False,
 ) -> tuple[dict[str, Any], Optional[int], list[str]]:
     """Coerce an ``update_rows`` payload to the writer's column layout.
 
@@ -639,6 +645,7 @@ def _normalize_update_rows(
                 tform_map.get(col_name),
                 unsigned_names.get(col_name),
                 scaling.get(col_name),
+                ascii_table=ascii_table,
             )
             if exact is not None:
                 arr = exact
