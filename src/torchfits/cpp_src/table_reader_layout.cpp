@@ -336,9 +336,15 @@ void TableReader::analyze_table() {
                     col.width = 1;
                     break;
                 case TSHORT:
-                case TUSHORT:
                     col.type = FITSColumnType::SHORT;
                     col.torch_type = native::kInt16;
+                    col.width = 2;
+                    break;
+                case TUSHORT:
+                    // TFORM 'U' (CFITSIO's unsigned 16-bit code), read as
+                    // uint16: int16 turned 40000 into -25536.
+                    col.type = FITSColumnType::SHORT;
+                    col.torch_type = native::kUInt16;
                     col.width = 2;
                     break;
                 case TINT:

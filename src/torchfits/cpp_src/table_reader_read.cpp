@@ -337,11 +337,12 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
     allocate_fixed_columns(fixed_shapes, use_buffered && num_rows > 0, result);
 
     auto read_column_by_column = [&](const std::vector<int>& cols) {
-        // TFORM V: CFITSIO's column readers have no case for it ("bad
-        // binary table datatype"), so its cells come out of the raw rows.
+        // TFORM U and V: CFITSIO's column readers have no case for them ("bad
+        // binary table datatype"), so their cells come out of the raw rows.
         std::vector<int> raw_cols;
         for (int col_idx : cols) {
-            if (columns_[col_idx].fits_typecode == TULONG) {
+            if (columns_[col_idx].fits_typecode == TUSHORT ||
+                columns_[col_idx].fits_typecode == TULONG) {
                 raw_cols.push_back(col_idx);
             }
         }

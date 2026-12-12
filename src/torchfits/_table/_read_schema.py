@@ -364,6 +364,7 @@ def _arrow_type_from_tform(
         "X": pa.bool_(),
         "B": pa.uint8(),
         "I": pa.int16(),
+        "U": pa.uint16(),  # CFITSIO's unsigned 16-bit code
         "J": pa.int32(),
         "V": pa.uint32(),  # CFITSIO's unsigned 32-bit code
         "K": pa.int64(),

@@ -31,6 +31,8 @@ void* get_tensor_data_ptr(native::Tensor& tensor, long offset) {
         case native::kUInt8: return tensor.data_ptr<uint8_t>() + offset;
         case native::kInt8: return tensor.data_ptr<int8_t>() + offset;
         case native::kInt16: return tensor.data_ptr<int16_t>() + offset;
+        // TFORM U: a 2-byte cell gathered like 'I', read as uint16.
+        case native::kUInt16: return tensor.data_ptr<uint16_t>() + offset;
         case native::kInt32: return tensor.data_ptr<int32_t>() + offset;
         // TFORM V: a 4-byte cell gathered like 'J', read as uint32.
         case native::kUInt32: return tensor.data_ptr<uint32_t>() + offset;

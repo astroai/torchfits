@@ -97,6 +97,8 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         bool is_sbyte = false;
         // TFORM V: 4-byte cells compared as uint32 (J is int32).
         bool is_uint32 = false;
+        // TFORM U: 2-byte cells compared as uint16 (I is int16).
+        bool is_uint16 = false;
         // Effective integer comparison target: the raw literal, offset by
         // TZERO for the uint16/uint32 FITS convention. Comparing against
         // this (in int64) yields the same predicate as the decoded-physical
@@ -143,6 +145,9 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                         "Filtering on scaled columns is not supported for mmap filtered reads: " +
                         c.name);
                 }
+                // A 'U' column under the TZERO = 32768 convention reads as
+                // its signed storage plus the offset, like 'I'.
+                ctx.is_uint16 = c.fits_typecode == TUSHORT && !c.is_unsigned_int;
                 if (!ctx.is_float && !ctx.is_double && !ctx.is_int &&
                     !ctx.is_long && !ctx.is_short && !ctx.is_byte) {
                     // LOGICAL/STRING/BIT/VLA predicates would silently match
@@ -233,7 +238,10 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                 } else if (c.is_unsigned_int && !constant_predicate) {
                     ctx.target_i -= c.unsigned_offset;
                 }
-                if (ctx.is_short) {
+                if (ctx.is_uint16) {
+                    ctx.target_fits_storage =
+                        ctx.target_i >= 0 && ctx.target_i <= 65535;
+                } else if (ctx.is_short) {
                     ctx.target_fits_storage =
                         ctx.target_i >= -32768 && ctx.target_i <= 32767;
                 } else if (ctx.is_uint32) {
@@ -372,7 +380,9 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
            }
         } else if (ctx.is_short) {
            uint16_t tmp; memcpy(&tmp, val_ptr, 2);
-           int16_t val = (int16_t)bswap_16(tmp);
+           tmp = bswap_16(tmp);
+           const int64_t val = ctx.is_uint16 ? static_cast<int64_t>(tmp)
+                                             : static_cast<int16_t>(tmp);
            int64_t target = ctx.target_i;
            switch (ctx.op) {
                case FilterOp::EQ: match = (val == target); break;
@@ -510,7 +520,9 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                     for (long i = start; i < end; i++) {
                         const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                         uint16_t tmp; std::memcpy(&tmp, val_ptr, 2);
-                        const int64_t val = (int64_t)(int16_t)bswap_16(tmp);
+                        tmp = bswap_16(tmp);
+                        const int64_t val = ctx.is_uint16 ? static_cast<int64_t>(tmp)
+                                                          : static_cast<int16_t>(tmp);
                         bool match = false;
                         switch (op) {
                             case FilterOp::GT: match = (val > target); break;
