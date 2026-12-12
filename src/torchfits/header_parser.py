@@ -136,7 +136,9 @@ class FastHeaderParser:
 
             # Most FITS cards have an '=' at index 8.
             if card[8] == "=":
-                keyword = card[:8].rstrip()
+                # strip(), not rstrip(), as _parse_card: a keyword may not
+                # start with a tab, but a file can hold one.
+                keyword = card[:8].strip()
                 value_comment = card[9:]
                 # The comment separator, inline for a field without quotes.
                 idx = value_comment.find("/")
@@ -154,9 +156,10 @@ class FastHeaderParser:
 
                 # A repeated keyword keeps its first value, as read_header
                 # and CFITSIO's keyword reads do.
-                if keyword and keyword not in header:
+                if keyword not in header:
                     header[keyword] = value
-                    if isinstance(value, str):
+                    # A blank name is no CONTINUE target, as in read_header.
+                    if keyword and isinstance(value, str):
                         last_string_keyword = keyword
                         # A quoted value ending in '&' expects a CONTINUE card
                         # next; a non-string value cannot start a chain.
@@ -167,7 +170,7 @@ class FastHeaderParser:
                         pending_ampersand_keyword = None
                     if comment:
                         header[f"{keyword}_COMMENT"] = comment
-                elif isinstance(value, str):
+                elif keyword and isinstance(value, str):
                     last_string_keyword = ""
             elif startswith(card, "CONTINUE"):
                 if last_string_keyword:
@@ -198,7 +201,7 @@ class FastHeaderParser:
                     header["CONTINUE"] = cls._parse_card(card)[1]
             else:
                 # No equals sign - might be a comment-only keyword
-                keyword = card[:8].rstrip()
+                keyword = card[:8].strip()
                 if keyword == "HIERARCH" and "=" in card[8:]:
                     # ESO convention: the full long keyword with a typed
                     # value, as _parse_hierarch_card gives it.

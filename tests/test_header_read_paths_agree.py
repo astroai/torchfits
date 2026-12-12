@@ -185,6 +185,12 @@ CASES: dict[str, list[str | bytes]] = {
         b"HIGHK\xe9  = 1",
         b"HIGHT     text \xe9 here",
     ],
+    "control_chars": [
+        "\tTAB    = 'x'",
+        "A\tB     = 1",
+        "\tTEXT     text",
+        "\t       = 'blank name'",
+    ],
     "text_cards": [
         "NOVALUE   just text",
         "lower   = 5",
@@ -267,6 +273,7 @@ EXPECTED: dict[str, dict[str, object]] = {
     "hierarch_empty": {"ESO EMPTY": None, "ESO EMPTY2": None},
     "hierarch_blank_key": {"HIERARCH": 7},
     "high_bit": {"HIGHV": "caf", "HIGHN": 1},
+    "control_chars": {"TAB": "x", "A\tB": 1, "TEXT": "text", "": "blank name"},
     "text_repeated": {"TXTDUP": "first"},
     "hierarch_text_repeated": {"HIERARCH": "NOEQUALS"},
     "indented": {"BSCALE2": 2.0, "": " = 99.0"},
