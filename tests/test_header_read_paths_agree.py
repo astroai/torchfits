@@ -432,3 +432,16 @@ def test_orphan_continue_card_survives_write(tmp_path):
     torchfits.write(out, data, header=torchfits.read_header(path), overwrite=True)
     cards = [tuple(c) for c in torchfits.read_header(out).cards]
     assert cards[-2:] == [("NUM", 1, ""), ("CONTINUE", "orphan", "c")]
+
+
+@pytest.mark.parametrize("tail", ["", " " * 80], ids=["no-blank", "blank"])
+@pytest.mark.parametrize(
+    ("cards", "value"),
+    [(["AMP     = 'x&'"], "x&"), (["AMP     = 'x&'", "CONTINUE  'y&'"], "xy&")],
+    ids=["value", "segment"],
+)
+def test_parsers_keep_a_last_amp_without_end_card(cards, value, tail):
+    """Header text cut before its END card still ends the '&' chain."""
+    text = "".join(c.ljust(80) for c in cards) + tail
+    assert fast_parse_header_cards(text) == [("AMP", value, "")]
+    assert fast_parse_header(text) == {"AMP": value}

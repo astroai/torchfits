@@ -218,6 +218,9 @@ class FastHeaderParser:
                     # A text card without a value: a repeat keeps the first.
                     header[keyword] = card[8:].strip()
 
+        if pending_ampersand_keyword is not None:
+            # Text without an END card: no CONTINUE card followed either.
+            header[pending_ampersand_keyword] += "&"
         return header
 
     @classmethod
@@ -504,9 +507,6 @@ def fast_parse_header_cards(
     for i in range(0, str_len, 80):
         card = header_string[i : i + 80]
         if card.startswith("END     "):
-            if pending_ampersand != -1:
-                pk, pv, pc = cards[pending_ampersand]
-                cards[pending_ampersand] = (pk, pv + "&", pc)
             break
         # A long string segment; ``CONTINUE= `` is a value card (CFITSIO).
         segment_card = card.startswith("CONTINUE") and card[8:9] != "="
@@ -579,4 +579,8 @@ def fast_parse_header_cards(
                     "" if comment is None else str(comment),
                 )
                 pending_ampersand = last_value_index
+    if pending_ampersand != -1:
+        # The '&' was not continued: it is part of the value.
+        pk, pv, pc = cards[pending_ampersand]
+        cards[pending_ampersand] = (pk, pv + "&", pc)
     return cards

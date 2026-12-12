@@ -210,6 +210,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - header: Drop a repeated keyword's CONTINUE cards in read()
 - header: Type native card values for CONTINUE as the text parsers
 - header: Name keywords with a leading tab as read_header does
+- header: Keep a last '&' when header text has no END card
 
 ## [1.4.0] — 2026-12-06
 
