@@ -58,16 +58,23 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
 
 
 def read_header_fast(file_handle: Any, hdu_index: int, fast_header: bool = True) -> Any:
-    """Read header using fast bulk parsing or fallback to slow method."""
+    """Read the header read(return_header=True) returns: read_header's values,
+    plus each card comment as ``KEY_COMMENT``.
+
+    ``fast_header`` does not change it. ``False`` used to build the header from
+    CFITSIO's card list, whose values are untyped text (and which drops blank
+    cards and keeps the blanks before COMMENT text), so the same call gave
+    another header.
+    """
     import torchfits._C as cpp
 
-    if fast_header:
-        try:
-            header_string = cpp.read_header_string(file_handle, hdu_index)
-            if header_string:
-                return fast_parse_header(header_string)
-        except (AttributeError, RuntimeError, OSError):
-            pass
+    _ = fast_header
+    try:
+        header_string = cpp.read_header_string(file_handle, hdu_index)
+        if header_string:
+            return fast_parse_header(header_string)
+    except (AttributeError, RuntimeError, OSError):
+        pass
 
     # cpp.read_header keeps LONGSTRN '&' markers and detached CONTINUE cards.
     # The fast parser joins them; this fallback has to as well.

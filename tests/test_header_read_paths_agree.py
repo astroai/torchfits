@@ -1,9 +1,9 @@
 """Every header read path gives the same values and cards for the same text.
 
 A corpus of tricky cards goes through read_header, read(return_header=True)
-(the dict parser), open() HDU headers, their Card lists, the single-card
-parser, read_keys and an in-place header edit. Each path must agree with read_header,
-and a few values are pinned outright.
+(the dict parser, with fast_header either way), open() HDU headers, their
+Card lists, the single-card parser, read_keys and an in-place header edit.
+Each path must agree with read_header, and a few values are pinned outright.
 """
 
 from __future__ import annotations
@@ -394,6 +394,12 @@ def test_every_read_path_agrees(tmp_path, name):
 
     _data, from_read = torchfits.read(path, return_header=True)
     assert _typed(_without_comment_keys(from_read)) == want
+    # Through the unified-reader fallback, which built its header from
+    # CFITSIO's card list.
+    _data, from_fallback = torchfits.read(
+        path, return_header=True, fast_header=False, use_cache=False
+    )
+    assert _typed(from_fallback) == _typed(from_read)
 
     with torchfits.open(path) as hdul:
         opened = hdul[0].header
@@ -460,35 +466,6 @@ def test_single_card_parser_agrees(name):
             _typed({0: parsed[1]}),
             parsed[2],
         )
-
-
-# Where read(fast_header=False), from CFITSIO's parsed cards, cannot see what
-# the header text holds.
-NATIVE_LIMITS = {
-    "orphan_after_blank_card": "blank cards are not in the native list",
-    "orphan_after_comment": "native COMMENT text keeps its leading blanks",
-    "orphan_after_text_amp": "native text cards carry no value",
-    "string_keywords_all": "native keywords keep a tab before '='",
-}
-
-
-@pytest.mark.parametrize(
-    "name",
-    [n for n in sorted(CASES) if any(str(c).startswith("CONTINUE") for c in CASES[n])],
-)
-def test_native_cards_join_strings_alike(tmp_path, name):
-    """read(fast_header=False) joins long strings as read_header does.
-
-    Its values stay untyped text, so only the string values are compared.
-    """
-    if name in NATIVE_LIMITS:
-        pytest.skip(NATIVE_LIMITS[name])
-    path = _write(tmp_path / f"{name}.fits", CASES[name])
-    header = torchfits.read_header(path)
-    _data, native = torchfits.read(path, return_header=True, fast_header=False)
-    assert set(native) == set(header)
-    want = {k: v for k, v in header.items() if isinstance(v, str)}
-    assert {k: native[k] for k in want} == want
 
 
 def test_native_card_lists_blank_high_bit_keyword_bytes(tmp_path):
