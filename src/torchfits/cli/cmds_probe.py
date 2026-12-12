@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import math
 import multiprocessing
 import time
@@ -80,16 +81,19 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
     parser.set_defaults(func=run)
 
 
+_VOS_MISSING = (
+    "vos: probe requires the optional 'vos' package "
+    "(pip/pixi install vos); HTTP(S) probe needs no extra dep"
+)
+
+
 def _probe_vos_now(path: str, *, header_bytes: int) -> dict[str, Any]:
     """Header probe via optional ``vos`` client (CANFAR VOSpace)."""
     # importlib: optional dep; avoids mypy import-not-found vs import-untyped flip-flop
     try:
         vos = importlib.import_module("vos")
     except ImportError as exc:
-        raise UsageError(
-            "vos: probe requires the optional 'vos' package "
-            "(pip/pixi install vos); HTTP(S) probe needs no extra dep"
-        ) from exc
+        raise UsageError(_VOS_MISSING) from exc
     uri = normalize_vos_uri(path)
     handle = None
     try:
@@ -175,6 +179,15 @@ def _call_with_deadline(
 
 
 def _probe_vos(path: str, *, header_bytes: int, timeout: float) -> dict[str, Any]:
+    # Refused here, before a worker is spawned: the worker imports vos in its
+    # own fresh interpreter, so a caller that cannot import it got a worker
+    # that might (and a usage error only after the spawn).
+    try:
+        missing = importlib.util.find_spec("vos") is None
+    except (ImportError, ValueError):
+        missing = False  # an odd module object: the worker decides
+    if missing:
+        raise UsageError(_VOS_MISSING)
     return _call_with_deadline(
         _probe_vos_now,
         path,

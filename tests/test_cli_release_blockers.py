@@ -402,3 +402,18 @@ def test_setkey_stdin_only_and_empty_stdin(tmp_path) -> None:
     )
     assert empty.returncode == 2
     assert "no input paths" in empty.stderr
+
+
+def test_vos_probe_refuses_a_missing_package_before_spawning(monkeypatch) -> None:
+    # The probe runs in a spawned worker (for its deadline), which imported
+    # vos itself: a caller that could not import it still spawned one, and
+    # the answer depended on the worker's fresh interpreter, not the caller's.
+    from torchfits.cli.common import UsageError
+
+    def no_worker(*args, **kwargs):
+        raise AssertionError("spawned a probe worker")
+
+    monkeypatch.setitem(sys.modules, "vos", None)
+    monkeypatch.setattr(probe_module.multiprocessing, "get_context", no_worker)
+    with pytest.raises(UsageError, match="optional 'vos' package"):
+        probe_module._probe_vos("vos:example/a.fits", header_bytes=5760, timeout=5.0)
