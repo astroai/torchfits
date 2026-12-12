@@ -208,6 +208,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - header: Read a CONTINUE= card as a value card on every path
 - header: Unquote double-quoted HIERARCH values on every path
 - header: Drop a repeated keyword's CONTINUE cards in read()
+- header: Type native card values for CONTINUE as the text parsers
 
 ## [1.4.0] — 2026-12-06
 

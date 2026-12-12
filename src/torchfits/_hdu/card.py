@@ -20,12 +20,12 @@ _COMMENTARY_KEYS = frozenset({"COMMENT", "HISTORY", ""})
 
 
 def _is_string_typed(key: str, value: str) -> bool:
-    """Whether ``FastHeaderParser._parse_card`` would type ``value`` as ``str``.
+    """Whether the header text parsers type ``value`` as ``str`` (_type_value).
 
     Cpp card triples carry untyped value strings (quoting already stripped),
     so CONTINUE target selection re-derives the typed-string test from
     ``fast_parse_header_cards``: numeric literals, ``T``/``F``, complex
-    literals and blank values are not string-typed, and a CONTINUE card after
+    pairs and blank values are not string-typed, and a CONTINUE card after
     them is malformed (kept verbatim) instead of fused into an unrelated
     keyword.
 
@@ -35,16 +35,9 @@ def _is_string_typed(key: str, value: str) -> bool:
     ``&`` settles that question on its own (only a quoted LONGSTRN field has
     one) and is handled by the caller as an unconditional chain signal.
     """
-    from ..header_parser import FastHeaderParser, _parse_fits_number
+    from ..header_parser import _type_value
 
-    text = value.strip()
-    if not text:
-        return False
-    if key in FastHeaderParser._STRING_KEYWORDS:
-        return True
-    if text in ("T", "F") or text.startswith("("):
-        return False
-    return _parse_fits_number(text) is None
+    return isinstance(_type_value(value.strip(), key)[0], str)
 
 
 def _reassemble_longstr_cards(

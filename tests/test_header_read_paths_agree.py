@@ -137,6 +137,7 @@ CASES: dict[str, list[str | bytes]] = {
         "CONTINUE  'd&'",
     ],
     "continue_after_unquoted": ["OBJECT  = M31", "CONTINUE  'more'"],
+    "continue_after_paren": ["PAREN   = (abc)", "CONTINUE  'more'"],
     "hierarch": [
         "HIERARCH ESO A = 1.5",
         "HIERARCH ESO B = 'str' / c",
@@ -260,6 +261,7 @@ EXPECTED: dict[str, dict[str, object]] = {
     "hierarch_repeated": {"ESO DUP": 1},
     "hierarch_repeated_chain": {"ESO R": "a"},
     "amp_repeated_second": {"AMP": "first", "": "blank keyword text"},
+    "continue_after_paren": {"PAREN": "(abc)more"},
     "continue_repeated_second": {"DUPS": "a"},
     "hierarch_double_quotes": {"ESO I": "dq", "ESO J": "5"},
     "hierarch_empty": {"ESO EMPTY": None, "ESO EMPTY2": None},
