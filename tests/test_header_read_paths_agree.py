@@ -167,6 +167,20 @@ CASES: dict[str, list[str | bytes]] = {
         "KEY_X   = 1",
         "KEY-Y   = 2",
     ],
+    "text_repeated": ["TXTDUP    first", "TXTDUP    second"],
+    "hierarch_text_repeated": ["HIERARCH NOEQUALS", "HIERARCH OTHER"],
+    "indented": [
+        " BSCALE2 = 99.0",
+        "  INDENT = 5",
+        "        blank keyword text",
+        "BSCALE2 =                  2.0",
+    ],
+    "orphan_after_number": ["NUM     = 5", "CONTINUE  'after num'"],
+    "orphan_after_comment": ["STR     = 'x'", "COMMENT   between", "CONTINUE  'y'"],
+    "orphan_after_logical": ["LOG     = T", "CONTINUE  'after logical'"],
+    "orphan_after_empty": ["EMPTY   =", "CONTINUE  'after empty'"],
+    "orphans_first_wins": ["CONTINUE  'first orphan'", "CONTINUE  'second orphan'"],
+    "orphan_keeps_amp": ["NUM     = 5", "CONTINUE  'kept&' / c"],
 }
 
 # Values every path must produce, not merely agree on.
@@ -206,6 +220,13 @@ EXPECTED: dict[str, dict[str, object]] = {
     "repeated_values": {"DUPKEY": 1, "DUPSTR": "a"},
     "hierarch_repeated": {"ESO DUP": 1},
     "high_bit": {"HIGHV": "caf", "HIGHN": 1},
+    "text_repeated": {"TXTDUP": "first"},
+    "hierarch_text_repeated": {"HIERARCH": "NOEQUALS"},
+    "indented": {"BSCALE2": 2.0, "": " = 99.0"},
+    "orphan_after_number": {"NUM": 5, "CONTINUE": "after num"},
+    "orphan_after_comment": {"STR": "x", "CONTINUE": "y"},
+    "orphans_first_wins": {"CONTINUE": "first orphan"},
+    "orphan_keeps_amp": {"CONTINUE": "kept&"},
 }
 
 CHAINS = {

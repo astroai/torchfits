@@ -200,6 +200,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Keep a caller's TZERO on every batch of a table stream
 - table: Insert int8 and unsigned columns into ASCII tables
 - table: Refuse ASCII integers that CFITSIO cannot store exactly
+- header: Map text, blank-keyword and orphan CONTINUE cards as read_header
 
 ## [1.4.0] — 2026-12-06
 

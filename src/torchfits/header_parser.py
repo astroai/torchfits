@@ -117,8 +117,13 @@ class FastHeaderParser:
             if startswith(card, "END     "):
                 break
 
-            if not card or isspace(card) or card[0] == " ":
-                # Blank, or not a keyword: a keyword starts in column 1.
+            if not card or isspace(card):
+                continue
+            if card[0] == " ":
+                # Not a keyword (a keyword starts in column 1): text under
+                # the blank keyword, whose first card the mapping shows.
+                if "" not in header:
+                    header[""] = card[8:].rstrip()
                 continue
 
             if len(card) < 80:
@@ -218,7 +223,12 @@ class FastHeaderParser:
                         pending_ampersand_keyword = (
                             last_string_keyword if has_marker else None
                         )
+                elif keyword == "CONTINUE":
+                    # An orphan keeps its own card: its segment, first wins.
+                    if keyword not in header:
+                        header[keyword] = cls._parse_card(card)[1]
                 elif keyword:
+                    # COMMENT and HISTORY map to their latest line.
                     header[keyword] = card[8:].strip()
             else:
                 # No equals sign - might be a comment-only keyword
@@ -271,7 +281,8 @@ class FastHeaderParser:
                             last_string_keyword = hier_key
                             if hier_marker:
                                 pending_ampersand_keyword = hier_key
-                elif keyword:
+                elif keyword and keyword not in header:
+                    # A text card without a value: a repeat keeps the first.
                     header[keyword] = card[8:].strip()
 
         return header
