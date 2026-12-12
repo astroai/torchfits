@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - data: Stack a worker's large batch tensors in shared memory
 - io: Skip the magic table for a file that is not compressed
 - io: Cache the offset convention of each column dtype
+- header: Test for a value card first in both text parsers
 
 ### Docs
 - architecture: Describe the ASCII-table row read

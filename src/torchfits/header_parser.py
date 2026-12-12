@@ -95,38 +95,33 @@ class FastHeaderParser:
                 header[pending] += "&"
                 pending = None
             target = None
-            # Stop at the END card, before the blank padding after it.
-            if card.startswith("END     "):
+            # A value card ('=' in column 9), tested first as most cards
+            # are; COMMENT and HISTORY are commentary even so, as CFITSIO
+            # reads them. The same test as in fast_parse_header_cards.
+            if (
+                card[8:9] == "="
+                and card[0] != " "
+                and not card.startswith(("COMMENT ", "HISTORY ", "END     "))
+            ):
+                keyword = card[:8].strip()
+                value_str, comment = _split_value_comment(card[9:])
+                value, marker = _type_value(value_str, keyword)
+            elif card.startswith("END     "):
+                # Stop before the blank padding after the END card.
                 break
-            if not card or card.isspace():
+            elif not card or card.isspace():
                 continue
-            if card[0] == " ":
+            elif card[0] == " ":
                 # Not a keyword (a keyword starts in column 1): text under
                 # the blank keyword, whose first card the mapping shows.
                 if "" not in header:
                     header[""] = card[8:].rstrip()
                 continue
-            if card.startswith(("COMMENT ", "HISTORY ")):
+            elif card.startswith(("COMMENT ", "HISTORY ")):
                 # Commentary, even with '=' in column 9 (as CFITSIO reads
                 # it): the mapping shows the latest line.
                 header[card[:7]] = card[8:].strip()
                 continue
-            if len(card) < 80:
-                card = card.ljust(80)
-            if card[8] == "=":
-                keyword = card[:8].strip()
-                field = card[9:]
-                # The comment split, inline for a field without quotes.
-                idx = field.find("/")
-                if idx == -1:
-                    value, marker = _type_value(field.strip(), keyword)
-                    comment = None
-                elif field.find("'", 0, idx) == -1:
-                    value, marker = _type_value(field[:idx].strip(), keyword)
-                    comment = field[idx + 1 :].strip()
-                else:
-                    value_str, comment = _split_value_comment(field)
-                    value, marker = _type_value(value_str, keyword)
             elif card.startswith("HIERARCH") and "=" in card:
                 # ESO convention: the full long keyword with a typed value,
                 # without a KEY_COMMENT.
@@ -303,6 +298,12 @@ def _split_value_comment(field: str) -> tuple[str, Optional[str]]:
 
     The comment is None when the card has no ``/`` outside a quoted string.
     """
+    idx = field.find("/")
+    if idx == -1:
+        return field.strip(), None
+    if field.find("'", 0, idx) == -1:
+        # No quote before the first '/': the common case, without the scan.
+        return field[:idx].strip(), field[idx + 1 :].strip()
     field = field.strip()
     cpos = _find_comment_separator(field)
     if cpos == -1:
@@ -322,7 +323,11 @@ def _type_value(value_str: str, keyword: str) -> tuple[Any, bool]:
         return None, False
     first = value_str[0]
     if first == "'":
-        return _split_longstr(value_str)
+        # _split_longstr, inline: most values are quoted strings or numbers.
+        value = _parse_string_value(value_str)
+        if value.endswith("&"):
+            return value[:-1], True
+        return value, False
     if keyword in _STRING_KEYWORDS:
         return value_str, False
     if first in "+-0123456789.":
@@ -451,25 +456,29 @@ def fast_parse_header_cards(
             cards[pending] = (key, value + "&", note)
             pending = -1
         target = -1
-        if card.startswith("END     "):
+        # A value card ('=' in column 9), tested first as most cards are;
+        # COMMENT and HISTORY are commentary even so, as CFITSIO reads them.
+        if (
+            card[8:9] == "="
+            and card[0] != " "
+            and not card.startswith(("COMMENT ", "HISTORY ", "END     "))
+        ):
+            keyword = card[:8].strip()
+            value_str, comment = _split_value_comment(card[9:])
+            value, marker = _type_value(value_str, keyword)
+        elif card.startswith("END     "):
             break
-        if not card or card.isspace():
+        elif not card or card.isspace():
             continue
-        if card[0] == " ":
+        elif card[0] == " ":
             # A keyword starts in column 1 (FITS 4.0 §4.1.2.1): `` BSCALE =``
             # is commentary with a blank name, as CFITSIO reads it.
             append(("", card[8:].rstrip(), ""))
             continue
-        if card.startswith(("HISTORY ", "COMMENT ")):
+        elif card.startswith(("HISTORY ", "COMMENT ")):
             # Commentary, even with '=' in column 9 (as CFITSIO reads it).
             append((card[:7], card[8:].strip(), ""))
             continue
-        if len(card) < 80:
-            card = card.ljust(80)
-        if card[8] == "=":
-            keyword = card[:8].strip()
-            value_str, comment = _split_value_comment(card[9:])
-            value, marker = _type_value(value_str, keyword)
         elif card.startswith("HIERARCH") and "=" in card:
             keyword, value, marker, comment = _hierarch_value(card[8:])
         else:
