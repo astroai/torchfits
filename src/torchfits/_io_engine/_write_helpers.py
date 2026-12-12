@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import warnings
-from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, TYPE_CHECKING
 
 from .._int_codes import (
     CODE_DTYPE,
@@ -32,7 +32,7 @@ from ._file_ops import (
     _invalidate_path_caches,
 )
 from .._errors import QuantizeError as QuantizeError
-from ._caller_offset import caller_zero, store_with_caller_offset
+from ._caller_offset import caller_offset_storage, caller_zero
 from ._blank_code import blank_as_stored_code
 from .._errors import TorchFitsError
 from .quantize import (
@@ -1785,21 +1785,21 @@ def _check_stored_tnull(name: str, meta: Dict[str, Any]) -> None:
             )
 
 
-def _unsigned_tnull_to_stored(name: str, tnull: Any, code: str, bzero: float) -> int:
-    """Stored TNULL for a column written from unsigned (or int8) values.
+def _stored_tnull(name: str, tnull: Any, code: str, offset: int) -> int:
+    """Stored TNULL of a column written as ``value - offset`` in TFORM *code*.
 
     ``TNULLn`` is compared with the raw stored integer, before ``TZEROn``
     (FITS standard). The schema gives it in the column's own value domain, as
     the data is, so it moves by the same offset (``TNULL = value - TZERO``).
     """
-    low, high = shifted_range(code, int(bzero))
+    low, high = shifted_range(code, offset)
     value = int(tnull)
     if not low <= value <= high:
         raise ValueError(
             f"TNULL {tnull!r} for column '{name}' is outside the column's "
             f"value range [{low}, {high}]"
         )
-    return value - int(bzero)
+    return value - offset
 
 
 def _string_column_width(value: Any) -> Optional[int]:
@@ -1936,6 +1936,60 @@ def _ascii_table_header(header: Any) -> Any:
     return out
 
 
+class _Storage(NamedTuple):
+    """How one table column is written (``_column_storage``).
+
+    An offset column (``code`` set) holds ``value - offset`` in TFORM code
+    ``code``, under ``TSCAL = 1`` and ``TZERO = offset``. ``infer_format`` is
+    the TFORM the column takes when the caller gave none (None: the native
+    writer infers it from ``value``).
+    """
+
+    value: Any
+    code: Optional[str] = None
+    offset: int = 0
+    infer_format: Optional[str] = None
+
+
+def _column_storage(
+    name: str, value: Any, tform: Any, *, ascii_table: bool, zero: Optional[int]
+) -> Optional[_Storage]:
+    """How ``_prepare_unsigned_table_data_for_write`` writes a column, or
+    None to write it as given. *tform* is the caller's TFORM and *zero* the
+    caller's integral TZERO (``caller_zero``), or None.
+
+    The first strategy that applies wins: a numpy string dtype's width; in
+    an ASCII table, int8 and unsigned values in a signed dtype that holds
+    them (an ``Iw`` field is text, with no offset convention) and nothing
+    else; the caller's TZERO on an int8 / uint16 / uint32 / uint64 column;
+    that dtype's offset convention; int8 variable-length cells in the
+    signed-byte convention.
+    """
+    width = _string_column_width(value)
+    if width is not None:
+        # The dtype width is the column's TFORM (inferring from the cells
+        # shrank 'S3' holding ['ab', 'c'] to 2A, and a 0-row column has no
+        # cell at all: the writer raised std::bad_cast).
+        fmt = f"A{width}" if ascii_table else f"{width}A"
+        return _Storage(value, infer_format=fmt)
+    if ascii_table:
+        widened = _ascii_signed_integer_column(name, value)
+        return None if widened is None else _Storage(widened)
+    if zero is not None:
+        caller = caller_offset_storage(name, value, tform, zero)
+        if caller is not None:
+            stored, code = caller
+            return _Storage(stored, code, zero, _unsigned_table_tform(value, code))
+    converted = _convention_storage(value)
+    if converted is not None:
+        raw, code, offset = converted
+        return _Storage(raw, code, offset, _unsigned_table_tform(value, code))
+    cells = _signed_byte_vla_storage(value)
+    if cells is not None:
+        return _Storage(cells, "B", OFFSET_CONVENTION["int8"][1])
+    return None
+
+
 def _prepare_unsigned_table_data_for_write(
     table_dict: Dict[str, Any],
     schema: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -1962,54 +2016,33 @@ def _prepare_unsigned_table_data_for_write(
     for colnum, (name, value) in enumerate(table_dict.items(), 1):
         col_name = str(name)
         value = _native_byte_order(value)  # a big-endian (astropy) column
-        width = _string_column_width(value)
-        if width is not None:
-            # The dtype width is the column's TFORM (inferring from the cells
-            # shrank 'S3' holding ['ab', 'c'] to 2A, and a 0-row column has no
-            # cell at all: the writer raised std::bad_cast).
-            out[col_name] = value
-            meta = prepared_schema.setdefault(col_name, {})
-            if "format" not in meta and "tform" not in meta:
-                meta["format"] = f"A{width}" if ascii_table else f"{width}A"
-            changed = True
-            continue
-        if ascii_table:
-            # An ASCII field is text: it takes the values themselves in an
-            # 'Iw' wide enough, not the binary TZERO convention ('I', 'B').
-            widened = _ascii_signed_integer_column(col_name, value)
-            if widened is not None:
-                out[col_name] = widened
-                prepared_schema.setdefault(col_name, {})
-                changed = True
-                continue
-        converted = _convention_storage(value)
-        vla_cells = _signed_byte_vla_storage(value) if converted is None else None
-        if vla_cells is not None:
-            converted = (vla_cells, "B", OFFSET_CONVENTION["int8"][1])
-        if converted is None:
-            out[col_name] = value
-            # Register every column in the synthesized schema: the C++ writer
-            # requires schema size == data size when a schema is present.
-            prepared_schema.setdefault(col_name, {})
-            continue
-
-        raw, code, bzero = converted
+        # Every column is in the synthesized schema: the C++ writer requires
+        # schema size == data size when a schema is present.
         meta = prepared_schema.setdefault(col_name, {})
-        zero = caller_zero(meta, header, colnum)
-        if zero is not None and zero != bzero and not ascii_table and vla_cells is None:
-            out[col_name] = store_with_caller_offset(col_name, value, meta, zero)
-            changed = True
+        tform = meta.get("format", meta.get("tform"))
+        storage = _column_storage(
+            col_name,
+            value,
+            tform,
+            ascii_table=ascii_table,
+            zero=caller_zero(meta, header, colnum),
+        )
+        if storage is None:
+            out[col_name] = value
             continue
-        out[col_name] = raw
-        if "format" not in meta and "tform" not in meta and vla_cells is None:
-            meta["format"] = _unsigned_table_tform(value, code)
+        out[col_name] = storage.value
+        changed = True
+        if tform is None and storage.infer_format is not None:
+            meta["format"] = storage.infer_format
+        if storage.code is None:
+            continue
+        offset = storage.offset
         meta.setdefault("bscale", 1.0)
         # 2**63 does not fit the native int64 card path; it is exact as a float.
-        meta.setdefault("bzero", bzero if bzero <= INT64_MAX else float(bzero))
+        meta.setdefault("bzero", offset if offset <= INT64_MAX else float(offset))
         for key in ("null", "tnull"):
             if meta.get(key) is not None:
-                meta[key] = _unsigned_tnull_to_stored(col_name, meta[key], code, bzero)
-        changed = True
+                meta[key] = _stored_tnull(col_name, meta[key], storage.code, offset)
 
     for col_name, meta in prepared_schema.items():
         _check_stored_tnull(col_name, meta)

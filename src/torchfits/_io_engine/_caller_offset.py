@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional, Tuple
 
-from .._int_codes import CODE_DTYPE, CODE_RANGE, as_integral
-from .._native_arrays import is_tensor
+from .._int_codes import CODE_DTYPE, CODE_RANGE, OFFSET_CONVENTION, as_integral
+from .._native_arrays import dtype_name, is_tensor
+from ..fits_schema import parse_tform
 
 
 def caller_zero(meta: Dict[str, Any], header: Any, index: int) -> Optional[int]:
@@ -77,38 +78,18 @@ def offset_storage(
     return np.ascontiguousarray(stored), code
 
 
-def offset_tnull(name: str, tnull: Any, zero: int, code: str) -> int:
-    """Stored ``TNULL`` for a value-domain null of an offset column."""
-    stored = int(tnull) - zero
-    low, high = CODE_RANGE[code]
-    if not low <= stored <= high:
-        raise ValueError(
-            f"TNULL {tnull!r} for column {name!r} minus TZERO = {zero} is "
-            f"outside TFORM {code} [{low}, {high}]"
-        )
-    return stored
+def caller_offset_storage(
+    name: str, value: Any, tform: Any, zero: int
+) -> Optional[Tuple[Any, str]]:
+    """``offset_storage`` of an int8 / uint16 / uint32 / uint64 array or
+    tensor whose convention offset is not the caller's *zero*, in the code of
+    the caller's TFORM (*tform*, or None); None for any other column."""
+    import numpy as np
 
-
-def store_with_caller_offset(
-    name: str, value: Any, meta: Dict[str, Any], zero: int
-) -> Any:
-    """Stored column for ``value`` under the caller's ``TZERO``; fills ``meta``.
-
-    ``meta`` gains the TFORM (when the caller gave none), ``bscale`` 1 and the
-    caller's ``bzero``; a ``null``/``tnull`` given in the value domain moves
-    to the stored domain, as the convention path does.
-    """
-    from ..fits_schema import parse_tform
-    from ._write_helpers import _unsigned_table_tform
-
-    fmt = meta.get("format", meta.get("tform"))
-    code = parse_tform(str(fmt)).code if fmt is not None else None
-    stored, code = offset_storage(name, value, zero, code)
-    if fmt is None:
-        meta["format"] = _unsigned_table_tform(value, code)
-    meta.setdefault("bscale", 1.0)
-    meta["bzero"] = zero
-    for key in ("null", "tnull"):
-        if meta.get(key) is not None:
-            meta[key] = offset_tnull(name, meta[key], zero, code)
-    return stored
+    if not (is_tensor(value) or isinstance(value, np.ndarray)):
+        return None
+    convention = OFFSET_CONVENTION.get(dtype_name(value))
+    if convention is None or convention[1] == zero:
+        return None
+    code = parse_tform(tform).code if tform is not None else None
+    return offset_storage(name, value, zero, code)
