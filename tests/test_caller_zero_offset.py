@@ -131,3 +131,36 @@ def test_table_writer_takes_a_header_tzero_as_table_write_does(tmp_path, column,
     assert data[0] == data[1]
     cards = [dict(torchfits.read_header(p, hdu=1)) for p in (written, streamed)]
     assert cards[0] == cards[1] and float(cards[1]["TZERO1"]) == zero
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"schema": {"c": {"bzero": 2**63 + 1}}},
+        {"schema": {"c": {"bzero": np.uint64(2**63 + 1)}}},
+        {"schema": {"c": {"bzero": str(2**63 + 1)}}},
+        {"header": {"TZERO1": 2**63 + 1}},
+    ],
+    ids=["int", "numpy", "text", "header"],
+)
+def test_tzero_float64_cannot_hold_is_refused(tmp_path, kwargs):
+    # FITS readers (CFITSIO included) read TZERO as a float64: 2**63 + 1
+    # was written (rounded, or as text) and read as 2**63, so every value
+    # read back one less than written.
+    path = tmp_path / "t.fits"
+    data = {"c": np.array([2**63 + 1, 2**64 - 1], np.uint64)}
+    with pytest.raises(ValueError, match="'c': TZERO = 9223372036854775809"):
+        table.write(str(path), data, **kwargs)
+    assert not path.exists()
+
+
+def test_tzero_float64_holds_is_written_exactly(tmp_path):
+    path = str(tmp_path / "t.fits")
+    zero = 2**63 + 2048  # a float64
+    table.write(
+        path,
+        {"c": np.array([zero, zero + 2048], np.uint64)},
+        schema={"c": {"bzero": zero}},
+    )
+    assert torchfits.read_header(path, hdu=1)["TZERO1"] == float(zero)
+    assert table.read(path)["c"].to_pylist() == [float(zero), float(zero + 2048)]

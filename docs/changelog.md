@@ -247,6 +247,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Honour a header TZEROn in table.writer as table.write does
 - table: Read offset-convention VLA columns in their integer dtype
 - table: Refuse variable-length cells in an ASCII table up front
+- table: Refuse a TZERO that float64 cannot hold
 
 ## [1.4.0] — 2026-12-06
 

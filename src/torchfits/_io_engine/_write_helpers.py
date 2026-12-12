@@ -34,7 +34,12 @@ from ._file_ops import (
     _invalidate_path_caches,
 )
 from .._errors import QuantizeError as QuantizeError
-from ._caller_offset import caller_offset_storage, caller_zero, convention_cells
+from ._caller_offset import (
+    caller_offset_storage,
+    caller_zero,
+    check_zero_is_exact,
+    convention_cells,
+)
 from ._blank_code import blank_as_stored_code
 from .._errors import TorchFitsError
 from .quantize import (
@@ -2073,12 +2078,10 @@ def _prepare_unsigned_table_data_for_write(
         # schema size == data size when a schema is present.
         meta = prepared_schema.setdefault(col_name, {})
         tform = meta.get("format", meta.get("tform"))
+        zero = caller_zero(meta, header, colnum)
+        check_zero_is_exact(col_name, zero)
         storage = _column_storage(
-            col_name,
-            value,
-            tform,
-            ascii_table=ascii_table,
-            zero=caller_zero(meta, header, colnum),
+            col_name, value, tform, ascii_table=ascii_table, zero=zero
         )
         if storage is None:
             out[col_name] = value

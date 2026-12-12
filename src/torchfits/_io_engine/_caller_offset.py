@@ -11,6 +11,7 @@ uint16 ``[0, 1, 32768, 65535]`` with ``TZERO = 0`` read back as
 
 from __future__ import annotations
 
+import numbers
 from typing import Any, Dict, List, Optional, Tuple
 
 from .._int_codes import (
@@ -35,7 +36,32 @@ def caller_zero(meta: Dict[str, Any], header: Any, index: int) -> Optional[int]:
     if value is None and header is not None:
         getter = getattr(header, "get", None)
         value = getter(f"TZERO{index}") if getter is not None else None
+    # An integer (numpy's too) or integer text is kept exact, past float64's
+    # 2**53 included, so that a TZERO float64 cannot hold can be refused.
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            pass
     return as_integral(value)
+
+
+def check_zero_is_exact(name: str, zero: Optional[int]) -> None:
+    """Refuse an integral TZERO that float64 cannot hold.
+
+    CFITSIO (and torchfits) read ``TZEROn`` as a float64: a card of
+    ``2**63 + 1`` reads as ``2**63``, so every value of the column read back
+    one less than written; the card itself was written rounded as well.
+    """
+    if zero is not None and float(zero) != zero:
+        raise ValueError(
+            f"column {name!r}: TZERO = {zero} cannot be read back: FITS "
+            f"readers read TZERO as a float64, which holds {int(float(zero))}, "
+            "so every value would read back shifted; choose a TZERO within "
+            "float64's integer precision"
+        )
 
 
 def offset_storage(
