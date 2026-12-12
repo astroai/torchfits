@@ -90,6 +90,29 @@ def test_merge_generated_groups_and_dedupes() -> None:
     assert merged.endswith("## [1.0.0] — 2026-08-09\n")
 
 
+def test_merge_generated_appends_before_the_blank_line_ending_a_section() -> None:
+    # A bullet for a section followed by another one went after the blank
+    # line that separates them, glued to the next heading.
+    text = (
+        "# Changelog\n"
+        "\n"
+        "## Unreleased\n"
+        "\n"
+        "### Performance\n"
+        "- Old speed-up\n"
+        "\n"
+        "### Fixed\n"
+        "- Old fix\n"
+        "\n"
+        "## [1.0.0] — 2026-08-09\n"
+    )
+    merged = changelog.merge_generated(text, [("Performance", "- New speed-up")])
+    assert (
+        "### Performance\n- Old speed-up\n- New speed-up\n\n### Fixed\n- Old fix\n"
+        in merged
+    )
+
+
 def test_merge_generated_does_not_copy_a_stamped_release_back() -> None:
     """A bullet already under the stamped version stays there.
 

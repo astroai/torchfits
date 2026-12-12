@@ -216,14 +216,21 @@ def merge_generated(text: str, bullets: list[tuple[str, str]]) -> str:
 
     out: list[str] = []
     current: str | None = None
+
+    def _flush(section: str | None) -> None:
+        # Before the blank lines that end the section, not after them.
+        if section and pending.get(section):
+            at = len(out)
+            while at > 0 and not out[at - 1].strip():
+                at -= 1
+            out[at:at] = pending.pop(section)
+
     for line in body:
         if line.startswith("### "):
-            if current and pending.get(current):
-                out.extend(pending.pop(current))
+            _flush(current)
             current = line[4:].strip()
         out.append(line)
-    if current and pending.get(current):
-        out.extend(pending.pop(current))
+    _flush(current)
 
     leftover = [(s, b) for s in SECTION_ORDER for b in pending.get(s, [])]
     if leftover:
