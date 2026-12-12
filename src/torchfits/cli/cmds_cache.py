@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -333,12 +334,38 @@ def run_derive(args: argparse.Namespace) -> int:
     return EXIT_VERIFY_FAIL if failed else EXIT_OK
 
 
-def _verify_one(path: Path) -> str | None:
-    """``None`` when *path* is a complete entry, else the reason."""
+# A name a FITS file goes by (fpack's .fz too), maybe compressed whole.
+_FITS_NAME = re.compile(r"\.(?:fits?|fts|fz)(?:\.(?:gz|bz2|z|zip))?\Z", re.IGNORECASE)
+
+
+def _expects_fits(info: Any) -> bool:
+    """Whether *info*'s entry must hold FITS: a decoded FITS copy, an HTTP
+    download (refused unless it started like FITS), or the copy of a file
+    named as FITS. An entry without a recorded source goes by its own name,
+    which keeps the source's last suffix."""
+    from torchfits._decoded import layout_of_name
+    from torchfits._sources import open_source
+
+    name = info.path.name
+    if layout_of_name(name) == "fits":
+        return True
+    if info.uri is not None:
+        try:
+            if open_source(info.uri).require_fits_magic:
+                return True
+        except ValueError:
+            pass
+        name = info.uri.split("?", 1)[0]
+    return _FITS_NAME.search(name) is not None
+
+
+def _verify_one(info: Any) -> str | None:
+    """``None`` when *info*'s entry is complete, else the reason."""
     from torchfits import _cache_store as store
     from torchfits import _decoded
     from torchfits._fits_structure import FitsStructureError
 
+    path = info.path
     if _decoded.layout_of_name(path.name) == "blocks":
         try:
             _decoded.verify_blocks(path)
@@ -347,16 +374,19 @@ def _verify_one(path: Path) -> str | None:
         except OSError as exc:
             return str(exc.strerror or exc)
         return None
+    status = "not-fits"
     try:
         if store.looks_like_fits_payload(path):
             store.verify_fits_payload(path, framed=True)
-            store.check_datasums(path)
-        elif path.suffix.lower() in (".fits", ".fit", ".fts"):
-            return "not a FITS file (no 'SIMPLE  =' header)"
+            status = store.check_datasums(path)
     except FitsStructureError as exc:
         return f"incomplete: {exc}"
     except OSError as exc:
         return str(exc.strerror or exc)
+    # A staged README or catalog is not FITS and need not be; the copy of a
+    # FITS source that is not (zeroed by a crash) is broken.
+    if status == "not-fits" and _expects_fits(info):
+        return "not a FITS file (no 'SIMPLE  =' header)"
     return None
 
 
@@ -365,7 +395,7 @@ def run_verify(args: argparse.Namespace) -> int:
 
     bad = 0
     for info in _entries(args):
-        reason = _verify_one(info.path)
+        reason = _verify_one(info)
         label = info.uri or info.path.name
         if reason is None:
             print(f"OK    {label}")

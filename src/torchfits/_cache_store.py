@@ -9,8 +9,8 @@ lock ``.<name>.lock`` and, while a transfer runs, ``<name>[.<host>].partial``
 plus ``.partial.meta`` (resume validators). An entry is identified by its
 source URI and validated against the source version recorded in the sidecar;
 a filesystem copy is validated by its own size and mtime (stamped with the
-source's, see :func:`file_entry_is_current`), and a small one has no sidecar
-unless pinned and no lock file of its own (:func:`fill_small_file`).
+source's, see :func:`file_entry_is_current`), and a small FITS one has no
+sidecar unless pinned and no lock file of its own (:func:`fill_small_file`).
 
 Tiers. The *shared* tier is :func:`torchfits.cache.remote_cache_root`
 (``TORCHFITS_REMOTE_CACHE`` or ``$TORCHFITS_CACHE_DIR/remote``): it persists
@@ -749,12 +749,14 @@ def _ones_complement_sum(handle: Any, offset: int, length: int) -> int:
 
 
 def check_datasums(path: Path) -> str:
-    """``"ok"`` / ``"absent"`` / ``"not-fits"``; raise IntegrityError on mismatch.
+    """``"ok"`` / ``"absent"`` / ``"not-fits"`` / ``"unchecked"``; raise
+    IntegrityError on mismatch.
 
     Every HDU whose header carries a non-blank ``DATASUM`` has its data unit
     (with its fill to the 2880-byte record) summed and compared. A gzip,
-    bzip2 or pkzip body is decompressed first; one that holds no FITS raises
-    :class:`FitsStructureError`.
+    bzip2 or pkzip body is decompressed first (``"not-fits"`` when it holds
+    no FITS); one compressed otherwise (Unix compress, pack, LZH) is
+    ``"unchecked"``.
     """
     with open(path, "rb") as handle:
         head = handle.read(9)
@@ -763,9 +765,9 @@ def check_datasums(path: Path) -> str:
     try:
         with _open_fits_body(path, head) as stream:
             if stream is None:
-                return "not-fits"
+                return "not-fits" if wrapper_of(head) is None else "unchecked"
             if not stream.read(9).startswith(b"SIMPLE  ="):
-                raise _FitsStructureError("decompressed body is not a FITS file")
+                return "not-fits"
             # Unknown decompressed size: the walk stops at the last HDU.
             return _check_datasums_handle(stream, 1 << 62)
     except (EOFError, zlib.error, zipfile.BadZipFile) as exc:
@@ -1790,8 +1792,10 @@ def fill_small_file(
     unique to this thread, stamped with the source's mtime (its version, see
     :func:`file_entry_is_current`) and renamed into place: concurrent copies
     of one file each publish a complete entry, and the last rename wins. No
-    lock file and, unless *pinned*, no sidecar: on APFS each was a file
-    creation as costly as the copy itself (#297).
+    lock file and, unless *pinned*, no sidecar for a FITS file: on APFS each
+    was a file creation as costly as the copy itself (#297). Another file's
+    copy records its source, as its name (``.fits`` for a source without a
+    suffix) does not tell it from a broken FITS copy.
     """
     from torchfits._sources.fs import FileSource, _version_of, stamp_mtime
 
@@ -1866,7 +1870,7 @@ def fill_small_file(
         datasum,
         pinned=pinned,
     )
-    if pinned:
+    if pinned or datasum == "not-fits":
         write_sidecar(dest, meta, fresh=True)
     _fresh.entry = (str(dest), _mark_verified(dest), meta)
     count("remote_misses")

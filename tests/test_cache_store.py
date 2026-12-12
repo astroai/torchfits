@@ -647,6 +647,48 @@ def test_cli_verify_checks_zip_datasum(shared, checksummed, capsys):
     assert _cli("cache", "verify") == 0
 
 
+def test_cli_verify_judges_an_entry_by_its_source(shared, tmp_path, capsys):
+    # Entries were judged by their own name: a staged README (entry
+    # <digest>.fits) and a staged gzip or zip of text failed, so --remove
+    # deleted good copies, while the zeroed copy of a .fits.fz or .fits.gz
+    # file (cut short by a power loss) passed.
+    import gzip
+    import io
+    import zipfile
+
+    import torchfits
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "README").write_text("notes\n")
+    (data / "notes.txt.gz").write_bytes(gzip.compress(b"text\n" * 100))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("cat.csv", "a,b\n1,2\n")
+    (data / "cat.csv.zip").write_bytes(buffer.getvalue())
+    (data / "x.fits.fz").write_bytes(_fits_bytes(100))
+    (data / "y.fits.gz").write_bytes(gzip.compress(_fits_bytes(100)))
+    staged = torchfits.stage(str(data))
+    entries = {
+        name: Path(staged.mapping[str(data / name)]) for name in os.listdir(data)
+    }
+    assert _cli("cache", "verify") == 0
+    for name in ("x.fits.fz", "y.fits.gz"):
+        entries[name].write_bytes(b"\0" * entries[name].stat().st_size)
+    capsys.readouterr()
+    assert _cli("cache", "verify", "--remove") == 4
+    failed = [line for line in capsys.readouterr().out.splitlines() if "FAIL" in line]
+    assert len(failed) == 2
+    assert all(
+        line.endswith("not a FITS file (no 'SIMPLE  =' header)") for line in failed
+    )
+    assert sorted(name for name, entry in entries.items() if not entry.exists()) == [
+        "x.fits.fz",
+        "y.fits.gz",
+    ]
+    assert _cli("cache", "verify") == 0
+
+
 def test_filesystem_source_entry_layout(tmp_path):
     src = tmp_path / "a.fits"
     src.write_bytes(_fits_bytes(100))
