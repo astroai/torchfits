@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -43,6 +44,10 @@ namespace torchfits {
 struct TableReaderUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// The integer dtype a variable-length column reads in under an offset
+// convention, or nullopt (table_reader_vla.cpp).
+std::optional<native::ScalarType> vla_convention_dtype(const ColumnInfo& col);
 
 class TableReader {
 public:

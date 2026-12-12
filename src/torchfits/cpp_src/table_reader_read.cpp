@@ -111,7 +111,8 @@ native::Tensor TableReader::apply_unsigned_offset(native::Tensor raw, native::Sc
         raw.bitwise_xor_(std::numeric_limits<int64_t>::min());
         return raw.view(native::kUInt64);
     }
-    // ensure_column_scale only ever selects the four targets above.
+    // ensure_column_scale and vla_convention_dtype only select the four
+    // targets above.
     throw std::logic_error(
         std::string("unsigned-offset convention has no target ") +
         native::dtype_name(target));
@@ -470,8 +471,17 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
             const auto& col = columns_[col_idx];
             if (col.type != FITSColumnType::VARIABLE) continue;
             if (vla_flat) {
+                // The dtype a non-empty read of the column has.
+                const auto convention = vla_convention_dtype(col);
+                native::ScalarType dtype = col.torch_type;
+                if (convention) {
+                    dtype = *convention;
+                } else if (col.scaled && !col.is_unsigned_int &&
+                           col.torch_type != native::kBool) {
+                    dtype = native::kFloat64;
+                }
                 native::Tensor values = native::empty(
-                    {0}, native::TensorOptions().dtype(col.torch_type));
+                    {0}, native::TensorOptions().dtype(dtype));
                 native::Tensor offsets = native::zeros(
                     {1}, native::TensorOptions().dtype(native::kInt64));
                 result[col_idx] = ColumnData(values, offsets, true);

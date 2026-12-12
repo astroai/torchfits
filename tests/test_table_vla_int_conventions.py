@@ -287,3 +287,57 @@ def test_replace_column_of_int8_cells(tmp_path, values):
     cards = _raw_cards(path, 1)
     assert cards["TFORM1"].startswith("1PB") and float(cards["TZERO1"]) == -128.0
     assert _cells(path) == [[3, -3], [-128]]
+
+
+CONVENTION_CELLS = [
+    (np.int8, [[-1, 5], [-128, 127]]),
+    (np.uint16, [[0, 65535], [32768]]),
+    (np.uint32, [[0, 2**32 - 1], [2**31]]),
+    (np.uint64, [[0, 2**64 - 1], [2**63 + 1]]),
+]
+
+
+@pytest.mark.parametrize("dtype, values", CONVENTION_CELLS)
+def test_convention_vla_columns_read_in_their_dtype(tmp_path, dtype, values):
+    # 1PB with TZERO = -128 and 1PI / 1PJ with 2**15 / 2**31 read as
+    # float64 cells, where their fixed-width forms read as int8 / uint16 /
+    # uint32 (and CFITSIO's equivalent type is TSBYTE / TUSHORT / TULONG).
+    path = str(tmp_path / "v.fits")
+    cells = [np.array(c, dtype) for c in values]
+    table.write(path, {"V": cells, "K": np.arange(2, dtype=np.int16)})
+    want = pa.from_numpy_dtype(np.dtype(dtype))
+    torch_dtype = torch.from_numpy(np.zeros(0, dtype)).dtype
+    assert table.schema(path).field("V").type.value_type == want
+    for got in (
+        table.read(path)["V"],
+        table.read(path, where="K > 9")["V"],  # no row
+        pa.Table.from_batches(list(table.scan(path, batch_size=1)))["V"],
+    ):
+        assert got.type.value_type == want
+    assert table.read(path)["V"].to_pylist() == values
+    for got in (table.read_torch(path)["V"], torchfits.read(path, hdu=1)["V"]):
+        assert [c.dtype for c in got] == [torch_dtype] * 2
+        assert [c.tolist() for c in got] == values
+    with torchfits.open(path) as f:
+        assert [c.tolist() for c in f[1]["V"]] == values
+
+
+@pytest.mark.parametrize("dtype, values", CONVENTION_CELLS)
+def test_rewrites_keep_convention_vla_columns(tmp_path, dtype, values):
+    # A rewrite read the column back as float64 and stored it as is:
+    # "datatype conversion overflow" (uint64: unsupported dtype).
+    path = str(tmp_path / "v.fits")
+    table.write(path, {"V": [np.array(c, dtype) for c in values]})
+    table.insert_column(path, "K", np.arange(2, dtype=np.int16))
+    table.replace_column(path, "K", np.arange(2, dtype=np.int16) + 5)
+    cards = _raw_cards(path, 1)
+    assert (
+        int(float(cards["TZERO1"]))
+        == {
+            np.int8: -128,
+            np.uint16: 2**15,
+            np.uint32: 2**31,
+            np.uint64: 2**63,
+        }[dtype]
+    )
+    assert table.read(path)["V"].to_pylist() == values

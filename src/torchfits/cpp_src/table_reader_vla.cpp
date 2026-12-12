@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 #include "table_reader.h"
@@ -25,6 +26,35 @@ namespace torchfits {
 
 // Read a Variable Length Array column
 // Returns a list of tensors (one per row) as views into one flat buffer.
+// A variable-length column reads in the dtype its fixed-width form has
+// under an integer offset convention (TSCAL = 1): int8 for 'PB' with
+// TZERO = -128, uint16 / uint32 / uint64 for 'PI' / 'PJ' / 'PK' with
+// TZERO = 2^15 / 2^31 / 2^63, the types CFITSIO's fits_get_eqcoltype names.
+// They read as float64, which cannot hold every uint64 (2^63 + 1 read as
+// 2^63) and made an int8 column a float one. ensure_column_scale marks
+// fixed-width columns only: the convention is applied once, in `finish`.
+std::optional<native::ScalarType> vla_convention_dtype(const ColumnInfo& col) {
+    if (col.tscale != 1.0) return std::nullopt;
+    switch (-col.fits_typecode) {
+        case TBYTE:
+            if (col.tzero == -128.0) return native::kInt8;
+            break;
+        case TSHORT:
+            if (detail::is_unsigned_short_offset(col.tzero)) return native::kUInt16;
+            break;
+        case TINT:
+        case TLONG:  // FITS 'J' (TINT32BIT)
+            if (detail::is_unsigned_long_offset(col.tzero)) return native::kUInt32;
+            break;
+        case TLONGLONG:
+            if (detail::is_unsigned_longlong_offset(col.tzero)) return native::kUInt64;
+            break;
+        default:
+            break;
+    }
+    return std::nullopt;
+}
+
 std::vector<native::Tensor> TableReader::read_vla_column(int col_idx, long start_row, long num_rows, const ColumnInfo& col) {
     auto flat = read_vla_column_flat(col_idx, start_row, num_rows, col);
     native::Tensor& values = flat.first;
@@ -226,15 +256,13 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
         offsets.data(), static_cast<int64_t>(offsets.size()), native::kInt64);
 
     // TSCAL/TZERO/TNULL follow the fixed-width convention: raw cells in,
-    // float64 physical values (NaN at TNULL) out. The heap decode copies raw
-    // cells, so the map is applied once here.
-    // A 'PK' / 'QK' column with TZERO = 2^63 is uint64, as its fixed 'K'
-    // form is: float64 cannot hold its values (2^63 + 1 read as 2^63).
-    const bool vla_uint64 = -col.fits_typecode == TLONGLONG && col.tscale == 1.0 &&
-                            detail::is_unsigned_longlong_offset(col.tzero);
+    // float64 physical values (NaN at TNULL) out, and an offset-convention
+    // column in its integer dtype. The heap decode copies raw cells, so the
+    // map is applied once here.
+    const auto convention = vla_convention_dtype(col);
     auto finish = [&]() {
-        if (vla_uint64) {
-            values = apply_unsigned_offset(std::move(values), native::kUInt64);
+        if (convention) {
+            values = apply_unsigned_offset(std::move(values), *convention);
         } else if (col.scaled && !col.is_unsigned_int &&
                    values.scalar_type() != native::kBool) {
             values = apply_scale_and_nulls(col, values);
