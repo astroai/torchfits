@@ -434,12 +434,16 @@ def _merged_write_header(base: Any, overlay: Any) -> Header:
     """
     merged = Header(base) if isinstance(base, Header) else Header(base or {})
     user = overlay if isinstance(overlay, Header) else Header(overlay or {})
+    replaced: set[str] = set()
     for card in user.cards:
-        if str(card.key).upper() in _COMMENTARY_HEADER_KEYS:
-            merged.append(card)
-        else:
+        key = str(card.key).upper()
+        if key not in _COMMENTARY_HEADER_KEYS and key not in replaced:
+            # A keyword the overlay repeats replaces the base's once: removing
+            # again dropped the overlay's own first card, whose value the
+            # overlay shows (the writers keep it, as read_header does).
+            replaced.add(key)
             merged.remove(str(card.key), ignore_missing=True, remove_all=True)
-            merged.append(card)
+        merged.append(card)
     return merged
 
 
@@ -1078,16 +1082,24 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     if not header:
         return None
     header_obj = header if isinstance(header, Header) else Header(header)
-    # CFITSIO writes its standard COMMENT block into every primary it
-    # creates; replaying the source copy appended one more per rewrite.
-    cards = [
-        card
-        for card in header_obj.cards
-        if not (
-            str(card.key).upper() == "COMMENT"
-            and str(card.value).strip() in _CFITSIO_STANDARD_COMMENTS
-        )
-    ]
+    cards: List[Any] = []
+    append = cards.append
+    written: set[str] = set()
+    for card in header_obj.cards:
+        key = str(card.key).upper()
+        if key == "HISTORY" or not key.strip():
+            append(card)
+        elif key == "COMMENT":
+            # CFITSIO writes its standard COMMENT block into every primary it
+            # creates; replaying the source copy appended one more per rewrite.
+            if str(card.value).strip() not in _CFITSIO_STANDARD_COMMENTS:
+                append(card)
+        elif key not in written:
+            # The replay updates a keyword in place, so a repeated one kept its
+            # last value; the header shows (and read_header reads back) its
+            # first.
+            written.add(key)
+            append(card)
     return cards or None
 
 

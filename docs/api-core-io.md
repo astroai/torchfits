@@ -761,7 +761,7 @@ torchfits.write(
 |---|---|---|---|
 | `path` | `str` or `PathLike` | *(required)* | Output path |
 | `data` | `Tensor`, numpy array, `dict`, or `HDUList` | *(required)* | Data to write. Numpy arrays and tensors write an image HDU; `dict` writes a table. |
-| `header` | `dict` or `Header` or `None` | `None` | FITS header key-value pairs. Cards that would contradict the data are not written: `BSCALE`/`BZERO` on an unsigned or `int8` image (its storage convention's own cards win) and `BLANK` on a float image (not allowed by FITS; dropped with a `UserWarning`). |
+| `header` | `dict` or `Header` or `None` | `None` | FITS header key-value pairs. Cards that would contradict the data are not written: `BSCALE`/`BZERO` on an unsigned or `int8` image (its storage convention's own cards win) and `BLANK` on a float image (not allowed by FITS; dropped with a `UserWarning`). A keyword a `Header` repeats is written once, with its first value (the one `read_header` and `header[key]` give); every `HISTORY`, `COMMENT` and blank-keyword card is written. |
 | `overwrite` | `bool` | `False` | Overwrite an existing file. With `False`, a file that appears while writing is left untouched and `FileExistsError` is raised. A leading `!` (CFITSIO clobber syntax) in `path` raises `ValueError`. |
 | `compress` | `bool` or `str` | `False` | codec name or `True` (`RICE_1`); see [Tile-compression controls](#tile-compression-controls) |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `BITPIX=16` pack for float images (`"robust"` or `{"lo_q", "hi_q", "keep_zero"}`). Default keeps native float. |

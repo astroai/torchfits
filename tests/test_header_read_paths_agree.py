@@ -498,6 +498,108 @@ def test_orphan_continue_card_survives_write(tmp_path):
     assert cards[-2:] == [("NUM", 1, ""), ("CONTINUE", "orphan", "c")]
 
 
+def _image():
+    import torch
+
+    return torch.tensor([3, 4], dtype=torch.int16)
+
+
+# Each writes a header= through one writer and returns the HDU it landed in.
+def _via_write(path, header):
+    torchfits.write(path, _image(), header=header, overwrite=True)
+    return 0
+
+
+def _via_write_table(path, header):
+    torchfits.write(path, {"a": np.arange(3)}, header=header, overwrite=True)
+    return 1
+
+
+def _via_write_compressed(path, header):
+    torchfits.write(path, _image(), header=header, overwrite=True, compress=True)
+    return 1
+
+
+def _via_table_write(path, header):
+    import torchfits.table
+
+    torchfits.table.write(path, {"a": np.arange(3)}, header=header, overwrite=True)
+    return 1
+
+
+def _via_image_writer(path, header):
+    import torch
+
+    import torchfits.image
+
+    with torchfits.image.writer(
+        path, (2,), torch.int16, header=header, overwrite=True
+    ) as writer:
+        writer.write(_image())
+    return 0
+
+
+def _via_table_writer(path, header):
+    import torchfits.table
+
+    with torchfits.table.writer(path, header=header, overwrite=True) as writer:
+        writer.write({"a": np.arange(3)})
+    return 1
+
+
+def _via_hdulist_write(path, header):
+    from torchfits.hdu import HDUList, TensorHDU
+
+    HDUList([TensorHDU(_image(), header=header)]).write(path, overwrite=True)
+    return 0
+
+
+def _via_write_over_hdu_header(path, header):
+    from torchfits.hdu import HDUList, TensorHDU
+
+    hdu = TensorHDU(_image(), header=Header([("BASEKEY", 1, "")]))
+    torchfits.write(path, HDUList([hdu]), header=header, overwrite=True)
+    return 0
+
+
+def _via_update_header(path, header):
+    torchfits.write(path, _image(), overwrite=True)
+    # It sets named keywords only.
+    torchfits.update_header(path, Header([c for c in header.cards if c.key]))
+    return 0
+
+
+WRITERS = {
+    f.__name__.removeprefix("_via_"): f
+    for f in (
+        _via_write,
+        _via_write_table,
+        _via_write_compressed,
+        _via_table_write,
+        _via_image_writer,
+        _via_table_writer,
+        _via_hdulist_write,
+        _via_write_over_hdu_header,
+        _via_update_header,
+    )
+}
+
+
+@pytest.mark.parametrize("writer", sorted(WRITERS))
+@pytest.mark.parametrize("name", sorted(n for n in CASES if "repeated" in n))
+def test_writers_keep_what_read_header_gave(tmp_path, writer, name):
+    """A repeated keyword is written with the value read_header gives it, its
+    first; the writers kept the last."""
+    path = _write(tmp_path / f"{name}.fits", CASES[name])
+    header = Header(torchfits.read_header(path).cards[len(PRIMARY) :])
+    out = str(tmp_path / "out.fits")
+    back = torchfits.read_header(out, WRITERS[writer](out, header))
+    keys = [k for k in header if k]
+    assert _typed({k: back.get(k) for k in keys}) == _typed(
+        {k: header[k] for k in keys}
+    )
+
+
 @pytest.mark.parametrize("tail", ["", " " * 80], ids=["no-blank", "blank"])
 @pytest.mark.parametrize(
     ("cards", "value"),

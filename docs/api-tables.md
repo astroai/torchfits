@@ -503,7 +503,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `path` | `str` | *(required)* | Output path |
 | `data` | `dict`, `Table`, DataFrame, or batch stream | *(required)* | Column dictionary, Astropy Table, PyArrow Table/RecordBatch, or DataFrame; or a stream of batches -- a `pyarrow.RecordBatchReader`, or an iterable / generator of `RecordBatch`, `pyarrow.Table` or column dicts -- written incrementally (see [`table.writer()`](#tablewriter)) |
 | `schema` | `dict[str, dict[str, Any]]` or `None` | `None` | Per-column FITS layout overrides: `format`/`tform` (e.g. `{"bits": {"format": "4X"}}`), `unit`/`tunit`, `null`/`tnull`, `bscale`, `bzero`, `dim`/`tdim` |
-| `header` | `dict` or `None` | `None` | FITS header key-value pairs |
+| `header` | `dict` or `None` | `None` | FITS header key-value pairs (a repeated keyword is written as [`write()`](api-core-io.md#write) writes it) |
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`) |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
 | `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector, N-D or variable-length cells (or a `P`/`Q` `schema=` format), `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |

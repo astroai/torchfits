@@ -262,6 +262,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - core: Answer read_keys as read_header does
 - core: Blank high-bit bytes in native card keyword names
 - io: Give read(fast_header=False) the header fast_header=True gives
+- Write a repeated header keyword with its first value
 
 ## [1.4.0] — 2026-12-06
 
