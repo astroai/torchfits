@@ -251,12 +251,21 @@ single directory with neither tiers nor budget.
 
 Each tier holds flat entries named `<sha256(uri)[:32]><suffix>`, keyed by the
 source URI without credentials or URL signatures (a re-signed presigned URL
-hits the same entry). Beside each entry, a hidden `.<entry>.json` records the
-source URI, the version fetched (size plus ETag, `Last-Modified`, VOSpace MD5,
-or the file's device, inode, size and mtime), the fetch time, the `DATASUM`
-result and the pin flag; its modification time is the entry's last use.
-Filesystem sources are revalidated on every use (one `stat`);
-remote entries are trusted until `stage(..., refresh=True)`.
+hits the same entry). Beside a remote entry, a hidden `.<entry>.json` records
+the source URI, the version fetched (size plus ETag, `Last-Modified` or
+VOSpace MD5), the fetch time, the `DATASUM` result and the pin flag; its
+modification time is the entry's last use. Remote entries are trusted until
+`stage(..., refresh=True)`.
+
+A copy of a filesystem file is stamped with its source's mtime. A FITS copy
+under 4 MiB has no sidecar unless it is pinned, and its access time is its
+last use. Filesystem sources are revalidated on every use (a `stat` of the
+source and of the copy): the copy is current while its size and mtime are the
+source's and the source's inode change time is not later than the copy's. A
+different file put in the source's place, as `cp -p`, `rsync -t` or `tar x`
+do with the old size and mtime, has a later change time and is copied again,
+as is a source whose permissions changed. A vanished source keeps serving its
+copy.
 
 ## Budget, pinning, offline
 

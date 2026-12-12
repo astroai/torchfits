@@ -1758,11 +1758,28 @@ def _same_mtime(entry: os.stat_result, source_ns: int) -> bool:
     return False
 
 
+def _source_unchanged(entry: os.stat_result, src: os.stat_result) -> bool:
+    """*src* has the size and mtime stamped on *entry*, and its inode has
+    not changed since *entry* was written or last marked used.
+
+    Size and mtime alone (rsync's quick check) miss a different file put in
+    the source's place with the same size and mtime: ``cp -p``, ``rsync -t``
+    and ``tar x`` keep the mtime, and FITS files of one shape share a size.
+    Such a file still gets a new inode change time, later than the copy's.
+    Both times come from the stat calls the check makes anyway.
+    """
+    return (
+        entry.st_size == src.st_size
+        and _same_mtime(entry, src.st_mtime_ns)
+        and src.st_ctime_ns <= entry.st_ctime_ns
+    )
+
+
 def file_entry_is_current(path: str, entry: Path | str) -> bool:
-    """A filesystem copy is current while its size and mtime are its
-    source's: every copy is stamped with the source's mtime and published by
-    a rename (rsync's quick check), so this costs two ``stat`` calls and no
-    sidecar. A vanished source keeps serving its copy."""
+    """A filesystem copy is current while its source is unchanged since the
+    copy (:func:`_source_unchanged`): every copy is stamped with the
+    source's mtime and published by a rename, so this costs two ``stat``
+    calls and no sidecar. A vanished source keeps serving its copy."""
     try:
         st = os.stat(entry)
     except OSError:
@@ -1771,7 +1788,7 @@ def file_entry_is_current(path: str, entry: Path | str) -> bool:
         src = os.stat(path)
     except OSError:
         return True
-    return st.st_size == src.st_size and _same_mtime(st, src.st_mtime_ns)
+    return _source_unchanged(st, src)
 
 
 def fill_small_file(
@@ -1814,7 +1831,7 @@ def fill_small_file(
         except FileNotFoundError:
             have = None
         if have is not None:
-            if have.st_size == st.st_size and _same_mtime(have, st.st_mtime_ns):
+            if _source_unchanged(have, st):
                 return False
             return None  # stale: replaced (with its sidecar) under the lock
         data = _posix.pread(fd, st.st_size + 1, 0)

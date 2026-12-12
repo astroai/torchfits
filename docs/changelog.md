@@ -238,6 +238,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Validate cached headers of a file URL against the file it opens
 - staging: List a vanished filesystem source's copy in the manifest
 - data: Stack a uint16 band beside int16 and uint8 bands
+- staging: Copy again a file put in a filesystem source's place
 
 ## [1.4.0] — 2026-12-06
 

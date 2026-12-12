@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -159,6 +160,27 @@ def test_a_stale_filesystem_copy_is_replaced_with_its_sidecar(tmp_path, caches):
     assert second.fetched == [str(src)]
     assert entry.read_bytes() == src.read_bytes()
     assert store.read_sidecar(entry).get("pinned") is not True
+
+
+def test_a_file_put_in_the_sources_place_is_copied_again(tmp_path, caches):
+    """cp -p, rsync -t and tar x put a different file in the source's place
+    with the size and mtime it had: stage() kept serving the old copy, as
+    size and mtime were its only version."""
+    (src,) = _write_images(tmp_path / "project", 1)
+    out = tmp_path / "nvme"
+    first = torchfits.stage(str(src), to=out)
+    time.sleep(0.05)  # inode times tick with the kernel's coarse clock
+    other = tmp_path / "other.fits"
+    torchfits.write(str(other), torch.full((8, 8), 7.0), overwrite=True)
+    assert other.stat().st_size == src.stat().st_size
+    os.utime(other, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
+    os.replace(other, src)
+    again = torchfits.stage(str(src), to=out)
+    assert again.fetched == [str(src)]
+    assert again.paths == first.paths
+    assert float(torchfits.read(again.paths[0]).sum()) == 7.0 * 64
+    # Unchanged since that copy: a hit again.
+    assert torchfits.stage(str(src), to=out).fetched == []
 
 
 @pytest.mark.parametrize("unit", [1_000, 1_000_000_000])
