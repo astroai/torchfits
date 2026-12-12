@@ -203,6 +203,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - header: Map text, blank-keyword and orphan CONTINUE cards as read_header
 - header: Parse open() headers once, as read_header does
 - header: Close a LONGSTRN chain at a blank CONTINUE card in read()
+- header: Type HIERARCH values in read() as read_header does
 
 ## [1.4.0] — 2026-12-06
 

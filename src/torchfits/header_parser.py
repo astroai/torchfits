@@ -195,52 +195,14 @@ class FastHeaderParser:
                 # No equals sign - might be a comment-only keyword
                 keyword = card[:8].rstrip()
                 if keyword == "HIERARCH" and "=" in card[8:]:
-                    # ESO convention: expose the full long keyword with a
-                    # typed value (matches _parse_hierarch_card).
-                    rest = card[8:]
-                    eq = rest.find("=")
-                    hier_key = rest[:eq].strip()
-                    value_comment = rest[eq + 1 :].strip()
-                    idx2 = value_comment.find("/")
-                    if idx2 == -1 or ("'" in value_comment[:idx2]):
-                        cstart = _find_comment_separator(value_comment)
-                        vstr = (
-                            value_comment[:cstart].strip()
-                            if cstart != -1
-                            else value_comment
-                        )
-                    else:
-                        # Dict parser stores values only; the comment text
-                        # after '/' is dropped here.
-                        vstr = value_comment[:idx2].strip()
-                    value2: Any = None
-                    hier_marker = False
-                    if vstr:
-                        fc2 = vstr[0]
-                        if fc2 == "'":
-                            # LONGSTRN marker, as for an 8-char keyword.
-                            value2, hier_marker = _split_longstr(vstr)
-                        elif fc2 == '"':
-                            value2 = vstr.strip('"')
-                        elif fc2 in "+-0123456789.":
-                            parsed2 = _parse_fits_number(vstr)
-                            if parsed2 is not None:
-                                value2 = parsed2
-                        if value2 is None:
-                            if vstr == "T":
-                                value2 = True
-                            elif vstr == "F":
-                                value2 = False
-                            elif fc2 == "(":
-                                # A complex pair, typed as for _parse_card.
-                                value2 = cls._parse_hierarch_value(vstr)[0]
-                            else:
-                                value2 = vstr
-                    if hier_key and hier_key not in header:
-                        header[hier_key] = value2 if value2 is not None else vstr
-                        if isinstance(value2, str):
+                    # ESO convention: the full long keyword with a typed
+                    # value, as _parse_hierarch_card gives it.
+                    hier_key, value, marker, _comment = _hierarch_value(card[8:])
+                    if hier_key not in header:
+                        header[hier_key] = value
+                        if isinstance(value, str):
                             last_string_keyword = hier_key
-                            if hier_marker:
+                            if marker:
                                 pending_ampersand_keyword = hier_key
                 elif keyword and keyword not in header:
                     # A text card without a value: a repeat keeps the first.
@@ -313,23 +275,10 @@ class FastHeaderParser:
     def _parse_hierarch_card(cls, card: str) -> tuple[str, Any, Optional[str]]:
         """Parse an ESO HIERARCH card into ``(full_keyword, value, comment)``."""
         rest = card[8:]
-        eq = rest.find("=")
-        if eq <= 0:
+        if "=" not in rest:
             return "HIERARCH", rest.strip(), None
-        long_key = rest[:eq].strip() or "HIERARCH"
-        value, comment = cls._parse_hierarch_value(rest[eq + 1 :])
-        return long_key, value, comment
-
-    @classmethod
-    def _parse_hierarch_value(cls, value_comment: str) -> tuple[Any, Optional[str]]:
-        """Type the text after a HIERARCH card's ``=`` as ``(value, comment)``.
-
-        Reuses the standard value parser through a synthetic normal card. Its
-        keyword is HIERARCH, not the long key's first 8 characters:
-        ``TELESCOP X = 1.5`` is a number, not the string-typed TELESCOP.
-        """
-        _kw, value, comment = cls._parse_card(("HIERARCH=" + value_comment).ljust(80))
-        return value, comment
+        key, value, marker, comment = _hierarch_value(rest)
+        return key, value + "&" if marker else value, comment
 
     @classmethod
     def _find_comment_separator(cls, value_comment: str) -> int:
@@ -466,6 +415,20 @@ def _type_value(value_str: str, keyword: str) -> tuple[Any, bool]:
         if pair:
             return complex(_complex_part(pair[1]), _complex_part(pair[2])), False
     return value_str, False
+
+
+def _hierarch_value(rest: str) -> tuple[str, Any, bool, Optional[str]]:
+    """Type a HIERARCH value card from its text after ``HIERARCH``.
+
+    ``rest`` holds a ``=``. Returns ``(long keyword, value, marker,
+    comment)``, typed as _type_value does for the keyword HIERARCH, not for
+    the long key's first 8 characters: ``TELESCOP X = 1.5`` is a number, not
+    the string-typed TELESCOP.
+    """
+    eq = rest.find("=")
+    value_str, comment = _split_value_comment(rest[eq + 1 :])
+    value, marker = _type_value(value_str, "HIERARCH")
+    return rest[:eq].strip() or "HIERARCH", value, marker, comment
 
 
 def _split_longstr(field: str) -> tuple[str, bool]:
