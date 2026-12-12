@@ -439,10 +439,11 @@ std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& file
     }
     const int64_t now_ns = torchfits::internal::monotonic_now_ns();
     // Registry key: the canonical base file followed by any extended-syntax
-    // suffix, so "f.fits[1]" keys as "/abs/f.fits[1]" and an invalidation of
-    // the base can find it.
+    // suffix, so "f.fits[1]" and " f.fits[1]" key as "/abs/f.fits[1]" and an
+    // invalidation of the base can find it.
     const std::string base = resolve_name(stat_path, now_ns).base;
-    const std::string key = base + filename.substr(stat_path.size());
+    const std::string key =
+        base + filename.substr(open_prefix_length(filename) + stat_path.size());
     std::shared_ptr<SharedReadMeta> meta;
     {
         std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
@@ -1297,21 +1298,28 @@ std::shared_ptr<RawFdHolder> get_shared_raw_fd(
 // Drops every entry that reads the same local file as `filename`, under any
 // spelling: the canonical base and its extended-syntax names ("f.fits[1]",
 // "f.fits(out.fits)[2]"), since a write to f.fits changes what they all read.
+// "!f.fits" names the file an edit opens and the file a create replaces
+// (cfitsio_stat_path); both are dropped.
 void invalidate_shared_meta_for_path(const std::string& filename) {
-    const std::string stat_path = cfitsio_stat_path(filename);
-    if (stat_path.empty()) return;  // URLs are never registered
-    const std::string spelled = absolute_spelling(stat_path);
-    const std::string base = resolve_local_path(spelled.empty() ? stat_path : spelled);
+    std::string bases[2];
+    for (const bool created : {false, true}) {
+        const std::string stat_path = cfitsio_stat_path(filename, created);
+        if (stat_path.empty()) return;  // URLs are never registered
+        const std::string spelled = absolute_spelling(stat_path);
+        bases[created] = resolve_local_path(spelled.empty() ? stat_path : spelled);
+    }
     std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
     forget_resolved_names();
     g_shared_meta_epoch.fetch_add(1, std::memory_order_acq_rel);
     auto& order = shared_meta_lru();
     for (auto it = g_shared_meta.begin(); it != g_shared_meta.end();) {
         const std::string& key = it->first;
-        const bool same_file =
-            key.compare(0, base.size(), base) == 0 &&
-            (key.size() == base.size() || key[base.size()] == '[' || key[base.size()] == '(');
-        if (same_file) {
+        const auto reads = [&key](const std::string& base) {
+            return key.compare(0, base.size(), base) == 0 &&
+                   (key.size() == base.size() || key[base.size()] == '[' ||
+                    key[base.size()] == '(');
+        };
+        if (reads(bases[0]) || reads(bases[1])) {
             order.erase(it->second->lru_pos);
             it = g_shared_meta.erase(it);
         } else {

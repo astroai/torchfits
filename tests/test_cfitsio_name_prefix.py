@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -19,8 +21,9 @@ import torchfits
 
 
 def _plant(tmp_path, name, n):
-    """A FITS file of ``n`` ones at the literal relative path ``name``."""
-    src = tmp_path / "src.fits"
+    """A FITS file of ``n`` ones at the literal relative path ``name``
+    (gzipped when ``name`` ends in ``.gz``)."""
+    src = tmp_path / ("src.fits.gz" if name.endswith(".gz") else "src.fits")
     torchfits.write(str(src), torch.ones(n), overwrite=True)
     parent = os.path.dirname(name)
     if parent:
@@ -74,3 +77,58 @@ def test_native_writer_writes_the_file_cfitsio_names(
     cpp.write_fits_file(spelling, [{"data": torch.ones(5)}], overwrite, False)
     assert torchfits.read("f.fits").shape == (2,)
     assert torchfits.read(written).shape == (5,)
+
+
+def test_an_edit_of_a_bang_file_reaches_its_readers(tmp_path, monkeypatch):
+    # "!x.fits.gz" opens a file of that name (only a create reads the '!'),
+    # but its native metadata was keyed and validated as x.fits.gz, so after
+    # an edit of "!x.fits.gz" read_num_hdus kept the old count for good. (A
+    # gzip file has no descriptor whose version would have caught it.)
+    monkeypatch.chdir(tmp_path)
+    _plant(tmp_path, "x.fits.gz", 2)
+    _plant(tmp_path, "!x.fits.gz", 3)
+    assert torchfits.read_num_hdus("!x.fits.gz") == 1
+    torchfits.insert_hdu("!x.fits.gz", torch.zeros(4), 1)
+    assert torchfits.read_num_hdus("!x.fits.gz") == 2
+    assert torchfits.read_num_hdus("x.fits.gz") == 1
+
+
+def test_a_write_reaches_readers_of_a_space_prefixed_spelling(tmp_path, monkeypatch):
+    # " f.fits" opens f.fits, but its native metadata was registered under a
+    # key no invalidation of f.fits matched, so read_num_hdus(" f.fits") kept
+    # the old count until the one-second validation window ran out.
+    monkeypatch.chdir(tmp_path)
+    _plant(tmp_path, "f.fits", 2)
+    assert torchfits.read_num_hdus(" f.fits") == 1
+    torchfits.insert_hdu("f.fits", torch.zeros(4), 1)
+    assert torchfits.read_num_hdus(" f.fits") == 2
+
+
+_REVALIDATE_SCRIPT = """
+import os, shutil, sys, torch, torchfits
+os.chdir(sys.argv[1])
+torchfits.write("x.fits.gz", torch.ones(2))
+torchfits.write("one.fits.gz", torch.ones(3))
+shutil.copyfile("one.fits.gz", "!x.fits.gz")
+torchfits.write("two.fits.gz", torch.ones(5))
+torchfits.insert_hdu("two.fits.gz", torch.zeros(7), 1)
+assert torchfits.read_num_hdus("!x.fits.gz") == 1
+os.replace("two.fits.gz", "!x.fits.gz")
+print(torchfits.read_num_hdus("!x.fits.gz"))
+"""
+
+
+def test_a_bang_name_is_revalidated_against_the_file_it_reads(tmp_path):
+    # Replaced behind torchfits' back, "!x.fits.gz" is re-validated by a stat
+    # -- of x.fits.gz, so it kept its old HDU count for good.
+    env = dict(os.environ, TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS="0")
+    proc = subprocess.run(
+        [sys.executable, "-c", _REVALIDATE_SCRIPT, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "2"

@@ -24,16 +24,22 @@ inline bool has_cfitsio_extended_filename_syntax(const std::string& filename) {
     return filename.find('[', search_start) < end;
 }
 
-// Length of CFITSIO's prefix of a name it creates (cfileio.c ffinit, then
-// ffourl): spaces -- ' ' only, a tab is part of the name -- then at most one
-// '!' (replace an existing file) and the spaces after it. " ! f.fits" -> 3;
-// "!!f.fits" -> 1, which names "!f.fits".
-inline size_t clobber_prefix_length(const std::string& filename) {
-    size_t i = filename.find_first_not_of(' ');
-    if (i != std::string::npos && filename[i] == '!') {
-        i = filename.find_first_not_of(' ', i + 1);
-    }
+// Length of CFITSIO's prefix of a name it opens (cfileio.c ffopen): spaces
+// -- ' ' only, a tab is part of the name. " f.fits" -> 1; "!f.fits" -> 0,
+// which names "!f.fits". With `from`, where the spaces from there on end.
+inline size_t open_prefix_length(const std::string& filename, size_t from = 0) {
+    const size_t i = filename.find_first_not_of(' ', from);
     return i == std::string::npos ? filename.size() : i;
+}
+
+// Length of CFITSIO's prefix of a name it creates (cfileio.c ffinit, then
+// ffourl): the open prefix, then at most one '!' (replace an existing file)
+// and the spaces after it. " ! f.fits" -> 3; "!!f.fits" -> 1, which names
+// "!f.fits".
+inline size_t clobber_prefix_length(const std::string& filename) {
+    const size_t i = open_prefix_length(filename);
+    if (i == filename.size() || filename[i] != '!') return i;
+    return open_prefix_length(filename, i + 1);
 }
 
 // True when `filename` starts with a URL scheme ("file://", "https://",
@@ -81,16 +87,17 @@ inline std::string clobber_write_name(const std::string& path, bool overwrite) {
     return path;
 }
 
-// The local file whose stat identity stands for `filename`, or "" when there
-// is none. A URL (any "scheme://") is fetched by a CFITSIO driver and has no
-// local identity. An extended-syntax name -- "f.fits[1]", or with an output
-// name, "f.fits(out.fits)[1]" -- reads the base file before the first bracket
-// section that has_cfitsio_extended_filename_syntax() detects. A clobber
-// prefix ("!", leading spaces) is not part of the name.
-inline std::string cfitsio_stat_path(const std::string& path) {
-    // "!f.fits" and " f.fits" create or open f.fits.
-    const std::string filename = path.substr(clobber_prefix_length(path));
-    if (has_url_scheme(filename)) return std::string();
+// The local file whose stat identity stands for `path` -- the file CFITSIO
+// opens for it, or with `created` the file it creates -- or "" when there is
+// none. " f.fits" opens and creates f.fits; "!f.fits" opens "!f.fits" and
+// creates f.fits. A URL (any "scheme://") is fetched by a CFITSIO driver and
+// has no local identity. An extended-syntax name -- "f.fits[1]", or with an
+// output name, "f.fits(out.fits)[1]" -- reads the base file before the first
+// bracket section that has_cfitsio_extended_filename_syntax() detects.
+inline std::string cfitsio_stat_path(const std::string& path, bool created = false) {
+    if (has_url_scheme(path)) return std::string();
+    const std::string filename =
+        path.substr(created ? clobber_prefix_length(path) : open_prefix_length(path));
     if (!has_cfitsio_extended_filename_syntax(filename)) return filename;
     const size_t last_slash = filename.find_last_of('/');
     const size_t search_start = (last_slash == std::string::npos) ? 0 : last_slash + 1;
