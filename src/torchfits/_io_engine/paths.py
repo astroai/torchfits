@@ -170,8 +170,11 @@ def reject_unknown_url_scheme(
 
 def is_remote_read_url(path: Any) -> bool:
     """Cheap prefix test: is *path* a URL the remote read path handles
-    (http(s), s3/gs/az object stores, VOSpace)? Local paths answer at once."""
-    return isinstance(path, str) and path[:8].lower().startswith(_REMOTE_READ_PREFIXES)
+    (http(s), s3/gs/az object stores, VOSpace), after CFITSIO's open prefix
+    (:func:`cfitsio_open_name`)? Local paths answer at once."""
+    return isinstance(path, str) and path.lstrip(" ")[:8].lower().startswith(
+        _REMOTE_READ_PREFIXES
+    )
 
 
 def has_bz2_support() -> bool:
@@ -271,9 +274,16 @@ def coerce_fits_path(path: Any) -> Any:
     sharp edge for the common ``for p in root.glob("*.fits")`` loop.
 
     Strings (including CFITSIO network URLs and ``file.fits[1]`` filters) pass
-    through untouched, and non-path values are returned as-is so the existing
-    argument validation still produces its own error.
+    through untouched, except a URL the remote read path handles
+    (:func:`is_remote_read_url`), which loses CFITSIO's open prefix: the remote
+    readers take ``" s3://b/k.fits"`` as ``"s3://b/k.fits"``, the name CFITSIO
+    reads. Non-path values are returned as-is so the existing argument
+    validation still produces its own error.
     """
+    if isinstance(path, str):
+        if path[:1] == " " and is_remote_read_url(path):
+            return cfitsio_open_name(path)
+        return path
     if isinstance(path, os.PathLike):
         return os.fspath(path)
     if isinstance(path, (list, tuple)):

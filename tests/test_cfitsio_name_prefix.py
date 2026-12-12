@@ -381,3 +381,58 @@ def test_url_and_stdin_names_are_read_after_the_open_prefix_only(tmp_path, monke
     _plant(tmp_path, "-\t", 2)
     torchfits.update_header("-\t", {"KEY2": 2})
     assert torchfits.read_header("-\t")["KEY2"] == 2
+
+
+def test_a_remote_url_after_the_open_prefix_is_read_as_that_url(tmp_path, monkeypatch):
+    # The read routes classified the name before CFITSIO's open prefix, so
+    # " vos:a/v.fits" and " s3://b/k.fits" reached CFITSIO, which found no
+    # local file or driver, and " http://..." was downloaded whole by
+    # CFITSIO's driver instead of read in ranges; stage() and datasets read
+    # these as the URLs.
+    import types
+
+    import _range_http_server as range_server
+
+    from torchfits import http_util
+    from torchfits._io_engine import range_fetch
+    from torchfits._sources.base import OfflineError
+
+    image = torch.arange(12, dtype=torch.int32).reshape(3, 4)
+    www = tmp_path / "www"
+    www.mkdir()
+    torchfits.write(str(www / "v.fits"), image, overwrite=True)
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path / "ranges"))
+    monkeypatch.delenv("TORCHFITS_HTTP_PARTIAL", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    class Client:
+        def copy(self, uri, dest):
+            shutil.copyfile(www / "v.fits", dest)
+
+    fake_vos = types.ModuleType("vos")
+    fake_vos.Client = Client  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vos", fake_vos)
+    assert torch.equal(torchfits.read(" vos:alice/v.fits"), image)
+    assert torchfits.read_header(" vos:alice/v.fits")["NAXIS1"] == 4
+    cut = torchfits.read_subset(" vos:alice/v.fits", 0, 0, 0, 2, 2)
+    assert torch.equal(cut, image[:2, :2])
+
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    proc, port, log = range_server.start(www, tmp_path)
+    try:
+        url = f" http://127.0.0.1:{port}/v.fits"
+        assert torch.equal(torchfits.read(url), image)
+        assert torchfits.read_header(url)["NAXIS2"] == 3
+        hits = range_server.settled_log(log)
+        assert hits and {status for _p, status, *_ in hits} == {206}
+    finally:
+        proc.kill()
+        proc.wait()
+        range_fetch.close_connection_pools()
+
+    monkeypatch.setenv("TORCHFITS_OFFLINE", "1")
+    for read in (torchfits.read, torchfits.read_header, torchfits.read_shape):
+        with pytest.raises(OfflineError, match="s3://bucket/k.fits"):
+            read(" s3://bucket/k.fits")
