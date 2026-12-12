@@ -181,6 +181,9 @@ CASES: dict[str, list[str | bytes]] = {
     "orphan_after_empty": ["EMPTY   =", "CONTINUE  'after empty'"],
     "orphans_first_wins": ["CONTINUE  'first orphan'", "CONTINUE  'second orphan'"],
     "orphan_keeps_amp": ["NUM     = 5", "CONTINUE  'kept&' / c"],
+    "orphan_after_blank_card": ["STR     = 'x&'", "", "CONTINUE  'after blank'"],
+    "orphan_after_text_amp": ["TEXT      some text&", "CONTINUE  'after text'"],
+    "orphan_comment_only": ["NUM     = 5", "CONTINUE  '' / note"],
 }
 
 # Values every path must produce, not merely agree on.
@@ -227,6 +230,9 @@ EXPECTED: dict[str, dict[str, object]] = {
     "orphan_after_comment": {"STR": "x", "CONTINUE": "y"},
     "orphans_first_wins": {"CONTINUE": "first orphan"},
     "orphan_keeps_amp": {"CONTINUE": "kept&"},
+    "orphan_after_blank_card": {"STR": "x&", "CONTINUE": "after blank"},
+    "orphan_after_text_amp": {"TEXT": "some text&", "CONTINUE": "after text"},
+    "orphan_comment_only": {"CONTINUE": ""},
 }
 
 CHAINS = {
@@ -313,7 +319,7 @@ def test_every_read_path_agrees(tmp_path, name):
 def test_single_card_parser_agrees(name):
     """_parse_card types a lone value card as the header parsers do."""
     for card in CASES[name]:
-        if isinstance(card, bytes) or card.startswith("CONTINUE"):
+        if isinstance(card, bytes) or not card.strip() or card.startswith("CONTINUE"):
             continue
         text = "".join(c.ljust(80) for c in [*PRIMARY, card, "END"])
         key, value, comment = FastHeaderParser._parse_card(card.ljust(80))

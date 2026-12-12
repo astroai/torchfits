@@ -19,7 +19,6 @@ from torchfits._io_engine.paths import (
 from .._errors import FITSFileNotFoundError, HDUNotFoundError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from ._repr import render_html_table
-from .card import _reassemble_longstr_cards
 from .header import Header, merge_inherited
 
 if TYPE_CHECKING:
@@ -175,17 +174,13 @@ class HDUList:
             primary_header: Header | None = None
             for info in hdu_infos:
                 i = info.index
-                # LONGSTRN '&'+CONTINUE chains are rejoined at construction
-                # (r4b-13 root fix): the core keeps the chain markers and
-                # detached CONTINUE cards verbatim, so without reassembly every
-                # >68-char string value read back truncated and every rewrite
-                # through this header corrupted it.
-                header = Header(_reassemble_longstr_cards(info.header))
+                # fast_parse_header_cards has joined the LONGSTRN chains, as
+                # for read_header: another pass would fuse a malformed orphan
+                # CONTINUE card into the card before it.
+                header = Header(info.header)
                 if inherit and i > 0:
                     if primary_header is None:
-                        primary_header = Header(
-                            _reassemble_longstr_cards(hdu_infos[0].header)
-                        )
+                        primary_header = Header(hdu_infos[0].header)
                     header = merge_inherited(primary_header, header)
 
                 hdu_type = info.type

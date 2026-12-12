@@ -248,16 +248,11 @@ def stored_table_header(path: str, hdu: int) -> Any:
     if not is_ztable_header(header):
         return header
     from .. import _core_api as core
-    from .._hdu.card import _reassemble_longstr_cards
     from .._hdu.header import Header
     from ..header_parser import fast_parse_header_cards
 
     text = core.read_header_string(path, int(hdu))
-    return Header(
-        _reassemble_longstr_cards(
-            fast_parse_header_cards(uncompressed_header_text(text))
-        )
-    )
+    return Header(fast_parse_header_cards(uncompressed_header_text(text)))
 
 
 def uncompressed_header_text(text: str) -> str:

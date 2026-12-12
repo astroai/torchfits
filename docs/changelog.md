@@ -201,6 +201,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Insert int8 and unsigned columns into ASCII tables
 - table: Refuse ASCII integers that CFITSIO cannot store exactly
 - header: Map text, blank-keyword and orphan CONTINUE cards as read_header
+- header: Parse open() headers once, as read_header does
 
 ## [1.4.0] — 2026-12-06
 

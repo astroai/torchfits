@@ -307,18 +307,7 @@ def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDULis
         raise FITSFileNotFoundError(f"FITS file not found: {path}")
 
     try:
-        hdul = HDUList.fromfile(path, mode, inherit=inherit)
-        # join LONGSTRN '&'+CONTINUE chains in place (the object is
-        # shared with TensorHDU's DataView) so open() headers carry the same
-        # string values read_header produces.
-        for i in range(len(hdul)):
-            header = hdul[i].header
-            rebuilt = _reassemble_longstr_cards(header.cards)
-            if rebuilt is not None:
-                header.clear()
-                for card in rebuilt:
-                    header.append(card)
-        return hdul
+        return HDUList.fromfile(path, mode, inherit=inherit)
     except PermissionError:
         raise PermissionError(f"Permission denied accessing file: {path}")
     except (ValueError, FileNotFoundError, KeyError, FITSFormatError):
