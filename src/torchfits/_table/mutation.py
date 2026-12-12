@@ -6,6 +6,7 @@ import os
 import shutil
 from typing import Any, Callable, Optional
 
+from .._compression import sniff
 from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
 from .._io_engine._write_helpers import _validate_schema_numerics, split_logical_nulls
@@ -44,15 +45,39 @@ from ._mutation_coerce import (
 
 
 def _resolve_mutable_table(
-    path: str, hdu: int | str
+    path: str, hdu: int | str, *, in_place: bool = True
 ) -> tuple[int, dict[str, Any], list[str], dict[str, str]]:
-    """:func:`_resolve_table_hdu_index_and_columns` for an in-place edit,
-    which a tile-compressed table (``ZTABLE``) refuses."""
+    """:func:`_resolve_table_hdu_index_and_columns` for an edit, which a
+    tile-compressed table (``ZTABLE``) refuses. An *in_place* edit also
+    refuses a file compressed as a whole (:func:`_refuse_wrapped_file`);
+    ``insert_column`` / ``replace_column`` rewrite such a file and compress
+    it again."""
     from .ztable import reject_mutation
 
+    if in_place:
+        _refuse_wrapped_file(path)
     found = _resolve_table_hdu_index_and_columns(path, hdu)
     reject_mutation(found[1], path, hdu, "table edit")
     return found
+
+
+def _refuse_wrapped_file(path: str) -> None:
+    """Refuse a file compressed as a whole (gzip, bzip2, zip, ...), as
+    ``update_header`` and ``write_subset`` do: an offset into it is not a
+    FITS offset, so the native row and column editors cannot change it in
+    place. They failed with CFITSIO's ``RuntimeError`` ("cannot write to
+    readonly file"), or a read error for the wrappers CFITSIO cannot open.
+    A file that cannot be opened is left to the edit to report."""
+    try:
+        wrapper = sniff(path)
+    except OSError:
+        return
+    if wrapper is not None:
+        raise ValueError(
+            f"{path} is {wrapper}-compressed as a whole, so its table cannot be "
+            "edited in place: decompress it, edit the .fits file, and "
+            "recompress it"
+        )
 
 
 def _reject_unknown_columns(
@@ -89,7 +114,9 @@ def insert_column(
         raise ValueError("name must be a non-empty string")
     _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
-    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
+    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(
+        path, hdu, in_place=False
+    )
     if name in columns:
         raise ColumnExistsError.for_names(
             [name],
@@ -183,7 +210,9 @@ def replace_column(
         raise ValueError("name must be a non-empty string")
     _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
-    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
+    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(
+        path, hdu, in_place=False
+    )
     if name not in columns:
         raise UnknownColumnError.for_names(
             [name], columns, path=path, hdu=target_hdu, prefix="replace_column: "
@@ -322,8 +351,8 @@ def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
         _invalidate_written_target,
     )
 
-    # A compressed file never gets here: CFITSIO refuses to open one for
-    # writing, so the first call raised.
+    # A file compressed as a whole never gets here: _resolve_mutable_table
+    # refused it before the first call.
     target = os.path.realpath(path)
     with _atomic_replace_target(path, target=target) as temp_path:
         shutil.copyfile(target, temp_path)

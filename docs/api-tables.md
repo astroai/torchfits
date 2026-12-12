@@ -1042,6 +1042,15 @@ to about ten seconds) instead of failing. A reader you keep open yourself
 (`torchfits.open_table_reader(...)`) is not released by waiting: close it
 before mutating the file, or the mutation raises `RuntimeError`.
 
+`append_rows`, `insert_rows`, `update_rows`, `delete_rows`, `rename_columns`
+and `drop_columns` edit the file in place, which a file compressed as a whole
+(`.gz`, `.bz2`, `.Z`, `.zip`, ...) cannot be: they raise `ValueError` naming
+the compression before anything is written, as
+[`update_header()`](api-core-io.md#update_header) and
+[`write_subset()`](api-core-io.md#write_subset) do. `insert_column` and
+`replace_column` rewrite the file, so they take a gzip or bzip2 file and
+compress the result again.
+
 String (`A`) columns take ASCII text in every row and column mutation:
 non-ASCII `str` or `bytes` values raise `ValueError` (as `table.write` does),
 `None` is written as a blank value, and a value longer than the column width

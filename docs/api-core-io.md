@@ -1173,7 +1173,10 @@ Writers that publish this way:
   "Large heaps").
 
 Other edits of an existing file (`write_subset()`, the table mutations, a
-header edit that fits the header's padding) are made in place.
+header edit that fits the header's padding) are made in place, so they refuse
+a file compressed as a whole (`ValueError`); `insert_column()` and
+`replace_column()` rewrite one and compress it again (see
+[Table mutation](api-tables.md#table-mutation)).
 
 **Temp files.** The temp file is named `.<name>.<16 hex digits>.tmp.fits`
 (`.gz` appended for a gzip target). A writer killed mid-write, or between
