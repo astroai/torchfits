@@ -309,6 +309,9 @@ class _StreamTableWriter(TableWriter):
 
             hdr = _ascii_table_header(hdr)
         self._header = _write_boundary_header(hdr) if hdr else None
+        # Its TZEROn cards, which the boundary drops, still set the offset a
+        # column is stored with, as in table.write.
+        self._caller_header = hdr
         self._checksum = bool(checksum)
         self._user_schema = schema is not None
         self._quantize = None if quantize is False else quantize
@@ -809,7 +812,7 @@ class _StreamTableWriter(TableWriter):
         given = dict(cols)
         flat, self._schema = shape_cells_for_write(given, self._schema)
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(
-            flat, self._schema, ascii_table=self._ascii
+            flat, self._schema, ascii_table=self._ascii, header=self._caller_header
         )
         # A schema (the caller's, or the TDIM of N-D cells) may lay out what
         # the native writer would not infer on its own.
@@ -932,7 +935,7 @@ class _StreamTableWriter(TableWriter):
         cols = {name: flatten_cells(name, value)[0] for name, value in cols.items()}
         # The first batch's schema: a caller's TZERO stores every batch alike.
         prepared, _, _ = _prepare_unsigned_table_data_for_write(
-            cols, self._schema, ascii_table=self._ascii
+            cols, self._schema, ascii_table=self._ascii, header=self._caller_header
         )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():

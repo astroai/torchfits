@@ -102,3 +102,32 @@ def test_native_image_writes_the_offset_it_used(tmp_path, values, dtype, bzero):
     cpp.write_fits_file(path, [{"data": data, "header": {"BZERO": 0}}], True)
     assert torchfits.read(path).tolist() == values
     assert torchfits.read_header(path)["BZERO"] == bzero
+
+
+@pytest.mark.parametrize(
+    "column, zero",
+    [
+        (np.array(U16, np.uint16), 0),
+        (np.array(I8, np.int8), 100),
+        (np.array([0, 5, 2**32 - 1], np.uint32), 5),
+        ([np.array(I8, np.int8), np.array([3], np.int8)], 0),
+    ],
+    ids=["uint16", "int8", "uint32", "int8 cells"],
+)
+def test_table_writer_takes_a_header_tzero_as_table_write_does(tmp_path, column, zero):
+    # table.writer stored the column through its dtype's convention and
+    # dropped the header's TZEROn: the file differed from table.write's
+    # (uint16 under TZERO = 0 was 1I + 32768 instead of 1J + 0).
+    from torchfits._io_engine._hdu_splice import hdu_byte_spans
+
+    written, streamed = str(tmp_path / "w.fits"), str(tmp_path / "s.fits")
+    table.write(written, {"c": column}, header={"TZERO1": zero})
+    with table.writer(streamed, header={"TZERO1": zero}) as w:
+        w.write({"c": column})
+    data = []
+    for path in (written, streamed):
+        _, start, end = hdu_byte_spans(path)[1]
+        data.append(open(path, "rb").read()[start:end])
+    assert data[0] == data[1]
+    cards = [dict(torchfits.read_header(p, hdu=1)) for p in (written, streamed)]
+    assert cards[0] == cards[1] and float(cards[1]["TZERO1"]) == zero

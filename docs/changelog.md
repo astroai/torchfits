@@ -243,6 +243,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Store int8 and unsigned VLA cells in their offset convention
 - table: Keep a streamed VLA column's cell dtype across batches
 - table: Write int8 and unsigned VLA cells through row and column edits
+- table: Honour a header TZEROn in table.writer as table.write does
 
 ## [1.4.0] — 2026-12-06
 
