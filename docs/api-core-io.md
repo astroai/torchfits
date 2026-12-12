@@ -1126,7 +1126,10 @@ torchfits.write_subset("exp.fits", cut, (200, 1000), hdu="SCI")
   signed-byte (`BZERO = -128`) conventions, big-endian. A value that does not
   fit the stored type raises `ValueError` and nothing is written. Integer
   values in an integer image with an integral `BZERO` are converted exactly;
-  other values go through `float64`.
+  other values go through `float64`. The scale is the one `read()` applies:
+  the last card of a repeated name, a `BSCALE`/`BZERO` that is no number
+  (`F`, a quoted `'2.0'`) as 1 / 0, a `BLANK` only when it is an integer;
+  `BSCALE = 0` (every pixel reads as `BZERO`) raises `ValueError`.
 - **Checksums.** When the HDU has `DATASUM`, it is updated from the bytes the
   box replaced (the rest of the data unit is not read again), and `CHECKSUM`
   is re-derived from the header. An HDU with only `CHECKSUM` gets both

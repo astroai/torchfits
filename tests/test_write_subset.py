@@ -389,3 +389,91 @@ def test_box_lands_after_pcount_parameters(tmp_path, hdu):
     want[0, 0:2] = 7
     assert torch.equal(torchfits.read(str(path), hdu=hdu, use_cache=False), want)
     assert path.read_bytes()[data_start : data_start + len(params)] == params
+
+
+# Cards CFITSIO reads the pixels with otherwise than float() of the first
+# card's text (ffgphd): name -> (cards, the physical value written).
+SCALE_CARDS = {
+    # A quoted number and a logical are no number: BSCALE 1, BZERO applies.
+    "quoted_bscale": (["BSCALE  = '2.0'", "BZERO   =                    5"], 11.0),
+    "logical_bscale": (
+        ["BSCALE  =                    F", "BZERO   =                    5"],
+        11.0,
+    ),
+    # A repeated card: the last one counts.
+    "repeated_bscale": (
+        [
+            "BSCALE  =                    2",
+            "BSCALE  =                    3",
+            "BZERO   =                    5",
+        ],
+        11.0,
+    ),
+    # '=' in column 9 with the value right after it is a value card.
+    "no_space_after_equals": (["BSCALE  =2.0", "BZERO   =                    5"], 11.0),
+    # A quoted BLANK marks no pixel: NaN has no code to be stored as.
+    "quoted_blank": (
+        [
+            "BSCALE  =                    2",
+            "BZERO   =                    5",
+            "BLANK   = '7'",
+        ],
+        float("nan"),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(SCALE_CARDS))
+def test_written_values_read_back_through_the_scale_the_read_applies(tmp_path, name):
+    # write_subset parsed the first card's text with float(): it stored
+    # (11 - 5) / 2 for a quoted '2.0' that the read scales by 1, raised on
+    # BSCALE = F, and stored NaN as a quoted BLANK the read never nulls.
+    cards, value = SCALE_CARDS[name]
+    head = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                   16",
+        "NAXIS   =                    2",
+        "NAXIS1  =                    2",
+        "NAXIS2  =                    2",
+        *cards,
+        "END",
+    ]
+    text = "".join(card.ljust(80) for card in head).encode("ascii")
+    text += b" " * (-len(text) % 2880)
+    data = np.array([1, 2, 3, 4], dtype=">i2").tobytes()
+    path = tmp_path / "scaled.fits"
+    path.write_bytes(text + data + b"\0" * (-len(data) % 2880))
+    before = torchfits.read(str(path), use_cache=False)
+    if np.isnan(value):
+        with pytest.raises(ValueError, match="BLANK"):
+            torchfits.write_subset(path, np.array([[value]]), (0, 0))
+        assert torch.equal(torchfits.read(str(path), use_cache=False), before)
+        return
+    torchfits.write_subset(path, np.array([[value]]), (0, 0))
+    after = torchfits.read(str(path), use_cache=False)
+    assert after[0, 0].item() == value
+    assert torch.equal(after.flatten()[1:], before.flatten()[1:])
+
+
+def test_a_zero_bscale_is_refused(tmp_path):
+    # An empty BSCALE reads as 0 (CFITSIO): every pixel is BZERO, and no
+    # value has a stored code.
+    head = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                  -32",
+        "NAXIS   =                    1",
+        "NAXIS1  =                    2",
+        "BSCALE  =",
+        "BZERO   =                    5",
+        "END",
+    ]
+    text = "".join(card.ljust(80) for card in head).encode("ascii")
+    text += b" " * (-len(text) % 2880)
+    data = np.array([1, 2], dtype=">f4").tobytes()
+    path = tmp_path / "zero.fits"
+    path.write_bytes(text + data + b"\0" * (-len(data) % 2880))
+    assert torchfits.read(str(path), use_cache=False).tolist() == [5.0, 5.0]
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="BSCALE is 0"):
+        torchfits.write_subset(path, np.array([7.0]), (0,))
+    assert path.read_bytes() == before

@@ -34,15 +34,30 @@ def _card_value(cards: Sequence[str], key: str) -> Optional[str]:
     return None
 
 
-def _number(cards: Sequence[str], key: str, default: Any) -> Any:
-    """A numeric card's value: an exact int when it is written as one."""
-    text = _card_value(cards, key)
-    if text is None or text == "":
-        return default
-    try:
-        return int(text)
-    except ValueError:
-        return float(text.replace("D", "E").replace("d", "e"))
+def _read_scale(cards: Sequence[str]) -> tuple[float, float, Optional[int]]:
+    """``(BSCALE, BZERO, BLANK)`` as the image read applies them.
+
+    CFITSIO parses the three when it opens the HDU (ffgphd), each card over
+    the one before it, so the last card of a name counts. BSCALE and BZERO
+    are bare numbers (``scale_card_number``: a logical, a quoted string or a
+    complex pair counts as 1 or 0, an empty value as 0); BLANK counts only
+    as an integer.
+    """
+    from .._hdu.dataview import scale_card_number
+    from ..header_parser import _split_value_comment, _type_value
+
+    values: dict[str, Any] = {}
+    for card in cards:
+        key = card[:8].rstrip()
+        if card[8:9] == "=" and key in ("BSCALE", "BZERO", "BLANK"):
+            values[key] = _type_value(_split_value_comment(card[9:])[0], key)[0]
+    scale = []
+    for key, default in (("BSCALE", 1.0), ("BZERO", 0.0)):
+        number = scale_card_number(values[key]) if key in values else None
+        scale.append(default if number is None else number)
+    blank = values.get("BLANK")
+    code = blank if isinstance(blank, int) and not isinstance(blank, bool) else None
+    return scale[0], scale[1], code
 
 
 def _sum32(buf: bytes) -> int:
@@ -80,6 +95,11 @@ def _stored_values(
     if kind == "b":
         arr = arr.astype(np.uint8)
         kind = "u"
+    if bscale == 0:
+        raise ValueError(
+            "BSCALE is 0: every pixel of this image reads as BZERO, so no value "
+            "can be written"
+        )
     trivial = bscale == 1 and bzero == 0
     if bitpix < 0:
         if trivial:
@@ -219,10 +239,8 @@ class _Target:
         # The pixels follow any PCOUNT parameter values, where every reader
         # (and CFITSIO) reads them.
         self.data_start += max(0, _int_card(cards, "PCOUNT")) * abs(self.bitpix) // 8
-        self.bscale = _number(cards, "BSCALE", 1)
-        self.bzero = _number(cards, "BZERO", 0)
-        blank = _number(cards, "BLANK", None)
-        self.blank = int(blank) if isinstance(blank, int) else None
+        # The scale the read applies, which the stored values must invert.
+        self.bscale, self.bzero, self.blank = _read_scale(cards)
         self.has_datasum = header_has_card(raw, "DATASUM")
         self.has_checksum = header_has_card(raw, "CHECKSUM")
         datasum = _card_value(cards, "DATASUM") if self.has_datasum else None
