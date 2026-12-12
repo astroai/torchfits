@@ -466,7 +466,14 @@ class _CompressingTableWriter(TableWriter):
         tile_rows: Any,
         **kwargs: Any,
     ) -> None:
+        from .._io_engine.paths import guard_write_path
+
         path = os.fspath(path)
+        # The inner writer only sees the temp file: check the target here,
+        # before any byte is written, as every other writer does.
+        guard_write_path(path)
+        if os.path.isdir(path):
+            raise IsADirectoryError(path)
         if not overwrite and os.path.exists(path):
             raise FileExistsError(
                 f"File '{path}' already exists. Use overwrite=True to overwrite."

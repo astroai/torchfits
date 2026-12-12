@@ -252,6 +252,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - image: Count PCOUNT parameters in the image size check
 - remote: Plan image cutouts after the PCOUNT parameters
 - write: Place write_subset boxes after the PCOUNT parameters
+- table: Guard a compressing table writer's path at construction
 
 ## [1.4.0] — 2026-12-06
 

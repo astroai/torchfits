@@ -124,6 +124,45 @@ def test_every_output_writer_refuses_the_clobber_prefix(tmp_path, monkeypatch, w
     assert os.listdir(tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    "name, error, match",
+    [
+        ("!x.fits", ValueError, "starts with '!'"),
+        (" ! x.fits", ValueError, "starts with '!'"),
+        ("c.fits[compress]", ValueError, "extended-syntax"),
+        ("c.fits(template.fits)", ValueError, "extended-syntax"),
+        ("http://127.0.0.1/c.fits", OSError, "internal or private"),
+        ("http://169.254.169.254/c.fits", OSError, "internal or private"),
+        ("zz://host/c.fits", ValueError, "unsupported URL scheme"),
+    ],
+)
+def test_a_compressing_table_writer_guards_its_path_at_construction(
+    tmp_path, monkeypatch, name, error, match
+):
+    # table.writer(compress=...) skipped guard_write_path: it wrote the whole
+    # stream to a temp file and published "c.fits[compress]", "c.fits(...)"
+    # and a loopback or metadata-service URL as local files (a '!' was
+    # refused only at close()), where table.write(compress=...) and every
+    # other writer refuse these before writing anything.
+    monkeypatch.chdir(tmp_path)
+    for host in ("127.0.0.1", "169.254.169.254"):
+        os.makedirs(os.path.join("http:", host))
+    before = sorted(os.walk(tmp_path))
+    with pytest.raises(error, match=match):
+        table.writer(name, compress="RICE_1")
+    assert sorted(os.walk(tmp_path)) == before
+
+
+def test_a_compressing_table_writer_refuses_a_directory_at_construction(tmp_path):
+    # With overwrite=True a directory was refused only by close(), after the
+    # whole stream had been written to a temp file.
+    target = tmp_path / "out.fits"
+    target.mkdir()
+    with pytest.raises(IsADirectoryError):
+        table.writer(str(target), compress="RICE_1", overwrite=True)
+    assert [p.name for p in tmp_path.iterdir()] == ["out.fits"]
+
+
 def test_a_header_edit_through_a_copy_keeps_a_literal_bang_name(tmp_path, monkeypatch):
     # An edit opens "!x.fits" as a file of that name. When the new cards do
     # not fit the header padding the edit is published through a copy, which
