@@ -14,8 +14,9 @@ from .caches import (
     path_signature,
     UNSET_SIGNATURE,
 )
+from .._hdu.dataview import ABSENT, scale_card_number
 from ..hdu import Header
-from ..header_parser import _parse_fits_number
+from ..header_parser import _type_value
 
 
 ImageMeta = tuple[int, int, tuple[int, ...], float, float, bool]
@@ -36,34 +37,34 @@ def _sig_set(
     signature_cached_set(cache, key, value, max_size, signature)
 
 
-def _scale_pair(bscale_raw: Any, bzero_raw: Any) -> tuple[float, float]:
-    """BSCALE and BZERO as FITS numbers (``2.5D0`` included).
+def _scale_pair(
+    bscale_raw: Any, bzero_raw: Any, *, compressed: bool = False
+) -> tuple[float, float]:
+    """BSCALE and BZERO as CFITSIO reads the pixels with them.
 
-    A value that is not a number (``BSCALE = F``) is not a scale: the reader
-    leaves the pixels unscaled, so both are reported as the identity, with a
-    warning that says so.
+    Each is a typed card value, or ABSENT when there is no card. A value
+    that is no number to CFITSIO (``BSCALE = F``) counts as that card's
+    default while the other card still applies, as every reader does; a
+    warning says so (see scale_card_number).
     """
     values = []
     for name, raw, default in (
         ("BSCALE", bscale_raw, 1.0),
         ("BZERO", bzero_raw, 0.0),
     ):
-        if raw is None:
+        if raw is ABSENT:
             values.append(default)
             continue
-        number: Any = None
-        if isinstance(raw, str):
-            number = _parse_fits_number(raw)
-        elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            number = raw
+        number = scale_card_number(raw, compressed=compressed)
         if number is None:
             shown = ("T" if raw else "F") if isinstance(raw, bool) else repr(raw)
             warnings.warn(
-                f"{name} = {shown} is not a number; the pixels are read unscaled",
+                f"{name} = {shown} is not a number; the pixels are read with "
+                f"{name} = {default:g}",
                 stacklevel=3,
             )
-            return 1.0, 0.0
-        values.append(float(number))
+            number = default
+        values.append(number)
     return values[0], values[1]
 
 
@@ -72,7 +73,6 @@ def _parse_image_meta(header_data: Mapping[str, Any]) -> ImageMeta:
     naxis_raw = header_data.get("NAXIS", 0)
     bitpix = int(bitpix_raw) if bitpix_raw is not None else 0
     naxis = int(naxis_raw) if naxis_raw is not None else 0
-    bscale, bzero = _scale_pair(header_data.get("BSCALE"), header_data.get("BZERO"))
     dims = []
     for i in range(1, naxis + 1):
         key = f"NAXIS{i}"
@@ -89,6 +89,15 @@ def _parse_image_meta(header_data: Mapping[str, Any]) -> ImageMeta:
         k in header_data for k in ("ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZTILE1")
     )
     is_compressed = bool(zimage) or (xtension == "BINTABLE" and has_compression_keys)
+    scale_cards = [header_data.get(k, ABSENT) for k in ("BSCALE", "BZERO")]
+    if isinstance(bitpix_raw, str):
+        # A Header of read_header_dict's value texts: type them as a parsed
+        # header would.
+        scale_cards = [
+            v if v is ABSENT else _type_value(str(v).strip(), k)[0]
+            for k, v in zip(("BSCALE", "BZERO"), scale_cards)
+        ]
+    bscale, bzero = _scale_pair(*scale_cards, compressed=is_compressed)
     return (bitpix, naxis, tuple(dims), bscale, bzero, is_compressed)
 
 
@@ -129,8 +138,6 @@ def _skinny_image_meta(path: str, hdu: int, cpp_module: Any) -> ImageMeta | None
         except (KeyError, RuntimeError, TypeError, ValueError):
             return default
 
-    bscale, bzero = _scale_pair(_key("BSCALE", None), _key("BZERO", None))
-
     zimage = _key("ZIMAGE", False)
     if isinstance(zimage, str):
         zimage = zimage.strip().upper() in {"T", "TRUE", "1"}
@@ -139,6 +146,9 @@ def _skinny_image_meta(path: str, hdu: int, cpp_module: Any) -> ImageMeta | None
         _key(k, None) is not None for k in ("ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZTILE1")
     )
     is_compressed = bool(zimage) or (xtension == "BINTABLE" and has_compression_keys)
+    bscale, bzero = _scale_pair(
+        _key("BSCALE", ABSENT), _key("BZERO", ABSENT), compressed=is_compressed
+    )
     return (bitpix, naxis, dims, bscale, bzero, is_compressed)
 
 

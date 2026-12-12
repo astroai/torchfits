@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, Tuple, cast
+
+from ..header_parser import _parse_fits_number
 
 if TYPE_CHECKING:
     import torch
@@ -45,6 +48,46 @@ def bitpix_to_dtype(bitpix: int) -> torch.dtype | None:
     return None if kind is None else _dtype(kind)
 
 
+# A header lookup's default that no card value can be: tells a missing
+# BSCALE / BZERO card from one with an empty value.
+ABSENT: Any = object()
+
+
+def scale_card_number(value: Any, *, compressed: bool = False) -> float | None:
+    """The number CFITSIO scales an image with for a BSCALE / BZERO value.
+
+    ``value`` is the typed value of a card that is present; None means
+    CFITSIO reads no number from it and uses the card's default (BSCALE 1,
+    BZERO 0) while the other card still applies. For an image HDU it parses
+    both as bare numbers when it opens the HDU (ffgphd): a logical, a quoted
+    string, a complex pair or an overflow is no number, and an empty value
+    is 0. A tile-compressed image reads them with fits_read_key, which also
+    takes a logical (F is 0, T is 1) and a number in a quoted string, and
+    reads no number from an empty value.
+    """
+    if isinstance(value, bool):
+        return float(value) if compressed else None
+    if value is None:
+        return None if compressed else 0.0
+    if isinstance(value, str) and compressed:
+        value = _parse_fits_number(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _header_scale(header: Any, name: str, default: float, compressed: bool) -> float:
+    value = header.get(name, ABSENT)
+    if value is ABSENT:
+        return default
+    number = scale_card_number(value, compressed=compressed)
+    return default if number is None else number
+
+
 def decoded_kind(bitpix: int, header: Any) -> str:
     """Name of the dtype an image read decodes storage ``bitpix`` to.
 
@@ -57,21 +100,22 @@ def decoded_kind(bitpix: int, header: Any) -> str:
     # raw storage BITPIX (L1).
     if header is None or bitpix not in (8, 16, 32, 64):
         return base
-    try:
-        bscale = float(header.get("BSCALE", 1.0))
-        bzero = float(header.get("BZERO", 0.0))
-    except (TypeError, ValueError):
-        return base
+    zimage = header.get("ZIMAGE")
+    compressed = zimage is True or (
+        isinstance(zimage, str) and zimage.strip().upper() in {"T", "TRUE"}
+    )
+    bscale = _header_scale(header, "BSCALE", 1.0, compressed)
+    bzero = _header_scale(header, "BZERO", 0.0, compressed)
     # Mirror image_read_type (fits_detail.h), which decides the dtype of
     # every image read, and the scale detection that feeds it
-    # (detect_scale_info_fast): scale is "BSCALE != 1 or BZERO != 0" with
-    # no tolerance, BSCALE must be exactly 1 for every integer convention,
-    # and only the uint16 / uint32 offsets get is_unsigned_*_offset's 1e-5
-    # slack. Only an integer BLANK is a code (BLANK = T, 3.0 or '3' marks
-    # no pixel); it reads every convention as float, NaN for BLANK.
-    # tests/test_dataview_dtype_parity.py checks the two agree. Not
-    # mirrored: a logical BSCALE, which CFITSIO's equivalent type makes
-    # depend on BITPIX and BZERO.
+    # (detect_scale_info_fast): the scale is the pair CFITSIO reads the
+    # pixels with (scale_card_number), scaled when "BSCALE != 1 or BZERO
+    # != 0" with no tolerance, BSCALE must be exactly 1 for every integer
+    # convention, and only the uint16 / uint32 offsets get
+    # is_unsigned_*_offset's 1e-5 slack. Only an integer BLANK is a code
+    # (BLANK = T, 3.0 or '3' marks no pixel); it reads every convention as
+    # float, NaN for BLANK. tests/test_dataview_dtype_parity.py checks the
+    # two agree.
     blank = header.get("BLANK")
     has_blank = isinstance(blank, int) and not isinstance(blank, bool)
     if bscale == 1.0 and not has_blank:

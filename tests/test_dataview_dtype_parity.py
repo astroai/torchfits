@@ -44,6 +44,16 @@ CASES = [
     (16, ["BLANK   =                  3.0"]),
     (16, ["BLANK   = '3'"]),
     (16, ["BSCALE  =                  2.5"]),
+    # CFITSIO reads a BSCALE or BZERO that is no number as 1 or 0 while the
+    # other card still applies, and an empty BSCALE as 0.
+    (8, ["BSCALE  =                    F", "BZERO   =                    5"]),
+    (16, ["BSCALE  =                    F", "BZERO   =                    5"]),
+    (32, ["BSCALE  =                    F", "BZERO   =                    5"]),
+    (8, ["BSCALE  =                    F", "BZERO   =                 -128"]),
+    (16, ["BSCALE  =                    F", "BZERO   =                32768"]),
+    (16, ["BSCALE  = '2.0'", "BZERO   =                    5"]),
+    (16, ["BSCALE  =                    2", "BZERO   =                    F"]),
+    (16, ["BSCALE  =", "BZERO   =                    5"]),
 ]
 
 

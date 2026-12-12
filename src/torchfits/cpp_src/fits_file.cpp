@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <shared_mutex>
 #include <atomic>
 #include <limits>
@@ -56,17 +57,36 @@ namespace torchfits {
 // ---------------------------------------------------------------------------
 // BScaleGuard — temporarily disable BSCALE/BZERO for raw read
 // ---------------------------------------------------------------------------
+// Saves and puts back the pair CFITSIO reads the HDU with, not the cards: a
+// card that is no number (BSCALE = F) counts as 1 or 0 there and an empty
+// BSCALE as 0, which fits_set_bscale refuses, so the pair is copied as is.
 struct BScaleGuard {
     fitsfile* fptr = nullptr;
     double bscale = 1.0;
     double bzero = 0.0;
     bool active = false;
-    BScaleGuard() = default;
-    explicit BScaleGuard(fitsfile* f) : fptr(f) {}
+    explicit BScaleGuard(fitsfile* f) : fptr(f) {
+        if (const auto s = slots(fptr); s.first != nullptr) {
+            bscale = *s.first;
+            bzero = *s.second;
+        }
+    }
     ~BScaleGuard() {
-        if (!active || !fptr) return;
-        int status = 0;
-        fits_set_bscale(fptr, bscale, bzero, &status);
+        if (!active) return;
+        if (const auto s = slots(fptr); s.first != nullptr) {
+            *s.first = bscale;
+            *s.second = bzero;
+        }
+    }
+    // Where CFITSIO keeps the pair for the handle's HDU; fits_get_hdu_type
+    // first makes Fptr describe that HDU.
+    static std::pair<double*, double*> slots(fitsfile* f) {
+        int status = 0, hdutype = 0;
+        if (!f || fits_get_hdu_type(f, &hdutype, &status) != 0) return {nullptr, nullptr};
+        FITSfile* file = f->Fptr;
+        if (file->compressimg) return {&file->cn_bscale, &file->cn_bzero};
+        if (file->tableptr == nullptr) return {nullptr, nullptr};
+        return {&file->tableptr[1].tscale, &file->tableptr[1].tzero};
     }
 };
 
@@ -531,22 +551,6 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
         }
     }
     BScaleGuard guard(fptr_);
-    int key_status = 0;
-    fits_read_key(fptr_, TDOUBLE, "BSCALE", &guard.bscale, nullptr, &key_status);
-    if (key_status != 0 && key_status != KEY_NO_EXIST) {
-        char err_text[31];
-        fits_get_errstatus(key_status, err_text);
-        throw std::runtime_error("Error reading BSCALE: status=" + std::to_string(key_status) +
-                                 " msg=" + std::string(err_text));
-    }
-    key_status = 0;
-    fits_read_key(fptr_, TDOUBLE, "BZERO", &guard.bzero, nullptr, &key_status);
-    if (key_status != 0 && key_status != KEY_NO_EXIST) {
-        char err_text[31];
-        fits_get_errstatus(key_status, err_text);
-        throw std::runtime_error("Error reading BZERO: status=" + std::to_string(key_status) +
-                                 " msg=" + std::string(err_text));
-    }
     status = 0;
     fits_set_bscale(fptr_, 1.0, 0.0, &status);
     if (status != 0) {

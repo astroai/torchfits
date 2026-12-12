@@ -37,6 +37,10 @@
 #include "internal_utils.h"
 #include "security.h"
 
+// CFITSIO's parser for a numeric keyword value (fitsio2.h, not included
+// here): the one ffgphd reads an image's BSCALE and BZERO with.
+extern "C" int ffc2dd(const char* cval, double* dval, int* status);
+
 namespace torchfits {
 namespace detail {
 
@@ -166,53 +170,50 @@ ScaleDetectionResult detect_scale_info_fast(fitsfile* fptr, int bitpix) {
     const bool has_blank = (blank_status == 0 && blank_type == 'I');
     out.blank = has_blank;
 
-    int equiv_status = 0;
-    int equiv_type = bitpix;
-    fits_get_img_equivtype(fptr, &equiv_type, &equiv_status);
-    if (equiv_status == 0) {
-        // CFITSIO has no unsigned 64-bit convention: fits_get_img_equivtype
-        // reports TLONGLONG for BITPIX=64 regardless of BZERO, so the shortcut
-        // would hide a uint64 convention (BZERO=2^63). Always read BSCALE/BZERO
-        // for LONGLONG_IMG. BLANK also skips the shortcut so we still load
-        // BSCALE/BZERO before marking scaled.
-        if (equiv_type == bitpix && bitpix != LONGLONG_IMG && !has_blank) {
-            // It also reports the storage type for a negative or zero
-            // integer BSCALE whose values fit it (int16 with BSCALE = BZERO
-            // = -1 holds -1 - s; under BSCALE = 0 every pixel is BZERO):
-            // that image is scaled. The BSCALE CFITSIO reads the image with
-            // was parsed when it opened the HDU; one that is not a number
-            // (BSCALE = F) parsed as 1, and such an image reads unscaled.
-            const FITSfile* f = fptr->Fptr;
-            const double image_bscale = f->compressimg ? f->cn_bscale
-                                        : f->tableptr != nullptr ? f->tableptr[1].tscale
-                                                                 : 1.0;
-            if (image_bscale > 0.0) return out;
+    // Report the scale CFITSIO reads the pixels with, not the cards read
+    // again: it parsed BSCALE and BZERO when it opened the HDU (ffgphd), as
+    // bare numbers, so a card that is no number (BSCALE = F, '2.0') counts
+    // as 1 or 0 while the other card still applies, and an empty BSCALE is
+    // 0. fits_read_key and fits_get_img_equivtype read F as 0 and '2.0' as
+    // 2 instead. A tile-compressed image keeps its own pair, which CFITSIO
+    // did read with fits_read_key. fits_get_hduaddrll makes Fptr describe
+    // this handle's HDU.
+    int pos_status = 0;
+    LONGLONG headstart = 0, datastart = 0, dataend = 0;
+    fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &pos_status);
+    const FITSfile* f = fptr->Fptr;
+    if (pos_status == 0 && f->compressimg) {
+        out.bscale = f->cn_bscale;
+        out.bzero = f->cn_bzero;
+    } else if (pos_status == 0 && f->tableptr != nullptr) {
+        out.bscale = f->tableptr[1].tscale;
+        out.bzero = f->tableptr[1].tzero;
+    }
+    out.scaled = has_blank || out.bscale != 1.0 || out.bzero != 0.0;
+    // Untrusted: a card CFITSIO could not read as a number, so the pixels
+    // are read with that card's default. Only a parse can push an error
+    // message; the marks keep it off CFITSIO's stack.
+    const auto unreadable = [fptr, f](const char* name) {
+        int key_status = 0;
+        double number = 0.0;
+        if (f->compressimg) {
+            fits_write_errmark();
+            fits_read_key(fptr, TDOUBLE, name, &number, nullptr, &key_status);
+            fits_clear_errmark();
+        } else {
+            char text[FLEN_VALUE] = {0};
+            if (fits_read_keyword(fptr, name, text, nullptr, &key_status) == 0) {
+                fits_write_errmark();
+                ffc2dd(text, &number, &key_status);
+                fits_clear_errmark();
+            }
         }
-        if (bitpix == BYTE_IMG && equiv_type == SBYTE_IMG) {
-            out.scaled = true; out.bscale = 1.0; out.bzero = -128.0;
-            return out;
-        }
+        return key_status != 0 && key_status != KEY_NO_EXIST;
+    };
+    if (pos_status == 0 && ((out.bscale == 1.0 && unreadable("BSCALE")) ||
+                            (out.bzero == 0.0 && unreadable("BZERO")))) {
+        out.trusted = false;
     }
-    double bscale = 1.0;
-    double bzero = 0.0;
-    int s1 = 0;
-    fits_read_key(fptr, TDOUBLE, "BSCALE", &bscale, nullptr, &s1);
-    if (s1 == 0) {
-        out.bscale = bscale;
-        if (bscale != 1.0) out.scaled = true;
-    } else if (s1 != KEY_NO_EXIST) {
-        out.scaled = true; out.trusted = false;
-    }
-    int s2 = 0;
-    fits_read_key(fptr, TDOUBLE, "BZERO", &bzero, nullptr, &s2);
-    if (s2 == 0) {
-        out.bzero = bzero;
-        if (bzero != 0.0) out.scaled = true;
-    } else if (s2 != KEY_NO_EXIST) {
-        out.scaled = true; out.trusted = false;
-    }
-    if (equiv_status == 0 && equiv_type != bitpix) out.scaled = true;
-    if (has_blank) out.scaled = true;
     return out;
 }
 
