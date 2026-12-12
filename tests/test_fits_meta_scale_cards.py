@@ -72,3 +72,30 @@ def test_header_scale_takes_the_quoted_number_a_compressed_read_takes() -> None:
     scaler = FITSHeaderScale.from_header(header)
     assert (scaler.bscale, scaler.bzero) == (2.0, 5.0)
     assert FITSHeaderNormalize({**header, "BITPIX": 16}).bscale == 2.0
+
+
+def test_header_normalize_takes_the_bitpix_of_a_compressed_image(
+    tmp_path: Path,
+) -> None:
+    # A tile-compressed HDU's BITPIX (8) is its table's; the image reads with
+    # ZBITPIX. FITSHeaderNormalize took BITPIX: an int16 image was mapped by
+    # the uint8 range ([-32768, 32767] came out as [-128.5, 128.5]) and a
+    # float image was divided by 255 instead of passed through.
+    image = np.array([[-32768, 0], [100, 32767]], dtype=np.int16)
+    plain, ints, floats = (str(tmp_path / n) for n in ("p.fits", "i.fits", "f.fits"))
+    torchfits.write(plain, image, overwrite=True)
+    torchfits.write(ints, image, compress="RICE", overwrite=True)
+    torchfits.write(floats, image.astype(np.float32), compress="GZIP_1", overwrite=True)
+    want = FITSHeaderNormalize.from_path(plain, 0)(torchfits.read(plain)).numpy()
+    for path, bitpix in ((ints, 16), (floats, -32)):
+        data = torchfits.read(path, hdu=1)
+        for norm in (
+            FITSHeaderNormalize.from_path(path, 1),
+            FITSHeaderNormalize(torchfits.read_header(path, 1)),
+        ):
+            assert norm.bitpix == bitpix
+            got = norm(data).numpy()
+            if bitpix > 0:
+                np.testing.assert_array_equal(got, want)
+            else:
+                np.testing.assert_array_equal(got, data.numpy())

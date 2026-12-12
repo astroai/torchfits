@@ -961,7 +961,8 @@ Factory: `TNullToNan.from_header(header, *, state=None)`.
 
 ### `FITSHeaderNormalize(header, scale_floats=False)`
 
-Auto-normalize from BITPIX/BSCALE/BZERO. Integer types mapped to [0, 1].
+Auto-normalize from BITPIX/BSCALE/BZERO (`ZBITPIX` for a tile-compressed
+HDU, whose own `BITPIX` is its table's). Integer types mapped to [0, 1].
 
 - **Integer types** (BITPIX 8/16/32/64): min-max normalize using the
   native range scaled by BSCALE/BZERO.

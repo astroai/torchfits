@@ -97,6 +97,22 @@ def _read_header_cards(
     return out
 
 
+def _is_compressed_image(header: Mapping[str, object]) -> bool:
+    """The header of a tile-compressed image HDU (``ZIMAGE = T``)."""
+    zimage = header.get("ZIMAGE")
+    return zimage is True or (
+        isinstance(zimage, str) and zimage.strip().upper() in {"T", "TRUE"}
+    )
+
+
+def _image_bitpix(header: Mapping[str, object]) -> int:
+    """BITPIX of the image the read returns: a tile-compressed HDU's own
+    BITPIX (8) is its table's, the image's is ``ZBITPIX``."""
+    compressed = _is_compressed_image(header) and "ZBITPIX" in header
+    value: Any = header.get("ZBITPIX" if compressed else "BITPIX", -32)
+    return int(value)
+
+
 def _image_scale(header: Mapping[str, object], where: str = "") -> tuple[float, float]:
     """BSCALE and BZERO as the image read applies them to stored values.
 
@@ -109,10 +125,7 @@ def _image_scale(header: Mapping[str, object], where: str = "") -> tuple[float, 
     """
     from .._hdu.dataview import ABSENT, scale_card_number
 
-    zimage = header.get("ZIMAGE")
-    compressed = zimage is True or (
-        isinstance(zimage, str) and zimage.strip().upper() in {"T", "TRUE"}
-    )
+    compressed = _is_compressed_image(header)
     pair = []
     for name, default in (("BSCALE", 1.0), ("BZERO", 0.0)):
         raw = header.get(name, ABSENT)
@@ -483,8 +496,8 @@ class TNullToNan(FITSTransform):
 class FITSHeaderNormalize(FITSTransform):
     """Auto-detect and apply normalization from FITS header keywords.
 
-    Inspects BITPIX, BSCALE, and BZERO to determine the best
-    normalization strategy:
+    Inspects BITPIX (``ZBITPIX`` of a tile-compressed HDU), BSCALE, and
+    BZERO to determine the best normalization strategy:
 
     - **Integer types** (BITPIX 8/16/32): scales to [0, 1] using the
       integer range, optionally compensating for BZERO offset.
@@ -536,7 +549,7 @@ class FITSHeaderNormalize(FITSTransform):
     def __init__(
         self, header: Mapping[str, object], scale_floats: bool = False
     ) -> None:
-        self.bitpix = int(header.get("BITPIX", -32))  # type: ignore[call-overload]
+        self.bitpix = _image_bitpix(header)
         self.bscale, self.bzero = _image_scale(header)
         self.scale_floats = bool(scale_floats)
 
@@ -578,7 +591,9 @@ class FITSHeaderNormalize(FITSTransform):
         :meth:`FITSHeaderScale.from_header`) raise instead of silently
         producing an identity normalization.
         """
-        cards = _read_header_cards(path, hdu, ("BITPIX", "BSCALE", "BZERO", "ZIMAGE"))
+        cards = _read_header_cards(
+            path, hdu, ("BITPIX", "ZBITPIX", "BSCALE", "BZERO", "ZIMAGE")
+        )
         _image_scale(cards, f" in {path}")  # names the file in the error
         return cls(cards, scale_floats=scale_floats)
 

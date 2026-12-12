@@ -287,6 +287,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Store NaN in write_subset only as a BLANK the read can null
 - io: Open a plain local name for an edit as a read opens it
 - io: Read a remote URL after the open prefix as that URL
+- transforms: Normalize a compressed image by its ZBITPIX
 
 ## [1.4.0] — 2026-12-06
 
