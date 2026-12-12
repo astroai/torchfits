@@ -506,7 +506,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `header` | `dict` or `None` | `None` | FITS header key-value pairs |
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`) |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
-| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector or N-D cells and `schema=` `tdim` raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
+| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector or N-D cells, `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. For a batch stream the first batch with rows fixes each column's scale (see [`table.writer()`](#tablewriter)). |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
 | `compress` | `bool`, `str` or `dict` | `False` | Write a [tile-compressed table](#tile-compressed-tables) (`ZTABLE`, what `fpack -table` writes): `True` picks fpack's codec per column, `"GZIP_1"` / `"GZIP_2"` / `"RICE_1"` applies one codec wherever the column type allows it, `{"FLUX": "GZIP_2"}` sets columns one by one. Binary tables only. |
@@ -966,7 +966,8 @@ are judged as they will be stored: a plain integer column truncates them
 toward zero (with a `RuntimeWarning` when a fraction is dropped), while a
 `TSCAL` / `TZERO` column (unsigned conventions included) stores
 `(value - TZERO) / TSCAL` rounded half away from zero, and that stored value
-must fit the column's `TFORM`.
+must fit the column's `TFORM`. An ASCII table's `Iw` field holds the integers
+whose text fits in `w` characters, up to `2**53` in magnitude.
 
 Without `format=`, `insert_column` / `replace_column` infer the TFORM from
 the values. As in `table.write`, `uint16` / `uint32` / `uint64` values become
@@ -976,7 +977,7 @@ ASCII one (`I6`, `I11`, `E25.15`, `A8`, ...); values an ASCII table cannot
 hold (booleans, vectors, complex) raise `ValueError` asking for `format=`.
 An ASCII field has no `TZERO` convention: as in `table.write`, `int8` values
 take `I6`, `uint16` `I11` and `uint32` / `uint64` `I20`, holding the values
-themselves (`uint64` values past `2**63 - 1` raise `ValueError`).
+themselves (values past `2**53` raise `ValueError`).
 
 Without `format=`, `replace_column` keeps the column's TFORM unless the new
 values are `uint16` / `uint32` / `uint64` / `int8` and the column does not

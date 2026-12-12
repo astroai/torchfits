@@ -8,6 +8,7 @@ import warnings
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, TYPE_CHECKING
 
 from .._int_codes import (
+    ASCII_INT_EXACT,
     CODE_DTYPE,
     INT64_MAX,
     INT64_MIN,
@@ -1666,12 +1667,8 @@ def _ascii_signed_integer_column(name: str, value: Any) -> Any | None:
         return None
     if is_tensor(value):
         value = value.detach().cpu().numpy()
-    if dtype == "uint64" and value.size and int(value.max()) > INT64_MAX:
-        raise ValueError(
-            f"column {name!r}: an ASCII table holds integers up to "
-            f"{INT64_MAX}; write a binary table "
-            "(table_type='binary') for larger uint64 values"
-        )
+    # No uint64 value past int64 reaches here: _check_ascii_table_columns
+    # refuses those past ASCII_INT_EXACT.
     return value.astype(storage[0])
 
 
@@ -1868,9 +1865,9 @@ def _check_ascii_table_columns(
 
     Its cells are single values in fixed-width text: a vector or N-D cell
     (CFITSIO wrote its elements as extra rows) and a ``TDIM`` are not part
-    of the format, and a NaN or infinity is written as text that no FITS
-    reader -- torchfits included -- can parse back. A binary table stores
-    all of them.
+    of the format, a NaN or infinity is written as text that no FITS reader
+    -- torchfits included -- can parse back, and an integer past 2**53 is
+    rounded (``ASCII_INT_EXACT``). A binary table stores all of them.
     """
     import numpy as np
 
@@ -1903,6 +1900,33 @@ def _check_ascii_table_columns(
                 f"column {name!r}: an ASCII table cannot store NaN or infinite "
                 f"values (they read back as unparseable text){hint}"
             )
+        if _past_ascii_int_exact(value):
+            raise ValueError(
+                f"column {name!r}: an ASCII table holds integers up to "
+                f"{ASCII_INT_EXACT} in magnitude exactly (CFITSIO writes them "
+                f"through float64){hint}"
+            )
+
+
+def _past_ascii_int_exact(value: Any) -> bool:
+    """Whether integer column *value* holds a value past ``ASCII_INT_EXACT``
+    in magnitude (only 64-bit dtypes and Python ints can)."""
+    import numpy as np
+
+    if isinstance(value, (list, tuple)):
+        return any(
+            isinstance(v, (int, np.integer))
+            and not isinstance(v, bool)
+            and abs(int(v)) > ASCII_INT_EXACT
+            for v in value
+        )
+    if is_tensor(value):
+        if value.dtype not in (torch.int64, torch.uint64):
+            return False
+        value = value.detach().cpu().numpy()
+    if value.dtype.kind not in "iu" or value.dtype.itemsize < 8 or not value.size:
+        return False
+    return int(value.max()) > ASCII_INT_EXACT or int(value.min()) < -ASCII_INT_EXACT
 
 
 def _ascii_table_header(header: Any) -> Any:

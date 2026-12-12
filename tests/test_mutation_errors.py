@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import torch
 
 import torchfits
 
@@ -368,7 +369,7 @@ def test_ascii_integer_field_range_holds_at_float_precision_and_tzero(tmp_path):
     )
     torchfits.update_header(path, {"TZERO2": 32768}, hdu=1)
     before = open(path, "rb").read()
-    with pytest.raises(ValueError, match=r"outside \[-9223372036854775808, "):
+    with pytest.raises(ValueError, match=r"outside \[-9007199254740992, "):
         torchfits.table.append_rows(
             path, {"w": np.array([2.0**63]), "u": np.array([1], dtype=np.int32)}
         )
@@ -377,6 +378,32 @@ def test_ascii_integer_field_range_holds_at_float_precision_and_tzero(tmp_path):
         torchfits.table.update_rows(
             path, {"u": np.array([-70000], dtype=np.int64)}, slice(0, 1)
         )
+    assert open(path, "rb").read() == before
+
+
+@pytest.mark.parametrize("form", ["int64", "uint64", "tensor", "list"])
+def test_ascii_integers_past_2_53_are_refused(tmp_path, form):
+    # CFITSIO writes (and reads) ASCII-table numbers through float64: 2**53 + 1
+    # was stored as 2**53, and 2**63 - 1 as 2**63, which read back as -2**63.
+    path = str(tmp_path / "big.fits")
+    values = [1, 2**53 + 1] if form != "uint64" else [1, 2**63 - 1]
+    column = {
+        "int64": lambda v: np.array(v, np.int64),
+        "uint64": lambda v: np.array(v, np.uint64),
+        "tensor": lambda v: torch.tensor(v, dtype=torch.int64),
+        "list": list,
+    }[form]
+    with pytest.raises(ValueError, match="holds integers up to 9007199254740992"):
+        torchfits.table.write(path, {"n": column(values)}, table_type="ascii")
+    exact = [1, 2**53, -(2**53)]
+    torchfits.table.write(path, {"n": np.array(exact)}, table_type="ascii")
+    assert torchfits.table.read(path)["n"].to_pylist() == exact
+    before = open(path, "rb").read()
+    span = r"outside \[-9007199254740992, 9007199254740992\]"
+    with pytest.raises(ValueError, match=span):
+        torchfits.table.update_rows(path, {"n": np.array([2**53 + 1])}, slice(0, 1))
+    with pytest.raises(ValueError, match=span):
+        torchfits.table.append_rows(path, {"n": [-(2**60)]})
     assert open(path, "rb").read() == before
 
 

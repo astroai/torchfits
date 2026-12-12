@@ -69,10 +69,18 @@ def as_integral(value: Any) -> int | None:
     return int(value) if isinstance(value, int) else int(number)
 
 
+# CFITSIO writes and reads ASCII-table numbers through float64 (``ffi8fstr``,
+# ``fffstri8``), which holds every integer up to 2**53 and only some past it.
+ASCII_INT_EXACT = 2**53
+
+
 def ascii_iw_bounds(width: int) -> tuple[int, int]:
-    """The integers an ASCII-table ``Iw`` field holds: those whose decimal
-    text fits in *width* characters, within int64 (what a read returns)."""
-    return max(1 - 10 ** (width - 1), INT64_MIN), min(10**width - 1, INT64_MAX)
+    """The integers an ASCII-table ``Iw`` field holds exactly: those whose
+    decimal text fits in *width* characters, up to ``ASCII_INT_EXACT``."""
+    return (
+        max(1 - 10 ** (width - 1), -ASCII_INT_EXACT),
+        min(10**width - 1, ASCII_INT_EXACT),
+    )
 
 
 # The dtype an ASCII table writes each integer dtype's values as, and the
@@ -91,8 +99,8 @@ def ascii_integer_storage(dtype: str) -> tuple[str, str] | None:
     table; None for any other dtype.
 
     The field is text, so int8 and the unsigned dtypes are written as their
-    values in a signed dtype that holds them (uint64 only up to int64 max),
-    never through a ``TZERO`` convention.
+    values in a signed dtype that holds them, never through a ``TZERO``
+    convention (and only up to ``ASCII_INT_EXACT``).
     """
     stored = _ASCII_WIDER.get(dtype, dtype)
     iw = _ASCII_IW.get(stored)
