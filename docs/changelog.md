@@ -269,6 +269,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Gather TFORM V columns on the buffered table read
 - table: Accept read-only arrays in append, insert and update rows
 - table: Store scaled variable-length row edits as their stored codes
+- table: Judge every cell of a stream's variable-length batch
 
 ## [1.4.0] — 2026-12-06
 

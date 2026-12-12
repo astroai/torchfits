@@ -139,6 +139,26 @@ def _vla_dtype(cells: Any) -> Any:
     return first
 
 
+def _vla_element_dtypes(cells: Any) -> set[Any]:
+    """The numpy dtypes of a VLA column's non-empty cells (a cell with no
+    element has nothing to lose, whatever its dtype)."""
+    import numpy as np
+    import torch
+
+    found = set()
+    for cell in cells:
+        if cell is None:
+            continue
+        if isinstance(cell, torch.Tensor):
+            dtype, size = torch.empty(0, dtype=cell.dtype).numpy().dtype, cell.numel()
+        else:
+            arr = np.asarray(cell)
+            dtype, size = arr.dtype, arr.size
+        if size:
+            found.add(dtype)
+    return found
+
+
 def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
     """Every cell of a VLA column as a numpy array of *dtype* (None kept)."""
     import numpy as np
@@ -920,19 +940,24 @@ class _StreamTableWriter(TableWriter):
                     f"column {name!r}: batch holds {got[0]} values, but the "
                     f"column was laid out for {want[0]} values by the first batch"
                 )
-            elif got[0] == want[0] == "vla" and got[1] is not None:
-                if want[1] is not None and got[1] != want[1]:
-                    # The column's storage (int8 cells in the signed-byte
-                    # convention, uint8 ones plain) was fixed by the first
-                    # batch: cells of another dtype were stored as their raw
-                    # codes in it, int8 -1 into a uint8 column read 255.
-                    if not np.can_cast(got[1], want[1], "safe"):
-                        raise TypeError(
-                            f"column {name!r}: variable-length cells of dtype "
-                            f"{got[1]} cannot be stored in the column's "
-                            f"{want[1]} cells (fixed by the first batch) "
-                            "without loss"
-                        )
+            elif got[0] == want[0] == "vla" and want[1] is not None:
+                # The column's storage (int8 cells in the signed-byte
+                # convention, uint8 ones plain) was fixed by the first
+                # batch: cells of another dtype were stored as their raw
+                # codes in it, int8 -1 into a uint8 column read 255. Every
+                # cell with elements is judged: judging the first one only
+                # let a float64 2.5 after an int16 cell be stored as 2, and
+                # refused a batch of empty float64 cells.
+                found = _vla_element_dtypes(value)
+                if found - {want[1]}:
+                    for dtype in sorted(found, key=str):
+                        if not np.can_cast(dtype, want[1], "safe"):
+                            raise TypeError(
+                                f"column {name!r}: variable-length cells of "
+                                f"dtype {dtype} cannot be stored in the "
+                                f"column's {want[1]} cells (fixed by the first "
+                                "batch) without loss"
+                            )
                     cols[name] = _cast_vla_cells(value, want[1])
 
         from ._cell_shape import flatten_cells
