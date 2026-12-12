@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: List the convention dtypes random groups are written with
 - tables: Name the dtypes the unsigned and signed-byte codes read as
 - compatibility: Add the upgrade notes for 1.4.0 to 1.4.1
+- paper: Update the JOSS paper's counts and AI disclosure
 
 ### Fixed
 - docs: Publish stable docs from the release commit when its tag is not visible yet

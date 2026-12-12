@@ -112,7 +112,7 @@ include display stretches such as the arcsinh stretch [@lupton2004]. They also
 include storage transforms that apply or invert the FITS scaling cards.
 
 The main trade-off is that every fast path must give the same answer as
-CFITSIO, or the read falls back to CFITSIO. About 5,600 tests and a
+CFITSIO, or the read falls back to CFITSIO. About 6,500 tests and a
 fixed-seed fuzz lane pin these rules: the integer conventions, null values,
 truncated and malformed files, and the security checks on file names, which
 CFITSIO would otherwise interpret as commands, URLs or filters. A separate
@@ -142,12 +142,13 @@ stated specifically.
 # AI usage disclosure
 
 Generative AI coding assistants were used throughout the development of
-`torchfits`. These were Anthropic's Claude models through Claude Code (the
-Claude Opus family, most recently Claude Opus 5.5), Cursor, and Google Jules.
-Of the 2,310 commits in the repository at the time of writing, 1,265
-(55%) either were made by an AI agent or carry an AI co-author trailer.
+`torchfits`. These were Anthropic's Claude models through Claude Code,
+Cursor, Google Jules and Codebuff. Of the 2,424 commits in the repository
+at the time of writing, 1,461 (60%) either were made by an AI agent or
+carry an AI co-author trailer.
+TODO(author): add the model versions if you want them named.
 The assistants wrote code, tests and documentation and carried out code
-audits. Claude Opus 5.5 also produced the first draft of this paper from
+audits. Claude Code also produced the first draft of this paper from
 the repository's code, documentation and benchmark records.
 TODO(author): confirm or edit this sentence: "The author reviewed, edited
 and validated all AI-assisted contributions and made the design decisions
