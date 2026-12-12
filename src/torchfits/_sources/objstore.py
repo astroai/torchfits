@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from torchfits import _posix
+from torchfits._io_engine.paths import cfitsio_open_name
 from .base import (
     O_CLOEXEC,
     O_NOFOLLOW,
@@ -79,7 +80,7 @@ _stores_lock = threading.Lock()
 def is_object_store_url(path: str) -> bool:
     if not isinstance(path, str):
         return False
-    scheme, sep, rest = path.partition("://")
+    scheme, sep, rest = cfitsio_open_name(path).partition("://")
     return bool(sep) and bool(rest) and scheme.lower() in OBJECT_STORE_SCHEMES
 
 

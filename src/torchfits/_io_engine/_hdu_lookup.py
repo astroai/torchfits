@@ -26,7 +26,7 @@ from .._errors import (
     TruncatedFITSError,
     UnknownColumnError,
 )
-from .paths import has_url_scheme, local_read_path
+from .paths import cfitsio_open_name, has_url_scheme, local_read_path
 
 _T = TypeVar("_T")
 
@@ -35,12 +35,16 @@ def is_local_fits_path(path: Any) -> bool:
     """True for a path CFITSIO opens from the local filesystem."""
     if not isinstance(path, str) or not path:
         return False
-    stripped = path.strip()
-    if stripped in ("-", "stdin", "stdout"):
+    name = cfitsio_open_name(path)
+    # CFITSIO reads stdin for "-" followed by nothing, a space, '[' or '('
+    # (cfileio.c ffiurl); "-\t" and "\t-" name files.
+    if name[:1] == "-" and name[1:2] in ("", " ", "[", "("):
+        return False
+    if name.rstrip(" ") in ("stdin", "stdout"):
         return False
     if has_url_scheme(path):
         return False
-    return not stripped.lower().startswith(("vos:", "vault:"))
+    return not name.lower().startswith(("vos:", "vault:"))
 
 
 def missing_file_error(path: Any) -> FITSFileNotFoundError | None:
