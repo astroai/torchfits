@@ -559,6 +559,26 @@ def _decoded_item(
     return None if entry is None else (entry, layout)
 
 
+def _promote_dtypes(dtypes: Sequence[torch.dtype]) -> torch.dtype:
+    """``torch.promote_types`` over *dtypes*, also for the uint16, uint32 and
+    uint64 torch refuses to promote with another integer type (a
+    ``BZERO = 32768`` image reads as uint16): numpy's rule then, which keeps
+    every value (uint16 with int16 is int32)."""
+    result = dtypes[0]
+    for dtype in dtypes[1:]:
+        try:
+            result = torch.promote_types(result, dtype)
+        except RuntimeError:
+            import numpy as np
+
+            both = np.promote_types(
+                torch.empty(0, dtype=result).numpy().dtype,
+                torch.empty(0, dtype=dtype).numpy().dtype,
+            )
+            result = torch.from_numpy(np.empty(0, dtype=both)).dtype
+    return result
+
+
 def _stack_flux(
     tensors: list[torch.Tensor],
     hdus: Sequence[Any] | None = None,
@@ -578,7 +598,8 @@ def _stack_flux(
             f"multi-HDU flux channels require identical shapes; got "
             f"{sorted(shapes)}{where}"
         )
-    return torch.stack(tensors, dim=0)
+    dtype = _promote_dtypes([t.dtype for t in tensors])
+    return torch.stack([t.to(dtype) for t in tensors], dim=0)
 
 
 def _pack_payload(

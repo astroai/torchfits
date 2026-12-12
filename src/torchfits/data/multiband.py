@@ -26,6 +26,7 @@ from .datasets import (
     _item_read_path,
     _label_tensor,
     _local_read_path,
+    _promote_dtypes,
     _read_decoded_images,
     _read_image,
     _read_images,
@@ -149,9 +150,7 @@ def _float_dtype(dtypes: Sequence[torch.dtype]) -> torch.dtype:
     # float the other bands are: promoting it with them would truncate it.
     if any(d.itemsize > 2 for d in dtypes if not d.is_floating_point):
         return torch.float64
-    result = dtypes[0]
-    for dtype in dtypes[1:]:
-        result = torch.promote_types(result, dtype)
+    result = _promote_dtypes(dtypes)
     return result if result.is_floating_point else torch.float32
 
 
@@ -574,7 +573,4 @@ class FitsMultiBandDataset(Dataset[Any]):
 
 
 def _int_dtype(dtypes: Sequence[torch.dtype]) -> torch.dtype:
-    result = dtypes[0]
-    for dtype in dtypes[1:]:
-        result = torch.promote_types(result, dtype)
-    return result
+    return _promote_dtypes(dtypes)

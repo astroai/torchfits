@@ -404,3 +404,40 @@ def test_from_bands_reads_an_hdu_without_extname_by_index(
         HDUList([TensorHDU(image)]).write(str(path), overwrite=True)
     flux, _label = FitsImageDataset.from_bands(str(path))[0]
     assert torch.equal(flux, image.unsqueeze(0))
+
+
+def _unsigned_bands(path: Path) -> Path:
+    """A raw-CCD uint16 band (BZERO = 32768) beside int16 and uint8 bands."""
+    g = torch.arange(H * W, dtype=torch.int32).reshape(H, W) + 60000
+    HDUList(
+        [
+            TensorHDU(torch.empty(0)),
+            TensorHDU(g.to(torch.uint16), {"EXTNAME": "G"}),
+            TensorHDU(torch.full((H, W), -3, dtype=torch.int16), {"EXTNAME": "R"}),
+            TensorHDU(torch.full((H, W), 7, dtype=torch.uint8), {"EXTNAME": "I"}),
+            TensorHDU(g.to(torch.uint16), {"EXTNAME": "G_DQ"}),
+            TensorHDU(torch.full((H, W), -1, dtype=torch.int16), {"EXTNAME": "R_DQ"}),
+        ]
+    ).write(str(path), overwrite=True)
+    return path
+
+
+def test_a_uint16_band_stacks_beside_signed_and_byte_bands(tmp_path):
+    # torch promotes no uint16 with another integer type: a BZERO = 32768
+    # band next to an int16 or uint8 one raised RuntimeError on every item.
+    path = _unsigned_bands(tmp_path / "unsigned.fits")
+    bands = [
+        Band("g", "G", dq="G_DQ"),
+        Band("r", "R", dq="R_DQ"),
+        Band("i", "I"),
+    ]
+    item = FitsMultiBandDataset([str(path)], bands, keep_dq=True)[0]
+    assert item["flux"].dtype == torch.float32
+    assert item["flux"][:, 0, 0].tolist() == [60000.0, -3.0, 7.0]
+    assert item["flux"][0, -1, -1].item() == 60000 + H * W - 1
+    assert item["dq"].dtype == torch.int32
+    assert item["dq"][:, 0, 0].tolist() == [60000, -1, 0]
+
+    flux, _label = FitsImageDataset.from_bands([str(path)], bands=["G", "R", "I"])[0]
+    assert flux.dtype == torch.int32
+    assert flux[:, 0, 0].tolist() == [60000, -3, 7]
