@@ -251,6 +251,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - image: Read a BSCALE or BZERO that is no number as CFITSIO does
 - image: Count PCOUNT parameters in the image size check
 - remote: Plan image cutouts after the PCOUNT parameters
+- write: Place write_subset boxes after the PCOUNT parameters
 
 ## [1.4.0] — 2026-12-06
 

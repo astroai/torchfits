@@ -349,3 +349,43 @@ def test_zero_datasum_falls_back_to_a_full_recompute(tmp_path, monkeypatch):
     assert calls
     assert torchfits.verify_checksums(str(path))["status"] == "ok"
     assert torchfits.read_header(str(path))["DATASUM"].strip() == "0"
+
+
+@pytest.mark.parametrize("hdu", [0, 1])
+def test_box_lands_after_pcount_parameters(tmp_path, hdu):
+    # An image header with PCOUNT > 0 puts that many parameter values before
+    # the pixels, and every reader reads the image after them, as CFITSIO
+    # does. write_subset placed a box from the start of the data unit:
+    # PCOUNT pixels early, over the parameters for a box at the origin.
+    def block(cards):
+        text = "".join(c.ljust(80) for c in [*cards, "END"]).encode("ascii")
+        return text + b" " * (-len(text) % 2880)
+
+    params = np.array([111, 99, 77], dtype=">i2").tobytes()
+    pixels = np.arange(6 * 8, dtype=">i2").reshape(6, 8)
+    raw = block(
+        [
+            "XTENSION= 'IMAGE   '" if hdu else "SIMPLE  =                    T",
+            "BITPIX  =                   16",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =                    6",
+            "PCOUNT  =                    3",
+            "GCOUNT  =                    1",
+        ]
+    )
+    if hdu:
+        primary = ["SIMPLE  =                    T", "BITPIX  =                    8"]
+        raw = block([*primary, "NAXIS   =                    0"]) + raw
+    data_start = len(raw)
+    data = params + pixels.tobytes()
+    path = tmp_path / "pcount.fits"
+    path.write_bytes(raw + data + b"\0" * (-len(data) % 2880))
+
+    torchfits.write_subset(path, torch.full((2, 3), -5, dtype=torch.int16), (1, 2), hdu)
+    torchfits.write_subset(path, torch.full((1, 2), 7, dtype=torch.int16), (0, 0), hdu)
+    want = torch.from_numpy(pixels.astype(np.int16))
+    want[1:3, 2:5] = -5
+    want[0, 0:2] = 7
+    assert torch.equal(torchfits.read(str(path), hdu=hdu, use_cache=False), want)
+    assert path.read_bytes()[data_start : data_start + len(params)] == params

@@ -216,6 +216,9 @@ class _Target:
         self.bitpix = _int_card(cards, "BITPIX")
         if self.bitpix not in _STORAGE:
             raise ValueError(f"HDU {hdu!r} has an invalid BITPIX ({self.bitpix})")
+        # The pixels follow any PCOUNT parameter values, where every reader
+        # (and CFITSIO) reads them.
+        self.data_start += max(0, _int_card(cards, "PCOUNT")) * abs(self.bitpix) // 8
         self.bscale = _number(cards, "BSCALE", 1)
         self.bzero = _number(cards, "BZERO", 0)
         blank = _number(cards, "BLANK", None)
