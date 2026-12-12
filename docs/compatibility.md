@@ -220,6 +220,11 @@ Check the items below if you read ASCII tables, unsigned images that have a
   the end of the file raises `TruncatedFITSError`, as a cutout of an
   uncompressed image does. 1.4.0 returned the cutout when the tiles it
   needed were whole.
+- A read through an open handle (`torchfits.open`) that follows a failed
+  read of the same bytes reads the file again. This happens when a file is
+  rewritten in place while the handle has it open, or when a network file
+  system fails a read once. 1.4.0 could return the bytes the failed read
+  left, without an error, or fail the next read of the bytes that follow.
 
 **Errors**
 

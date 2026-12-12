@@ -1,0 +1,86 @@
+# torchfits: fix in buffers.c, not (yet) upstream (still present in upstream
+# develop as of 2026-12-10, 639120c).
+#
+# A record whose read failed (READ_ERROR or END_OF_FILE from ffread in
+# ffldrc) was still recorded as loaded in its buffer. Every later access to
+# that record, from the same handle or another one open on the same file
+# (they share the FITSfile), took it for loaded and served whatever the
+# buffer held, without an error. A file cut short under an open handle
+# shows it: a read fails, the file is restored, and the retry returns the
+# bytes the failed read left there, zeros or another record's data. On a
+# read-only file, ffldrc now leaves that buffer holding no record, as
+# ffflsh(clearbuf) does, so the next access reads the record again;
+# ffgbyt and ffgbytoff return the error of a reload that did not load
+# instead of copying from it.
+#
+# Where a failed read leaves the file position is not known either, but
+# io_pos was advanced as if the read had succeeded, so the next read of the
+# following bytes skipped its seek and failed (glibc keeps the end-of-file
+# mark of the short read) or read from the wrong place. ffldrc and ffgbyt's
+# direct read now reset io_pos after a failed read, so the next read seeks.
+# Write-mode buffers keep their record number: the write loops mark the
+# buffer modified after ffldrc returns, and ffbfwt writes it there.
+#
+# Report draft: extern/patches/UPSTREAM.md §29.
+#
+--- a/buffers.c
++++ b/buffers.c
+@@ -335,6 +335,11 @@
+ 
+       ffread(fptr->Fptr, (long) nbytes, cptr, status); /* read the data */
+       (fptr->Fptr)->io_pos = filepos + nbytes; /* update the file position */
++
++      /* torchfits: where a failed read left the file is not known, so the
++         next read seeks (see ffldrc). */
++      if (*status > 0)
++        (fptr->Fptr)->io_pos = -1;
+     }
+     else
+     {
+@@ -353,6 +358,11 @@
+       if ((fptr->Fptr)->curbuf < 0)  /* no current data buffer for this file */
+       {                              /* so reload the last one that was used */
+         ffldrc(fptr, (long) (((fptr->Fptr)->bytepos) / IOBUFLEN), REPORT_EOF, status);
++
++        /* torchfits: a record that did not load is not in the buffer (see
++           ffldrc), so there is nothing to copy. */
++        if (*status > 0)
++          return(*status);
+       }
+ 
+       /* bufpos is the starting position in IO buffer */
+@@ -426,6 +436,11 @@
+     if ((fptr->Fptr)->curbuf < 0)  /* no current data buffer for this file */
+     {                              /* so reload the last one that was used */
+       ffldrc(fptr, (long) (((fptr->Fptr)->bytepos) / IOBUFLEN), REPORT_EOF, status);
++
++      /* torchfits: a record that did not load is not in the buffer (see
++         ffldrc), so there is nothing to copy. */
++      if (*status > 0)
++        return(*status);
+     }
+ 
+     cptr = (char *)buffer;
+@@ -610,6 +625,22 @@
+ 
+     (fptr->Fptr)->bufrecnum[nbuff] = record;   /* record number contained in buffer */
+ 
++    /* torchfits: a record whose read failed did not load. Where the read
++       left the file is not known, so the next read seeks. On a read-only
++       file the buffer is also left holding no record, as ffflsh(clearbuf)
++       leaves it: otherwise every later access to the record, from this
++       handle or another one open on the same file, finds it loaded and
++       serves whatever the buffer held, without an error. curbuf still names
++       the buffer, for the copy loops of the call that failed. (A write-mode
++       buffer stays assigned: the write loops mark it modified after this
++       returns, and ffbfwt needs its record number.) */
++    if (*status > 0 && rstart < (fptr->Fptr)->filesize)
++    {
++      (fptr->Fptr)->io_pos = -1;
++      if (!(fptr->Fptr)->writemode)
++        (fptr->Fptr)->bufrecnum[nbuff] = -1;
++    }
++
+ updatebuf:
+ 
+     (fptr->Fptr)->curbuf = nbuff; /* this is the current buffer for this file */

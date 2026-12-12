@@ -75,7 +75,9 @@ dtypes. Those changes are listed under **Results that change** below.
   raises `TruncatedFITSError` naming the HDU, as a cut image does; it is
   still a `RuntimeError`. A cutout of a tile-compressed image cut inside its
   tiles raises it too, as an uncompressed cutout does; 1.4.0 returned the
-  tiles the file still held.
+  tiles the file still held. A read retried through an open handle after a
+  read failed, as on a file rewritten in place, reads the file again; 1.4.0
+  could return the bytes the failed read left, without an error.
 
 ### Highlights
 
@@ -213,6 +215,7 @@ results that change. The benchmark evidence for this release is published in
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
 - io: Report end of file for a byte past a file cut inside its last record
+- io: Read a record again after a failed read instead of serving stale bytes
 - table: Raise TruncatedFITSError for a cut table data unit
 - io: Check a compressed cutout against its table's extent
 - data: Fetch again a cached copy cut short in place (#298)

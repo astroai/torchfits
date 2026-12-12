@@ -54,6 +54,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.7.0-net-address-alignment.patch` | not thread-safe |
 | 27 | RICE_1 decoders read the bit stream one byte at a time | `cfitsio-4.7.0-ricecomp-word-decode.patch` | performance |
 | 28 | A read-only file that ends inside a record: buffered reads fail where direct reads succeed | `cfitsio-4.7.0-partial-final-record.patch` | spurious read error |
+| 29 | A record whose read failed stays loaded, and the next read skips its seek | `cfitsio-4.7.0-read-error-record.patch` | wrong values without an error |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1424,3 +1425,69 @@ there would otherwise succeed. A caller that probes the last byte of a
 region before it reads or allocates for it would then take a region cut
 short for one that is all there. torchfits does this for a compressed
 table's heap. Write-mode handles are unchanged.
+
+## 29. A record whose read failed stays loaded, and the next read skips its seek
+
+**Patch:** `extern/patches/cfitsio-4.7.0-read-error-record.patch` (the code
+is unchanged in `develop` 639120c, 2026-12-10).
+
+**Symptom.** When `ffread` fails in `ffldrc` (`READ_ERROR` or
+`END_OF_FILE`), `ffldrc` still records the record number in the buffer
+(`bufrecnum[nbuff] = record`), and it sets `io_pos` as if the whole record
+had been read. Two things follow:
+
+- Every later access to that record finds it loaded. `ffmbyt` and `ffldrc`
+  skip the read, and `ffgbyt` copies whatever the buffer held with status 0:
+  the bytes the failed read left there, zeros, or another record's data.
+  Handles open on the same file share the `FITSfile`, so all of them see
+  it.
+- The next read of the bytes that follow skips its seek, because `io_pos`
+  already equals their offset. It reads from wherever the failed read left
+  the stream. glibc keeps the end-of-file mark of a short read, so that read
+  fails too; after an `EIO` partway through a read, it would return the
+  wrong bytes. The direct branch of `ffgbyt` (`MINDIRECT` bytes or more)
+  advances `io_pos` the same way after a failed read.
+
+A read fails like this when a file shrinks under an open handle (a file
+rewritten in place, or a copy being replaced), or when a network file
+system fails a read once. A caller that retries then gets wrong values
+without an error.
+
+**Reproducer.** Each case writes a float image in HDU 2, opens it
+read-only, cuts the file inside the data, reads (and fails), writes the
+bytes back in place, and reads again:
+
+```c
+fits_open_file(&f, name, READONLY, &status);
+fits_movabs_hdu(f, 2, NULL, &status);
+truncate(name, 2880 * 3 + 100);                    /* cut in record 3 */
+fits_read_subset(f, TFLOAT, fpix, lpix, inc, NULL, row, NULL, &status);
+pwrite(fd, saved, saved_size, 0);                  /* restore in place */
+status = 0;
+fits_read_subset(f, TFLOAT, fpix, lpix, inc, NULL, row, NULL, &status);
+```
+
+Run on 2026-12-12, 100x100 floats (record 3 holds rows 9 to 14 whole,
+record 4 rows 16 to 21) and, for the direct read, 20000x2 floats:
+
+- `develop` 639120c:
+  - row 9 again after the restore: status 0, 100 of 100 values wrong;
+  - row 16 (the next record) after the restore: status 108; a second
+    read of it returns status 0 with 100 of 100 values wrong;
+  - pixels 3101 to 6100 of row 1 (read directly), after a failed direct
+    read of pixels 101 to 3100 and the restore: status 108.
+- patched: every read after the restore returns the right values.
+
+**Suggested fix.** After a failed read in `ffldrc`, set `io_pos` to -1 so
+that the next read seeks. On a read-only file, also set `bufrecnum[nbuff]`
+to -1, as `ffflsh(clearbuf)` does, so that the next access reads the record
+again. Keep `curbuf` on that buffer: the copy loops of `ffgbyt` and
+`ffgbytoff` go on indexing it after a load inside the loop fails. The
+`curbuf < 0` reloads at the top of `ffgbyt` and `ffgbytoff` then return the
+error, instead of computing an offset from a record number of -1. In the
+direct branch of `ffgbyt`, set `io_pos` to -1 after a failed read.
+
+A write-mode buffer keeps its record number. The write loops mark the
+buffer modified after `ffldrc` returns, and `ffbfwt` writes it at
+`bufrecnum * IOBUFLEN`. The read of the next record in `ffpbyt` advances
+`io_pos` after a failure in the same way; torchfits leaves it unchanged.
