@@ -798,32 +798,9 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     long max_x = naxes[0], max_y = naxes[1];
     if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
     if (x2 > max_x) x2 = max_x; if (y2 > max_y) y2 = max_y;
-    const auto& scale_info = get_scale_info(hdu_num, bitpix);
-    bool scaled = scale_info.scaled;
-    native::ScalarType dtype;
-    int datatype;
-    // Mirror the dtype conventions of read_tensor_canonical: BZERO=32768 /
-    // 2^31 / -128 are unsigned/signed integer conventions, not float scale.
-    const auto convention = detail::integer_convention(bitpix, scale_info);
-    using detail::IntConvention;
-    if (convention == IntConvention::SignedByte) { dtype = native::kInt8;  datatype = TSBYTE; }
-    else if (convention == IntConvention::UInt16) { dtype = native::kUInt16; datatype = TUSHORT; }
-    else if (convention == IntConvention::UInt32) { dtype = native::kUInt32; datatype = TUINT; }
-    else if (convention == IntConvention::UInt64) { dtype = native::kUInt64; datatype = TULONGLONG; }
-    else if (scaled && (bitpix == BYTE_IMG || bitpix == SHORT_IMG)) {
-        dtype = native::kFloat32; datatype = TFLOAT;
-    } else if (scaled) { dtype = native::kFloat64; datatype = TDOUBLE; }
-    else {
-        switch (bitpix) {
-            case BYTE_IMG:     dtype = native::kUInt8;  datatype = TBYTE;      break;
-            case SHORT_IMG:    dtype = native::kInt16;  datatype = TSHORT;     break;
-            case LONG_IMG:    dtype = native::kInt32;  datatype = TINT;       break;
-            case LONGLONG_IMG: dtype = native::kInt64;  datatype = TLONGLONG;  break;
-            case FLOAT_IMG:    dtype = native::kFloat32; datatype = TFLOAT;     break;
-            case DOUBLE_IMG:   dtype = native::kFloat64; datatype = TDOUBLE;    break;
-            default: throw std::runtime_error("Unsupported BITPIX");
-        }
-    }
+    const auto type = detail::image_read_type(bitpix, get_scale_info(hdu_num, bitpix));
+    const native::ScalarType dtype = type.dtype;
+    const int datatype = type.datatype;
     if (x2 <= x1 || y2 <= y1) {
         // Preserve whichever of width/height is non-degenerate instead of
         // collapsing both to 0: e.g. a zero-width, full-height box should
@@ -1483,48 +1460,22 @@ void SubsetReader::init_from_hdu() {
     max_x_ = naxes_[0];
     max_y_ = naxes_[1];
     const auto scale = file_.get_scale_info_for_hdu(hdu_num_);
-    // Match full-image logical dtypes — do not float-promote signed-byte /
-    // unsigned integer conventions (that lost to fitsio int8 cutouts).
-    // Keep mmap eligible for the three FITS integer conventions (same as
-    // read_tensor_canonical); only arbitrary BSCALE/BZERO falls back to
-    // fits_read_subset float promotion.
-    const auto convention = detail::integer_convention(bitpix, scale);
+    const auto type = detail::image_read_type(bitpix, scale);
+    dtype_ = type.dtype;
+    datatype_ = type.datatype;
+    // The raw paths copy stored pixels, unscaled or under the int8 / uint16 /
+    // uint32 conventions. CFITSIO's subset read converts the rest: the uint64
+    // convention, any other scale, and a float image's BSCALE/BZERO (the
+    // scale info treats float images as unscaled).
     using detail::IntConvention;
-    if (convention == IntConvention::SignedByte) {
-        dtype_ = native::kInt8; datatype_ = TSBYTE; elem_bytes_ = 1;
-        mmap_conv_ = MmapConv::SignedByte;
-    } else if (convention == IntConvention::UInt16) {
-        dtype_ = native::kUInt16; datatype_ = TUSHORT; elem_bytes_ = 2;
-        mmap_conv_ = MmapConv::UInt16;
-    } else if (convention == IntConvention::UInt32) {
-        dtype_ = native::kUInt32; datatype_ = TUINT; elem_bytes_ = 4;
-        mmap_conv_ = MmapConv::UInt32;
-    } else if (convention == IntConvention::UInt64) {
-        // uint64 convention: CFITSIO converts (TULONGLONG); no mmap path.
-        dtype_ = native::kUInt64; datatype_ = TULONGLONG; return;
-    } else if (scale.scaled && (bitpix == BYTE_IMG || bitpix == SHORT_IMG)) {
-        dtype_ = native::kFloat32; datatype_ = TFLOAT; return;
-    } else if (scale.scaled) {
-        dtype_ = native::kFloat64; datatype_ = TDOUBLE; return;
-    } else if ((bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
-               detail::float_image_has_scale(file_.get_fptr())) {
-        // The scale info treats float images as unscaled, and the pread and
-        // mapped paths copy stored values: CFITSIO's subset read applies
-        // BSCALE/BZERO, as read() does for the whole image.
-        dtype_ = bitpix == FLOAT_IMG ? native::kFloat32 : native::kFloat64;
-        datatype_ = bitpix == FLOAT_IMG ? TFLOAT : TDOUBLE;
+    if (type.convention == IntConvention::UInt64 ||
+        (type.convention == IntConvention::None && scale.scaled) ||
+        ((bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
+         detail::float_image_has_scale(file_.get_fptr()))) {
         return;
-    } else {
-        switch (bitpix) {
-            case BYTE_IMG:     dtype_ = native::kUInt8;  datatype_ = TBYTE;      elem_bytes_ = 1; break;
-            case SHORT_IMG:    dtype_ = native::kInt16;  datatype_ = TSHORT;     elem_bytes_ = 2; break;
-            case LONG_IMG:     dtype_ = native::kInt32;  datatype_ = TINT;       elem_bytes_ = 4; break;
-            case LONGLONG_IMG: dtype_ = native::kInt64;  datatype_ = TLONGLONG;  elem_bytes_ = 8; break;
-            case FLOAT_IMG:    dtype_ = native::kFloat32; datatype_ = TFLOAT;    elem_bytes_ = 4; break;
-            case DOUBLE_IMG:   dtype_ = native::kFloat64; datatype_ = TDOUBLE;   elem_bytes_ = 8; break;
-            default: throw std::runtime_error("Unsupported BITPIX");
-        }
     }
+    mmap_conv_ = type.convention;
+    elem_bytes_ = static_cast<size_t>(bitpix < 0 ? -bitpix : bitpix) / 8;
 
     // Uncompressed 2D image: row mmap + endian swap beats fits_read_subset on
     // large mosaics (page-cache + memcpy, like fitsio memmap).
@@ -1688,11 +1639,11 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
     const bool swap = host_is_little_endian() && elem_bytes_ > 1;
     if (elem_bytes_ == 1) {
         if (src != dst) std::memcpy(dst, src, n);
-        if (mmap_conv_ == MmapConv::SignedByte) detail::xor_sign_bit_u8(dst, n);
+        if (mmap_conv_ == detail::IntConvention::SignedByte) detail::xor_sign_bit_u8(dst, n);
     } else if (elem_bytes_ == 2) {
         auto* dst16 = reinterpret_cast<uint16_t*>(dst);
         const auto* src16 = reinterpret_cast<const uint16_t*>(src);
-        if (mmap_conv_ == MmapConv::UInt16) {
+        if (mmap_conv_ == detail::IntConvention::UInt16) {
             if (swap) {
                 internal::bswap16_copy_u16_offset(src16, dst16, n, static_cast<uint16_t>(32768));
             } else {
@@ -1706,7 +1657,7 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
     } else if (elem_bytes_ == 4) {
         auto* dst32 = reinterpret_cast<uint32_t*>(dst);
         const auto* src32 = reinterpret_cast<const uint32_t*>(src);
-        if (mmap_conv_ == MmapConv::UInt32) {
+        if (mmap_conv_ == detail::IntConvention::UInt32) {
             if (swap) {
                 internal::bswap32_copy_u32_offset(src32, dst32, n, 2147483648u);
             } else {

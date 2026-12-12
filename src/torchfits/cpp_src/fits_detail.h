@@ -62,8 +62,6 @@ inline bool is_unsigned_longlong_offset(double offset) {
 // BSCALE = 1. BLANK is a stored code, so an image that declares one is read
 // as float with NaN for it, like every other scaled integer image: on the
 // convention path a stored 5 under BZERO = 32768 and BLANK = 5 read 32773.
-enum class IntConvention { None, SignedByte, UInt16, UInt32, UInt64 };
-
 inline IntConvention integer_convention(int bitpix, const ScaleDetectionResult& s) {
     if (!s.scaled || s.blank || s.bscale != 1.0) return IntConvention::None;
     if (bitpix == BYTE_IMG && s.bzero == -128.0) return IntConvention::SignedByte;
@@ -71,6 +69,42 @@ inline IntConvention integer_convention(int bitpix, const ScaleDetectionResult& 
     if (bitpix == LONG_IMG && is_unsigned_long_offset(s.bzero)) return IntConvention::UInt32;
     if (bitpix == LONGLONG_IMG && is_unsigned_longlong_offset(s.bzero)) return IntConvention::UInt64;
     return IntConvention::None;
+}
+
+struct ImageReadType {
+    native::ScalarType dtype;
+    int datatype;  // the CFITSIO datatype that reads the pixels as dtype
+    IntConvention convention;
+};
+
+// The dtype every image read (whole, cutout, SubsetReader) returns: the
+// storage type unscaled, its own dtype under an integer convention, else
+// float (float32 holds every int8/int16 code exactly, int32/int64 need
+// float64). decoded_kind() in _hdu/dataview.py mirrors this rule, and the
+// scale detection that feeds it, from the header cards for metadata (it has
+// no file handle); tests/test_dataview_dtype_parity.py keeps the two equal.
+inline ImageReadType image_read_type(int bitpix, const ScaleDetectionResult& s) {
+    const IntConvention convention = integer_convention(bitpix, s);
+    switch (convention) {
+        case IntConvention::SignedByte: return {native::kInt8, TSBYTE, convention};
+        case IntConvention::UInt16: return {native::kUInt16, TUSHORT, convention};
+        case IntConvention::UInt32: return {native::kUInt32, TUINT, convention};
+        case IntConvention::UInt64: return {native::kUInt64, TULONGLONG, convention};
+        case IntConvention::None: break;
+    }
+    if (s.scaled) {
+        if (bitpix == BYTE_IMG || bitpix == SHORT_IMG) return {native::kFloat32, TFLOAT, convention};
+        return {native::kFloat64, TDOUBLE, convention};
+    }
+    switch (bitpix) {
+        case BYTE_IMG: return {native::kUInt8, TBYTE, convention};
+        case SHORT_IMG: return {native::kInt16, TSHORT, convention};
+        case LONG_IMG: return {native::kInt32, TINT, convention};
+        case LONGLONG_IMG: return {native::kInt64, TLONGLONG, convention};
+        case FLOAT_IMG: return {native::kFloat32, TFLOAT, convention};
+        case DOUBLE_IMG: return {native::kFloat64, TDOUBLE, convention};
+        default: throw std::runtime_error("Unsupported BITPIX");
+    }
 }
 
 // fits_update_key(TDOUBLE) prints 15 significant digits, which does not
@@ -470,43 +504,14 @@ inline native::Tensor read_tensor_canonical(
     for (int i = 0; i < naxis; ++i)
         torch_shape[i] = static_cast<int64_t>(naxes_ll[naxis - 1 - i]);
 
-    // Signed-byte and unsigned conventions
-    const IntConvention convention = integer_convention(bitpix, meta.scale);
-    const bool signed_byte_scaled = convention == IntConvention::SignedByte;
-    const bool unsigned_short = convention == IntConvention::UInt16;
-    const bool unsigned_long  = convention == IntConvention::UInt32;
-    const bool unsigned_longlong = convention == IntConvention::UInt64;
+    const ImageReadType type = image_read_type(bitpix, meta.scale);
+    const int datatype = type.datatype;
+    const bool signed_byte_scaled = type.convention == IntConvention::SignedByte;
+    const bool unsigned_short = type.convention == IntConvention::UInt16;
+    const bool unsigned_long  = type.convention == IntConvention::UInt32;
+    const bool unsigned_longlong = type.convention == IntConvention::UInt64;
 
-    native::ScalarType dtype;
-    int datatype;
-    if (scaled) {
-        if (signed_byte_scaled) {
-            dtype = native::kChar; datatype = TSBYTE;
-        } else if (unsigned_short) {
-            dtype = native::kUInt16; datatype = TUSHORT;
-        } else if (unsigned_long) {
-            dtype = native::kUInt32; datatype = TUINT;
-        } else if (unsigned_longlong) {
-            dtype = native::kUInt64; datatype = TULONGLONG;
-        } else if (bitpix == BYTE_IMG || bitpix == SHORT_IMG) {
-            // int8/int16 codes are exact in float32. int32/int64 are not.
-            dtype = native::kFloat32; datatype = TFLOAT;
-        } else {
-            dtype = native::kFloat64; datatype = TDOUBLE;
-        }
-    } else {
-        switch (bitpix) {
-            case BYTE_IMG: dtype = native::kUInt8; datatype = TBYTE; break;
-            case SHORT_IMG: dtype = native::kInt16; datatype = TSHORT; break;
-            case LONG_IMG: dtype = native::kInt32; datatype = TINT; break;
-            case LONGLONG_IMG: dtype = native::kInt64; datatype = TLONGLONG; break;
-            case FLOAT_IMG: dtype = native::kFloat32; datatype = TFLOAT; break;
-            case DOUBLE_IMG: dtype = native::kFloat64; datatype = TDOUBLE; break;
-            default: throw std::runtime_error("Unsupported BITPIX");
-        }
-    }
-
-    auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
+    auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(type.dtype));
 
     const size_t stored_bytes =
         static_cast<size_t>(nelements) * static_cast<size_t>((bitpix < 0 ? -bitpix : bitpix) / 8);

@@ -74,6 +74,10 @@ struct ScaleDetectionResult {
     bool blank = false;
 };
 
+// The integer conventions an image reads as in its own dtype
+// (integer_convention() in fits_detail.h decides which applies).
+enum class IntConvention { None, SignedByte, UInt16, UInt32, UInt64 };
+
 TORCHFITS_CORE_API ScaleDetectionResult detect_scale_info_fast(fitsfile* fptr, int bitpix);
 
 // ---------------------------------------------------------------------------

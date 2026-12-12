@@ -288,10 +288,9 @@ private:
     // where a page fault is a synchronous round trip: read with preads.
     bool network_fs_ = false;
     bool closed_ = false;
-    // FITS integer conventions applied after mmap endian swap (0 = none).
-    // signed-byte: XOR 0x80; uint16: +32768; uint32: +2147483648.
-    enum class MmapConv : uint8_t { None, SignedByte, UInt16, UInt32 };
-    MmapConv mmap_conv_ = MmapConv::None;
+    // FITS integer convention applied after the raw paths' endian swap:
+    // signed-byte XOR 0x80, uint16 +32768, uint32 +2147483648.
+    detail::IntConvention mmap_conv_ = detail::IntConvention::None;
     // Uncompressed 2D mosaic fast path: map data once, slice+bswap per cutout.
     void* map_ptr_ = nullptr;
     size_t map_len_ = 0;
