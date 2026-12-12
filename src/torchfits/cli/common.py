@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, TextIO, TypeVar
 
 from torchfits._fits_structure import BINARY_TABLE_XTENSIONS
-from torchfits._io_engine.paths import cfitsio_base_path, refuse_clobber_prefix
+from torchfits._io_engine.paths import cfitsio_base_path
 
 EXIT_OK = 0
 EXIT_DIFF = 1
@@ -346,8 +346,8 @@ def staged_output(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
     failure at any point leaves an existing ``path`` byte-identical and no
     partial file behind. ``gzip_gz=False`` publishes the bytes verbatim even
     for a '.gz' name (byte copies); otherwise a '.gz' target is gzip-wrapped.
-    A leading '!' (CFITSIO clobber syntax) is refused, as ``torchfits.write``
-    refuses it, instead of naming a file that starts with '!'.
+    A leading '!' (CFITSIO clobber syntax) is refused by
+    ``atomic_write_target``, as for every library writer: exit 3.
     """
     from torchfits._io_engine._file_ops import (
         _invalidate_path_caches,
@@ -355,14 +355,14 @@ def staged_output(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
         atomic_write_target,
     )
 
-    try:
-        refuse_clobber_prefix(path)
-    except ValueError as exc:
-        raise IoError(str(exc)) from exc
     temp_path: str | None = None
     try:
         with atomic_write_target(path, True, gzip_gz=gzip_gz) as temp_path:
             yield temp_path
+    except ValueError as exc:
+        if temp_path is None:  # refused before a temp file existed
+            raise IoError(str(exc)) from exc
+        raise
     finally:
         if temp_path is not None:
             _invalidate_path_caches(temp_path)

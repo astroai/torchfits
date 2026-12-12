@@ -20,6 +20,7 @@ from torchfits import _posix
 from torchfits._compression import STREAMED, open_wrapped, sniff
 from torchfits._env import durable
 from .caches import invalidate_path_caches as _invalidate_io_path_caches
+from .paths import refuse_clobber_prefix
 
 
 def _invalidate_path_caches(path: str) -> None:
@@ -349,7 +350,13 @@ def atomic_write_target(
     A missing or read-only parent directory is reported up front, naming the
     directory (CFITSIO's "failed to create new file (already exists?)" named
     the temp file instead).
+
+    A leading ``!`` is refused for every writer, library or CLI: to CFITSIO
+    it means "replace the file named after it", which torchfits spells
+    ``overwrite=True``. An edit of an existing file publishes through
+    ``_atomic_replace_target`` instead, since it opens such a name literally.
     """
+    refuse_clobber_prefix(path, "" if overwrite else "; pass overwrite=True instead.")
     _require_writable_parent(path, target)
     if overwrite and os.path.exists(path):
         with _atomic_replace_target(

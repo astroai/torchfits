@@ -219,6 +219,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Validate Python caches against the file CFITSIO opens
 - io: Treat only a leading scheme as a URL on the read side
 - io: Treat only a leading scheme as a URL on the write side
+- io: Refuse a leading '!' in atomic_write_target
 
 ## [1.4.0] — 2026-12-06
 

@@ -695,9 +695,9 @@ dtype and avoids CFITSIO's float promotion.
 ## Security
 
 Filenames starting or ending with `|` (pipe character) are rejected to
-prevent CFITSIO command execution via shell pipes. The public `write()`
-rejects a leading `!` (CFITSIO clobber syntax) with `ValueError`; pass
-`overwrite=True` instead.
+prevent CFITSIO command execution via shell pipes. Every writer, library or
+CLI, rejects a leading `!` (CFITSIO clobber syntax) with `ValueError` (CLI:
+exit 3) in `atomic_write_target`; pass `overwrite=True` instead.
 
 ### Vendored CFITSIO patches
 

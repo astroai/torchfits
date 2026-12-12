@@ -306,9 +306,11 @@ def guard_fits_path(path: str, *, cfitsio_opens: bool = True) -> str:
 def refuse_clobber_prefix(path: str, hint: str = "") -> None:
     """Raise ``ValueError`` for a write path with a leading CFITSIO ``!``.
 
-    CFITSIO deletes an existing file named after a leading ``!``. Shared by
-    ``guard_write_path`` and the CLI's staged outputs; ``hint`` is appended to
-    the message.
+    CFITSIO deletes an existing file named after a leading ``!``. Called by
+    ``atomic_write_target``, which every writer publishes through, and by
+    ``guard_write_path``, which refuses it before any work is done (and for
+    ``write_subset`` and table appends, which never publish through it);
+    ``hint`` is appended to the message.
     """
     if split_clobber_prefix(str(path))[0]:
         raise ValueError(

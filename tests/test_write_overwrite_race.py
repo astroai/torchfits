@@ -5,12 +5,16 @@ a failed write removed whatever was at the path (another writer's file), and
 the compressed branch always clobbered ('!').
 """
 
+import os
+
+import numpy as np
 import pytest
 import torch
 
 import torchfits
 import torchfits._C as cpp
 import torchfits.table as table
+from torchfits.transforms.rgb import write_rgb_image
 
 OTHER = b"OTHER PROCESS DATA"
 
@@ -91,6 +95,54 @@ def test_clobber_prefix_is_rejected(tmp_path, monkeypatch, prefix):
         table.write(prefix + "x.fits", {"a": torch.arange(3)})
     assert torchfits.read("x.fits").tolist() == [[1.0, 1.0], [1.0, 1.0]]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["x.fits"]
+
+
+def _compressing_writer(path):
+    with table.writer(path, compress="RICE_1") as w:
+        w.write({"a": np.arange(3, dtype=np.int32)})
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda p: table.write_parquet(p, {"a": [1, 2]}),
+        lambda p: table.write_csv(p, {"a": [1, 2]}),
+        lambda p: table.write_ipc(p, {"a": [1, 2]}),
+        lambda p: table.write_votable(p, {"a": [1, 2]}),
+        lambda p: write_rgb_image(p, torch.zeros(2, 2, 3)),
+        _compressing_writer,
+    ],
+)
+def test_every_output_writer_refuses_the_clobber_prefix(tmp_path, monkeypatch, write):
+    # Only guard_write_path's callers and the CLI's staged outputs refused a
+    # leading '!': the exports, the PNG writer and a compressing table writer
+    # published a file named "!out". atomic_write_target, which they all
+    # publish through, refuses it.
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="starts with '!'"):
+        write("!out")
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_header_edit_through_a_copy_keeps_a_literal_bang_name(tmp_path, monkeypatch):
+    # An edit opens "!x.fits" as a file of that name. When the new cards do
+    # not fit the header padding the edit is published through a copy, which
+    # must not take a writer's refusal of a leading '!'.
+    import shutil
+
+    from torchfits._io_engine._header_space import header_free_cards
+
+    monkeypatch.chdir(tmp_path)
+    cards: dict = {}
+    while True:
+        torchfits.write("full.fits", torch.ones(2), header=cards, overwrite=True)
+        if header_free_cards("full.fits", 0) < 2:  # no room for the checksums
+            break
+        cards[f"K{len(cards):03d}"] = 1
+    shutil.copyfile("full.fits", "!x.fits")
+    torchfits.write_checksums("!x.fits")
+    assert "CHECKSUM" in torchfits.read_header("!x.fits")
+    assert sorted(os.listdir(tmp_path)) == ["!x.fits", "full.fits"]
 
 
 def _hdus(n):
