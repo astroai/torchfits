@@ -190,3 +190,21 @@ def test_a_scheme_inside_a_local_path_has_a_cache_identity(tmp_path, monkeypatch
     version = caches.path_version("d/http:/x.fits")
     assert version is not None
     assert caches.path_version("d/http://x.fits") == version
+
+
+def test_a_tab_after_a_filter_section_is_part_of_the_name(tmp_path, monkeypatch):
+    # CFITSIO ignores only spaces after a trailing "[...]" section and cannot
+    # parse "a.fits[0]\t". torchfits ignored any whitespace there, so it sent
+    # that name to CFITSIO's filter parser instead of opening it literally,
+    # as it opens every name whose '[' does not end it.
+    from torchfits._io_engine.paths import cfitsio_base_path, has_cfitsio_filter
+
+    monkeypatch.chdir(tmp_path)
+    _plant(tmp_path, "a.fits", 2)
+    _plant(tmp_path, "a.fits[0]\t", 3)
+    assert torchfits.read("a.fits[0]\t").shape == (3,)
+    assert torchfits.read("a.fits[0] ").shape == (2,)
+    assert cfitsio_base_path("a.fits[0]\t") == "a.fits[0]\t"
+    assert not has_cfitsio_filter("a.fits[0]\t")
+    assert cfitsio_base_path("a.fits[0] ") == "a.fits"
+    assert has_cfitsio_filter("a.fits[0] ")

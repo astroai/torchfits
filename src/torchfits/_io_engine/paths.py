@@ -348,9 +348,10 @@ def cfitsio_base_path(path: str) -> str:
     ``file.fits[1]``. Existence checks must use the base file, not the filter.
     Brackets in a directory component (``/tmp/[data]/file.fits``) are not
     filters: only ``[`` after the last ``/`` that closes with a trailing ``]``
-    (trailing whitespace after it is ignored, as CFITSIO ignores it).
+    (spaces after it are ignored, as CFITSIO ignores them; any other
+    whitespace is part of the name).
     """
-    if not path.rstrip().endswith("]"):
+    if not path.rstrip(" ").endswith("]"):
         return path
     last_slash = path.rfind("/")
     search_start = last_slash + 1 if last_slash >= 0 else 0
@@ -362,8 +363,8 @@ def cfitsio_base_path(path: str) -> str:
 
 def has_cfitsio_filter(path: str) -> bool:
     """True when the final path component has a CFITSIO ``[...]`` section
-    (trailing whitespace after it is ignored, as CFITSIO ignores it)."""
-    if not path.rstrip().endswith("]"):
+    (spaces after it are ignored, as CFITSIO ignores them)."""
+    if not path.rstrip(" ").endswith("]"):
         return False
     last_slash = path.rfind("/")
     search_start = last_slash + 1 if last_slash >= 0 else 0
