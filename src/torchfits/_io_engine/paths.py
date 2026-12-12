@@ -10,6 +10,7 @@ from torchfits._errors import UnsupportedURLSchemeError
 
 __all__ = [
     "cfitsio_base_path",
+    "cfitsio_open_name",
     "coerce_fits_path",
     "file_url_local_path",
     "guard_fits_path",
@@ -35,19 +36,27 @@ _CFITSIO_NETWORK_SCHEMES = tuple(
 ) + ("root://", "gsiftp://")
 
 
+def cfitsio_open_name(path: str) -> str:
+    """The name CFITSIO opens for *path*: ``cfileio.c`` ``ffopen`` skips
+    leading spaces (``' '`` only: a tab is part of the name). Only a create
+    reads a ``!`` (:func:`split_clobber_prefix`): ``"!f.fits"`` opens a file
+    of that name."""
+    return path.lstrip(" ")
+
+
 def split_clobber_prefix(path: str) -> tuple[bool, str]:
     """CFITSIO's prefix of a name it creates, as ``(clobber, name)``.
 
-    ``cfileio.c`` ``ffinit`` skips leading spaces (``' '`` only: a tab is part
-    of the name), reads at most one ``!`` (replace an existing file), and
-    ``ffourl`` skips the spaces after it: ``" ! f.fits"`` is
+    ``cfileio.c`` ``ffinit`` skips leading spaces like ``ffopen``
+    (:func:`cfitsio_open_name`), reads at most one ``!`` (replace an existing
+    file), and ``ffourl`` skips the spaces after it: ``" ! f.fits"`` is
     ``(True, "f.fits")``, ``"!!f.fits"`` is ``(True, "!f.fits")`` and
     ``"\\t!f.fits"`` is ``(False, "\\t!f.fits")``.
     """
-    name = path.lstrip(" ")
+    name = cfitsio_open_name(path)
     if not name.startswith("!"):
         return False, name
-    return True, name[1:].lstrip(" ")
+    return True, cfitsio_open_name(name[1:])
 
 
 def is_cfitsio_network_url(path: str) -> bool:
@@ -133,7 +142,9 @@ def has_url_scheme(path: str) -> bool:
     (:func:`split_clobber_prefix`). A ``://`` elsewhere, as in
     ``/data/http://x.fits`` (a directory named ``http:``), is part of a local
     path."""
-    return _URL_SCHEME.match(split_clobber_prefix(path)[1]) is not None
+    return (
+        "://" in path and _URL_SCHEME.match(split_clobber_prefix(path)[1]) is not None
+    )
 
 
 def reject_unknown_url_scheme(

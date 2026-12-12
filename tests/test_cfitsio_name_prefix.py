@@ -132,3 +132,30 @@ def test_a_bang_name_is_revalidated_against_the_file_it_reads(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "2"
+
+
+def test_a_header_read_through_a_space_prefixed_name_sees_a_rewrite(
+    tmp_path, monkeypatch
+):
+    # " f.fits" reads f.fits, but the header cache stat'ed the literal
+    # " f.fits": an entry for a name that can never be stat'ed is kept, so the
+    # old header was served for good after f.fits was rewritten.
+    monkeypatch.chdir(tmp_path)
+    torchfits.write("f.fits", torch.ones(2), header={"OBJECT": "old"})
+    assert torchfits.read_header(" f.fits")["OBJECT"] == "old"
+    torchfits.write("f.fits", torch.ones(2), header={"OBJECT": "new"}, overwrite=True)
+    assert torchfits.read_header(" f.fits")["OBJECT"] == "new"
+
+
+def test_a_scheme_inside_a_local_path_has_a_cache_identity(tmp_path, monkeypatch):
+    # Only a leading scheme is a URL; any "://" left "d/http://x.fits" (the
+    # file d/http:/x.fits) without a stat identity, so its reads were never
+    # served from the cache.
+    from torchfits._io_engine import caches
+
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("d/http:")
+    torchfits.write("d/http:/x.fits", torch.ones(2))
+    version = caches.path_version("d/http:/x.fits")
+    assert version is not None
+    assert caches.path_version("d/http://x.fits") == version

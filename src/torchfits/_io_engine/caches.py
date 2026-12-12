@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Any
 
 from .device import move_table_columns, to_device
+from .paths import cfitsio_base_path, cfitsio_open_name, has_url_scheme
 
 _log = logging.getLogger(__name__)
 
@@ -126,17 +127,15 @@ def clear_cache_subsystem(
 
 
 def _stat_target(path: str) -> str | None:
-    """The on-disk file behind *path*, or None for a network URL.
+    """The on-disk file CFITSIO opens for *path*, or None for a network URL.
 
-    ``mef.fits[1]`` and ``file:///abs/mef.fits`` name a real file that can be
-    stat'ed; treating them as unstattable kept their cache entries alive
-    across rewrites. Network URLs have no local identity at all.
+    ``mef.fits[1]``, ``" mef.fits"`` and ``file:///abs/mef.fits`` name a real
+    file that can be stat'ed; treating them as unstattable kept their cache
+    entries alive across rewrites. Network URLs have no local identity at all.
     """
-    from .paths import cfitsio_base_path
-
-    path = os.fspath(path)  # callers may pass pathlib.Path
+    path = cfitsio_open_name(os.fspath(path))  # callers may pass pathlib.Path
     target = path[len("file://") :] if path.startswith("file://") else path
-    if "://" in target:
+    if has_url_scheme(target):
         return None
     return cfitsio_base_path(target)
 
