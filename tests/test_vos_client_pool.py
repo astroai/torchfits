@@ -181,3 +181,16 @@ def test_a_forked_child_never_reuses_the_parents_clients(fake_vos, tmp_path):
         os._exit(0)
     os.waitpid(pid, 0)
     assert os.read(read, 1) == b"1"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_child_forked_while_the_pool_is_locked_can_take_a_client(fake_vos):
+    """A fork that lands while another thread holds the pool's lock (a
+    DataLoader worker started mid-transfer) inherited it held: the child's
+    first transfer blocked forever."""
+    with vos_source._idle_lock:
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - the child
+            os._exit(0 if vos_source._idle_lock.acquire(timeout=2) else 1)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0

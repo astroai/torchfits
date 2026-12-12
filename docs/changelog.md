@@ -239,6 +239,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - staging: List a vanished filesystem source's copy in the manifest
 - data: Stack a uint16 band beside int16 and uint8 bands
 - staging: Copy again a file put in a filesystem source's place
+- vos: Give a forked child a fresh client-pool lock
 
 ## [1.4.0] — 2026-12-06
 

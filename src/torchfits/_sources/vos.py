@@ -189,6 +189,21 @@ _idle_key: tuple[Any, ...] | None = None
 _idle_lock = threading.Lock()
 
 
+def _reset_pool_in_child() -> None:
+    # A forked child (a DataLoader worker) inherits the lock in whatever
+    # state another thread of the parent held it: a held one would block
+    # the child's first transfer forever. The parent's clients are never
+    # reused there (the pool is keyed by pid); start empty.
+    global _idle_key, _idle_lock
+    _idle_lock = threading.Lock()
+    _idle.clear()
+    _idle_key = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pool_in_child)
+
+
 def _client_key(client_class: Any) -> tuple[Any, ...]:
     env = env_snapshot(_ENV)
     # The certificate the client reads: VOSPACE_CERTFILE, else the proxy
