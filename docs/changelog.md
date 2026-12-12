@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - paper: Start the JOSS paper
 - table: Describe int8 and unsigned variable-length cells
 - io: List the convention dtypes random groups are written with
+- tables: Name the dtypes the unsigned and signed-byte codes read as
 
 ### Fixed
 - docs: Publish stable docs from the release commit when its tag is not visible yet

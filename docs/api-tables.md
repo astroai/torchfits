@@ -146,6 +146,18 @@ df = torchfits.table.read(
 print(df.num_rows, df.column_names)
 ```
 
+**Column dtypes.** A numeric column reads in the dtype CFITSIO gives its
+`TFORM`, `TSCAL` and `TZERO` cards. The offset conventions (`TZERO` of -128,
+2^15, 2^31 or 2^63, with `TSCAL` absent or 1) read as `int8`, `uint16`,
+`uint32` and `uint64`, in fixed-width and variable-length columns alike.
+Some writers use the codes `S`, `U`, `V` and `W`, which are not in the FITS
+standard: `S` reads as `int8`, `U` and `V` as `uint16` and `uint32`, and
+variable-length `W` cells as `uint64`. A fixed-width `W` column is refused.
+CFITSIO writes none of these codes: `append_rows`, `insert_rows` and
+`update_rows` with `mmap=False` raise on a table with a `U` or `V` column,
+while `update_rows` with `mmap=True` or `"auto"` writes the values a read
+returns.
+
 **Remote tables.** For an `http(s)://` URL, `table.read`, `table.scan`,
 `table.read_torch`, `table.scan_torch` and `torchfits.read(url, hdu=...)`
 fetch the headers, then only the requested row window (`row_slice`, `rows`,
