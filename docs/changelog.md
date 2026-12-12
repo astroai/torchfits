@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - performance: Drop unmeasured RSS figures and fix the where= window size
 - paper: Start the JOSS paper
 - table: Describe int8 and unsigned variable-length cells
+- io: List the convention dtypes random groups are written with
 
 ### Fixed
 - docs: Publish stable docs from the release commit when its tag is not visible yet

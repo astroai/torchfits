@@ -245,13 +245,15 @@ ones.
 HDU (`GROUPS = T`, `NAXIS1 = 0`, `PCOUNT`, `GCOUNT`, `PTYPEn`), and
 `write(path, hdul)` / `hdul.write(path)` an `HDUList` opened from a UVFITS
 file, its extensions included. `BITPIX` follows the dtype of `data`
-(`uint8`, `int16`, `int32`, `int64`, `float32`, `float64`; anything else
-raises `TypeError`) and the parameters are stored in the same type, after
-inverting the header's `PSCALn` / `PZEROn`, so a file read and written back
-keeps its stored parameter values. `data` is written as given: `BSCALE`,
-`BZERO` and `BLANK` are dropped (a read applied them). The other header
-cards, `header=` and `checksum=True` work as for images; `compress=` raises
-`ValueError`.
+(`uint8`, `int16`, `int32`, `int64`, `float32`, `float64`; `int8`, `uint16`,
+`uint32` and `uint64` take the image `BZERO` conventions, so they read back
+as the same dtype; anything else raises `TypeError`) and the parameters are
+stored in the same type, after inverting the header's `PSCALn` / `PZEROn`,
+so a file read and written back keeps its stored parameter values. `data` is
+written as given: the header's `BSCALE`, `BZERO` and `BLANK` are dropped (a
+read applied them), and the only `BZERO` written is such a convention's
+offset. The other header cards, `header=` and `checksum=True` work as for
+images; `compress=` raises `ValueError`.
 
 ```python
 from torchfits.hdu import RandomGroups
