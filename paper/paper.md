@@ -112,7 +112,7 @@ include display stretches such as the arcsinh stretch [@lupton2004]. They also
 include storage transforms that apply or invert the FITS scaling cards.
 
 The main trade-off is that every fast path must give the same answer as
-CFITSIO, or the read falls back to CFITSIO. About 6,500 tests and a
+CFITSIO, or the read falls back to CFITSIO. About 6,700 tests and a
 fixed-seed fuzz lane pin these rules: the integer conventions, null values,
 truncated and malformed files, and the security checks on file names, which
 CFITSIO would otherwise interpret as commands, URLs or filters. A separate

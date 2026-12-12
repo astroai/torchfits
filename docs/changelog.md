@@ -211,6 +211,7 @@ results that change. The benchmark evidence for this release is published in
 - tables: Name the dtypes the unsigned and signed-byte codes read as
 - compatibility: Add the upgrade notes for 1.4.0 to 1.4.1
 - paper: Update the JOSS paper's counts and AI disclosure
+- paper: Count the tests of the 1.4.1 suite
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
