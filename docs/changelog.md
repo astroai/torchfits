@@ -279,6 +279,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Refuse in-place table edits of a file compressed as a whole
 - table: Read TFORM V cells from raw rows on the per-column path
 - table: Read TFORM U columns as uint16 on every path
+- table: Read 'PU', 'PV' and 'PW' cells in their unsigned dtype
 
 ## [1.4.0] — 2026-12-06
 

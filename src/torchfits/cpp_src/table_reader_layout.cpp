@@ -290,6 +290,12 @@ void TableReader::analyze_table() {
                 case TINT: col.torch_type = native::kInt32; break;
                 case TLONG: col.torch_type = native::kInt32; break;
                 case TLONGLONG: col.torch_type = native::kInt64; break;
+                // 'PU' / 'PV' / 'PW' (CFITSIO's unsigned codes): their own
+                // element width and dtype; float32 decoded the bytes as
+                // garbage (and overran the heap for 'PU').
+                case TUSHORT: col.torch_type = native::kUInt16; break;
+                case TULONG: col.torch_type = native::kUInt32; break;
+                case TULONGLONG: col.torch_type = native::kUInt64; break;
                 case TFLOAT: col.torch_type = native::kFloat32; break;
                 case TDOUBLE: col.torch_type = native::kFloat64; break;
                 // 'PA': raw bytes, like fixed-width string columns.

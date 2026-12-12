@@ -114,10 +114,13 @@ std::pair<native::Tensor, native::Tensor> TableReader::read_vla_column_flat(
         case native::kBool:
         case native::kUInt8:
         case native::kInt8: elem_bytes = 1; break;
-        case native::kInt16: elem_bytes = 2; break;
+        case native::kInt16:
+        case native::kUInt16: elem_bytes = 2; break;
         case native::kInt32:
+        case native::kUInt32:
         case native::kFloat32: elem_bytes = 4; break;
         case native::kInt64:
+        case native::kUInt64:
         case native::kFloat64: elem_bytes = 8; break;
         default:
             throw std::runtime_error("Unsupported VLA scalar type for column " + col.name);
