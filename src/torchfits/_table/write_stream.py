@@ -257,10 +257,16 @@ class _StreamTableWriter(TableWriter):
     ) -> None:
         from .._io_engine._file_ops import _sibling_temp_path, atomic_write_target
         from .._io_engine._write_helpers import _write_boundary_header
-        from .._io_engine.paths import guard_write_path
+        from .._io_engine.paths import edit_path, guard_edit_path, guard_write_path
 
         self._closed = True  # until the temp target is set up
-        path = guard_write_path(os.fspath(path))
+        path = os.fspath(path)
+        # Appending to an existing file edits it, and an edit opens "!x.fits"
+        # as a file of that name; anything else creates the file.
+        if append and not overwrite and os.path.exists(edit_path(path)):
+            path = guard_edit_path(path)
+        else:
+            path = guard_write_path(path)
         if str(path).rstrip().lower().endswith(".bz2"):
             raise ValueError(
                 "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "

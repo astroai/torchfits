@@ -417,17 +417,18 @@ def require_editable_file(path: str, *, writable: bool = True) -> None:
     """Refuse what cannot be edited in place: remote, missing, whole-file
     compressed, or CFITSIO extended-syntax paths (and, with *writable*, a
     file this process cannot write). The file checked is the one CFITSIO
-    opens to edit (:func:`~.paths.edit_path`)."""
+    opens to edit (:func:`~.paths.edit_path`): ``"!x.fits"`` is a file of
+    that name."""
     from .._errors import FITSFileNotFoundError
     from ._hdu_lookup import is_local_fits_path
-    from .paths import edit_path, split_clobber_prefix
+    from .paths import edit_path
 
     if not is_local_fits_path(path):
         raise ValueError(
             f"{path}: a header can only be edited in a local file; download it "
             "first (torchfits.stage) and edit the copy"
         )
-    if path.endswith("]") or split_clobber_prefix(path)[0]:
+    if path.endswith("]"):
         raise ValueError(
             f"{path}: pass a plain file path; select the HDU with hdu= instead "
             "of a CFITSIO filter"

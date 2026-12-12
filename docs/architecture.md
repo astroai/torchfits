@@ -704,6 +704,12 @@ exit 3) in `atomic_write_target`; pass `overwrite=True` instead. Leading
 spaces are skipped, as CFITSIO skips them: `" x.fits"` reads, writes and
 edits `x.fits`.
 
+An edit of an existing file (`update_header`, `write_checksums`,
+`write_subset`, `insert_hdu` / `replace_hdu` / `delete_hdu`, the table
+mutations, `table.writer(append=True)`) opens its name as CFITSIO opens a
+file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
+`!x.fits`.
+
 ### Vendored CFITSIO patches
 
 `extern/vendor.sh` applies the 38 `extern/patches/<tag>-*.patch` files to the

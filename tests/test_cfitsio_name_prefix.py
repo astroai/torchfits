@@ -329,3 +329,20 @@ def test_an_edit_of_a_spaced_name_changes_the_file_cfitsio_opens(
     other = " x.fits" if with_literal else None
     _fits_pair("x.fits", other)
     _check_edit(tmp_path, edit, " x.fits", "x.fits", other)
+
+
+@pytest.mark.parametrize("edit", list(_EDITS.values()), ids=list(_EDITS))
+def test_an_edit_opens_a_bang_name_as_a_file_of_that_name(tmp_path, monkeypatch, edit):
+    # CFITSIO reads a leading '!' only when it creates a file: "!x.fits"
+    # opened for an edit is a file of that name. update_header, write_subset
+    # and a table append refused it while the other edits took it literally.
+    monkeypatch.chdir(tmp_path)
+    _fits_pair("!x.fits", "x.fits")
+    _check_edit(tmp_path, edit, "!x.fits", "!x.fits", "x.fits")
+
+
+def test_an_append_that_creates_its_file_still_refuses_a_bang(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="starts with '!'"):
+        _append_table("!new.fits")
+    assert os.listdir(tmp_path) == []

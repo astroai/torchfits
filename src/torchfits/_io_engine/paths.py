@@ -14,6 +14,7 @@ __all__ = [
     "coerce_fits_path",
     "edit_path",
     "file_url_local_path",
+    "guard_edit_path",
     "guard_fits_path",
     "guard_write_path",
     "has_bz2_support",
@@ -321,6 +322,18 @@ def refuse_clobber_prefix(path: str, hint: str = "") -> None:
         )
 
 
+def _refuse_write_sections(path: str) -> None:
+    name = os.path.basename(str(path).rstrip(" "))
+    for open_, close in (("[", "]"), ("(", ")")):
+        if name.endswith(close) and open_ in name:
+            raise ValueError(
+                f"Write path {path!r} ends with a CFITSIO extended-syntax "
+                f"'{open_}...{close}' section, which writes do not support; "
+                "pass compress= (e.g. compress='RICE') for tile compression "
+                "and name the file plainly. A '[' in a directory name is fine."
+            )
+
+
 def guard_write_path(path: str) -> str:
     """``guard_fits_path`` plus a refusal of CFITSIO write-path syntax; return
     the name the write creates (:func:`split_clobber_prefix`: ``" x.fits"``
@@ -333,15 +346,7 @@ def guard_write_path(path: str) -> str:
     file of that name rather than a compressed ``c.fits``.
     """
     refuse_clobber_prefix(path, "; pass overwrite=True instead.")
-    name = os.path.basename(str(path).rstrip(" "))
-    for open_, close in (("[", "]"), ("(", ")")):
-        if name.endswith(close) and open_ in name:
-            raise ValueError(
-                f"Write path {path!r} ends with a CFITSIO extended-syntax "
-                f"'{open_}...{close}' section, which writes do not support; "
-                "pass compress= (e.g. compress='RICE') for tile compression "
-                "and name the file plainly. A '[' in a directory name is fine."
-            )
+    _refuse_write_sections(path)
     guard_fits_path(path)
     return split_clobber_prefix(os.fspath(path))[1]
 
@@ -354,6 +359,14 @@ def edit_path(path: Any) -> Any:
     caller's own validation."""
     path = coerce_fits_path(path)
     return cfitsio_open_name(path) if isinstance(path, str) else path
+
+
+def guard_edit_path(path: str) -> str:
+    """:func:`edit_path` after the checks a write takes, without the refusal
+    of a leading ``!`` that only a create needs."""
+    _refuse_write_sections(path)
+    guard_fits_path(path)
+    return cfitsio_open_name(path)
 
 
 def local_read_path(path: str) -> str:
