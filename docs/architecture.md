@@ -700,7 +700,9 @@ dtype and avoids CFITSIO's float promotion.
 Filenames starting or ending with `|` (pipe character) are rejected to
 prevent CFITSIO command execution via shell pipes. Every writer, library or
 CLI, rejects a leading `!` (CFITSIO clobber syntax) with `ValueError` (CLI:
-exit 3) in `atomic_write_target`; pass `overwrite=True` instead.
+exit 3) in `atomic_write_target`; pass `overwrite=True` instead. Leading
+spaces are skipped, as CFITSIO skips them: `" x.fits"` reads, writes and
+edits `x.fits`.
 
 ### Vendored CFITSIO patches
 

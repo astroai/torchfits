@@ -260,8 +260,7 @@ class _StreamTableWriter(TableWriter):
         from .._io_engine.paths import guard_write_path
 
         self._closed = True  # until the temp target is set up
-        path = os.fspath(path)
-        guard_write_path(path)
+        path = guard_write_path(os.fspath(path))
         if str(path).rstrip().lower().endswith(".bz2"):
             raise ValueError(
                 "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "

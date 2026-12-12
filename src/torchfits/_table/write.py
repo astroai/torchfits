@@ -68,7 +68,7 @@ def write(
     from .._io_engine.paths import guard_write_path
     from .write_stream import is_batch_stream, write_batches
 
-    guard_write_path(path)
+    path = guard_write_path(path)
     if compress is not None and compress is not False:
         _check_table_compression(compress, tile_rows, table_type)
         _write_compressed(
@@ -481,10 +481,9 @@ class _CompressingTableWriter(TableWriter):
     ) -> None:
         from .._io_engine.paths import guard_write_path
 
-        path = os.fspath(path)
         # The inner writer only sees the temp file: check the target here,
         # before any byte is written, as every other writer does.
-        guard_write_path(path)
+        path = guard_write_path(os.fspath(path))
         _check_compressed_target(path, overwrite)
         self._path = path
         self._overwrite = overwrite

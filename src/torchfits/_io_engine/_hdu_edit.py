@@ -20,6 +20,7 @@ from ._hdu_splice import (
     xtension_of,
 )
 from .hdu_api import open_hdulist
+from .paths import edit_path
 
 
 _CHECKSUM_KEYS = ("CHECKSUM", "DATASUM")
@@ -89,6 +90,7 @@ def delete_hdu(
             "delete_hdu writes no HDU, so compress= has nothing to apply to: "
             "every remaining HDU keeps its storage. Call it without compress=."
         )
+    path = edit_path(path)
     headers = _file_headers(path)
     target = _resolve_target(path, headers, hdu)
     if len(headers) == 1:

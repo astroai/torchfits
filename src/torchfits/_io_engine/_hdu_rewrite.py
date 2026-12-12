@@ -36,7 +36,7 @@ from ._hdu_edit import (
     _nonempty,
     _resolve_target,
 )
-from .paths import guard_fits_path
+from .paths import edit_path, guard_fits_path
 from ._hdu_splice import (
     hdu_byte_spans,
     header_has_card,
@@ -663,6 +663,7 @@ def insert_hdu(
         int_to_float=int_to_float,
     )
     new_hdu = _new_hdu_from_args(data, header)
+    path = edit_path(path)
     hdus = _file_hdus(path, len(_file_headers(path)))
     if index < 0 or index > len(hdus):
         error = HDUNotFoundError.for_request(path, index, len(hdus))
@@ -728,6 +729,7 @@ def replace_hdu(
         isinstance(data, TensorHDU) or _is_table_hdu_instance(data)
     )
     new_hdu = _new_hdu_from_args(data, header)
+    path = edit_path(path)
     headers = _file_headers(path)
     target = _resolve_target(path, headers, hdu)
 

@@ -33,10 +33,10 @@ from ._hdu_lookup import (
     require_existing_file,
 )
 from .paths import (
-    cfitsio_base_path,
     coerce_fits_path,
     guard_fits_path,
     is_cfitsio_network_url,
+    local_read_path,
 )
 
 _log = logging.getLogger(__name__)
@@ -214,7 +214,7 @@ def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDULis
             from .remote_partial import whole_file
 
             path = whole_file(path)
-    check_path = cfitsio_base_path(path)
+    check_path = local_read_path(path)
     # Network URLs are opened by CFITSIO itself; only local paths need exists().
     if (
         mode == "r"

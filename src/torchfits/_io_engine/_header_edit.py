@@ -416,10 +416,11 @@ def _apply(path: str, plans: Sequence[HduPlan]) -> None:
 def require_editable_file(path: str, *, writable: bool = True) -> None:
     """Refuse what cannot be edited in place: remote, missing, whole-file
     compressed, or CFITSIO extended-syntax paths (and, with *writable*, a
-    file this process cannot write)."""
+    file this process cannot write). The file checked is the one CFITSIO
+    opens to edit (:func:`~.paths.edit_path`)."""
     from .._errors import FITSFileNotFoundError
     from ._hdu_lookup import is_local_fits_path
-    from .paths import split_clobber_prefix
+    from .paths import edit_path, split_clobber_prefix
 
     if not is_local_fits_path(path):
         raise ValueError(
@@ -431,8 +432,9 @@ def require_editable_file(path: str, *, writable: bool = True) -> None:
             f"{path}: pass a plain file path; select the HDU with hdu= instead "
             "of a CFITSIO filter"
         )
+    name = edit_path(path)
     try:
-        wrapper = sniff(path)
+        wrapper = sniff(name)
     except FileNotFoundError:
         raise FITSFileNotFoundError(f"FITS file not found: {path}") from None
     except IsADirectoryError:
@@ -443,7 +445,7 @@ def require_editable_file(path: str, *, writable: bool = True) -> None:
             "edited in place: decompress it, edit the .fits file, and "
             "recompress it"
         )
-    if writable and not os.access(path, os.W_OK):
+    if writable and not os.access(name, os.W_OK):
         raise PermissionError(f"{path}: the file is not writable")
 
 
@@ -498,11 +500,11 @@ def update_header(
 ) -> None:
     """Implementation of :func:`torchfits.update_header`."""
     from .checksum_api import _validate_hdu
-    from .paths import coerce_fits_path, guard_fits_path
+    from .paths import edit_path, guard_fits_path
 
     if checksum not in ("keep", "write"):
         raise ValueError(f"checksum must be 'keep' or 'write', got {checksum!r}")
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     if not isinstance(path, str) or not path:
         raise TypeError("path must be a non-empty str or os.PathLike")
     if rename is not None and not isinstance(rename, Mapping):

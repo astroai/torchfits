@@ -41,9 +41,9 @@ def stream_table(
     """
     import torchfits._C as cpp
     from .paths import (
-        cfitsio_base_path,
         guard_fits_path,
         is_cfitsio_network_url,
+        local_read_path,
     )
     from .table_api import _squeeze_scalar_columns
 
@@ -52,7 +52,7 @@ def stream_table(
     file_path = guard_fits_path(file_path)
     # Network URLs are opened by CFITSIO; local paths may use ``file.fits[HDU]``.
     if not is_cfitsio_network_url(file_path):
-        check_path = cfitsio_base_path(file_path)
+        check_path = local_read_path(file_path)
         if not os.path.exists(check_path):
             raise FITSFileNotFoundError(file_path)
 

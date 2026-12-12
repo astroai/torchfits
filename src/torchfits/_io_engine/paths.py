@@ -12,6 +12,7 @@ __all__ = [
     "cfitsio_base_path",
     "cfitsio_open_name",
     "coerce_fits_path",
+    "edit_path",
     "file_url_local_path",
     "guard_fits_path",
     "guard_write_path",
@@ -19,6 +20,7 @@ __all__ = [
     "has_curl_support",
     "has_cfitsio_filter",
     "is_cfitsio_network_url",
+    "local_read_path",
     "refuse_clobber_prefix",
     "split_clobber_prefix",
 ]
@@ -320,7 +322,9 @@ def refuse_clobber_prefix(path: str, hint: str = "") -> None:
 
 
 def guard_write_path(path: str) -> str:
-    """``guard_fits_path`` plus a refusal of CFITSIO write-path syntax.
+    """``guard_fits_path`` plus a refusal of CFITSIO write-path syntax; return
+    the name the write creates (:func:`split_clobber_prefix`: ``" x.fits"``
+    creates ``x.fits``, as CFITSIO creates it and every read opens it).
 
     CFITSIO deletes an existing file named after a leading ``!``, which would
     bypass ``overwrite=False``; the prefix is not part of the torchfits API.
@@ -338,7 +342,26 @@ def guard_write_path(path: str) -> str:
                 "pass compress= (e.g. compress='RICE') for tile compression "
                 "and name the file plainly. A '[' in a directory name is fine."
             )
-    return guard_fits_path(path)
+    guard_fits_path(path)
+    return split_clobber_prefix(os.fspath(path))[1]
+
+
+def edit_path(path: Any) -> Any:
+    """The file an edit of the existing *path* changes: CFITSIO opens it as it
+    opens a file to read (:func:`cfitsio_open_name`), so ``" x.fits"`` edits
+    ``x.fits`` and ``"!x.fits"`` a file of that name (only a create reads the
+    ``!``). ``os.PathLike`` becomes ``str``; other values pass through to the
+    caller's own validation."""
+    path = coerce_fits_path(path)
+    return cfitsio_open_name(path) if isinstance(path, str) else path
+
+
+def local_read_path(path: str) -> str:
+    """The local file a read of *path* opens: CFITSIO's open prefix skipped
+    (:func:`cfitsio_open_name`) and a trailing ``[...]`` section dropped
+    (:func:`cfitsio_base_path`). Existence checks and Python-side opens use
+    it, so they look at the file CFITSIO reads."""
+    return cfitsio_base_path(cfitsio_open_name(path))
 
 
 def cfitsio_base_path(path: str) -> str:

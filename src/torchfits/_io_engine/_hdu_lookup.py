@@ -26,7 +26,7 @@ from .._errors import (
     TruncatedFITSError,
     UnknownColumnError,
 )
-from .paths import cfitsio_base_path, has_url_scheme
+from .paths import has_url_scheme, local_read_path
 
 _T = TypeVar("_T")
 
@@ -47,7 +47,7 @@ def missing_file_error(path: Any) -> FITSFileNotFoundError | None:
     """``FileNotFoundError`` for a local path that does not exist, else ``None``."""
     if not is_local_fits_path(path):
         return None
-    if os.path.exists(cfitsio_base_path(path)):
+    if os.path.exists(local_read_path(path)):
         return None
     return FITSFileNotFoundError(f"FITS file not found: {path}")
 
@@ -68,7 +68,7 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
         return None
     from .._fits_structure import FitsStructureError, iter_fits_hdus
 
-    base = cfitsio_base_path(path)
+    base = local_read_path(path)
     try:
         with open(base, "rb") as handle:
             size = os.fstat(handle.fileno()).st_size

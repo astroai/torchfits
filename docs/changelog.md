@@ -256,6 +256,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Refuse a .bz2 name for a tile-compressed table
 - io: Ignore only spaces after a trailing filter section
 - table: Read and update the table file CFITSIO opens
+- io: Read, write and edit the file a spaced name opens
 
 ## [1.4.0] — 2026-12-06
 

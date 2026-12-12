@@ -11,9 +11,9 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any, List, Optional, Type, Union, cast
 
 from torchfits._io_engine.paths import (
-    cfitsio_base_path,
     guard_fits_path,
     is_cfitsio_network_url,
+    local_read_path,
 )
 
 from .._errors import FITSFileNotFoundError, HDUNotFoundError
@@ -129,7 +129,7 @@ class HDUList:
         if (
             mode == "r"
             and not is_cfitsio_network_url(path)
-            and not os.path.exists(cfitsio_base_path(path))
+            and not os.path.exists(local_read_path(path))
         ):
             raise FITSFileNotFoundError(f"FITS file not found: {path}")
 
@@ -381,7 +381,7 @@ class HDUList:
                         continue
                     # Unread random groups: the data is decoded from the
                     # source file on first use, so the file must still open.
-                    with open(cfitsio_base_path(groups._source_path), "rb"):
+                    with open(local_read_path(groups._source_path), "rb"):
                         pass
 
             return True

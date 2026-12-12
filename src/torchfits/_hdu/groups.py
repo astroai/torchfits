@@ -208,9 +208,9 @@ def _read_raw(path: str, geometry: GroupsGeometry) -> "np.ndarray":
     """The data unit as a native-endian ``(GCOUNT, PCOUNT + N)`` array."""
     import numpy as np
 
-    from .._io_engine.paths import cfitsio_base_path
+    from .._io_engine.paths import local_read_path
 
-    handle, size = _open_stream(cfitsio_base_path(path))
+    handle, size = _open_stream(local_read_path(path))
     with handle:
         walk: Iterator[Any] = iter_fits_hdus(handle, size, check_data=False)
         try:

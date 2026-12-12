@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 import torch
 
@@ -233,3 +234,98 @@ def test_a_tab_after_a_filter_section_is_part_of_the_name(tmp_path, monkeypatch)
     assert not has_cfitsio_filter("a.fits[0]\t")
     assert cfitsio_base_path("a.fits[0] ") == "a.fits"
     assert has_cfitsio_filter("a.fits[0] ")
+
+
+def test_reads_and_writes_of_a_spaced_name_use_the_file_cfitsio_names(
+    tmp_path, monkeypatch
+):
+    # " x.fits" opens and creates x.fits. The Python-side existence checks
+    # looked for " x.fits" (open() said "not found" for a file every read
+    # opens) and the writers published at " x.fits": overwrite=False created
+    # a second file next to the one it was told not to replace.
+    from torchfits._io_engine.batch import get_batch_info
+    from torchfits._io_engine.table_streaming import stream_table
+
+    monkeypatch.chdir(tmp_path)
+    torchfits.write("x.fits", torch.ones(2))
+    torchfits.table.write("t.fits", {"a": np.arange(3, dtype=np.int32)})
+    with torchfits.open(" x.fits") as hdul:
+        assert len(hdul) == 1
+    assert get_batch_info([" x.fits"])["existing_files"] == 1
+    chunks = list(stream_table(torchfits.read_header, " t.fits"))
+    assert [int(v) for c in chunks for v in c["a"]] == [0, 1, 2]
+    writes = [
+        lambda: torchfits.write(" x.fits", torch.zeros(3)),
+        lambda: torchfits.table.write(" x.fits", {"a": np.arange(2)}),
+        lambda: torchfits.table.writer(" x.fits").close(),
+        lambda: torchfits.table.writer(" x.fits", compress=True).close(),
+        lambda: torchfits.image.writer(" x.fits", (2,), torch.float32).close(),
+    ]
+    for write in writes:
+        with pytest.raises(FileExistsError):
+            write()
+    assert sorted(os.listdir(tmp_path)) == ["t.fits", "x.fits"]
+    torchfits.write(" y.fits", torch.zeros(3))
+    assert sorted(os.listdir(tmp_path)) == ["t.fits", "x.fits", "y.fits"]
+
+
+def _fits_pair(edited, other):
+    """Two files of one layout (a 4-pixel image, then a 4-row table) with
+    different values, so an edit shows which one it changed."""
+    for name, offset in ((edited, 0), (other, 100)):
+        if name is None:
+            continue
+        torchfits.write("src.fits", torch.ones(4) + offset, overwrite=True)
+        rows = {"a": np.arange(4, dtype=np.int32) + offset}
+        torchfits.insert_hdu("src.fits", rows, index=1)
+        os.replace("src.fits", name)
+
+
+def _append_table(path):
+    with torchfits.table.writer(path, append=True) as writer:
+        writer.write({"b": np.arange(2, dtype=np.int32)})
+
+
+_EDITS = {
+    "update_header": lambda p: torchfits.update_header(p, {"KEY1": 1}),
+    "write_checksums": lambda p: torchfits.write_checksums(p, 1),
+    "insert_hdu": lambda p: torchfits.insert_hdu(p, torch.ones(2), index=1),
+    "replace_hdu": lambda p: torchfits.replace_hdu(p, 1, torch.ones(3)),
+    "delete_hdu": lambda p: torchfits.delete_hdu(p, 1),
+    "write_subset": lambda p: torchfits.write_subset(p, torch.zeros(2), (0,)),
+    "write_subset_atomic": lambda p: torchfits.write_subset(
+        p, torch.zeros(2), (0,), atomic=True
+    ),
+    "append_rows": lambda p: torchfits.table.append_rows(
+        p, {"a": np.array([9], dtype=np.int32)}
+    ),
+    "update_rows_mmap": lambda p: torchfits.table.update_rows(
+        p, {"a": np.array([7], dtype=np.int32)}, (0, 1), mmap=True
+    ),
+    "rename_columns": lambda p: torchfits.table.rename_columns(p, {"a": "b"}),
+    "table_writer_append": _append_table,
+}
+
+
+def _check_edit(tmp_path, edit, name, edited, other):
+    before = {n: (tmp_path / n).read_bytes() for n in (edited, other) if n}
+    edit(name)
+    assert (tmp_path / edited).read_bytes() != before[edited]
+    if other is not None:
+        assert (tmp_path / other).read_bytes() == before[other]
+    assert sorted(os.listdir(tmp_path)) == sorted(n for n in (edited, other) if n)
+
+
+@pytest.mark.parametrize("with_literal", [True, False])
+@pytest.mark.parametrize("edit", list(_EDITS.values()), ids=list(_EDITS))
+def test_an_edit_of_a_spaced_name_changes_the_file_cfitsio_opens(
+    tmp_path, monkeypatch, edit, with_literal
+):
+    # " x.fits" opens x.fits. The edits read x.fits through CFITSIO but
+    # checked, copied or replaced " x.fits" in Python: with both on disk
+    # they spliced one file's bytes under the other's headers, and with only
+    # x.fits they said "not found".
+    monkeypatch.chdir(tmp_path)
+    other = " x.fits" if with_literal else None
+    _fits_pair("x.fits", other)
+    _check_edit(tmp_path, edit, " x.fits", "x.fits", other)

@@ -121,8 +121,7 @@ def write(
     Image tensors on non-CPU devices are detached and copied to CPU before
     the CFITSIO writer runs (in-memory input tensors are not modified).
     """
-    path = os.fspath(path)
-    guard_write_path(path)
+    path = guard_write_path(os.fspath(path))
     if str(path).rstrip().lower().endswith(".bz2"):
         # CFITSIO would create a plain, uncompressed FITS under this name.
         raise ValueError(
