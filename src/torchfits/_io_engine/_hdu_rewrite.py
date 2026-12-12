@@ -44,11 +44,12 @@ from ._hdu_splice import (
     publish_spliced,
 )
 from ._file_ops import (
-    _atomic_replace_target,
     _invalidate_path_caches,
-    _invalidate_written_target,
     _resolve_compression_algorithm,
 )
+
+# Re-exported: torchfits-harness wraps _write_hdus_uncompressed in it from here.
+from ._file_ops import _atomic_replace_target as _atomic_replace_target
 from ._tile_compression import (
     CompressionOptions,
     compression_options,
@@ -331,15 +332,6 @@ def _write_hdus_uncompressed(
         # "At least one writable HDU is required"; this is the same contract
         # for the branches that had drifted past it.
         raise ValueError("At least one writable HDU is required")
-    if overwrite and os.path.isfile(path):
-        with _atomic_replace_target(path) as temp_path:
-            _write_hdus_uncompressed(
-                temp_path, hdus, overwrite=False, checksum=checksum
-            )
-        # After the block: that is when the new bytes become visible.
-        _invalidate_written_target(path)
-        return
-
     payload: List[Any] = []
     for idx, hdu in enumerate(hdus):  # noqa: B007
         table_proxy = _prepare_table_hdu_for_payload(hdu)

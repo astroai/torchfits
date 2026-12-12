@@ -1098,7 +1098,7 @@ def compress_file(
     restamp: list[int] = []
     layout = _walk(src)
     with open(src, "rb") as fin, open(dst, "wb") as fout:
-        for index, (hstart, dstart, end, raw) in enumerate(layout):
+        for index, (hstart, _dstart, end, raw) in enumerate(layout):
             cards = _cards(raw)
             if (
                 index == 0

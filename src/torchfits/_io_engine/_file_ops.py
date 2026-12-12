@@ -61,9 +61,9 @@ def _atomic_replace_target(
     whole-file overwrite, whose new contents do not inherit the old file's
     wrapping.
 
-    This is the single copy of the recipe:
-    ``atomic_write_target`` (below), ``_hdu_rewrite._write_hdus_uncompressed``
-    and ``_hdu_splice.publish_spliced`` all route through it, so a fix to
+    This is the single copy of the recipe: ``atomic_write_target`` (below)
+    and the edits that rewrite a file (``_hdu_splice.publish_spliced``, the
+    header, pixel and table-row rewrites) all route through it, so a fix to
     the window cannot reach one site and miss the others.
 
     Callers must invalidate the path caches *after* the block -- see

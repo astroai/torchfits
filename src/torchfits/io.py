@@ -55,10 +55,7 @@ from ._io_engine.hdu_api import read_num_hdus as _read_num_hdus_impl
 from ._io_engine.hdu_api import read_shape as _read_shape_impl
 from ._io_engine.hdu_api import read_table_info as _read_table_info_impl
 from ._io_engine.paths import has_url_scheme, is_remote_read_url
-from ._io_engine.image_meta import (
-    get_image_meta as _get_image_meta_impl,
-    resolve_image_mmap as _resolve_image_mmap_impl,
-)
+from ._io_engine.image_meta import resolve_image_mmap as _resolve_image_mmap_impl
 from ._worker_threads import share_cpus_in_worker
 
 _log = _stdlib_logging.getLogger(__name__)
@@ -121,10 +118,6 @@ def _read_check_cache(*args: Any, **kwargs: Any) -> Any:
         raw_scale=kwargs.get("raw_scale", args[11] if len(args) > 11 else False),
         mode=kwargs.get("mode", args[12] if len(args) > 12 else "auto"),
     )
-
-
-def _get_image_meta(path: str, hdu: int) -> Any:
-    return _get_image_meta_impl(path, hdu, cpp_module=_cpp_module())
 
 
 def _resolve_image_mmap(

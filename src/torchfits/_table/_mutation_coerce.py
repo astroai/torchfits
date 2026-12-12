@@ -796,39 +796,6 @@ def _read_table_for_rewrite(path: str, hdu: int, columns: list[str]) -> dict[str
     return out
 
 
-def _merge_insert_column(existing: Any, inserted: Any, row: int) -> Any:
-    import numpy as np
-
-    if isinstance(existing, list):
-        if isinstance(inserted, list):
-            values = inserted
-        elif isinstance(inserted, np.ndarray):
-            values = inserted.tolist()
-        else:
-            values = [inserted]
-        return list(existing[:row]) + values + list(existing[row:])
-
-    old_arr = np.asarray(existing)
-    new_arr = np.asarray(inserted, dtype=old_arr.dtype)
-    if old_arr.ndim == 2 and new_arr.ndim == 1 and old_arr.shape[1] == 1:
-        new_arr = new_arr.reshape(-1, 1)
-    if old_arr.ndim == 1 and new_arr.ndim == 2 and new_arr.shape[1] == 1:
-        new_arr = new_arr.reshape(-1)
-    out = np.concatenate([old_arr[:row], new_arr, old_arr[row:]], axis=0)
-    return np.ascontiguousarray(out)
-
-
-def _delete_column_rows(existing: Any, start0: int, num_rows: int) -> Any:
-    import numpy as np
-
-    if isinstance(existing, list):
-        return list(existing[:start0]) + list(existing[start0 + num_rows :])
-
-    arr = np.asarray(existing)
-    out = np.concatenate([arr[:start0], arr[start0 + num_rows :]], axis=0)
-    return np.ascontiguousarray(out)
-
-
 def _coerce_rows_from_arrow(rows: Any) -> Any:
     try:
         import pyarrow as pa

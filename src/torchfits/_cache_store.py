@@ -1966,15 +1966,6 @@ def remove_entry_locked(entry: Path) -> None:
         _quiet_since.pop(str(entry), None)
 
 
-def find_cached(key: str) -> Path | None:
-    """The fastest tier's complete entry for *key*, if any."""
-    for tier in tiers():
-        entry = entry_path(key, tier.root)
-        if entry.is_file():
-            return entry
-    return None
-
-
 def match_entries(
     entries: list[EntryInfo], patterns: list[str] | None
 ) -> list[EntryInfo]:

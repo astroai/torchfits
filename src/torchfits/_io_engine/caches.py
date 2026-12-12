@@ -717,13 +717,6 @@ def get_cache_performance() -> dict[str, Any]:
     }
 
 
-def reset_cache_stats() -> None:
-    """Reset root FITS I/O cache counters in place."""
-    with cache_lock:
-        cache_stats.clear()
-        cache_stats.update(_CACHE_STATS_DEFAULT)
-
-
 def clear_python_caches(
     *,
     data: bool = True,
