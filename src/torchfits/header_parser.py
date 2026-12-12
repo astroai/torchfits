@@ -411,11 +411,15 @@ def _hierarch_value(rest: str) -> tuple[str, Any, bool, Optional[str]]:
     ``rest`` holds a ``=``. Returns ``(long keyword, value, marker,
     comment)``, typed as _type_value does for the keyword HIERARCH, not for
     the long key's first 8 characters: ``TELESCOP X = 1.5`` is a number, not
-    the string-typed TELESCOP.
+    the string-typed TELESCOP. A value in double quotes, as some HIERARCH
+    writers put strings, is the text inside them.
     """
     eq = rest.find("=")
     value_str, comment = _split_value_comment(rest[eq + 1 :])
-    value, marker = _type_value(value_str, "HIERARCH")
+    if value_str[:1] == '"':
+        value, marker = value_str.strip('"'), False
+    else:
+        value, marker = _type_value(value_str, "HIERARCH")
     return rest[:eq].strip() or "HIERARCH", value, marker, comment
 
 
