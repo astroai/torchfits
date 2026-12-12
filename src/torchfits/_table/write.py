@@ -433,15 +433,28 @@ def _publish_compressed(
     _invalidate_written_target(path)
 
 
+def _check_compressed_target(path: str, overwrite: bool) -> None:
+    """Refuse what every writer refuses about its target, for a table that
+    is written to a temp file first and tile-compressed into ``path``."""
+    if path.rstrip().lower().endswith(".bz2"):
+        raise ValueError(
+            "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
+            "compress= tile-compresses the table inside a plain FITS file."
+        )
+    if os.path.isdir(path):
+        raise IsADirectoryError(path)
+    if not overwrite and os.path.exists(path):
+        raise FileExistsError(
+            f"File '{path}' already exists. Use overwrite=True to overwrite."
+        )
+
+
 def _write_compressed(
     path: str, overwrite: bool, compress: Any, tile_rows: Any, write_plain: Any
 ) -> None:
     """Write the table uncompressed to a temp file, then tile-compress it."""
     path = os.fspath(path)
-    if not overwrite and os.path.exists(path):
-        raise FileExistsError(
-            f"File '{path}' already exists. Use overwrite=True to overwrite."
-        )
+    _check_compressed_target(path, overwrite)
     plain = _plain_temp_path(path)
     try:
         write_plain(plain)
@@ -472,12 +485,7 @@ class _CompressingTableWriter(TableWriter):
         # The inner writer only sees the temp file: check the target here,
         # before any byte is written, as every other writer does.
         guard_write_path(path)
-        if os.path.isdir(path):
-            raise IsADirectoryError(path)
-        if not overwrite and os.path.exists(path):
-            raise FileExistsError(
-                f"File '{path}' already exists. Use overwrite=True to overwrite."
-            )
+        _check_compressed_target(path, overwrite)
         self._path = path
         self._overwrite = overwrite
         self._compress = compress

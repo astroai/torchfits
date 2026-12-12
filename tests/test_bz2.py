@@ -153,6 +153,22 @@ def test_bz2_output_name_with_trailing_space_is_rejected(tmp_path, open_writer):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("name", ["c.fits.bz2", "c.fits.bz2 "])
+@pytest.mark.parametrize(
+    "open_writer",
+    [
+        lambda p: torchfits.table.write(p, {"A": [1, 2]}, compress=True),
+        lambda p: torchfits.table.writer(p, compress="GZIP_2"),
+    ],
+)
+def test_compressed_table_output_name_bz2_is_rejected(tmp_path, open_writer, name):
+    # A tile-compressed table was published as plain FITS under a '.bz2'
+    # name, which every other writer refuses.
+    with pytest.raises(ValueError, match="not supported"):
+        open_writer(str(tmp_path / name))
+    assert list(tmp_path.iterdir()) == []
+
+
 # ---------------------------------------------------------------------------
 # Incapable builds (simulated): actionable error on every guarded entry
 # ---------------------------------------------------------------------------
