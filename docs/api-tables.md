@@ -608,6 +608,10 @@ elements): then every variable-length column of the table is written with
 variable-length character column (`schema={"S": {"format": "PA"}}`, or
 `"QA"`) takes `str` or `bytes` cells (ASCII) as well as `uint8` arrays;
 `str` cells for any other variable-length format raise `TypeError`.
+`int8`, `uint16`, `uint32` and `uint64` cells are stored in their dtype's
+offset convention, as a fixed-width column is (`1PB` with `TZERO = -128`;
+`1PI`, `1PJ`, `1PK` with `TZERO` = 2^15, 2^31, 2^63), and read back in
+that dtype.
 
 ---
 
@@ -656,10 +660,10 @@ with torchfits.table.writer(
 - **Layout.** The first batch with rows fixes the FITS layout exactly as
   `table.write()` would lay out that batch (`schema=` overrides it the same
   way); zero-row batches before it are skipped. Every later batch must have
-  the same column names in the same order (`ValueError`), values whose dtype
-  casts safely to the first batch's (`TypeError`; e.g. `int16` into an
-  `int64` column is accepted, `float64` into it is not) and the same cell
-  shape. String widths are fixed too: a longer string raises `ValueError`
+  the same column names in the same order (`ValueError`), values (and
+  variable-length cells) whose dtype casts safely to the first batch's
+  (`TypeError`; e.g. `int16` into an `int64` column is accepted, `float64`
+  into it is not) and the same cell shape. String widths are fixed too: a longer string raises `ValueError`
   naming the column -- pass `schema={"NAME": {"format": "32A"}}` to size it
   up front.
 - **Nulls.** As `table.write()`: float nulls become NaN, string nulls

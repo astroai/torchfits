@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - compatibility: Drop unmeasured RSS and warm-epoch figures
 - performance: Drop unmeasured RSS figures and fix the where= window size
 - paper: Start the JOSS paper
+- table: Describe int8 and unsigned variable-length cells
 
 ### Fixed
 - docs: Publish stable docs from the release commit when its tag is not visible yet
