@@ -123,6 +123,19 @@ CASES: dict[str, list[str | bytes]] = {
         "CONTINUE  'more'",
         "AMP     = 'second'",
     ],
+    # The repeat keeps its own CONTINUE cards (the first value wins).
+    "amp_repeated_second": [
+        "        blank keyword text",
+        "AMP     = 'first'",
+        "AMP     = 'second&'",
+        "CONTINUE  'more'",
+    ],
+    "continue_repeated_second": [
+        "DUPS    = 'a'",
+        "DUPS    = 'b'",
+        "CONTINUE  'c'",
+        "CONTINUE  'd&'",
+    ],
     "continue_after_unquoted": ["OBJECT  = M31", "CONTINUE  'more'"],
     "hierarch": [
         "HIERARCH ESO A = 1.5",
@@ -153,6 +166,11 @@ CASES: dict[str, list[str | bytes]] = {
     "hierarch_blank_key": ["HIERARCH = 7"],
     "hierarch_chain": ["HIERARCH ESO LONG = 'hier &'", "CONTINUE  'tail' / c"],
     "hierarch_repeated": ["HIERARCH ESO DUP = 1", "HIERARCH ESO DUP = 2"],
+    "hierarch_repeated_chain": [
+        "HIERARCH ESO R = 'a'",
+        "HIERARCH ESO R = 'b&'",
+        "CONTINUE  'c'",
+    ],
     "repeated_values": [
         "DUPKEY  = 1",
         "DUPKEY  = 2",
@@ -240,6 +258,9 @@ EXPECTED: dict[str, dict[str, object]] = {
     },
     "repeated_values": {"DUPKEY": 1, "DUPSTR": "a"},
     "hierarch_repeated": {"ESO DUP": 1},
+    "hierarch_repeated_chain": {"ESO R": "a"},
+    "amp_repeated_second": {"AMP": "first", "": "blank keyword text"},
+    "continue_repeated_second": {"DUPS": "a"},
     "hierarch_double_quotes": {"ESO I": "dq", "ESO J": "5"},
     "hierarch_empty": {"ESO EMPTY": None, "ESO EMPTY2": None},
     "hierarch_blank_key": {"HIERARCH": 7},

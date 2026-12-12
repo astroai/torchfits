@@ -77,7 +77,8 @@ class FastHeaderParser:
 
         # The keyword whose string value the next CONTINUE card extends.
         # FITS CONTINUE cards continue the string value of the preceding
-        # string-valued card in the logical record.
+        # string-valued card in the logical record. "" for a repeated
+        # keyword's string, which is dropped with its CONTINUE cards.
         last_string_keyword: Optional[str] = None
 
         # LONGSTRN '&' continuation: a quoted value whose field ends with '&'
@@ -166,8 +167,10 @@ class FastHeaderParser:
                         pending_ampersand_keyword = None
                     if comment:
                         header[f"{keyword}_COMMENT"] = comment
+                elif isinstance(value, str):
+                    last_string_keyword = ""
             elif startswith(card, "CONTINUE"):
-                if last_string_keyword is not None:
+                if last_string_keyword:
                     # CONTINUE: append the segment to the preceding string
                     # value. Per the FITS standard, trailing blanks of each
                     # segment are dropped before concatenation.
@@ -190,7 +193,7 @@ class FastHeaderParser:
                     pending_ampersand_keyword = (
                         last_string_keyword if has_marker else None
                     )
-                elif "CONTINUE" not in header:
+                elif last_string_keyword is None and "CONTINUE" not in header:
                     # An orphan keeps its own card: its segment, first wins.
                     header["CONTINUE"] = cls._parse_card(card)[1]
             else:
@@ -206,6 +209,8 @@ class FastHeaderParser:
                             last_string_keyword = hier_key
                             if marker:
                                 pending_ampersand_keyword = hier_key
+                    elif isinstance(value, str):
+                        last_string_keyword = ""
                 elif keyword and keyword not in header:
                     # A text card without a value: a repeat keeps the first.
                     header[keyword] = card[8:].strip()
