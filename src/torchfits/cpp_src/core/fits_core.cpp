@@ -1308,7 +1308,7 @@ std::shared_ptr<RawFdHolder> get_shared_raw_fd(
             // fixed permission -- or a descriptor limit that eased -- left the
             // path on the slow CFITSIO path for the rest of the process.
             meta->raw_fd.reset();
-            const int fd = open_readonly_fd(filename);
+            const int fd = open_readonly_fd(cfitsio_stat_path(filename));
             if (fd == -1) return nullptr;  // callers fall back to their own handle
             meta->raw_fd = std::make_shared<RawFdHolder>(fd);
         }

@@ -536,7 +536,7 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
         }
     }
 
-    int fd = open(filename_.c_str(), O_RDWR);
+    int fd = open(cfitsio_stat_path(filename_).c_str(), O_RDWR);
     if (fd == -1) {
         throw std::runtime_error("Failed to open file for mmap update");
     }

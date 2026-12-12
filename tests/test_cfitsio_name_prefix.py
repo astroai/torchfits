@@ -192,6 +192,31 @@ def test_a_scheme_inside_a_local_path_has_a_cache_identity(tmp_path, monkeypatch
     assert caches.path_version("d/http://x.fits") == version
 
 
+def test_raw_table_reads_use_the_file_cfitsio_opens(tmp_path, monkeypatch):
+    # " t.fits" opens t.fits, but the table reader's own descriptor (pread,
+    # mmap, the mmap row update) opened the literal " t.fits": with both on
+    # disk, every read returned the other file's rows under t.fits's header,
+    # an open() handle could report the file as replaced, and
+    # update_rows(mmap=True) wrote into " t.fits".
+    import numpy as np
+
+    from torchfits import table
+
+    monkeypatch.chdir(tmp_path)
+    table.write("t.fits", {"a": np.arange(4, dtype=np.int32)})
+    table.write("other.fits", {"a": np.arange(4, dtype=np.int32) + 100})
+    os.rename("other.fits", " t.fits")
+    assert table.read(" t.fits").column("a").to_pylist() == [0, 1, 2, 3]
+    assert table.read(" t.fits", mmap=True).column("a").to_pylist() == [0, 1, 2, 3]
+    assert torchfits.read(" t.fits", hdu=1)["a"].tolist() == [0, 1, 2, 3]
+    with torchfits.open(" t.fits") as hdul:
+        assert hdul[1].to_arrow().column("a").to_pylist() == [0, 1, 2, 3]
+    rows = {"a": np.array([7, 8], dtype=np.int32)}
+    table.update_rows(" t.fits", rows, (0, 2), mmap=True)
+    assert table.read("t.fits").column("a").to_pylist() == [7, 8, 2, 3]
+    assert table.read("./ t.fits").column("a").to_pylist() == [100, 101, 102, 103]
+
+
 def test_a_tab_after_a_filter_section_is_part_of_the_name(tmp_path, monkeypatch):
     # CFITSIO ignores only spaces after a trailing "[...]" section and cannot
     # parse "a.fits[0]\t". torchfits ignored any whitespace there, so it sent

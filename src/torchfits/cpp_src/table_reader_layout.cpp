@@ -42,7 +42,7 @@ TableReader::TableReader(const std::string& filename, int hdu_num)
         if (data_fd_ >= 0) {
             stat_valid_ = (::fstat(data_fd_, &file_stat_) == 0);
         } else {
-            stat_valid_ = (::stat(filename_.c_str(), &file_stat_) == 0);
+            stat_valid_ = (::stat(cfitsio_stat_path(filename_).c_str(), &file_stat_) == 0);
         }
         status = 0;
         fits_movabs_hdu(fptr_, target_hdu_, nullptr, &status);
@@ -116,8 +116,10 @@ void TableReader::open_data_fd(const FileIdentityCheck* same_file) {
         return;
     }
     // O_NONBLOCK: a FIFO must not block the open; it is a no-op for the
-    // regular files kept below.
-    const int fd = ::open(filename_.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    // regular files kept below. The file CFITSIO opened, not the spelling:
+    // " t.fits" opens t.fits.
+    const int fd =
+        ::open(cfitsio_stat_path(filename_).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         return;
     }
@@ -163,7 +165,7 @@ bool TableReader::file_unchanged() const {
         return false;
     }
     struct stat st;
-    if (::stat(filename_.c_str(), &st) != 0) {
+    if (::stat(cfitsio_stat_path(filename_).c_str(), &st) != 0) {
         return false;
     }
     if (st.st_dev != file_stat_.st_dev || st.st_ino != file_stat_.st_ino ||

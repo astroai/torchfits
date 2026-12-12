@@ -195,7 +195,7 @@ bool FITSFile::shares_current_file() const {
 bool FITSFile::path_names_open_file() const {
     if (mode_ != 0 || !open_identity_valid_) return true;
     struct stat st {};
-    if (::stat(filename_.c_str(), &st) != 0) return true;
+    if (::stat(cfitsio_stat_path(filename_).c_str(), &st) != 0) return true;
     return names_open_file(st);
 }
 

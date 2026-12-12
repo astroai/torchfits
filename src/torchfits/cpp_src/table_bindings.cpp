@@ -45,9 +45,12 @@ namespace {
 // when it checks for an already-open file, so a reader cached as 'x.fits'
 // blocked writes to another directory's x.fits after a chdir. Names
 // realpath() cannot resolve (extended syntax, URLs) are kept as given.
+// The name is resolved after CFITSIO's open prefix: " x.fits" opens x.fits,
+// and resolved as given it named a file " x.fits" that CFITSIO never reads.
 std::string canonical_reader_path(const std::string& filename) {
     std::string resolved;
-    if (torchfits::detail::resolve_existing_local_path(filename, &resolved)) {
+    if (torchfits::detail::resolve_existing_local_path(
+            filename.substr(torchfits::open_prefix_length(filename)), &resolved)) {
         return resolved;
     }
     return filename;
