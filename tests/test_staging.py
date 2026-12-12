@@ -130,6 +130,22 @@ def test_a_small_filesystem_copy_carries_its_source_mtime_and_no_sidecar(
     assert record["version"] is not None
 
 
+def test_a_manifest_lists_the_copy_of_a_vanished_filesystem_source(tmp_path, caches):
+    """A vanished source keeps serving its copy, but the manifest stat'ed it
+    for the version a small copy no longer keeps in a sidecar: stage()
+    raised FileNotFoundError for the copy it had just found."""
+    (src,) = _write_images(tmp_path / "project", 1)
+    out = tmp_path / "nvme"
+    first = torchfits.stage(str(src), to=out, manifest=True)
+    src.unlink()
+    again = torchfits.stage(str(src), to=out, manifest=True)
+    assert again.paths == first.paths
+    assert again.fetched == []
+    (record,) = json.loads(Path(again.manifest).read_text())["entries"]
+    assert record["path"] == first.paths[0]
+    assert record["version"] is None
+
+
 def test_a_stale_filesystem_copy_is_replaced_with_its_sidecar(tmp_path, caches):
     """A changed source whose entry has a sidecar (a pin, an older copy) is
     replaced under the entry lock: the sidecar never outlives its copy."""

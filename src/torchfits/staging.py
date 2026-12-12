@@ -364,8 +364,12 @@ def stage(
                     version = meta.get("version")
                     if version is None and not is_fetchable_url(item):
                         # A filesystem copy hit has no sidecar: it matched the
-                        # source's current version.
-                        version = FileSource(item).stat().to_json()
+                        # source's current version, or the source is gone and
+                        # the copy serves without one.
+                        try:
+                            version = FileSource(item).stat().to_json()
+                        except OSError:
+                            version = None
                     record = {
                         "source": shown,
                         "path": str(path),
