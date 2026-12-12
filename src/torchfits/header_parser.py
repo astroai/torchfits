@@ -72,9 +72,6 @@ class FastHeaderParser:
             return {}
 
         header: Dict[str, Any] = {}
-        _find_comment_separator = cls._find_comment_separator
-        string_keywords = cls._STRING_KEYWORDS
-        complex_pattern = cls._COMPLEX_PATTERN
         startswith = str.startswith
         isspace = str.isspace
 
@@ -132,55 +129,20 @@ class FastHeaderParser:
             # Most FITS cards have an '=' at index 8.
             if card[8] == "=":
                 keyword = card[:8].rstrip()
-                value_comment = card[9:].strip()
-
-                # Find comment separator fast check
+                value_comment = card[9:]
+                # The comment separator, inline for a field without quotes.
                 idx = value_comment.find("/")
                 if idx == -1:
-                    value_str = value_comment
+                    value_str = value_comment.strip()
                     comment = None
-                elif "'" not in value_comment[:idx]:
+                elif value_comment.find("'", 0, idx) == -1:
                     value_str = value_comment[:idx].strip()
                     comment = value_comment[idx + 1 :].strip()
                 else:
-                    # Fallback to precise check
-                    comment_start = _find_comment_separator(value_comment)
-                    if comment_start != -1:
-                        value_str = value_comment[:comment_start].strip()
-                        comment = value_comment[comment_start + 1 :].strip()
-                    else:
-                        value_str = value_comment
-                        comment = None
-
-                value: Any = None
-                value_ends_ampersand = False
-                if value_str:
-                    first_char = value_str[0]
-                    if first_char == "'":
-                        # LONGSTRN marker: the '&' is stripped; a CONTINUE
-                        # card must follow (restored if it does not).
-                        value, value_ends_ampersand = _split_longstr(value_str)
-                    elif keyword in string_keywords:
-                        value = value_str
-                    elif first_char in "+-0123456789.":
-                        parsed = _parse_fits_number(value_str)
-                        if parsed is not None:
-                            value = parsed
-
-                    if value is None:
-                        if value_str == "T":
-                            value = True
-                        elif value_str == "F":
-                            value = False
-                        elif first_char == "(":
-                            complex_match = complex_pattern.match(value_str)
-                            if complex_match:
-                                real_part = _complex_part(complex_match.group(1))
-                                imag_part = _complex_part(complex_match.group(2))
-                                value = complex(real_part, imag_part)
-
-                        if value is None:
-                            value = value_str
+                    value_str, comment = _split_value_comment(value_comment)
+                # LONGSTRN marker: the '&' is stripped; a CONTINUE card must
+                # follow (restored if it does not).
+                value, value_ends_ampersand = _type_value(value_str, keyword)
 
                 # A repeated keyword keeps its first value, as read_header
                 # and CFITSIO's keyword reads do.
@@ -328,48 +290,12 @@ class FastHeaderParser:
             return keyword, value, None
 
         # Look for equals sign at position 8
-        if len(card) > 8 and card[8] == "=":
+        if card[8] == "=":
             keyword = card[:8].strip()
-            value_comment = card[9:].strip()
-
-            # Find comment separator
-            comment_start = cls._find_comment_separator(value_comment)
-            if comment_start != -1:
-                value_str = value_comment[:comment_start].strip()
-                comment = value_comment[comment_start + 1 :].strip()
-            else:
-                value_str = value_comment
-                comment = None
-
-            # Parse the value (inlined from _parse_value for performance)
-            value = None
-            if value_str:
-                pv = value_str.strip()
-                if pv:
-                    fc = pv[0]
-                    if fc == "'":
-                        value = cls._parse_string_value(pv)
-                    elif keyword in cls._STRING_KEYWORDS:
-                        value = pv
-                    elif fc in "+-0123456789.":
-                        parsed = _parse_fits_number(pv)
-                        if parsed is not None:
-                            value = parsed
-                    if value is None:
-                        if pv == "T":
-                            value = True
-                        elif pv == "F":
-                            value = False
-                        elif fc == "(":
-                            complex_match = cls._COMPLEX_PATTERN.match(pv)
-                            if complex_match:
-                                value = complex(
-                                    _complex_part(complex_match.group(1)),
-                                    _complex_part(complex_match.group(2)),
-                                )
-                        if value is None:
-                            value = pv
-            return keyword, value, comment
+            value_str, comment = _split_value_comment(card[9:])
+            value, marker = _type_value(value_str, keyword)
+            # A lone card keeps its LONGSTRN '&': no CONTINUE card is in view.
+            return keyword, value + "&" if marker else value, comment
         else:
             # No equals sign - might be a comment-only keyword
             keyword = card[:8].strip()
@@ -494,6 +420,54 @@ def _parse_fits_number(text: str) -> "float | int | None":
             return None
 
 
+_find_comment_separator = FastHeaderParser._find_comment_separator
+_parse_string_value = FastHeaderParser._parse_string_value
+_STRING_KEYWORDS = FastHeaderParser._STRING_KEYWORDS
+_COMPLEX_PATTERN = FastHeaderParser._COMPLEX_PATTERN
+
+
+def _split_value_comment(field: str) -> tuple[str, Optional[str]]:
+    """Split the text after a card's ``=`` into its value text and comment.
+
+    The comment is None when the card has no ``/`` outside a quoted string.
+    """
+    field = field.strip()
+    cpos = _find_comment_separator(field)
+    if cpos == -1:
+        return field, None
+    return field[:cpos].strip(), field[cpos + 1 :].strip()
+
+
+def _type_value(value_str: str, keyword: str) -> tuple[Any, bool]:
+    """Type a card's value text (comment and blanks removed).
+
+    Returns ``(value, marker)``: ``marker`` is whether a quoted string ended
+    in the LONGSTRN ``&``, which ``value`` then lacks (see _split_longstr).
+    An empty value is None; an unquoted value of a string-typed keyword, or
+    one that is no FITS number, logical or complex pair, stays text.
+    """
+    if not value_str:
+        return None, False
+    first = value_str[0]
+    if first == "'":
+        return _split_longstr(value_str)
+    if keyword in _STRING_KEYWORDS:
+        return value_str, False
+    if first in "+-0123456789.":
+        number = _parse_fits_number(value_str)
+        if number is not None:
+            return number, False
+    elif value_str == "T":
+        return True, False
+    elif value_str == "F":
+        return False, False
+    elif first == "(":
+        pair = _COMPLEX_PATTERN.match(value_str)
+        if pair:
+            return complex(_complex_part(pair[1]), _complex_part(pair[2])), False
+    return value_str, False
+
+
 def _split_longstr(field: str) -> tuple[str, bool]:
     """Split a value field into ``(value, marker)``.
 
@@ -504,7 +478,7 @@ def _split_longstr(field: str) -> tuple[str, bool]:
     """
     if not field.startswith("'"):
         return field, False
-    value = FastHeaderParser._parse_string_value(field)
+    value = _parse_string_value(field)
     if value.endswith("&"):
         return value[:-1], True
     return value, False
