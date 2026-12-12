@@ -190,6 +190,9 @@ CASES: dict[str, list[str | bytes]] = {
     "orphan_after_blank_card": ["STR     = 'x&'", "", "CONTINUE  'after blank'"],
     "orphan_after_text_amp": ["TEXT      some text&", "CONTINUE  'after text'"],
     "orphan_comment_only": ["NUM     = 5", "CONTINUE  '' / note"],
+    "commentary_with_equals": ["COMMENT = 'not a value'", "HISTORY = 5"],
+    "commentary_with_equals_amp": ["COMMENT = 'c&'", "CONTINUE  'd'"],
+    "commentary_with_equals_continue": ["HISTORY = 'h'", "CONTINUE  'more'"],
 }
 
 # Values every path must produce, not merely agree on.
@@ -242,6 +245,9 @@ EXPECTED: dict[str, dict[str, object]] = {
     "orphan_after_blank_card": {"STR": "x&", "CONTINUE": "after blank"},
     "orphan_after_text_amp": {"TEXT": "some text&", "CONTINUE": "after text"},
     "orphan_comment_only": {"CONTINUE": ""},
+    "commentary_with_equals": {"COMMENT": "= 'not a value'", "HISTORY": "= 5"},
+    "commentary_with_equals_amp": {"COMMENT": "= 'c&'", "CONTINUE": "d"},
+    "commentary_with_equals_continue": {"HISTORY": "= 'h'", "CONTINUE": "more"},
 }
 
 CHAINS = {

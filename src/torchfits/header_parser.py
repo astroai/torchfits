@@ -123,6 +123,12 @@ class FastHeaderParser:
                     header[""] = card[8:].rstrip()
                 continue
 
+            if startswith(card, ("COMMENT ", "HISTORY ")):
+                # Commentary, even with '=' in column 9 (as CFITSIO reads
+                # it): the mapping shows the latest line.
+                header[card[:7]] = card[8:].strip()
+                continue
+
             if len(card) < 80:
                 card = card.ljust(80)
 
@@ -159,9 +165,8 @@ class FastHeaderParser:
                         pending_ampersand_keyword = None
                     if comment:
                         header[f"{keyword}_COMMENT"] = comment
-            elif startswith(card, ("COMMENT ", "HISTORY ", "CONTINUE")):
-                keyword = card[:8].rstrip()
-                if keyword == "CONTINUE" and last_string_keyword is not None:
+            elif startswith(card, "CONTINUE"):
+                if last_string_keyword is not None:
                     # CONTINUE: append the segment to the preceding string
                     # value. Per the FITS standard, trailing blanks of each
                     # segment are dropped before concatenation.
@@ -184,13 +189,9 @@ class FastHeaderParser:
                     pending_ampersand_keyword = (
                         last_string_keyword if has_marker else None
                     )
-                elif keyword == "CONTINUE":
+                elif "CONTINUE" not in header:
                     # An orphan keeps its own card: its segment, first wins.
-                    if keyword not in header:
-                        header[keyword] = cls._parse_card(card)[1]
-                elif keyword:
-                    # COMMENT and HISTORY map to their latest line.
-                    header[keyword] = card[8:].strip()
+                    header["CONTINUE"] = cls._parse_card(card)[1]
             else:
                 # No equals sign - might be a comment-only keyword
                 keyword = card[:8].rstrip()
@@ -514,10 +515,11 @@ def fast_parse_header_cards(
             last_value_index = -1
         if not card or card.isspace():
             continue
-        if card.startswith(("HISTORY ", "COMMENT ")) and card[8:9] != "=":
-            # Commentary fast path (headers with 100k HISTORY lines):
+        if card.startswith(("HISTORY ", "COMMENT ")):
+            # Commentary, even with '=' in column 9 (as CFITSIO reads it):
             # the same (keyword, text, "") _parse_card returns, without the
-            # value-card machinery. Such a card is never a CONTINUE target.
+            # value-card machinery (headers with 100k HISTORY lines). Such a
+            # card is never a CONTINUE target.
             if pending_ampersand != -1:
                 pk, pv, pc = cards[pending_ampersand]
                 cards[pending_ampersand] = (pk, pv + "&", pc)
