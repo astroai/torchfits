@@ -209,20 +209,19 @@ class FastHeaderParser:
                         segment = segment_raw[:comment_start].strip()
                     else:
                         segment = segment_raw.strip()
-                    if segment:
-                        # The marker means "more coming": it is notation, not
-                        # content (a comment after the quote must not hide it
-                        # — detection uses the stripped value field).
-                        seg_value, has_marker = _split_longstr(segment)
-                        prev = header.get(last_string_keyword)
-                        if isinstance(prev, str):
-                            header[last_string_keyword] = prev + seg_value
-                        # Each non-final LONGSTRN segment itself ends in '&',
-                        # so the chain stays open only while that marker is
-                        # present on the just-consumed card.
-                        pending_ampersand_keyword = (
-                            last_string_keyword if has_marker else None
-                        )
+                    # The marker means "more coming": it is notation, not
+                    # content (a comment after the quote must not hide it
+                    # — detection uses the stripped value field).
+                    seg_value, has_marker = _split_longstr(segment)
+                    prev = header.get(last_string_keyword)
+                    if isinstance(prev, str):
+                        header[last_string_keyword] = prev + seg_value
+                    # Each non-final LONGSTRN segment itself ends in '&', so
+                    # the chain stays open only while that marker is present
+                    # on the just-consumed card; a blank segment closes it.
+                    pending_ampersand_keyword = (
+                        last_string_keyword if has_marker else None
+                    )
                 elif keyword == "CONTINUE":
                     # An orphan keeps its own card: its segment, first wins.
                     if keyword not in header:
