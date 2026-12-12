@@ -193,6 +193,15 @@ CASES: dict[str, list[str | bytes]] = {
     "commentary_with_equals": ["COMMENT = 'not a value'", "HISTORY = 5"],
     "commentary_with_equals_amp": ["COMMENT = 'c&'", "CONTINUE  'd'"],
     "commentary_with_equals_continue": ["HISTORY = 'h'", "CONTINUE  'more'"],
+    # A value card named CONTINUE, not a segment: '=' in column 9 (CFITSIO).
+    "continue_with_equals": ["STR     = 'x'", "CONTINUE= 'eq'"],
+    "continue_with_equals_amp": ["STR     = 'x&'", "CONTINUE= 'eq'"],
+    "continue_with_equals_orphan": ["NUM     = 1", "CONTINUE= 'eq' / c"],
+    "continue_with_equals_chain": [
+        "CONTINUE= 'head&'",
+        "CONTINUE  'tail'",
+        "NUM     = 1",
+    ],
 }
 
 # Values every path must produce, not merely agree on.
@@ -248,6 +257,10 @@ EXPECTED: dict[str, dict[str, object]] = {
     "commentary_with_equals": {"COMMENT": "= 'not a value'", "HISTORY": "= 5"},
     "commentary_with_equals_amp": {"COMMENT": "= 'c&'", "CONTINUE": "d"},
     "commentary_with_equals_continue": {"HISTORY": "= 'h'", "CONTINUE": "more"},
+    "continue_with_equals": {"STR": "x", "CONTINUE": "eq"},
+    "continue_with_equals_amp": {"STR": "x&", "CONTINUE": "eq"},
+    "continue_with_equals_orphan": {"NUM": 1, "CONTINUE": "eq"},
+    "continue_with_equals_chain": {"CONTINUE": "headtail", "NUM": 1},
 }
 
 CHAINS = {
@@ -337,8 +350,10 @@ def test_every_read_path_agrees(tmp_path, name):
 def test_single_card_parser_agrees(name):
     """_parse_card types a lone value card as the header parsers do."""
     for card in CASES[name]:
-        if isinstance(card, bytes) or not card.strip() or card.startswith("CONTINUE"):
+        if isinstance(card, bytes) or not card.strip():
             continue
+        if card.startswith("CONTINUE") and card[8:9] != "=":
+            continue  # a segment, not a card of its own
         text = "".join(c.ljust(80) for c in [*PRIMARY, card, "END"])
         key, value, comment = FastHeaderParser._parse_card(card.ljust(80))
         (parsed,) = [c for c in fast_parse_header_cards(text)[4:]]
@@ -347,3 +362,43 @@ def test_single_card_parser_agrees(name):
             _typed({0: parsed[1]}),
             parsed[2],
         )
+
+
+# Where read(fast_header=False), from CFITSIO's parsed cards, cannot see what
+# the header text holds.
+NATIVE_LIMITS = {
+    "orphan_after_blank_card": "blank cards are not in the native list",
+    "orphan_after_comment": "native COMMENT text keeps its leading blanks",
+    "orphan_after_text_amp": "native text cards carry no value",
+}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [n for n in sorted(CASES) if any(str(c).startswith("CONTINUE") for c in CASES[n])],
+)
+def test_native_cards_join_strings_alike(tmp_path, name):
+    """read(fast_header=False) joins long strings as read_header does.
+
+    Its values stay untyped text, so only the string values are compared.
+    """
+    if name in NATIVE_LIMITS:
+        pytest.skip(NATIVE_LIMITS[name])
+    path = _write(tmp_path / f"{name}.fits", CASES[name])
+    header = torchfits.read_header(path)
+    _data, native = torchfits.read(path, return_header=True, fast_header=False)
+    assert set(native) == set(header)
+    want = {k: v for k, v in header.items() if isinstance(v, str)}
+    assert {k: native[k] for k in want} == want
+
+
+def test_orphan_continue_card_survives_write(tmp_path):
+    """The writer spells an orphan CONTINUE card ``CONTINUE= '...'``."""
+    import torch
+
+    path = _write(tmp_path / "orphan.fits", ["NUM     = 1", "CONTINUE  'orphan' / c"])
+    out = str(tmp_path / "out.fits")
+    data = torch.zeros(2, dtype=torch.int16)
+    torchfits.write(out, data, header=torchfits.read_header(path), overwrite=True)
+    cards = [tuple(c) for c in torchfits.read_header(out).cards]
+    assert cards[-2:] == [("NUM", 1, ""), ("CONTINUE", "orphan", "c")]

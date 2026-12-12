@@ -95,8 +95,9 @@ class FastHeaderParser:
             keyword = None
 
             # Any card that is not a CONTINUE card ends a LONGSTRN '&' chain:
-            # the '&' then belongs to the value itself.
-            if not startswith(card, "CONTINUE"):
+            # the '&' then belongs to the value itself. ``CONTINUE= `` is a
+            # value card, not a segment (CFITSIO reads it so).
+            if not startswith(card, "CONTINUE") or card[8:9] == "=":
                 if pending_ampersand_keyword is not None:
                     prev_val = header.get(pending_ampersand_keyword)
                     if isinstance(prev_val, str):
@@ -230,46 +231,32 @@ class FastHeaderParser:
             # is commentary with a blank name, as CFITSIO reads it.
             return "", card[8:].rstrip(), None
 
-        # Handle comment-only cards (COMMENT, HISTORY, etc.)
-        if card.startswith(("COMMENT ", "HISTORY ", "CONTINUE")):
-            keyword = card[:8].strip()
-            if keyword == "CONTINUE":
-                # Parse the continuation segment: split off any comment,
-                # unquote, and strip trailing blanks like a string value.
-                segment_raw = card[8:]
-                comment_start = cls._find_comment_separator(segment_raw)
-                if comment_start != -1:
-                    segment = segment_raw[:comment_start].strip()
-                    comment = segment_raw[comment_start + 1 :].strip()
-                else:
-                    segment = segment_raw.strip()
-                    comment = None
-                if segment and segment[0] == "'":
-                    segment_value = cls._parse_string_value(segment)
-                else:
-                    segment_value = segment
-                return keyword, segment_value, comment
-            value: Any = card[8:].strip()
-            return keyword, value, None
+        if card.startswith(("COMMENT ", "HISTORY ")):
+            # Commentary, even with '=' in column 9 (as CFITSIO reads it).
+            return card[:7], card[8:].strip(), None
 
         # Look for equals sign at position 8
         if card[8] == "=":
+            # ``CONTINUE= 'x'`` too: a value card named CONTINUE, not a long
+            # string segment, as CFITSIO reads it.
             keyword = card[:8].strip()
             value_str, comment = _split_value_comment(card[9:])
             value, marker = _type_value(value_str, keyword)
             # A lone card keeps its LONGSTRN '&': no CONTINUE card is in view.
             return keyword, value + "&" if marker else value, comment
-        else:
-            # No equals sign - might be a comment-only keyword
-            keyword = card[:8].strip()
-            if keyword == "HIERARCH":
-                # ESO convention: ``HIERARCH ESO TEL AMBI TEMP = 12.5 / c``
-                # exposes the full dotted name as the keyword with a typed
-                # value, instead of a raw "HIERARCH" -> text mapping.
-                return cls._parse_hierarch_card(card)
-            if keyword:
-                return keyword, card[8:].strip(), None
 
+        keyword = card[:8].strip()
+        if keyword == "CONTINUE":
+            # A long string segment: unquoted, its comment split off.
+            segment, comment = _split_value_comment(card[8:])
+            return keyword, _parse_string_value(segment), comment
+        if keyword == "HIERARCH":
+            # ESO convention: ``HIERARCH ESO TEL AMBI TEMP = 12.5 / c``
+            # exposes the full dotted name as the keyword with a typed
+            # value, instead of a raw "HIERARCH" -> text mapping.
+            return cls._parse_hierarch_card(card)
+        if keyword:
+            return keyword, card[8:].strip(), None
         return None, None, None
 
     @classmethod
@@ -509,7 +496,9 @@ def fast_parse_header_cards(
                 pk, pv, pc = cards[pending_ampersand]
                 cards[pending_ampersand] = (pk, pv + "&", pc)
             break
-        if not card.startswith("CONTINUE"):
+        # A long string segment; ``CONTINUE= `` is a value card (CFITSIO).
+        segment_card = card.startswith("CONTINUE") and card[8:9] != "="
+        if not segment_card:
             # Only the card right before a CONTINUE can be its target: a
             # number, COMMENT or blank card in between makes it an orphan.
             last_value_index = -1
@@ -532,7 +521,7 @@ def fast_parse_header_cards(
         if kw is None:
             continue
 
-        if kw == "CONTINUE":
+        if segment_card:
             if last_value_index != -1 and isinstance(cards[last_value_index][1], str):
                 pk, pv, pc = cards[last_value_index]
                 # Chain state must be decided on the VALUE field only: a

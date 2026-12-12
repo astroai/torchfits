@@ -66,7 +66,12 @@ def _reassemble_longstr_cards(
     ``list[Card]``, or the input unchanged when no CONTINUE card is present
     (the overwhelmingly common case).
     """
-    from ..header_parser import FastHeaderParser, _split_longstr
+    from ..header_parser import (
+        FastHeaderParser,
+        _parse_string_value,
+        _split_longstr,
+        _split_value_comment,
+    )
 
     seq = list(cards)
     if not any(str(card[0]) == "CONTINUE" for card in seq):
@@ -87,7 +92,14 @@ def _reassemble_longstr_cards(
         key, value, comment = card
         key = str(key)
         comment = "" if comment is None else str(comment)
-        if key != "CONTINUE":
+        segment_card = key == "CONTINUE"
+        if segment_card and comment.startswith("=") and not value:
+            # CFITSIO leaves the text of a ``CONTINUE= 'x'`` card in the
+            # comment slot, but it is a value card named CONTINUE: its long
+            # string reader continues a value only with ``CONTINUE  ``.
+            text, note = _split_value_comment(comment[1:])
+            value, comment, segment_card = _parse_string_value(text), note or "", False
+        if not segment_card:
             # Any non-CONTINUE card ends the chain: the '&' is content again,
             # and only a string-valued card can be the next CONTINUE target
             # (a CONTINUE after a number or COMMENT is an orphan).
