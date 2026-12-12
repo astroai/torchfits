@@ -1362,7 +1362,7 @@ int create_fits_file(fitsfile** fptr, const std::string& path) {
     const size_t name_at = clobber_prefix_length(path);
     const bool clobber = path.find('!') < name_at;
     const std::string name = path.substr(name_at);
-    if (needs_literal_disk_name(name)) {
+    if (needs_literal_disk_name(path)) {
         std::string aside;
         struct stat st {};
         if (clobber && ::lstat(name.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {

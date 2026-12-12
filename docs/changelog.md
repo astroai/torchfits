@@ -213,6 +213,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - header: Name keywords with a leading tab as read_header does
 - header: Keep a last '&' when header text has no END card
 - header: Show the latest card named COMMENT or HISTORY in read()
+- io: Classify names by the prefix CFITSIO reads
 
 ## [1.4.0] — 2026-12-06
 

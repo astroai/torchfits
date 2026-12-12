@@ -419,13 +419,14 @@ def require_editable_file(path: str, *, writable: bool = True) -> None:
     file this process cannot write)."""
     from .._errors import FITSFileNotFoundError
     from ._hdu_lookup import is_local_fits_path
+    from .paths import split_clobber_prefix
 
     if not is_local_fits_path(path):
         raise ValueError(
             f"{path}: a header can only be edited in a local file; download it "
             "first (torchfits.stage) and edit the copy"
         )
-    if path.endswith("]") or path.lstrip().startswith("!"):
+    if path.endswith("]") or split_clobber_prefix(path)[0]:
         raise ValueError(
             f"{path}: pass a plain file path; select the HDU with hdu= instead "
             "of a CFITSIO filter"

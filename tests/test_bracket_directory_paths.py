@@ -123,11 +123,10 @@ def test_clobber_of_a_literal_name_deletes_nothing_when_the_create_fails(tmp_pat
     assert os.listdir(deep) == ["exists.fits"]
 
 
-@pytest.mark.parametrize("prefix", ["! ", " ! !", "!!"])
+@pytest.mark.parametrize("prefix", ["!", "! ", " !  "])
 def test_clobber_prefix_of_a_literal_name_is_the_shared_prefix(bracket_dir, prefix):
-    # create_fits_file read one '!' after leading spaces, so "! name" was
-    # refused and "!!name" created a file named "!name"; it now strips the
-    # prefix clobber_prefix_length() defines, like every other native caller.
+    # create_fits_file refused "! name"; it now strips the prefix
+    # clobber_prefix_length() defines, like every other native caller.
     import torchfits._C as cpp
 
     path = _planted(str(bracket_dir / "f.fits"))

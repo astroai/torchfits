@@ -19,6 +19,7 @@ __all__ = [
     "has_cfitsio_filter",
     "is_cfitsio_network_url",
     "refuse_clobber_prefix",
+    "split_clobber_prefix",
 ]
 
 # Every CFITSIO driver that dials a remote host (cfileio.c fits_init_cfitsio):
@@ -34,19 +35,24 @@ _CFITSIO_NETWORK_SCHEMES = tuple(
 ) + ("root://", "gsiftp://")
 
 
-def _strip_leading_cfitsio_bang(path: str) -> str:
-    """Strip CFITSIO forced-overwrite ``!`` prefixes (and interstitial whitespace)."""
-    s = path.lstrip()
-    while s.startswith("!"):
-        s = s[1:].lstrip()
-    return s
+def split_clobber_prefix(path: str) -> tuple[bool, str]:
+    """CFITSIO's prefix of a name it creates, as ``(clobber, name)``.
+
+    ``cfileio.c`` ``ffinit`` skips leading spaces (``' '`` only: a tab is part
+    of the name), reads at most one ``!`` (replace an existing file), and
+    ``ffourl`` skips the spaces after it: ``" ! f.fits"`` is
+    ``(True, "f.fits")``, ``"!!f.fits"`` is ``(True, "!f.fits")`` and
+    ``"\\t!f.fits"`` is ``(False, "\\t!f.fits")``.
+    """
+    name = path.lstrip(" ")
+    if not name.startswith("!"):
+        return False, name
+    return True, name[1:].lstrip(" ")
 
 
 def is_cfitsio_network_url(path: str) -> bool:
     """True when *path* names a CFITSIO network driver (``http``, ``httpmem``, ...)."""
-    return (
-        _strip_leading_cfitsio_bang(path).lower().startswith(_CFITSIO_NETWORK_SCHEMES)
-    )
+    return split_clobber_prefix(path)[1].lower().startswith(_CFITSIO_NETWORK_SCHEMES)
 
 
 # URLs torchfits reads through its own remote machinery: partial reads for
@@ -123,10 +129,11 @@ _KNOWN_URL_SCHEMES = frozenset(
 
 
 def has_url_scheme(path: str) -> bool:
-    """True when *path* starts with ``scheme://`` (after CFITSIO's leading
-    ``!`` and spaces). A ``://`` elsewhere, as in ``/data/http://x.fits``
-    (a directory named ``http:``), is part of a local path."""
-    return _URL_SCHEME.match(_strip_leading_cfitsio_bang(path)) is not None
+    """True when *path* starts with ``scheme://`` after CFITSIO's prefix
+    (:func:`split_clobber_prefix`). A ``://`` elsewhere, as in
+    ``/data/http://x.fits`` (a directory named ``http:``), is part of a local
+    path."""
+    return _URL_SCHEME.match(split_clobber_prefix(path)[1]) is not None
 
 
 def reject_unknown_url_scheme(
@@ -137,7 +144,7 @@ def reject_unknown_url_scheme(
     """Refuse a ``scheme://`` no torchfits route or CFITSIO driver handles."""
     if not isinstance(path, str):
         return
-    match = _URL_SCHEME.match(_strip_leading_cfitsio_bang(path))
+    match = _URL_SCHEME.match(split_clobber_prefix(path)[1])
     if match is None or match.group(1).lower() in known:
         return
     raise UnsupportedURLSchemeError(
@@ -198,7 +205,7 @@ _TLS_URL_PREFIXES = ("https", "ftps")
 
 def require_curl_support(path: str) -> None:
     """Raise the actionable error for TLS URLs on builds without libcurl."""
-    lowered = _strip_leading_cfitsio_bang(str(path)).lower()
+    lowered = split_clobber_prefix(str(path))[1].lower()
     scheme, sep, _ = lowered.partition("://")
     if sep and scheme.startswith(_TLS_URL_PREFIXES) and not has_curl_support():
         raise ValueError(
@@ -289,7 +296,7 @@ def refuse_clobber_prefix(path: str, hint: str = "") -> None:
     ``guard_write_path`` and the CLI's staged outputs; ``hint`` is appended to
     the message.
     """
-    if str(path).lstrip(" ").startswith("!"):
+    if split_clobber_prefix(str(path))[0]:
         raise ValueError(
             f"Write path {path!r} starts with '!': CFITSIO clobber syntax is not "
             f"supported{hint}"

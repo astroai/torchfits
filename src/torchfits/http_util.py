@@ -547,8 +547,8 @@ def build_http_opener() -> urllib.request.OpenerDirector:
 # this module; see torchfits._io_engine.paths).
 from torchfits._io_engine.paths import (  # noqa: E402
     _CFITSIO_NETWORK_SCHEMES,
-    _strip_leading_cfitsio_bang,
     is_cfitsio_network_url as is_cfitsio_network_url,
+    split_clobber_prefix,
 )
 
 
@@ -565,7 +565,7 @@ def guard_cfitsio_remote_path(path: str) -> None:
     TOCTOU / DNS rebinding). Python-side fetches through :func:`http_open` are
     pinned to the validated addresses instead.
     """
-    candidate = _strip_leading_cfitsio_bang(str(path))
+    candidate = split_clobber_prefix(str(path))[1]
     lowered = candidate.lower()
     if not any(lowered.startswith(scheme) for scheme in _CFITSIO_NETWORK_SCHEMES):
         return

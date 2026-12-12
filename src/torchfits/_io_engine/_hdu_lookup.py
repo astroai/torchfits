@@ -26,7 +26,7 @@ from .._errors import (
     TruncatedFITSError,
     UnknownColumnError,
 )
-from .paths import cfitsio_base_path, has_url_scheme, is_cfitsio_network_url
+from .paths import cfitsio_base_path, has_url_scheme
 
 _T = TypeVar("_T")
 
@@ -38,7 +38,7 @@ def is_local_fits_path(path: Any) -> bool:
     stripped = path.strip()
     if stripped in ("-", "stdin", "stdout"):
         return False
-    if is_cfitsio_network_url(stripped) or has_url_scheme(stripped):
+    if has_url_scheme(path):
         return False
     return not stripped.lower().startswith(("vos:", "vault:"))
 

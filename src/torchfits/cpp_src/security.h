@@ -24,14 +24,14 @@ inline bool has_cfitsio_extended_filename_syntax(const std::string& filename) {
     return filename.find('[', search_start) < end;
 }
 
-// Length of CFITSIO's clobber prefix of `filename`: leading whitespace and
-// '!' marks, with whitespace between them ("! !f.fits" -> 3). CFITSIO skips
-// it, so it is not part of the file's name.
+// Length of CFITSIO's prefix of a name it creates (cfileio.c ffinit, then
+// ffourl): spaces -- ' ' only, a tab is part of the name -- then at most one
+// '!' (replace an existing file) and the spaces after it. " ! f.fits" -> 3;
+// "!!f.fits" -> 1, which names "!f.fits".
 inline size_t clobber_prefix_length(const std::string& filename) {
-    static constexpr const char* kSpace = " \t\n\r\v\f";
-    size_t i = filename.find_first_not_of(kSpace);
-    while (i != std::string::npos && filename[i] == '!') {
-        i = filename.find_first_not_of(kSpace, i + 1);
+    size_t i = filename.find_first_not_of(' ');
+    if (i != std::string::npos && filename[i] == '!') {
+        i = filename.find_first_not_of(' ', i + 1);
     }
     return i == std::string::npos ? filename.size() : i;
 }
@@ -112,8 +112,9 @@ inline void check_fits_filename_security(const std::string& filename) {
         if (first != std::string::npos) {
             size_t start_idx = first;
 
-            // Allow multiple leading '!' because CFITSIO uses them for forced overwrite,
-            // and skip whitespace between '!' if any.
+            // Skip more than CFITSIO's own prefix (clobber_prefix_length):
+            // any whitespace and any number of '!', so no spelling of the
+            // prefix hides a '|' or "sh://" from this deny-list.
             while (start_idx != std::string::npos && filename[start_idx] == '!') {
                 start_idx = filename.find_first_not_of(" \t\n\r\v\f", start_idx + 1);
             }
