@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Read a list of HDUs with one open under mmap="auto"
 - data: Carry a batch's small tensors from workers in one buffer
 - data: Stack a worker's large batch tensors in shared memory
+- io: Skip the magic table for a file that is not compressed
 
 ### Docs
 - architecture: Describe the ASCII-table row read

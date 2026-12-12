@@ -41,9 +41,10 @@ def wrapper_of(head: bytes) -> Optional[str]:
     """The wrapper of a file whose first bytes are *head* (``"gzip"``,
     ``"bzip2"``, ``"compress (.Z)"``, ``"zip"``, ``"pack"`` or ``"LZH"``), or
     ``None`` for a file that is not compressed as a whole."""
-    for magic, name in _MAGIC.items():
-        if head.startswith(magic):
-            return name
+    if head.startswith(WRAPPER_MAGIC):  # one C-level test for a plain file
+        for magic, name in _MAGIC.items():
+            if head.startswith(magic):
+                return name
     return None
 
 
