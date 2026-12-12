@@ -224,6 +224,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - read: Keep raw_scale reads of a .fits.gz off its compressed bytes
 - Read PCOUNT image pixels after their parameters
 - read: Apply a negative or zero BSCALE to int16 and int32 images
+- hdu: Count only an integer BLANK as a code in the dtype label
 
 ## [1.4.0] — 2026-12-06
 

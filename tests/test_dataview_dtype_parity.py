@@ -40,6 +40,9 @@ CASES = [
     (8, ["BZERO   =                 -128"]),
     (16, ["BSCALE  =                  2.0"]),
     (16, ["BLANK   =                    3"]),
+    # Only an integer BLANK is a code: these read as int16.
+    (16, ["BLANK   =                  3.0"]),
+    (16, ["BLANK   = '3'"]),
     (16, ["BSCALE  =                  2.5"]),
 ]
 

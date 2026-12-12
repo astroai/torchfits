@@ -62,14 +62,18 @@ def decoded_kind(bitpix: int, header: Any) -> str:
         bzero = float(header.get("BZERO", 0.0))
     except (TypeError, ValueError):
         return base
-    # Mirror read_tensor_canonical (fits_detail.h) exactly: scale is
-    # "BSCALE != 1 or BZERO != 0" with no tolerance, BSCALE must be
-    # exactly 1 for every integer convention, and only the uint16 /
-    # uint32 offsets get is_unsigned_*_offset's 1e-5 slack. An
-    # integer BLANK reads every convention as float, NaN for BLANK
-    # (integer_convention); a logical BLANK = T is not a code.
+    # Mirror image_read_type (fits_detail.h), which decides the dtype of
+    # every image read, and the scale detection that feeds it
+    # (detect_scale_info_fast): scale is "BSCALE != 1 or BZERO != 0" with
+    # no tolerance, BSCALE must be exactly 1 for every integer convention,
+    # and only the uint16 / uint32 offsets get is_unsigned_*_offset's 1e-5
+    # slack. Only an integer BLANK is a code (BLANK = T, 3.0 or '3' marks
+    # no pixel); it reads every convention as float, NaN for BLANK.
+    # tests/test_dataview_dtype_parity.py checks the two agree. Not
+    # mirrored: a logical BSCALE, which CFITSIO's equivalent type makes
+    # depend on BITPIX and BZERO.
     blank = header.get("BLANK")
-    has_blank = blank is not None and not isinstance(blank, bool)
+    has_blank = isinstance(blank, int) and not isinstance(blank, bool)
     if bscale == 1.0 and not has_blank:
         if bitpix == 8 and bzero == -128.0:
             return "int8"
