@@ -624,7 +624,11 @@ std::vector<HeaderCard> header_cards(fitsfile* fptr) {
                 com_str.clear();
             }
         }
-        header.emplace_back(std::string(keyname), val_str, com_str);
+        // Blanked as read_header_string blanks it: a byte >= 0x80 in the
+        // name made nanobind's str conversion raise UnicodeDecodeError.
+        std::string key = d::blank_non_ascii_bytes(std::string(keyname));
+        while (!key.empty() && key.back() == ' ') key.pop_back();
+        header.emplace_back(std::move(key), val_str, com_str);
     }
     return header;
 }

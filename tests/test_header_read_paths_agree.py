@@ -491,6 +491,24 @@ def test_native_cards_join_strings_alike(tmp_path, name):
     assert {k: native[k] for k in want} == want
 
 
+def test_native_card_lists_blank_high_bit_keyword_bytes(tmp_path):
+    """A keyword byte >= 0x80 is blanked as read_header blanks it; the native
+    card lists raised UnicodeDecodeError on it."""
+    path = _write(tmp_path / "high_bit.fits", CASES["high_bit"])
+    want = [k for k in torchfits.read_header(path) if k.startswith("HIGH")]
+    handle = _C.open_fits_file(path, "r")
+    try:
+        lists = [
+            core.read_header_dict(path, 0),
+            _C.read_header_dict(path, 0),
+            _C.read_header(handle, 0),
+        ]
+    finally:
+        handle.close()
+    for cards in lists:
+        assert [c[0] for c in cards if c[0].startswith("HIGH")] == want
+
+
 def test_orphan_continue_card_survives_write(tmp_path):
     """The writer spells an orphan CONTINUE card ``CONTINUE= '...'``."""
     import torch
