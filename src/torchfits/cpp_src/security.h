@@ -5,12 +5,54 @@
 
 namespace torchfits {
 
+// Where the bracket sections that end `filename` at `end` (its last ']')
+// begin: the '[' of the first of them, nested brackets ("[X[2] > 1]")
+// included; npos when that ']' closes no '['.
+inline size_t trailing_sections_start(const std::string& filename, size_t end) {
+    size_t start = std::string::npos;
+    size_t close = end;
+    while (true) {
+        size_t i = close + 1;
+        int depth = 0;
+        bool opened = false;
+        while (i > 0) {
+            const char c = filename[--i];
+            if (c == ']') {
+                ++depth;
+            } else if (c == '[' && --depth == 0) {
+                opened = true;
+                break;
+            }
+        }
+        if (!opened) break;
+        start = i;
+        if (i == 0 || filename[i - 1] != ']') break;
+        close = i - 1;
+    }
+    return start;
+}
+
+// Where the final path component of `filename` starts: after its last '/'
+// before the trailing bracket sections that end at `end`, when a file name
+// precedes them; else after its last '/' up to `end`.
+inline size_t final_component_start(const std::string& filename, size_t end) {
+    size_t limit = end;
+    const size_t sections = trailing_sections_start(filename, end);
+    if (sections != std::string::npos && sections > 0 && filename[sections - 1] != '/') {
+        limit = sections;
+    }
+    const size_t last_slash = filename.find_last_of('/', limit);
+    return (last_slash == std::string::npos) ? 0 : last_slash + 1;
+}
+
 // Detect whether `filename` carries a CFITSIO extended filename syntax
 // section, e.g. "file.fits[1]" or "file.fits[1:10,1:10]". torchfits treats
 // bracket syntax as a filter only when it terminates the final path component,
 // so a literal '[' in a directory component, e.g. "/home/user/[data]/file.fits",
 // is part of the name. Require the string to end in ']' *and* contain a '['
 // after the last '/' before treating it as an extended filename section.
+// A '/' inside those trailing sections is part of a filter, not a path
+// separator: "f.fits[1][X/2 > 3]" filters f.fits (final_component_start).
 // CFITSIO's own parser does read the first '[' anywhere as a filter, so names
 // this rejects must reach CFITSIO through the *_diskfile entry points (see
 // needs_literal_disk_name).
@@ -20,9 +62,7 @@ namespace torchfits {
 inline bool has_cfitsio_extended_filename_syntax(const std::string& filename) {
     const size_t end = filename.find_last_not_of(' ');
     if (end == std::string::npos || filename[end] != ']') return false;
-    const size_t last_slash = filename.find_last_of('/', end);
-    const size_t search_start = (last_slash == std::string::npos) ? 0 : last_slash + 1;
-    return filename.find('[', search_start) < end;
+    return filename.find('[', final_component_start(filename, end)) < end;
 }
 
 // Length of CFITSIO's prefix of a name it opens (cfileio.c ffopen): spaces
@@ -100,8 +140,8 @@ inline std::string cfitsio_stat_path(const std::string& path, bool created = fal
     const std::string filename =
         path.substr(created ? clobber_prefix_length(path) : open_prefix_length(path));
     if (!has_cfitsio_extended_filename_syntax(filename)) return filename;
-    const size_t last_slash = filename.find_last_of('/');
-    const size_t search_start = (last_slash == std::string::npos) ? 0 : last_slash + 1;
+    const size_t search_start =
+        final_component_start(filename, filename.find_last_not_of(' '));
     std::string root = filename.substr(0, filename.find('[', search_start));
     if (!root.empty() && root.back() == ')') {
         const size_t open = root.rfind('(');

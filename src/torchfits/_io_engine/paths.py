@@ -377,6 +377,37 @@ def local_read_path(path: str) -> str:
     return cfitsio_base_path(cfitsio_open_name(path))
 
 
+def _final_component_start(path: str) -> int:
+    """Where the final path component of *path* starts, *path* ending in
+    ``]`` (spaces after it ignored): after its last ``/`` before the trailing
+    ``[...]`` sections, when a file name precedes them, since a ``/`` inside
+    a section belongs to a filter (``f.fits[1][X/2 > 3]``); else after its
+    last ``/``. The native readers' ``final_component_start`` (security.h)."""
+    end = len(path.rstrip(" ")) - 1
+    limit = end
+    close, sections = end, -1
+    while True:
+        depth, i, opened = 0, close + 1, False
+        while i > 0:
+            i -= 1
+            if path[i] == "]":
+                depth += 1
+            elif path[i] == "[":
+                depth -= 1
+                if depth == 0:
+                    opened = True
+                    break
+        if not opened:
+            break
+        sections = i
+        if i == 0 or path[i - 1] != "]":
+            break
+        close = i - 1
+    if sections > 0 and path[sections - 1] != "/":
+        limit = sections
+    return path.rfind("/", 0, limit) + 1
+
+
 def cfitsio_base_path(path: str) -> str:
     """Return the on-disk path, stripping a CFITSIO ``[...]`` filter if present.
 
@@ -385,13 +416,12 @@ def cfitsio_base_path(path: str) -> str:
     Brackets in a directory component (``/tmp/[data]/file.fits``) are not
     filters: only ``[`` after the last ``/`` that closes with a trailing ``]``
     (spaces after it are ignored, as CFITSIO ignores them; any other
-    whitespace is part of the name).
+    whitespace is part of the name). A ``/`` inside the trailing sections is
+    part of a filter (``f.fits[1][X/2 > 3]`` reads ``f.fits``).
     """
     if not path.rstrip(" ").endswith("]"):
         return path
-    last_slash = path.rfind("/")
-    search_start = last_slash + 1 if last_slash >= 0 else 0
-    bracket = path.find("[", search_start)
+    bracket = path.find("[", _final_component_start(path))
     if bracket < 0:
         return path
     return path[:bracket]
@@ -402,6 +432,4 @@ def has_cfitsio_filter(path: str) -> bool:
     (spaces after it are ignored, as CFITSIO ignores them)."""
     if not path.rstrip(" ").endswith("]"):
         return False
-    last_slash = path.rfind("/")
-    search_start = last_slash + 1 if last_slash >= 0 else 0
-    return "[" in path[search_start:]
+    return "[" in path[_final_component_start(path) :]

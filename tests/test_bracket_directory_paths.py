@@ -151,3 +151,55 @@ def test_clobber_of_a_literal_name_replaces_the_file(bracket_dir):
     cpp.write_fits_file("!" + path, [{"data": torch.ones(2, 2)}], True, False)
     assert torchfits.read(path).tolist() == [[1.0, 1.0], [1.0, 1.0]]
     assert os.listdir(bracket_dir) == ["f.fits"]
+
+
+def test_a_slash_inside_a_filter_is_not_a_path_separator(tmp_path, monkeypatch):
+    # The '/' of "[X/2 > 3]" was taken for the last path separator, so the
+    # name had no filter section: it was opened as a literal file and the
+    # read raised FITSFileNotFoundError, where "[X*2 > 12]" filtered t.fits.
+    monkeypatch.chdir(tmp_path)
+    torchfits.table.write("t.fits", {"X": np.arange(10, dtype=np.int32)})
+    image = torch.arange(16.0).reshape(4, 4)
+    torchfits.write("img.fits", image)
+    (tmp_path / "sub").mkdir()
+    for name in (
+        "t.fits[1][X/2 > 3]",
+        str(tmp_path / "t.fits[1][X/2 > 3]"),
+        # A '/' before the sections still divides the path.
+        "sub/../t.fits[1][X/2 > 3]",
+    ):
+        assert torchfits.table.read_torch(name)["X"].tolist() == [8, 9]
+    assert torch.equal(torchfits.read("img.fits[pix X/2]"), image / 2)
+
+
+@pytest.mark.parametrize(
+    ("name", "base"),
+    [
+        ("t.fits[1][X/2 > 3]", "t.fits"),
+        ("d/t.fits[1][X/2 > 3] ", "d/t.fits"),
+        ("t.fits[a/b][c]", "t.fits"),
+        ("t.fits[1][X[2]/2 > 3]", "t.fits"),
+        # A '/' outside the trailing sections still divides the path.
+        ("a/../b.fits[1]", "a/../b.fits"),
+        ("x.fits[1]/../../etc/passwd", "x.fits[1]/../../etc/passwd"),
+        ("/tmp/[da/ta]/f.fits[1]", "/tmp/[da/ta]/f.fits"),
+        ("dir/[x/y]", "dir/[x/y]"),
+        ("[x/y]", "[x/y]"),
+    ],
+)
+def test_the_file_a_filtered_name_reads(name, base):
+    from torchfits._io_engine.paths import cfitsio_base_path, has_cfitsio_filter
+
+    assert cfitsio_base_path(name) == base
+    assert has_cfitsio_filter(name) == (base != name)
+
+
+def test_same_path_refusal_sees_the_file_under_a_slash_filter(tmp_path):
+    # The CLI refuses to rewrite its input in place; a '/' in the filter
+    # hid the input file from that check.
+    from torchfits.cli.common import UsageError, reject_same_path
+
+    src = str(tmp_path / "in.fits")
+    torchfits.table.write(src, {"X": np.arange(4, dtype=np.int32)})
+    with pytest.raises(UsageError, match="same-path"):
+        reject_same_path(src + "[1][X/2 > 0]", src)
