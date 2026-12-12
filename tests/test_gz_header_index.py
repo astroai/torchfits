@@ -194,6 +194,28 @@ def test_errors_still_come_from_cfitsio(gz_mef, tmp_path):
             assert torchfits.read_num_hdus(truncated) == expected
 
 
+def test_a_name_cfitsio_reads_elsewhere_is_not_indexed(tmp_path, monkeypatch):
+    # CFITSIO skips the leading space and reads x.fits.gz, but the index
+    # stat'ed the literal " x.fits.gz", so a rewrite of x.fits.gz was never
+    # seen through that spelling.
+    monkeypatch.chdir(tmp_path)
+    torchfits.write("x.fits.gz", torch.ones(2))
+    shutil.copyfile("x.fits.gz", " x.fits.gz")
+    assert torchfits.read_num_hdus(" x.fits.gz") == 1
+    torchfits.insert_hdu("x.fits.gz", torch.zeros(3), 1)
+    assert torchfits.read_num_hdus(" x.fits.gz") == 2
+
+
+def test_a_scheme_inside_a_local_path_is_indexed(tmp_path, monkeypatch):
+    # Only a leading scheme is a URL: "d/http://x.fits.gz" is the local file
+    # d/http:/x.fits.gz, which any "://" kept out of the index.
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("d/http:")
+    torchfits.write("d/http:/x.fits.gz", torch.ones(2))
+    assert gz_index.num_hdus("d/http://x.fits.gz") == 1
+    assert torchfits.read_num_hdus("d/http://x.fits.gz") == 1
+
+
 def test_plain_fits_is_not_indexed(tmp_path):
     p = tmp_path / "plain.fits"
     torchfits.write(str(p), torch.ones(2))

@@ -22,6 +22,7 @@ from collections import OrderedDict
 from typing import Any, List, Optional, Tuple
 
 from .._compression import sniff
+from .paths import has_url_scheme, split_clobber_prefix
 
 _MAX_ENTRIES = 64
 _MAX_ENTRY_HEADER_BYTES = 8 * 1024 * 1024
@@ -47,10 +48,11 @@ def _signature(path: str) -> Optional[Tuple[int, int, int, int, int]]:
 
 
 def _eligible(path: Any) -> bool:
-    """A plain local gzip file named ``.gz`` (no CFITSIO filter / URL syntax)."""
+    """A plain local gzip file named ``.gz``: no CFITSIO filter, URL or
+    prefix (``open(" x.fits.gz")`` is not the file CFITSIO reads)."""
     if not isinstance(path, str) or not path.lower().endswith(".gz"):
         return False
-    if "://" in path or path.startswith("!"):
+    if split_clobber_prefix(path)[1] != path or has_url_scheme(path):
         return False
     try:
         return sniff(path) == "gzip"

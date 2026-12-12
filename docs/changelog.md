@@ -215,6 +215,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - header: Show the latest card named COMMENT or HISTORY in read()
 - io: Classify names by the prefix CFITSIO reads
 - io: Key native metadata by the file CFITSIO opens
+- io: Index only gzip names that open() and CFITSIO read alike
 
 ## [1.4.0] — 2026-12-06
 
