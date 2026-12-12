@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .._int_codes import (
     CODE_DTYPE,
     CODE_RANGE,
-    OFFSET_CONVENTION,
+    CONVENTION_DTYPE,
     as_integral,
     dtype_convention,
 )
@@ -84,37 +84,77 @@ def offset_storage(
     return np.ascontiguousarray(stored), code
 
 
-def int8_cells(value: Any) -> Optional[List[Any]]:
-    """The cells of an int8 variable-length column (a list of int8 arrays or
-    tensors) as numpy arrays; None for any other value."""
+def convention_cells(value: Any) -> Optional[Tuple[List[Any], Tuple[str, int]]]:
+    """The cells of a variable-length column of int8 / uint16 / uint32 /
+    uint64 values, as 1-D native-order numpy arrays of that dtype, with its
+    offset convention; None for any other value.
+
+    *value* is a list, tuple or 1-D object array (a pandas, polars or Arrow
+    list column arrives as one) of arrays, tensors, numpy scalars (one-value
+    cells) or None. The column has the dtype the native writer gives it:
+    that of its non-empty cells (all one dtype), or with no element at all
+    that of its first cell. A None cell, and an empty cell of any dtype, is
+    an empty cell.
+    """
     import numpy as np
 
-    if not isinstance(value, (list, tuple)) or not value:
+    if isinstance(value, np.ndarray):
+        if value.dtype != np.object_ or value.ndim != 1:
+            return None
+    elif isinstance(value, (list, tuple)):
+        # A list of numpy scalars alone is a scalar column.
+        if not any(is_tensor(c) or isinstance(c, np.ndarray) for c in value):
+            return None
+    else:
         return None
-    int8 = OFFSET_CONVENTION["int8"]
-    cells = []
-    for cell in value:
-        if not (is_tensor(cell) or isinstance(cell, np.ndarray)):
+    if not len(value):
+        return None
+    cells: List[Any] = []
+    convention: Optional[Tuple[str, int]] = None
+    first: Optional[Tuple[str, int]] = None  # types a column with no element
+    for index, cell in enumerate(value):
+        if cell is None:
+            cells.append(None)
+            continue
+        if not (is_tensor(cell) or isinstance(cell, (np.ndarray, np.generic))):
             return None
-        if dtype_convention(cell.dtype) != int8:
-            return None
-        cells.append(cell.detach().cpu().numpy() if is_tensor(cell) else cell)
-    return cells
+        if cell.ndim > 1:
+            return None  # the native writer refuses it
+        found = dtype_convention(cell.dtype)
+        if index == 0:
+            first = found
+        if (cell.numel() if is_tensor(cell) else cell.size) == 0:
+            cells.append(None)
+            continue
+        if found is None or (convention is not None and found != convention):
+            return None  # another dtype, or mixed ones (which are refused)
+        convention = found
+        if is_tensor(cell):
+            cell = cell.detach().cpu().numpy()
+        dtype = cell.dtype.newbyteorder("=")
+        cells.append(np.ascontiguousarray(np.asarray(cell).reshape(-1), dtype=dtype))
+    convention = convention or first
+    if convention is None:
+        return None
+    empty = np.empty(0, dtype=CONVENTION_DTYPE[convention[0]])
+    return [empty if c is None else c for c in cells], convention
 
 
 def caller_offset_storage(
     name: str, value: Any, tform: Any, zero: int
 ) -> Optional[Tuple[Any, str]]:
     """``offset_storage`` of an int8 / uint16 / uint32 / uint64 array or
-    tensor, or of each int8 variable-length cell (a list back), whose
-    convention offset is not the caller's *zero*, in the code of the caller's
-    TFORM (*tform*, or None); None for any other column."""
+    tensor, or of each variable-length cell of those (``convention_cells``;
+    a list back), whose convention offset is not the caller's *zero*, in the
+    code of the caller's TFORM (*tform*, or None); None for any other
+    column."""
     import numpy as np
 
-    cells = int8_cells(value)
+    found = convention_cells(value)
     convention: Optional[Tuple[str, int]]
-    if cells is not None:
-        convention = OFFSET_CONVENTION["int8"]
+    cells: Optional[List[Any]] = None
+    if found is not None:
+        cells, convention = found
     elif is_tensor(value) or isinstance(value, np.ndarray):
         convention = dtype_convention(value.dtype)
     else:

@@ -240,6 +240,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - data: Stack a uint16 band beside int16 and uint8 bands
 - staging: Copy again a file put in a filesystem source's place
 - vos: Give a forked child a fresh client-pool lock
+- table: Store int8 and unsigned VLA cells in their offset convention
 
 ## [1.4.0] — 2026-12-06
 

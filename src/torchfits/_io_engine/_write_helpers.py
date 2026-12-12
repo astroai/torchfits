@@ -34,7 +34,7 @@ from ._file_ops import (
     _invalidate_path_caches,
 )
 from .._errors import QuantizeError as QuantizeError
-from ._caller_offset import caller_offset_storage, caller_zero, int8_cells
+from ._caller_offset import caller_offset_storage, caller_zero, convention_cells
 from ._blank_code import blank_as_stored_code
 from .._errors import TorchFitsError
 from .quantize import (
@@ -1673,15 +1673,20 @@ def _ascii_signed_integer_column(name: str, value: Any) -> Any | None:
     return value.astype(storage[0])
 
 
-def _signed_byte_vla_storage(value: Any) -> list[Any] | None:
-    """Variable-length int8 cells in the signed-byte convention of a fixed
-    int8 column: unsigned bytes, value XOR 0x80, stored under TZERO = -128."""
+def _convention_vla_storage(value: Any) -> tuple[list[Any], str, int] | None:
+    """Variable-length int8 / uint16 / uint32 / uint64 cells (whatever form
+    they come in, see ``convention_cells``) as the stored codes of their
+    dtype's offset convention, as a fixed-width column of that dtype stores
+    them, with the code and offset; None for any other column."""
     import numpy as np
 
-    cells = int8_cells(value)
-    if cells is None:
+    found = convention_cells(value)
+    if found is None:
         return None
-    return [np.ascontiguousarray(c).view(np.uint8) ^ np.uint8(0x80) for c in cells]
+    cells, (code, offset) = found
+    dtype = np.dtype(CODE_DTYPE[code])
+    flip = dtype.type(-offset)
+    return [cell.view(dtype) ^ flip for cell in cells], code, offset
 
 
 def _unsigned_table_tform(value: Any, code: str) -> str:
@@ -1981,8 +1986,8 @@ def _column_storage(
     an ASCII table, int8 and unsigned values in a signed dtype that holds
     them (an ``Iw`` field is text, with no offset convention) and nothing
     else; the caller's TZERO on an int8 / uint16 / uint32 / uint64 column
-    or int8 variable-length cells; that dtype's offset convention; int8
-    variable-length cells in the signed-byte convention.
+    or variable-length cells of those dtypes; that dtype's offset
+    convention, for the column or for its variable-length cells.
     """
     width = _string_column_width(value)
     if width is not None:
@@ -2006,9 +2011,10 @@ def _column_storage(
     if converted is not None:
         raw, code, offset = converted
         return _Storage(raw, code, offset, _unsigned_table_tform(value, code))
-    cells = _signed_byte_vla_storage(value)
-    if cells is not None:
-        return _Storage(cells, "B", OFFSET_CONVENTION["int8"][1])
+    vla = _convention_vla_storage(value)
+    if vla is not None:
+        # The writer infers the 'P' TFORM from the stored cells' dtype.
+        return _Storage(*vla)
     return None
 
 
