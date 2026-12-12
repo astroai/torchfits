@@ -32,7 +32,7 @@ from ._file_ops import (
     _invalidate_path_caches,
 )
 from .._errors import QuantizeError as QuantizeError
-from ._caller_offset import caller_offset_storage, caller_zero
+from ._caller_offset import caller_offset_storage, caller_zero, int8_cells
 from ._blank_code import blank_as_stored_code
 from .._errors import TorchFitsError
 from .quantize import (
@@ -1680,16 +1680,10 @@ def _signed_byte_vla_storage(value: Any) -> list[Any] | None:
     int8 column: unsigned bytes, value XOR 0x80, stored under TZERO = -128."""
     import numpy as np
 
-    if not isinstance(value, (list, tuple)) or not value:
+    cells = int8_cells(value)
+    if cells is None:
         return None
-    cells = []
-    for cell in value:
-        if is_tensor(cell) and cell.dtype == torch.int8:
-            cell = cell.detach().cpu().numpy()
-        if not isinstance(cell, np.ndarray) or cell.dtype != np.int8:
-            return None
-        cells.append(np.ascontiguousarray(cell).view(np.uint8) ^ np.uint8(0x80))
-    return cells
+    return [np.ascontiguousarray(c).view(np.uint8) ^ np.uint8(0x80) for c in cells]
 
 
 def _unsigned_table_tform(value: Any, code: str) -> str:
@@ -1961,17 +1955,17 @@ def _column_storage(
     The first strategy that applies wins: a numpy string dtype's width; in
     an ASCII table, int8 and unsigned values in a signed dtype that holds
     them (an ``Iw`` field is text, with no offset convention) and nothing
-    else; the caller's TZERO on an int8 / uint16 / uint32 / uint64 column;
-    that dtype's offset convention; int8 variable-length cells in the
-    signed-byte convention.
+    else; the caller's TZERO on an int8 / uint16 / uint32 / uint64 column
+    or int8 variable-length cells; that dtype's offset convention; int8
+    variable-length cells in the signed-byte convention.
     """
     width = _string_column_width(value)
     if width is not None:
         # The dtype width is the column's TFORM (inferring from the cells
         # shrank 'S3' holding ['ab', 'c'] to 2A, and a 0-row column has no
         # cell at all: the writer raised std::bad_cast).
-        fmt = f"A{width}" if ascii_table else f"{width}A"
-        return _Storage(value, infer_format=fmt)
+        width_tform = f"A{width}" if ascii_table else f"{width}A"
+        return _Storage(value, infer_format=width_tform)
     if ascii_table:
         widened = _ascii_signed_integer_column(name, value)
         return None if widened is None else _Storage(widened)
@@ -1979,6 +1973,9 @@ def _column_storage(
         caller = caller_offset_storage(name, value, tform, zero)
         if caller is not None:
             stored, code = caller
+            if isinstance(stored, list):
+                # Variable-length cells: the writer infers their 'P' TFORM.
+                return _Storage(stored, code, zero)
             return _Storage(stored, code, zero, _unsigned_table_tform(value, code))
     converted = _convention_storage(value)
     if converted is not None:

@@ -45,6 +45,20 @@ def test_int8_column_with_bzero_zero(tmp_path):
     assert table.read(path).column("c").to_pylist() == I8
 
 
+@pytest.mark.parametrize(
+    "kwargs", [{"schema": {"v": {"bzero": 0}}}, {"header": {"TZERO1": 0}}]
+)
+def test_int8_vla_cells_with_tzero_zero(tmp_path, kwargs):
+    # The cells were stored in the signed-byte convention (XOR 0x80) under the
+    # caller's TZERO = 0, so [-1, 5] read back as [127, 133].
+    path = str(tmp_path / "t.fits")
+    cells = [np.array([-1, 5], np.int8), np.array(I8, np.int8)]
+    table.write(path, {"v": cells}, **kwargs)
+    assert table.read(path).column("v").to_pylist() == [[-1, 5], I8]
+    header = torchfits.read_header(path, hdu=1)
+    assert (header["TFORM1"], header["TZERO1"]) == ("1PI(4)", 0)
+
+
 def test_caller_offset_that_does_not_fit_is_refused(tmp_path):
     path = str(tmp_path / "t.fits")
     with pytest.raises(ValueError, match="do not fit TFORM I"):

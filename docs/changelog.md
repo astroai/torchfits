@@ -195,6 +195,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Name a zip, pack or LZH file in the read error
 - cli: Judge a cache entry by its source in cache verify
 - table: Check a binary I8 column as a 16-bit integer
+- table: Honour a caller TZERO on int8 variable-length cells
 
 ## [1.4.0] — 2026-12-06
 
