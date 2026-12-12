@@ -878,8 +878,9 @@ class _StreamTableWriter(TableWriter):
         from ._cell_shape import flatten_cells
 
         cols = {name: flatten_cells(name, value)[0] for name, value in cols.items()}
+        # The first batch's schema: a caller's TZERO stores every batch alike.
         prepared, _, _ = _prepare_unsigned_table_data_for_write(
-            cols, ascii_table=self._ascii
+            cols, self._schema, ascii_table=self._ascii
         )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():

@@ -258,6 +258,23 @@ def test_schema_scaling_is_applied_once(tmp_path) -> None:
     assert table.read(path)["A"].to_pylist() == [10.0, 11.0, 12.0, 13.0]
 
 
+@pytest.mark.parametrize(
+    "dtype, values",
+    [(np.uint16, [0, 1, 32768, 65535]), (np.int8, [-128, -1, 0, 127])],
+)
+def test_every_batch_keeps_the_callers_tzero(tmp_path, dtype, values) -> None:
+    # The first batch was stored as value - TZERO under the caller's TZERO = 0,
+    # the later ones in the offset convention (uint16: value - 32768) under
+    # the same card, so they read back shifted.
+    path = str(tmp_path / "zero.fits")
+    batch = {"c": np.array(values, dtype)}
+    with table.writer(path, schema={"c": {"bzero": 0}}) as writer:
+        writer.write(batch)
+        writer.write(batch)
+    assert table.read(path)["c"].to_pylist() == values * 2
+    assert torchfits.read_header(path, hdu=1)["TZERO1"] == 0
+
+
 def test_vla_and_ascii_streams(tmp_path) -> None:
     vla = str(tmp_path / "vla.fits")
     rows = [np.arange(k, dtype=np.int32) for k in range(1, 4)]
