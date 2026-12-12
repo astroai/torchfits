@@ -212,6 +212,7 @@ results that change. The benchmark evidence for this release is published in
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
+- io: Report end of file for a byte past a file cut inside its last record
 - table: Raise TruncatedFITSError for a cut table data unit
 - io: Check a compressed cutout against its table's extent
 - data: Fetch again a cached copy cut short in place (#298)

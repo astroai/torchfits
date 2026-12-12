@@ -1381,15 +1381,29 @@ fits_open_file(&f, name, READONLY, &status);
 fits_read_img(f, TFLOAT, 1, side * side, NULL, back, NULL, &status);
 ```
 
+A probe of the last byte of the cut file, and of a byte past its end, each
+on a fresh handle (`ffmbyt` is in `fitsio2.h`):
+
+```c
+fits_open_file(&f, name, READONLY, &status);
+ffmbyt(f, filesize - 1, REPORT_EOF, &status);        /* or filesize + 8 */
+```
+
 Run on 2026-12-12:
 
 - `develop` 639120c:
   - a 4x4 float image that ends right after its data fails with status 108;
   - a 64x64 one reads;
   - both fail with 108 when the file ends one byte short of the data;
-  - a 2881-pixel `BYTE_IMG` that ends right after its data fails with 108.
-- patched: the 4x4 and 2881-pixel images read, with the right last pixel.
-  Both images that end one byte short still fail with 108.
+  - a 2881-pixel `BYTE_IMG` that ends right after its data fails with 108;
+  - `ffmbyt` to the last byte of a cut file fails with 108, and so does a
+    move past its end. (Each probe needs its own handle: a record whose load
+    failed stays marked as loaded, so a second move into it succeeds.)
+- patched:
+  - the 4x4 and 2881-pixel images read, with the right last pixel;
+  - both images that end one byte short still fail with 108;
+  - `ffmbyt` to the last byte succeeds, and a move past the end fails with
+    `END_OF_FILE` (107), as it does when a file ends on a record boundary.
 
 **Suggested fix.** In `ffldrc`, for a read-only file whose size leaves the
 requested record partial, read the bytes that are present and fill the rest
@@ -1402,4 +1416,11 @@ After the last HDU, a lone byte is still that mark.
 Make `ffgbyt` (buffered branch) and `ffgbytoff` refuse a request that
 reaches past the end of such a file with `READ_ERROR`. A read that needs a
 missing byte then still fails, so reads that need no missing byte behave the
-same whatever their size. Write-mode handles are unchanged.
+same whatever their size.
+
+Make `ffmbyt` with `REPORT_EOF` return `END_OF_FILE` for a position at or
+past the end of such a file. Once `ffldrc` loads the partial record, a move
+there would otherwise succeed. A caller that probes the last byte of a
+region before it reads or allocates for it would then take a region cut
+short for one that is all there. torchfits does this for a compressed
+table's heap. Write-mode handles are unchanged.
