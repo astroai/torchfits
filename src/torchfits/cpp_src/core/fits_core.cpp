@@ -175,7 +175,19 @@ ScaleDetectionResult detect_scale_info_fast(fitsfile* fptr, int bitpix) {
         // would hide a uint64 convention (BZERO=2^63). Always read BSCALE/BZERO
         // for LONGLONG_IMG. BLANK also skips the shortcut so we still load
         // BSCALE/BZERO before marking scaled.
-        if (equiv_type == bitpix && bitpix != LONGLONG_IMG && !has_blank) return out;
+        if (equiv_type == bitpix && bitpix != LONGLONG_IMG && !has_blank) {
+            // It also reports the storage type for a negative or zero
+            // integer BSCALE whose values fit it (int16 with BSCALE = BZERO
+            // = -1 holds -1 - s; under BSCALE = 0 every pixel is BZERO):
+            // that image is scaled. The BSCALE CFITSIO reads the image with
+            // was parsed when it opened the HDU; one that is not a number
+            // (BSCALE = F) parsed as 1, and such an image reads unscaled.
+            const FITSfile* f = fptr->Fptr;
+            const double image_bscale = f->compressimg ? f->cn_bscale
+                                        : f->tableptr != nullptr ? f->tableptr[1].tscale
+                                                                 : 1.0;
+            if (image_bscale > 0.0) return out;
+        }
         if (bitpix == BYTE_IMG && equiv_type == SBYTE_IMG) {
             out.scaled = true; out.bscale = 1.0; out.bzero = -128.0;
             return out;
