@@ -918,6 +918,38 @@ bool same_tform_layout(std::string a, std::string b, bool is_ascii) {
            table_pack::vla_descriptor(a) == table_pack::vla_descriptor(b);
 }
 
+// The repeat a fixed-width column is written with when a schema TFORM
+// (code, schema_repeat) declares it, checked against the payload's elements
+// per row (payload_repeat; ndim and rows are the payload's) before the table
+// exists. The table gets the schema's repeat while the write packs the
+// payload's, so a mismatch would misplace every row.
+long check_schema_repeat(const std::string& column, const std::string& tform, char code,
+                         long schema_repeat, int ndim, long payload_repeat, long rows,
+                         bool is_ascii) {
+    if (code == 'X') {
+        // A 2-D payload carries its own bits-per-row; a different
+        // schema repeat would pack rows at the wrong stride (and
+        // used to overrun the copy buffer for strided input).
+        if (ndim == 2 && schema_repeat != payload_repeat) {
+            throw std::runtime_error(
+                "Column '" + column + "': schema format '" + tform + "' has " +
+                std::to_string(schema_repeat) + " bits per row but the data has " +
+                std::to_string(payload_repeat));
+        }
+        return schema_repeat;
+    }
+    if (!is_ascii && rows > 0 && schema_repeat != payload_repeat) {
+        // A 1-D [1..6] under '3J' made six rows of three, the last four
+        // zero. (A zero-row payload writes no element, so any shape of it
+        // declares the column.)
+        throw std::invalid_argument(
+            "Column '" + column + "': schema format '" + tform + "' has " +
+            std::to_string(schema_repeat) + " elements per row but the data has " +
+            std::to_string(payload_repeat) + "; pass a (rows, repeat) array");
+    }
+    return payload_repeat;
+}
+
 }  // namespace
 
 // Schema metadata values may arrive as ints/floats (user-supplied) or as
@@ -1745,31 +1777,10 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
             col.tform = schema_tform;
             if (schema_info.code == 'X') {
                 col.datatype = TBIT;
-                if (schema_info.repeat > 0) {
-                    // A 2-D payload carries its own bits-per-row; a different
-                    // schema repeat would pack rows at the wrong stride (and
-                    // used to overrun the copy buffer for strided input).
-                    if (ndim == 2 && schema_info.repeat != static_cast<long>(tensor.shape(1))) {
-                        throw std::runtime_error(
-                            "Column '" + col.name + "': schema format '" + schema_tform +
-                            "' has " + std::to_string(schema_info.repeat) +
-                            " bits per row but the data has " +
-                            std::to_string(static_cast<long>(tensor.shape(1))));
-                    }
-                    col.repeat = schema_info.repeat;
-                }
-            } else if (!is_ascii && rows > 0 && schema_info.repeat != col.repeat) {
-                // The table gets the schema's repeat while the payload holds
-                // col.repeat elements per row: a 1-D [1..6] under '3J' made
-                // six rows of three, the last four zero. (A zero-row payload
-                // writes no element, so any shape of it declares the column.)
-                throw std::invalid_argument(
-                    "Column '" + col.name + "': schema format '" + schema_tform +
-                    "' has " + std::to_string(schema_info.repeat) +
-                    " elements per row but the data has " +
-                    std::to_string(col.repeat) +
-                    "; pass a (rows, repeat) array");
             }
+            col.repeat = check_schema_repeat(col.name, schema_tform, schema_info.code,
+                                             schema_info.repeat, ndim, col.repeat, rows,
+                                             is_ascii);
         } else if (is_ascii) {
             col.tform = ascii_tform(tensor.dtype(), col.repeat);
         } else {
