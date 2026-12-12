@@ -14,6 +14,7 @@ from .._int_codes import (
     INT64_MIN,
     OFFSET_CONVENTION,
     ascii_integer_storage,
+    dtype_convention,
     shifted_range,
 )
 from .._native_arrays import LazyModule, dtype_name, is_floating, is_tensor, numel
@@ -1641,7 +1642,7 @@ def _convention_storage(value: Any) -> tuple[Any, str, int] | None:
 
     if not (is_tensor(value) or isinstance(value, np.ndarray)):
         return None
-    convention = OFFSET_CONVENTION.get(dtype_name(value))
+    convention = dtype_convention(value.dtype)
     if convention is None:
         return None
     code, offset = convention

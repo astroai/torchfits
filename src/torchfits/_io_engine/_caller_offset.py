@@ -13,8 +13,14 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from .._int_codes import CODE_DTYPE, CODE_RANGE, OFFSET_CONVENTION, as_integral
-from .._native_arrays import dtype_name, is_tensor
+from .._int_codes import (
+    CODE_DTYPE,
+    CODE_RANGE,
+    OFFSET_CONVENTION,
+    as_integral,
+    dtype_convention,
+)
+from .._native_arrays import is_tensor
 from ..fits_schema import parse_tform
 
 
@@ -85,11 +91,12 @@ def int8_cells(value: Any) -> Optional[List[Any]]:
 
     if not isinstance(value, (list, tuple)) or not value:
         return None
+    int8 = OFFSET_CONVENTION["int8"]
     cells = []
     for cell in value:
         if not (is_tensor(cell) or isinstance(cell, np.ndarray)):
             return None
-        if dtype_name(cell) != "int8":
+        if dtype_convention(cell.dtype) != int8:
             return None
         cells.append(cell.detach().cpu().numpy() if is_tensor(cell) else cell)
     return cells
@@ -105,13 +112,13 @@ def caller_offset_storage(
     import numpy as np
 
     cells = int8_cells(value)
+    convention: Optional[Tuple[str, int]]
     if cells is not None:
-        dtype = "int8"
+        convention = OFFSET_CONVENTION["int8"]
     elif is_tensor(value) or isinstance(value, np.ndarray):
-        dtype = dtype_name(value)
+        convention = dtype_convention(value.dtype)
     else:
         return None
-    convention = OFFSET_CONVENTION.get(dtype)
     if convention is None or convention[1] == zero:
         return None
     code = parse_tform(tform).code if tform is not None else None

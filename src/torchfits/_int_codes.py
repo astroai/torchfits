@@ -9,6 +9,7 @@ has no convention: it holds the values themselves.
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 # The integer each binary-table TFORM code stores (image BITPIX 8/16/32/64).
@@ -32,6 +33,19 @@ OFFSET_CONVENTION: dict[str, tuple[str, int]] = {
 # The same by code: the convention's offset, and the dtype of its values.
 CONVENTION_OFFSET = {code: offset for code, offset in OFFSET_CONVENTION.values()}
 CONVENTION_DTYPE = {code: name for name, (code, _) in OFFSET_CONVENTION.items()}
+
+
+@functools.lru_cache(maxsize=256)
+def dtype_convention(dtype: Any) -> tuple[str, int] | None:
+    """``OFFSET_CONVENTION`` entry of a numpy or torch dtype, else None.
+
+    Cached by dtype: numpy builds ``dtype.name`` in Python on every access,
+    and the table writers ask for every column and variable-length cell.
+    """
+    name = getattr(dtype, "name", None)
+    if not isinstance(name, str):  # a torch.dtype
+        name = str(dtype).removeprefix("torch.")
+    return OFFSET_CONVENTION.get(name)
 
 
 def shifted_range(code: str, offset: int) -> tuple[int, int]:
