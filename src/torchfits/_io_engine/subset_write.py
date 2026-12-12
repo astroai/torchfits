@@ -338,6 +338,7 @@ def write_subset(
     """
     import re
 
+    from .._compression import sniff
     from ._file_ops import _atomic_replace_target
     from .paths import guard_write_path
 
@@ -351,11 +352,10 @@ def write_subset(
         raise IsADirectoryError(path)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"No such FITS file: '{path}'")
-    with open(path, "rb") as fh:
-        magic = fh.read(3)
-    if magic[:2] == b"\x1f\x8b" or magic == b"BZh":
+    wrapper = sniff(path)
+    if wrapper is not None:
         raise ValueError(
-            f"'{path}' is gzip/bzip2-compressed as a whole; its pixels cannot be "
+            f"'{path}' is {wrapper}-compressed as a whole; its pixels cannot be "
             "updated in place. Decompress it first, or read, edit and write a "
             "new file."
         )

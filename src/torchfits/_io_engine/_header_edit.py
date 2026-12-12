@@ -20,6 +20,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
+from .._compression import sniff
+
 # Cards that define the HDU's data layout. CFITSIO maintains them; an edit
 # would either be dropped silently or corrupt the file, so they are refused.
 STRUCTURAL_KEY = re.compile(
@@ -411,15 +413,6 @@ def _apply(path: str, plans: Sequence[HduPlan]) -> None:
             _io._invalidate_path_caches(path)
 
 
-_COMPRESSED_MAGIC_NAMES = {
-    b"\x1f\x8b": "gzip",
-    b"\x1f\x9d": "compress (.Z)",
-    b"\x1f\xa0": "compress (.Z)",
-    b"BZh": "bzip2",
-    b"PK\x03\x04": "zip",
-}
-
-
 def require_editable_file(path: str, *, writable: bool = True) -> None:
     """Refuse what cannot be edited in place: remote, missing, whole-file
     compressed, or CFITSIO extended-syntax paths (and, with *writable*, a
@@ -438,19 +431,17 @@ def require_editable_file(path: str, *, writable: bool = True) -> None:
             "of a CFITSIO filter"
         )
     try:
-        with open(path, "rb") as handle:
-            magic = handle.read(4)
+        wrapper = sniff(path)
     except FileNotFoundError:
         raise FITSFileNotFoundError(f"FITS file not found: {path}") from None
     except IsADirectoryError:
         raise IsADirectoryError(f"{path} is a directory, not a FITS file") from None
-    for prefix, name in _COMPRESSED_MAGIC_NAMES.items():
-        if magic.startswith(prefix):
-            raise ValueError(
-                f"{path} is {name}-compressed as a whole, so its header cannot be "
-                "edited in place: decompress it, edit the .fits file, and "
-                "recompress it"
-            )
+    if wrapper is not None:
+        raise ValueError(
+            f"{path} is {wrapper}-compressed as a whole, so its header cannot be "
+            "edited in place: decompress it, edit the .fits file, and "
+            "recompress it"
+        )
     if writable and not os.access(path, os.W_OK):
         raise PermissionError(f"{path}: the file is not writable")
 

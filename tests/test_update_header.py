@@ -248,6 +248,17 @@ def test_compressed_remote_and_filtered_paths_are_refused(tmp_path):
         torchfits.update_header(str(tmp_path / "missing.fits"), {"OBJECT": "x"})
 
 
+def test_every_whole_file_compression_is_refused(tmp_path):
+    # The refusal knew gzip, bzip2, compress and zip, but not pack (1f 1e),
+    # which then failed in CFITSIO as "not a FITS file".
+    packed = tmp_path / "img.fits.z"
+    packed.write_bytes(b"\x1f\x1e" + open(_image(tmp_path / "img.fits"), "rb").read())
+    blob = packed.read_bytes()
+    with pytest.raises(ValueError, match="pack-compressed as a whole"):
+        torchfits.update_header(str(packed), {"OBJECT": "x"})
+    assert packed.read_bytes() == blob
+
+
 def test_setkey_and_update_header_write_the_same_bytes(tmp_path):
     # No checksums here: CHECKSUM's comment carries a timestamp.
     api = _image(tmp_path / "api.fits")

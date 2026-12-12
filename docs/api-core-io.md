@@ -1115,7 +1115,8 @@ torchfits.write_subset("exp.fits", cut, (200, 1000), hdu="SCI")
 - **Refused.** Tile-compressed image HDUs (rewrite them with
   [`replace_hdu(..., compress=...)`](#hdu-mutation) or stream a new file with
   [`image.writer(compress=...)`](#imagewriter)), tables, random groups,
-  gzip/bzip2-wrapped files and URLs raise `ValueError`.
+  whole-file compressed files (`.gz`, `.bz2`, `.Z`, `.zip`) and URLs raise
+  `ValueError`.
 
 ---
 

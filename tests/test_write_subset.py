@@ -306,6 +306,23 @@ def test_refusals(tmp_path):
         torchfits.write_subset(comp, torch.ones(1, 1), (0, 0), hdu="NOPE")
 
 
+def test_refuses_every_whole_file_compression(tmp_path):
+    # Only gzip and bzip2 were refused up front: a zip-wrapped image reached
+    # CFITSIO's open and failed with RuntimeError("Could not open FITS
+    # file"), where update_header refuses it as zip-compressed.
+    import zipfile
+
+    plain = tmp_path / "img.fits"
+    torchfits.write(plain, torch.zeros(4, 4))
+    zipped = tmp_path / "img.fits.zip"
+    with zipfile.ZipFile(zipped, "w") as archive:
+        archive.writestr("img.fits", plain.read_bytes())
+    blob = zipped.read_bytes()
+    with pytest.raises(ValueError, match="zip-compressed as a whole"):
+        torchfits.write_subset(zipped, torch.ones(1, 1), (0, 0))
+    assert zipped.read_bytes() == blob
+
+
 def test_zero_datasum_falls_back_to_a_full_recompute(tmp_path, monkeypatch):
     # 0 mod 2**32-1 has two encodings (+0 for an all-zero data unit, -0
     # otherwise); the incremental update cannot tell them apart.
