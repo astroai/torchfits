@@ -14,7 +14,6 @@ import torchfits
 import torchfits._C as _C
 import torchfits._core as core
 from torchfits._hdu.card import Card, _reassemble_longstr_cards
-from torchfits._io_engine import hdu_api
 from torchfits.header_parser import fast_parse_header, fast_parse_header_cards
 
 CARDS = [
@@ -85,7 +84,7 @@ def test_native_triple_reassembly(fits_path):
     raw = _C.FITSFile(fits_path, 0).read_header(0)
     for rebuilt in (
         _reassemble_longstr_cards(raw),
-        hdu_api._reassemble_longstr_cards([Card(*t) for t in raw]),
+        _reassemble_longstr_cards([Card(*t) for t in raw]),
     ):
         values = {c.key: c.value for c in rebuilt if c.key != "CONTINUE"}
         assert values["L3"] == "x"
@@ -122,7 +121,7 @@ def test_ampersand_before_blanks_still_continues(tmp_path):
     raw = _C.FITSFile(str(path), 0).read_header(0)
     for rebuilt in (
         _reassemble_longstr_cards(raw),
-        hdu_api._reassemble_longstr_cards([Card(*t) for t in raw]),
+        _reassemble_longstr_cards([Card(*t) for t in raw]),
     ):
         assert {c.key: c.value for c in rebuilt}["SVALUE"] == want
     assert core.read_keys(str(path), 0, ["SVALUE"])["SVALUE"] == want

@@ -50,13 +50,13 @@ def _is_string_typed(key: str, value: str) -> bool:
 def _reassemble_longstr_cards(
     cards: Sequence[Union["Card", tuple[Any, ...]]],
 ) -> Union[list[Card], Sequence[Any]]:
-    """Join LONGSTRN ``&``+CONTINUE chains in an ordered card sequence.
+    """Join LONGSTRN ``&``+CONTINUE chains in native card triples.
 
-    ``cpp.open_and_read_headers`` / ``cpp.read_header`` surface parsed
-    ``(key, value, comment)`` triples where a CONTINUE card's raw quoted
-    field rides in its comment slot and the ``&`` chain markers survive in
-    the values. Mirrors ``fast_parse_header_cards`` (the ``read_header``
-    oracle): a string value ending in ``&`` is chain notation and joins the
+    ``cpp.read_header`` surfaces parsed ``(key, value, comment)`` triples
+    where a CONTINUE card's raw quoted field rides in its comment slot and
+    the ``&`` chain markers survive in the values. Header text goes through
+    ``fast_parse_header_cards`` instead, which joins the chains itself; this
+    mirrors it: a string value ending in ``&`` is chain notation and joins the
     CONTINUE card(s) that follow, while the ``&`` is restored verbatim when
     no CONTINUE card continues it. Bare CONTINUE cards append to the
     preceding string-typed card; a CONTINUE card after anything else is
