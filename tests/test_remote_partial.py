@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 import _range_http_server as range_server
 import torchfits
@@ -363,6 +364,33 @@ def test_cutout_of_a_large_image_fetches_only_its_rows(server, www):
         sum(h[2] for h in _hits(log, "/wide.fits", since))
         < 64 * 1024 + 20 * 400_000 / 4
     )
+
+
+def test_cutout_of_an_image_after_pcount_parameters(server, www):
+    # CFITSIO reads an image from after its PCOUNT parameter values; the
+    # range plan started at the data unit, so a cutout fetched rows short
+    # of its own and read zeros where nothing was fetched.
+    base, _log = server
+    array = (np.arange(300 * 400) % 30011).astype(np.int16).reshape(300, 400)
+    params = np.arange(50_000, dtype=">i2").tobytes()
+
+    def hdu(primary: bool) -> bytes:
+        cards = [_card("SIMPLE", True)] if primary else [_card("XTENSION", "IMAGE")]
+        cards += [_card("BITPIX", 16), _card("NAXIS", 2)]
+        cards += [_card("NAXIS1", 400), _card("NAXIS2", 300)]
+        cards += [_card("PCOUNT", 50_000), _card("GCOUNT", 1)]
+        return _hdu_bytes(cards, params + array.astype(">i2").tobytes())
+
+    path = www / "pcount.fits"
+    path.write_bytes(hdu(True) + hdu(False))
+    url = f"{base}/pcount.fits"
+    for index in (0, 1):
+        for x1, y1, x2, y2 in [(3, 200, 40, 230), (390, 290, 400, 300)]:
+            want = torch.from_numpy(array[y1:y2, x1:x2].copy())
+            _same(torchfits.read_subset(str(path), index, x1, y1, x2, y2), want)
+            _same(torchfits.read_subset(url, index, x1, y1, x2, y2), want)
+            with torchfits.open_subset_reader(url, hdu=index) as remote:
+                _same(remote(x1, y1, x2, y2), want)
 
 
 def test_cutout_of_a_wide_image_coalesces_its_rows(server, www):
