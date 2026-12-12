@@ -130,12 +130,12 @@ class FastHeaderParser:
             else:
                 # A text card without a value: a repeat keeps the first.
                 keyword = card[:8].strip()
-                if keyword and keyword not in header:
+                if keyword and (keyword not in header or keyword in _LATEST_WINS):
                     header[keyword] = card[8:].strip()
                 continue
             # A string value is a CONTINUE target unless its name is blank,
             # as for read_header.
-            if keyword not in header:
+            if keyword not in header or keyword in _LATEST_WINS:
                 header[keyword] = value
                 if comment:
                     header[f"{keyword}_COMMENT"] = comment
@@ -288,6 +288,9 @@ def _parse_fits_number(text: str) -> "float | int | None":
 
 
 _find_comment_separator = FastHeaderParser._find_comment_separator
+# Keywords the mapping shows the latest card of, as Header does; any other
+# keyword shows its first. Also for a card named so that is not commentary.
+_LATEST_WINS = ("COMMENT", "HISTORY")
 _parse_string_value = FastHeaderParser._parse_string_value
 _STRING_KEYWORDS = FastHeaderParser._STRING_KEYWORDS
 _COMPLEX_PATTERN = FastHeaderParser._COMPLEX_PATTERN

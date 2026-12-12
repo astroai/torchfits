@@ -185,6 +185,15 @@ CASES: dict[str, list[str | bytes]] = {
         b"HIGHK\xe9  = 1",
         b"HIGHT     text \xe9 here",
     ],
+    # Cards named COMMENT or HISTORY that are not commentary cards still
+    # map to their latest line.
+    "commentary_named_otherwise": [
+        "HISTORY   first",
+        "\tHISTORY second",
+        "COMMENT   one",
+        "HIERARCH COMMENT = 'two'",
+        "COMMENT\t= 3",
+    ],
     "control_chars": [
         "\tTAB    = 'x'",
         "A\tB     = 1",
@@ -273,6 +282,7 @@ EXPECTED: dict[str, dict[str, object]] = {
     "hierarch_empty": {"ESO EMPTY": None, "ESO EMPTY2": None},
     "hierarch_blank_key": {"HIERARCH": 7},
     "high_bit": {"HIGHV": "caf", "HIGHN": 1},
+    "commentary_named_otherwise": {"HISTORY": "second", "COMMENT": "3"},
     "control_chars": {"TAB": "x", "A\tB": 1, "TEXT": "text", "": "blank name"},
     "text_repeated": {"TXTDUP": "first"},
     "hierarch_text_repeated": {"HIERARCH": "NOEQUALS"},
