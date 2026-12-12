@@ -718,10 +718,39 @@ def _arrow_flat_column_values(column: Any) -> Any:
         import numpy
 
         return numpy.array([], dtype="<U1")
+    empty_cells = _all_null_list_cells(pa, column)
+    if empty_cells is not None:
+        return empty_cells
     try:
         return column.to_numpy(zero_copy_only=False)
     except conversion_errors:
         return column.to_pylist()
+
+
+def _all_null_list_cells(pa: Any, column: Any) -> Optional[List[Any]]:
+    """A list column of numbers or booleans whose every cell is null, as
+    empty cells of its element type; None for any other column.
+
+    ``to_numpy`` gives ``[None, ...]``, from which the writer cannot tell the
+    element type: it wrote a character column ('1A'), and a stream then
+    refused the next batch's numbers (``std::bad_cast``).
+    """
+    import numpy as np
+
+    typ = getattr(column, "type", None)
+    if typ is None or not (pa.types.is_list(typ) or pa.types.is_large_list(typ)):
+        return None
+    if len(column) == 0 or column.null_count != len(column):
+        return None
+    value_type = typ.value_type
+    if not (
+        pa.types.is_integer(value_type)
+        or pa.types.is_floating(value_type)
+        or pa.types.is_boolean(value_type)
+    ):
+        return None
+    dtype = np.dtype(value_type.to_pandas_dtype())
+    return [np.empty(0, dtype=dtype) for _ in range(len(column))]
 
 
 def _normalize_table_input(data: Any) -> Any:

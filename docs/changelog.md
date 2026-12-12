@@ -272,6 +272,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Judge every cell of a stream's variable-length batch
 - table: Check a stream's VLA cells after a first batch of None cells
 - io: Keep string columns as strings when a table HDU is written
+- io: Write an all-null Arrow list column as variable-length cells
 
 ## [1.4.0] — 2026-12-06
 
