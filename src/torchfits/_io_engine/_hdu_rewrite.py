@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
+from .._int_codes import CONVENTION_OFFSET
 from .._hdu.tensor_hdu import _image_geometry_keys
 from .._native_arrays import (
     LazyModule,
@@ -521,17 +522,18 @@ def _write_hdus_with_optional_compression(
             if (
                 hasattr(d, "dtype")
                 and dtype_name(d) == "int16"
-                and scale.get("BZERO") == 32768
+                and scale.get("BZERO") == CONVENTION_OFFSET["I"]
                 and scale.get("BSCALE", 1) == 1
             ):
                 # PLIO only stores values in [0, 2**24): hand CFITSIO the
                 # physical uint16 pixels instead of the signed -32768 codes.
+                flip = -CONVENTION_OFFSET["I"]  # the int16 sign bit
                 if is_tensor(d):
-                    hdu_dict["data"] = (d ^ -32768).view(torch.uint16)
+                    hdu_dict["data"] = (d ^ flip).view(torch.uint16)
                 else:
                     import numpy as np
 
-                    hdu_dict["data"] = (d ^ np.int16(-32768)).view(np.uint16)
+                    hdu_dict["data"] = (d ^ np.int16(flip)).view(np.uint16)
             stored: Any = hdu_dict.get("data")
             # int8 and uint8/uint16 pixels always land in range (CFITSIO
             # offsets signed bytes itself); int16/int32 storage may not.

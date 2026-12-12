@@ -13,6 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Tuple
 
+from .._int_codes import CONVENTION_OFFSET
+
+SIGNED_BYTE_ZERO = CONVENTION_OFFSET["B"]  # -128
+
 # Torch-free at import: the CLI (`torchfits compress`) imports this module.
 if TYPE_CHECKING:
     from torch import Tensor
@@ -384,9 +388,9 @@ def integer_values_as_float(data: Any, cards: Any) -> Any:
     if data.dtype == torch.int8:
         # Signed-byte convention: CFITSIO stores the int8 tensor's values as
         # unsigned bytes (value + 128) under BZERO = -128.
-        raw = data.to(torch.int16) + 128
+        raw = data.to(torch.int16) - SIGNED_BYTE_ZERO
         if "BZERO" not in cards:
-            bzero = -128.0
+            bzero = float(SIGNED_BYTE_ZERO)
     values = raw.to(torch.float64) * bscale + bzero
     blank = cards.get("BLANK")
     if blank is not None:

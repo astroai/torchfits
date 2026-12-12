@@ -30,6 +30,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Optional
 
 from torchfits import _posix
+from torchfits._int_codes import OFFSET_CONVENTION
 
 __all__ = ["ImageWriter", "box_runs", "writer"]
 
@@ -46,13 +47,13 @@ class _Abandoned(Exception):
 # CFITSIO's BZERO = -128 convention stores; it is value XOR the sign bit.
 _STORAGE: dict[str, tuple[str, str, Optional[int]]] = {
     "uint8": ("u1", "u1", None),
-    "int8": ("i1", "u1", 0x80),
+    "int8": ("i1", "u1", abs(OFFSET_CONVENTION["int8"][1])),
     "int16": ("i2", ">i2", None),
-    "uint16": ("u2", ">i2", 0x8000),
+    "uint16": ("u2", ">i2", OFFSET_CONVENTION["uint16"][1]),
     "int32": ("i4", ">i4", None),
-    "uint32": ("u4", ">i4", 0x80000000),
+    "uint32": ("u4", ">i4", OFFSET_CONVENTION["uint32"][1]),
     "int64": ("i8", ">i8", None),
-    "uint64": ("u8", ">i8", 0x8000000000000000),
+    "uint64": ("u8", ">i8", OFFSET_CONVENTION["uint64"][1]),
     "float32": ("f4", ">f4", None),
     "float64": ("f8", ">f8", None),
 }

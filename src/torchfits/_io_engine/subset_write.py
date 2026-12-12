@@ -14,10 +14,12 @@ from collections.abc import Sequence
 from typing import Any, Optional, Union
 
 from torchfits import _posix
+from torchfits._int_codes import CODE_BITPIX, CODE_RANGE, CONVENTION_OFFSET, INT64_MIN
 
 __all__ = ["write_subset"]
 
 _STORAGE = {8: "u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
+_BITPIX_CODE = {bits: code for code, bits in CODE_BITPIX.items()}
 _ONES = 0xFFFFFFFF  # the 32-bit ones'-complement sum works modulo 2**32 - 1
 
 
@@ -86,18 +88,18 @@ def _stored_values(
         return np.ascontiguousarray(values, dtype=storage)
 
     bits = abs(bitpix)
-    lo, hi = (0, 255) if bits == 8 else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
+    lo, hi = CODE_RANGE[_BITPIX_CODE[bits]]
     integral_offset = bscale == 1 and float(bzero).is_integer()
     if kind in "iu" and integral_offset:
         # Exact integer path: unsigned / int8 conventions, plain integers.
         zero = int(bzero)
-        if bits == 64 and zero == 2**63:
+        if bits == 64 and zero == CONVENTION_OFFSET["K"]:
             if kind == "i" and arr.size and int(arr.min()) < 0:
                 raise ValueError(
                     "values below 0 cannot be stored in this image "
                     "(BITPIX = 64, BZERO = 2**63 holds 0..2**64-1)"
                 )
-            raw = arr.astype(np.uint64).view(np.int64) ^ np.int64(-(2**63))
+            raw = arr.astype(np.uint64).view(np.int64) ^ np.int64(INT64_MIN)
             return np.ascontiguousarray(raw, dtype=storage)
         if arr.dtype == np.uint64 and arr.size and int(arr.max()) > 2**63 - 1:
             raise ValueError(

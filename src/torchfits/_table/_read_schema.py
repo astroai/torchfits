@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 from typing import Any, Optional
 
 from .. import fits_schema
+from .._int_codes import convention_dtype_of
 from .._errors import UnknownColumnError
 from .._table.utils import _require_pyarrow
 from .._table.write import _resolve_table_hdu_index_and_columns
@@ -447,14 +448,8 @@ def _column_arrow_type(
     is_list = pa.types.is_fixed_size_list(arrow_type)
     if abs(tscal - 1.0) > 1e-5:
         new_elem = pa.float64()
-    elif code == "B" and tzero == -128.0:
-        new_elem = pa.int8()
-    elif code == "I" and abs(tzero - 32768.0) < 1e-5:
-        new_elem = pa.uint16()
-    elif code == "J" and abs(tzero - 2147483648.0) < 1e-5:
-        new_elem = pa.uint32()
-    elif code == "K" and tzero == 9223372036854775808.0:
-        new_elem = pa.uint64()
+    elif (convention := convention_dtype_of(code, tzero)) is not None:
+        new_elem = getattr(pa, convention)()  # int8 / uint16 / uint32 / uint64
     elif tzero != 0.0 or (has_scale_cards and col.tnull is not None):
         new_elem = pa.float64()
     else:

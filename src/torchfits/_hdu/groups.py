@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from .._compression import open_wrapped, sniff
 from .._fits_structure import FitsStructureError, iter_fits_hdus
+from .._int_codes import CODE_BITPIX, CONVENTION_DTYPE, CONVENTION_OFFSET
 from ._repr import render_html_table
 from .header import Header
 
@@ -27,13 +28,15 @@ if TYPE_CHECKING:
 
 _BITPIX_DTYPE = {8: "u1", 16: "i2", 32: "i4", 64: "i8", -32: "f4", -64: "f8"}
 # BZERO of the integer conventions an image read decodes to an integer
-# dtype (with BSCALE = 1), and that dtype: flipping the sign bit of the
-# stored code gives the value.
+# dtype (with BSCALE = 1), the unsigned view of the stored code, and that
+# dtype ("i1", "u2", ...): flipping the sign bit of the code gives the value.
 _CONVENTION_BZERO = {
-    8: (-128.0, "u1", "i1"),
-    16: (32768.0, "u2", "u2"),
-    32: (2147483648.0, "u4", "u4"),
-    64: (9223372036854775808.0, "u8", "u8"),
+    CODE_BITPIX[code]: (
+        float(offset),
+        f"u{CODE_BITPIX[code] // 8}",
+        f"{CONVENTION_DTYPE[code][0]}{CODE_BITPIX[code] // 8}",
+    )
+    for code, offset in CONVENTION_OFFSET.items()
 }
 _BITPIX_KIND = {
     8: "uint8",
