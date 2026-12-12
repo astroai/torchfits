@@ -140,13 +140,16 @@ def _stored_values(
     phys = arr.astype(np.float64)
     codes = np.rint((phys - float(bzero)) / float(bscale))
     nan = np.isnan(codes)
-    if nan.any():
-        if blank is None:
-            raise ValueError(
-                "NaN values need a BLANK card to be stored in an integer image; "
+    if nan.any() and (blank is None or not lo <= blank <= hi):
+        # A BLANK no stored code can equal marks no pixel to the read.
+        raise ValueError(
+            "NaN values need a BLANK card to be stored in an integer image; "
+            + (
                 "this HDU has none"
+                if blank is None
+                else f"this HDU's BLANK = {blank} is outside its stored range"
             )
-        codes[nan] = blank
+        )
     valid = codes[~nan]
     # ``hi + 1`` (a power of two) is exact in float64 where ``hi`` is not:
     # 2**63 compares equal to float(2**63 - 1) and would wrap on the cast.
@@ -157,7 +160,13 @@ def _stored_values(
             "values do not fit this image's stored range after inverse scaling "
             f"(BITPIX = {bitpix}, BSCALE = {bscale}, BZERO = {bzero})"
         )
-    return np.ascontiguousarray(codes.astype(np.int64), dtype=storage)
+    codes[nan] = 0
+    stored = codes.astype(np.int64)
+    if nan.any():
+        # BLANK goes in after the cast: float64 holds no 64-bit code above
+        # 2**53 exactly, and 2**63 - 1 would wrap.
+        stored[nan] = blank
+    return np.ascontiguousarray(stored, dtype=storage)
 
 
 def _placement(

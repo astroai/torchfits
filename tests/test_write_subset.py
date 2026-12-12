@@ -477,3 +477,37 @@ def test_a_zero_bscale_is_refused(tmp_path):
     with pytest.raises(ValueError, match="BSCALE is 0"):
         torchfits.write_subset(path, np.array([7.0]), (0,))
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("bitpix", "blank"), [(16, 99999), (16, -32769), (64, 2**63 - 1), (32, -(2**31))]
+)
+def test_nan_is_stored_as_a_blank_the_read_nulls(tmp_path, bitpix, blank):
+    # NaN was stored as float(BLANK) cast to the storage type: a BLANK
+    # outside it wrapped (99999 in int16 read back as a number), and 2**63 - 1
+    # rounded to 2**63 and wrapped to -2**63.
+    head = [
+        "SIMPLE  =                    T",
+        f"BITPIX  = {bitpix:20d}",
+        "NAXIS   =                    1",
+        "NAXIS1  =                    2",
+        "BSCALE  =                    2",
+        f"BLANK   = {blank:20d}",
+        "END",
+    ]
+    text = "".join(card.ljust(80) for card in head).encode("ascii")
+    text += b" " * (-len(text) % 2880)
+    data = np.array([1, 2], dtype=f">i{bitpix // 8}").tobytes()
+    path = tmp_path / "blank.fits"
+    path.write_bytes(text + data + b"\0" * (-len(data) % 2880))
+    before = path.read_bytes()
+    nan = np.array([np.nan])
+    low, high = -(2 ** (bitpix - 1)), 2 ** (bitpix - 1) - 1
+    if not low <= blank <= high:
+        with pytest.raises(ValueError, match="outside its stored range"):
+            torchfits.write_subset(path, nan, (0,))
+        assert path.read_bytes() == before
+        return
+    torchfits.write_subset(path, nan, (0,))
+    back = torchfits.read(str(path), use_cache=False)
+    assert torch.isnan(back[0]) and back[1].item() == 4.0
