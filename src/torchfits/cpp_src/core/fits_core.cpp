@@ -882,6 +882,9 @@ std::optional<RawPixelSpan> raw_pixel_span(fitsfile* fptr, const std::string& pa
     }
     const FITSfile* f = fptr->Fptr;
     if (f->writemode != READONLY || f->hdutype != IMAGE_HDU || f->compressimg) return std::nullopt;
+    // PCOUNT > 0 puts parameter values in front of the pixels: CFITSIO's
+    // image column (its second) then starts tbcol bytes into the data.
+    if (f->tableptr == nullptr || f->tableptr[1].tbcol != 0) return std::nullopt;
     return RawPixelSpan{static_cast<off_t>(datastart), nbytes};
 }
 

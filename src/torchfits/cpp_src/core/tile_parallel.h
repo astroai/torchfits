@@ -111,7 +111,8 @@ TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();
 // fits_read_img(fptr, datatype, 1, nelements, NaN, out) of the current,
 // uncompressed integer image HDU (BITPIX 8 or 16 as TFLOAT, 32 or 64 as
 // TDOUBLE): its BSCALE/BZERO applied and its BLANK pixels NaN. The stored
-// pixels are pread from `fd` at `data_offset` in pieces on the core pool, and
+// pixels are pread from `fd` at `data_offset` (where raw_pixel_span says they
+// start) in pieces on the core pool, and
 // each piece is swapped and converted by the routines fits_read_img calls
 // (ffswap2..8, fffi1r4/fffi2r4/fffi4r8/fffi8r8) with the HDU's own scale,
 // zero and null value, so the pixels are the same. Only from
