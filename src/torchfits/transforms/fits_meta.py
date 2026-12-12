@@ -74,37 +74,59 @@ def _require_columns(x: Any, who: str) -> Any:
     return x
 
 
-def _read_header_floats(
-    path: str,
-    hdu: int | str,
-    defaults: tuple[tuple[str, float], ...],
-) -> dict[str, float]:
-    """Skinny per-key header reads with standard defaults for absent keys.
+def _read_header_cards(
+    path: str, hdu: int | str, names: tuple[str, ...]
+) -> dict[str, Any]:
+    """Skinny per-key header reads: the keywords of *names* the HDU has.
 
     ``read_keys`` raises ``RuntimeError`` both for an absent keyword (legal —
     BSCALE/BZERO default to 1.0/0.0 per the FITS standard) and for IO/HDU
     failures, which must never be papered over with identity scaling. A
     mandatory keyword (BITPIX) distinguishes the two without matching error
     strings: if it reads back, the HDU is fine and only the requested key is
-    absent. Non-numeric keyword values raise :class:`ValueError`.
+    absent.
     """
     import torchfits
 
-    out: dict[str, float] = {}
-    for name, default in defaults:
+    out: dict[str, Any] = {}
+    for name in names:
         try:
-            raw = torchfits.read_keys(path, [name], hdu=hdu)[name]
+            out[name] = torchfits.read_keys(path, [name], hdu=hdu)[name]
         except RuntimeError:
             torchfits.read_keys(path, ["BITPIX"], hdu=hdu)  # raises on IO errors
-            out[name] = default
-            continue
-        try:
-            out[name] = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"header keyword {name}={raw!r} in {path} is not numeric"
-            ) from exc
     return out
+
+
+def _image_scale(header: Mapping[str, object], where: str = "") -> tuple[float, float]:
+    """BSCALE and BZERO as the image read applies them to stored values.
+
+    The read takes a card as CFITSIO does (``scale_card_number``): an empty
+    BSCALE is 0, and a tile-compressed HDU (``ZIMAGE = T``) also reads a
+    logical and a number in quotes. Any other card that is no number to it
+    (``BSCALE = F``, a quoted ``'2.0'``) counts as the card's default there,
+    which a transform built from the card would not apply: that raises
+    ``ValueError`` (*where* names the file in the message).
+    """
+    from .._hdu.dataview import ABSENT, scale_card_number
+
+    zimage = header.get("ZIMAGE")
+    compressed = zimage is True or (
+        isinstance(zimage, str) and zimage.strip().upper() in {"T", "TRUE"}
+    )
+    pair = []
+    for name, default in (("BSCALE", 1.0), ("BZERO", 0.0)):
+        raw = header.get(name, ABSENT)
+        number = (
+            default if raw is ABSENT else scale_card_number(raw, compressed=compressed)
+        )
+        if number is None:
+            shown = ("T" if raw else "F") if isinstance(raw, bool) else repr(raw)
+            raise ValueError(
+                f"header keyword {name}={shown}{where} is not numeric (the image "
+                f"read applies {name} = {default:g} for it)"
+            )
+        pair.append(number)
+    return pair[0], pair[1]
 
 
 class FITSHeaderScale(FITSTransform):
@@ -167,9 +189,13 @@ class FITSHeaderScale(FITSTransform):
     def from_header(
         cls, header: dict[str, object], *, state: DataState | str | None = None
     ) -> FITSHeaderScale:
-        """Construct from a FITS header dict-like object."""
-        bscale = float(header.get("BSCALE", 1.0))  # type: ignore[arg-type]
-        bzero = float(header.get("BZERO", 0.0))  # type: ignore[arg-type]
+        """Construct from a FITS header dict-like object.
+
+        BSCALE/BZERO are read as the image read takes them; a card that is
+        no number to it (``BSCALE = F``, a quoted ``'2.0'``) raises
+        :class:`ValueError`.
+        """
+        bscale, bzero = _image_scale(header)
         return cls(bscale=bscale, bzero=bzero, state=state)
 
     @classmethod
@@ -183,11 +209,12 @@ class FITSHeaderScale(FITSTransform):
         """Construct from skinny ``read_keys`` (no full header dump).
 
         Absent BSCALE/BZERO cards default to 1.0 / 0.0 (the FITS standard);
-        IO failures and non-numeric keyword values raise instead of silently
-        producing an identity scaler.
+        IO failures and non-numeric keyword values (see :meth:`from_header`)
+        raise instead of silently producing an identity scaler.
         """
-        vals = _read_header_floats(path, hdu, (("BSCALE", 1.0), ("BZERO", 0.0)))
-        return cls(bscale=vals["BSCALE"], bzero=vals["BZERO"], state=state)
+        cards = _read_header_cards(path, hdu, ("BSCALE", "BZERO", "ZIMAGE"))
+        bscale, bzero = _image_scale(cards, f" in {path}")
+        return cls(bscale=bscale, bzero=bzero, state=state)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         identity = self.bscale == 1.0 and self.bzero == 0.0
@@ -510,8 +537,7 @@ class FITSHeaderNormalize(FITSTransform):
         self, header: Mapping[str, object], scale_floats: bool = False
     ) -> None:
         self.bitpix = int(header.get("BITPIX", -32))  # type: ignore[call-overload]
-        self.bscale = float(header.get("BSCALE", 1.0))  # type: ignore[arg-type]
-        self.bzero = float(header.get("BZERO", 0.0))  # type: ignore[arg-type]
+        self.bscale, self.bzero = _image_scale(header)
         self.scale_floats = bool(scale_floats)
 
         info = self._BITPIX_MAP.get(self.bitpix)
@@ -548,13 +574,13 @@ class FITSHeaderNormalize(FITSTransform):
         """Construct from skinny ``read_keys`` (no full header dump).
 
         Absent BSCALE/BZERO cards default to 1.0 / 0.0 (the FITS standard);
-        IO failures and non-numeric keyword values raise instead of silently
+        IO failures and non-numeric keyword values (see
+        :meth:`FITSHeaderScale.from_header`) raise instead of silently
         producing an identity normalization.
         """
-        keys = _read_header_floats(
-            path, hdu, (("BITPIX", -32.0), ("BSCALE", 1.0), ("BZERO", 0.0))
-        )
-        return cls(keys, scale_floats=scale_floats)
+        cards = _read_header_cards(path, hdu, ("BITPIX", "BSCALE", "BZERO", "ZIMAGE"))
+        _image_scale(cards, f" in {path}")  # names the file in the error
+        return cls(cards, scale_floats=scale_floats)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
