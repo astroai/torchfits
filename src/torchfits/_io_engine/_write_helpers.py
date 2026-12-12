@@ -1877,9 +1877,20 @@ def _check_ascii_table_columns(
     """
     import numpy as np
 
+    from ..fits_schema import parse_tform
+
     hint = "; write a binary table (table_type='binary') instead"
     for name, value in table_dict.items():
         meta = schema.get(str(name)) or {}
+        tform = meta.get("format", meta.get("tform"))
+        if (tform is not None and parse_tform(str(tform)).vla) or _has_array_cells(
+            value
+        ):
+            # CFITSIO refused it with an opaque "Failed to create table".
+            raise ValueError(
+                f"column {name!r}: ASCII tables have no variable-length "
+                f"(array) cells{hint}"
+            )
         if meta.get("dim") is not None or meta.get("tdim") is not None:
             raise ValueError(
                 f"column {name!r}: ASCII tables have no TDIM (cell shape){hint}"
@@ -1912,6 +1923,20 @@ def _check_ascii_table_columns(
                 f"{ASCII_INT_EXACT} in magnitude exactly (CFITSIO writes them "
                 f"through float64){hint}"
             )
+
+
+def _has_array_cells(value: Any) -> bool:
+    """Whether a list, tuple or object-array column holds an array cell."""
+    import numpy as np
+
+    if isinstance(value, np.ndarray):
+        if value.dtype != np.object_:
+            return False
+    elif not isinstance(value, (list, tuple)):
+        return False
+    return any(
+        isinstance(cell, (list, tuple, np.ndarray)) or is_tensor(cell) for cell in value
+    )
 
 
 def _past_ascii_int_exact(value: Any) -> bool:

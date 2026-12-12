@@ -152,6 +152,41 @@ def test_ascii_table_refuses_vector_cells_and_tdim(tmp_path, stream, data, schem
     assert not path.exists()
 
 
+def _cells_object_array():
+    out = np.empty(2, dtype=object)
+    out[0], out[1] = np.array([1, 2], np.int16), np.array([3], np.int16)
+    return out
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "data, schema",
+    [
+        ({"k": np.arange(2), "v": [np.array([1, 2]), np.array([3])]}, None),
+        ({"v": _cells_object_array()}, None),
+        ({"v": [[1.5, 2.0], [3.0]]}, None),
+        ({"v": np.arange(2, dtype=np.int32)}, {"v": {"format": "PJ"}}),
+    ],
+    ids=["arrays", "object-array", "lists", "schema-format"],
+)
+def test_ascii_table_refuses_variable_length_cells(tmp_path, stream, data, schema):
+    # CFITSIO refused them with "Failed to create table" (or std::bad_cast).
+    path = tmp_path / "t.fits"
+    with pytest.raises(ValueError, match="'v': ASCII tables have no variable-length"):
+        _write_ascii(str(path), data, stream=stream, schema=schema)
+    assert not path.exists()
+
+
+def test_ascii_insert_column_refuses_a_variable_length_format(tmp_path):
+    path = str(tmp_path / "t.fits")
+    torchfits.table.write(path, {"k": np.arange(2, dtype=np.int16)}, table_type="ascii")
+    before = open(path, "rb").read()
+    cells = [np.array([1, 2], np.int16), np.array([3], np.int16)]
+    with pytest.raises(ValueError, match="'v': ASCII tables have no variable-length"):
+        torchfits.table.insert_column(path, "v", cells, format="1PI")
+    assert open(path, "rb").read() == before
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_ascii_table_drops_header_tdim(tmp_path, stream):
     path = str(tmp_path / "t.fits")
