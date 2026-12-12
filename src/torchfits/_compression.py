@@ -32,6 +32,10 @@ MAGIC_BYTES = 4
 #: The wrappers :func:`open_wrapped` reads and writes.
 STREAMED = ("gzip", "bzip2")
 
+#: The wrappers CFITSIO can decompress (bzip2 named ``.bz2`` on capable
+#: builds, compress named ``.Z``).
+CFITSIO_OPENS = ("gzip", "bzip2", "compress (.Z)")
+
 
 def wrapper_of(head: bytes) -> Optional[str]:
     """The wrapper of a file whose first bytes are *head* (``"gzip"``,

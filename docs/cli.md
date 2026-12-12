@@ -218,7 +218,8 @@ apply) so the walk and the checksums read the same bytes. A truncated file, or
 a compressed stream that ends early or is corrupt, is an I/O error (exit code
 3) naming the HDU that is cut short, even when it carries no checksum keywords
 or `--hdu` selects a different HDU. Other remote schemes (`ftp://`, VOSpace)
-and other compressions (`.Z`, zip) are read by CFITSIO without this walk.
+and Unix compress (`.Z`) files are read by CFITSIO without this walk; a zip,
+pack or LZH file cannot be read (exit code 3).
 
 **`--strict`** reports, per HDU, what `fitsverify` reports as errors and
 warnings about headers and file structure:

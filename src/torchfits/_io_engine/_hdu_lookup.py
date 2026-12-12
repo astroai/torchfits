@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, NoReturn, TypeVar
 
+from .._compression import CFITSIO_OPENS, wrapper_of
 from .._errors import (
     FITSFileNotFoundError,
     FITSFormatError,
@@ -51,11 +52,6 @@ def missing_file_error(path: Any) -> FITSFileNotFoundError | None:
     return FITSFileNotFoundError(f"FITS file not found: {path}")
 
 
-# Magic numbers of the whole-file compressions CFITSIO opens transparently
-# (gzip, Unix compress, bzip2, zip): the format probe does not decompress.
-_COMPRESSED_MAGIC = (b"\x1f\x8b", b"\x1f\x9d", b"\x1f\xa0", b"BZh", b"PK\x03\x04")
-
-
 def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
     """:class:`FITSFormatError` when a local ``path`` is not readable FITS.
 
@@ -63,8 +59,10 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
     start with ``SIMPLE``, or one that ends inside a header or data unit
     (:class:`TruncatedFITSError`) is reported as such instead of CFITSIO's
     status text. A truncation past an integer ``hdu`` is not blamed for a
-    failure on that HDU. Returns ``None`` when the file looks fine, is
-    compressed as a whole, is remote, or cannot be opened.
+    failure on that HDU. A file compressed as a whole in a format CFITSIO
+    cannot decompress (zip, pack, LZH) is named as such. Returns ``None``
+    when the file looks fine, is compressed in a format CFITSIO decompresses
+    (the probe does not decompress), is remote, or cannot be opened.
     """
     if not is_local_fits_path(path):
         return None
@@ -79,8 +77,15 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
                 return FITSFormatError.for_path(
                     base, "is empty (0 bytes), not a FITS file"
                 )
-            if head.startswith(_COMPRESSED_MAGIC):
+            wrapper = wrapper_of(head)
+            if wrapper in CFITSIO_OPENS:
                 return None
+            if wrapper is not None:
+                return FITSFormatError.for_path(
+                    base,
+                    f"is {wrapper}-compressed as a whole, which torchfits cannot "
+                    "read; decompress it first",
+                )
             if not head.startswith(b"SIMPLE  ="):
                 return FITSFormatError.for_path(
                     base,

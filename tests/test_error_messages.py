@@ -515,6 +515,22 @@ def test_gzip_wrapped_file_is_not_probed(tmp_path: Path) -> None:
     assert not isinstance(info.value, FITSFormatError)
 
 
+def test_zip_wrapped_file_is_named(tmp_path: Path) -> None:
+    """CFITSIO takes a zip for compressed but cannot open it; its bare "Could
+    not open FITS file" left out what update_header says: zip-compressed."""
+    import zipfile
+
+    plain = tmp_path / "img.fits"
+    torchfits.write(str(plain), torch.zeros(4, 4))
+    path = tmp_path / "img.fits.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("img.fits", plain.read_bytes())
+    with pytest.raises(FITSFormatError, match="zip-compressed as a whole"):
+        torchfits.read(str(path))
+    with pytest.raises(FITSFormatError, match="zip-compressed as a whole"):
+        torchfits.open(str(path))
+
+
 @pytest.mark.parametrize(
     "error",
     [

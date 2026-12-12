@@ -191,6 +191,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Keep a bzip2 file compressed when an edit rewrites it
 - cache: Derive the fits layout from a bzip2-wrapped file
 - io: Refuse every whole-file compression before an in-place edit
+- io: Name a zip, pack or LZH file in the read error
 
 ## [1.4.0] — 2026-12-06
 
