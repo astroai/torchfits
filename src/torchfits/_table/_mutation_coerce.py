@@ -42,6 +42,19 @@ def _flat_cells(value: Any) -> Any:
     return value.reshape(value.shape[0], math.prod(value.shape[1:]))
 
 
+def _writable_contiguous(value: Any, dtype: Any = None) -> "np.ndarray":
+    """*value* as a C-contiguous, writable numpy array (of *dtype* if given).
+
+    The native row writers do not take a read-only array: an Arrow column's
+    ``to_numpy`` view or a ``np.frombuffer`` array failed with
+    ``RuntimeError: std::bad_cast``. Copied only when it is read-only.
+    """
+    import numpy as np
+
+    out = np.ascontiguousarray(value, dtype=dtype)
+    return out if out.flags.writeable else out.copy()
+
+
 def _ensure_dtype_maps() -> None:
     """Fill ``_VLA_DTYPE_MAP`` / ``_COMPLEX_DTYPE_MAP`` once (numpy-backed)."""
     global _VLA_DTYPE_MAP, _COMPLEX_DTYPE_MAP
@@ -903,7 +916,7 @@ def _coerce_table_column_array(
     if not arr.dtype.isnative:
         # A big-endian (astropy) column: the native writer takes native order.
         arr = arr.astype(arr.dtype.newbyteorder("="))
-    return np.ascontiguousarray(arr)
+    return _writable_contiguous(arr)
 
 
 def _coerce_table_string_values(
@@ -1055,7 +1068,7 @@ def _coerce_table_vla_values(
 
     if dtype.kind in "iu" and code in CODE_RANGE:
         _check_vla_integers(name, cells, dtype)
-    return [np.ascontiguousarray(cell, dtype=dtype) for cell in cells]
+    return [_writable_contiguous(cell, dtype) for cell in cells]
 
 
 def _check_vla_integers(name: str, cells: list[Any], dtype: Any) -> None:
@@ -1189,7 +1202,7 @@ def _coerce_table_complex_values(
         raise ValueError(
             f"Column '{name}' has {arr.shape[0]} rows, expected {expected_rows}"
         )
-    return np.ascontiguousarray(arr)
+    return _writable_contiguous(arr)
 
 
 # -- column format inference (from write section) --------------------------------

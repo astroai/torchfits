@@ -267,6 +267,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - cli: Read a remote probe's header as read_header does
 - table: Compare TFORM V cells as unsigned in the filtered scan
 - table: Gather TFORM V columns on the buffered table read
+- table: Accept read-only arrays in append, insert and update rows
 
 ## [1.4.0] — 2026-12-06
 
