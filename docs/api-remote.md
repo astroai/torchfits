@@ -353,7 +353,10 @@ backoff and full jitter, honouring `Retry-After`; HTTP and object-store
 transfers resume from the partial file (`If-Range` / `If-Match` on the ETag,
 so a changed source restarts instead of mixing versions). Missing objects,
 `401`/`403` (including expired credentials) and other client errors fail at
-once with `FileNotFoundError` or `PermissionError`.
+once with `FileNotFoundError` or `PermissionError`. VOSpace (`vos:`,
+`vault:`) copies follow the same policy: the `vos` client's transfer errors,
+dropped connections, timeouts and `5xx` are retried, a missing node raises
+`FileNotFoundError` and refused credentials `SourceAuthError`.
 The byte-range requests of partial reads (`torchfits.read(url)`,
 `read_subset`, the header readers, table reads and scans) follow the same
 policy: a dropped connection, a truncated or stalled body, `429` and `5xx`
