@@ -334,7 +334,9 @@ def _preserved_table_tform_cards(
       decoded to floats) does not keep its TFORM either.
     * ``schema_formats`` -- spellings the writer must lay down itself
       because the derived layout differs in bytes: 'rX' bits from a bool
-      payload, a wider 'wA' than the longest string.
+      payload, a wider 'wA' than the longest string, and 'wA' over the
+      (rows, width) uint8 matrix a string column reads back as (an ASCII
+      table's 'Aw' too; see _char_matrices_as_strings).
     * ``stale_keys`` -- per-column annotation cards (TDIM/TNULL/TUNIT/...)
       describing a column that is no longer at that position or whose cells
       changed.
@@ -349,6 +351,7 @@ def _preserved_table_tform_cards(
     formats: Dict[str, str] = {}
     stale: set[str] = set()
     ncols = len(prepared_data)
+    ascii_source = str(src.get("XTENSION", "")).strip().upper() == "TABLE"
     for key in src.keys():
         ku = str(key).upper()
         for prefix in ("TDIM", "TNULL", *_TABLE_COLUMN_ANNOTATION_PREFIXES):
@@ -383,7 +386,20 @@ def _preserved_table_tform_cards(
                     keep = True
                 elif s_code == "A" and is_u8_matrix and s_repeat == d_repeat:
                     # Strings read back as (rows, width) uint8: same bytes.
+                    # The writer derives 'wB' from them and the replay never
+                    # relabels a layout, so the caller lays them down as
+                    # fixed-width strings (_char_matrices_as_strings).
                     keep = True
+                    if not s_rest and s_repeat > 0:
+                        formats[str(name)] = str(tform).strip()
+                elif (
+                    ascii_source
+                    and s_code == "A"
+                    and is_u8_matrix
+                    and s_rest.strip() == str(d_repeat)
+                ):
+                    # An ASCII table's 'Aw' field, written as binary 'wA'.
+                    formats[str(name)] = f"{d_repeat}A"
                 elif s_code == "X" and d_code == "L" and s_repeat == d_repeat:
                     keep = True
                     formats[str(name)] = str(tform).strip()
@@ -411,6 +427,48 @@ def _preserved_table_tform_cards(
                 # TDIM still describes the cell shape.
                 stale.discard(f"TDIM{i}")
     return cards, formats, stale
+
+
+def _char_matrices_as_strings(
+    prepared_data: Dict[str, Any], formats: Dict[str, str]
+) -> tuple[Dict[str, Any], Dict[str, str]]:
+    """``(data, formats)`` with each (rows, width) uint8 column that
+    *formats* lays down as 'wA' given as fixed-width byte strings.
+
+    A string column reads back as such a matrix. The writer refuses it under
+    an 'A' format and derives 'wB' without one, so a table HDU copied from a
+    file stored its strings as byte vectors. The writer takes printable
+    ASCII only (NUL padding ends a cell): a matrix holding other bytes stays
+    one and loses its format (it is laid down as 'wB', its bytes kept).
+    """
+    import numpy as np
+
+    data = dict(prepared_data)
+    kept = dict(formats)
+    for name, tform in formats.items():
+        parsed = _parse_binary_tform(tform)
+        value = data.get(name)
+        if (
+            value is None
+            or parsed is None
+            or parsed[1] != "A"
+            or getattr(value, "ndim", 0) != 2
+        ):
+            continue
+        arr = value.detach().cpu().numpy() if is_tensor(value) else np.asarray(value)
+        if arr.dtype != np.uint8:
+            continue
+        # A cell ends at its last non-NUL byte; the NULs after it are padding.
+        text = np.flip(
+            np.logical_or.accumulate(np.flip(arr != 0, axis=1), axis=1), axis=1
+        )
+        if arr.shape[1] < 1 or np.any(text & ((arr < 32) | (arr > 126))):
+            del kept[name]
+            continue
+        width = int(arr.shape[1])
+        cells = np.ascontiguousarray(arr).view(np.dtype(f"S{width}"))
+        data[name] = cells.reshape(arr.shape[0])
+    return data, kept
 
 
 def _cpp_header_mapping(header: Header) -> Dict[str, Any]:

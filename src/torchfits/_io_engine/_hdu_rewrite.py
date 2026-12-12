@@ -60,6 +60,7 @@ from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from ._write_helpers import (
     _COMPRESSION_CARD_KEYS,
     _COMPRESSION_CARD_PREFIXES,
+    _char_matrices_as_strings,
     _cpp_header_mapping,
     _filter_header_cards,
     _is_indexed_header_key,
@@ -283,6 +284,7 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         # layout; decoded scaled columns re-derive instead. Bit and
         # wide string spellings are laid down by the writer via the schema.
         preserved, formats, stale = _preserved_table_tform_cards(hdu.header, raw_data)
+        raw_data, formats = _char_matrices_as_strings(raw_data, formats)
         if formats:
             schema = {
                 name: {
