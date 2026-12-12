@@ -513,20 +513,19 @@ def _geometry(packed: Sequence[str], plain: Sequence[str]) -> _TableGeometry:
 
 def _stored_limit(src: str) -> Optional[int]:
     """Upper bound of the bytes ``src`` can hold (None: unknown)."""
+    from .._compression import sniff
+
     try:
         size = os.path.getsize(src)
-        with open(src, "rb") as f:
-            magic = f.read(2)
+        wrapper = sniff(src)
     except (OSError, TypeError, ValueError):
         return None
     # CFITSIO expands a wrapped file in memory: its FITS bytes exceed the
     # file size by up to the wrapper's ratio (deflate: 1032:1; compress and
     # bzip2 have no useful bound).
-    if magic == b"\x1f\x8b":
+    if wrapper == "gzip":
         return size * 1032
-    if magic in (b"\x1f\x9d", b"BZ"):
-        return None
-    return size
+    return size if wrapper is None else None
 
 
 def _check_plausible(

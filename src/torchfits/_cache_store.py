@@ -38,10 +38,8 @@ and never fetches.
 
 from __future__ import annotations
 
-import bz2
 import errno
 import fnmatch
-import gzip
 import hashlib
 import io
 import json
@@ -66,6 +64,7 @@ except ImportError:  # e.g. Windows: isolation comes from unique temp names
     _fcntl = None  # type: ignore[assignment]
 
 from torchfits import _posix
+from torchfits._compression import WRAPPER_MAGIC, open_wrapped, wrapper_of
 from torchfits._fits_structure import FITS_BLOCK, FITS_CARD
 from torchfits._fits_structure import FitsStructureError as _FitsStructureError
 from torchfits._fits_structure import hdu_data_size as _hdu_data_size
@@ -638,17 +637,9 @@ def _unlink(path: str | Path) -> None:
 # --------------------------------------------------------------------------
 # Payload validation (complete FITS, DATASUM).
 
-# Leading bytes of a body CFITSIO can open: a FITS primary header, or a
-# whole-file compression wrapper it decompresses (gzip, bzip2, Unix compress,
-# pack, pkzip).
-FITS_PAYLOAD_MAGIC = (
-    b"SIMPLE  =",
-    b"\x1f\x8b",
-    b"BZh",
-    b"\x1f\x9d",
-    b"\x1f\x1e",
-    b"PK\x03\x04",
-)
+# Leading bytes of a FITS body: a primary header, or a whole-file compression
+# wrapper (not an HTML error page).
+FITS_PAYLOAD_MAGIC = (b"SIMPLE  =", *WRAPPER_MAGIC)
 
 
 def looks_like_fits_payload(path: Path) -> bool:
@@ -657,7 +648,7 @@ def looks_like_fits_payload(path: Path) -> bool:
             head = handle.read(9)
     except OSError:
         return False
-    return any(head.startswith(magic) for magic in FITS_PAYLOAD_MAGIC)
+    return head.startswith(FITS_PAYLOAD_MAGIC)
 
 
 @contextmanager
@@ -666,19 +657,21 @@ def _open_fits_body(path: Path, head: bytes) -> Iterator[Any]:
 
     *head* is the file's leading bytes; a zip yields its first member.
     """
-    if head.startswith((b"\x1f\x8b", b"BZh")):
-        opener: Any = gzip.open if head.startswith(b"\x1f\x8b") else bz2.open
-        with opener(path, "rb") as stream:
-            yield stream
-    elif head.startswith(b"PK\x03\x04"):
+    wrapper = wrapper_of(head)
+    if wrapper == "zip":
         with zipfile.ZipFile(path) as archive:
             members = archive.infolist()
             if not members:
                 raise _FitsStructureError("empty zip archive")
             with archive.open(members[0]) as stream:
                 yield stream
-    else:
+        return
+    unwrapped = open_wrapped(path, wrapper)
+    if unwrapped is None:
         yield None
+        return
+    with unwrapped:
+        yield unwrapped
 
 
 def verify_fits_payload(path: Path, *, framed: bool) -> None:
@@ -1258,7 +1251,7 @@ def _validate_payload(
         raise OSError(f"{shown}: download produced no file") from None
     with handle:
         head = handle.read(9)
-        magic = any(head.startswith(m) for m in FITS_PAYLOAD_MAGIC)
+        magic = head.startswith(FITS_PAYLOAD_MAGIC)
         plain = head.startswith(b"SIMPLE  =")
         if source.require_fits_magic and not magic:
             # A 200 error page (CDN outage, login wall, quota notice) is

@@ -12,12 +12,11 @@ PyTorch is imported when the tensors are built.
 
 from __future__ import annotations
 
-import bz2
-import gzip
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
+from .._compression import open_wrapped, sniff
 from .._fits_structure import FitsStructureError, iter_fits_hdus
 from ._repr import render_html_table
 from .header import Header
@@ -195,12 +194,9 @@ class RandomGroups:
 
 
 def _open_stream(path: str) -> Any:
-    with open(path, "rb") as probe:
-        magic = probe.read(3)
-    if magic[:2] == b"\x1f\x8b":
-        return gzip.open(path, "rb"), None
-    if magic == b"BZh":
-        return bz2.open(path, "rb"), None
+    stream = open_wrapped(path, sniff(path))
+    if stream is not None:
+        return stream, None
     handle = open(path, "rb")
     return handle, os.fstat(handle.fileno()).st_size
 

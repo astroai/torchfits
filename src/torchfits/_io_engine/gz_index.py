@@ -21,6 +21,8 @@ import threading
 from collections import OrderedDict
 from typing import Any, List, Optional, Tuple
 
+from .._compression import sniff
+
 _MAX_ENTRIES = 64
 _MAX_ENTRY_HEADER_BYTES = 8 * 1024 * 1024
 
@@ -51,8 +53,7 @@ def _eligible(path: Any) -> bool:
     if "://" in path or path.startswith("!"):
         return False
     try:
-        with open(path, "rb") as fh:
-            return fh.read(2) == b"\x1f\x8b"
+        return sniff(path) == "gzip"
     except OSError:
         return False
 

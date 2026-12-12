@@ -20,7 +20,6 @@ tensor runtime.
 from __future__ import annotations
 
 from torchfits._errors import TorchFitsError
-import bz2
 import gzip
 import os
 import re
@@ -29,6 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterator
 
+from ._compression import open_wrapped, wrapper_of
 from ._fits_structure import (
     BINARY_TABLE_XTENSIONS,
     FITS_BLOCK,
@@ -66,15 +66,10 @@ def open_fits_stream(
     """
     with open(path, "rb") as probe:
         magic = probe.read(9)
-    if magic[:2] == b"\x1f\x8b":
-        with gzip.open(path, "rb") as stream:
-            with _decompression_errors():
-                yield stream, None
-        return
-    if magic[:3] == b"BZh":
-        with bz2.open(path, "rb") as stream:
-            with _decompression_errors():
-                yield stream, None
+    unwrapped = open_wrapped(path, wrapper_of(magic))
+    if unwrapped is not None:
+        with unwrapped as stream, _decompression_errors():
+            yield stream, None
         return
     if not magic.startswith(b"SIMPLE  ="):
         raise NotFitsBytes(str(path))

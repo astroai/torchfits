@@ -10,11 +10,10 @@ assemble the output from byte ranges, and publish it atomically.
 
 from __future__ import annotations
 
-import bz2
-import gzip
 import os
 from typing import IO, Iterable, List, Optional, Sequence, Tuple, Union
 
+from .._compression import open_wrapped, sniff
 from ._file_ops import (
     _atomic_replace_target,
     _invalidate_written_target,
@@ -30,14 +29,10 @@ Piece = Union[bytes, Tuple[str, int, Optional[int]]]
 
 
 def open_fits_bytes(path: str) -> IO[bytes]:
-    """Binary stream of the FITS bytes at ``path`` (gunzipped for gzip files)."""
-    with open(path, "rb") as fh:
-        magic = fh.read(3)
-    if magic[:2] == b"\x1f\x8b":
-        return gzip.open(path, "rb")  # type: ignore[return-value]
-    if magic == b"BZh":
-        return bz2.open(path, "rb")
-    return open(path, "rb")
+    """Binary stream of the FITS bytes at ``path`` (decompressed for gzip and
+    bzip2 files)."""
+    stream = open_wrapped(path, sniff(path))
+    return open(path, "rb") if stream is None else stream
 
 
 def _header_cards(raw: bytes) -> List[str]:

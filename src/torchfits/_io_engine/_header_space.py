@@ -16,6 +16,7 @@ import os
 import shutil
 from typing import Any, Callable, Iterable, Mapping
 
+from .._compression import MAGIC_BYTES, wrapper_of
 from .._fits_structure import FITS_BLOCK, FITS_CARD, FitsStructureError, iter_fits_hdus
 
 _COMMENTARY = frozenset({"HISTORY", "COMMENT", ""})
@@ -31,7 +32,7 @@ def header_free_cards(path: str, hdu: int) -> int | None:
     """
     try:
         with open(path, "rb") as handle:
-            if handle.read(2) in (b"\x1f\x8b", b"BZ"):
+            if wrapper_of(handle.read(MAGIC_BYTES)) is not None:
                 return None
             handle.seek(0)
             size = os.fstat(handle.fileno()).st_size
