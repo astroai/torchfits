@@ -277,6 +277,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Write an all-null Arrow list column as variable-length cells
 - cli: Refuse a vos: probe before spawning when vos is missing
 - table: Refuse in-place table edits of a file compressed as a whole
+- table: Read TFORM V cells from raw rows on the per-column path
 
 ## [1.4.0] — 2026-12-06
 

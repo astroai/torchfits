@@ -191,6 +191,10 @@ private:
         long start_row, long num_rows,
         std::unordered_map<int, ColumnData>& result,
         int data_fd);
+    void read_columns_tblbytes(
+        const std::vector<int>& col_indices,
+        long start_row, long num_rows,
+        std::unordered_map<int, ColumnData>& result);
     void extract_column_data(const uint8_t* buffer, long num_rows, const ColumnInfo& col, uint8_t* dest,
                              bool allow_parallel = true);
 

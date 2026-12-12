@@ -73,7 +73,17 @@ void TableReader::read_columns_buffered(
         read_columns_pread_tiled(col_indices, start_row, num_rows, result, data_fd);
         return;
     }
+    read_columns_tblbytes(col_indices, start_row, num_rows, result);
+}
 
+// Whole rows through CFITSIO (fits_read_tblbytes) a chunk at a time, each
+// requested column gathered out of them with its byte swap: the buffered
+// read without a raw fd (borrowed handle, compressed or remote input), and
+// the columns fits_read_col cannot read (read_columns).
+void TableReader::read_columns_tblbytes(
+    const std::vector<int>& col_indices,
+    long start_row, long num_rows,
+    std::unordered_map<int, ColumnData>& result) {
     // 16MB chunk target, then align with CFITSIO's suggested table row buffer.
     // Clamp to the requested row window so small tables do not allocate a full
     // 16 MiB scratch (visible as rss when mmap/cache are off in scorecard).
@@ -108,8 +118,6 @@ void TableReader::read_columns_buffered(
     }
     std::vector<uint8_t>& buffer = scratch_buffer_;
 
-    // No raw fd (borrowed handle, compressed or remote input): read whole
-    // rows through CFITSIO a chunk at a time and de-interleave them.
     long rows_done = 0;
     while (rows_done < num_rows) {
         const long rows = std::min(rows_per_chunk, num_rows - rows_done);

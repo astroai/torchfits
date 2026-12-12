@@ -2,12 +2,17 @@
 
 A '1V' column reads as uint32 (test_hostile_table_geometry). The other
 native paths must agree: the filtered scan compares the cells as unsigned,
-and the non-mmap read gathers them like any 4-byte column.
+the non-mmap read gathers them like any 4-byte column, and a read that
+leaves its columns to fits_read_col (which has no V reader) still takes
+the V cells from the raw rows.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -123,3 +128,91 @@ def test_non_mmap_read_gathers_v_cells(tmp_path):
         assert {k: v.tolist() for k, v in got.items()} == {
             k: v[first : first + rows] for k, v in want.items()
         }
+
+
+def _v_table_beside(path: Path, sibling: str) -> str:
+    """'1V' next to a column the reader leaves to fits_read_col: bits,
+    complex or a variable-length array (row i holds i elements)."""
+    n = len(V_VALUES)
+    heap = b""
+    if sibling == "8X":
+        cells: object = [1, 2, 3, 4, 255]
+        cell_dtype: object = "u1"
+    elif sibling == "1C":
+        cells = [complex(i, -i) for i in range(n)]
+        cell_dtype = ">c8"
+    else:
+        cells, cell_dtype = [], (">i4", 2)
+        for i in range(n):
+            cells.append((i, len(heap)))
+            heap += np.arange(i, dtype=">i4").tobytes()
+    rows = np.zeros(n, dtype=[("V", ">u4"), ("S", cell_dtype)])
+    rows["V"] = V_VALUES
+    rows["S"] = cells
+    primary = _header([_card("SIMPLE", True), _card("BITPIX", 8), _card("NAXIS", 0)])
+    extension = _header(
+        [
+            _card("XTENSION", "BINTABLE"),
+            _card("BITPIX", 8),
+            _card("NAXIS", 2),
+            _card("NAXIS1", rows.itemsize),
+            _card("NAXIS2", n),
+            _card("PCOUNT", len(heap)),
+            _card("GCOUNT", 1),
+            _card("TFIELDS", 2),
+            _card("TTYPE1", "V"),
+            _card("TFORM1", "1V"),
+            _card("TTYPE2", "S"),
+            _card("TFORM2", sibling),
+        ]
+    )
+    data = rows.tobytes() + heap
+    path.write_bytes(primary + extension + data + b"\0" * (-len(data) % _BLOCK))
+    return str(path)
+
+
+@pytest.mark.parametrize("sibling", ["8X", "1C", "1PJ"])
+def test_v_cells_read_beside_a_cfitsio_column(tmp_path, sibling):
+    # A bit, complex or VLA column keeps the whole read on fits_read_col,
+    # which cannot read a V column: every non-mmap read and table.scan
+    # raised "Failed to read column V: bad binary table datatype".
+    path = _v_table_beside(tmp_path / "v.fits", sibling)
+    for got in (
+        cpp.read_fits_table(path, 1)["V"],
+        torchfits.table.read_torch(path, hdu=1, mmap=False)["V"],
+        torchfits.table.read_torch(path, hdu=1, mmap=False, start_row=2, num_rows=3)[
+            "V"
+        ],
+    ):
+        assert got.dtype == torch.uint32
+        want = V_VALUES[1:4] if len(got) == 3 else V_VALUES
+        assert got.tolist() == want
+    assert len(torchfits.table.read_torch(path, hdu=1, mmap=False)["S"]) == 5
+    if sibling != "1C":  # the Arrow APIs refuse complex columns
+        batches = list(torchfits.table.scan(path, hdu=1, batch_size=2))
+        assert [v for b in batches for v in b["V"].to_pylist()] == V_VALUES
+
+
+_BUFFERED_OFF = """
+import sys, torchfits, torchfits._C as cpp
+path = sys.argv[1]
+rows = cpp.read_fits_table_rows(path, 1, ["V", "I"], 2, 3, False)
+full = torchfits.table.read_torch(path, hdu=1, mmap=False)
+print(rows["V"].dtype, rows["V"].tolist(), full["V"].tolist(), full["I"].tolist())
+"""
+
+
+def test_v_cells_read_with_buffered_reads_off(tmp_path):
+    # TORCHFITS_TABLE_BUFFERED=0 reads every column with fits_read_col.
+    path = _v_table(tmp_path / "v.fits")
+    env = dict(os.environ, TORCHFITS_TABLE_BUFFERED="0")
+    out = subprocess.run(
+        [sys.executable, "-c", _BUFFERED_OFF, path],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout.split(" ", 1)
+    assert out[0] == "torch.uint32"
+    assert out[1].strip() == f"{V_VALUES[1:4]} {V_VALUES} {I_VALUES}"
