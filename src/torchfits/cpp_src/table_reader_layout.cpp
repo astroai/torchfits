@@ -669,10 +669,11 @@ void TableReader::validate_physical_table_extent() const {
     const LONGLONG file_size = internal::checked_nonnegative_cast<LONGLONG>(
         st.st_size, "Invalid table geometry: physical file size");
     if (required > file_size) {
-        throw std::runtime_error(
+        throw TableDataTruncated(
             "Invalid table geometry: declared HDU data extent " +
             std::to_string(required) + " exceeds physical file size " +
-            std::to_string(file_size));
+            std::to_string(file_size),
+            filename_, hdu_num_);
     }
 }
 

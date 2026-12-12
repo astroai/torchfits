@@ -5,13 +5,16 @@ A copy that stops inside the fill, or never wrote it, reads like the whole
 file. A copy that stops inside the declared data raises TruncatedFITSError
 on every read path. See GitHub #296.
 
-Before 1.4.1, small and scaled images and cutouts failed with
-``status=108``, because CFITSIO loads its I/O buffer a whole record at a
-time (extern/patches/cfitsio-4.7.0-partial-final-record.patch).
+Before 1.4.1:
+- small and scaled images and cutouts failed with ``status=108``, because
+  CFITSIO loads its I/O buffer a whole record at a time
+  (extern/patches/cfitsio-4.7.0-partial-final-record.patch);
+- the table readers raised a bare RuntimeError for a cut data unit.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,7 @@ import pytest
 import torch
 
 import torchfits
+import torchfits.table as table
 from torchfits._errors import TruncatedFITSError
 from torchfits._fits_structure import iter_fits_hdus
 from torchfits.hdu import RandomGroups
@@ -172,6 +176,90 @@ def test_cutout_of_image_cut_inside_its_fill(tmp_path: Path) -> None:
                     torchfits.read_subset(path, 0, *box),
                     torchfits.read_subset(str(whole), 0, *box),
                 )
+
+
+def _polars(path: str) -> Any:
+    pytest.importorskip("polars")
+    return table.read_polars(path, hdu=1)
+
+
+def _astropy(path: str) -> Any:
+    pytest.importorskip("astropy")
+    return table.read_astropy(path, hdu=1)
+
+
+TABLE_READS: dict[str, Callable[[str], Any]] = {
+    "table.read": lambda p: table.read(p, hdu=1),
+    "table.read mmap=False": lambda p: table.read(p, hdu=1, mmap=False),
+    "table.read where": lambda p: table.read(p, hdu=1, where="A > 0"),
+    "table.read rows": lambda p: table.read(p, hdu=1, rows=[0, 2]),
+    "read_arrow": lambda p: table.read_arrow(p, hdu=1),
+    "read_torch": lambda p: table.read_torch(p, hdu=1),
+    "read_polars": _polars,
+    "read_astropy": _astropy,
+    "scan": lambda p: list(table.scan(p, hdu=1)),
+    "scan_torch": lambda p: list(table.scan_torch(p, hdu=1)),
+    "reader": lambda p: list(table.reader(p, hdu=1)),
+    "torchfits.read": lambda p: torchfits.read(p, hdu=1),
+}
+
+
+@pytest.fixture
+def table_cuts(tmp_path: Path) -> dict[str, str]:
+    path = tmp_path / "table.fits"
+    table.write(
+        str(path),
+        {"A": np.arange(3, dtype=np.int32), "B": np.array([1.5, 2.5, 3.5])},
+        overwrite=True,
+    )
+    return {"whole": str(path), **_cuts(path)}
+
+
+@pytest.mark.parametrize("name", list(TABLE_READS))
+def test_table_cut_inside_its_fill_reads(table_cuts: dict[str, str], name: str) -> None:
+    read = TABLE_READS[name]
+    read(table_cuts["fill"])
+    read(table_cuts["unfilled"])
+
+
+def test_table_cut_inside_its_fill_reads_whole(table_cuts: dict[str, str]) -> None:
+    expected = table.read(table_cuts["whole"], hdu=1)
+    for name in ("fill", "unfilled"):
+        got = table.read(table_cuts[name], hdu=1)
+        for column in ("A", "B"):
+            np.testing.assert_array_equal(
+                np.asarray(got[column]), np.asarray(expected[column])
+            )
+
+
+@pytest.mark.parametrize("name", list(TABLE_READS))
+def test_table_cut_inside_its_data_is_truncated(
+    table_cuts: dict[str, str], name: str
+) -> None:
+    path = table_cuts["data"]
+    with pytest.raises(TruncatedFITSError, match="truncated") as info:
+        TABLE_READS[name](path)
+    assert info.value.hdu == 1
+    assert info.value.path == path
+
+
+def test_ascii_table_cut_inside_its_fill(tmp_path: Path) -> None:
+    path = tmp_path / "ascii.fits"
+    table.write(
+        str(path),
+        {"X": np.arange(5, dtype=np.int32), "S": np.array(list("abcde"))},
+        overwrite=True,
+        table_type="ascii",
+    )
+    expected = table.read(str(path), hdu=1)
+    cuts = _cuts(path)
+    for name in ("fill", "unfilled"):
+        got = table.read(cuts[name], hdu=1)
+        np.testing.assert_array_equal(np.asarray(got["X"]), np.asarray(expected["X"]))
+        assert list(got["S"]) == list(expected["S"])
+    for read in (table.read, torchfits.read):
+        with pytest.raises(TruncatedFITSError):
+            read(cuts["data"], hdu=1)
 
 
 def test_random_groups_cut_inside_their_fill(tmp_path: Path) -> None:

@@ -210,6 +210,12 @@ Check the items below if you read ASCII tables, unsigned images that have a
   leaves the fill out. 1.4.0 read the larger images of such a file, but
   failed on small float images, scaled images and cutouts with
   `RuntimeError` (`status=108`).
+- The table readers raise `TruncatedFITSError`, with its `hdu` set, for a
+  table whose data unit is cut short, as `read` and `read_torch` already
+  did. This covers `table.read`, `read_arrow`, `read_polars`,
+  `read_astropy`, `scan`, `scan_torch`, `reader`, and `where=` and `rows=`
+  reads. 1.4.0 raised a bare `RuntimeError`. `TruncatedFITSError` is a
+  `RuntimeError`, and its message still contains "Invalid table geometry".
 
 **Errors**
 

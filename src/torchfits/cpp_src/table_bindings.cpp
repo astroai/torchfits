@@ -823,6 +823,29 @@ void with_handle_table_reader(nb::object file_obj, int hdu_num, F&& fn) {
 void bind_table(nb::module_& m) {
     nb::exception<torchfits::TableReaderUnsupported>(
         m, "TableReaderUnsupportedError", PyExc_RuntimeError);
+    // A cut table raises torchfits.TruncatedFITSError, as a cut image or
+    // header does (_hdu_lookup.format_error). Every table reader (read,
+    // scan, where=, rows=, ...) meets this check, so callers catch one type
+    // for a cut file. RuntimeError if the error class cannot be imported.
+    nb::register_exception_translator([](const std::exception_ptr& p, void*) {
+        try {
+            std::rethrow_exception(p);
+        } catch (const torchfits::TableDataTruncated& e) {
+            try {
+                nb::object cls =
+                    nb::module_::import_("torchfits._errors").attr("TruncatedFITSError");
+                nb::object err = cls.attr("for_path")(
+                    e.path,
+                    "is truncated (HDU " + std::to_string(e.hdu) + ": " + e.what() +
+                        "): it is shorter than its headers declare, usually an "
+                        "interrupted download or copy; fetch or copy it again");
+                err.attr("hdu") = e.hdu;
+                PyErr_SetObject(cls.ptr(), err.ptr());
+            } catch (const nb::python_error&) {
+                PyErr_SetString(PyExc_RuntimeError, e.what());
+            }
+        }
+    });
     nb::class_<torchfits::TableReader>(m, "TableReader")
         .def("__init__", [](torchfits::TableReader* self, const std::string& filename, int hdu_num) {
             new (self) torchfits::TableReader(filename, hdu_num);
