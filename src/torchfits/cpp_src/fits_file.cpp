@@ -208,7 +208,6 @@ void FITSFile::publish_compressed(int hdu_num, bool compressed) const {
 
 void FITSFile::close() {
     std::lock_guard<std::recursive_mutex> lock(io_mutex_);
-    close_raw_fd();
     const bool was_open = fptr_ != nullptr && fptr_owner_ != nullptr;
     const bool borrowed = was_open && fptr_owner_.use_count() > 1;
     // A write handle that never got an HDU: CFITSIO reports closing it as
@@ -403,28 +402,9 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
     meta.scale = get_scale_info(hdu_num, bitpix);
     meta.compressed = is_compressed_image_cached(hdu_num);
 
-    // Raw pread/mmap go through this read-only handle's own descriptor when
-    // it has one: that is the file the geometry above came from, whatever has
-    // happened to the path since. (A write handle may hold blocks CFITSIO has
-    // not flushed; it reads through CFITSIO.)
     std::shared_ptr<detail::RawFdHolder> fd_holder;
-    int fd = -1;
-    if (mode_ == 0 && !meta.compressed && !has_cfitsio_extended_filename_syntax(filename_)) {
-        fd = detail::handle_file_descriptor(fptr_);
-    }
-    if (fd < 0 && !meta.compressed && shared_meta_) {
-        // Hold the refcounted fd for the duration of the canonical read so an
-        // invalidation cannot close it underneath pread/mmap.
-        fd_holder = detail::get_shared_raw_fd(shared_meta_, filename_);
-        // The shared fd follows the path, so after an out-of-band replace it
-        // is the new file. A handle still pinned to the old file must read
-        // through its own CFITSIO handle instead (fd = -1), or it returns
-        // the new file's bytes at the old data offset.
-        if (!shares_current_file()) {
-            fd_holder.reset();
-        }
-        fd = fd_holder ? fd_holder->fd : -1;
-    }
+    const int fd = detail::raw_read_fd(fptr_, shared_meta_, filename_, fd_holder,
+                                       [this] { return shares_current_file(); });
     return detail::read_tensor_canonical(fptr_, filename_, meta, use_mmap, fd, /*use_chunking=*/false);
 }
 
@@ -539,72 +519,15 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
     int64_t torch_shape[9];
     for (int i = 0; i < naxis; ++i) torch_shape[i] = static_cast<int64_t>(naxes_ll[naxis - 1 - i]);
     auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
-    const bool compressed = is_compressed_image_cached(hdu_num);
-    if (want_mmap && !compressed && bitpix == BYTE_IMG) {
-        if (!has_cfitsio_extended_filename_syntax(filename_) &&
-            detail::handle_reads_disk_file(fptr_)) {
-            LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-            status = 0;
-            fits_get_hduaddrll(fptr_, &headstart, &data_offset, &dataend, &status);
-            if (status == 0 && data_offset > 0) {
-                const size_t nbytes = static_cast<size_t>(nelements);
-                if (nbytes > 0) {
-                    const size_t end_off = static_cast<size_t>(data_offset) + nbytes;
-                    // Read the file this handle opened (the one the geometry
-                    // above came from): its own descriptor, else the one
-                    // opened by name only while the name still names that
-                    // file -- after an out-of-band replace it is another.
-                    int fd = mode_ == 0 ? detail::handle_file_descriptor(fptr_) : -1;
-                    struct stat fd_sb {};
-                    if (fd < 0 && ensure_raw_fd(end_off) && fstat(raw_fd_, &fd_sb) == 0 &&
-                        names_open_file(fd_sb)) {
-                        fd = raw_fd_;
-                    }
-                    if (fd >= 0 && (fstat(fd, &fd_sb) != 0 ||
-                                    static_cast<size_t>(fd_sb.st_size) < end_off)) {
-                        fd = -1;
-                    }
-                    if (fd >= 0) {
-                        uint8_t* dst = static_cast<uint8_t*>(tensor.data_ptr());
-                        size_t remaining = nbytes;
-                        off_t off = static_cast<off_t>(data_offset);
-                        bool ok = true;
-                        while (remaining > 0) {
-                            ssize_t got = ::pread(fd, dst, remaining, off);
-                            if (got < 0) { if (errno == EINTR) continue; ok = false; break; }
-                            if (got == 0) { ok = false; break; }
-                            dst += static_cast<size_t>(got);
-                            off += static_cast<off_t>(got);
-                            remaining -= static_cast<size_t>(got);
-                        }
-                        if (ok) return tensor;
-                        // pread failed mid-loop: mmap only the page-aligned range
-                        // covering [data_offset, data_offset+nbytes), not the whole
-                        // file — a whole-file map can OOM on huge files with a small HDU.
-                        // Re-stat first: the file may have been truncated since the
-                        // handle opened; mapping beyond EOF SIGBUSes on first touch.
-                        struct stat fresh_sb {};
-                        if (fstat(fd, &fresh_sb) == 0 &&
-                            static_cast<size_t>(fresh_sb.st_size) >= end_off) {
-                            static const long kPageSize = sysconf(_SC_PAGESIZE);
-                            const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
-                            const off_t map_page_offset = static_cast<off_t>(data_offset) & ~page_mask;
-                            const size_t map_len = nbytes + static_cast<size_t>(
-                                static_cast<off_t>(data_offset) - map_page_offset);
-                            void* map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED,
-                                                 fd, map_page_offset);
-                            if (map_ptr != MAP_FAILED) {
-                                const uint8_t* src = static_cast<const uint8_t*>(map_ptr) +
-                                    (static_cast<off_t>(data_offset) - map_page_offset);
-                                std::memcpy(tensor.data_ptr(), src, nbytes);
-                                munmap(map_ptr, map_len);
-                                return tensor;
-                            }
-                        }
-                        // Fall through to the CFITSIO path, which reports a clean error.
-                    }
-                }
-            } else { status = 0; }
+    if (want_mmap && bitpix == BYTE_IMG) {
+        if (const auto span = detail::raw_pixel_span(fptr_, filename_, static_cast<size_t>(nelements))) {
+            std::shared_ptr<detail::RawFdHolder> fd_holder;
+            const int fd = detail::raw_read_fd(fptr_, shared_meta_, filename_, fd_holder,
+                                               [this] { return shares_current_file(); });
+            if (fd >= 0 && detail::pread_full(fd, static_cast<uint8_t*>(tensor.data_ptr()),
+                                              span->nbytes, span->offset)) {
+                return tensor;
+            }
         }
     }
     BScaleGuard guard(fptr_);
@@ -1520,29 +1443,6 @@ std::string FITSFile::read_header_to_string(int hdu_num) {
     return core::header_text(fptr_);
 }
 
-bool FITSFile::ensure_raw_fd(size_t required_end) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
-    if (has_cfitsio_extended_filename_syntax(filename_)) return false;
-    if (!raw_fd_ready_) {
-        raw_fd_ready_ = true;
-        raw_fd_ = detail::open_readonly_fd(filename_);
-        if (raw_fd_ == -1) return false;
-        struct stat sb {};
-        if (fstat(raw_fd_, &sb) != 0) {
-            ::close(raw_fd_); raw_fd_ = -1; raw_file_size_ = 0; return false;
-        }
-        raw_file_size_ = sb.st_size;
-    }
-    return raw_fd_ != -1 && required_end <= static_cast<size_t>(raw_file_size_);
-}
-
-void FITSFile::close_raw_fd() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
-    if (raw_fd_ != -1) { ::close(raw_fd_); raw_fd_ = -1; }
-    raw_file_size_ = 0;
-    raw_fd_ready_ = false;
-}
-
 // ===========================================================================
 // SubsetReader implementation
 // ===========================================================================
@@ -1626,23 +1526,15 @@ void SubsetReader::init_from_hdu() {
         }
     }
 
-    // Uncompressed primary/local 2D image: row mmap + endian swap beats
-    // fits_read_subset on large mosaics (page-cache + memcpy, like fitsio memmap).
-    const bool compressed = file_.is_compressed_image_cached(hdu_num_);
-    if (!compressed && naxis_ == 2 && elem_bytes_ > 0 &&
-        !has_cfitsio_extended_filename_syntax(filename_) &&
-        !has_url_scheme(filename_) &&
-        detail::handle_reads_disk_file(file_.get_fptr())) {
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        status = 0;
-        fits_get_hduaddrll(file_.get_fptr(), &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0) {
-            data_offset_ = data_offset;
-            raw_fast_ok_ = true;
-            // A persistent reader maps at construction, a one-shot reader on
-            // its read; on a network file system neither maps.
-            if (!one_shot_ && ensure_raw_fd() && !network_fs_) (void)ensure_data_mmap();
-        }
+    // Uncompressed 2D image: row mmap + endian swap beats fits_read_subset on
+    // large mosaics (page-cache + memcpy, like fitsio memmap).
+    if (naxis_ == 2 && elem_bytes_ > 0) {
+        raw_span_ = detail::raw_pixel_span(
+            file_.get_fptr(), filename_,
+            static_cast<size_t>(detail::checked_nelements_product(naxes_)) * elem_bytes_);
+        // A persistent reader maps at construction, a one-shot reader on
+        // its read; on a network file system neither maps.
+        if (raw_span_ && !one_shot_ && ensure_raw_fd() && !network_fs_) (void)ensure_data_mmap();
     }
 }
 
@@ -1741,10 +1633,10 @@ constexpr int64_t kIovRows = 8;
 
 bool SubsetReader::ensure_raw_fd() {
     if (raw_fd_holder_) return true;
-    if (!raw_fast_ok_ || elem_bytes_ == 0 || data_offset_ <= 0 || !shared_meta_) return false;
+    if (!raw_span_ || !shared_meta_) return false;
     raw_fd_holder_ = detail::get_shared_raw_fd(shared_meta_, filename_);
     // The shared fd follows the path; once the file was replaced it is not
-    // the file this reader's handle (and data_offset_) describe.
+    // the file this reader's handle (and raw_span_) describe.
     if (!raw_fd_holder_ || raw_fd_holder_->fd < 0 || !file_.shares_current_file()) {
         raw_fd_holder_.reset();
         return false;
@@ -1755,44 +1647,17 @@ bool SubsetReader::ensure_raw_fd() {
 
 bool SubsetReader::ensure_data_mmap() {
     if (pixel_base_ != nullptr) return true;
-    if (!raw_fast_ok_ || elem_bytes_ == 0 || data_offset_ <= 0) return false;
-    if (!shared_meta_) return false;
-    const auto& meta = shared_meta_;
-    if (naxes_.size() < 2 || naxes_[0] <= 0 || naxes_[1] <= 0) return false;
-    const uint64_t w = static_cast<uint64_t>(naxes_[0]);
-    const uint64_t h = static_cast<uint64_t>(naxes_[1]);
-    const uint64_t eb = static_cast<uint64_t>(elem_bytes_);
-    if (eb == 0 || w > SIZE_MAX / eb) return false;
-    if (w * eb > SIZE_MAX / h) return false;
-    const size_t nbytes = static_cast<size_t>(w * h * eb);
-    if (nbytes == 0) return false;
     if (!ensure_raw_fd()) return false;
-
     // Never map beyond the actual file: header-claimed sizes on truncated or
     // corrupt files would SIGBUS on first touch. Fall back to fits_read_subset.
-    struct stat sb {};
-    if (fstat(raw_fd_holder_->fd, &sb) != 0) {
+    if (!raw_span_->in_file(raw_fd_holder_->fd)) {
         raw_fd_holder_.reset();
         return false;
     }
     static const long kPageSize = sysconf(_SC_PAGESIZE);
     const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
-    map_page_offset_ = static_cast<off_t>(data_offset_) & ~page_mask;
-    const size_t page_delta = static_cast<size_t>(
-        static_cast<off_t>(data_offset_) - map_page_offset_);
-    if (nbytes > std::numeric_limits<size_t>::max() - page_delta) {
-        throw std::runtime_error("NAXIS product overflow: image byte range exceeds addressable mmap");
-    }
-    map_len_ = nbytes + page_delta;
-    const size_t map_page = static_cast<size_t>(map_page_offset_);
-    if (map_page > std::numeric_limits<size_t>::max() - map_len_) {
-        throw std::runtime_error("NAXIS product overflow: image byte range exceeds addressable mmap");
-    }
-    const size_t map_end = map_page + map_len_;
-    if (static_cast<size_t>(sb.st_size) < map_end) {
-        raw_fd_holder_.reset();
-        return false;
-    }
+    map_page_offset_ = raw_span_->offset & ~page_mask;
+    map_len_ = raw_span_->nbytes + static_cast<size_t>(raw_span_->offset - map_page_offset_);
     map_ptr_ = mmap(nullptr, map_len_, PROT_READ, MAP_SHARED, raw_fd_holder_->fd, map_page_offset_);
     if (map_ptr_ == MAP_FAILED) {
         map_ptr_ = nullptr;
@@ -1805,8 +1670,7 @@ bool SubsetReader::ensure_data_mmap() {
     // CephFS (CANFAR /arc) and 0.44 s on local ext4, against 0.70 s and
     // 0.05 s unadvised. MADV_WILLNEED reads only the first read-ahead window
     // of the image and walks every page of it (17 us for 16 MiB).
-    pixel_base_ = static_cast<const uint8_t*>(map_ptr_) +
-                  (static_cast<off_t>(data_offset_) - map_page_offset_);
+    pixel_base_ = static_cast<const uint8_t*>(map_ptr_) + (raw_span_->offset - map_page_offset_);
     return true;
 }
 
@@ -1866,9 +1730,7 @@ bool SubsetReader::try_read_via_mmap(
     if (!ensure_data_mmap()) return false;
     // The mapping was sized to the file when it was made: a page past the
     // end of a file truncated since then raises SIGBUS on first touch.
-    struct stat sb {};
-    if (fstat(raw_fd_holder_->fd, &sb) != 0 ||
-        static_cast<size_t>(sb.st_size) < static_cast<size_t>(map_page_offset_) + map_len_) {
+    if (!raw_span_->in_file(raw_fd_holder_->fd)) {
         release_data_mmap();
         throw std::runtime_error(
             "SubsetReader: " + filename_ + " is shorter than its image data "
@@ -1903,7 +1765,7 @@ bool SubsetReader::try_read_via_pread(
     const size_t gap = stride - seg;
     const int64_t rows = y2 - y1;
     uint8_t* base = static_cast<uint8_t*>(out.data_ptr());
-    const off_t first = static_cast<off_t>(data_offset_) + static_cast<off_t>(
+    const off_t first = raw_span_->offset + static_cast<off_t>(
         (static_cast<size_t>(y1) * naxis1 + static_cast<size_t>(x1)) * elem_bytes_);
     const int64_t streams = std::min<int64_t>(rows, kPreadStreams);
     const int64_t per = (rows + streams - 1) / streams;

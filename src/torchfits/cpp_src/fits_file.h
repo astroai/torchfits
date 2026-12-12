@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <array>
 #include <tuple>
 #include <cstdint>
@@ -164,8 +165,6 @@ private:
         if (!fptr_ || !fptr_owner_) throw std::runtime_error("FITSFile is closed");
         return fptr_owner_;
     }
-    bool ensure_raw_fd(size_t required_end);
-    void close_raw_fd();
     // Identity of the file this handle opened, captured in the constructor.
     // A handle is allowed to outlive the file it opened (open_subset_reader and
     // a reused FITSFile both do), and the SharedReadMeta it publishes into is
@@ -191,9 +190,6 @@ private:
     std::shared_ptr<int> write_close_status_;
     int start_hdu_ = 1;
     int current_hdu_ = 1;
-    int raw_fd_ = -1;
-    off_t raw_file_size_ = 0;
-    bool raw_fd_ready_ = false;
     bool open_identity_valid_ = false;
     detail::FileVersion open_version_;
     std::unordered_map<int, ScaleInfo> scale_cache_;
@@ -284,9 +280,10 @@ private:
     native::ScalarType dtype_ = native::kFloat32;
     int datatype_ = TFLOAT;
     int bitpix_ = FLOAT_IMG;
-    LONGLONG data_offset_ = 0;
     size_t elem_bytes_ = 0;
-    bool raw_fast_ok_ = false;
+    // The stored pixels in the file, when the mapped and pread paths may
+    // read them (detail::raw_pixel_span).
+    std::optional<detail::RawPixelSpan> raw_span_;
     // The file is on a network file system (CephFS, NFS, Lustre, FUSE...),
     // where a page fault is a synchronous round trip: read with preads.
     bool network_fs_ = false;

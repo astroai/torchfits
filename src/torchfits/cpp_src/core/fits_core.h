@@ -18,6 +18,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <tuple>
@@ -222,6 +223,29 @@ TORCHFITS_CORE_API int handle_file_descriptor(fitsfile* fptr);
 // offsets are into the decompressed stream, and the bytes on disk at those
 // offsets are gzip data. Raw pread/mmap must not read such a handle's file.
 TORCHFITS_CORE_API bool handle_reads_disk_file(fitsfile* fptr);
+
+// Where an image's stored pixels are in the file on disk, for a raw pread or
+// mmap of them.
+struct RawPixelSpan {
+    off_t offset = 0;
+    size_t nbytes = 0;
+    // fd's file holds the whole span now. A pread reports a short file
+    // itself; a page of a mapping past the end of the file raises SIGBUS.
+    bool in_file(int fd) const {
+        struct stat sb {};
+        return ::fstat(fd, &sb) == 0 && sb.st_size >= offset &&
+               static_cast<unsigned long long>(sb.st_size - offset) >= nbytes;
+    }
+};
+// The span of the first `nbytes` of the current image HDU's pixels when a
+// descriptor of the file `fptr` reads (raw_read_fd) may read them, or nullopt
+// when they must be read through CFITSIO: a write handle (it may hold blocks
+// it has not written yet), a handle whose offsets do not index the file on
+// disk (a .fits.gz is decompressed into memory; a URL), a name in CFITSIO's
+// extended syntax (a filter or section reads a copy), a tile-compressed image.
+TORCHFITS_CORE_API std::optional<RawPixelSpan> raw_pixel_span(fitsfile* fptr,
+                                                              const std::string& path,
+                                                              size_t nbytes);
 // Make `meta` describe `opened`, the version a just-opened handle reads. True,
 // with the generation (uid) under which meta's caches describe that version
 // in *uid, when it already does or when the path still names that version
@@ -232,6 +256,21 @@ TORCHFITS_CORE_API bool sync_meta_to_version(const std::shared_ptr<SharedReadMet
                                              const FileVersion& opened, uint64_t* uid);
 TORCHFITS_CORE_API std::shared_ptr<RawFdHolder> get_shared_raw_fd(
     const std::shared_ptr<SharedReadMeta>& meta, const std::string& filename);
+// The descriptor a raw read of the file `fptr` opened goes through: the
+// handle's own (the file its header came from), else the shared one of
+// `path` while is_current() says that is still the same file -- the shared
+// fd follows the path, so after an out-of-band replace it reads the new
+// file. `holder` keeps a shared fd open until the read is done. -1 if none.
+template <typename IsCurrent>
+int raw_read_fd(fitsfile* fptr, const std::shared_ptr<SharedReadMeta>& meta,
+                const std::string& path, std::shared_ptr<RawFdHolder>& holder,
+                IsCurrent&& is_current) {
+    const int fd = handle_file_descriptor(fptr);
+    if (fd >= 0 || !meta) return fd;
+    holder = get_shared_raw_fd(meta, path);
+    if (holder && !is_current()) holder.reset();
+    return holder ? holder->fd : -1;
+}
 TORCHFITS_CORE_API void invalidate_shared_meta_for_path(const std::string& filename);
 TORCHFITS_CORE_API void clear_shared_meta_cache();
 // realpath() of `path` when it names an existing local file, remembered for the

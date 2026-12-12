@@ -447,7 +447,6 @@ inline native::Tensor read_tensor_canonical(
     const int naxis = meta.naxis;
     const std::array<LONGLONG, 9>& naxes_ll = meta.naxes_ll;
     const bool scaled = meta.scale.scaled;
-    const bool compressed = meta.compressed;
 
     validate_image_naxis(naxis);
     if (naxis == 0) {
@@ -466,10 +465,6 @@ inline native::Tensor read_tensor_canonical(
 
     LONGLONG nelements = checked_nelements_product(naxes_ll.data(), naxis);
     ensure_image_data_within_file(fptr, bitpix, nelements);
-    // A descriptor reads the file on disk: only a file:// handle's data
-    // offsets index it (a .fits.gz handle's offsets are into the
-    // decompressed stream).
-    if (raw_fd != -1 && !handle_reads_disk_file(fptr)) raw_fd = -1;
 
     int64_t torch_shape[9];
     for (int i = 0; i < naxis; ++i)
@@ -513,20 +508,18 @@ inline native::Tensor read_tensor_canonical(
 
     auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
 
+    const size_t stored_bytes =
+        static_cast<size_t>(nelements) * static_cast<size_t>((bitpix < 0 ? -bitpix : bitpix) / 8);
+    const auto span = raw_fd >= 0 ? raw_pixel_span(fptr, path, stored_bytes) : std::nullopt;
+
     // BYTE_IMG direct pread — works for mmap on/off (pread is buffered I/O,
     // not a secret mmap). Beats CFITSIO fits_read_img on large int8 payloads.
-    if (!compressed && bitpix == BYTE_IMG && (!scaled || signed_byte_scaled)) {
-        int status = 0;
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0 && raw_fd != -1 &&
-            pread_converted(raw_fd, static_cast<off_t>(data_offset),
-                            static_cast<uint8_t*>(tensor.data_ptr()), static_cast<size_t>(nelements),
-                            [&](uint8_t* piece, size_t bytes) {
-                                if (signed_byte_scaled) xor_sign_bit_u8(piece, bytes);
-                            })) {
-            return tensor;
-        }
+    if (span && bitpix == BYTE_IMG && (!scaled || signed_byte_scaled) &&
+        pread_converted(raw_fd, span->offset, static_cast<uint8_t*>(tensor.data_ptr()),
+                        span->nbytes, [&](uint8_t* piece, size_t bytes) {
+                            if (signed_byte_scaled) xor_sign_bit_u8(piece, bytes);
+                        })) {
+        return tensor;
     }
 
     // Multi-byte uncompressed pixels, raw or under an unsigned BZERO
@@ -544,13 +537,8 @@ inline native::Tensor read_tensor_canonical(
         case DOUBLE_IMG: elem_size = sizeof(uint64_t); break;
         default: break;
     }
-    const bool multi_byte_raw_ok =
-        elem_size > 0 && raw_fd != -1 && !compressed &&
-        (!scaled || unsigned_short || unsigned_long || unsigned_longlong) &&
-        !has_cfitsio_extended_filename_syntax(path);
-    if (multi_byte_raw_ok) {
+    if (span && elem_size > 0 && (!scaled || unsigned_short || unsigned_long || unsigned_longlong)) {
         const size_t n = static_cast<size_t>(nelements);
-        const size_t nbytes = n * elem_size;
         // count pixels from src to dst (the same buffer, or not).
         auto convert = [&](const void* src, void* dst, size_t count) {
             if (host_is_little_endian()) {
@@ -576,55 +564,40 @@ inline native::Tensor read_tensor_canonical(
                 flip_sign_bit_u64(static_cast<uint64_t*>(dst), count);
             }
         };
-        int status = 0;
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0 && nbytes > 0) {
-            if (!use_mmap) {
-                if (pread_converted(raw_fd, static_cast<off_t>(data_offset),
-                                    static_cast<uint8_t*>(tensor.data_ptr()), nbytes,
-                                    [&](uint8_t* piece, size_t bytes) {
-                                        convert(piece, piece, bytes / elem_size);
-                                    })) {
-                    return tensor;
-                }
-            } else {
-                struct stat sb {};
-                if (fstat(raw_fd, &sb) == 0 &&
-                    static_cast<size_t>(sb.st_size) >= static_cast<size_t>(data_offset) + nbytes) {
-                    static const long kPageSize = sysconf(_SC_PAGESIZE);
-                    const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
-                    const off_t page_offset = data_offset & ~page_mask;
-                    const size_t map_len = static_cast<size_t>(nbytes + (data_offset - page_offset));
-                    void* map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, raw_fd, page_offset);
-                    if (map_ptr != MAP_FAILED) {
+        if (!use_mmap) {
+            if (pread_converted(raw_fd, span->offset, static_cast<uint8_t*>(tensor.data_ptr()),
+                                span->nbytes, [&](uint8_t* piece, size_t bytes) {
+                                    convert(piece, piece, bytes / elem_size);
+                                })) {
+                return tensor;
+            }
+        } else if (span->in_file(raw_fd)) {
+            static const long kPageSize = sysconf(_SC_PAGESIZE);
+            const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
+            const off_t page_offset = span->offset & ~page_mask;
+            const size_t map_len = span->nbytes + static_cast<size_t>(span->offset - page_offset);
+            void* map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, raw_fd, page_offset);
+            if (map_ptr != MAP_FAILED) {
 #if defined(MADV_SEQUENTIAL)
-                        madvise(map_ptr, map_len, MADV_SEQUENTIAL);
+                madvise(map_ptr, map_len, MADV_SEQUENTIAL);
 #endif
 #if defined(MADV_WILLNEED)
-                        madvise(map_ptr, map_len, MADV_WILLNEED);
+                madvise(map_ptr, map_len, MADV_WILLNEED);
 #endif
-                        convert(static_cast<const uint8_t*>(map_ptr) + (data_offset - page_offset),
-                                tensor.data_ptr(), n);
-                        munmap(map_ptr, map_len);
-                        return tensor;
-                    }
-                }
+                convert(static_cast<const uint8_t*>(map_ptr) + (span->offset - page_offset),
+                        tensor.data_ptr(), n);
+                munmap(map_ptr, map_len);
+                return tensor;
             }
         }
     }
 
     // Scaled integer pixels (BSCALE/BZERO, or BLANK read as NaN): from 2 MiB
     // up, pieces on the core pool, converted by CFITSIO's own routines.
-    if (scaled && !compressed && raw_fd != -1 && !has_cfitsio_extended_filename_syntax(path)) {
-        int status = 0;
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0 &&
-            read_scaled_image_pieces(fptr, raw_fd, data_offset, bitpix, datatype, nelements,
-                                     tensor.data_ptr())) {
-            return tensor;
-        }
+    if (span && scaled &&
+        read_scaled_image_pieces(fptr, raw_fd, span->offset, bitpix, datatype, nelements,
+                                 tensor.data_ptr())) {
+        return tensor;
     }
 
     // CFITSIO fallback. nulval=NaN only for ZBLANK compressed tiles or

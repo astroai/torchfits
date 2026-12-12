@@ -867,6 +867,24 @@ bool handle_reads_disk_file(fitsfile* fptr) {
     return status == 0 && std::strcmp(urltype, "file://") == 0;
 }
 
+std::optional<RawPixelSpan> raw_pixel_span(fitsfile* fptr, const std::string& path,
+                                           size_t nbytes) {
+    if (nbytes == 0 || has_cfitsio_extended_filename_syntax(path) || has_url_scheme(path) ||
+        !handle_reads_disk_file(fptr)) {
+        return std::nullopt;
+    }
+    int status = 0;
+    LONGLONG headstart = 0, datastart = 0, dataend = 0;
+    // Also makes Fptr describe the handle's current HDU.
+    if (fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &status) != 0 ||
+        datastart <= 0) {
+        return std::nullopt;
+    }
+    const FITSfile* f = fptr->Fptr;
+    if (f->writemode != READONLY || f->hdutype != IMAGE_HDU || f->compressimg) return std::nullopt;
+    return RawPixelSpan{static_cast<off_t>(datastart), nbytes};
+}
+
 bool handle_file_version(fitsfile* fptr, const std::string& path, FileVersion* out) {
     if (fptr == nullptr || out == nullptr) return false;
     if (handle_file_descriptor(fptr) >= 0) return descriptor_version(fptr, out);

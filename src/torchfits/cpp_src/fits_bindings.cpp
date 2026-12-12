@@ -364,17 +364,8 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
     resolved.scale = local->scale;
     resolved.compressed = compressed;
 
-    // Raw pread/mmap through this handle's own descriptor; without one, the
-    // shared fd while it is the version this handle opened. The holder keeps
-    // a shared fd open for the duration of the canonical read so an
-    // invalidation cannot close it underneath pread/mmap.
     std::shared_ptr<d::RawFdHolder> fd_holder;
-    int fd = d::handle_file_descriptor(fptr);
-    if (fd < 0) {
-        fd_holder = d::get_shared_raw_fd(meta, path);
-        if (!meta_is_current()) fd_holder.reset();
-        fd = fd_holder ? fd_holder->fd : -1;
-    }
+    const int fd = d::raw_read_fd(fptr, meta, path, fd_holder, meta_is_current);
     auto tensor =
         d::read_tensor_canonical(fptr, path, resolved, use_mmap, fd, /*use_chunking=*/true);
     tl_last_read_generation = meta_is_current() ? generation : 0;
@@ -824,21 +815,8 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
         resolved.scale = scale;
         resolved.compressed = compressed;
 
-        // Raw pread/mmap through this handle's own descriptor (the file the
-        // metadata above describes); without one, the shared fd while it is
-        // that same version. The holder keeps a shared fd open for the
-        // duration of the canonical read so an invalidation cannot close it
-        // underneath pread/mmap.
         std::shared_ptr<d::RawFdHolder> fd_holder;
-        int fd = -1;
-        if (!resolved.compressed && !has_cfitsio_extended_filename_syntax(path)) {
-            fd = d::handle_file_descriptor(fptr);
-        }
-        if (fd < 0 && !resolved.compressed && shared_meta) {
-            fd_holder = d::get_shared_raw_fd(shared_meta, path);
-            if (!meta_is_current()) fd_holder.reset();
-            fd = fd_holder ? fd_holder->fd : -1;
-        }
+        const int fd = d::raw_read_fd(fptr, shared_meta, path, fd_holder, meta_is_current);
         auto tensor = d::read_tensor_canonical(
             fptr, path, resolved, resolved.compressed ? false : use_mmap, fd,
             /*use_chunking=*/false);
