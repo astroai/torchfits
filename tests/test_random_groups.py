@@ -386,6 +386,34 @@ def test_logical_blank_is_not_a_pixel_code(tmp_path):
     assert got.reshape(-1).tolist() == [0.0, 1.0, 2.0, -32768.0]
 
 
+@pytest.mark.parametrize(
+    ("stored", "bzero"),
+    [
+        (np.array([[-1, 0, 1]], dtype=np.int64), 2**63),
+        (np.array([[-32768, 0, 32767]], dtype=np.int16), 32768),
+        (np.array([[0, 128, 255]], dtype=np.uint8), -128),
+    ],
+    ids=["uint64", "uint16", "int8"],
+)
+def test_integer_blank_turns_off_the_unsigned_convention(tmp_path, stored, bzero):
+    code = int(stored.reshape(-1)[1])
+    keys = {"BSCALE": 1, "BZERO": bzero, "BLANK": code}
+    params = np.zeros((1, 1), dtype=stored.dtype)
+    groups_path = tmp_path / "groups.fits"
+    groups_path.write_bytes(groups_file(params, stored, ["P"], **keys))
+    image_path = tmp_path / "image.fits"
+    image_path.write_bytes(_image_primary(stored, **keys))
+
+    image = torchfits.read(str(image_path), hdu=0)
+    got = torchfits.read(str(groups_path), hdu=0).data
+    # An image with an integer BLANK reads as float with the code as NaN,
+    # convention BZERO or not; groups kept the unsigned dtype and read the
+    # code as a value.
+    assert image.dtype.is_floating_point and torch.isnan(image.reshape(-1)[1])
+    assert got.dtype == image.dtype
+    torch.testing.assert_close(got, image, equal_nan=True)
+
+
 def test_validate_notices_a_deleted_groups_source(tmp_path):
     path = tmp_path / "groups_only.fits"
     path.write_bytes(groups_file(UV_PARAMS, UV_DATA, UV_NAMES))
