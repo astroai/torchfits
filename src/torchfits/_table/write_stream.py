@@ -102,16 +102,54 @@ def _canonical_column(value: Any) -> Any:
 
 
 def _column_kind(value: Any) -> tuple[Any, ...]:
-    """``("num", dtype, cell_shape)``, ``("str",)`` or ``("vla",)``."""
+    """``("num", dtype, cell_shape)``, ``("str",)`` or ``("vla", dtype)``."""
     import numpy as np
 
     if isinstance(value, np.ndarray):
         if value.dtype.kind in "US":
             return ("str",)
         if value.dtype == np.object_:
-            return ("str",) if _is_string_list(value.tolist()) else ("vla",)
+            if _is_string_list(value.tolist()):
+                return ("str",)
+            return ("vla", _vla_dtype(value))
         return ("num", value.dtype, tuple(value.shape[1:]))
-    return ("str",) if _is_string_list(value) else ("vla",)
+    return ("str",) if _is_string_list(value) else ("vla", _vla_dtype(value))
+
+
+def _vla_dtype(cells: Any) -> Any:
+    """The numpy dtype of a VLA column's cells: that of its first non-empty
+    cell (the native writer types the column from it), else of its first
+    cell; None for a column of None cells."""
+    import numpy as np
+    import torch
+
+    first = None
+    for cell in cells:
+        if cell is None:
+            continue
+        if isinstance(cell, torch.Tensor):
+            dtype, size = torch.empty(0, dtype=cell.dtype).numpy().dtype, cell.numel()
+        else:
+            arr = np.asarray(cell)
+            dtype, size = arr.dtype, arr.size
+        if first is None:
+            first = dtype
+        if size:
+            return dtype
+    return first
+
+
+def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
+    """Every cell of a VLA column as a numpy array of *dtype* (None kept)."""
+    import numpy as np
+    import torch
+
+    out: list[Any] = []
+    for cell in cells:
+        if isinstance(cell, torch.Tensor):
+            cell = cell.detach().cpu().numpy()
+        out.append(None if cell is None else np.asarray(cell).astype(dtype))
+    return out
 
 
 def _all_null_logical(name: str, value: Any, cell: tuple[int, ...]) -> Any:
@@ -874,6 +912,20 @@ class _StreamTableWriter(TableWriter):
                     f"column {name!r}: batch holds {got[0]} values, but the "
                     f"column was laid out for {want[0]} values by the first batch"
                 )
+            elif got[0] == want[0] == "vla" and got[1] is not None:
+                if want[1] is not None and got[1] != want[1]:
+                    # The column's storage (int8 cells in the signed-byte
+                    # convention, uint8 ones plain) was fixed by the first
+                    # batch: cells of another dtype were stored as their raw
+                    # codes in it, int8 -1 into a uint8 column read 255.
+                    if not np.can_cast(got[1], want[1], "safe"):
+                        raise TypeError(
+                            f"column {name!r}: variable-length cells of dtype "
+                            f"{got[1]} cannot be stored in the column's "
+                            f"{want[1]} cells (fixed by the first batch) "
+                            "without loss"
+                        )
+                    cols[name] = _cast_vla_cells(value, want[1])
 
         from ._cell_shape import flatten_cells
 

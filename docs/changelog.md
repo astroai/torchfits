@@ -241,6 +241,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - staging: Copy again a file put in a filesystem source's place
 - vos: Give a forked child a fresh client-pool lock
 - table: Store int8 and unsigned VLA cells in their offset convention
+- table: Keep a streamed VLA column's cell dtype across batches
 
 ## [1.4.0] — 2026-12-06
 

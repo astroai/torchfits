@@ -156,3 +156,34 @@ def test_unsigned_cells_use_their_offset_convention(
     assert cards["TFORM1"].startswith(f"1P{code}")
     assert int(cards["TZERO1"]) == zero
     assert _cells(path) == values
+
+
+@pytest.mark.parametrize(
+    "first, later",
+    [
+        (np.array([-1, 5], np.int8), np.array([200], np.uint8)),
+        (np.array([200, 5], np.uint8), np.array([-1], np.int8)),
+        (np.array([-1, 5], np.int8), np.array([300], np.int16)),
+    ],
+    ids=["uint8 into int8", "int8 into uint8", "int16 into int8"],
+)
+def test_stream_refuses_vla_cells_of_another_dtype(tmp_path, first, later):
+    # The first batch fixes the column's storage: uint8 200 streamed into an
+    # int8 (TZERO = -128) column was stored as its raw byte and read 72.
+    path = str(tmp_path / "s.fits")
+    with pytest.raises(TypeError, match="'V'"):
+        with table.writer(path) as w:
+            w.write({"V": [first]})
+            w.write({"V": [later]})
+
+
+def test_stream_casts_vla_cells_the_column_holds(tmp_path):
+    # int8 -1 streamed into an int16 column was stored as its signed-byte
+    # code and read 127.
+    path = str(tmp_path / "s.fits")
+    with table.writer(path) as w:
+        w.write({"V": [np.array([-300, 5], np.int16)]})
+        w.write({"V": [np.array([-1], np.int8)]})
+        w.write({"V": [np.array([True, False])]})
+    assert _raw_cards(path, 1)["TFORM1"].startswith("1PI")
+    assert _cells(path) == [[-300, 5], [-1], [1, 0]]
