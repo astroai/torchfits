@@ -1605,9 +1605,38 @@ void TableStreamWriter::write_rows(nb::dict tensor_dict) {
     for (PlannedColumn& col : plan) col.stored = true;
     {
         nb::gil_scoped_release release;
-        // Writing past the last row extends the table (CFITSIO updates
-        // NAXIS2 on close).
-        commit_planned_rows(fptr_, plan, "write");
+        // Writing past the last row extends the table, but CFITSIO does that
+        // one write at a time and, once the table has a heap, moves the whole
+        // heap each time (ffptbb -> ffirow): a batch whose variable-length
+        // column came first moved the heap once per cell, so every batch of
+        // a stream took longer than the one before. A table with a heap is
+        // extended for the whole batch first, as append_rows does. One
+        // without stays the file's last HDU and grows as it is written:
+        // extending it first would write every batch twice.
+        bool has_heap = false;
+        for (int c = 0; c < fptr_->Fptr->tfield && !has_heap; ++c) {
+            has_heap = fptr_->Fptr->tableptr[c].tdatatype < 0;
+        }
+        if (!has_heap) {
+            commit_planned_rows(fptr_, plan, "write");
+        } else {
+            int status = 0;
+            fits_insert_rows(fptr_, num_rows_, nrows, &status);
+            if (status != 0) {
+                char err_text[FLEN_ERRMSG] = {0};
+                fits_get_errstatus(status, err_text);
+                throw std::runtime_error(
+                    std::string("Failed to extend the table for write_rows: ") + err_text);
+            }
+            try {
+                commit_planned_rows(fptr_, plan, "write");
+            } catch (...) {
+                // Leave the table as the batches before this one wrote it.
+                int rollback_status = 0;
+                fits_delete_rows(fptr_, num_rows_ + 1, nrows, &rollback_status);
+                throw;
+            }
+        }
     }
     num_rows_ += nrows;
     // A batch that widened 'P' descriptors to 'Q' changed the row length.
