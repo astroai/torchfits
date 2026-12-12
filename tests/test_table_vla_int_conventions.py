@@ -187,3 +187,103 @@ def test_stream_casts_vla_cells_the_column_holds(tmp_path):
         w.write({"V": [np.array([True, False])]})
     assert _raw_cards(path, 1)["TFORM1"].startswith("1PI")
     assert _cells(path) == [[-300, 5], [-1], [1, 0]]
+
+
+@pytest.mark.parametrize(
+    "op",
+    ["append_rows", "insert_rows", "update_rows"],
+)
+@pytest.mark.parametrize("form", ["list", "object array", "tensor", "arrow"])
+def test_int8_cells_in_row_mutations(tmp_path, op, form):
+    # The writers handed int8 -1 to CFITSIO as the byte 255, which then
+    # subtracted TZERO = -128 again: "datatype conversion overflow".
+    path = str(tmp_path / "m.fits")
+    table.write(path, {"V": [np.array(c, np.int8) for c in CELLS]})
+    new = [[-2, 7, -128]]
+    if form == "list":
+        rows = {"V": [np.array(c, np.int8) for c in new]}
+    elif form == "object array":
+        rows = {"V": _objects(new)}
+    elif form == "tensor":
+        rows = {"V": [torch.tensor(c, dtype=torch.int8) for c in new]}
+    else:
+        rows = {"V": pa.array(new, pa.list_(pa.int8()))}
+    if op == "append_rows":
+        table.append_rows(path, rows)
+        expect = CELLS + new
+    elif op == "insert_rows":
+        table.insert_rows(path, rows, row=1)
+        expect = CELLS[:1] + new + CELLS[1:]
+    else:
+        table.update_rows(path, rows, slice(1, 2))
+        expect = CELLS[:1] + new
+    cards = _raw_cards(path, 1)
+    assert cards["TFORM1"].startswith("1PB") and float(cards["TZERO1"]) == -128.0
+    assert _cells(path) == expect
+
+
+def test_unsigned_cells_in_row_mutations(tmp_path):
+    path = str(tmp_path / "u.fits")
+    table.write(path, {"V": [np.array([1, 65535], np.uint16)]})
+    table.append_rows(path, {"V": [[0, 32768, 65535]]})
+    table.update_rows(path, {"V": [np.array([2, 40000], np.uint16)]}, slice(0, 1))
+    assert _cells(path) == [[2, 40000], [0, 32768, 65535]]
+
+
+@pytest.mark.parametrize(
+    "existing, cells",
+    [
+        ([np.array([1, 200], np.uint8)], [np.array([-1], np.int8)]),
+        ([np.array([-1, 5], np.int8)], [np.array([200], np.int16)]),
+    ],
+    ids=["int8 into uint8 cells", "200 into int8 cells"],
+)
+def test_row_mutations_refuse_cell_values_the_column_cannot_hold(
+    tmp_path, existing, cells
+):
+    # int8 -1 into a plain 1PB column was stored as 255.
+    path = str(tmp_path / "r.fits")
+    table.write(path, {"V": existing})
+    before = open(path, "rb").read()
+    with pytest.raises(ValueError, match="'V'"):
+        table.append_rows(path, {"V": cells})
+    with pytest.raises(ValueError, match="'V'"):
+        table.update_rows(path, {"V": cells}, slice(0, 1))
+    assert open(path, "rb").read() == before
+
+
+@pytest.mark.parametrize("form", ["list", "object array", "tensor", "arrow"])
+def test_insert_column_of_int8_cells(tmp_path, form):
+    path = str(tmp_path / "i.fits")
+    table.write(path, {"K": np.arange(2, dtype=np.int16)})
+    if form == "list":
+        values = [np.array(c, np.int8) for c in CELLS]
+    elif form == "object array":
+        values = _objects(CELLS)
+    elif form == "tensor":
+        values = [torch.tensor(c, dtype=torch.int8) for c in CELLS]
+    else:
+        values = pa.array(CELLS, pa.list_(pa.int8()))
+    table.insert_column(path, "V", values)
+    cards = _raw_cards(path, 1)
+    assert cards["TFORM2"].startswith("1PB") and float(cards["TZERO2"]) == -128.0
+    assert _cells(path) == CELLS
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [np.array([3, -3], np.int8), np.array([-128], np.int8)],
+        [[3, -3], [-128]],
+    ],
+    ids=["int8 cells", "python ints"],
+)
+def test_replace_column_of_int8_cells(tmp_path, values):
+    # The replacement's int8 bytes were stored under TZERO = -128 as they
+    # were: -128 read back as 0.
+    path = str(tmp_path / "r.fits")
+    table.write(path, {"V": [np.array(c, np.int8) for c in CELLS]})
+    table.replace_column(path, "V", values)
+    cards = _raw_cards(path, 1)
+    assert cards["TFORM1"].startswith("1PB") and float(cards["TZERO1"]) == -128.0
+    assert _cells(path) == [[3, -3], [-128]]

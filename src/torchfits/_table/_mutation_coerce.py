@@ -444,14 +444,21 @@ def _normalize_mutation_rows(
 
         value = rows_by_name[col_name]
         if col_name in vla_codes:
-            values = _coerce_table_vla_values(
-                col_name, value, vla_codes[col_name], expected_rows=expected_rows
+            values, as_stored = _coerce_vla_rows(
+                col_name,
+                value,
+                tform_map[col_name],
+                (unsigned_dtypes or {}).get(col_name),
+                (scaling or {}).get(col_name),
+                expected_rows=expected_rows,
             )
             if expected_rows is None:
                 expected_rows = len(values)
             normalized[col_name] = values
+            if as_stored:
+                stored.append(col_name)
         elif col_name in string_widths:
-            values = _clip_strings_to_width(  # type: ignore[assignment]
+            values = _clip_strings_to_width(
                 col_name,
                 _coerce_table_string_values(
                     col_name, value, expected_rows=expected_rows
@@ -592,12 +599,19 @@ def _normalize_update_rows(
     for name, value in rows.items():
         col_name = str(name)
         if col_name in codes.vla:
-            values = _coerce_table_vla_values(
-                col_name, value, codes.vla[col_name], expected_rows=expected_rows
+            values, as_stored = _coerce_vla_rows(
+                col_name,
+                value,
+                tform_map[col_name],
+                unsigned_names.get(col_name),
+                scaling.get(col_name),
+                expected_rows=expected_rows,
             )
             if expected_rows is None:
                 expected_rows = len(values)
             normalized[col_name] = values
+            if as_stored:
+                stored.append(col_name)
         elif col_name in codes.string_widths:
             width = codes.string_widths[col_name]
             texts = _clip_strings_to_width(
@@ -989,34 +1003,63 @@ def _clip_strings_to_width(name: str, values: list[str], width: int) -> list[str
     return values
 
 
+def _cell_list(value: Any) -> Optional[list[Any]]:
+    """The cells of *value* when it is a list, tuple or 1-D object array, or
+    an Arrow / pandas / polars column whose ``to_numpy`` is one (a list
+    column); None for anything else."""
+    import numpy as np
+
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if (
+        not isinstance(value, (np.ndarray, torch.Tensor))
+        and hasattr(value, "to_numpy")
+        and hasattr(value, "__len__")
+    ):
+        try:
+            value = value.to_numpy(zero_copy_only=False)
+        except TypeError:
+            value = value.to_numpy()
+    if isinstance(value, np.ndarray) and value.dtype == np.object_ and value.ndim == 1:
+        return list(value)
+    return None
+
+
+def _vla_items(name: str, value: Any) -> list[Any]:
+    """The cells of a variable-length column payload (``_cell_list``)."""
+    items = _cell_list(value)
+    if items is None:
+        raise TypeError(f"Column '{name}' VLA values must be a list/tuple of arrays")
+    return items
+
+
 def _coerce_table_vla_values(
     name: str,
     value: Any,
     base_code: str,
     *,
     expected_rows: Optional[int] = None,
+    dtype: Any = None,
 ) -> "list[np.ndarray]":
+    """The cells of a variable-length column payload as 1-D numpy arrays of
+    *dtype* (default: the stored dtype of *base_code*). Values of an integer
+    code must fit *dtype*: a cast wrapped them (int8 -1 into a ``PB`` column
+    was stored as 255)."""
     import numpy as np
 
     _ensure_dtype_maps()
     code = base_code.upper()
     if code not in _VLA_DTYPE_MAP:
         raise TypeError(f"Column '{name}' VLA code '{code}' is not supported")
-    dtype = _VLA_DTYPE_MAP[code]
-
-    if isinstance(value, np.ndarray) and value.dtype == np.object_:
-        items = list(value)
-    elif isinstance(value, (list, tuple)):
-        items = list(value)
-    else:
-        raise TypeError(f"Column '{name}' VLA values must be a list/tuple of arrays")
+    dtype = np.dtype(_VLA_DTYPE_MAP[code] if dtype is None else dtype)
+    items = _vla_items(name, value)
 
     if expected_rows is not None and len(items) != expected_rows:
         raise ValueError(
             f"Column '{name}' has {len(items)} rows, expected {expected_rows}"
         )
 
-    out: list[np.ndarray] = []
+    cells: list[np.ndarray] = []
     for item in items:
         if item is None:
             arr = np.asarray([], dtype=dtype)
@@ -1026,7 +1069,7 @@ def _coerce_table_vla_values(
                 t = t.cpu()
             if t.dim() == 0:
                 t = t.reshape(1)
-            arr = t.numpy().astype(dtype, copy=False)
+            arr = t.numpy()
         else:
             if code == "L" and not isinstance(item, np.ndarray):
                 from .._io_engine._write_helpers import _is_null
@@ -1038,13 +1081,100 @@ def _coerce_table_vla_values(
                         "logical cell cannot be written (a whole null cell is "
                         "written as an empty cell); fill the nulls"
                     )
-            arr = np.asarray(item, dtype=dtype)
+            arr = np.asarray(item)
+            if arr.dtype == np.object_:
+                arr = np.asarray(item, dtype=dtype)
+        cells.append(arr.reshape(-1))
 
-        if arr.ndim > 1:
-            arr = arr.reshape(-1)
-        out.append(np.ascontiguousarray(arr))
+    if dtype.kind in "iu" and code in CODE_RANGE:
+        _check_vla_integers(name, cells, dtype)
+    return [np.ascontiguousarray(cell, dtype=dtype) for cell in cells]
 
-    return out
+
+def _check_vla_integers(name: str, cells: list[Any], dtype: Any) -> None:
+    """Refuse a cell value that *dtype*, an integer cell dtype, cannot hold."""
+    import numpy as np
+
+    info = np.iinfo(dtype)
+    for cell in cells:
+        if not cell.size or cell.dtype.kind not in "iuf":
+            continue
+        if cell.dtype.kind == "f" and not np.isfinite(cell).all():
+            raise ValueError(
+                f"column {name!r}: a non-finite value cannot be stored in "
+                f"{dtype} variable-length cells; nothing was written"
+            )
+        if cell.dtype.kind == "f":
+            low, high = float(cell.min()), float(cell.max())
+            fits = info.min - 1 < low and high < info.max + 1
+        else:
+            low, high = int(cell.min()), int(cell.max())
+            fits = info.min <= low and high <= info.max
+        if not fits:
+            raise ValueError(
+                f"column {name!r}: variable-length values [{low}, {high}] do "
+                f"not fit its {dtype} cells [{info.min}, {info.max}]; nothing "
+                "was written"
+            )
+
+
+def _coerce_vla_rows(
+    name: str,
+    value: Any,
+    tform: str,
+    unsigned_dtype: Optional[str],
+    scaling: Any,
+    *,
+    expected_rows: Optional[int],
+) -> tuple[list[Any], bool]:
+    """The cells of an ``append_rows`` / ``insert_rows`` / ``update_rows``
+    payload for variable-length column *tform*, and whether they are stored
+    codes the writer must store as given.
+
+    Cells of an offset-convention column (int8 in ``PB`` with ``TZERO =
+    -128``, uint16 / uint32 / uint64 in ``PI`` / ``PJ`` / ``PK``) are values
+    of that dtype, turned into its stored codes here: the writers handed
+    the values' raw bytes to CFITSIO, which then subtracted TZERO again
+    (int8 -1 failed with "datatype conversion overflow").
+    """
+    import numpy as np
+
+    from .._io_engine._write_helpers import _convention_storage
+
+    code = (parse_tform(tform).code or "").upper()
+    if unsigned_dtype is None or scaling is not None or code not in CODE_RANGE:
+        cells = _coerce_table_vla_values(name, value, code, expected_rows=expected_rows)
+        return cells, False
+    dtype = np.dtype(unsigned_dtype)
+    items = _vla_items(name, value)
+    if unsigned_dtype != "uint64":  # CFITSIO truncates into 2**63-offset K
+        items = [_round_half_away(item) for item in items]
+    cells = _coerce_table_vla_values(
+        name, items, code, expected_rows=expected_rows, dtype=dtype
+    )
+    out = []
+    for cell in cells:
+        converted = _convention_storage(cell)
+        assert converted is not None  # a cell of the convention's dtype
+        out.append(converted[0])
+    return out, True
+
+
+def _round_half_away(item: Any) -> Any:
+    """A float cell rounded half away from zero, as CFITSIO rounds a value
+    into a column with a TZERO; any other cell as given."""
+    import numpy as np
+
+    if isinstance(item, torch.Tensor):
+        if not item.is_floating_point():
+            return item
+        item = item.detach().cpu().numpy()
+    if item is None:
+        return item
+    arr = np.asarray(item)
+    if arr.dtype.kind != "f":
+        return item
+    return np.where(arr >= 0, np.floor(arr + 0.5), np.ceil(arr - 0.5))
 
 
 def _coerce_table_complex_values(
@@ -1338,14 +1468,17 @@ def _infer_binary_column_format(name: str, values: Any) -> str:
         arr = tensor.numpy()
         return _infer_fits_format(arr)
 
-    if isinstance(values, np.ndarray):
+    if isinstance(values, np.ndarray) and not (
+        values.dtype == np.object_ and values.ndim == 1
+    ):
         arr = values
         if arr.ndim == 0:
             arr = arr.reshape(1)
         return _infer_fits_format(arr)
 
-    if isinstance(values, (list, tuple)):
-        items = list(values)
+    cells = _cell_list(values)
+    if cells is not None:
+        items = cells
         if not items:
             raise ValueError(
                 f"Cannot infer FITS format for empty column '{name}'; provide format=..."
@@ -1388,7 +1521,12 @@ def _infer_binary_column_format(name: str, values: Any) -> str:
                 raise ValueError(
                     f"Cannot infer VLA base dtype for column '{name}'; provide format=..."
                 )
-            code = _infer_fits_scalar_code(np.asarray(sample).reshape(-1))
+            sample = np.asarray(sample).reshape(-1)
+            # int8 / uint16 / uint32 / uint64 cells take their offset
+            # convention's code (the write applies its TZERO), as table.write
+            # lays them out.
+            convention = OFFSET_CONVENTION.get(sample.dtype.name)
+            code = convention[0] if convention else _infer_fits_scalar_code(sample)
             return f"1P{code}"
 
         arr = np.asarray(items)
@@ -1402,19 +1540,58 @@ def _infer_binary_column_format(name: str, values: Any) -> str:
     return _infer_fits_format(arr)
 
 
+def _vla_column_dtype(name: str, values: Any, code: str, vla_dtype: Any) -> Any:
+    """The dtype the cells of a new variable-length column of *code* are
+    written in: *vla_dtype* (the column's offset-convention dtype, which
+    the write stores with its TZERO), or the cells' own int8 / uint16 /
+    uint32 / uint64 dtype when its convention stores it in *code*; None
+    for the code's stored dtype. Cast to that dtype, int8 cells in a ``PB``
+    column were stored as their raw bytes with no TZERO (-1 read 255)."""
+    if vla_dtype is not None or code.upper() not in CODE_RANGE:
+        return vla_dtype
+    import numpy as np
+
+    for item in _vla_items(name, values):
+        if item is None:
+            continue
+        if isinstance(item, torch.Tensor):
+            dtype = torch.empty(0, dtype=item.dtype).numpy().dtype
+            size = item.numel()
+        else:
+            arr = np.asarray(item)
+            dtype, size = arr.dtype, arr.size
+        if size:
+            convention = OFFSET_CONVENTION.get(dtype.name)
+            if convention is not None and convention[0] == code.upper():
+                return dtype
+            return None
+    return None
+
+
 def _normalize_column_values_for_format(
     name: str,
     values: Any,
     fmt: str,
     expected_rows: int,
+    *,
+    vla_dtype: Any = None,
 ) -> Any:
+    """*values* laid out for a new column of TFORM *fmt*; *vla_dtype* is the
+    offset-convention dtype a variable-length column keeps (see
+    ``_vla_column_dtype``)."""
     import numpy as np
 
     info = parse_tform(fmt)
     code, repeat = info.code or "", max(info.repeat, 1)
 
     if info.vla:
-        return _coerce_table_vla_values(name, values, code, expected_rows=expected_rows)
+        return _coerce_table_vla_values(
+            name,
+            values,
+            code,
+            expected_rows=expected_rows,
+            dtype=_vla_column_dtype(name, values, code, vla_dtype),
+        )
 
     if code == "A":
         return _coerce_table_string_values(name, values, expected_rows=expected_rows)

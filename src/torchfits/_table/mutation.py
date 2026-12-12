@@ -10,7 +10,8 @@ from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
 from .._io_engine._write_helpers import _validate_schema_numerics, split_logical_nulls
 from .._io_engine.paths import coerce_fits_path
-from ..fits_schema import unsigned_column_dtype_names_from_header
+from .._int_codes import convention_dtype_of
+from ..fits_schema import parse_tform, unsigned_column_dtype_names_from_header
 from .._table.utils import (
     _column_tnull_map,
     _naxis2_row_count,
@@ -226,7 +227,18 @@ def replace_column(
             name, values, ascii_table=table_type == "ascii"
         )
 
-    normalized_values = _normalize_column_values_for_format(name, values, fmt, num_rows)
+    vla_dtype = None
+    info = parse_tform(fmt)
+    if info.vla and format is None and tscal is None and tzero is None:
+        # An int8 / unsigned variable-length column keeps its convention:
+        # the cells are its values (a read's dtype), stored with its TZERO.
+        if float(existing_meta.get("bscale") or 1.0) == 1.0:
+            vla_dtype = convention_dtype_of(
+                info.code, float(existing_meta.get("bzero") or 0.0)
+            )
+    normalized_values = _normalize_column_values_for_format(
+        name, values, fmt, num_rows, vla_dtype=vla_dtype
+    )
     if tscal is None and tzero is None:
         # The column keeps its TSCAL/TZERO: values are physical, as a read
         # returns them and update_rows takes them.
