@@ -139,6 +139,35 @@ def _vla_dtype(cells: Any) -> Any:
     return first
 
 
+# The cell dtype of each variable-length TFORM element code.
+_VLA_CODE_DTYPE = {
+    "L": "bool",
+    "B": "uint8",
+    "I": "int16",
+    "J": "int32",
+    "K": "int64",
+    "E": "float32",
+    "D": "float64",
+    "C": "complex64",
+    "M": "complex128",
+}
+
+
+def _laid_out_vla_dtype(header: Any, name: str, tforms: dict[str, str]) -> Any:
+    """The numpy dtype of variable-length column *name*'s cells as the
+    written header lays it out: its offset convention's (int8, uint16, ...),
+    else its TFORM code's; None for a character or bit column."""
+    import numpy as np
+
+    from ..fits_schema import parse_tform, unsigned_column_dtype_names_from_header
+
+    convention = unsigned_column_dtype_names_from_header(header).get(name)
+    if convention is not None:
+        return np.dtype(convention)
+    dtype = _VLA_CODE_DTYPE.get((parse_tform(tforms.get(name, "")).code or "").upper())
+    return None if dtype is None else np.dtype(dtype)
+
+
 def _vla_element_dtypes(cells: Any) -> set[Any]:
     """The numpy dtypes of a VLA column's non-empty cells (a cell with no
     element has nothing to lose, whatever its dtype)."""
@@ -880,6 +909,12 @@ class _StreamTableWriter(TableWriter):
         self._columns = list(cols)
         for name, value in cols.items():
             kind = _column_kind(value)
+            if kind[0] == "vla" and kind[1] is None:
+                # Only None cells: no cell typed the column, which holds what
+                # the writer laid out (1PE, or the schema's format). Unchecked,
+                # later int8 cells went in as their convention codes (-1 read
+                # 127) and complex ones lost their imaginary part.
+                kind = ("vla", _laid_out_vla_dtype(header_map, name, tforms))
             self._kinds[name] = kind
             if kind[0] == "str":
                 self._widths[name] = _string_width(tforms.get(name, ""), self._ascii)

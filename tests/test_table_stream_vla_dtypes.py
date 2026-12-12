@@ -42,3 +42,48 @@ def test_stream_judges_every_cell_of_a_batch(tmp_path, first, later):
     with pytest.raises(TypeError, match="'V'.*cannot be stored"):
         _stream(str(path), [first], [first, later])
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "later, expected",
+    [
+        (np.array([-1, 5], np.int8), [-1.0, 5.0]),
+        (np.array([65535, 1], np.uint16), [65535.0, 1.0]),
+    ],
+    ids=["int8", "uint16"],
+)
+def test_stream_after_none_cells_stores_values(tmp_path, later, expected):
+    # A first batch of None cells lays the column out as 1PE, but did not
+    # record a dtype, so later cells went unchecked: int8 -1 and 5 were
+    # stored as their signed-byte codes and read 127 and 133, uint16 65535
+    # read 32767.
+    path = str(tmp_path / "s.fits")
+    _stream(path, [None, None], [later])
+    assert _cells(path) == [[], [], expected]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        np.array([1 + 2j], np.complex64),
+        np.array([2**40 + 1], np.int64),
+        np.array([1.0000001]),
+    ],
+    ids=["complex64", "int64", "float64"],
+)
+def test_stream_after_none_cells_refuses_lossy_cells(tmp_path, later):
+    # complex cells lost their imaginary part in the 1PE column, int64 and
+    # float64 ones their precision.
+    path = tmp_path / "s.fits"
+    with pytest.raises(TypeError, match="'V'.*float32"):
+        _stream(str(path), [None], [later])
+    assert not path.exists()
+
+
+def test_stream_after_none_cells_follows_the_schema_format(tmp_path):
+    path = str(tmp_path / "s.fits")
+    schema = {"V": {"format": "1PI", "bzero": 32768}}  # uint16 cells
+    _stream(path, [None], [np.array([65535, 0], np.uint16)], schema=schema)
+    assert _cells(path) == [[], [65535, 0]]
+    with pytest.raises(TypeError, match="'V'.*uint16"):
+        _stream(path, [None], [np.array([-1], np.int8)], schema=schema, overwrite=True)

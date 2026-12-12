@@ -270,6 +270,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Accept read-only arrays in append, insert and update rows
 - table: Store scaled variable-length row edits as their stored codes
 - table: Judge every cell of a stream's variable-length batch
+- table: Check a stream's VLA cells after a first batch of None cells
 
 ## [1.4.0] — 2026-12-06
 
