@@ -42,7 +42,7 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 - **Apple Silicon (MPS):** Native `arm64` wheels for macOS leverage Metal Performance Shaders (`device="mps"`).
 - **Graceful Fallback:** CUDA-built environments run seamlessly on CPU-only machines via automatic CPU fallback.
 - **MPS dtype handling:** `device="mps"` (and `mps:N`) downcasts `float64 → float32` and `complex128 → complex64` before the host-to-device transfer because MPS has no native 64-bit float/complex. Each downcast emits a `UserWarning` (Python's default filter shows it once per call site): `MPS does not support float64; downcasting to float32 (precision loss)` and `MPS does not support complex128; downcasting to complex64 (precision loss)`. The result keeps its shape and lands on the requested device; CPU and CUDA paths keep 64-bit.
-- **Scaled images:** A real `BSCALE`/`BZERO` on BITPIX=8 or 16 is read as float32. The same on BITPIX=32 or 64 is read as float64, so integers above 2^24 are not rounded. `BLANK` on a plain integer image uses that same float dtype so the blank pixel can be NaN. Signed-byte and unsigned integer conventions (`BZERO` of -128, 32768, or 2147483648 with `BSCALE=1`) stay integers. Native `BITPIX=-32` images stay float32. Table `TSCAL`/`TZERO` on real columns is float64.
+- **Scaled images:** A real `BSCALE`/`BZERO` on BITPIX=8 or 16 is read as float32. The same on BITPIX=32 or 64 is read as float64, so integers above 2^24 are not rounded. `BLANK` on a plain integer image uses that same float dtype so the blank pixel can be NaN. Signed-byte and unsigned integer conventions (`BZERO` of -128, 32768, 2^31 or 2^63 with `BSCALE=1`) stay integers unless the image has an integer `BLANK`; then they read as that same float dtype, with NaN at the blank pixels. A `BSCALE` or `BZERO` that is no number is read as CFITSIO reads it (see [Upgrading from 1.4.0](#upgrading-from-140)). Native `BITPIX=-32` images stay float32. Table `TSCAL`/`TZERO` on real columns is float64.
 
 ### Known limitations
 
@@ -51,6 +51,177 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 - **Runtime env knobs:** every `TORCHFITS_*` variable the library reads, with its default and effect, is listed under [Environment variables](architecture.md#environment-variables). Those knobs are not a stable public API and may change without notice.
 - **`KMP_DUPLICATE_LIB_OK`:** importing `torchfits` runs `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")` before PyTorch loads. macOS otherwise aborts when PyTorch's `libomp` and a second OpenMP runtime (Homebrew or conda) are both mapped. An existing value is left alone. See [Install](install.md) if you import `torch` first.
 - **CFITSIO DNS:** `http`/`https`/`ftp`/`ftps` paths (and CFITSIO's `httpmem://`, `httpfile://`, `root://`, `gsiftp://` and similar driver variants) are classified at guard time: any address that is not globally routable (private, loopback, link-local, shared `100.64.0.0/10`, reserved) is blocked, and a numeric host must be canonical dotted-decimal IPv4 (`0177.0.0.1`, `127.1` or `2130706433` are refused because resolvers disagree on them). Python fetches (`http_open`) dial the addresses from that lookup, or, when `http_proxy`/`https_proxy` applies, connect to the proxy, which resolves the (still guarded) target itself. A URL that CFITSIO opens itself is only checked then; the driver re-resolves the host afterwards (residual TOCTOU, DNS rebinding). CFITSIO follows an `http` 301/302 redirect only when it stays on the same host; a redirect to another host fails the open instead of reaching an unchecked target (libcurl `https` opens never follow redirects). Pinning those connections would need a custom CFITSIO driver and is not implemented.
+
+---
+
+## Upgrading from 1.4.0 to 1.4.1 {#upgrading-from-140}
+
+1.4.1 is a bug-fix release and most code needs no change. Some reads of valid
+files return different values or dtypes, because 1.4.0 read them wrongly.
+Check the items below if you read ASCII tables, unsigned images that have a
+`BLANK` card, uncommon binary-table formats, or header values.
+
+**Tables**
+
+- ASCII table fields are typed by their width, as CFITSIO types them. `Iw` is
+  `int16` up to 4 digits, `int32` up to 9 and `int64` beyond. `Fw.d` and
+  `Ew.d` fields too wide for `float32` are `float64`. `table.schema`, empty
+  reads and full reads now agree. `I10` and wider fields, read as `int32` in
+  1.4.0, read as `int64`.
+- `TZERO = 32768` on an ASCII `Iw` field of 5 or more digits is a plain
+  scale: `table.read` returns `float64`, as tensor reads already did, where
+  1.4.0 returned `uint16` and wrapped values past 65535. An `I1` to `I4`
+  field with that `TZERO` still reads as `uint16`, as CFITSIO types it.
+- Writing an integer larger than 2^53 in magnitude to an ASCII table raises
+  `ValueError`. CFITSIO writes ASCII numbers through `float64`, so 1.4.0
+  stored a rounded value (2^63 - 1 read back as -2^63).
+- `TFORM U` and `TFORM V` columns are 2- and 4-byte unsigned integers and
+  read as `uint16` and `uint32` on every path; `where=` filters compare them
+  unsigned. 1.4.0 read a `U` value of 40000 as -25536. `PU`, `PV` and `PW`
+  cells read as `uint16`, `uint32` and `uint64`; 1.4.0 read `PV` cells as
+  `float32` and refused `PU` cells. `TFORM S` columns read as the signed
+  bytes they store, and `where=` filters compare them as `int8`.
+  Variable-length `1PK` columns with `TZERO = 2**63` read as `uint64`, like
+  fixed `K` columns.
+- Variable-length columns with an offset convention read in their integer
+  dtype: `1PB` with `TZERO = -128` as `int8`, `1PI` with `TZERO = 32768` as
+  `uint16`, `1PJ` with `TZERO = 2**31` as `uint32`. 1.4.0 read them as
+  `float64`.
+- `int8` variable-length cells (lists, Arrow `list<int8>`, object arrays,
+  pandas or polars columns) are written with `TZERO = -128` and read back
+  signed. 1.4.0 stored them as `uint8`, so -1 read back as 255. `uint16`,
+  `uint32` and `uint64` cells are written with their offset conventions,
+  which 1.4.0 refused.
+- A table HDU read from a file and written again (`write(dst, open(src))`,
+  `HDUList`, `insert_hdu`, `replace_hdu`) keeps its string columns as
+  strings; 1.4.0 wrote them as byte vectors.
+- Row edits store a scaled integer variable-length cell as
+  `(value - TZERO) / TSCAL` rounded half away from zero, as `table.write`
+  does; 1.4.0 truncated before scaling and refused some valid values.
+
+**Images**
+
+- An integer image with an unsigned offset (`BZERO` of 32768, 2^31 or 2^63,
+  or -128 for `int8`) and an integer `BLANK` reads as float, with NaN at
+  the blank pixels, on every read path. 1.4.0 returned the blank pixel as a
+  valid unsigned value. `BLANK` is compared with the stored integer, and a
+  logical `BLANK = T` is not a blank.
+- A `BSCALE` or `BZERO` value that is no number (`F`, a quoted `'2.0'`) is
+  read as CFITSIO reads it, on every read path: it counts as 1 (`BSCALE`)
+  or 0 (`BZERO`), and the other card still applies, so `BSCALE = F` with
+  `BZERO = 5` adds 5. The image metadata warns, naming the value it used.
+  1.4.0 applied `BZERO` on some paths and not on others. Tile-compressed
+  images keep CFITSIO's reading of their cards (`F` is 0, `'2.0'` is 2).
+- When `BSCALE` or `BZERO` repeats, `read()` scales by the card CFITSIO
+  and astropy apply: the last, or the first in a tile-compressed image.
+  1.4.0 read the image with the first. `DataView` dtypes, the image
+  metadata, `FITSHeaderScale`, `FITSHeaderNormalize`, the random-groups
+  decoder and every rewrite of the image use the same card. A repeated
+  `BLANK` nulls by its last card in copies and random groups, as every
+  image read already did. `read_header` and `read_keys` still show the
+  first card.
+- Random groups take a `BSCALE` or `BZERO` that is no number (a quoted
+  `'2.0'`) as an image read does: it counts as 1 or 0, with a warning.
+- Remote cutouts and `write_subset` of an image with random-groups
+  parameters (`PCOUNT`) before its pixels address the pixels after them;
+  1.4.0 shifted the box by the parameters.
+- `write_subset` inverts the scale the read applies: a quoted `BSCALE`, a
+  `BSCALE = F` and a repeated `BSCALE` are taken as the read takes them, so
+  the values written read back. A `BSCALE` of 0 raises `ValueError`. NaN is
+  stored only as a `BLANK` inside the stored range; with a `BLANK` outside
+  it, NaN raises `ValueError`, as with no `BLANK`, where 1.4.0 stored a
+  wrapped number.
+
+**Headers**
+
+- `read_header`, `open()` and `read(..., return_header=True)` now map every
+  card the same way. When a keyword repeats, `read(..., return_header=True)`
+  keeps its first value, as `read_header` already did, and maps blank-keyword
+  cards and `CONTINUE` cards without a string before them as `read_header`
+  does.
+- An unquoted `+inf` or `nan` value stays text. Only the characters a FITS
+  number is written with are parsed as a number.
+- HIERARCH values have the same type on every read path. A HIERARCH value in
+  double quotes reads without them from `read_header` and `open()` too, as
+  `read()` already returned it.
+- `COMMENT` and `HISTORY` cards with `=` in column 9 are commentary, as in
+  CFITSIO. A `CONTINUE= 'x'` card, with `=` in column 9, is a value card
+  named `CONTINUE`, not a continuation of the string before it.
+- `read_keys` returns what `read_header` returns for each key: a repeated
+  keyword's first value, a complex value as `complex`, `5 junk` as text, an
+  unquoted `EXTNAME = 12` as the text `'12'`, and the latest `COMMENT` or
+  `HISTORY` line. 1.4.0 used CFITSIO's lookup, which differed on all of these.
+- `read(..., fast_header=False)` returns the same typed header as the
+  default; 1.4.0 returned every value as text.
+- Every writer writes a repeated keyword once, with its first value, the one
+  `read_header` shows; 1.4.0 wrote the last. Every `HISTORY` and `COMMENT`
+  card is still written.
+- A `KEY_COMMENT` entry of `read(..., return_header=True)` holds the comment
+  of the card the mapping shows, with a long string's `CONTINUE` comments
+  joined.
+
+**Datasets**
+
+- `fits_collate_fn(pad=True)` pads in the samples' promoted dtype, so a
+  batch that mixes `int32` and `int64` samples is `int64`.
+- A `FitsMultiBandDataset` flux that combines a float band with an integer
+  band wider than 2 bytes is `float64`, so large integer values stay exact.
+- A `uint16` band (`BZERO = 32768`) stacks beside `int16` and `uint8` bands
+  in `FitsMultiBandDataset` and `FitsImageDataset.from_bands`, as `int32` by
+  NumPy's promotion rule (`uint64` with `int64` gives `float64`). 1.4.0
+  raised `RuntimeError`.
+
+**Transforms**
+
+- `FITSHeaderScale` and `FITSHeaderNormalize` read `BSCALE` and `BZERO` as
+  the image read does. A card the read takes as no number (`BSCALE = F`)
+  raises `ValueError` naming the value the read applies. 1.4.0 took `F` as
+  0, so `FITSHeaderNormalize` mapped every pixel to 0.
+- `FITSHeaderNormalize` of a tile-compressed image uses its `ZBITPIX`;
+  1.4.0 used the table's `BITPIX` of 8 and mapped an `int16` image by the
+  `uint8` range.
+
+**Paths and staging**
+
+- A name with leading spaces reads, writes and edits the file CFITSIO
+  opens, which skips the spaces. 1.4.0 read `x.fits` for `" x.fits"` while
+  `open()` found no file, and writers created a file whose name began with
+  spaces.
+- Editors (`update_header`, `write_subset`, appending writers) open
+  `"!x.fits"` as a file of that name, as CFITSIO opens a name to edit it. A
+  write that creates its file still refuses a leading `!`.
+- `stage()` copies a file again when another file with the same size and
+  modification time took the source's place (`cp -p`, `rsync -t`, `tar x`),
+  and after a `chmod` of the source: it compares the source's inode change
+  time too.
+- Edits open a plain local name as reads open it. 1.4.0 edited `x.fits`
+  for `"x.fits "`, `"file:x.fits"` and `"x.fits+1"`, and HDU 1 of it for
+  the last.
+- A URL after leading spaces (`" s3://b/k.fits"`) is read as that URL; 1.4.0
+  passed it to CFITSIO as a local name. A `/` inside a filter section is
+  part of the filter: `"t.fits[1][X/2 > 3]"` reads `t.fits`, where 1.4.0
+  raised `FITSFileNotFoundError`.
+
+**Errors**
+
+- `write_subset` on a zip-, pack- or LZH-compressed file raises
+  `ValueError` naming the compression, as `update_header` does; 1.4.0
+  raised `RuntimeError("Failed to open FITS file")`. Reading such a file
+  raises `FITSFormatError`, still a `RuntimeError` and an `OSError`.
+- A destination that starts with `!` raises `ValueError` for the Parquet,
+  CSV, IPC, VOTable and PNG exports and in `torchfits convert` (exit 3), as
+  it already did for FITS writers. 1.4.0 wrote a file whose name began with
+  `!`. Pass `overwrite=True` to replace a file.
+- `table.writer(compress=...)` checks its target when it is created, as
+  every writer does, and refuses a `.bz2` name, which CFITSIO cannot write.
+- A variable-length column in an ASCII table raises `ValueError` before
+  anything is written.
+- Row edits (`append_rows`, `insert_rows`, `update_rows`, `delete_rows`,
+  `rename_columns`, `drop_columns`) on a `.gz`, `.bz2`, zip, pack or LZH
+  file raise `ValueError` naming the compression, as `update_header` does.
+- A table stream batch whose variable-length cells do not fit the column's
+  dtype raises `TypeError` naming the column. 1.4.0 checked only the first
+  non-empty cell, and stored 2.5 as 2 in an `int16` column.
 
 ---
 
