@@ -266,6 +266,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - header: Give KEY_COMMENT the comment read_header's card holds
 - cli: Read a remote probe's header as read_header does
 - table: Compare TFORM V cells as unsigned in the filtered scan
+- table: Gather TFORM V columns on the buffered table read
 
 ## [1.4.0] — 2026-12-06
 

@@ -104,3 +104,22 @@ def test_read_torch_where_on_a_v_column(tmp_path):
         got = torchfits.table.read_torch(path, hdu=1, mmap=mmap, where="V > 5")
         assert {k: v.tolist() for k, v in got.items()} == _rows(lambda v: v > 5)
         assert got["V"].dtype == torch.uint32
+
+
+def test_non_mmap_read_gathers_v_cells(tmp_path):
+    # The row gather had no uint32 destination: the read fell back to
+    # fits_read_col, which cannot read a V column ("bad binary table
+    # datatype"), so read_torch(mmap=False) raised.
+    path = _v_table(tmp_path / "v.fits")
+    want = {"V": V_VALUES, "I": I_VALUES}
+    for got in (
+        cpp.read_fits_table(path, 1),
+        torchfits.table.read_torch(path, hdu=1, mmap=False),
+        torchfits.table.read_torch(path, hdu=1, mmap=False, start_row=2, num_rows=3),
+    ):
+        assert got["V"].dtype == torch.uint32
+        rows = len(got["V"])
+        first = 1 if rows == 3 else 0
+        assert {k: v.tolist() for k, v in got.items()} == {
+            k: v[first : first + rows] for k, v in want.items()
+        }
