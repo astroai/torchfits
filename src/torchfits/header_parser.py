@@ -61,7 +61,9 @@ class FastHeaderParser:
 
         The mapping the Header of read_header gives for the same text: a
         repeated keyword keeps its first value, COMMENT and HISTORY their
-        latest line. A value card's comment also shows, as ``KEY_COMMENT``.
+        latest line. The comment of the card a keyword shows also shows, as
+        ``KEY_COMMENT``: the comment read_header's card holds, those of the
+        CONTINUE cards of a long string joined on.
 
         Args:
             header_string: Raw header string from fits_hdr2str()
@@ -79,16 +81,28 @@ class FastHeaderParser:
         # A string whose LONGSTRN '&' was dropped for a CONTINUE card that
         # should follow; restored when none does.
         pending: Optional[str] = None
+        # Whether a COMMENT or HISTORY value card left a KEY_COMMENT that a
+        # later line of the keyword, which has none, has to take away.
+        latest_comment = False
         for i in range(0, len(header_string), 80):
             card = header_string[i : i + 80]
             if card.startswith("CONTINUE") and card[8:9] != "=":
                 if target:
-                    text, marker, _comment = _continue_segment(card)
+                    text, marker, comment = _continue_segment(card)
                     header[target] += text
                     pending = target if marker else None
+                    if comment:
+                        # The keyword's comment, as read_header joins it.
+                        note = header.get(f"{target}_COMMENT")
+                        header[f"{target}_COMMENT"] = (
+                            f"{note} {comment}" if note else comment
+                        )
                 elif target is None and "CONTINUE" not in header:
                     # An orphan keeps its own card: its segment, first wins.
                     header["CONTINUE"] = cls._parse_card(card)[1]
+                    comment = _continue_segment(card)[2]
+                    if comment:
+                        header["CONTINUE_COMMENT"] = comment
                 continue
             # Any other card ends the chain: a pending '&' is text after all.
             if pending is not None:
@@ -121,12 +135,12 @@ class FastHeaderParser:
                 # Commentary, even with '=' in column 9 (as CFITSIO reads
                 # it): the mapping shows the latest line.
                 header[card[:7]] = card[8:].strip()
+                if latest_comment:
+                    header.pop(f"{card[:7]}_COMMENT", None)
                 continue
             elif card.startswith("HIERARCH") and "=" in card:
-                # ESO convention: the full long keyword with a typed value,
-                # without a KEY_COMMENT.
-                keyword, value, marker, _comment = _hierarch_value(card[8:])
-                comment = None
+                # ESO convention: the full long keyword with a typed value.
+                keyword, value, marker, comment = _hierarch_value(card[8:])
             else:
                 # A text card without a value: a repeat keeps the first.
                 keyword = card[:8].strip()
@@ -139,6 +153,10 @@ class FastHeaderParser:
                 header[keyword] = value
                 if comment:
                     header[f"{keyword}_COMMENT"] = comment
+                    if keyword in _LATEST_WINS:
+                        latest_comment = True
+                elif latest_comment and keyword in _LATEST_WINS:
+                    header.pop(f"{keyword}_COMMENT", None)
                 if keyword and isinstance(value, str):
                     target = keyword
                     if marker:

@@ -126,6 +126,13 @@ CASES: dict[str, list[str | bytes]] = {
         )
     ]
     + ["COMMENT\t= 5", "HISTORY\t= 5"],
+    # The mapping shows the latest COMMENT and HISTORY line, comment and all.
+    "commentary_valued_then_plain": [
+        "COMMENT\t= 'valued' / note",
+        "COMMENT   plain",
+        "HISTORY   plain",
+        "HISTORY\t= 'valued' / note",
+    ],
     "amp_chain": ["AMP     = 'abc&'", "CONTINUE  'def'"],
     "amp_then_blanks": ["AMP     = 'abc& '", "CONTINUE  'def& '", "CONTINUE  'ghi'"],
     "amp_not_continued": ["AMP     = 'abc&'", "NEXT    = 1"],
@@ -416,6 +423,24 @@ def test_every_read_path_agrees(tmp_path, name):
         assert _typed({key: header[key]}) == _typed({key: value}), key
     if name in CHAINS:
         assert header[CASES[name][0][:8].rstrip()] == CHAINS[name]
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_dict_parser_comments_agree(tmp_path, name):
+    """read(return_header=True) gives KEY_COMMENT the comment of the card
+    read_header shows for KEY: with its CONTINUE cards' comments joined on,
+    a HIERARCH card's too, and none once a later COMMENT or HISTORY line
+    without one is shown."""
+    path = _write(tmp_path / f"{name}.fits", CASES[name])
+    header = torchfits.read_header(path)
+    want = {}
+    for key in header:
+        comments = header.comments(key)
+        comment = comments[-1] if key in ("COMMENT", "HISTORY") else comments[0]
+        if comment:
+            want[f"{key}_COMMENT"] = comment
+    _data, from_read = torchfits.read(path, return_header=True)
+    assert {k: v for k, v in from_read.items() if k.endswith("_COMMENT")} == want
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
