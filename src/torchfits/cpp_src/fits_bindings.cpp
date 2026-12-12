@@ -2733,6 +2733,10 @@ void bind_fits(nb::module_& m) {
                     case core::KeyValue::Kind::BigInt:
                         out[key] = nb::steal(PyLong_FromString(kv.str_value.c_str(), nullptr, 10));
                         break;
+                    case core::KeyValue::Kind::Complex:
+                        out[key] = nb::steal(
+                            PyComplex_FromDoubles(kv.double_value, kv.imag_value));
+                        break;
                 }
             }
             return out;

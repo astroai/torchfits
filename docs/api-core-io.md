@@ -654,13 +654,21 @@ n = torchfits.read_nrows("catalog.fits", hdu=1)
 
 ## `read_keys()`
 
-Selected header keywords via CFITSIO `fits_read_keyword` (no full header dump).
+Selected header keywords, without building the whole header in Python.
 
 ```python
 torchfits.read_keys(path, keys, hdu=0)
 ```
 
 **Returns:** `dict[str, Any]`. Missing keys raise. Default `hdu=0`.
+
+Each key gets the value `read_header` gives it: the native code reads the
+same header text by the same rules, so a repeated keyword gives its first
+value (`COMMENT` and `HISTORY` their latest line), a long string is joined
+across its `CONTINUE` cards, and values are typed alike (`(1.0, 2.0)` is a
+complex number, `5 junk` stays text). A name `read_header` does not hold is
+matched regardless of case, and `"HIERARCH ESO DET TEMP"` names
+`"ESO DET TEMP"`.
 
 ```python
 meta = torchfits.read_keys("image.fits", ["BITPIX", "NAXIS1", "NAXIS2"], hdu=0)

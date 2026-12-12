@@ -259,6 +259,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Read, write and edit the file a spaced name opens
 - io: Edit a file named "!x.fits" in every editor
 - io: Classify object-store and stdin names after the open prefix
+- core: Answer read_keys as read_header does
 
 ## [1.4.0] — 2026-12-06
 

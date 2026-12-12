@@ -60,7 +60,8 @@ struct KeyValue {
     // BigInt: an integer literal outside int64. str_value holds its decimal
     // text and the bindings build an arbitrary-precision Python int from it,
     // which is what read_header() returns for the same card.
-    enum class Kind { None, Bool, Int, Double, Str, BigInt };
+    // Complex: double_value + imag_value * 1j.
+    enum class Kind { None, Bool, Int, Double, Str, BigInt, Complex };
     std::string key;
     std::string raw;
     Kind kind = Kind::Str;
@@ -68,7 +69,13 @@ struct KeyValue {
     long long int_value = 0;
     double double_value = 0.0;
     std::string str_value;
+    double imag_value = 0.0;
 };
+// Each key answered as read_header() answers it, from the same header text
+// and by the same rules as header_parser.fast_parse_header_cards: the first
+// card of a repeated keyword (COMMENT and HISTORY: the latest), long strings
+// joined across CONTINUE cards, values typed alike. A key read_header() does
+// not hold is matched case-insensitively, and "HIERARCH ESO X" names "ESO X".
 // missing_ok: leave absent keywords out of the result instead of throwing,
 // so "is it there?" lookups (read_extname) never take an exception path.
 TORCHFITS_CORE_API std::vector<KeyValue> read_keywords(

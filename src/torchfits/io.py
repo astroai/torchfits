@@ -806,7 +806,8 @@ def read_nrows(path: str, hdu: Any = 1) -> int:
 def read_keys(path: str, keys: Any, hdu: Any = 0) -> dict[str, Any]:
     """Read selected header keywords without materializing the full header.
 
-    Uses CFITSIO ``fits_read_keyword`` per key. Missing keys raise
+    Each key gets the value :func:`read_header` gives it (native code reads
+    the same header text by the same rules). Missing keys raise
     :class:`torchfits.KeywordNotFoundError` (a ``KeyError`` and ``RuntimeError``).
     Default ``hdu=0`` matches :func:`read_header`.
     """

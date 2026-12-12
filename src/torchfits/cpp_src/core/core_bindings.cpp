@@ -66,6 +66,9 @@ nb::dict key_values_to_dict(const std::vector<c::KeyValue>& values) {
             case c::KeyValue::Kind::BigInt:
                 out[key] = nb::steal(PyLong_FromString(kv.str_value.c_str(), nullptr, 10));
                 break;
+            case c::KeyValue::Kind::Complex:
+                out[key] = nb::steal(PyComplex_FromDoubles(kv.double_value, kv.imag_value));
+                break;
         }
     }
     return out;

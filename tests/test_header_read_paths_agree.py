@@ -2,7 +2,7 @@
 
 A corpus of tricky cards goes through read_header, read(return_header=True)
 (the dict parser), open() HDU headers, their Card lists, the single-card
-parser and an in-place header edit. Each path must agree with read_header,
+parser, read_keys and an in-place header edit. Each path must agree with read_header,
 and a few values are pinned outright.
 """
 
@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import torchfits
+import torchfits._C as _C
 import torchfits._core as core
 from torchfits.hdu import Header
 from torchfits.header_parser import (
@@ -100,6 +101,31 @@ CASES: dict[str, list[str | bytes]] = {
         "ORIGIN  = (1, 2)",
         "INSTRUME= 1.5D0",
     ],
+    # Every keyword whose unquoted value stays text (_STRING_KEYWORDS).
+    "string_keywords_all": [
+        f"{key:<8}= 5"
+        for key in (
+            "EXTNAME",
+            "EXTTYPE",
+            "CTYPE1",
+            "CTYPE2",
+            "CTYPE3",
+            "CTYPE4",
+            "CUNIT1",
+            "CUNIT2",
+            "CUNIT3",
+            "CUNIT4",
+            "OBJECT",
+            "TELESCOP",
+            "INSTRUME",
+            "OBSERVER",
+            "DATE-OBS",
+            "DATE",
+            "ORIGIN",
+            "CONTINUE",
+        )
+    ]
+    + ["COMMENT\t= 5", "HISTORY\t= 5"],
     "amp_chain": ["AMP     = 'abc&'", "CONTINUE  'def'"],
     "amp_then_blanks": ["AMP     = 'abc& '", "CONTINUE  'def& '", "CONTINUE  'ghi'"],
     "amp_not_continued": ["AMP     = 'abc&'", "NEXT    = 1"],
@@ -387,6 +413,38 @@ def test_every_read_path_agrees(tmp_path, name):
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
+def test_read_keys_agrees(tmp_path, name):
+    """read_keys answers each key as read_header does, alone or together."""
+    path = _write(tmp_path / f"{name}.fits", CASES[name])
+    header = torchfits.read_header(path)
+    keys = [k for k in header if k]
+    want = _typed({k: header[k] for k in keys})
+    assert _typed({k: core.read_keys(path, 0, [k])[k] for k in keys}) == want
+    # Reversed: CFITSIO's lookup searched on from the card it read last.
+    assert _typed(torchfits.read_keys(path, keys[::-1])) == want
+    assert _typed(_C.read_keys(path, 0, keys)) == want
+
+
+def test_read_keys_takes_the_names_cfitsio_matched(tmp_path):
+    """A name read_header does not hold matches regardless of case, and a
+    HIERARCH prefix names the long keyword."""
+    path = _write(
+        tmp_path / "names.fits",
+        ["HIERARCH ESO A = 1.5", "lower   = 5", "LOWER   = 6", "COMMENT   x"],
+    )
+    asked = [
+        "HIERARCH ESO A",
+        "naxis1",
+        " NAXIS ",
+        "lower",
+        "LOWER",
+        "Lower",
+        "comment",
+    ]
+    assert core.read_keys(path, 0, asked) == dict(zip(asked, [1.5, 2, 1, 5, 6, 5, "x"]))
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
 def test_single_card_parser_agrees(name):
     """_parse_card types a lone value card as the header parsers do."""
     for card in CASES[name]:
@@ -410,6 +468,7 @@ NATIVE_LIMITS = {
     "orphan_after_blank_card": "blank cards are not in the native list",
     "orphan_after_comment": "native COMMENT text keeps its leading blanks",
     "orphan_after_text_amp": "native text cards carry no value",
+    "string_keywords_all": "native keywords keep a tab before '='",
 }
 
 

@@ -337,7 +337,7 @@ def read_keys(
     keys: list[str] | tuple[str, ...],
     hdu: Union[int, str, None] = 0,
 ) -> dict[str, Any]:
-    """Read named header keywords via CFITSIO ``fits_read_keyword`` (no full dump).
+    """Read named header keywords as read_header gives them (no full parse).
 
     Missing keys raise ``KeywordNotFoundError`` (also a ``RuntimeError``).
     Default ``hdu=0`` matches ``read_header``.
