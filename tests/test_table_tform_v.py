@@ -1,0 +1,106 @@
+"""TFORM 'V' (CFITSIO's unsigned 32-bit code) on every native table read.
+
+A '1V' column reads as uint32 (test_hostile_table_geometry). The other
+native paths must agree: the filtered scan compares the cells as unsigned,
+and the non-mmap read gathers them like any 4-byte column.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+import torchfits
+import torchfits._C as cpp
+
+_BLOCK = 2880
+
+
+def _card(key: str, value: object) -> bytes:
+    if isinstance(value, bool):
+        text = "T" if value else "F"
+    elif isinstance(value, str):
+        text = f"'{value:<8}'"
+    else:
+        text = str(value)
+    return f"{key:<8}= {text:>20}".ljust(80).encode()
+
+
+def _header(cards: list[bytes]) -> bytes:
+    data = b"".join(cards) + b"END".ljust(80)
+    return data + b" " * (-len(data) % _BLOCK)
+
+
+V_VALUES = [1, 3_000_000_000, 7, 4_294_967_295, 2_147_483_648]
+I_VALUES = [2, -3, 4, 5, -6]
+
+
+def _v_table(path: Path) -> str:
+    primary = _header([_card("SIMPLE", True), _card("BITPIX", 8), _card("NAXIS", 0)])
+    extension = _header(
+        [
+            _card("XTENSION", "BINTABLE"),
+            _card("BITPIX", 8),
+            _card("NAXIS", 2),
+            _card("NAXIS1", 6),
+            _card("NAXIS2", len(V_VALUES)),
+            _card("PCOUNT", 0),
+            _card("GCOUNT", 1),
+            _card("TFIELDS", 2),
+            _card("TTYPE1", "V"),
+            _card("TFORM1", "1V"),
+            _card("TTYPE2", "I"),
+            _card("TFORM2", "1I"),
+        ]
+    )
+    rows = np.zeros(len(V_VALUES), dtype=[("V", ">u4"), ("I", ">i2")])
+    rows["V"] = V_VALUES
+    rows["I"] = I_VALUES
+    data = rows.tobytes()
+    path.write_bytes(primary + extension + data + b"\0" * (-len(data) % _BLOCK))
+    return str(path)
+
+
+def _rows(predicate) -> dict[str, list[int]]:
+    keep = [i for i, v in enumerate(V_VALUES) if predicate(v)]
+    return {"V": [V_VALUES[i] for i in keep], "I": [I_VALUES[i] for i in keep]}
+
+
+@pytest.mark.parametrize(
+    ("op", "literal", "predicate"),
+    [
+        (">", 5, lambda v: v > 5),
+        ("<", 3_000_000_000, lambda v: v < 3_000_000_000),
+        (">=", 2_147_483_648, lambda v: v >= 2_147_483_648),
+        ("<=", 7, lambda v: v <= 7),
+        ("==", 3_000_000_000, lambda v: v == 3_000_000_000),
+        ("==", 4_294_967_295, lambda v: v == 4_294_967_295),
+        ("!=", 3_000_000_000, lambda v: v != 3_000_000_000),
+        ("==", -1, lambda v: False),
+        ("!=", 4_294_967_296, lambda v: True),
+        (">", -5, lambda v: True),
+    ],
+)
+def test_filtered_scan_compares_v_cells_as_unsigned(tmp_path, op, literal, predicate):
+    # The scan read a V cell as int32: 3000000000 compared as -1294967296,
+    # so "V > 5" dropped it and "V == 3000000000" matched nothing.
+    path = _v_table(tmp_path / "v.fits")
+    want = _rows(predicate)
+    got = cpp.read_fits_table_filtered(path, 1, ["V", "I"], [("V", op, literal)])
+    assert {k: v.tolist() for k, v in got.items()} == want
+    # As the second filter, V goes through the per-row refinement.
+    got = cpp.read_fits_table_filtered(
+        path, 1, ["V", "I"], [("I", ">", -100), ("V", op, literal)]
+    )
+    assert {k: v.tolist() for k, v in got.items()} == want
+
+
+def test_read_torch_where_on_a_v_column(tmp_path):
+    path = _v_table(tmp_path / "v.fits")
+    for mmap in (True, False):
+        got = torchfits.table.read_torch(path, hdu=1, mmap=mmap, where="V > 5")
+        assert {k: v.tolist() for k, v in got.items()} == _rows(lambda v: v > 5)
+        assert got["V"].dtype == torch.uint32

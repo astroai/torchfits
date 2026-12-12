@@ -95,6 +95,8 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         bool is_byte = false;
         // TFORM S: two's-complement bytes, compared as int8 (B is uint8).
         bool is_sbyte = false;
+        // TFORM V: 4-byte cells compared as uint32 (J is int32).
+        bool is_uint32 = false;
         // Effective integer comparison target: the raw literal, offset by
         // TZERO for the uint16/uint32 FITS convention. Comparing against
         // this (in int64) yields the same predicate as the decoded-physical
@@ -122,7 +124,10 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
 
                 if (c.type == FITSColumnType::FLOAT) ctx.is_float = true;
                 else if (c.type == FITSColumnType::DOUBLE) ctx.is_double = true;
-                else if (c.type == FITSColumnType::INT) ctx.is_int = true;
+                else if (c.type == FITSColumnType::INT) {
+                    ctx.is_int = true;
+                    ctx.is_uint32 = c.fits_typecode == TULONG;
+                }
                 else if (c.type == FITSColumnType::LONG) ctx.is_long = true;
                 else if (c.type == FITSColumnType::SHORT) ctx.is_short = true;
                 else if (c.type == FITSColumnType::BYTE) {
@@ -231,6 +236,9 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                 if (ctx.is_short) {
                     ctx.target_fits_storage =
                         ctx.target_i >= -32768 && ctx.target_i <= 32767;
+                } else if (ctx.is_uint32) {
+                    ctx.target_fits_storage =
+                        ctx.target_i >= 0 && ctx.target_i <= 4294967295LL;
                 } else if (ctx.is_int) {
                     ctx.target_fits_storage =
                         ctx.target_i >= -2147483648LL &&
@@ -350,7 +358,9 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
            }
         } else if (ctx.is_int) {
            uint32_t tmp; memcpy(&tmp, val_ptr, 4);
-           int32_t val = (int32_t)bswap_32(tmp);
+           tmp = bswap_32(tmp);
+           const int64_t val = ctx.is_uint32 ? static_cast<int64_t>(tmp)
+                                             : static_cast<int32_t>(tmp);
            int64_t target = ctx.target_i;
            switch (ctx.op) {
                case FilterOp::EQ: match = (val == target); break;
@@ -457,7 +467,9 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
                     for (long i = start; i < end; i++) {
                         const uint8_t* val_ptr = data_ptr + i * row_width_bytes_ + offset;
                         uint32_t tmp; std::memcpy(&tmp, val_ptr, 4);
-                        const int64_t val = (int64_t)(int32_t)bswap_32(tmp);
+                        tmp = bswap_32(tmp);
+                        const int64_t val = ctx.is_uint32 ? static_cast<int64_t>(tmp)
+                                                          : static_cast<int32_t>(tmp);
                         bool match = false;
                         switch (op) {
                             case FilterOp::GT: match = (val > target); break;
