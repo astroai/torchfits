@@ -180,9 +180,9 @@ def test_truncated_file_errors_are_explained_exit_3(tmp_path, capsys):
     data_cut = tmp_path / "data_cut.fits"
     data_cut.write_bytes(raw[: 2880 * 3 + 1000])  # inside HDU 1's data
     header_cut = tmp_path / "header_cut.fits"
-    header_cut.write_bytes(raw[:1000])  # inside the primary header
+    header_cut.write_bytes(raw[:500])  # before the primary header's END card
     scan_cut = tmp_path / "scan_cut.fits"
-    scan_cut.write_bytes(raw[: 5760 + 1000])  # inside HDU 1's header
+    scan_cut.write_bytes(raw[: 5760 + 300])  # before HDU 1's END card
     cases = [
         (["diff", str(data_cut), str(full)], _TRUNCATED),
         (

@@ -53,6 +53,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 25 | `hputcom()` parses an unterminated copy of an IRAF header card | `cfitsio-4.7.0-iraffits-terminate-card.patch` | stack out-of-bounds read |
 | 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.7.0-net-address-alignment.patch` | not thread-safe |
 | 27 | RICE_1 decoders read the bit stream one byte at a time | `cfitsio-4.7.0-ricecomp-word-decode.patch` | performance |
+| 28 | A read-only file that ends inside a record: buffered reads fail where direct reads succeed | `cfitsio-4.7.0-partial-final-record.patch` | spurious read error |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1344,3 +1345,61 @@ FS values above the maximum on a checked byte-wise path, which keeps
 4.7.0's messages and its handling of corrupt streams. Raw (FS = max)
 blocks read each pixel with its own load. Leave the coders' output format
 unchanged.
+
+## 28. A file that ends inside a record fails buffered reads that direct reads serve
+
+**Patch:** `extern/patches/cfitsio-4.7.0-partial-final-record.patch` (the
+code is unchanged in `develop` 639120c, 2026-12-10). Reported to torchfits as
+astroai/torchfits#296.
+
+**Symptom.** A FITS file whose last HDU stops inside its 2880-byte fill
+holds every byte its header declares. That happens with an interrupted copy
+or download, or with a writer that skips the final fill. CFITSIO reads the
+data of such a file, or refuses it, depending on how large the read is:
+
+- `ffgbyt` reads 3 records or more (`MINDIRECT`) straight from the file, so
+  those bytes read.
+- Smaller requests go through `ffldrc`, which reads whole records. Loading
+  the last, partial record fails with `READ_ERROR` (108), even when the
+  caller needs none of the missing bytes.
+
+As a result, a 4x4 float image fails where a 64x64 one reads. A scaled image
+or a cutout of the same file can fail where a plain read succeeds. A last
+record that holds a single data byte fails as well: the disk driver's
+`file_read` takes any one-byte read for an editor's stray end-of-file mark.
+
+**Reproducer.** Write a float image with `fits_write_img`, truncate the
+file to the end of its data (or one byte short of it), then read it back
+with `fits_read_img`:
+
+```c
+fits_create_img(f, FLOAT_IMG, 2, naxes, &status);   /* naxes = {side, side} */
+fits_write_img(f, TFLOAT, 1, side * side, pix, &status);
+fits_close_file(f, &status);
+truncate(name, 2880 + 4 * side * side);              /* drop the fill */
+fits_open_file(&f, name, READONLY, &status);
+fits_read_img(f, TFLOAT, 1, side * side, NULL, back, NULL, &status);
+```
+
+Run on 2026-12-12:
+
+- `develop` 639120c:
+  - a 4x4 float image that ends right after its data fails with status 108;
+  - a 64x64 one reads;
+  - both fail with 108 when the file ends one byte short of the data;
+  - a 2881-pixel `BYTE_IMG` that ends right after its data fails with 108.
+- patched: the 4x4 and 2881-pixel images read, with the right last pixel.
+  Both images that end one byte short still fail with 108.
+
+**Suggested fix.** In `ffldrc`, for a read-only file whose size leaves the
+requested record partial, read the bytes that are present and fill the rest
+of the buffer, as the EOF branch already does for write mode. Do not mark
+that buffer modified. When only one byte is present, read it only if it
+lies inside the current HDU's data unit, and read it together with the byte
+before it so that `file_read` does not take it for an end-of-file mark.
+After the last HDU, a lone byte is still that mark.
+
+Make `ffgbyt` (buffered branch) and `ffgbytoff` refuse a request that
+reaches past the end of such a file with `READ_ERROR`. A read that needs a
+missing byte then still fails, so reads that need no missing byte behave the
+same whatever their size. Write-mode handles are unchanged.

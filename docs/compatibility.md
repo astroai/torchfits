@@ -202,6 +202,15 @@ Check the items below if you read ASCII tables, unsigned images that have a
   part of the filter: `"t.fits[1][X/2 > 3]"` reads `t.fits`, where 1.4.0
   raised `FITSFileNotFoundError`.
 
+**Files cut short**
+
+- A file that ends inside the fill after its last data unit holds every
+  byte its headers declare, and it reads on every path. Such a file is
+  usually a copy cut inside its padding, or the output of a writer that
+  leaves the fill out. 1.4.0 read the larger images of such a file, but
+  failed on small float images, scaled images and cutouts with
+  `RuntimeError` (`status=108`).
+
 **Errors**
 
 - `write_subset` on a zip-, pack- or LZH-compressed file raises

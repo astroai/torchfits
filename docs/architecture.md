@@ -751,6 +751,13 @@ more than 9 axes), `getcols-vla-strings` (variable-length string bounds),
 `tests/test_cfitsio_backports.py` holds the crafted inputs, and
 `tests/data/fuzz_regressions/` the fuzz finds.
 
+**Reads:** `partial-final-record` reads a read-only file that ends inside a
+2880-byte record, such as a copy cut inside the fill after its last data
+unit. CFITSIO's I/O buffers load whole records, so a read of fewer than
+three records near the end of such a file failed with `READ_ERROR`, while a
+larger read of the same bytes succeeded. A read that needs a byte past the
+end of the file still fails.
+
 **Writes:** `flush-write-error` makes `ffflsh()` report a failed system
 flush. The disk driver writes through `fwrite()`, so a full disk or a
 file-size limit usually surfaces only at the flush, whose result was ignored:
