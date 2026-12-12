@@ -7,22 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### Fixed
-- io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
-- table: Raise TruncatedFITSError for a cut table data unit
-- io: Check a compressed cutout against its table's extent
-- data: Fetch again a cached copy cut short in place (#298)
-- remote: Bound vos transfers and type their transient errors (#290)
-
 ## [1.4.1rc1] — 2026-12-12
 
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: about 240 fixes, each with a test that failed
-before it. The public API is unchanged. Some reads
-of valid files now return different values or dtypes. Those changes are
-listed under **Results that change** below.
+reviews of those fixes: about 250 fixes, each with a test that failed
+before it. The public API is unchanged but for two additions, listed under
+**Added**. Some reads of valid files now return different values or
+dtypes. Those changes are listed under **Results that change** below.
 
 ### Results that change
 
@@ -75,6 +68,14 @@ listed under **Results that change** below.
 - Data loading: `fits_collate_fn(pad=True)` pads in the samples' promoted
   dtype. A multiband flux with an integer band wider than 2 bytes is
   float64, so large integers stay exact.
+- Files cut short: a file that ends inside the fill after its last data
+  unit holds every byte its headers declare, and it reads on every path;
+  1.4.0 failed on its small float images, scaled images and cutouts with
+  `RuntimeError` (`status=108`) (#296). A table whose data unit is cut short
+  raises `TruncatedFITSError` naming the HDU, as a cut image does; it is
+  still a `RuntimeError`. A cutout of a tile-compressed image cut inside its
+  tiles raises it too, as an uncompressed cutout does; 1.4.0 returned the
+  tiles the file still held.
 
 ### Highlights
 
@@ -133,6 +134,12 @@ listed under **Results that change** below.
   Editors open `"!x.fits"` as a file of that name, as CFITSIO does, and
   `table.writer(compress=...)` checks its target like every writer. A
   DataLoader worker forked during a VOSpace transfer no longer deadlocks.
+  A `vos:` or `vault:` transfer, or its node lookup, that makes no progress
+  for `TORCHFITS_HTTP_TIMEOUT` seconds is abandoned and retried; the vos
+  client's dropped connections, timeouts and `5xx` answers are retried and
+  raise `TransientFetchError` naming the host, a missing node raises
+  `FileNotFoundError` and a refused credential `SourceAuthError`, and a
+  failed transfer resumes on the next attempt (#290).
 - Data loading and transforms: A uint16 band stacks beside int16 and uint8
   bands. Fixed multiband EXTVER selection, image companions, cutouts, labels
   from named HDUs, uint4 batches, masked complex data, DQ bits, Lupton RGB
@@ -140,7 +147,8 @@ listed under **Results that change** below.
   `FITSHeaderNormalize` read `BSCALE` and `BZERO` as the image read does.
   Inverse-variance weights and the log and arcsinh stretches are computed in
   float64, so large float32 values no longer overflow. Outputs keep their
-  input dtype.
+  input dtype. A dataset fetches again a cached copy that another program
+  cut short in place, instead of failing on it until it is removed (#298).
 - CLI: `transform` and `arith` keep int64 pixels exact. `diff`, header
   output, cutouts of scaled images, `setkey`, `compress`/`decompress`
   output names, cache pruning and DATASUM checks of cache entries are fixed.
@@ -162,6 +170,11 @@ listed under **Results that change** below.
 The [upgrade guide](compatibility.md#upgrading-from-140) describes the
 results that change. The benchmark evidence for this release is published in
 [torchfits-harness](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md).
+
+### Added
+- header: Read a tile-compressed image's own header with read_header(decompress=True)
+- transforms: Convert uncertainty planes with ivar_from and sigma_from
+- threads: Cap native threads per process with set_num_threads
 
 ### Performance
 - staging: Copy small filesystem files without a lock or sidecar each
@@ -198,6 +211,11 @@ results that change. The benchmark evidence for this release is published in
 - paper: Update the JOSS paper's counts and AI disclosure
 
 ### Fixed
+- io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
+- table: Raise TruncatedFITSError for a cut table data unit
+- io: Check a compressed cutout against its table's extent
+- data: Fetch again a cached copy cut short in place (#298)
+- remote: Bound vos transfers and type their transient errors (#290)
 - docs: Publish stable docs from the release commit when its tag is not visible yet
 - paths: Decode file URLs once, in file_url_local_path
 - transforms: Square the delta-method ivar slope in float64
@@ -392,11 +410,6 @@ results that change. The benchmark evidence for this release is published in
 - remote: Retry transient vos client failures; type missing and refused ones
 - read: Resolve read_hdus mmap like read, "auto" by default
 - build: Load the environment's libstdc++ when the compiler is outside it
-
-### Added
-- header: Read a tile-compressed image's own header with read_header(decompress=True)
-- transforms: Convert uncertainty planes with ivar_from and sigma_from
-- threads: Cap native threads per process with set_num_threads
 - io: Validate cached headers of a file URL against the file it opens
 - staging: List a vanished filesystem source's copy in the manifest
 - data: Stack a uint16 band beside int16 and uint8 bands
