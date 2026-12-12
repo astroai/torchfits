@@ -223,8 +223,8 @@ def _is_table_hdu_instance(hdu: Any) -> bool:
 def _image_write_header(header: Header) -> Header:
     """The header to write a source HDU's stored pixels under.
 
-    A tile-compressed source gives its image's BITPIX. Of a repeated BSCALE
-    or BZERO the writer keeps the first card: the one a tile-compressed
+    A tile-compressed source gives its image's BITPIX. Of a repeated BSCALE,
+    BZERO or BLANK the writer keeps the first card: the one a tile-compressed
     image is read with, but an image is read with the last, so only that
     one stays.
     """
@@ -237,7 +237,8 @@ def _image_write_header(header: Header) -> Header:
 
 
 def _last_scale_cards(header: Header) -> Header:
-    """*header* without the cards of a repeated BSCALE / BZERO but its last."""
+    """*header* without the cards of a repeated BSCALE / BZERO / BLANK but
+    its last."""
     last = repeated_scale_cards(header)
     if not last:
         return header

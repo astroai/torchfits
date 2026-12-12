@@ -20,7 +20,7 @@ from .._compression import open_wrapped, sniff
 from .._fits_structure import FitsStructureError, iter_fits_hdus
 from .._int_codes import CODE_BITPIX, CONVENTION_DTYPE, CONVENTION_OFFSET
 from ._repr import render_html_table
-from .dataview import ABSENT, scale_card_values
+from .dataview import blank_card_value, scale_card_values
 from .header import Header
 
 if TYPE_CHECKING:
@@ -267,17 +267,15 @@ def read_random_groups(
         par = np.ascontiguousarray(params)
 
     data = raw[:, geo.pcount :]
-    # A repeated BSCALE / BZERO scales by its last card, as CFITSIO reads the
-    # array (ffgphd); the header mapping shows the first.
-    scale_cards = {
-        name: value
-        for name, value in zip(("BSCALE", "BZERO"), scale_card_values(header))
-        if value is not ABSENT
-    }
-    bscale = _float(scale_cards, "BSCALE", 1.0)
-    bzero = _float(scale_cards, "BZERO", 0.0)
+    # The cards CFITSIO reads the array with (ffgphd): the last of a
+    # repeated BSCALE, BZERO or BLANK, where the header mapping shows the
+    # first, and a BSCALE or BZERO that is no number to it (a quoted
+    # '2.0') counts as 1 or 0, with a warning, as for an image.
+    from .._io_engine.image_meta import _scale_pair
+
+    bscale, bzero = _scale_pair(*scale_card_values(header))
     integer = geo.bitpix > 0
-    blank = header.get("BLANK") if integer else None
+    blank = blank_card_value(header) if integer else None
     # A logical BLANK (T/F) is not a pixel code: bool is an int subclass,
     # so BLANK = T used to turn every stored 1 into NaN.
     if isinstance(blank, bool) or not isinstance(blank, int):

@@ -82,7 +82,7 @@ def scale_card_number(value: Any, *, compressed: bool = False) -> float | None:
 
 
 def repeated_scale_cards(header: Any) -> dict[str, Any]:
-    """The last card of each BSCALE / BZERO a Header repeats, by name.
+    """The last card of each BSCALE / BZERO / BLANK a Header repeats, by name.
 
     CFITSIO opens an image HDU with that card (ffgphd keeps each one it
     reads), where the Header maps the name to its first card. Another
@@ -94,7 +94,7 @@ def repeated_scale_cards(header: Any) -> dict[str, Any]:
     keys = [card.key for card in cards]
     return {
         name: cards[len(keys) - 1 - keys[::-1].index(name)]
-        for name in ("BSCALE", "BZERO")
+        for name in ("BSCALE", "BZERO", "BLANK")
         if keys.count(name) > 1
     }
 
@@ -115,6 +115,17 @@ def scale_card_values(header: Any, *, compressed: bool = False) -> tuple[Any, An
     if "BZERO" in last:
         bzero = last["BZERO"].value
     return bscale, bzero
+
+
+def blank_card_value(header: Any) -> Any:
+    """The BLANK value (ABSENT: no card) CFITSIO nulls an image's pixels by.
+
+    The last card of a repeated BLANK, as for BSCALE and BZERO
+    (repeated_scale_cards).
+    """
+    blank = header.get("BLANK", ABSENT)
+    last = repeated_scale_cards(header).get("BLANK") if blank is not ABSENT else None
+    return blank if last is None else last.value
 
 
 def _scale(value: Any, default: float, compressed: bool) -> float:
