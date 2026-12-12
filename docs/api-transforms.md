@@ -857,6 +857,8 @@ invent one.
 | `mask_from_nan(x)` | Finite values are valid |
 | `combine_masks(*masks)` | Logical AND, skipping `None`; returns `None` when all are `None` |
 | `apply_mask(x, mask, fill=nan)` | Replace invalid pixels with `fill` (promotes integers for a NaN fill) |
+| `ivar_from(x, kind)` | Inverse variance from a plane stored as `kind` (`"ivar"`, `"variance"` or `"sigma"`); a variance that is not finite and positive gives `0`. The rule `FitsMultiBandDataset` uses |
+| `sigma_from(x, kind)` | Standard deviation from a plane stored as `kind`; a variance or inverse variance that is not finite and positive gives `+inf`, so `torch.isfinite` is its validity mask |
 
 ```python
 from torchfits.transforms import apply_mask, combine_masks, mask_from_dq, mask_from_ivar

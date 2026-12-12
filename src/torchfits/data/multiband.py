@@ -528,13 +528,9 @@ class FitsMultiBandDataset(Dataset[Any]):
             found = planes.get((b, kind))
             if found is None:
                 continue
-            value = found[0].to(dtype)
-            if kind == "ivar":
-                return value
-            var = value * value if kind == "sigma" else value
-            good = torch.isfinite(var) & (var > 0)
-            safe = torch.where(good, var, torch.ones_like(var))
-            return torch.where(good, 1.0 / safe, torch.zeros_like(var))
+            from torchfits.transforms import ivar_from
+
+            return ivar_from(found[0].to(dtype), kind)
         raise AssertionError("unreachable: every band has an uncertainty plane")
 
     def _valid(

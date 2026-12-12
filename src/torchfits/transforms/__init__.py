@@ -42,9 +42,11 @@ from .helpers import estimate_background, safe_arcsinh, safe_log, zscale_limits
 from .mask import (
     apply_mask,
     combine_masks,
+    ivar_from,
     mask_from_dq,
     mask_from_ivar,
     mask_from_nan,
+    sigma_from,
 )
 from .normalize import (
     AffineTransform,
@@ -114,6 +116,8 @@ __all__ = [
     "mask_from_nan",
     "combine_masks",
     "apply_mask",
+    "ivar_from",
+    "sigma_from",
     # RGB
     "lupton_rgb",
     "rgb",

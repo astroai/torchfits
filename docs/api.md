@@ -279,6 +279,8 @@ against the live annotations, so it cannot drift.
 | `transforms.mask_from_nan()` | `torch.Tensor` |
 | `transforms.combine_masks()` | `torch.Tensor \| None` |
 | `transforms.apply_mask()` | `torch.Tensor` |
+| `transforms.ivar_from()` | `torch.Tensor` |
+| `transforms.sigma_from()` | `torch.Tensor` |
 | `transforms.lupton_rgb()` | `torch.Tensor` |
 | `transforms.rgb()` | `torch.Tensor` |
 | `transforms.safe_arcsinh()` | `torch.Tensor` |
