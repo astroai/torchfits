@@ -249,6 +249,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - table: Refuse variable-length cells in an ASCII table up front
 - table: Refuse a TZERO that float64 cannot hold
 - image: Read a BSCALE or BZERO that is no number as CFITSIO does
+- image: Count PCOUNT parameters in the image size check
 
 ## [1.4.0] — 2026-12-06
 

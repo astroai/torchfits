@@ -120,3 +120,40 @@ def test_pcount_parameters_are_not_read_as_pixels(tmp_path, name, hdu):
         if not np.array_equal(got, stored):
             wrong[f"read raw_scale mmap={mmap}"] = got.reshape(-1)[:4].tolist()
     assert not wrong, f"first pixels {want.reshape(-1)[:4].tolist()}, got {wrong}"
+
+
+@pytest.mark.parametrize("pcount", [0, len(PARAMS)])
+@pytest.mark.parametrize("hdu", [0, 1])
+def test_truncated_pcount_image_reads_as_truncated(tmp_path, hdu, pcount):
+    # The size check measured the pixels from the start of the data unit,
+    # without the parameters in front of them: an image missing its last
+    # bytes passed it, so to_tensor() failed with CFITSIO's "error reading
+    # from FITS file" and cutouts read on. Every read now says what it says
+    # for a truncated image without parameters.
+    file = tmp_path / "short.fits"
+    _write(file, 16, (), hdu)
+    raw = file.read_bytes()
+    data = (len(PARAMS) + ROWS * COLS) * 2
+    raw = raw[: len(raw) - (-data % 2880) - 4]
+    if not pcount:
+        # The same file without the parameter block.
+        cut = raw.index(b"PCOUNT  =")
+        raw = raw[:cut] + b"PCOUNT  =                    0" + raw[cut + 30 :]
+        start = len(raw) - data + 4
+        raw = raw[:start] + raw[start + 2 * len(PARAMS) :]
+    file.write_bytes(raw)
+    path = str(file)
+    readers = {
+        **{label: read for label, (read, _) in READS.items()},
+        "read raw_scale": lambda p, h: torchfits.read(p, hdu=h, raw_scale=True),
+    }
+    wrong = {}
+    for label, read in readers.items():
+        try:
+            got = read(path, hdu)
+        except Exception as exc:  # noqa: BLE001 - the message is checked
+            if "truncated" not in str(exc):
+                wrong[label] = f"{type(exc).__name__}: {exc}"
+        else:
+            wrong[label] = f"read {tuple(got.shape)}"
+    assert not wrong, wrong

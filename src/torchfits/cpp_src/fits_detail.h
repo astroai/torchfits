@@ -203,6 +203,14 @@ inline void ensure_image_data_within_file(fitsfile* fptr, int bitpix, LONGLONG n
     if (status != 0 || datastart < 0) {
         return;
     }
+    // The pixels start after any PCOUNT parameter values, whose size CFITSIO
+    // keeps as the image column's tbcol.
+    const FITSfile* file = fptr->Fptr;
+    LONGLONG params = 0;
+    if (file->hdutype == IMAGE_HDU && file->tableptr != nullptr && file->tableptr[1].tbcol > 0) {
+        params = file->tableptr[1].tbcol;
+        datastart += params;
+    }
     const unsigned long long elem = static_cast<unsigned long long>(bitpix < 0 ? -bitpix : bitpix) / 8ULL;
     const unsigned long long n = static_cast<unsigned long long>(nelements);
     const unsigned long long room =
@@ -216,7 +224,8 @@ inline void ensure_image_data_within_file(fitsfile* fptr, int bitpix, LONGLONG n
     throw std::runtime_error(
         "FITS image is truncated: header declares " +
         (overflow ? std::string("more data than can be addressed")
-                  : std::to_string(n * elem) + " data bytes through offset " +
+                  : std::to_string(n * elem + static_cast<unsigned long long>(params)) +
+                        " data bytes through offset " +
                         std::to_string(static_cast<long long>(n * elem) + datastart)) +
         " but the file holds only " + std::to_string(static_cast<long long>(filesize)) +
         " bytes; the copy is incomplete or the header is corrupt");
