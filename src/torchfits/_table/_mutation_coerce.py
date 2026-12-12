@@ -14,6 +14,16 @@ if TYPE_CHECKING:
     import numpy as np
 
 from .._errors import UnknownColumnError
+from .._int_codes import (
+    CODE_DTYPE,
+    CODE_RANGE,
+    CONVENTION_DTYPE,
+    CONVENTION_OFFSET,
+    INT64_MAX,
+    OFFSET_CONVENTION,
+    ascii_integer_storage,
+    ascii_iw_bounds,
+)
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
 from .._table.utils import (
     _arrow_column_to_python,
@@ -26,10 +36,6 @@ from ._scaled_int import count_outside_int64, exact_stored_codes
 _VLA_DTYPE_MAP: dict[str, Any] = {}
 _COMPLEX_DTYPE_MAP: dict[str, Any] = {}
 _COMPLEX_TFORM_CODES: frozenset[str] = frozenset({"C", "M"})
-_UNSIGNED_TZERO = {"B": -128, "I": 32768, "J": 2**31, "K": 2**63}
-# Fixed-width dtypes FITS stores through the TZERO convention (numpy dtype
-# str without byte order -> stored TFORM code).
-_OFFSET_CONVENTION_CODE = {"i1": "B", "u2": "I", "u4": "J", "u8": "K"}
 
 
 def _flat_cells(value: Any) -> Any:
@@ -123,9 +129,8 @@ def _infer_fits_format(arr: "np.ndarray") -> str:
 
     # uint16/32/64 and int8 take the FITS offset convention (I/J/K/B plus
     # TZERO), as table.write does; the rewrite applies the offset.
-    base = _OFFSET_CONVENTION_CODE.get(arr.dtype.str[1:]) or _infer_fits_scalar_code(
-        arr
-    )
+    convention = OFFSET_CONVENTION.get(arr.dtype.name)
+    base = convention[0] if convention else _infer_fits_scalar_code(arr)
     if arr.ndim == 1:
         return f"1{base}"
     repeat = int(np.prod(arr.shape[1:]))
@@ -200,7 +205,7 @@ def _default_table_column_values(
         if tnull is not None:
             from ..fits_schema import decoded_tnull
 
-            tnull = decoded_tnull(tnull, tform, 1.0, _UNSIGNED_TZERO[code])
+            tnull = decoded_tnull(tnull, tform, 1.0, CONVENTION_OFFSET[code])
     shape = (num_rows,) if repeat == 1 else (num_rows, repeat)
 
     if tnull is not None and code not in {"A", "C", "M"}:
@@ -238,13 +243,12 @@ _ASCII_INTEGER_TFORM = re.compile(r"\s*I\s*(\d+)\s*", re.IGNORECASE)
 
 
 def _ascii_integer_field_bounds(tform: Any) -> tuple[int, int] | None:
-    """``(low, high)`` of an ASCII-table ``Iw`` field: the integers whose text
-    fits in ``w`` characters (within int64), or None for any other TFORM."""
+    """``(low, high)`` of an ASCII-table ``Iw`` field (see ``ascii_iw_bounds``),
+    or None for any other TFORM."""
     match = _ASCII_INTEGER_TFORM.fullmatch(str(tform))
     if match is None or int(match.group(1)) < 1:
         return None
-    width = int(match.group(1))
-    return max(1 - 10 ** (width - 1), -(2**63)), min(10**width - 1, 2**63 - 1)
+    return ascii_iw_bounds(int(match.group(1)))
 
 
 def _check_numeric_coercion(
@@ -280,12 +284,10 @@ def _check_numeric_coercion(
         return None
     import numpy as _np
 
-    from ..fits_schema import _STORED_INT_RANGE
-
     # The range the column holds: stored codes (an ASCII field's width, or
     # the binary code's range) for a scaled column, else the values: the
     # codes shifted by an unsigned convention's TZERO.
-    low, high = _ascii_integer_field_bounds(tform) or _STORED_INT_RANGE[code]
+    low, high = _ascii_integer_field_bounds(tform) or CODE_RANGE[code]
     if scaling is not None:
         scale, zero = scaling
         label = (
@@ -296,8 +298,8 @@ def _check_numeric_coercion(
         scale, zero = 1.0, 0.0
         label = f"[{low}, {high}]"
         if unsigned_dtype is not None:
-            low += _UNSIGNED_TZERO[code]
-            high += _UNSIGNED_TZERO[code]
+            low += CONVENTION_OFFSET[code]
+            high += CONVENTION_OFFSET[code]
             label = f"[{low}, {high}] ({unsigned_dtype})"
 
     exact = None
@@ -1089,16 +1091,9 @@ def _coerce_table_complex_values(
 # -- column format inference (from write section) --------------------------------
 
 
-# ASCII-table TFORMs for the binary codes inference produces; the same widths
-# the table writer picks for a new ASCII table.
-_ASCII_TFORM_FOR_BINARY = {
-    "B": "I3",
-    "I": "I6",
-    "J": "I11",
-    "K": "I20",
-    "E": "E15.7",
-    "D": "E25.15",
-}
+# ASCII-table TFORMs for the float codes inference produces; the same the
+# table writer picks for a new ASCII table.
+_ASCII_FLOAT_TFORM = {"E": "E15.7", "D": "E25.15"}
 
 
 def _infer_column_format_for_insert(
@@ -1107,10 +1102,8 @@ def _infer_column_format_for_insert(
     fmt = _infer_binary_column_format(name, values)
     if not ascii_table:
         return fmt
-    dtype = getattr(values, "dtype", None)
-    if isinstance(dtype, torch.dtype):
-        dtype = torch.empty(0, dtype=dtype).numpy().dtype
-    if dtype is not None and getattr(dtype, "str", "")[1:] in _OFFSET_CONVENTION_CODE:
+    dtype = _offset_convention_dtype(values)
+    if dtype is not None:
         # The TZERO convention is a binary-table one, and the column's
         # ASCII TFORM is the caller's to give.
         raise ValueError(
@@ -1123,8 +1116,12 @@ def _infer_column_format_for_insert(
     repeat, code = fmt[:-1], fmt[-1]
     if code == "A":
         return f"A{repeat or 1}"
-    if repeat in ("", "1") and code in _ASCII_TFORM_FOR_BINARY:
-        return _ASCII_TFORM_FOR_BINARY[code]
+    if repeat in ("", "1"):
+        storage = ascii_integer_storage(CODE_DTYPE.get(code, ""))
+        if storage is not None:
+            return storage[1]
+        if code in _ASCII_FLOAT_TFORM:
+            return _ASCII_FLOAT_TFORM[code]
     raise ValueError(
         f"Column '{name}' (inferred binary TFORM '{fmt}') has no ASCII-table "
         "format: ASCII tables hold scalar integer, float and string fields only. "
@@ -1132,14 +1129,7 @@ def _infer_column_format_for_insert(
     )
 
 
-_PLAIN_STORAGE_DTYPE = {
-    "B": "uint8",
-    "I": "int16",
-    "J": "int32",
-    "K": "int64",
-    "E": "float32",
-    "D": "float64",
-}
+_PLAIN_STORAGE_DTYPE = {**CODE_DTYPE, "E": "float32", "D": "float64"}
 
 
 def _offset_convention_dtype(values: Any) -> Any:
@@ -1148,7 +1138,7 @@ def _offset_convention_dtype(values: Any) -> Any:
     dtype = getattr(values, "dtype", None)
     if isinstance(dtype, torch.dtype):
         dtype = torch.empty(0, dtype=dtype).numpy().dtype
-    if dtype is not None and getattr(dtype, "str", "")[1:] in _OFFSET_CONVENTION_CODE:
+    if dtype is not None and getattr(dtype, "name", None) in OFFSET_CONVENTION:
         return dtype
     return None
 
@@ -1172,8 +1162,7 @@ def _replacement_column_layout(
     dtype = _offset_convention_dtype(values)
     if dtype is None:
         return None, values, False
-    code = _OFFSET_CONVENTION_CODE[dtype.str[1:]]
-    offset = _UNSIGNED_TZERO[code]
+    code, offset = OFFSET_CONVENTION[dtype.name]
 
     if format is None:
         _vla, old_code, _repeat = _parse_tform(str(existing_meta.get("format", "")))
@@ -1217,10 +1206,6 @@ def _replacement_column_layout(
     return None, arr.astype(target), True
 
 
-_OFFSET_CONVENTION_DTYPE = {"B": "int8", "I": "uint16", "J": "uint32", "K": "uint64"}
-_STORED_INT_DTYPE = {"B": "uint8", "I": "int16", "J": "int32", "K": "int64"}
-
-
 def _exact_int_list(values: Any) -> Any:
     """A flat list of Python ints as an exact uint64/int64 array.
 
@@ -1234,7 +1219,7 @@ def _exact_int_list(values: Any) -> Any:
     if not all(type(v) is int for v in values):
         return values
     lo, hi = min(values), max(values)
-    if lo >= 0 and hi > 2**63 - 1 and hi < 2**64:
+    if lo >= 0 and hi > INT64_MAX and hi < 2**64:
         return np.array(values, dtype=np.uint64)
     return values
 
@@ -1277,9 +1262,9 @@ def _physical_to_stored_column(
         return arr
     where = f"Column '{name}' (TFORM {fmt}, TSCAL={bscale:g}, TZERO={bzero_raw})"
 
-    offset = None if ascii_table else _UNSIGNED_TZERO.get(code)
+    offset = None if ascii_table else CONVENTION_OFFSET.get(code)
     if bscale == 1.0 and offset is not None and bzero == float(offset):
-        target = np.dtype(_OFFSET_CONVENTION_DTYPE[code])
+        target = np.dtype(CONVENTION_DTYPE[code])
         info = np.iinfo(target)
         if arr.dtype.kind == "f":
             if not np.all(np.isfinite(arr)) or np.any(arr != np.trunc(arr)):
@@ -1300,7 +1285,7 @@ def _physical_to_stored_column(
         stored = (arr.astype(np.float64) - bzero) / bscale
         return stored.astype(np.float32 if code == "E" else np.float64)
 
-    stored_dtype = np.dtype(_STORED_INT_DTYPE[code])
+    stored_dtype = np.dtype(CODE_DTYPE[code])
     info = np.iinfo(stored_dtype)
     exact = exact_stored_codes(arr, bscale, bzero) if code == "K" else None
     if exact is not None:

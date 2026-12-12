@@ -331,16 +331,14 @@ def test_unsigned_column_storage_has_no_widened_temporary(dtype):
     into one output buffer (the old path built an int32/int64 copy first)."""
     import tracemalloc
 
-    from torchfits._io_engine._write_helpers import (
-        _unsigned_table_storage_for_fits_write,
-    )
+    from torchfits._io_engine._write_helpers import _convention_storage
 
     info = np.iinfo(dtype)
     values = np.linspace(0, info.max, 1_000_000).astype(dtype)
     values[-1] = info.max
     tracemalloc.start()
     try:
-        raw, _, tzero = _unsigned_table_storage_for_fits_write(values)
+        raw, _, tzero = _convention_storage(values)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()

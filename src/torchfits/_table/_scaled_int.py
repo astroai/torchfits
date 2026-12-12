@@ -14,12 +14,13 @@ import math
 from fractions import Fraction
 from typing import TYPE_CHECKING, Optional
 
+from .._int_codes import INT64_MAX, INT64_MIN
+
 if TYPE_CHECKING:
     import numpy as np
 
 # float64 represents every integer up to this magnitude.
 _FLOAT_EXACT = 2**53
-INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
 
 
 def exact_stored_codes(

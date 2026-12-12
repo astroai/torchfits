@@ -99,7 +99,8 @@ def stream_table(
     vla_columns = False
     if mmap and not ascii_table and not probe_failed and header is not None:
         try:
-            from ..fits_schema import _UNSIGNED_TZERO, iter_table_columns
+            from .._int_codes import CONVENTION_OFFSET
+            from ..fits_schema import iter_table_columns
 
             selected = set(col_list) if col_list else None
             for col in iter_table_columns(header, selected=selected):
@@ -111,7 +112,7 @@ def stream_table(
                 # Only the TZERO of the column's own TFORM is an unsigned
                 # convention: J with TZERO 32768, or I with TZERO -32768, is
                 # an ordinary scaled column.
-                offset = _UNSIGNED_TZERO.get(col.tform_info.code or "")
+                offset = CONVENTION_OFFSET.get(col.tform_info.code or "")
                 is_unsigned = (
                     tscal == 1.0 and offset is not None and tzero == float(offset)
                 )

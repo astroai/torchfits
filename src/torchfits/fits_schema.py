@@ -8,6 +8,8 @@ import functools
 import re
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from ._int_codes import CODE_RANGE, CONVENTION_OFFSET, convention_dtype_of
+
 if TYPE_CHECKING:
     import torch
 
@@ -379,16 +381,9 @@ def unsigned_column_dtype_names_from_header(
         tzero = _scale_card(f"TZERO{idx}", get(f"TZERO{idx}"), 0.0)
         if tzero == 0.0 or abs(tscal - 1.0) > 1e-5:
             continue
-        code = parse_tform(tform).code
-        if code == "B" and tzero == -128.0:
-            # Signed-byte convention: uint8 storage, TZERO = -128.
-            out[name] = "int8"
-        elif code == "I" and abs(tzero - 32768.0) < 1e-5:
-            out[name] = "uint16"
-        elif code == "J" and abs(tzero - 2147483648.0) < 1e-5:
-            out[name] = "uint32"
-        elif code == "K" and tzero == 9223372036854775808.0:
-            out[name] = "uint64"
+        dtype = convention_dtype_of(parse_tform(tform).code, tzero)
+        if dtype is not None:
+            out[name] = dtype
     return out
 
 
@@ -416,15 +411,6 @@ def column_tnull_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
             out[name] = tnull
     return out
 
-
-_UNSIGNED_TZERO = {"B": -128, "I": 32768, "J": 2147483648, "K": 2**63}
-# Range of the integer actually stored for each TFORM code (B is unsigned).
-_STORED_INT_RANGE = {
-    "B": (0, 255),
-    "I": (-(2**15), 2**15 - 1),
-    "J": (-(2**31), 2**31 - 1),
-    "K": (-(2**63), 2**63 - 1),
-}
 
 # Keywords indexed by table column (FITS 4.0 sec. 7.2-7.3, WCS paper III),
 # optionally followed by a WCS alternate-version letter.
@@ -508,11 +494,11 @@ def decoded_tnull(
     zero = float(tzero) if tzero not in (None, "") else 0.0
     if scal == 1.0 and zero == 0.0:
         return raw
-    offset = _UNSIGNED_TZERO.get(code)
+    offset = CONVENTION_OFFSET.get(code)
     if unsigned is None:
         unsigned = scal == 1.0 and offset is not None and zero == float(offset)
     if unsigned and offset is not None:
-        lo, hi = _STORED_INT_RANGE[code]
+        lo, hi = CODE_RANGE[code]
         if not lo <= raw <= hi and lo <= raw - offset <= hi:
             return raw  # legacy (1.3.1) TNULL written in the decoded domain
         return raw + offset

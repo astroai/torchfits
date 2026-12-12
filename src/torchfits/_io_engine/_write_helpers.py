@@ -7,6 +7,14 @@ import math
 import warnings
 from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING
 
+from .._int_codes import (
+    CODE_DTYPE,
+    INT64_MAX,
+    INT64_MIN,
+    OFFSET_CONVENTION,
+    ascii_integer_storage,
+    shifted_range,
+)
 from .._native_arrays import LazyModule, dtype_name, is_floating, is_tensor, numel
 
 if TYPE_CHECKING:
@@ -714,36 +722,22 @@ def _unsigned_image_storage_for_fits_write(
     libraries read back as unsigned data.
     """
     tensor = _host_tensor_for_fits_write(tensor)
-    name = dtype_name(tensor)
-    cards = _UNSIGNED_OFFSET_CARDS.get(name)
-    if cards is None:
+    cards = _UNSIGNED_OFFSET_CARDS.get(dtype_name(tensor))
+    converted = None if cards is None else _convention_storage(tensor)
+    if cards is None or converted is None:
         return tensor, {}
-    if not is_tensor(tensor):
-        import numpy as np
-
-        # Same sign-bit flip on a numpy image: uint64 -> int64 ^ -2**63, ...
-        array: Any = tensor
-        signed: Any = {"uint16": np.int16, "uint32": np.int32, "uint64": np.int64}
-        storage = signed[name]
-        return array.view(storage) ^ storage(np.iinfo(storage).min), dict(cards)
-    if tensor.dtype == torch.uint64:
-        # Subtracting 2**63 modulo 2**64 is flipping the sign bit.
-        raw: Tensor = tensor.view(torch.int64) ^ torch.iinfo(torch.int64).min
-    elif tensor.dtype == torch.uint16:
-        raw = tensor.view(torch.int16) ^ -32768
-    else:
-        raw = tensor.view(torch.int32) ^ -2147483648
-    return raw, dict(cards)
+    return converted[0], dict(cards)
 
 
 # FITS stores unsigned images as signed storage offset by BZERO. The exact
 # integer 2**63 card (not a float spelling) is what FITS 4.0 §5.3 and other
-# readers write; the native card writer takes big ints.
+# readers write; the native card writer takes big ints. int8 images are
+# CFITSIO's own signed-byte convention, written natively.
 # Keyed by dtype name (``_native_arrays.dtype_name``): tensor or numpy image.
 _UNSIGNED_OFFSET_CARDS: Dict[str, Dict[str, Any]] = {
-    "uint16": {"BSCALE": 1.0, "BZERO": 32768.0},
-    "uint32": {"BSCALE": 1.0, "BZERO": 2147483648.0},
-    "uint64": {"BSCALE": 1.0, "BZERO": 2**63},
+    name: {"BSCALE": 1.0, "BZERO": offset if offset > INT64_MAX else float(offset)}
+    for name, (_code, offset) in OFFSET_CONVENTION.items()
+    if name != "int8"
 }
 
 
@@ -803,7 +797,7 @@ def _without_float_blank(header: Any) -> Any:
 
 def _stale_int8_scale_cards(header: Any) -> Iterator[str]:
     """BSCALE/BZERO cards of *header* that are not int8's own (1 and -128)."""
-    own = {"BSCALE": 1, "BZERO": -128}
+    own = {"BSCALE": 1, "BZERO": OFFSET_CONVENTION["int8"][1]}
     for key, value in header.items():
         name = str(key).strip().upper()
         if name in own:
@@ -1633,75 +1627,52 @@ def _normalize_ndarray_column(value: np.ndarray, *, fixed_strings: bool = False)
     return np.ascontiguousarray(value)
 
 
-def _unsigned_table_storage_for_fits_write(value: Any) -> tuple[Any, str, float] | None:
-    """Return storage column data plus FITS format/TZERO for the offset
-    conventions: uint16/32/64 in signed storage, int8 in unsigned bytes
-    (FITS has no signed-byte TFORM; storage is value XOR 0x80, TZERO=-128)."""
+def _convention_storage(value: Any) -> tuple[Any, str, int] | None:
+    """An int8 / uint16 / uint32 / uint64 tensor or numpy array as the stored
+    codes of its offset convention, with their code and offset; None for any
+    other value.
+
+    ``value - offset`` in the code's dtype is a sign-bit flip (int8 goes to
+    unsigned bytes: FITS has no signed-byte code): one output buffer, no
+    widened temporaries.
+    """
     import numpy as np
 
+    if not (is_tensor(value) or isinstance(value, np.ndarray)):
+        return None
+    convention = OFFSET_CONVENTION.get(dtype_name(value))
+    if convention is None:
+        return None
+    code, offset = convention
     if is_tensor(value):
-        if value.dtype == torch.int8:
-            raw = value.detach().contiguous().view(torch.uint8) ^ 0x80
-            return raw, "B", -128.0
-        # value - 2**(bits-1) in signed storage is a sign-bit flip: one
-        # output buffer, no widened temporaries.
-        if value.dtype == torch.uint16:
-            raw = value.detach().contiguous().view(torch.int16) ^ -32768
-            return raw, "I", 32768.0
-        if value.dtype == torch.uint32:
-            raw = value.detach().contiguous().view(torch.int32) ^ -2147483648
-            return raw, "J", 2147483648.0
-        if value.dtype == torch.uint64:
-            raw = (
-                value.detach().contiguous().view(torch.int64)
-                ^ torch.iinfo(torch.int64).min
-            )
-            return raw, "K", 9223372036854775808.0
-        return None
-
-    if isinstance(value, np.ndarray):
-        if value.dtype == np.int8:
-            raw_u8 = np.ascontiguousarray(value).view(np.uint8) ^ np.uint8(0x80)
-            return np.ascontiguousarray(raw_u8), "B", -128.0
-        if value.dtype == np.uint16:
-            raw_i2 = np.ascontiguousarray(value).view(np.int16) ^ np.int16(-32768)
-            return raw_i2, "I", 32768.0
-        if value.dtype == np.uint32:
-            raw_i4 = np.ascontiguousarray(value).view(np.int32) ^ np.int32(-2147483648)
-            return raw_i4, "J", 2147483648.0
-        if value.dtype == np.uint64:
-            raw_np = np.ascontiguousarray(value).view(np.int64) ^ np.iinfo(np.int64).min
-            return np.ascontiguousarray(raw_np), "K", 9223372036854775808.0
-        return None
-
-    return None
-
-
-_ASCII_SIGNED_WIDER = {"int8": "int16", "uint16": "int32", "uint32": "int64"}
+        stored = getattr(torch, CODE_DTYPE[code])
+        return value.detach().contiguous().view(stored) ^ -offset, code, offset
+    dtype = np.dtype(CODE_DTYPE[code])
+    raw = np.ascontiguousarray(value).view(dtype) ^ dtype.type(-offset)
+    return raw, code, offset
 
 
 def _ascii_signed_integer_column(name: str, value: Any) -> Any | None:
     """An int8/uint16/uint32/uint64 column in a signed dtype that holds its
-    values, for an ASCII table; None for any other column."""
+    values, for an ASCII table (``ascii_integer_storage``); None for any
+    other column."""
     import numpy as np
 
-    if is_tensor(value):
-        if value.dtype not in (torch.int8, torch.uint16, torch.uint32, torch.uint64):
-            return None
-        value = value.detach().cpu().numpy()
-    elif not isinstance(value, np.ndarray):
+    if not (is_tensor(value) or isinstance(value, np.ndarray)):
         return None
-    dtype = value.dtype
-    if dtype.name == "uint64":
-        if value.size and int(value.max()) > np.iinfo(np.int64).max:
-            raise ValueError(
-                f"column {name!r}: an ASCII table holds integers up to "
-                f"{np.iinfo(np.int64).max}; write a binary table "
-                "(table_type='binary') for larger uint64 values"
-            )
-        return value.astype(np.int64)
-    wider = _ASCII_SIGNED_WIDER.get(dtype.name)
-    return None if wider is None else value.astype(wider)
+    dtype = dtype_name(value)
+    storage = ascii_integer_storage(dtype)
+    if storage is None or storage[0] == dtype:
+        return None
+    if is_tensor(value):
+        value = value.detach().cpu().numpy()
+    if dtype == "uint64" and value.size and int(value.max()) > INT64_MAX:
+        raise ValueError(
+            f"column {name!r}: an ASCII table holds integers up to "
+            f"{INT64_MAX}; write a binary table "
+            "(table_type='binary') for larger uint64 values"
+        )
+    return value.astype(storage[0])
 
 
 def _signed_byte_vla_storage(value: Any) -> list[Any] | None:
@@ -1783,7 +1754,7 @@ def _validate_schema_numerics(name: str, meta: Dict[str, Any]) -> None:
                     parsed = None
             if parsed is None:
                 raise ValueError(f"{what} must be an integer")
-            if not -(2**63) <= parsed < 2**64:
+            if not INT64_MIN <= parsed < 2**64:
                 raise ValueError(f"{what} is outside the 64-bit integer range")
         else:
             try:
@@ -1807,7 +1778,7 @@ def _check_stored_tnull(name: str, meta: Dict[str, Any]) -> None:
         if value is None:
             continue
         stored = int(str(value).strip()) if isinstance(value, str) else int(value)
-        if not -(2**63) <= stored < 2**63:
+        if not INT64_MIN <= stored <= INT64_MAX:
             raise ValueError(
                 f"{key}={value!r} (TNULL) for column {name!r} is outside the "
                 "64-bit integer range"
@@ -1821,8 +1792,7 @@ def _unsigned_tnull_to_stored(name: str, tnull: Any, code: str, bzero: float) ->
     (FITS standard). The schema gives it in the column's own value domain, as
     the data is, so it moves by the same offset (``TNULL = value - TZERO``).
     """
-    bits = {"B": 8, "I": 16, "J": 32, "K": 64}[code]
-    low, high = (-128, 127) if code == "B" else (0, (1 << bits) - 1)
+    low, high = shifted_range(code, int(bzero))
     value = int(tnull)
     if not low <= value <= high:
         raise ValueError(
@@ -2012,10 +1982,10 @@ def _prepare_unsigned_table_data_for_write(
                 prepared_schema.setdefault(col_name, {})
                 changed = True
                 continue
-        converted = _unsigned_table_storage_for_fits_write(value)
+        converted = _convention_storage(value)
         vla_cells = _signed_byte_vla_storage(value) if converted is None else None
         if vla_cells is not None:
-            converted = (vla_cells, "B", -128.0)
+            converted = (vla_cells, "B", OFFSET_CONVENTION["int8"][1])
         if converted is None:
             out[col_name] = value
             # Register every column in the synthesized schema: the C++ writer
@@ -2035,7 +2005,7 @@ def _prepare_unsigned_table_data_for_write(
             meta["format"] = _unsigned_table_tform(value, code)
         meta.setdefault("bscale", 1.0)
         # 2**63 does not fit the native int64 card path; it is exact as a float.
-        meta.setdefault("bzero", int(bzero) if bzero < 2**63 else bzero)
+        meta.setdefault("bzero", bzero if bzero <= INT64_MAX else float(bzero))
         for key in ("null", "tnull"):
             if meta.get(key) is not None:
                 meta[key] = _unsigned_tnull_to_stored(col_name, meta[key], code, bzero)

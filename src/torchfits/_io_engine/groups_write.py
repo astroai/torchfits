@@ -18,6 +18,7 @@ import re
 from typing import Any
 
 from .._fits_structure import iter_fits_hdus
+from .._int_codes import CODE_BITPIX
 
 _DTYPE_BITPIX = {
     "uint8": 8,
@@ -27,10 +28,6 @@ _DTYPE_BITPIX = {
     "float32": -32,
     "float64": -64,
 }
-# Integer dtypes stored with the image BZERO conventions (BSCALE = 1): the
-# reader decodes such a groups file to these dtypes, as it does an image.
-_CONVENTION_BZERO = {"int8": (8, -128), "uint16": (16, 32768)}
-_CONVENTION_BZERO.update({"uint32": (32, 2**31), "uint64": (64, 2**63)})
 _BITPIX_CODE = {8: "u1", 16: "i2", 32: "i4", 64: "i8", -32: "f4", -64: "f8"}
 # Cards this writer derives from the payload (or that describe a scaling the
 # decoded data no longer carries); they are dropped from the user header.
@@ -114,7 +111,7 @@ def write_random_groups(
 
     from .._hdu.groups import RandomGroups
     from ..hdu import Header, HDUList, TensorHDU
-    from ._write_helpers import _merged_write_header
+    from ._write_helpers import _convention_storage, _merged_write_header
 
     if compress:
         raise ValueError(
@@ -135,15 +132,13 @@ def write_random_groups(
 
     values = _numpy(groups.data)
     name = values.dtype.name
-    convention = _CONVENTION_BZERO.get(name)
-    if convention is not None:
-        # Flip the sign bit: the stored code plus BZERO is the value.
-        bitpix, bzero = convention
-        unsigned = np.dtype(f"u{values.dtype.itemsize}")
-        flipped = np.ascontiguousarray(values).view(unsigned) ^ unsigned.type(
-            1 << (8 * unsigned.itemsize - 1)
-        )
-        values = flipped.view(_BITPIX_CODE[bitpix])
+    converted = _convention_storage(values)
+    if converted is not None:
+        # int8 / uint16 / uint32 / uint64 take the image BZERO conventions
+        # (BSCALE = 1): the reader decodes them to these dtypes, as it does
+        # an image. The stored code plus BZERO is the value.
+        values, code, bzero = converted
+        bitpix = CODE_BITPIX[code]
     elif name not in _DTYPE_BITPIX:
         raise TypeError(
             f"random groups data of dtype {name} cannot be written; use uint8, "
