@@ -221,6 +221,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Treat only a leading scheme as a URL on the write side
 - io: Refuse a leading '!' in atomic_write_target
 - io: Invalidate a file named '!' under its own name
+- read: Keep raw_scale reads of a .fits.gz off its compressed bytes
 
 ## [1.4.0] — 2026-12-06
 

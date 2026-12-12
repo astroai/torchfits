@@ -541,7 +541,8 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
     auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
     const bool compressed = is_compressed_image_cached(hdu_num);
     if (want_mmap && !compressed && bitpix == BYTE_IMG) {
-        if (!has_cfitsio_extended_filename_syntax(filename_)) {
+        if (!has_cfitsio_extended_filename_syntax(filename_) &&
+            detail::handle_reads_disk_file(fptr_)) {
             LONGLONG headstart = 0, data_offset = 0, dataend = 0;
             status = 0;
             fits_get_hduaddrll(fptr_, &headstart, &data_offset, &dataend, &status);

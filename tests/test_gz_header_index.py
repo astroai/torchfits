@@ -246,3 +246,19 @@ def test_gzip_image_pixels_are_decompressed_not_raw_file_bytes(tmp_path, dtype, 
     assert cut.tolist() == image[2:6, 3:9].tolist()
     if dtype == torch.uint8:
         assert cut[0].tolist() == [131, 132, 133, 134, 135, 136]
+
+
+def test_gzip_raw_scale_read_is_decompressed_not_raw_file_bytes(tmp_path):
+    # read(raw_scale=True, mmap=True) of a uint8 image took the stored bytes
+    # with a pread at the decompressed data offset (2880) of the .gz file
+    # itself: a stored (level 0) .fits.gz returned 32 as the first pixel.
+    image = (torch.arange(48 * 64) % 256).reshape(48, 64).to(torch.uint8)
+    plain = tmp_path / "store.fits"
+    torchfits.write(str(plain), image)
+    store = tmp_path / "store.fits.gz"
+    with open(plain, "rb") as s, gzip.open(store, "wb", compresslevel=0) as o:
+        shutil.copyfileobj(s, o)
+    assert os.path.getsize(store) >= 2880 + image.numel()
+    for mmap in (True, False):
+        got = torchfits.read(str(store), mmap=mmap, raw_scale=True)
+        assert torch.equal(got, image), mmap
