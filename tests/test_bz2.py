@@ -11,6 +11,7 @@ Two regimes, both pinned:
 from __future__ import annotations
 
 import bz2
+import shutil
 
 import numpy as np
 import pytest
@@ -98,6 +99,25 @@ def test_bz2_scan_batches(bz2_mef):
     assert batches
     table = pa.Table.from_batches(batches)
     assert table["A"].to_pylist() == list(range(100))
+
+
+def test_hdu_edits_keep_a_bz2_file_bzip2(bz2_mef, tmp_path):
+    # An edit that rewrites the file read x.fits.bz2 through bzip2 but
+    # published plain FITS under the .bz2 name; a gzip file stays gzip.
+    _require_capable()
+    plain, bz = bz2_mef
+    path = tmp_path / "mef.fits.bz2"
+    shutil.copyfile(bz, path)
+    torchfits.table.insert_column(str(path), "B", np.arange(100, dtype=np.int16))
+    assert path.read_bytes()[:3] == b"BZh"
+    assert torchfits.read(str(path), hdu=1)["B"].tolist() == list(range(100))
+    torchfits.delete_hdu(str(path), 1)
+    assert path.read_bytes()[:3] == b"BZh"
+    assert bz2.decompress(path.read_bytes())[:6] == b"SIMPLE"
+    torch.testing.assert_close(
+        torchfits.read_tensor(str(path)), torchfits.read_tensor(plain)
+    )
+    assert [p.name for p in tmp_path.iterdir()] == ["mef.fits.bz2"]
 
 
 # ---------------------------------------------------------------------------

@@ -188,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - transforms: Refuse a storage-transform inverse of a payload it did not produce
 - table: Read ASCII integer fields with TZERO = 32768 as scaled, not uint16
 - release: Append a changelog bullet before the blank line ending its section
+- io: Keep a bzip2 file compressed when an edit rewrites it
 
 ## [1.4.0] — 2026-12-06
 
