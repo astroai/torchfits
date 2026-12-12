@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build GitHub Pages tree with stable (/) + edge (/edge/) docs.
 #
-#   site_pages/          ← latest release tag (or HEAD with --root-from-head)
+#   site_pages/          ← newest final release tag, or HEAD when this checkout
+#                          is that release and the tag is not visible yet
 #   site_pages/edge/     ← current working tree (main tip)
 #
 # Usage:
@@ -134,13 +135,21 @@ build_tree() {
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-# Stable root = newest reachable *final* release; rc/a/b tags stay off it.
-LATEST_TAG="$(git describe --tags --abbrev=0 --match 'v*' \
-  --exclude '*rc*' --exclude '*[0-9]a[0-9]*' --exclude '*[0-9]b[0-9]*' \
-  2>/dev/null || true)"
+# Stable root = newest final vX.Y.Z reachable from HEAD (rc/a/b stay off it).
+# docs.yml starts on the push to main, often before the release tag exists.
+# A checkout that is itself that final release (stamped changelog, empty
+# Unreleased) is published as stable so the new notes are not left behind
+# on the previous tag. See scripts/docs_pages.py.
+STABLE_REF="$(python "$ROOT/scripts/docs_pages.py")"
 USE_HEAD_FOR_ROOT=$ROOT_FROM_HEAD
-if [[ -z "$LATEST_TAG" ]]; then
+if [[ "$STABLE_REF" == "HEAD" ]]; then
   USE_HEAD_FOR_ROOT=1
+fi
+# Stamp the ref that was actually built. --root-from-head forces HEAD.
+if [[ "$USE_HEAD_FOR_ROOT" -eq 1 ]]; then
+  LATEST_TAG="HEAD"
+else
+  LATEST_TAG="$STABLE_REF"
 fi
 
 # Stable first so edge can overwrite /edge/ afterward.

@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - performance: Drop unmeasured RSS figures and fix the where= window size
 
 ### Fixed
+- docs: Publish stable docs from the release commit when its tag is not visible yet
 - paths: Decode file URLs once, in file_url_local_path
 - transforms: Square the delta-method ivar slope in float64
 - cli: Check DATASUM in zipped cache entries too
