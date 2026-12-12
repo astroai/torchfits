@@ -211,6 +211,12 @@ CASES: dict[str, list[str | bytes]] = {
         "DUPSTR  = 'a'",
         "DUPSTR  = 'b'",
     ],
+    # fits_hdr2str copies a card up to a NUL byte, then blanks.
+    "nul_byte": [
+        b"NULN    = 12\0 34 / gone",
+        b"NULS    = 'ab' / c\0d",
+        b"NULT      text\0 more",
+    ],
     "high_bit": [
         b"HIGHV   = 'caf\xe9'",
         b"HIGHC   = 1 / caf\xe9",
@@ -441,6 +447,19 @@ def test_dict_parser_comments_agree(tmp_path, name):
             want[f"{key}_COMMENT"] = comment
     _data, from_read = torchfits.read(path, return_header=True)
     assert {k: v for k, v in from_read.items() if k.endswith("_COMMENT")} == want
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_cli_remote_probe_agrees(tmp_path, name):
+    """The remote probe reads a header's bytes as read_header does: bytes
+    >= 0x80 are blanks and a repeated keyword gives its first value."""
+    from torchfits.cli.cmds_probe import _cards_map, _complete_header_text
+
+    path = _write(tmp_path / f"{name}.fits", CASES[name])
+    with open(path, "rb") as handle:
+        text = _complete_header_text(handle.read(), "remote.fits")
+    assert text == core.read_header_string(path, 0)
+    assert _typed(_cards_map(text)) == _typed(torchfits.read_header(path))
 
 
 @pytest.mark.parametrize("name", sorted(CASES))

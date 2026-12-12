@@ -421,6 +421,25 @@ def _complex_part(text: str) -> float:
     return float(number)
 
 
+# Each byte >= 0x80 read as a blank, as read_header_string blanks it.
+_HIGH_BYTES_BLANKED = bytes(range(128)) + b" " * 128
+
+
+def header_text_from_bytes(raw: bytes) -> str:
+    """The text read_header parses, from the raw bytes of a header.
+
+    As read_header_string gives it: each card up to a NUL byte and blanks
+    after it (fits_hdr2str copies the cards as C strings), each byte >= 0x80
+    a blank.
+    """
+    raw = raw.translate(_HIGH_BYTES_BLANKED)
+    if b"\0" in raw:
+        raw = b"".join(
+            raw[i : i + 80].split(b"\0", 1)[0].ljust(80) for i in range(0, len(raw), 80)
+        )
+    return raw.decode("ascii")
+
+
 def fast_parse_header(header_string: str) -> Dict[str, Any]:
     """
     Convenience function for fast header parsing.

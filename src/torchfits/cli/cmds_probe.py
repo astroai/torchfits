@@ -11,7 +11,7 @@ from collections.abc import Callable
 from multiprocessing.connection import Connection
 from typing import Any, cast
 
-from ..header_parser import fast_parse_header_cards
+from ..header_parser import fast_parse_header_cards, header_text_from_bytes
 from ..vos_uri import is_vos_path, normalize_vos_uri
 from .cmds_info import run as info_run
 from .common import (
@@ -189,7 +189,10 @@ def _is_http_path(path: str) -> bool:
 
 
 def _cards_map(header_text: str) -> dict[str, Any]:
-    return {key: value for key, value, _comment in fast_parse_header_cards(header_text)}
+    """read_header's mapping: a repeated keyword gives its first value."""
+    from .._hdu.header import Header
+
+    return dict(Header(fast_parse_header_cards(header_text)))
 
 
 def _complete_header_text(chunk: bytes, path: str) -> str:
@@ -197,7 +200,7 @@ def _complete_header_text(chunk: bytes, path: str) -> str:
         raise IoError(f"{path}: response too short for one FITS header block")
     for offset in range(0, len(chunk) - 79, 80):
         if chunk[offset : offset + 8] == b"END     ":
-            return chunk[: offset + 80].decode("latin-1", errors="replace")
+            return header_text_from_bytes(chunk[: offset + 80])
     raise IoError(
         f"{path}: FITS header truncated before END within {len(chunk)} fetched bytes"
     )

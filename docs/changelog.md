@@ -264,6 +264,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Give read(fast_header=False) the header fast_header=True gives
 - Write a repeated header keyword with its first value
 - header: Give KEY_COMMENT the comment read_header's card holds
+- cli: Read a remote probe's header as read_header does
 
 ## [1.4.0] — 2026-12-06
 
