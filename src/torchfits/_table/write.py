@@ -213,7 +213,16 @@ def _write_single_table(
     from .._io_engine._write_helpers import is_logical_nulls, split_logical_nulls
 
     nulls_here = any(is_logical_nulls(v) for v in data.values())
-    if schema or unsigned_converted or quantized or table_kind == "ascii" or nulls_here:
+    # torchfits.write reads a dict with a "data" key as the image form
+    # {"data", "header"}: a table with a column of that name is written here.
+    if (
+        schema
+        or unsigned_converted
+        or quantized
+        or table_kind == "ascii"
+        or nulls_here
+        or "data" in data
+    ):
         import torchfits._C as cpp
         from .._io_engine.write_api import atomic_write_target
 

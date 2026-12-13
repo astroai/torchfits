@@ -501,6 +501,7 @@ results that change. The benchmark evidence for this release is published in
 - staging: See a source rewritten in the clock tick of its copy
 - table: Check where= columns in read_torch and scan_torch
 - table: Keep table.write headers to the write boundary on every path
+- Write a table column named data as a column
 
 ## [1.4.0] — 2026-12-06
 

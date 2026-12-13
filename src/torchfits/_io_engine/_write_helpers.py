@@ -512,7 +512,8 @@ def _require_image_hdu_dict_keys(item: Dict[str, Any]) -> None:
     if extra:
         raise ValueError(
             "HDU dictionary may contain only 'data' and 'header' keys; "
-            f"unexpected keys: {extra!r}"
+            f"unexpected keys: {extra!r} (a table with a column named 'data' "
+            "is written by torchfits.table.write)"
         )
 
 

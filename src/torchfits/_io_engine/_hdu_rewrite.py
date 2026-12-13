@@ -588,7 +588,9 @@ def _new_hdu_from_args(data: Any, header: Optional[Dict[str, Any]]) -> Any:
     if isinstance(data, (TableHDU, TensorHDU)):
         # Never mutate the caller's HDU: build a header-replaced copy.
         return _hdu_with_header(data, Header(header)) if header is not None else data
-    if isinstance(data, dict) and "data" not in data:
+    if isinstance(data, dict):
+        # A column dict, "data" column included: the {"data", "header"}
+        # image form is write()'s alone.
         return TableHDU(data, header=Header(header or {}))
     if is_tensor(data):
         return TensorHDU(data=data, header=Header(header or {}))

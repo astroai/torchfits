@@ -294,12 +294,16 @@ def _write_new_file(
         write_random_groups(path, data, header, checksum=checksum, compress=compress)
         return
 
-    data = _normalize_table_input(data)
+    columns = _normalize_table_input(data)
+    # An Arrow / pandas / polars / astropy table is a table whatever its
+    # column names: only a plain dict can be the image form {"data", "header"}.
+    as_table = columns is not data
+    data = columns
 
     if compress:
         _write_hdus_with_optional_compression(
             path,
-            compressed_hdus_for_write(data, header, quantize),
+            compressed_hdus_for_write(data, header, quantize, as_table=as_table),
             compress=compress,
             overwrite=overwrite,
             options=options,
@@ -318,7 +322,7 @@ def _write_new_file(
         )
         return
 
-    if isinstance(data, dict) and "data" not in data:
+    if isinstance(data, dict) and (as_table or "data" not in data):
         _write_dict_table(path, data, header, quantize, overwrite, checksum)
         return
 

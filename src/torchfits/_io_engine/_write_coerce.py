@@ -61,8 +61,14 @@ def hdulist_hdus_for_write(
     return _with_header_on_first(list(getattr(data, "_hdus", [])), header)
 
 
-def compressed_hdus_for_write(data: Any, header: HeaderArg, quantize: Any) -> List[Any]:
-    """HDUs for a tile-compressed write of a tensor, table, dict or HDU list."""
+def compressed_hdus_for_write(
+    data: Any, header: HeaderArg, quantize: Any, *, as_table: bool = False
+) -> List[Any]:
+    """HDUs for a tile-compressed write of a tensor, table, dict or HDU list.
+
+    ``as_table`` marks a column dict made from a table object, which is a
+    table even with a column named ``data``.
+    """
     import numpy as np
 
     if is_tensor(data) or isinstance(data, np.ndarray):
@@ -80,7 +86,7 @@ def compressed_hdus_for_write(data: Any, header: HeaderArg, quantize: Any) -> Li
     if isinstance(data, HDUList):
         return hdulist_hdus_for_write(data, header, quantize)
     if isinstance(data, dict):
-        if "data" in data:
+        if "data" in data and not as_table:
             item: Dict[str, Any] = dict(data)
             _require_image_hdu_dict_keys(item)
             if header:
