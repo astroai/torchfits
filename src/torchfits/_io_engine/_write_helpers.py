@@ -178,10 +178,13 @@ def _write_boundary_header(header: Any) -> Header:
     table and the table column descriptors (TTYPE/TFORM/TSCAL/TZERO/TBCOL).
     HISTORY/COMMENT cards are kept here (the replay step writes them
     faithfully). Rewrites re-add the source TFORM spelling per column via
-    _preserved_table_tform_cards.
+    _preserved_table_tform_cards. The ``KEY_COMMENT`` entries of a header
+    from ``read(..., return_header=True)`` become their cards' comments.
     """
     kept = _filter_header_cards(
-        header, _WRITE_BOUNDARY_DROP_KEYS, _WRITE_BOUNDARY_DROP_PREFIXES
+        _fold_key_comments(header),
+        _WRITE_BOUNDARY_DROP_KEYS,
+        _WRITE_BOUNDARY_DROP_PREFIXES,
     )
     if "" in kept and any(
         card.key == "" and not isinstance(card.value, str) for card in kept.cards
@@ -190,6 +193,54 @@ def _write_boundary_header(header: Any) -> Header:
     for key in {str(card.key) for card in kept.cards}:
         _check_keyword_name(key)
     return kept
+
+
+def _fold_key_comments(header: Any) -> Header:
+    """*header* with each ``KEY_COMMENT`` entry taken as the comment of its
+    ``KEY`` card.
+
+    ``read(..., return_header=True)`` gives every card comment as a
+    ``KEY_COMMENT`` entry next to ``KEY``. Written back as cards, a header
+    read that way gained a ``HIERARCH KEY_COMMENT`` card for every card of
+    the source, while the cards themselves lost their comments. A string
+    entry next to a ``KEY`` card is read as that convention; the card's own
+    comment, if it has one, comes first.
+    """
+    source = header if isinstance(header, Header) else Header(header or {})
+    # One pass over the distinct keywords for the usual header, which has
+    # no such entry.
+    if "_COMMENT" not in "\n".join(source).upper():
+        return source
+    cards = source.cards
+    candidates = [
+        card
+        for card in cards
+        if len(card.key) > 8
+        and card.key.upper().endswith("_COMMENT")
+        and isinstance(card.value, str)
+    ]
+    if not candidates:
+        return source
+    keys = {
+        card.key.upper() for card in cards if card.key not in _COMMENTARY_HEADER_KEYS
+    }
+    comments: Dict[str, str] = {}
+    for card in candidates:
+        base = card.key.upper()[: -len("_COMMENT")]
+        if base in keys:
+            comments.setdefault(base, card.value)
+    if not comments:
+        return source
+    entries = {f"{base}_COMMENT" for base in comments}
+    folded = []
+    for card in cards:
+        key = card.key.upper()
+        if key in entries:
+            continue
+        if not card.comment and key in comments:
+            card = card._replace(comment=comments[key])
+        folded.append(card)
+    return Header(folded)
 
 
 def _header_with_extname(header: Any, extname: Any) -> Header:
