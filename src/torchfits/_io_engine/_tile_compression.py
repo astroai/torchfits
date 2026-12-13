@@ -41,6 +41,8 @@ _ALGORITHM_ALIASES = {
     "BZIP2_1": "BZIP2_1",
     "NONE": "NONE",
 }
+# The canonical names, in the order error messages list them.
+_CODECS = ("RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "PLIO_1", "BZIP2_1", "NONE")
 
 # HCOMPRESS works on 2-D tiles of at least this many pixels per side.
 _HCOMPRESS_MIN_TILE = 4
@@ -303,8 +305,16 @@ def compression_options(
     """Validate the tile-compression keywords of ``write()``.
 
     Returns ``None`` when none is set. Raises ``ValueError``/``TypeError``
-    for a bad value or one that ``compress`` cannot use.
+    for a bad value or one that ``compress`` cannot use, and for an unknown
+    ``compress`` codec name (which CFITSIO would refuse mid-write).
     """
+    if isinstance(compress, str) and compress.strip():
+        if canonical_algorithm(compress) not in _CODECS:
+            from .._errors import _CodecRefusedError
+
+            raise _CodecRefusedError(
+                f"unsupported compress={compress!r}; choose from {', '.join(_CODECS)}"
+            )
     if isinstance(compress, str) and canonical_algorithm(compress) == "BZIP2_1":
         from .paths import has_bz2_support
 

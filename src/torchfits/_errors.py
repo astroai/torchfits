@@ -333,10 +333,12 @@ class UnsupportedURLSchemeError(ValueError, OSError, RuntimeError, TorchFitsErro
 
 
 class _CodecRefusedError(ValueError, RuntimeError, TorchFitsError):
-    """A ``compress=`` codec that cannot store the image's pixel type.
+    """A ``compress=`` codec torchfits cannot use for the write.
 
-    For example ``PLIO_1`` on a floating-point image. A ``ValueError`` like
-    the other compression refusals; it also subclasses ``RuntimeError``.
+    An unknown codec name, or one that cannot store the image's pixel type
+    (``PLIO_1`` on a floating-point image). A ``ValueError`` like the other
+    compression refusals; it also subclasses ``RuntimeError``, which the
+    writers raised for both before.
     """
 
 
