@@ -707,20 +707,28 @@ def _cpp_header_mapping(header: Header) -> Dict[str, Any]:
 def _merged_write_header(base: Any, overlay: Any) -> Header:
     """Card-faithful header merge for write(header=) semantics.
 
-    Overlay value cards replace the base's, HISTORY/COMMENT cards append
-    (they legitimately repeat); card order and comments are preserved.
+    Overlay value cards replace the base's cards of their keyword in every
+    spelling (:func:`written_key_name`); HISTORY/COMMENT and CONTINUE cards
+    append (see ``_NOT_UPDATED_KEYS``). Card order and comments are kept.
+
+    An overlay "object" card stayed beside the base's "OBJECT", and the
+    replay (one card per upper-cased key) wrote the base's value; an
+    overlay CONTINUE card dropped the base's detached ones.
     """
     merged = Header(base) if isinstance(base, Header) else Header(base or {})
     user = overlay if isinstance(overlay, Header) else Header(overlay or {})
-    replaced: set[str] = set()
+    # The base's spellings of each keyword, taken before any overlay card
+    # goes in: a keyword the overlay repeats replaces the base's once
+    # (removing again dropped the overlay's own first card, whose value
+    # the overlay shows and the writers keep, as read_header does).
+    spellings: Dict[str, List[str]] = {}
+    for key in merged:
+        spellings.setdefault(written_key_name(key), []).append(key)
     for card in user.cards:
-        key = str(card.key).upper()
-        if key.strip() not in _COMMENTARY_HEADER_KEYS and key not in replaced:
-            # A keyword the overlay repeats replaces the base's once: removing
-            # again dropped the overlay's own first card, whose value the
-            # overlay shows (the writers keep it, as read_header does).
-            replaced.add(key)
-            merged.remove(str(card.key), ignore_missing=True, remove_all=True)
+        name = written_key_name(card.key)
+        if name not in _NOT_UPDATED_KEYS:
+            for key in spellings.pop(name, ()):
+                merged.remove(key, ignore_missing=True, remove_all=True)
         merged.append(card)
     return merged
 

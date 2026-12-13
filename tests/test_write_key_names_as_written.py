@@ -120,3 +120,35 @@ def test_int_to_float_applies_a_hierarch_spelled_scale_card_once(tmp_path, how):
     assert "OBJECT" in names and "BSCALE" not in names
     got = torchfits.read(str(path), hdu=1)
     assert torch.allclose(got, raw.float() * 3.0, atol=0.01)
+
+
+def _write_over_hdu_header(path, base, overlay):
+    from torchfits import Header
+    from torchfits.hdu import HDUList, TensorHDU
+
+    hdu = TensorHDU(torch.zeros(2, 3), header=Header(base))
+    torchfits.write(str(path), HDUList([hdu]), header=Header(overlay))
+    return torchfits.read_header(str(path))
+
+
+@pytest.mark.parametrize("key", ["object", "Object", "OBJECT  ", "HIERARCH OBJECT"])
+def test_a_header_overlay_replaces_the_base_keyword_in_any_spelling(tmp_path, key):
+    # An overlay "object" stayed beside the base's OBJECT, and the replay
+    # (one card per upper-cased key) wrote the base's value.
+    back = _write_over_hdu_header(
+        tmp_path / "out.fits", [("OBJECT", "base", "")], [(key, "overlay", "")]
+    )
+    assert back["OBJECT"] == "overlay"
+    assert [card.key for card in back.cards].count("OBJECT") == 1
+
+
+def test_a_header_overlay_continue_card_keeps_the_base_ones(tmp_path):
+    # Taken for a keyword the overlay sets, an overlay CONTINUE card
+    # dropped the base's detached CONTINUE cards.
+    back = _write_over_hdu_header(
+        tmp_path / "out.fits",
+        [("OBJECT", "x" * 100, ""), ("CONTINUE", "base", "")],
+        [("CONTINUE", "overlay", "")],
+    )
+    assert back["OBJECT"] == "x" * 100
+    assert [c.value for c in back.cards if c.key == "CONTINUE"] == ["base", "overlay"]
