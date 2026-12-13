@@ -832,9 +832,14 @@ class TableHDU:
                     value, encoding="ascii", strip=True, column=name
                 )
 
-        header = self.header if self.header is not None else Header()
+        from .._io_engine._write_helpers import _fold_key_comments
         from ..fits_schema import iter_table_columns, remap_table_column_cards
 
+        # from_fits keeps read_torch's KEY_COMMENT entries: they become card
+        # comments before the cards are renumbered, so each moves with its
+        # card (an entry named for the old column number went to another).
+        header = _fold_key_comments(self.header)
+        header = header if isinstance(header, Header) else Header(header or None)
         # drop_columns/select/add_column keep the source header: renumber its
         # column cards (TUNITn, TNULLn, TDISPn, ...) onto the written columns
         # by name, and drop those of columns no longer present.

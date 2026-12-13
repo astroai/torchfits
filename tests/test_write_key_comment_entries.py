@@ -206,3 +206,36 @@ def test_random_groups_under_an_image_s_read_header_leave_no_comment_cards(
     out = str(tmp_path / "out.fits")
     torchfits.write(out, groups, header=header)
     _check(out, 0)
+
+
+@pytest.mark.parametrize("edit", ["drop", "select"])
+def test_a_table_hdu_with_columns_renumbered_keeps_each_comment_on_its_column(
+    tmp_path, edit
+):
+    # to_fits renumbered the column cards of TableHDU.from_fits's header
+    # before its entries were folded: TUNIT3's entry came out as a card of
+    # its own, and column b's unit (now TUNIT1) took column a's comment.
+    src = str(tmp_path / "src.fits")
+    torchfits.table.write(
+        src,
+        {"a": np.arange(3.0), "b": np.arange(3), "c": np.arange(3, dtype=np.int16)},
+        header={
+            "TUNIT1": ("m", "unit a"),
+            "TUNIT2": ("kg", "unit b"),
+            "TUNIT3": ("s", "unit c"),
+            "TNULL3": (7, "null c"),
+        },
+    )
+    hdu = torchfits.TableHDU.from_fits(src, 1)
+    hdu = hdu.drop_columns(["a"]) if edit == "drop" else hdu.select(["c", "b"])
+    out = str(tmp_path / "out.fits")
+    hdu.to_fits(out)
+    header = torchfits.read_header(out, 1)
+    assert [c.key for c in header.cards if c.key.endswith("_COMMENT")] == []
+    index = {header[f"TTYPE{i}"]: i for i in (1, 2)}
+    assert {
+        name: (header[f"TUNIT{i}"], header.comments(f"TUNIT{i}"))
+        for name, i in index.items()
+    } == {"b": ("kg", ["unit b"]), "c": ("s", ["unit c"])}
+    tnull = f"TNULL{index['c']}"
+    assert (header[tnull], header.comments(tnull)) == (7, ["null c"])
