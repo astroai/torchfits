@@ -78,16 +78,17 @@ def lupton_rgb(
     elif q > _LUPTON_Q_MAX:
         q = _LUPTON_Q_MAX
 
-    r_t = torch.as_tensor(r)
-    # float32 inputs stay float32 (display path, full survey tiles); anything
-    # else is computed in float64 on CPU for accuracy.
-    if r_t.device.type == "mps" or r_t.dtype == torch.float32:
+    bands = [torch.as_tensor(band) for band in (r, g, b)]
+    # Three float32 bands stay float32 (display path, full survey tiles);
+    # anything else, mixed bands included, is computed in float64 for
+    # accuracy (MPS has no float64).
+    if any(t.device.type == "mps" for t in bands) or all(
+        t.dtype == torch.float32 for t in bands
+    ):
         work_dtype = torch.float32
     else:
         work_dtype = torch.float64
-    red = torch.as_tensor(r, dtype=work_dtype) - float(minimum)
-    green = torch.as_tensor(g, dtype=work_dtype) - float(minimum)
-    blue = torch.as_tensor(b, dtype=work_dtype) - float(minimum)
+    red, green, blue = (t.to(work_dtype) - float(minimum) for t in bands)
     if not red.shape == green.shape == blue.shape:
         # Broadcasting would copy a shorter band into every row.
         raise ValueError(

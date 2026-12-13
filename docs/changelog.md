@@ -508,6 +508,7 @@ results that change. The benchmark evidence for this release is published in
 - write: Name both 64-bit dtypes in the tile-compression refusal
 - hdu: List an unnamed extension with a blank name, not PRIMARY
 - data: Select the cube channel or window before the transform
+- transforms: Pick the lupton_rgb working dtype from all three bands
 
 ## [1.4.0] — 2026-12-06
 

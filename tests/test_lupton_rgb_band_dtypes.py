@@ -1,0 +1,37 @@
+"""``lupton_rgb`` picks its working dtype from all three bands.
+
+It looked at the red band alone: a float32 r with float64 g and b computed
+in float32 (the float64 bands rounded) and returned float32, where the
+reference promises that mixed bands promote.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from torchfits.transforms import lupton_rgb
+
+BASE = torch.linspace(0.1, 50.0, 64, dtype=torch.float64).reshape(8, 8)
+# Offsets float32 cannot hold: computing in float32 rounds them away.
+BANDS = [BASE, BASE + 1e-9, BASE * 1.5 + 3e-9]
+
+
+@pytest.mark.parametrize("single", [0, 1, 2], ids=["r", "g", "b"])
+def test_one_float32_band_among_float64_promotes(single):
+    bands = list(BANDS)
+    bands[single] = bands[single].to(torch.float32)
+    out = lupton_rgb(*bands)
+    assert out.dtype == torch.float64
+    reference = lupton_rgb(
+        *[
+            b.to(torch.float32).to(torch.float64) if i == single else b
+            for i, b in enumerate(BANDS)
+        ]
+    )
+    assert torch.equal(out, reference)
+
+
+def test_three_float32_bands_stay_float32():
+    out = lupton_rgb(*[b.to(torch.float32) for b in BANDS])
+    assert out.dtype == torch.float32
