@@ -122,3 +122,24 @@ def test_commentary_cards_in_a_list_take_one_card_per_line(tmp_path):
     header = torchfits.read_header(path)
     assert header.get_history() == ["a", "b", "c"]
     assert "5" in header.get_comment()
+
+
+@pytest.mark.parametrize("how", ["dict", "setitem", "update"])
+def test_a_none_comment_in_a_pair_is_no_comment(how):
+    from torchfits.hdu import Header
+
+    entries = {"HISTORY": (None, "text"), "OBJECT": ("M31", None), "N": (1, 2)}
+    if how == "dict":
+        header = Header(entries)
+    else:
+        header = Header()
+        for key, value in entries.items():
+            if how == "setitem":
+                header[key] = value
+            else:
+                header.update({key: value})
+    assert [c for c in header.cards if c.key == "HISTORY"] == [
+        Card("HISTORY", None, "text")
+    ]
+    assert header.comments("OBJECT") == [""]  # was "None"
+    assert header["N"] == 1 and header.comments("N") == ["2"]

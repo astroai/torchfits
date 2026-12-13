@@ -52,6 +52,19 @@ def _commentary_lines(value: Any) -> list[Any]:
     return [norm if norm is None else str(norm)]
 
 
+def _value_and_comment(value: Any) -> tuple[Any, str]:
+    """The value and comment a mapping entry gives its card.
+
+    A 2-tuple is ``(value, comment)``, under HISTORY/COMMENT too (only a
+    list or a longer tuple is several lines). A ``None`` comment is no
+    comment: ``str(None)`` wrote the text "None".
+    """
+    if isinstance(value, tuple) and len(value) == 2:
+        card_value, comment = value
+        return card_value, "" if comment is None else str(comment)
+    return value, ""
+
+
 class Header(dict[str, Any]):
     def __init__(self, cards: Any = None) -> None:
         super().__init__()
@@ -63,16 +76,9 @@ class Header(dict[str, Any]):
                     self._append_card(card, update_mapping=True, bump=False)
             elif isinstance(cards, dict):
                 for k, v in cards.items():
-                    if (
-                        not isinstance(v, (str, bytes))
-                        and isinstance(v, tuple)
-                        and len(v) == 2
-                    ):
-                        value, comment = v
-                    else:
-                        value = v
-                        comment = ""
-                    self._set_card(str(k), value, str(comment), bump=False)
+                    key = str(k)
+                    value, comment = _value_and_comment(v)
+                    self._set_card(key, value, comment, bump=False)
             elif isinstance(cards, (list, tuple)):
                 # One path for tuples and Card-likes alike: the mapping update
                 # goes through _set_mapping_for_card, so a header built here and
@@ -181,16 +187,9 @@ class Header(dict[str, Any]):
         raise KeywordNotFoundError.for_keys([key], self.keys())
 
     def __setitem__(self, key: str, value: Any) -> None:
-        if (
-            not isinstance(value, (str, bytes))
-            and isinstance(value, tuple)
-            and len(value) == 2
-        ):
-            card_value, comment = value
-        else:
-            card_value = value
-            comment = ""
-        self._set_card(str(key), card_value, str(comment), bump=False)
+        key_s = str(key)
+        card_value, comment = _value_and_comment(value)
+        self._set_card(key_s, card_value, comment, bump=False)
         self._version += 1
 
     def __delitem__(self, key: str) -> None:
@@ -218,16 +217,9 @@ class Header(dict[str, Any]):
         plain.update(kwargs)
         self._update_from_cards(cardwise)
         for key, value in plain.items():
-            if (
-                not isinstance(value, (str, bytes))
-                and isinstance(value, tuple)
-                and len(value) == 2
-            ):
-                card_value, comment = value
-            else:
-                card_value = value
-                comment = ""
-            self._set_card(str(key), card_value, str(comment), bump=False)
+            key_s = str(key)
+            card_value, comment = _value_and_comment(value)
+            self._set_card(key_s, card_value, comment, bump=False)
         if cardwise or plain:
             self._version += 1
 
