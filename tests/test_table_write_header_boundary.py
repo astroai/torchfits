@@ -249,21 +249,31 @@ def test_the_tdim_check_reads_no_string_or_variable_length_rows(monkeypatch):
     assert helpers._without_unfit_column_cards(header, data, None) is header
 
 
+# Cards of a third column, over a two-column table.
+_PAST_THE_LAST = (
+    "TDIM3",
+    "TUNIT3",
+    "TNULL3",
+    "TDISP3",
+    "TCNAM3",
+    "TCRDE3",
+    "TCSYE3",
+    "TRPOS3",
+    "TCTYP3A",
+    "TCUNI3A",
+)
+
+
 @pytest.mark.parametrize(
     "writer", ["table.write", "schema", "write", "writer", "compressed", "hdulist"]
 )
 def test_column_cards_past_the_last_column_are_dropped(tmp_path, writer):
     # A header copied from a wider table kept TDIM3, TUNIT3, TNULL3 and
-    # TDISP3 over a two-column table, so a column added later took them over.
+    # TDISP3 over a two-column table, so a column added later took them over;
+    # TCNAM3, TRPOS3 and the alternate-WCS TCTYP3A stayed after that.
     path = str(tmp_path / "t.fits")
-    header = {
-        "TDIM3": "(3,2)",
-        "TUNIT3": "m",
-        "TNULL3": 5,
-        "TDISP3": "F8.3",
-        "TUNIT2": "s",
-        "EXTNAME": "T",
-    }
+    header = {**dict.fromkeys(_PAST_THE_LAST, "x"), "TUNIT2": "s", "EXTNAME": "T"}
+    header.update({"TDIM3": "(3,2)", "TNULL3": 5, "TRPOS3": 1})
     data = {"a": np.zeros((3, 4)), "b": np.arange(3)}
     if writer == "table.write":
         torchfits.table.write(path, data, header=header)
@@ -281,5 +291,20 @@ def test_column_cards_past_the_last_column_are_dropped(tmp_path, writer):
         torchfits.HDUList([torchfits.TensorHDU(torch.zeros(1)), table]).write(path)
     written = torchfits.read_header(path, hdu=1)
     assert written["TFIELDS"] == 2
-    assert [k for k in ("TDIM3", "TUNIT3", "TNULL3", "TDISP3") if k in written] == []
+    assert [k for k in _PAST_THE_LAST if k in written] == []
     assert written["TUNIT2"] == "s" and written["EXTNAME"] == "T"
+
+
+def test_the_cards_of_a_position_another_column_took_go_stale(tmp_path):
+    # An HDU-list write drops the cards of a header position that now holds
+    # a different column; TCNAM1, TRPOS1 and the alternate-WCS TCTYP1A stayed
+    # and described column "b".
+    path = str(tmp_path / "t.fits")
+    stale = {"TUNIT1": "m", "TCNAM1": "alpha", "TRPOS1": 1, "TCTYP1A": "RA---TAN"}
+    table = torchfits.TableHDU(
+        {"b": np.arange(3)}, header={"TTYPE1": "a", "TFORM1": "D", **stale}
+    )
+    torchfits.HDUList([torchfits.TensorHDU(torch.zeros(1)), table]).write(path)
+    written = torchfits.read_header(path, hdu=1)
+    assert written["TTYPE1"] == "b"
+    assert [k for k in stale if k in written] == []

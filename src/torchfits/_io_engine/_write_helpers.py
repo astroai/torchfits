@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import warnings
@@ -28,6 +29,7 @@ else:
     # (``_native_arrays``); torch loads only for tensor payloads.
     torch = LazyModule("torch")
 
+from ..fits_schema import _COLUMN_CARD_RE
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from ._file_ops import (
@@ -294,10 +296,10 @@ def _without_unfit_column_cards(
     reader for six. *data* is the prepared columns, in order. String, bit
     and variable-length columns keep the caller's ``TDIMn`` unchecked.
 
-    ``TDIMn``, ``TNULLn`` and the other per-column annotations (``TUNITn``,
-    ``TDISPn``, ...) of a column past the last one written go too: copied
-    from a wider table they described no column, and a column added later
-    took them over (a stale ``TNULL3`` read its values as null).
+    Every card that annotates a column past the last one written goes too
+    (``TDIMn``, ``TNULLn``, ``TUNITn``, ``TCNAMn``, ``TCTYPnA``, ...):
+    copied from a wider table it described no column, and a column added
+    later took it over (a stale ``TNULL3`` read its values as null).
     """
     if not header:
         return header
@@ -305,15 +307,13 @@ def _without_unfit_column_cards(
     tdims: Dict[str, Any] = {}
     dropped = set()
     for key, value in header.items():
-        key_u = str(key).strip().upper()
-        if not key_u[-1:].isdigit():
+        card = _column_annotation(key)
+        if card is None:
             continue
-        stem = key_u.rstrip("0123456789")
-        if stem not in _COLUMN_CARD_PREFIXES:
-            continue
-        if int(key_u[len(stem) :]) > ncols:
+        key_u, _, index = card
+        if index > ncols:
             dropped.add(key_u)
-        elif stem == "TDIM":
+        elif key_u == f"TDIM{index}":
             tdims[key_u] = value
     if not tdims and not dropped:
         return header
@@ -437,24 +437,26 @@ _VLA_SIGNATURE_CODES: Dict[Any, str] = {
     ("c", 16): "M",
 }
 
-# Per-column annotation cards: they describe column n by position, so they
-# are stale once column n is a different column. TDIM/TNULL also describe
-# the cell layout/type and go stale when that changes.
-_TABLE_COLUMN_ANNOTATION_PREFIXES = (
-    "TUNIT",
-    "TDISP",
-    "TCTYP",
-    "TCUNI",
-    "TCRPX",
-    "TCRVL",
-    "TCDLT",
-    "TCROT",
-    "TLMIN",
-    "TLMAX",
-    "TDMIN",
-    "TDMAX",
-)
-_COLUMN_CARD_PREFIXES = frozenset(("TDIM", "TNULL", *_TABLE_COLUMN_ANNOTATION_PREFIXES))
+# Column cards the writer derives from the columns themselves (the write
+# boundary drops them). Every other card fits_schema indexes by column
+# annotates column n by position (TUNITn, TNULLn, TDIMn, TCNAMn, TRPOSn,
+# the alternate-WCS TCTYPnA, ...): it is stale once column n is a different
+# column, and TDIM/TNULL also when its cell layout or type changes.
+_DERIVED_COLUMN_STEMS = frozenset(("TTYPE", "TFORM", "TSCAL", "TZERO", "TBCOL"))
+
+
+@functools.lru_cache(maxsize=4096)
+def _column_annotation(key: Any) -> Optional[tuple[str, str, int]]:
+    """``(KEY, stem, n)`` of a card that annotates table column *n*, else
+    None (``fits_schema._COLUMN_CARD_RE``, the derived stems left out).
+    Cached: every table write with a header asks for each of its keys."""
+    key_u = str(key).strip().upper()
+    if key_u[:1] != "T":
+        return None
+    match = _COLUMN_CARD_RE.match(key_u)
+    if match is None or match.group(1) in _DERIVED_COLUMN_STEMS:
+        return None
+    return key_u, match.group(1), int(match.group(2))
 
 
 def _parse_binary_tform(tform: Any) -> Optional[tuple[int, str, str]]:
@@ -544,12 +546,15 @@ def _preserved_table_tform_cards(
     stale: set[str] = set()
     ncols = len(prepared_data)
     ascii_source = str(src.get("XTENSION", "")).strip().upper() == "TABLE"
+    by_index: Dict[int, list[str]] = {}
     for key in src.keys():
-        ku = str(key).upper()
-        for prefix in ("TDIM", "TNULL", *_TABLE_COLUMN_ANNOTATION_PREFIXES):
-            suffix = ku[len(prefix) :]
-            if ku.startswith(prefix) and suffix.isdigit() and int(suffix) > ncols:
-                stale.add(ku)
+        card = _column_annotation(key)
+        if card is None:
+            continue
+        if card[2] > ncols:
+            stale.add(card[0])
+        else:
+            by_index.setdefault(card[2], []).append(card[0])
 
     for i, (name, value) in enumerate(prepared_data.items(), start=1):
         source_name = src.get(f"TTYPE{i}")
@@ -558,10 +563,7 @@ def _preserved_table_tform_cards(
             source_name is None or str(source_name).strip() == str(name).strip()
         )
         if not same_column:
-            stale.update(
-                f"{prefix}{i}"
-                for prefix in ("TDIM", "TNULL", *_TABLE_COLUMN_ANNOTATION_PREFIXES)
-            )
+            stale.update(by_index.get(i, ()))
             continue
         tform = src.get(f"TFORM{i}")
         if tform is None:
