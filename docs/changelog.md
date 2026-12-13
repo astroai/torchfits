@@ -194,7 +194,11 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   staged without a lock or sidecar each. A table stream extends its table
   once per batch: with a variable-length column first, 200,000 cells took
   24 s in 1.4.0 and take 2 s now. `read_header` and `open()` parse a header
-  20 to 30% faster: each card is typed once.
+  20 to 30% faster: each card is typed once. A string column is written
+  without a cast per cell: a 2000-row table write with one string column
+  took 0.60 ms in 1.4.0 and takes 0.35 ms now. Writes check each header card
+  and column at the write boundary, so a 2000-row numeric table write takes
+  about 30 µs more than in 1.4.0, about 60 µs more with a `header=`.
 
 The [upgrade guide](compatibility.md#upgrading-from-140) describes the
 results that change. The benchmark evidence for this release is published in
@@ -222,7 +226,7 @@ results that change. The benchmark evidence for this release is published in
 - table: Extend a stream's table once per batch
 - table: Encode an ASCII numpy string column without a cast per cell
   (numpy casts a `U` column to bytes one cell at a time: a 2000-row table
-  write with one string column took 0.62 ms in 1.4.0, 0.36 ms now)
+  write with one string column took 0.60 ms in 1.4.0, 0.35 ms now)
 
 ### Docs
 - architecture: Describe the ASCII-table row read
