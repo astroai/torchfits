@@ -16,6 +16,8 @@ reviews of those fixes: about 275 fixes, each with a test that failed
 before it. The public API is unchanged but for three additions, listed under
 **Added**. Some reads of valid files now return different values or
 dtypes. Those changes are listed under **Results that change** below.
+It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
+1.4.0); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
 
 ### Results that change
 
@@ -67,7 +69,11 @@ dtypes. Those changes are listed under **Results that change** below.
   and `"x.fits+1"` (HDU 1 of it for the last).
 - Data loading: `fits_collate_fn(pad=True)` pads in the samples' promoted
   dtype. A multiband flux with an integer band wider than 2 bytes is
-  float64, so large integers stay exact.
+  float64, so large integers stay exact. `FitsCubeDataset` and
+  `FitsCubeIterableDataset` take `slice_index` / `spectral_slice` before
+  `transform=` runs, so the transform sees the item they return; 1.4.0
+  transformed the whole cube first, so a per-channel normalisation used
+  every channel's statistics.
 - Files cut short: a file that ends inside the fill after its last data
   unit holds every byte its headers declare, and it reads on every path;
   1.4.0 failed on its small float images, scaled images and cutouts with
