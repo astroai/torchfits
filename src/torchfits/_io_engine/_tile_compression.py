@@ -394,6 +394,8 @@ def integer_values_as_float(data: Any, cards: Any) -> Any:
     """
     import torch
 
+    from .._hdu.card import written_key_name
+
     entries = (
         cards.cards
         if hasattr(cards, "cards")
@@ -401,7 +403,7 @@ def integer_values_as_float(data: Any, cards: Any) -> Any:
     )
     scale: Dict[str, Any] = {}
     for entry in entries:
-        name = str(entry[0]).strip().upper()
+        name = written_key_name(entry[0])
         if name in _INTEGER_SCALE_CARDS:
             scale.setdefault(name, entry[1])
 

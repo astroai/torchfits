@@ -32,6 +32,7 @@ else:
 from ..fits_schema import _COLUMN_CARD_RE
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
+from .._hdu.card import written_key_name, written_values
 from ._file_ops import (
     _invalidate_path_caches,
 )
@@ -150,23 +151,25 @@ def _filter_header_cards(
     """Card-faithful copy of *header* minus the matching cards (duplicates and
     card order preserved).
 
-    A key matches in any case and with any surrounding blanks, as the
-    writers spell it: a padded ``"TSCAL1  "`` (a name cut from a card
-    image) kept its card past every drop and rescaled the column.
+    A key matches under the name the writers give it
+    (:func:`written_key_name`): a padded ``"TSCAL1  "`` (a name cut from a
+    card image) kept its card past every drop and rescaled the column, and
+    so did ``"HIERARCH TSCAL1"``, which the writers write as ``TSCAL1``.
     """
     source = header if isinstance(header, Header) else Header(header or {})
-    # One bulk Header build (a 100k-card HISTORY block): appending
-    # card by card cost ~3 us per card.
-    return Header(
-        [
-            card
-            for card in source.cards
-            if not (
-                (key_u := str(card.key).strip().upper()) in drop_keys
-                or _is_indexed_header_key(key_u, drop_prefixes)
-            )
-        ]
-    )
+    # One verdict per distinct key (a 100k-card HISTORY block has one).
+    verdicts: Dict[str, bool] = {}
+    kept = []
+    for card in source.cards:
+        drop = verdicts.get(card.key)
+        if drop is None:
+            name = written_key_name(card.key)
+            drop = name in drop_keys or _is_indexed_header_key(name, drop_prefixes)
+            verdicts[card.key] = drop
+        if not drop:
+            kept.append(card)
+    # One bulk Header build: appending card by card cost ~3 us per card.
+    return Header(kept)
 
 
 def _is_indexed_header_key(key: str, prefixes: tuple[str, ...]) -> bool:
@@ -380,7 +383,8 @@ def _check_keyword_name(key: str) -> None:
     from ._header_edit import normalize_keyword
 
     bare = key.strip()
-    if key == "" or bare.upper() in {"HISTORY", "COMMENT", "CONTINUE"}:
+    if key == "" or written_key_name(key) in {"HISTORY", "COMMENT", "CONTINUE"}:
+        # Text and CONTINUE cards, however spelled: the replay appends them.
         return
     if not bare:
         raise ValueError("a header keyword is empty")
@@ -455,7 +459,7 @@ def _column_annotation(key: Any) -> Optional[tuple[str, str, int]]:
     """``(KEY, stem, n)`` of a card that annotates table column *n*, else
     None (``fits_schema._COLUMN_CARD_RE``, the derived stems left out).
     Cached: every table write with a header asks for each of its keys."""
-    key_u = str(key).strip().upper()
+    key_u = written_key_name(key)
     if key_u[:1] != "T":
         return None
     match = _COLUMN_CARD_RE.match(key_u)
@@ -674,15 +678,16 @@ def _char_matrices_as_strings(
 # HISTORY/COMMENT and blank-key text, and CONTINUE value cards (read_header
 # keeps a detached one so). Updated in place, a CONTINUE card rewrote the
 # first CONTINUE card of the header, the continuation of another key's long
-# string. Keys compare stripped, as the writers spell them: a padded
+# string. Keys compare as the writers name them (written_key_name): a padded
 # "COMMENT " was written as a value card over the first line of CFITSIO's
-# standard COMMENT block.
+# standard COMMENT block, and "HIERARCH HISTORY" as a HISTORY value card
+# beside the HISTORY line the replay wrote.
 _NOT_UPDATED_KEYS = _COMMENTARY_HEADER_KEYS | {"CONTINUE"}
 
 
 def _is_not_updated_key(key: Any) -> bool:
     """Whether a card named *key* stays out of the ``fits_update_key`` writers."""
-    return str(key).strip().upper() in _NOT_UPDATED_KEYS
+    return written_key_name(key) in _NOT_UPDATED_KEYS
 
 
 def _cpp_header_mapping(header: Header) -> Dict[str, Any]:
@@ -1077,7 +1082,7 @@ def _without_cards(header: Any, names: tuple[str, ...]) -> Header:
     """A copy of *header* without the cards *names* (any key spelling the
     writer would upper-case to one of them)."""
     out = Header(header)
-    for key in [k for k in out.keys() if str(k).strip().upper() in names]:
+    for key in [k for k in out.keys() if written_key_name(k) in names]:
         del out[key]
     return out
 
@@ -1090,11 +1095,10 @@ def _without_float_blank(header: Any) -> Any:
     header copied from integer data, whose scale cards go the same way),
     with a ``UserWarning`` otherwise.
     """
-    keys = [k for k in header.keys() if str(k).strip().upper() == "BLANK"]
+    keys = [k for k in header.keys() if written_key_name(k) == "BLANK"]
     if not keys:
         return header
-    getter = getattr(header, "get", None)
-    bitpix = getter("BITPIX") if getter is not None else None
+    bitpix = written_values(header, frozenset({"BITPIX"})).get("BITPIX")
     try:
         integer_source = bitpix is not None and int(bitpix) > 0
     except (TypeError, ValueError):
@@ -1113,7 +1117,7 @@ def _stale_int8_scale_cards(header: Any) -> Iterator[str]:
     """BSCALE/BZERO cards of *header* that are not int8's own (1 and -128)."""
     own = {"BSCALE": 1, "BZERO": OFFSET_CONVENTION["int8"][1]}
     for key, value in header.items():
-        name = str(key).strip().upper()
+        name = written_key_name(key)
         if name in own:
             try:
                 if float(value) == own[name] and not isinstance(value, bool):
@@ -1161,14 +1165,7 @@ def _drop_stale_integer_scale_cards(
     # Every card is found and dropped under the name the writer gives it:
     # a padded "BZERO   " or a lowercase "bzero" left behind still wrote
     # BZERO and shifted every value.
-    bitpix = next(
-        (
-            value
-            for key, value in header.items()
-            if str(key).strip().upper() == "BITPIX"
-        ),
-        None,
-    )
+    bitpix = written_values(header, frozenset({"BITPIX"})).get("BITPIX")
     try:
         bp = int(bitpix) if bitpix is not None else None
     except (TypeError, ValueError):
@@ -1396,7 +1393,7 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     written: set[str] = set()
     for card in header_obj.cards:
         key = str(card.key).upper()
-        bare = key.strip()
+        bare = written_key_name(key)
         if bare in ("HISTORY", "CONTINUE") or not bare:
             # Cards the writer appends, each once, padded names included: a
             # second "HISTORY " card was taken for a repeated keyword and
@@ -2306,7 +2303,7 @@ def _ascii_table_header(header: Any) -> Any:
     stale = [
         k
         for k in header.keys()
-        if str(k).strip().upper().startswith("TDIM") and str(k).strip()[4:].isdigit()
+        if written_key_name(k).startswith("TDIM") and written_key_name(k)[4:].isdigit()
     ]
     if not stale:
         return header

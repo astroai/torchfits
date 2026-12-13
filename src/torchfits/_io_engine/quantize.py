@@ -475,7 +475,9 @@ def without_quantized_column_cards(
         if name in quantized
         for card in _QUANTIZE_OWNED_CARDS
     }
-    dropped = [k for k in header.keys() if str(k).strip().upper() in owned]
+    from .._hdu.card import written_key_name
+
+    dropped = [k for k in header.keys() if written_key_name(k) in owned]
     if not dropped:
         return header
     import warnings

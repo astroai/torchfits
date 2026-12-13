@@ -14,6 +14,7 @@ from typing import Any
 
 from .._int_codes import OFFSET_CONVENTION, as_integral, shifted_range
 from .._native_arrays import dtype_name
+from .._hdu.card import written_key_name, written_values
 from ..hdu import Header
 
 
@@ -27,12 +28,14 @@ def blank_as_stored_code(header: Any, data: Any) -> Any:
     if not header:
         return header
     convention = OFFSET_CONVENTION.get(dtype_name(data))
-    getter = getattr(header, "get", None)
-    if convention is None or getter is None:
+    if convention is None or not hasattr(header, "items"):
         return header
     code, offset = convention
-    blank = as_integral(getter("BLANK"))
-    if blank is None or as_integral(getter("BZERO")) == offset:
+    # Under the names the writers give the cards: a lowercase "blank" was
+    # written as BLANK but left a value, not the stored code.
+    values = written_values(header, frozenset({"BLANK", "BZERO"}))
+    blank = as_integral(values.get("BLANK"))
+    if blank is None or as_integral(values.get("BZERO")) == offset:
         return header
     low, high = shifted_range(code, offset)
     if not low <= blank <= high:
@@ -41,7 +44,7 @@ def blank_as_stored_code(header: Any, data: Any) -> Any:
             f"[{low}, {high}]"
         )
     out = Header(header)
-    for key in [k for k in out.keys() if str(k).strip().upper() == "BLANK"]:
+    for key in [k for k in out.keys() if written_key_name(k) == "BLANK"]:
         # A plain value would reset the card's comment.
         comments = out.comments(key)
         out[key] = (blank - offset, comments[0] if comments else "")

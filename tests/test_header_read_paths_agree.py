@@ -694,6 +694,31 @@ def test_a_padded_commentary_key_is_written_as_text(tmp_path, writer, form):
         assert sum(line in image for image in images) == 1
 
 
+@pytest.mark.parametrize("writer", sorted(set(WRITERS) - {"update_header"}))
+def test_a_hierarch_spelled_text_key_is_written_once(tmp_path, writer):
+    """The writers drop a leading HIERARCH token from a key, so "HIERARCH
+    HISTORY" writes HISTORY: the dict writers' check missed it, and it was
+    written twice, once as a "HISTORY =" value card. A "HIERARCH CONTINUE"
+    card was written twice the same way."""
+    header = Header(
+        [
+            ("NUM", 1, ""),
+            ("HIERARCH HISTORY", "h", ""),
+            ("HIERARCH COMMENT", "c", ""),
+            ("HIERARCH CONTINUE", "orphan", ""),
+        ]
+    )
+    out = str(tmp_path / "out.fits")
+    back = torchfits.read_header(out, WRITERS[writer](out, header))
+    assert back.get_history() == ["h"]
+    assert back.get_comment().count("c") == 1
+    images = _card_images(out)
+    assert not [i for i in images if i.startswith((b"COMMENT =", b"HISTORY ="))]
+    assert [c.value for c in back.cards if c.key == "CONTINUE"] == ["orphan"]
+    for line in _STANDARD_COMMENTS:
+        assert sum(line in image for image in images) <= 1
+
+
 @pytest.mark.parametrize("tail", ["", " " * 80], ids=["no-blank", "blank"])
 @pytest.mark.parametrize(
     ("cards", "value"),

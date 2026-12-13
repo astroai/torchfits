@@ -1,0 +1,122 @@
+"""Header cards are picked by the keyword the native writers write them as.
+
+The writers strip a key, upper-case it and drop a leading ``HIERARCH``
+token, so ``"bzero"``, ``"BZERO   "`` and ``"HIERARCH BZERO"`` all write the
+``BZERO`` card. The write boundary dropped the cards it owns under the bare
+spelling only: a ``"HIERARCH ZNAXIS1"`` card reshaped a compressed image,
+``"HIERARCH ZCMPTYPE"`` left the file unreadable, ``"HIERARCH TSCAL1"``
+rescaled a column, and a stale BZERO or BSCALE so spelled shifted or scaled
+every pixel.
+"""
+
+import numpy as np
+import pytest
+import torch
+
+import torchfits
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("HIERARCH ZNAXIS1", 2),
+        ("HIERARCH ZCMPTYPE", "GZIP_1"),
+        ("HIERARCH ZBITPIX", 32),
+        ("HIERARCH TFORM1", "1J"),
+        ("HIERARCH TTYPE1", "FOO"),
+        ("HIERARCH NAXIS1", 5),
+        ("HIERARCH CHECKSUM", "x"),
+    ],
+)
+@pytest.mark.parametrize("compress", [False, True])
+def test_a_hierarch_spelled_structural_card_is_dropped(tmp_path, key, value, compress):
+    image = torch.arange(12, dtype=torch.int16).reshape(3, 4)
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, image, header={key: value, "OBJECT": "M31"}, compress=compress)
+    hdu = 1 if compress else 0
+    assert torch.equal(torchfits.read(out, hdu=hdu), image)
+    header = torchfits.read_header(out, hdu=hdu)
+    assert header["OBJECT"] == "M31"
+    assert header.get(key.removeprefix("HIERARCH ")) != value
+
+
+def test_a_hierarch_spelled_column_scale_card_does_not_rescale(tmp_path):
+    out = str(tmp_path / "t.fits")
+    column = np.arange(3, dtype=np.int16)
+    torchfits.table.write(out, {"a": column}, header={"HIERARCH TSCAL1": 10.0})
+    assert np.asarray(torchfits.table.read(out)["a"]).tolist() == column.tolist()
+
+
+def test_a_hierarch_spelled_annotation_past_the_last_column_is_dropped(tmp_path):
+    out = str(tmp_path / "t.fits")
+    data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3, dtype=np.int32)}
+    torchfits.table.write(out, data, header={"HIERARCH TNULL3": 5})
+    assert "TNULL3" not in torchfits.read_header(out, hdu=1)
+
+
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize(
+    ("data", "header"),
+    [
+        (
+            torch.tensor([[7, 100, -5, 40000]], dtype=torch.int32),
+            {"BITPIX": 16, "HIERARCH BZERO": 32768.0},
+        ),
+        (torch.tensor([[-128, -1, 0, 127]], dtype=torch.int8), {"HIERARCH BZERO": 0.0}),
+        (
+            torch.tensor([[-128, -1, 0, 127]], dtype=torch.int8),
+            {"HIERARCH BSCALE": 2.0},
+        ),
+    ],
+    ids=["promoted-int32", "int8-bzero", "int8-bscale"],
+)
+def test_a_hierarch_spelled_stale_scale_card_is_dropped(
+    tmp_path, data, header, compress
+):
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, data, header=header, compress=compress)
+    assert torchfits.read(out, hdu=1 if compress else 0).tolist() == data.tolist()
+
+
+def test_a_hierarch_spelled_stale_bscale_leaves_floats_unscaled(tmp_path):
+    floats = torch.tensor([[1.5, 2.5, -3.0, 4.0]])
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, floats, header={"BITPIX": 16, "HIERARCH BSCALE": 2.0})
+    assert torchfits.read(out).tolist() == floats.tolist()
+
+
+@pytest.mark.parametrize("key", ["blank", "Blank", "BLANK   ", "HIERARCH BLANK"])
+@pytest.mark.parametrize("dtype", [torch.uint16, torch.int8])
+@pytest.mark.parametrize("compress", [False, True])
+def test_blank_in_any_key_spelling_marks_the_pixel(tmp_path, key, dtype, compress):
+    # A BLANK given in the pixels' values is stored as their stored code;
+    # spelled otherwise it was written unconverted and matched no pixel.
+    values = [0, 7, 100]
+    out = str(tmp_path / "out.fits")
+    torchfits.write(
+        out, torch.tensor([values], dtype=dtype), header={key: 7}, compress=compress
+    )
+    got = torchfits.read(out, hdu=1 if compress else 0).flatten()
+    assert torch.isnan(got[1]) and got[[0, 2]].tolist() == [0.0, 100.0]
+
+
+@pytest.mark.parametrize("how", ["write", "writer"])
+def test_int_to_float_applies_a_hierarch_spelled_scale_card_once(tmp_path, how):
+    # Applied once into the float values, and dropped from the float image:
+    # kept there, it scaled the values again on read (and the streamed
+    # writer failed to compress).
+    raw = torch.tensor([[7, 100, 300, -5]], dtype=torch.int16)
+    header = {"HIERARCH BSCALE": 3.0, "OBJECT": "M31"}
+    path = tmp_path / "scaled.fits"
+    options = {"compress": "RICE_1", "int_to_float": True, "quantize_level": -0.01}
+    if how == "write":
+        torchfits.write(str(path), raw, header=header, **options)
+    else:
+        with torchfits.image.writer(
+            path, raw.shape, raw.dtype, header=header, **options
+        ) as w:
+            w.write(raw)
+    names = set(torchfits.read_header(str(path), 1))
+    assert "OBJECT" in names and "BSCALE" not in names
+    got = torchfits.read(str(path), hdu=1)
+    assert torch.allclose(got, raw.float() * 3.0, atol=0.01)

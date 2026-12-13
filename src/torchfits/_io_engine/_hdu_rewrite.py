@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
 from .._int_codes import CONVENTION_OFFSET
+from .._hdu.card import written_key_name
 from .._hdu.dataview import repeated_scale_cards
 from .._hdu.tensor_hdu import _image_geometry_keys
 from .._native_arrays import (
@@ -146,11 +147,13 @@ def _sanitize_header_for_compressed_write(
     out: Dict[str, Any] = {}
     for card in source.cards:
         key_str = str(card.key)
-        key_upper = key_str.upper()
+        # As the writer names the card: "HIERARCH ZNAXIS1" set ZNAXIS1 and
+        # reshaped the image.
+        name = written_key_name(key_str)
         if (
-            key_upper in skip_exact
-            or _is_not_updated_key(key_upper)
-            or _is_indexed_header_key(key_upper, skip_prefix)
+            name in skip_exact
+            or _is_not_updated_key(name)
+            or _is_indexed_header_key(name, skip_prefix)
         ):
             continue
         if key_str in out:

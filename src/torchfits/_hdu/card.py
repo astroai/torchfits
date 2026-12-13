@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any, NamedTuple, Sequence, Union
 
 
@@ -17,6 +18,43 @@ class Card(NamedTuple):
 
 # Text cards that carry no keyword value and are never continued.
 _COMMENTARY_KEYS = frozenset({"COMMENT", "HISTORY", ""})
+
+
+@functools.lru_cache(maxsize=4096)
+def written_key_name(key: Any) -> str:
+    """The keyword a card named *key* is written under.
+
+    The native writers (``detail::sanitize_fits_key``) strip the blanks
+    around a key, upper-case it and drop a leading ``HIERARCH`` token, so
+    ``"bzero"``, ``"BZERO   "`` and ``"HIERARCH BZERO"`` all write the
+    ``BZERO`` card. A check that picks cards by keyword compares this name.
+    Cached: every write asks for each key of its header.
+    """
+    name = str(key).strip().upper()
+    if name.startswith("HIERARCH "):
+        name = name[len("HIERARCH ") :].lstrip()
+    return name
+
+
+def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
+    """The values the writers leave in the file for the keywords *names*.
+
+    Keys compare as :func:`written_key_name`. The replay writes the first
+    card of each key spelling and updates its keyword in place, so of two
+    spellings of one keyword (``"BSCALE  "`` then ``"BSCALE"``) the later
+    one wins. A ``Header`` maps each key to its first card.
+    """
+    seen: set[str] = set()
+    out: dict[str, Any] = {}
+    for key, value in header.items():
+        spelled = str(key).upper()
+        if spelled in seen:
+            continue
+        seen.add(spelled)
+        name = written_key_name(spelled)
+        if name in names:
+            out[name] = value
+    return out
 
 
 def _is_string_typed(key: str, value: str) -> bool:
