@@ -166,16 +166,21 @@ dtypes. Those changes are listed under **Results that change** below.
   `cache verify` judges an entry by its source, so `--remove` keeps good
   copies of non-FITS files and catches a zeroed `x.fits.gz` or `x.fits.fz`.
   `probe` reports a missing `vos` package before it starts a worker.
-- Release tooling: The sdist, wheel-matrix and changelog checks are
+- Build and release tooling: A source build in a conda or pixi environment
+  with a compiler from outside it loads the environment's libstdc++, not an
+  older system one. The sdist, wheel-matrix and changelog checks are
   stricter, and stable docs publish from the release commit.
 - Performance: ASCII tables are read a row block at a time and converted as
   CFITSIO does. Binary-table row windows are read in 128 KiB tiles. A list
-  of HDUs is read with one open under `mmap="auto"`. Data loader workers
-  send a batch's small tensors in one buffer and stack large ones in shared
-  memory. VOSpace clients are pooled, and small local files are staged
-  without a lock or sidecar each. A table stream extends its table once
-  per batch: with a variable-length column first, 200,000 cells took 24 s
-  in 1.4.0 and take 2 s now. `read_header` and `open()` parse a header
+  of HDUs is read with one open under `mmap="auto"`. Read-only files on
+  Lustre, CephFS and NFS are read through `pread` read-ahead windows instead
+  of stdio's 8 KiB buffer: a tile-compressed image takes tens of read calls
+  instead of about one per tile, and reads no more bytes. Data loader
+  workers send a batch's small tensors in one buffer and stack large ones in
+  shared memory. VOSpace clients are pooled, and small local files are
+  staged without a lock or sidecar each. A table stream extends its table
+  once per batch: with a variable-length column first, 200,000 cells took
+  24 s in 1.4.0 and take 2 s now. `read_header` and `open()` parse a header
   20 to 30% faster: each card is typed once.
 
 The [upgrade guide](compatibility.md#upgrading-from-140) describes the
