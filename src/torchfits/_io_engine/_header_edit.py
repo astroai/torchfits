@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
 from .._compression import sniff
+from .._hdu.card import written_key_name
 
 # Cards that define the HDU's data layout. CFITSIO maintains them; an edit
 # would either be dropped silently or corrupt the file, so they are refused.
@@ -46,18 +47,28 @@ def normalize_keyword(raw: Any) -> str:
     """The card name for *raw*: short keys uppercased, long ones HIERARCH.
 
     A name longer than 8 characters or containing a space becomes an
-    upper-cased ``HIERARCH`` card (ESO convention), as the writers spell it.
+    upper-cased ``HIERARCH`` card (ESO convention), as the writers spell it;
+    a ``HIERARCH`` name that fits a short card is that card, as they write it.
     Characters CFITSIO would silently drop (``=``, ``/``, ...) are refused:
     they would make it write a different keyword.
     """
     if not isinstance(raw, str):
         raise TypeError(f"a header keyword must be a str, got {type(raw).__name__}")
     key = raw.strip()
-    if not key or key.upper() in _NOT_VALUED:
+    upper = key.upper()
+    if upper.startswith("HIERARCH ") and _SHORT_KEY.fullmatch(
+        upper[len("HIERARCH ") :].strip()
+    ):
+        # The writers drop the token from a name that fits a short card
+        # (detail::sanitize_fits_key): "HIERARCH ZNAXIS1" is written as
+        # ZNAXIS1, so it is checked, and named, as that keyword. Passed as
+        # given, it set a compressed image's ZNAXIS1, and "HIERARCH CONTINUE"
+        # added a CONTINUE card on every call.
+        key = upper = upper[len("HIERARCH ") :].strip()
+    if not key or upper in _NOT_VALUED:
         raise ValueError(
             f"keyword {raw!r} must be a normal FITS card (not HISTORY/COMMENT)"
         )
-    upper = key.upper()
     if upper.startswith("HIERARCH "):
         bare = upper[len("HIERARCH ") :].strip()
     elif " " in key or len(key) > 8:
@@ -462,8 +473,8 @@ def _card_updates(
         )
     sets: list[tuple[str, Any, str | None]] = []
     for key, value in updates.items():
-        if isinstance(key, str) and key.strip().upper() in ("HISTORY", "COMMENT"):
-            option = key.strip().lower()
+        if isinstance(key, str) and written_key_name(key) in ("HISTORY", "COMMENT"):
+            option = written_key_name(key).lower()
             raise ValueError(
                 f"{key} cards are not set by keyword: pass {option}=[...] to "
                 "append them"
