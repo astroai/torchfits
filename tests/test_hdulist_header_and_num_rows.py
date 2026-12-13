@@ -59,3 +59,37 @@ def test_table_ref_num_rows_propagates_header_errors(tmp_path):
     path.write_bytes(b"not a FITS file at all" * 200)
     with pytest.raises((OSError, RuntimeError)):
         _ = ref.num_rows
+
+
+def test_a_table_hdu_built_with_a_dict_header_writes(tmp_path):
+    """A dict header is read as cards: to_fits failed with "'dict' object has
+    no attribute '_version'" (the schema cache keys on the header's version)."""
+    hdu = TableHDU(
+        {"a": torch.arange(3.0)}, header={"TUNIT1": "m", "OBJECT": ("M31", "target")}
+    )
+    assert isinstance(hdu.header, Header)
+    path = str(tmp_path / "t.fits")
+    hdu.to_fits(path)
+    header = torchfits.read_header(path, 1)
+    assert header["TUNIT1"] == "m" and header["OBJECT"] == "M31"
+    assert header.comments("OBJECT") == ["target"]
+
+
+@pytest.mark.parametrize("compress", [None, "GZIP_1"])
+def test_a_header_only_primary_built_with_a_list_writes(tmp_path, compress):
+    """A list header is read as cards: an HDUList whose empty primary had
+    one failed with "'list' object has no attribute 'get'"."""
+    image = torch.arange(16.0).reshape(4, 4)
+    hdul = torchfits.HDUList(
+        [
+            torchfits.TensorHDU(header=[("OBJECT", "M31", "target")]),
+            torchfits.TensorHDU(image),
+        ]
+    )
+    path = str(tmp_path / "l.fits")
+    if compress is None:
+        torchfits.write(path, hdul)
+    else:
+        torchfits.write(path, hdul, compress=compress)
+    assert torchfits.read_header(path, 0)["OBJECT"] == "M31"
+    torch.testing.assert_close(torchfits.read(path, hdu=1), image)

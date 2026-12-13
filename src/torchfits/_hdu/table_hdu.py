@@ -164,6 +164,10 @@ class TableHDU:
         self._raw_data = dict(tensor_dict) if tensor_dict else {}
         self._source_path = source_path
         self._source_hdu = source_hdu
+        if isinstance(header, (dict, list, tuple)) and not isinstance(header, Header):
+            # A dict or list of cards is read as cards (the writers and
+            # the header caches read a Header's cards and version).
+            header = Header(header or None)
         self.header = header or Header()
 
     def _derived_header(self, num_rows: Optional[int] = None) -> Header:
