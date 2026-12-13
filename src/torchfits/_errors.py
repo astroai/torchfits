@@ -61,16 +61,25 @@ class HDUNotFoundError(KeyError, IndexError, ValueError, RuntimeError, TorchFits
 
     @classmethod
     def for_request(
-        cls, path: Any, hdu: Any, n_hdus: int | None = None
+        cls,
+        path: Any,
+        hdu: Any,
+        n_hdus: int | None = None,
+        *,
+        negative_ok: bool = False,
     ) -> HDUNotFoundError:
-        """Build the standard message for ``hdu`` missing from ``path``."""
+        """Build the standard message for ``hdu`` missing from ``path``.
+
+        ``negative_ok`` is for lookups that count a negative index from the
+        end (``HDUList``): the message then does not call it invalid.
+        """
         where = os.fspath(path) if isinstance(path, (str, os.PathLike)) else path
         count = "" if n_hdus is None else f" ({n_hdus} HDU{'s' if n_hdus != 1 else ''})"
         if isinstance(hdu, str):
             message = f"HDU {hdu!r} not found in {where}{count}"
         else:
             message = f"HDU index {hdu} out of range for {where}{count}"
-            if isinstance(hdu, int) and hdu < 0:
+            if isinstance(hdu, int) and hdu < 0 and not negative_ok:
                 message += ": an HDU index must be non-negative"
         return cls(message, hdu=hdu, path=where, n_hdus=n_hdus)
 

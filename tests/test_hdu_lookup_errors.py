@@ -139,8 +139,12 @@ def test_negative_index(mef, route):
 def test_hdulist_negative_index_still_counts_from_the_end(mef):
     with torchfits.open(mef) as hdul:
         assert hdul[-1].header["EXTNAME"] == "SCI"
-        with pytest.raises(HDUNotFoundError, match="HDU index -3 out of range"):
+        with pytest.raises(
+            HDUNotFoundError, match="HDU index -3 out of range"
+        ) as exc_info:
             hdul[-3]
+    # HDUList takes negative indices: the message must not call them invalid.
+    assert "non-negative" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(

@@ -274,7 +274,9 @@ class HDUList:
 
     def _not_found(self, key: Union[int, str]) -> HDUNotFoundError:
         where = self._source_path if self._source_path else "this HDUList"
-        return HDUNotFoundError.for_request(where, key, len(self._hdus))
+        return HDUNotFoundError.for_request(
+            where, key, len(self._hdus), negative_ok=True
+        )
 
     def __enter__(self) -> HDUList:
         return self
