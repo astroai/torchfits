@@ -1897,10 +1897,17 @@ def _fixed_width_strings(value: np.ndarray) -> Optional[_FixedWidthStrings]:
     if value.ndim != 1 or value.dtype.itemsize == 0:
         return None
     if value.dtype.kind == "U":
-        try:
-            value = value.astype(f"S{value.dtype.itemsize // 4}")
-        except UnicodeEncodeError:
+        # numpy casts U to S one cell at a time (about 110 ns a cell, most of
+        # a 2000-row write): an ASCII cell is its UCS-4 code units, each
+        # narrowed to a byte, NUL padding included.
+        units = np.ascontiguousarray(value).view(
+            np.dtype(np.uint32).newbyteorder(value.dtype.byteorder)
+        )
+        if units.size and int(units.max()) >= 128:
             return None
+        return _FixedWidthStrings(
+            units.astype(np.uint8).view(f"S{value.dtype.itemsize // 4}")
+        )
     value = np.ascontiguousarray(value)
     if value.size and int(value.view(np.uint8).max()) >= 128:
         return None

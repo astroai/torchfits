@@ -265,6 +265,50 @@ def test_numpy_string_columns_skip_python_str(tmp_path, monkeypatch):
     assert _strings(torchfits.table.read_torch(str(path))["s"]) == ["alpha", "be", ""]
 
 
+_UNICODE_COLUMNS = {
+    "native": np.array(["alpha", "be", ""], dtype="U5"),
+    "big-endian": np.array(["alpha", "be", ""], dtype=">U5"),
+    "little-endian": np.array(["alpha", "be", ""], dtype="<U5"),
+    "inner-nul": np.array(["a\x00b", "x", "abcd"], dtype="U4"),
+    "strided": np.array(["s00000", "s00001", "s00002", "s00003"])[::2],
+    "edges": np.array(["~" * 7, " lead", "trail ", "!"], dtype="U7"),
+    "control": np.array(["\x7f", "\x01"], dtype="U1"),  # the writer refuses
+    "empty": np.array([], dtype="U3"),
+}
+
+
+@pytest.mark.parametrize("name", list(_UNICODE_COLUMNS))
+def test_an_ascii_unicode_column_reaches_the_writer_as_its_ascii_bytes(name):
+    """The bytes the native writer gets for a numpy 'U' column are numpy's own
+    U -> S cast of it, whatever its byte order, stride or padding."""
+    from torchfits._io_engine._write_helpers import _fixed_width_strings
+
+    column = _UNICODE_COLUMNS[name]
+    fixed = _fixed_width_strings(column)
+    expected = column.astype(f"S{column.dtype.itemsize // 4}")
+    assert fixed is not None
+    assert fixed._array.dtype == expected.dtype
+    assert fixed._array.tobytes() == expected.tobytes()
+    assert fixed._fits_fixed_bytes.shape == (len(column), expected.dtype.itemsize)
+
+
+@pytest.mark.parametrize("text", ["é", "\x80", "日本", "\U0001f600"])
+def test_a_non_ascii_unicode_column_takes_the_generic_path(text):
+    from torchfits._io_engine._write_helpers import _fixed_width_strings
+
+    assert _fixed_width_strings(np.array(["ok", text])) is None
+
+
+@pytest.mark.parametrize("name", ["big-endian", "strided", "edges"])
+def test_an_ascii_unicode_column_round_trips(tmp_path, name):
+    column = _UNICODE_COLUMNS[name]
+    path = tmp_path / "u.fits"
+    torchfits.table.write(str(path), {"u": column})
+    assert _strings(torchfits.table.read_torch(str(path))["u"]) == [
+        str(v).rstrip(" ") for v in column
+    ]
+
+
 @pytest.mark.parametrize("schema", [None, {"x": {"unit": "m"}}])
 def test_table_cards_and_checksums_in_one_handle(tmp_path, monkeypatch, schema):
     def reopened(*args, **kwargs):
