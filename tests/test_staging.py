@@ -191,6 +191,7 @@ def test_a_copy_on_a_coarser_clock_is_still_current(tmp_path, unit):
     src = tmp_path / "src.fits"
     src.write_bytes(b"x" * 2880)
     os.utime(src, ns=(1, 1_234_567_891_234_567_891))
+    time.sleep(0.05)  # inode times tick with the kernel's coarse clock
     entry = tmp_path / "entry.fits"
     entry.write_bytes(b"x" * 2880)
     mtime = src.stat().st_mtime_ns
@@ -199,6 +200,41 @@ def test_a_copy_on_a_coarser_clock_is_still_current(tmp_path, unit):
     assert store.file_entry_is_current(str(src), entry)
     os.utime(entry, ns=(coarse_atime, mtime - mtime % unit - unit))
     assert not store.file_entry_is_current(str(src), entry)
+
+
+def test_a_source_changed_in_its_copys_clock_tick_reads_as_changed():
+    """Inode times tick with the kernel's coarse clock (a few milliseconds):
+    a source rewritten in the tick its copy was stamped in has the copy's
+    change time, and its size and mtime when it is rewritten within that
+    tick too. stage() took it as unchanged and served the old copy (seen on
+    a CANFAR node)."""
+    from types import SimpleNamespace
+
+    tick = 1_765_000_000_000_000_000
+    times = dict(st_size=5760, st_atime_ns=tick, st_mtime_ns=tick)
+    src = SimpleNamespace(**times, st_ctime_ns=tick)
+    assert not store._source_unchanged(SimpleNamespace(**times, st_ctime_ns=tick), src)
+    later = SimpleNamespace(**times, st_ctime_ns=tick + 4_000_000)
+    assert store._source_unchanged(later, src)
+
+
+def test_a_copy_is_stamped_past_its_sources_clock_tick(tmp_path):
+    """A copy stamped in the tick its source last changed in is stamped again
+    once the clock has moved on: its change time is then later than the
+    source's, so a hit right after the copy stays a hit."""
+    from torchfits._sources.fs import stamp_mtime
+
+    copy = tmp_path / "copy.fits"
+    copy.write_bytes(b"x" * 2880)
+    fd = os.open(copy, os.O_RDWR)
+    try:
+        os.utime(fd, ns=(1, 2))
+        same_tick = os.fstat(fd).st_ctime_ns  # the source's change time
+        stamp_mtime(fd, copy, 2, same_tick)
+        assert os.fstat(fd).st_ctime_ns > same_tick
+        assert os.fstat(fd).st_mtime_ns == 2
+    finally:
+        os.close(fd)
 
 
 def test_a_whole_second_stamp_on_a_fine_clock_is_not_a_later_rewrite(tmp_path, caches):

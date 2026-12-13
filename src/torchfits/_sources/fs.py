@@ -45,18 +45,43 @@ STREAMS = 4
 SMALL_BYTES = 1024 * 1024
 
 _BUFFER = 8 * 1024 * 1024
+#: Longest wait for the clock to leave the tick a copy's source last changed
+#: in (see :func:`stamp_mtime`).
+_TICK_WAIT_S = 0.05
 _FALLBACK_ERRNOS = frozenset(
     {errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EBADF}
 )
 
 
-def stamp_mtime(fd: int, path: Path | str, mtime_ns: int) -> None:
+def stamp_mtime(
+    fd: int, path: Path | str, mtime_ns: int, source_ctime_ns: int | None = None
+) -> None:
     """Give a copy (open as *fd*) its source's mtime: the cache's version
-    stamp of a filesystem entry (``_cache_store.file_entry_is_current``)."""
-    if os.utime in os.supports_fd:
-        os.utime(fd, ns=(time.time_ns(), mtime_ns))
-    else:  # Windows
-        os.utime(path, ns=(time.time_ns(), mtime_ns))
+    stamp of a filesystem entry (``_cache_store.file_entry_is_current``).
+
+    *source_ctime_ns* is the source's inode change time when it was read.
+    Inode times tick with the kernel's coarse clock (a few milliseconds), so
+    a copy stamped in the tick its source last changed in has that same
+    time, and a change of the source later in the tick would not show. The
+    copy is stamped again until its own change time has moved past: only a
+    copy of a file changed within the last tick waits, for at most
+    ``_TICK_WAIT_S``. A source time from another clock (a file server's) is
+    left as it is.
+    """
+
+    def stamp() -> None:
+        if os.utime in os.supports_fd:
+            os.utime(fd, ns=(time.time_ns(), mtime_ns))
+        else:  # Windows
+            os.utime(path, ns=(time.time_ns(), mtime_ns))
+
+    stamp()
+    if source_ctime_ns is None:
+        return
+    deadline = time.monotonic() + _TICK_WAIT_S
+    while os.fstat(fd).st_ctime_ns == source_ctime_ns and time.monotonic() < deadline:
+        time.sleep(0.001)
+        stamp()
 
 
 def _version_of(st: os.stat_result) -> SourceVersion:
@@ -112,9 +137,7 @@ class FileSource(Source):
             version = _version_of(before)
             size = before.st_size
             if size <= SMALL_BYTES:
-                return self._copy_small(
-                    src, tmp, version, size, before.st_mtime_ns, progress
-                )
+                return self._copy_small(src, tmp, version, size, before, progress)
             start = 0
             if tmp.is_file() and _resume_matches(meta_path, version):
                 start = min(tmp.stat().st_size, size)
@@ -153,7 +176,7 @@ class FileSource(Source):
                         raise
                 else:
                     _copy_span(src, dst, start, remaining, check, progress)
-                stamp_mtime(dst, tmp, before.st_mtime_ns)
+                stamp_mtime(dst, tmp, before.st_mtime_ns, before.st_ctime_ns)
                 if durable():
                     os.fsync(dst)
             finally:
@@ -177,7 +200,7 @@ class FileSource(Source):
         tmp: Path,
         version: SourceVersion,
         size: int,
-        version_mtime_ns: int,
+        before: os.stat_result,
         progress: Progress | None,
     ) -> FetchResult:
         """A small file in one read and one write, handed back in memory so
@@ -195,7 +218,7 @@ class FileSource(Source):
             view = memoryview(data)
             while view:
                 view = view[os.write(dst, view) :]
-            stamp_mtime(dst, tmp, version_mtime_ns)
+            stamp_mtime(dst, tmp, before.st_mtime_ns, before.st_ctime_ns)
             if durable():
                 os.fsync(dst)
         finally:

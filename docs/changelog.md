@@ -494,6 +494,7 @@ results that change. The benchmark evidence for this release is published in
 - io: Scale a repeated BSCALE or BZERO by the card the read applies
 - io: Null by the BLANK the read applies in copies and random groups
 - packaging: Ship every bundled licence and leave out the cfortran wrappers
+- staging: See a source rewritten in the clock tick of its copy
 
 ## [1.4.0] — 2026-12-06
 

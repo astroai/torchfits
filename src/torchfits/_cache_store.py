@@ -1767,19 +1767,23 @@ def _same_mtime(entry: os.stat_result, source_ns: int) -> bool:
 
 
 def _source_unchanged(entry: os.stat_result, src: os.stat_result) -> bool:
-    """*src* has the size and mtime stamped on *entry*, and its inode has
-    not changed since *entry* was written or last marked used.
+    """*src* has the size and mtime stamped on *entry*, and its inode last
+    changed before *entry* was written or last marked used.
 
     Size and mtime alone (rsync's quick check) miss a different file put in
     the source's place with the same size and mtime: ``cp -p``, ``rsync -t``
     and ``tar x`` keep the mtime, and FITS files of one shape share a size.
-    Such a file still gets a new inode change time, later than the copy's.
-    Both times come from the stat calls the check makes anyway.
+    Such a file still gets a new inode change time, not earlier than the
+    copy's. The times tick with the kernel's coarse clock, so equal times
+    mean the source changed in the tick the copy was stamped in: changed,
+    as far as the times tell. :func:`~torchfits._sources.fs.stamp_mtime`
+    moves a new copy's time past its source's, so an unchanged source is
+    still a hit. Both times come from the stat calls the check makes anyway.
     """
     return (
         entry.st_size == src.st_size
         and _same_mtime(entry, src.st_mtime_ns)
-        and src.st_ctime_ns <= entry.st_ctime_ns
+        and src.st_ctime_ns < entry.st_ctime_ns
     )
 
 
@@ -1872,7 +1876,7 @@ def fill_small_file(
             view = memoryview(data)
             while view:
                 view = view[os.write(out, view) :]
-            stamp_mtime(out, tmp, st.st_mtime_ns)
+            stamp_mtime(out, tmp, st.st_mtime_ns, st.st_ctime_ns)
             if _base.durable():
                 os.fsync(out)
         finally:

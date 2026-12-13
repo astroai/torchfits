@@ -265,11 +265,14 @@ A copy of a filesystem file is stamped with its source's mtime. A FITS copy
 under 4 MiB has no sidecar unless it is pinned, and its access time is its
 last use. Filesystem sources are revalidated on every use (a `stat` of the
 source and of the copy): the copy is current while its size and mtime are the
-source's and the source's inode change time is not later than the copy's. A
+source's and the source's inode change time is earlier than the copy's. A
 different file put in the source's place, as `cp -p`, `rsync -t` or `tar x`
 do with the old size and mtime, has a later change time and is copied again,
-as is a source whose permissions changed. A vanished source keeps serving its
-copy.
+as is a source whose permissions changed. Inode times advance in steps of a
+few milliseconds, so a copy made within the step in which its source last
+changed is stamped again once the step has passed (a wait of at most 50 ms):
+a source rewritten right after it was staged is still seen as changed. A
+vanished source keeps serving its copy.
 
 ## Budget, pinning, offline
 
