@@ -197,11 +197,18 @@ def _write_dict_table(
     import torchfits._C as cpp
 
     data, table_schema, _ = _prepare_unsigned_table_data_for_write(data)
+    unpacked = dict(data)
     data, q_schema, q_changed = _prepare_quantized_table_data_for_write(
         data, quantize, table_schema
     )
     if q_changed:
         table_schema = q_schema
+        # The quantizer writes the packed columns' TNULL/TSCAL/TZERO: a
+        # caller TNULL1 = 0 made the NaN code read back as a number.
+        from .quantize import without_quantized_column_cards
+
+        packed = {n for n in data if data[n] is not unpacked.get(n)}
+        header = without_quantized_column_cards(header, list(data), packed)
     data = encode_logical_nulls(data)
     if not _can_use_cpp_table_writer(data):
         raise ValueError(

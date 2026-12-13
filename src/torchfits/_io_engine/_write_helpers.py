@@ -2478,9 +2478,17 @@ class _TableHDUWriteProxy:
 
     def __init__(self, raw_data: Dict[str, Any], header: Any, quantize: Any = None):
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(dict(raw_data))
-        prepared, schema, _ = _prepare_quantized_table_data_for_write(
+        unpacked = dict(prepared)
+        prepared, schema, quantized = _prepare_quantized_table_data_for_write(
             prepared, quantize, schema
         )
+        if quantized:
+            # The schema's scale cards win the merge below in any case; the
+            # caller's go with the warning the other writers give.
+            from .quantize import without_quantized_column_cards
+
+            packed = {n for n in prepared if prepared[n] is not unpacked.get(n)}
+            header = without_quantized_column_cards(header, list(prepared), packed)
         # Logical nulls go to the native writer as their own mapping.
         self._raw_data, self._logical_nulls = split_logical_nulls(
             _normalize_cpp_table_data(prepared, fixed_strings=True)

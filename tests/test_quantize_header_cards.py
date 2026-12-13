@@ -23,7 +23,19 @@ def _write_once(path, header):
     table.write(path, {"F": np.array([0.0, 1.0, np.nan])}, quantize=True, header=header)
 
 
-@pytest.mark.parametrize("write", [_write_stream, _write_once])
+def _write_dict(path, header, **kwargs):
+    # torchfits.write's dict form kept the caller's cards (TNULL1 = 0).
+    data = {"F": np.array([0.0, 1.0, np.nan])}
+    torchfits.write(path, data, quantize=True, header=header, **kwargs)
+
+
+def _write_dict_compressed(path, header):
+    _write_dict(path, header, compress=True)
+
+
+@pytest.mark.parametrize(
+    "write", [_write_stream, _write_once, _write_dict, _write_dict_compressed]
+)
 @pytest.mark.parametrize("header", [{"TNULL1": 0}, {"TNULL1": 0, "TSCAL1": 2.0}])
 def test_caller_cards_do_not_override_the_quantizer(tmp_path, write, header):
     path = str(tmp_path / "q.fits")
