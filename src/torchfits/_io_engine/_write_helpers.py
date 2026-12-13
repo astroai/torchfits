@@ -77,7 +77,7 @@ _STALE_CHECKSUM_KEYS = frozenset({"CHECKSUM", "DATASUM"})
 # TBCOL (an ASCII table's field start) reads each field from the wrong bytes.
 # TUNIT/TDIM/TNULL are annotations and are kept, except a TDIM over a column
 # the writer shapes itself or one that does not fit its column
-# (_without_derived_tdim_cards).
+# (_without_unfit_column_cards).
 _TABLE_DERIVED_KEYS = frozenset(
     {
         "SIMPLE",
@@ -265,10 +265,10 @@ def _header_with_extname(header: Any, extname: Any) -> Header:
     return out
 
 
-def _without_derived_tdim_cards(
+def _without_unfit_column_cards(
     header: Any, data: Dict[str, Any], schema: Optional[Dict[str, Any]]
 ) -> Any:
-    """*header* without the ``TDIMn`` cards the written columns cannot take.
+    """*header* without the column cards the written columns cannot take.
 
     A column with N-D cells (or a schema ``dim``) gets its ``TDIMn`` from
     the writer. A ``TDIMn`` in the caller's header, typically copied from
@@ -278,19 +278,32 @@ def _without_derived_tdim_cards(
     column's elements: ``'(3,2)'`` over a 4-element column asked every
     reader for six. *data* is the prepared columns, in order. String, bit
     and variable-length columns keep the caller's ``TDIMn`` unchecked.
+
+    ``TDIMn``, ``TNULLn`` and the other per-column annotations (``TUNITn``,
+    ``TDISPn``, ...) of a column past the last one written go too: copied
+    from a wider table they described no column, and a column added later
+    took them over (a stale ``TNULL3`` read its values as null).
     """
     if not header:
         return header
-    tdims = {
-        key_u: value
-        for key, value in header.items()
-        if (key_u := str(key).strip().upper()).startswith("TDIM")
-    }
-    if not tdims:
+    ncols = len(data)
+    tdims: Dict[str, Any] = {}
+    dropped = set()
+    for key, value in header.items():
+        key_u = str(key).strip().upper()
+        if not key_u[-1:].isdigit():
+            continue
+        stem = key_u.rstrip("0123456789")
+        if stem not in _COLUMN_CARD_PREFIXES:
+            continue
+        if int(key_u[len(stem) :]) > ncols:
+            dropped.add(key_u)
+        elif stem == "TDIM":
+            tdims[key_u] = value
+    if not tdims and not dropped:
         return header
     from .._table._cell_shape import parse_tdim
 
-    dropped = set()
     for index, (name, value) in enumerate(data.items(), start=1):
         key = f"TDIM{index}"
         if key not in tdims:
@@ -426,6 +439,7 @@ _TABLE_COLUMN_ANNOTATION_PREFIXES = (
     "TDMIN",
     "TDMAX",
 )
+_COLUMN_CARD_PREFIXES = frozenset(("TDIM", "TNULL", *_TABLE_COLUMN_ANNOTATION_PREFIXES))
 
 
 def _parse_binary_tform(tform: Any) -> Optional[tuple[int, str, str]]:
@@ -2456,7 +2470,7 @@ class _TableHDUWriteProxy:
         )
         self._schema = schema
         full = _merge_fits_write_header(
-            _without_derived_tdim_cards(
+            _without_unfit_column_cards(
                 _write_boundary_header(header), self._raw_data, schema
             ),
             _table_schema_scale_header_cards(schema),
@@ -2471,7 +2485,7 @@ class _TableHDUWriteProxy:
         clone._logical_nulls = self._logical_nulls
         clone._schema = self._schema
         full = _merge_fits_write_header(
-            _without_derived_tdim_cards(
+            _without_unfit_column_cards(
                 _write_boundary_header(_merged_write_header(self._replay, overlay)),
                 self._raw_data,
                 self._schema,

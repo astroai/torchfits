@@ -79,7 +79,7 @@ from ._write_helpers import (
     _replay_cards,
     _table_schema_scale_header_cards,
     _write_boundary_header,
-    _without_derived_tdim_cards,
+    _without_unfit_column_cards,
     _write_header_cards_if_supported,
 )
 
@@ -320,7 +320,7 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
             scale_cards,
         )
         raw_data = _normalize_cpp_table_data(raw_data, fixed_strings=True)
-        header = _without_derived_tdim_cards(header, raw_data, schema)
+        header = _without_unfit_column_cards(header, raw_data, schema)
         return _TableWriteProxy(raw_data, header, schema)
 
     return None

@@ -246,4 +246,40 @@ def test_the_tdim_check_reads_no_string_or_variable_length_rows(monkeypatch):
     monkeypatch.setattr(helpers, "_derived_column_layout", scanned)
     header = Header({"TDIM1": "(5,2)", "TDIM2": "(3)"})
     data = {"s": ["abcdeABCDE"] * 3, "v": [np.arange(3.0)] * 3}
-    assert helpers._without_derived_tdim_cards(header, data, None) is header
+    assert helpers._without_unfit_column_cards(header, data, None) is header
+
+
+@pytest.mark.parametrize(
+    "writer", ["table.write", "schema", "write", "writer", "compressed", "hdulist"]
+)
+def test_column_cards_past_the_last_column_are_dropped(tmp_path, writer):
+    # A header copied from a wider table kept TDIM3, TUNIT3, TNULL3 and
+    # TDISP3 over a two-column table, so a column added later took them over.
+    path = str(tmp_path / "t.fits")
+    header = {
+        "TDIM3": "(3,2)",
+        "TUNIT3": "m",
+        "TNULL3": 5,
+        "TDISP3": "F8.3",
+        "TUNIT2": "s",
+        "EXTNAME": "T",
+    }
+    data = {"a": np.zeros((3, 4)), "b": np.arange(3)}
+    if writer == "table.write":
+        torchfits.table.write(path, data, header=header)
+    elif writer == "schema":
+        torchfits.table.write(path, data, header=header, schema={"b": {"format": "K"}})
+    elif writer == "write":
+        torchfits.write(path, data, header=header)
+    elif writer == "writer":
+        with torchfits.table.writer(path, header=header) as out:
+            out.write(data)
+    elif writer == "compressed":
+        torchfits.write(path, data, header=header, compress=True)
+    else:
+        table = torchfits.TableHDU(data, header=header)
+        torchfits.HDUList([torchfits.TensorHDU(torch.zeros(1)), table]).write(path)
+    written = torchfits.read_header(path, hdu=1)
+    assert written["TFIELDS"] == 2
+    assert [k for k in ("TDIM3", "TUNIT3", "TNULL3", "TDISP3") if k in written] == []
+    assert written["TUNIT2"] == "s" and written["EXTNAME"] == "T"
