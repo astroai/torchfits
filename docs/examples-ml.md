@@ -49,7 +49,7 @@ def nan_to_zero(x):
 # 1. Define astronomical preprocessing pipeline
 transform = Compose(
     [
-        nan_to_zero,  # Replace off-footprint survey boundary NaNs
+        nan_to_zero,  # Replace NaN pixels with 0 before the sky estimate
         BackgroundSubtract(),  # Subtract the median sky (one value per image and band)
         ArcsinhStretch(a=0.1),  # Reveal faint spiral arm features
         ZScaleNormalize(),  # Map the zscale range [z1, z2] to [0, 1]
@@ -114,6 +114,10 @@ if __name__ == "__main__":
 
 ![Lupton RGB sample of Legacy Survey galaxy cutouts](assets/gallery/ml_gz_class_grid.png)
 
+Images: DESI Legacy Imaging Surveys DR10 (legacysurvey.org) cutouts of Galaxy
+Zoo 1 galaxies (Lintott et al. 2008, 2011). The script drops cutouts the
+service returns blank (no survey coverage there).
+
 Corresponding script: [`example_ml_galaxyzoo_legacy.py`](published-examples/example_ml_galaxyzoo_legacy.py).
 
 ---
@@ -157,6 +161,9 @@ training loop does not reopen the mosaic on every stamp. Time a given mosaic
 on your host with `examples/example_megapipe_cutout_collage.py`.
 
 ![MegaPipe multi-band cutout collage](assets/gallery/megapipe_cutout_collage.png)
+
+Images: CFHTLS Deep D1 g, r, i stacks made by MegaPipe (Gwyn 2008) from CFHT
+MegaCam data, served by the Canadian Astronomy Data Centre.
 
 Corresponding script: [`example_megapipe_cutout_collage.py`](published-examples/example_megapipe_cutout_collage.py).
 
@@ -464,10 +471,10 @@ and use DataLoader workers when a sample needs many.
 | [`example_ml_galaxyzoo_legacy.py`](published-examples/example_ml_galaxyzoo_legacy.py) | End-to-end Galaxy Zoo 1 CNN morphology classification |
 | [`example_ml_training_loop.py`](published-examples/example_ml_training_loop.py) | Raw FITS to a training step: band discovery, DQ masks, the data-state contract, and spectra/IFU/catalog loaders |
 | [`example_megacam_cr_denoise.py`](published-examples/example_megacam_cr_denoise.py) | FITS-native Noise2Noise calibration, held-out dark test, and conservative science CR repair |
-| [`example_megapipe_cutout_collage.py`](published-examples/example_megapipe_cutout_collage.py) | High-throughput survey mosaic cutouts and Lupton RGB collage |
+| [`example_megapipe_cutout_collage.py`](published-examples/example_megapipe_cutout_collage.py) | Cutouts from the CFHTLS Deep D1 MegaPipe stacks and a Lupton RGB collage |
 | [`example_image_dataset.py`](published-examples/example_image_dataset.py) | Minimal `FitsImageDataset` + `make_loader` pipeline |
 | [`example_data_catalogs.py`](published-examples/example_data_catalogs.py) | Tabular catalog and cutout dataset integration |
-| [`example_custom_transform.py`](published-examples/example_custom_transform.py) | Custom `FITSTransform` data augmentations |
-| [`example_make_loader_vs_dataloader.py`](published-examples/example_make_loader_vs_dataloader.py) | Performance benchmark comparing `make_loader` vs `DataLoader` |
+| [`example_custom_transform.py`](published-examples/example_custom_transform.py) | Writing custom `FITSTransform` subclasses and using them in a dataset |
+| [`example_make_loader_vs_dataloader.py`](published-examples/example_make_loader_vs_dataloader.py) | `make_loader` next to a plain `DataLoader` with `fits_collate_fn`: the same batches with shuffling off |
 | [`example_ml_survey_recipes.py`](published-examples/example_ml_survey_recipes.py) | Per-survey recipes (HST, JWST, Euclid, Rubin, Legacy Survey, SDSS, DESI) on synthetic files with each archive's HDU layout, with measured loader throughput |
 | [`bench_training_loop.py`](published-examples/bench_training_loop.py) | "GPU never idle": training step with `make_loader(device=...)` vs a perfect in-memory loader on four reference workloads |

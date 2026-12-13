@@ -40,6 +40,10 @@ restored = pipeline.inverse(processed)
 
 ![Compound Pipeline: Background Subtraction → Arcsinh Stretch → ZScale Normalization](assets/gallery/image_compose_pipeline.png)
 
+Image: the Horsehead nebula from the Digitized Sky Survey (STScI/AURA), as in
+the astropy tutorials. The figure is made by
+[`gallery_images.py`](published-examples/gallery_images.py).
+
 Corresponding script: [`example_transforms.py`](published-examples/example_transforms.py).
 
 ---
@@ -68,6 +72,10 @@ print(f"Generated RGB tensor with shape: {rgb_tensor.shape}")  # [H, W, 3]
 ![Auto RGB on IC 3418, NGC 4438, JWST SMACS 0723, and HST OPAL Jupiter](assets/gallery/rgb_sky_collage.png)
 
 Same stretch, four skies: [`example_rgb_sky.py`](published-examples/example_rgb_sky.py).
+Images: IC 3418 and NGC 4438 from the DESI Legacy Imaging Surveys DR10
+(legacysurvey.org); JWST NIRCam, SMACS 0723 (NASA, ESA, CSA, STScI; Early
+Release Observations) through the CDS hips2fits service; HST WFC3/UVIS
+Jupiter from the OPAL programme (GO 16266, PI A. Simon) through MAST.
 Why auto instead of library-default Lupton on a faint tail:
 
 ![Auto rgb versus lupton_rgb defaults on IC 3418](assets/gallery/rgb_vs_lupton_dwarf.png)
@@ -101,6 +109,9 @@ print(f"Generated RGB tensor with shape: {rgb_tensor.shape}")  # [H, W, 3]
 ```
 
 ![Lupton RGB synthesis from SDSS g/r/i filters](assets/gallery/lupton_rgb_sdss.png)
+
+Images: Sloan Digital Sky Survey g, r and i frames, reprojected onto one grid
+for the astropy visualization tutorial.
 
 Corresponding script: [`example_lupton_rgb_sdss.py`](published-examples/example_lupton_rgb_sdss.py).
 
@@ -212,6 +223,9 @@ noisy = IvarNoise(0.5)(batch)  # noisy["ivar"] == 4 / (1 + 0.5**2) == 3.2
 augment = Compose([IvarNoise(0.5), ZScaleNormalize()])  # noise, then normalize
 model_input = augment(batch)
 ```
+
+`IvarNoise` runs in the augmentation pipelines of
+[`example_ml_survey_recipes.py`](published-examples/example_ml_survey_recipes.py).
 
 To write your own transform, see
 [Writing a custom transform](api-transforms.md#writing-a-custom-transform);
