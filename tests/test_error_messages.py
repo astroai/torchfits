@@ -221,6 +221,13 @@ CASES: list[Case] = [
         ("{mef}", "not a table"),
     ),
     (
+        "open_table_reader-image",
+        lambda f: torchfits.open_table_reader(f["img"], 0),
+        HDUTypeError,
+        RuntimeError,
+        ("{img}", "HDU 0", "an image, not a table", "torchfits.read"),
+    ),
+    (
         "read_shape-table",
         lambda f: torchfits.read_shape(f["tab"], hdu=1),
         HDUTypeError,

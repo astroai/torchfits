@@ -503,6 +503,7 @@ results that change. The benchmark evidence for this release is published in
 - table: Keep table.write headers to the write boundary on every path
 - Write a table column named data as a column
 - write: Refuse an unknown compress= codec up front
+- table: Report an image HDU to open_table_reader as HDUTypeError
 
 ## [1.4.0] — 2026-12-06
 
