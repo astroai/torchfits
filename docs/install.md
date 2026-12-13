@@ -107,6 +107,13 @@ platform without a published wheel. The build itself needs no PyTorch.
     CFITSIO needs the zlib headers. In a conda or pixi environment, its
     `zlib` and `bzip2` packages serve instead.
 
+    In a conda or pixi environment, prefer its own compiler (`cxx-compiler`).
+    With a compiler from outside it (a cluster's `gcc` module, the system
+    compiler), the build adds the environment's `lib` directory to the
+    extension's `RUNPATH`, so it loads the environment's `libstdc++` (the one
+    PyTorch loads) rather than an older system copy that lacks the compiler's
+    `GLIBCXX` symbols.
+
 === "macOS"
 
     ```bash

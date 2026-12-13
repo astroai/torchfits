@@ -229,6 +229,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - hdu: Count only an integer BLANK as a code in the dtype label
 - remote: Retry transient vos client failures; type missing and refused ones
 - read: Resolve read_hdus mmap like read, "auto" by default
+- build: Load the environment's libstdc++ when the compiler is outside it
 
 ### Added
 - header: Read a tile-compressed image's own header with read_header(decompress=True)

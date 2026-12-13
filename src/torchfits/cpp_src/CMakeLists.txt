@@ -522,6 +522,26 @@ else()
     set(TORCHFITS_SIBLING_RPATH "\$ORIGIN")
 endif()
 
+# A source build in a conda or pixi environment whose C++ compiler comes from
+# outside it (a cluster's gcc module, the system compiler) links that
+# compiler's libstdc++. The loader looks for libstdc++.so.6 beside the
+# extension, then in the system directories, so a metadata call (which loads
+# the core without importing torch) found an older system copy and failed with
+# "GLIBCXX_3.4.30 not found" (narval, gcc 12.3, 2026-12-13). The environment's
+# own libstdc++ is the one torch loads and is at least as new as any compiler
+# it ships with: search its directory after the extension's own.
+if(NOT APPLE AND NOT WIN32 AND DEFINED ENV{CONDA_PREFIX})
+    set(_torchfits_env "$ENV{CONDA_PREFIX}")
+    set(_torchfits_env_lib "${_torchfits_env}/lib")
+    cmake_path(IS_PREFIX _torchfits_env "${CMAKE_CXX_COMPILER}" NORMALIZE
+        _torchfits_compiler_in_env)
+    if(EXISTS "${_torchfits_env_lib}/libstdc++.so.6" AND NOT _torchfits_compiler_in_env)
+        string(APPEND TORCHFITS_SIBLING_RPATH ";${_torchfits_env_lib}")
+        message(STATUS "C++ compiler outside $CONDA_PREFIX: libstdc++ from "
+            "${_torchfits_env_lib} (RUNPATH)")
+    endif()
+endif()
+
 # ---------------------------------------------------------------------------
 # libtorchfits_core -- CFITSIO and the metadata cache, shared by both modules.
 #
