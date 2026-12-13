@@ -712,7 +712,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 38 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 41 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes and
 either names the upstream `develop` commit it backports or says it is a
 torchfits fix, with its drafted report in `extern/patches/UPSTREAM.md`. The
@@ -757,11 +757,17 @@ unit. CFITSIO's I/O buffers load whole records, so a read of fewer than
 three records near the end of such a file failed with `READ_ERROR`, while a
 larger read of the same bytes succeeded. A read that needs a byte past the
 end of the file still fails.
+`read-error-record` stops serving a record whose read failed: CFITSIO kept
+it as loaded, so a read retried after the error returned whatever the buffer
+held without an error, and a write into the record wrote those bytes over it.
 
 **Writes:** `flush-write-error` makes `ffflsh()` report a failed system
 flush. The disk driver writes through `fwrite()`, so a full disk or a
 file-size limit usually surfaces only at the flush, whose result was ignored:
 closing the file reported success with its last blocks never written.
+`write-failure-position` makes the access after a failed write of a modified
+buffer seek: CFITSIO counted the record as written, so the next read or write
+went where the failed write began.
 
 **Threads.** These make CFITSIO safe to call from several threads at once,
 which the tile-parallel paths and multi-threaded data loaders do:

@@ -56,6 +56,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 28 | A read-only file that ends inside a record: buffered reads fail where direct reads succeed | `cfitsio-4.7.0-partial-final-record.patch` | spurious read error |
 | 29 | A record whose read failed stays loaded, and the next read skips its seek | `cfitsio-4.7.0-read-error-record.patch` | wrong values without an error; a write rewrites the record |
 | 30 | The byte routines copy through a buffer that holds no record | `cfitsio-4.7.0-read-error-record.patch` | crash, file corruption |
+| 31 | A failed write of a buffer counts its record as written, and the next access skips its seek | `cfitsio-4.7.0-write-failure-position.patch` | file corruption |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1523,11 +1524,8 @@ when the direct write or the read of its last record fails. The reloads at
 the top of the four byte routines must also take a buffer that holds no
 record (§30).
 
-Not patched, seen in the code: `ffbfwt` sets `io_pos` past the record it
-wrote, and counts an appended record in `filesize`, when `ffwrite` failed.
-A later write of the next record then skips its seek. torchfits closes a
-handle after the first error, but the close writes the handle's other
-modified buffers.
+`ffbfwt` has the same flaw on the write side: it counts a record whose write
+failed as written (§31).
 
 ## 30. The byte routines copy through a buffer that holds no record
 
@@ -1573,3 +1571,53 @@ Run on 2026-12-13:
 **Suggested fix.** At the top of each of the four routines, reload when
 `curbuf < 0 || bufrecnum[curbuf] < 0`, and return the error of a reload
 that fails instead of copying.
+
+## 31. A failed write of a buffer counts its record as written, and the next access skips its seek
+
+**Patch:** `extern/patches/cfitsio-4.7.0-write-failure-position.patch` (the
+code is unchanged in `develop` 639120c, 2026-12-10).
+
+**Symptom.** `ffbfwt` writes a modified buffer back to the file. It then
+sets `io_pos` to the end of that record (in the append branch, to the new
+end of the file) whether or not `ffwrite` succeeded. A write that fails --
+`EFBIG` past a file size limit, `ENOSPC`, `EIO` -- stops partway or is never
+made, and the disk driver's own position does not move. The next access to
+the record after it finds `io_pos` equal to its offset and does not seek,
+so the driver goes back to where it last was, the start of the record whose
+write failed:
+
+- a flush of two adjacent modified records that a file size limit stops
+  inside the first writes the start of the second over the first;
+- a write made through the handle after that flush reads its record from
+  wherever the failed writes left the file, and the next flush writes those
+  bytes over the record.
+
+torchfits closes a handle after the first error, but the close writes the
+handle's other modified buffers.
+
+**Reproducer.** `tests/cpp/test_cfitsio_record_buffers.cpp`, a 20-record
+`BYTE_IMG`:
+
+```c
+fits_open_file(&f, name, READWRITE, &status);
+fits_write_img(f, TBYTE, 3 * 2880 + 1, 2 * 2880, mine, &status);  /* data records 3, 4 */
+setrlimit(RLIMIT_FSIZE, &limit);           /* datastart + 3 * 2880 + 100 */
+fits_flush_buffer(f, 0, &status);          /* 106 (EFBIG) */
+setrlimit(RLIMIT_FSIZE, &old);
+status = 0;
+fits_write_img(f, TBYTE, 5 * 2880 + 1, 11, more, &status);   /* data record 5 */
+fits_close_file(f, &status);
+```
+
+Run on 2026-12-13:
+
+- `develop` 639120c: the write and the close return 0, and 2,969 bytes of the
+  data unit are wrong from the start of data record 3: the failed flush wrote
+  100 bytes of record 4 there, and the write after it 2,869 bytes from
+  elsewhere in the file.
+- patched: the 11 bytes are in data record 5, and the rest of the data unit
+  holds either its old bytes or the bytes written to records 3 and 4.
+
+**Suggested fix.** In both branches of `ffbfwt`, set `io_pos` to -1 after a
+failed `ffwrite`, so that the next access seeks, as `ffldrc` does after a
+failed read (§29).

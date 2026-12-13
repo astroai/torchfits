@@ -22,17 +22,21 @@
 // is cut short behind the handle, then put back) and require that nothing but
 // the bytes written before the failure changes on disk; a fifth makes a long
 // write fail partway (a file size limit), after which ffpbyt read its last
-// record from wherever the failed write left the file; the last appends an HDU
-// to a file that ends with a stray end-of-file byte, which fails to load the
-// same way, and requires the HDU or the file unchanged.
+// record from wherever the failed write left the file; a sixth makes the
+// write of a modified buffer fail the same way (ffbfwt, in a flush), which
+// CFITSIO counted as made, so the next access did not seek; the last appends
+// an HDU to a file that ends with a stray end-of-file byte, which fails to
+// load the same way, and requires the HDU or the file unchanged.
 //
-// Measured against CFITSIO develop, all twelve fail: the reads return other
+// Measured against CFITSIO develop, all thirteen fail: the reads return other
 // bytes or crash; the writes after the flush land elsewhere (over the primary
 // header, or across 19,847 bytes of the data); a write into a record whose
 // load failed rewrites 2,784 to 2,880 bytes of that record, and a retried one
 // 2,859; the long write that fails rewrites the 2,680 bytes after it; the
-// append leaves a second HDU that does not read. Each case runs in a forked
-// child, so a crash fails that case alone.
+// flush that fails writes 100 bytes of one record at the start of another,
+// and a write after it 2,869 bytes from elsewhere in the file; the append
+// leaves a second HDU that does not read. Each case runs in a forked child,
+// so a crash fails that case alone.
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -397,6 +401,49 @@ void a_long_write_that_fails_partway(const std::string& dir) {
     expect_data_unit("the data unit after the failed write", path, {}, {{100, data}});
 }
 
+// A flush that fails partway -- a file size limit inside the first of two
+// records the handle modified -- then, once the limit is lifted, a write to
+// the record after them. The record whose write failed was counted as
+// written, so the next write and read did not seek: the second record's
+// write went where the first's began, and the write after the flush read its
+// record from wherever the failed writes left the file, then wrote that over
+// the record.
+void a_write_after_a_failed_flush(const std::string& dir) {
+    const std::string path = dir + "/flush-fail.fits";
+    const long ds = write_fixture(path);
+    if (ds < 0) return;
+    const long first = 3 * kRecord;  // data records 3 and 4, through the buffers
+    std::vector<unsigned char> modified = mine(first, 2 * kRecord);
+    const long at = 5 * kRecord;  // the start of data record 5
+    std::vector<unsigned char> after = mine(at, 11);
+    fitsfile* f = nullptr;
+    int st = 0, closed = 0;
+    fits_open_diskfile(&f, path.c_str(), READWRITE, &st);
+    fits_write_img(f, TBYTE, first + 1, 2 * kRecord, modified.data(), &st);
+    if (st) {
+        fail("write data records 3 and 4", st);
+        return;
+    }
+    std::signal(SIGXFSZ, SIG_IGN);
+    struct rlimit old {};
+    getrlimit(RLIMIT_FSIZE, &old);
+    struct rlimit limit = old;
+    limit.rlim_cur = static_cast<rlim_t>(ds + first + 100);
+    if (setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+        fail("setrlimit", 0);
+        return;
+    }
+    fits_flush_buffer(f, 0, &st);
+    setrlimit(RLIMIT_FSIZE, &old);
+    if (st <= 0) fail("a flush past the file size limit succeeded", st);
+    st = 0;
+    fits_clear_errmsg();
+    fits_write_img(f, TBYTE, at + 1, 11, after.data(), &st);
+    fits_close_file(f, &closed);
+    if (st || closed) fail("the write after the failed flush", st ? st : closed);
+    expect_data_unit("the data unit after the failed flush", path, {{at, after}}, {{first, modified}});
+}
+
 // An HDU appended to a file that ends with a stray end-of-file byte after its
 // last record (as some editors add): either it is there and reads back, or
 // the append fails and the file is as it was.
@@ -457,6 +504,8 @@ const Case kCases[] = {
      [](const std::string& d) { write_into_a_failed_load(d, Into::groups); }},
     {"a long (direct) write that fails partway",
      [](const std::string& d) { a_long_write_that_fails_partway(d); }},
+    {"a write after a flush that failed partway",
+     [](const std::string& d) { a_write_after_a_failed_flush(d); }},
     {"an HDU appended after a stray end-of-file byte",
      [](const std::string& d) { append_after_a_stray_byte(d); }},
 };

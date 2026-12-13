@@ -222,6 +222,7 @@ results that change. The benchmark evidence for this release is published in
 - io: Report end of file for a byte past a file cut inside its last record
 - io: Read a record again after a failed read instead of serving stale bytes
 - io: Stop a failed write from rewriting the record it failed in
+- io: Make the write after a failed one seek to its record
 - table: Raise TruncatedFITSError for a cut table data unit
 - io: Check a compressed cutout against its table's extent
 - data: Fetch again a cached copy cut short in place (#298)
