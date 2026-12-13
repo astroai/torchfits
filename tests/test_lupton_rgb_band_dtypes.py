@@ -5,15 +5,18 @@ in float32 (the float64 bands rounded) and returned float32, where the
 reference promises that mixed bands promote.
 
 A band given as a list of floats is converted to the working dtype directly
-(through torch's float32 it lost the precision float64 keeps).
+(through torch's float32 it lost the precision float64 keeps), and a NumPy
+band in big-endian byte order (an astropy FITS read) or with a negative
+stride is accepted (torch refused both), by ``rgb`` as well.
 """
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
-from torchfits.transforms import lupton_rgb
+from torchfits.transforms import lupton_rgb, rgb
 
 BASE = torch.linspace(0.1, 50.0, 64, dtype=torch.float64).reshape(8, 8)
 # Offsets float32 cannot hold: computing in float32 rounds them away.
@@ -43,3 +46,25 @@ def test_three_float32_bands_stay_float32():
 def test_list_bands_keep_float64_precision():
     as_lists = lupton_rgb(BANDS[0], BANDS[1].tolist(), BANDS[2].tolist())
     assert torch.equal(as_lists, lupton_rgb(*BANDS))
+
+
+@pytest.mark.parametrize(
+    "convert",
+    [
+        lambda a: a.astype(">f8"),
+        lambda a: np.ascontiguousarray(a[::-1])[::-1],
+    ],
+    ids=["big-endian", "negative-stride"],
+)
+def test_numpy_bands_of_any_byte_order_or_stride(convert):
+    arrays = [b.numpy() for b in BANDS]
+    out = lupton_rgb(*[convert(a) for a in arrays])
+    assert torch.equal(out, lupton_rgb(*arrays))
+
+
+@pytest.mark.parametrize("bands", [1, 3], ids=["stack", "bands"])
+def test_rgb_takes_big_endian_numpy_bands(bands):
+    arrays = [b.numpy() for b in BANDS]
+    native = [np.stack(arrays)] if bands == 1 else arrays
+    big = [a.astype(">f8") for a in native]
+    assert torch.equal(rgb(*big), rgb(*native))

@@ -42,6 +42,24 @@ def _require_float_dtype(dtype: torch.dtype | None) -> None:
         )
 
 
+def _native_band(band: Any) -> Any:
+    """*band* in a form ``torch.as_tensor`` takes.
+
+    A NumPy array in big-endian byte order (an astropy read of a FITS image)
+    or with a negative stride (a flipped view) is copied to a native,
+    contiguous array; torch refused both.
+    """
+    if isinstance(band, torch.Tensor):
+        return band
+    import numpy as np
+
+    if isinstance(band, np.ndarray) and (
+        not band.dtype.isnative or any(step < 0 for step in band.strides)
+    ):
+        return np.ascontiguousarray(band, dtype=band.dtype.newbyteorder("="))
+    return band
+
+
 def lupton_rgb(
     r: Any,
     g: Any,
@@ -78,7 +96,7 @@ def lupton_rgb(
     elif q > _LUPTON_Q_MAX:
         q = _LUPTON_Q_MAX
 
-    sources = (r, g, b)
+    sources = [_native_band(band) for band in (r, g, b)]
     bands = [torch.as_tensor(band) for band in sources]
     # Three float32 bands stay float32 (display path, full survey tiles);
     # anything else, mixed bands included, is computed in float64 for
@@ -199,7 +217,7 @@ def _as_band_stack(*bands: Any) -> tuple[torch.Tensor, bool]:
         raise ValueError("rgb() needs at least one band")
     batched = False
     if len(bands) == 1:
-        tensor = torch.as_tensor(bands[0])
+        tensor = torch.as_tensor(_native_band(bands[0]))
         if tensor.ndim == 2:
             stack = tensor.unsqueeze(0)
         elif tensor.ndim == 3:
@@ -212,7 +230,7 @@ def _as_band_stack(*bands: Any) -> tuple[torch.Tensor, bool]:
                 f"(B, C, H, W), got {tuple(tensor.shape)}"
             )
     else:
-        tensors = [torch.as_tensor(band) for band in bands]
+        tensors = [torch.as_tensor(_native_band(band)) for band in bands]
         if any(item.ndim not in (2, 3) for item in tensors):
             raise ValueError(
                 "each rgb() band must be a 2-D image (or a (B, H, W) batch)"
