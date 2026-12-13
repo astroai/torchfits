@@ -823,6 +823,15 @@ def dataset(
     return ds.dataset(data)
 
 
+def _with_time_columns(columns: list[str], spec: Any) -> list[str]:
+    """*columns* plus the column names a ``time_columns`` spec gives."""
+    named = [spec] if isinstance(spec, str) else spec
+    if named is None or isinstance(named, bool):
+        return columns
+    extra = [name for name in named if isinstance(name, str) and name not in columns]
+    return [*columns, *extra] if extra else columns
+
+
 def scanner(
     data: str | Any,
     *,
@@ -838,8 +847,8 @@ def scanner(
     For a path, :func:`reader` streams the table (``where=`` and ``**kwargs``
     go to it) and the scanner applies ``columns=`` and the Arrow ``filter=``
     expression to each batch. A list of column names without ``filter=`` is
-    read alone, as by :func:`scan`; with ``filter=``, which may test other
-    columns, every column is read.
+    read alone, as by :func:`scan`, with any column ``time_columns=`` names;
+    with ``filter=``, which may test other columns, every column is read.
     """
     share_cpus_in_worker()
     try:
@@ -859,8 +868,13 @@ def scanner(
             and "columns" not in kwargs
         ):
             # Read only the projection: a column it leaves out (a complex
-            # one the Arrow readers refuse, a wide one) is never read.
-            kwargs = {**kwargs, "columns": columns}
+            # one the Arrow readers refuse, a wide one) is never read. The
+            # named time_columns are read as well: the reader converts them,
+            # and the scanner's own projection then drops those not asked for.
+            kwargs = {
+                **kwargs,
+                "columns": _with_time_columns(columns, kwargs.get("time_columns")),
+            }
         rdr = reader(data, **kwargs)
         return ds.Scanner.from_batches(
             rdr,

@@ -50,3 +50,22 @@ def test_a_filter_on_another_column_still_applies(tmp_path):
     torchfits.table.write(path, {"a": np.arange(4.0), "b": np.arange(4) * 10})
     scan = torchfits.table.scanner(path, columns=["a"], filter=pc.field("b") > 15)
     assert scan.to_table().to_pydict() == {"a": [2.0, 3.0]}
+
+
+@pytest.mark.parametrize("spec", [["TIME"], "TIME", True], ids=["list", "name", "auto"])
+def test_scanner_projection_reads_the_time_columns_it_converts(tmp_path, spec):
+    # A named time column outside columns= is read for the conversion and
+    # then projected away, as when every column was read.
+    path = str(tmp_path / "time.fits")
+    torchfits.table.write(
+        path,
+        {"TIME": np.array([0.0, 60.0]), "a": np.arange(2, dtype=np.int32)},
+        header={"MJDREF": 50000.0, "TIMESYS": "TT", "TIMEUNIT": "s"},
+    )
+    scan = torchfits.table.scanner
+    assert scan(path, columns=["a"], time_columns=spec).to_table().to_pydict() == {
+        "a": [0, 1]
+    }
+    both = scan(path, columns=["a", "TIME"], time_columns=spec).to_table()
+    assert both.column_names == ["a", "TIME"]
+    assert str(both.schema.field("TIME").type).startswith("timestamp")
