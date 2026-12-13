@@ -73,8 +73,9 @@ _STALE_CHECKSUM_KEYS = frozenset({"CHECKSUM", "DATASUM"})
 # Table cards the writer derives from the payload (column names/formats and
 # TSCAL/TZERO rescale). A stale copy in a user header -- typically one read
 # from a different table -- must never override the derived cards: a wrong
-# TFORM relabels the stored bytes and a wrong NAXIS2 forges rows. TUNIT/TDIM/
-# TNULL are annotations the writer does not derive and are kept.
+# TFORM relabels the stored bytes, a wrong NAXIS2 forges rows and a wrong
+# TBCOL (an ASCII table's field start) reads each field from the wrong bytes.
+# TUNIT/TDIM/TNULL are annotations the writer does not derive and are kept.
 _TABLE_DERIVED_KEYS = frozenset(
     {
         "SIMPLE",
@@ -88,7 +89,7 @@ _TABLE_DERIVED_KEYS = frozenset(
         "THEAP",
     }
 )
-_TABLE_DERIVED_KEY_PREFIXES = ("NAXIS", "TTYPE", "TFORM", "TSCAL", "TZERO")
+_TABLE_DERIVED_KEY_PREFIXES = ("NAXIS", "TTYPE", "TFORM", "TSCAL", "TZERO", "TBCOL")
 
 # CompImage compression metadata: the compressed writer derives these from the
 # tiles it stores. A compressed image extension read back as raw cards carries
@@ -108,6 +109,12 @@ _COMPRESSION_CARD_KEYS = frozenset(
         "ZDATASUM",
         "ZQUANTIZ",
         "ZBLANK",
+        # A tile-compressed table's own cards (ZTABLE, ZTILELEN, ZTHEAP and,
+        # below, ZFORMn/ZCTYPn). Replayed onto a fresh table they declared it
+        # tile-compressed, and every reader refused the file.
+        "ZTABLE",
+        "ZTILELEN",
+        "ZTHEAP",
     }
 )
 # ZDITHER<n> is the subtractive-dither offset CFITSIO stamps for the
@@ -115,7 +122,15 @@ _COMPRESSION_CARD_KEYS = frozenset(
 # any other prefix, so reading a tile-compressed MEF and writing it back
 # uncompressed used to leave a ZDITHER0 card on an IMAGE extension that has no
 # tiles and no dither. Drop it as a prefix so every n is covered.
-_COMPRESSION_CARD_PREFIXES = ("ZNAXIS", "ZTILE", "ZNAME", "ZVAL", "ZDITHER")
+_COMPRESSION_CARD_PREFIXES = (
+    "ZNAXIS",
+    "ZTILE",
+    "ZNAME",
+    "ZVAL",
+    "ZDITHER",
+    "ZFORM",
+    "ZCTYP",
+)
 
 _WRITE_BOUNDARY_DROP_KEYS = (
     _STALE_CHECKSUM_KEYS | _TABLE_DERIVED_KEYS | _COMPRESSION_CARD_KEYS
@@ -157,10 +172,11 @@ def _write_boundary_header(header: Any) -> Header:
 
     Cards the writer derives from the payload are dropped so stale copies in
     a user header can never relabel or rescale the new data: the structural
-    block, CHECKSUM/DATASUM, CompImage Z* metadata and the table column
-    descriptors (TTYPE/TFORM/TSCAL/TZERO). HISTORY/COMMENT cards are kept
-    here (the replay step writes them faithfully). Rewrites re-add the source
-    TFORM spelling per column via _preserved_table_tform_cards.
+    block, CHECKSUM/DATASUM, the Z* metadata of a tile-compressed image or
+    table and the table column descriptors (TTYPE/TFORM/TSCAL/TZERO/TBCOL).
+    HISTORY/COMMENT cards are kept here (the replay step writes them
+    faithfully). Rewrites re-add the source TFORM spelling per column via
+    _preserved_table_tform_cards.
     """
     kept = _filter_header_cards(
         header, _WRITE_BOUNDARY_DROP_KEYS, _WRITE_BOUNDARY_DROP_PREFIXES

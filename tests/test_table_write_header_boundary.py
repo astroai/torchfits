@@ -6,6 +6,11 @@ logical nulls) ``header=`` went to the native writer unfiltered, where
 table renamed the new columns (``TTYPEn``) and kept cards for columns the
 table lacks, and HISTORY / COMMENT cards were written twice, once as value
 cards (``HISTORY = 'h1'``).
+
+The boundary also drops an ASCII table's ``TBCOLn`` (a copy moved the new
+fields and they read as other numbers) and a tile-compressed table's
+``ZTABLE`` / ``ZFORMn`` / ``ZCTYPn`` / ``ZTILELEN`` (a copy made the new
+file unreadable).
 """
 
 from __future__ import annotations
@@ -70,3 +75,40 @@ def test_table_history_and_comment_cards_are_written_once(tmp_path, kwargs):
         ("HISTORY", "h2"),
         ("COMMENT", "c1"),
     ]
+
+
+def test_a_copied_ascii_header_does_not_move_the_fields(tmp_path):
+    src = str(tmp_path / "src.fits")
+    torchfits.table.write(
+        src,
+        {"name": np.array(["abcdefgh", "ijklmnop"]), "x": np.array([1.5, 2.5])},
+        table_type="ascii",
+    )
+    new = {"a": np.array([7, 8], dtype=np.int32), "b": np.array([3.25, 4.25])}
+    plain, copied = str(tmp_path / "plain.fits"), str(tmp_path / "copied.fits")
+    torchfits.table.write(plain, new, table_type="ascii")
+    torchfits.table.write(
+        copied, new, table_type="ascii", header=torchfits.read_header(src, hdu=1)
+    )
+    expected = torchfits.read_header(plain, hdu=1)
+    header = torchfits.read_header(copied, hdu=1)
+    for key in ("TBCOL1", "TBCOL2"):
+        assert header[key] == expected[key]
+    assert torchfits.table.read(copied).to_pydict() == {"a": [7, 8], "b": [3.25, 4.25]}
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"schema": {"x": {"format": "D"}}}], ids=["plain", "schema"]
+)
+def test_a_compressed_table_header_keeps_the_file_readable(tmp_path, kwargs):
+    src = str(tmp_path / "src.fits")
+    torchfits.table.write(
+        src, {"a": np.arange(100, dtype=np.int32), "b": np.arange(100.0)}, compress=True
+    )
+    copied = torchfits.read_header(src, hdu=1)
+    assert copied.get("ZTABLE") is True
+    path = str(tmp_path / "t.fits")
+    torchfits.table.write(path, {"x": np.arange(3.0)}, header=copied, **kwargs)
+    header = torchfits.read_header(path, hdu=1)
+    assert not [k for k in header.keys() if str(k).startswith("Z")]
+    assert torchfits.table.read(path).to_pydict() == {"x": [0.0, 1.0, 2.0]}
