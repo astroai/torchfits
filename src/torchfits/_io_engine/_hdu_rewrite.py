@@ -600,8 +600,16 @@ def _new_hdu_from_args(data: Any, header: Optional[Dict[str, Any]]) -> Any:
         # Never mutate the caller's HDU: build a header-replaced copy.
         return _hdu_with_header(data, Header(header)) if header is not None else data
     if isinstance(data, dict):
-        # A column dict, "data" column included: the {"data", "header"}
-        # image form is write()'s alone.
+        if data and set(data) <= {"data", "header"}:
+            # write() reads this dict as an image; taken as a table here it
+            # turned an image extension into a BINTABLE without a word.
+            raise ValueError(
+                "a dict with only a 'data' key (and 'header') is ambiguous: "
+                "write() reads it as an image. Pass the image itself (with "
+                "header=), or TableHDU({'data': ...}) for a table with a "
+                "column named 'data'"
+            )
+        # A column dict, "data" column included among others.
         return TableHDU(data, header=Header(header or {}))
     if is_tensor(data):
         return TensorHDU(data=data, header=Header(header or {}))

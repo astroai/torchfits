@@ -7,6 +7,11 @@
 read the same way by ``write()`` (an image, or ``std::bad_cast``),
 ``insert_hdu`` refused such a dict outright, and ``TableHDU.to_fits``
 wrote the column as an image (or raised next to other columns).
+
+``insert_hdu`` / ``replace_hdu`` take ``{"data": ..., "flux": ...}`` as a
+table. ``{"data": ...}`` alone (or with ``"header"``) is the image form to
+``write()``; taken as a table it turned an image extension into a BINTABLE,
+so it is refused with a message naming both readings.
 """
 
 from __future__ import annotations
@@ -73,11 +78,43 @@ def test_write_names_the_table_writer_for_a_dict_with_more_keys(tmp_path):
         )
 
 
-def test_insert_hdu_takes_a_column_named_data(tmp_path):
+@pytest.mark.parametrize(
+    "hdu",
+    [
+        {"data": np.arange(3.0), "flux": np.arange(3.0)},
+        torchfits.TableHDU({"data": np.arange(3.0)}),
+    ],
+    ids=["dict", "TableHDU"],
+)
+def test_insert_hdu_takes_a_column_named_data(tmp_path, hdu):
     path = str(tmp_path / "m.fits")
     torchfits.write(path, torch.zeros(2, 2))
-    torchfits.insert_hdu(path, {"data": np.arange(3.0)}, index=1)
-    assert _columns(path) == {"data": [0.0, 1.0, 2.0]}
+    torchfits.insert_hdu(path, hdu, index=1)
+    assert _columns(path)["data"] == [0.0, 1.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    "hdu",
+    [
+        {"data": torch.full((4, 5), 7.0)},
+        {"data": torch.full((4, 5), 7.0), "header": {"BUNIT": "adu"}},
+    ],
+    ids=["data", "data+header"],
+)
+@pytest.mark.parametrize("op", ["insert", "replace"])
+def test_hdu_edits_refuse_the_image_form_dict(tmp_path, hdu, op):
+    path = str(tmp_path / "m.fits")
+    torchfits.write(path, torch.zeros(2, 2))
+    torchfits.insert_hdu(path, torch.ones(4, 5), index=1, header={"EXTNAME": "SCI"})
+    with open(path, "rb") as f:
+        before = f.read()
+    with pytest.raises(ValueError, match="ambiguous"):
+        if op == "insert":
+            torchfits.insert_hdu(path, hdu, index=2)
+        else:
+            torchfits.replace_hdu(path, "SCI", hdu)
+    with open(path, "rb") as f:
+        assert f.read() == before
 
 
 @pytest.mark.parametrize(
