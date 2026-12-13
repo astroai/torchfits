@@ -600,9 +600,10 @@ def _new_hdu_from_args(data: Any, header: Optional[Dict[str, Any]]) -> Any:
         # Never mutate the caller's HDU: build a header-replaced copy.
         return _hdu_with_header(data, Header(header)) if header is not None else data
     if isinstance(data, dict):
-        if data and set(data) <= {"data", "header"}:
+        if "data" in data and set(data) <= {"data", "header"}:
             # write() reads this dict as an image; taken as a table here it
-            # turned an image extension into a BINTABLE without a word.
+            # turned an image extension into a BINTABLE without a word. A
+            # dict without "data" ({"header": column} too) is a table to both.
             raise ValueError(
                 "a dict with only a 'data' key (and 'header') is ambiguous: "
                 "write() reads it as an image. Pass the image itself (with "

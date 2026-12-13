@@ -11,7 +11,8 @@ wrote the column as an image (or raised next to other columns).
 ``insert_hdu`` / ``replace_hdu`` take ``{"data": ..., "flux": ...}`` as a
 table. ``{"data": ...}`` alone (or with ``"header"``) is the image form to
 ``write()``; taken as a table it turned an image extension into a BINTABLE,
-so it is refused with a message naming both readings.
+so it is refused with a message naming both readings. A dict without a
+``data`` key is a table to all of them, ``{"header": column}`` included.
 """
 
 from __future__ import annotations
@@ -115,6 +116,20 @@ def test_hdu_edits_refuse_the_image_form_dict(tmp_path, hdu, op):
             torchfits.replace_hdu(path, "SCI", hdu)
     with open(path, "rb") as f:
         assert f.read() == before
+
+
+@pytest.mark.parametrize("op", ["insert", "replace"])
+def test_hdu_edits_take_a_lone_column_named_header(tmp_path, op):
+    path = str(tmp_path / "m.fits")
+    torchfits.write(path, torch.zeros(2, 2))
+    column = {"header": np.arange(3.0)}
+    if op == "insert":
+        torchfits.insert_hdu(path, column, index=1)
+    else:
+        torchfits.insert_hdu(path, {"x": np.arange(2.0)}, index=1)
+        torchfits.replace_hdu(path, 1, column)
+    assert torchfits.read_header(path, 1)["XTENSION"] == "BINTABLE"
+    assert _columns(path) == {"header": [0.0, 1.0, 2.0]}
 
 
 @pytest.mark.parametrize(
