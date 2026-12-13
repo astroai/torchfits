@@ -47,7 +47,7 @@ def _native_band(band: Any) -> Any:
 
     A NumPy array in big-endian byte order (an astropy read of a FITS image)
     or with a negative stride (a flipped view) is copied to a native,
-    contiguous array; torch refused both.
+    contiguous array of the same shape; torch refused both.
     """
     if isinstance(band, torch.Tensor):
         return band
@@ -56,7 +56,10 @@ def _native_band(band: Any) -> Any:
     if isinstance(band, np.ndarray) and (
         not band.dtype.isnative or any(step < 0 for step in band.strides)
     ):
-        return np.ascontiguousarray(band, dtype=band.dtype.newbyteorder("="))
+        # astype, not ascontiguousarray: that returns at least 1-D, so a 0-d
+        # band came back as (1,).
+        array = np.asarray(band)
+        return array.astype(array.dtype.newbyteorder("="), order="C")
     return band
 
 

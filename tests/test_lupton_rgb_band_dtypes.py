@@ -62,6 +62,16 @@ def test_numpy_bands_of_any_byte_order_or_stride(convert):
     assert torch.equal(out, lupton_rgb(*arrays))
 
 
+def test_zero_d_big_endian_bands_keep_their_shape():
+    # The byte-order copy made a 0-d band (1,): a (1, 3) result, and a shape
+    # error next to native 0-d bands.
+    native = lupton_rgb(*[np.array(v) for v in (1.5, 2.5, 3.5)])
+    big = lupton_rgb(*[np.array(v, dtype=">f8") for v in (1.5, 2.5, 3.5)])
+    mixed = lupton_rgb(np.array(1.5), np.array(2.5, dtype=">f8"), np.array(3.5))
+    assert native.shape == big.shape == mixed.shape == (3,)
+    assert torch.equal(big, native) and torch.equal(mixed, native)
+
+
 @pytest.mark.parametrize("bands", [1, 3], ids=["stack", "bands"])
 def test_rgb_takes_big_endian_numpy_bands(bands):
     arrays = [b.numpy() for b in BANDS]
