@@ -225,7 +225,7 @@ class _EpochStream:
     Each ``__iter__`` is one epoch boundary: it draws the epoch seed (see
     :class:`_EpochSeed`) that every stochastic stream in ``_generate`` reads
     from ``self._epoch``, so one pass is internally consistent, then applies
-    the optional reservoir shuffle buffer to the stream.
+    the optional reservoir shuffle buffer to the stream (``_items`` of it).
     """
 
     shuffle_buffer_size: int | None
@@ -235,14 +235,21 @@ class _EpochStream:
     def _generate(self) -> Iterator[Any]:
         raise NotImplementedError
 
+    def _items(self, stream: Iterator[Any]) -> Iterator[Any]:
+        """The items the shuffle buffer takes from *stream* (``_generate``'s
+        output): that stream itself, unless a dataset finishes its items here."""
+        return stream
+
+    def _buffered(self) -> bool:
+        return self.shuffle_buffer_size is not None and self.shuffle_buffer_size > 1
+
     def __iter__(self) -> Iterator[Any]:
         share_cpus_in_worker()
         self._epoch = self._epoch_seed.next()
-        stream = self._generate()
-        if self.shuffle_buffer_size is not None and self.shuffle_buffer_size > 1:
-            stream = _buffered_shuffle(
-                stream, buffer_size=self.shuffle_buffer_size, seed=self._epoch
-            )
+        stream = self._items(self._generate())
+        size = self.shuffle_buffer_size
+        if size is not None and size > 1:
+            stream = _buffered_shuffle(stream, buffer_size=size, seed=self._epoch)
         return stream
 
 
@@ -1374,6 +1381,24 @@ class FitsImageDataset(FitsTensorDataset):
         )
 
 
+def _own_storage(payload: Any) -> Any:
+    """*payload* with each tensor that views a larger storage copied out of
+    it, so an item held for a while does not keep the rest alive."""
+
+    def _own(tensor: torch.Tensor) -> torch.Tensor:
+        held = tensor.untyped_storage().nbytes()
+        return (
+            tensor.clone() if held > tensor.numel() * tensor.element_size() else tensor
+        )
+
+    if isinstance(payload, dict):
+        return {
+            key: _own(value) if torch.is_tensor(value) else value
+            for key, value in payload.items()
+        }
+    return _own(payload) if torch.is_tensor(payload) else payload
+
+
 def _finish_cube_item(dataset: Any, payload: Any) -> Any:
     """A cube dataset's item: the channel or window selected from the whole
     cube first, so ``transform`` sees the item the dataset returns."""
@@ -1591,13 +1616,19 @@ class FitsCubeIterableDataset(FitsTensorIterableDataset):
 
     def _finish(self, payload: Any) -> Any:
         # ``_generate`` (or a subclass's override of it) yields whole cubes;
-        # __iter__ selects from each, then applies ``transform``.
+        # _items selects from each, then applies ``transform``.
         return payload
 
-    def __iter__(self) -> Iterator[Any]:
-        for item in super().__iter__():
+    def _items(self, stream: Iterator[Any]) -> Iterator[Any]:
+        # Before the shuffle buffer, which held whole cubes when this ran
+        # after it. A buffered item is copied out of its cube too: a selected
+        # channel is a view, and kept the whole cube alive in the buffer.
+        buffered = self._buffered()
+        for item in stream:
             payload, label = item if self.labels is not None else (item, None)
             finished = _finish_cube_item(self, payload)
+            if buffered:
+                finished = _own_storage(finished)
             yield finished if self.labels is None else (finished, label)
 
     def __repr__(self) -> str:

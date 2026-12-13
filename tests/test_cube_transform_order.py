@@ -6,7 +6,8 @@ output, so a transform written for the item the dataset returns (one
 channel, or the window) got the full cube: a per-channel normalisation
 used every channel's statistics, and a shape-dependent one failed. A
 companion with no spectral axis (an ivar or mask image every plane shares)
-is returned whole.
+is returned whole. The streamed dataset selects before its shuffle buffer,
+which holds the selected channels, not the cubes they came from.
 """
 
 from __future__ import annotations
@@ -147,3 +148,38 @@ def test_a_subclass_post_processing_the_cube_sees_the_whole_cube(cube):
     expected = (CUBE - CUBE.mean(dim=0, keepdim=True))[2]
     assert torch.allclose(dataset[0], expected)
 
+
+@pytest.mark.parametrize("transform", [None, Recorder()], ids=["none", "transform"])
+def test_the_shuffle_buffer_holds_only_the_selected_channel(
+    tmp_path, monkeypatch, transform
+):
+    # The selection ran after the shuffle buffer, which then held whole
+    # cubes; and a selected channel is a view that kept its cube alive there.
+    import torchfits.data.datasets as datasets
+
+    paths = []
+    for i in range(4):
+        paths.append(str(tmp_path / f"c{i}.fits"))
+        torchfits.write(paths[-1], CUBE + i)
+    held = []
+    real = datasets._buffered_shuffle
+
+    def spy(iterator, buffer_size=1000, seed=0):
+        def tap():
+            for item in iterator:
+                held.append(item)
+                yield item
+
+        return real(tap(), buffer_size=buffer_size, seed=seed)
+
+    monkeypatch.setattr(datasets, "_buffered_shuffle", spy)
+    dataset = FitsCubeIterableDataset(
+        paths, slice_index=2, shuffle_buffer_size=4, transform=transform
+    )
+    items = list(dataset)
+    channel = CUBE[2].numel() * CUBE.element_size()
+    assert [t.untyped_storage().nbytes() for t in held] == [channel] * 4
+    scale = 1 if transform is None else 2
+    assert sorted(float(t[0, 0]) for t in items) == [
+        (float(CUBE[2, 0, 0]) + i) * scale for i in range(4)
+    ]
