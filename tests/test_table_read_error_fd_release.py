@@ -38,8 +38,14 @@ def _hdu1_data_start(raw: bytes) -> int:
 
 
 def _corrupt_vla_table(path: str) -> None:
+    # V comes first, so the patched bytes are its first row's heap offset;
+    # A gives where= a column to filter on (where refuses a VLA column).
     torchfits.table.write(
-        path, {"V": [np.arange(n, dtype=np.float64) for n in (1, 2, 3)]}
+        path,
+        {
+            "V": [np.arange(n, dtype=np.float64) for n in (1, 2, 3)],
+            "A": np.arange(3, dtype=np.int32),
+        },
     )
     raw = bytearray(open(path, "rb").read())
     start = _hdu1_data_start(bytes(raw))
@@ -56,7 +62,7 @@ def _nfd() -> int:
     [
         lambda p: torchfits.table.read(p, hdu=1),
         lambda p: torchfits.table.read(p, hdu=1, mmap=False),
-        lambda p: torchfits.table.read(p, hdu=1, where="V > 0"),
+        lambda p: torchfits.table.read(p, hdu=1, where="A >= 0"),
     ],
     ids=["read", "read-nommap", "read-where"],
 )

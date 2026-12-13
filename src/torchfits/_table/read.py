@@ -619,7 +619,9 @@ def read_torch(
         num_rows=num_rows,
     )
     if not (isinstance(hdu, int) and columns is None):
-        _header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
+        # A where= on an int HDU without columns= is checked by the engine's
+        # cached plan, which a repeated filtered read reuses.
+        _header, columns = _read_prelude(path, hdu, columns, where, arrow_api=False)
     import torchfits
 
     if row_slice is not None and start_row > 1:
@@ -693,9 +695,9 @@ def scan_torch(
         path, windows = local, None
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
-    # Torch dict scans serve complex columns, so only the projection is
-    # validated here.
-    header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
+    # Torch dict scans serve complex columns, so only the projection and the
+    # where= columns are validated here.
+    header, columns = _read_prelude(path, hdu, columns, where, arrow_api=False)
     shapes = _cell_shapes(path, hdu, header, columns) if shape_cells else {}
 
     def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[dict[str, Any]]:

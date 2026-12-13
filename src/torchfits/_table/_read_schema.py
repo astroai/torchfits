@@ -530,10 +530,12 @@ def _validate_projection_columns(
 
 
 def _validate_where_columns(header: Any, where: Any, *, path: Any, hdu: Any) -> None:
-    """Raise :class:`UnknownColumnError` for a ``where=`` column the table lacks.
+    """Raise :class:`UnknownColumnError` for a ``where=`` column the table lacks,
+    and ``ValueError`` for a variable-length one, which no predicate tests.
 
-    An unparseable expression raises its ``ValueError`` here too, so both
-    mistakes surface before any row is read.
+    An unparseable expression raises its ``ValueError`` here too, so these
+    mistakes surface before any row is read, with the same error on every
+    read path.
     """
     if not isinstance(where, str) or not where.strip():
         return
@@ -547,6 +549,9 @@ def _validate_where_columns(header: Any, where: Any, *, path: Any, hdu: Any) -> 
         raise UnknownColumnError.for_names(
             missing, ordered, path=path, hdu=hdu, prefix=f"where={where!r}: "
         )
+    for col in fits_schema.iter_table_columns(header, selected=set(referenced)):
+        if col.tform_info.vla:
+            raise ValueError(f"where does not support list/VLA column '{col.name}'")
 
 
 def _schema_from_header(
