@@ -132,8 +132,9 @@ class TableHDU:
     drop the header cards on write.
 
     A ``header`` given as a dict or a list of cards is read into a
-    :class:`Header` when the HDU is built, as the columns are snapshotted:
-    set later keys on ``hdu.header``. A ``Header`` is kept as given.
+    :class:`Header` when the HDU is built, as the columns are snapshotted.
+    A non-empty ``Header`` is kept as given and an empty one is replaced:
+    set later keys on ``hdu.header``.
     """
 
     def __init__(

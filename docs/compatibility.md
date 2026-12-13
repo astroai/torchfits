@@ -207,6 +207,17 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   shifted every later card and garbled their keywords.
 - A long string whose `&` is followed by blanks inside the quotes drops the
   `&` when its `CONTINUE` cards are joined, on every path.
+- A header given to `TensorHDU` or `TableHDU` as a dict is read into a
+  `Header` when the HDU is built. 1.4.0 kept the dict, so a key added to it
+  afterwards was written; set such a key on `hdu.header`.
+- The writers take a header card under the keyword they write it as:
+  `bzero`, `BZERO   ` and `HIERARCH BZERO` all write `BZERO`, and each is
+  dropped, replaced or applied as `BZERO` is. 1.4.0 kept such a card past
+  the cards it owns, so it could shift an unsigned image, rescale a column
+  or leave a compressed image unreadable.
+- `update_header` checks a `HIERARCH` keyword short enough for a plain card
+  as that card, which is how it is written: `"HIERARCH NAXIS1"` raises as
+  `NAXIS1` does, and `"HIERARCH HISTORY"` as `HISTORY` does.
 
 **Reads and writes**
 
