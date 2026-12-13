@@ -260,6 +260,7 @@ results that change. The benchmark evidence for this release is published in
 - release: Merge the release PR with a merge commit
 - dev: Give macOS the CPython 3.15 cell in the build-script notes
 - api: Correct five docstrings that misstated behaviour
+- hdu: Say that an HDU reads a dict or list header when it is built
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -563,6 +564,9 @@ results that change. The benchmark evidence for this release is published in
 - header: Read a None comment in a (value, comment) pair as no comment
 - write: Drop a padded key at the write boundary as its bare name
 - hdu: Read a dict or list header given to an HDU as cards
+- write: Apply a padded or lowercase scale card on int_to_float writes
+- header: Unfold an array of HISTORY lines and refuse bytes as text
+- write: Append CONTINUE and padded COMMENT/HISTORY cards on write
 
 ## [1.4.0] — 2026-12-06
 
