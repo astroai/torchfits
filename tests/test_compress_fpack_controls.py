@@ -505,6 +505,41 @@ def test_int_to_float_applies_scale_and_blank(tmp_path):
     assert torch.allclose(got.flatten()[1:], torch.tensor(24.0), atol=0.01)
 
 
+@pytest.mark.parametrize(
+    "keys",
+    [
+        ("BSCALE  ", "BZERO   ", "BLANK   "),
+        ("bscale", "bzero", "blank"),
+        (" BSCALE", "Bzero", "BLANK"),
+    ],
+    ids=["padded", "lowercase", "mixed"],
+)
+@pytest.mark.parametrize("how", ["write", "writer"])
+def test_int_to_float_applies_a_scale_card_named_as_the_writers_read_it(
+    tmp_path, keys, how
+):
+    # The float image drops these cards as BSCALE/BZERO/BLANK, so it must
+    # apply them as those: a padded or lowercase key was dropped unapplied.
+    raw = torch.full((8, 8), 7, dtype=torch.int16)
+    raw[0, 0] = -999
+    header = dict(zip(keys, (2.0, 10.0, -999)))
+    header["OBJECT"] = "M31"
+    path = tmp_path / "scaled.fits"
+    options = {"compress": "RICE_1", "int_to_float": True, "quantize_level": -0.01}
+    if how == "write":
+        torchfits.write(str(path), raw, header=header, **options)
+    else:
+        with torchfits.image.writer(
+            path, raw.shape, raw.dtype, header=header, **options
+        ) as w:
+            w.write(raw)
+    names = {key.strip().upper() for key in torchfits.read_header(str(path), 1)}
+    assert "OBJECT" in names and not {"BSCALE", "BZERO", "BLANK"} & names
+    got = torchfits.read(str(path), hdu=1)
+    assert torch.isnan(got[0, 0])
+    assert torch.allclose(got.flatten()[1:], torch.tensor(24.0), atol=0.01)
+
+
 def test_int_to_float_leaves_float_images_alone(tmp_path):
     floats = _image((16, 16))
     ints = _int_image((16, 16), torch.int16)

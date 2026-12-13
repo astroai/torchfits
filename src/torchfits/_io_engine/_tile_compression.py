@@ -385,11 +385,28 @@ def require_quantizable_image(
 
 def integer_values_as_float(data: Any, cards: Any) -> Any:
     """Integer storage values *data* (a tensor) as float32 physical values:
-    ``raw * BSCALE + BZERO`` from *cards*, NaN where ``raw == BLANK``."""
+    ``raw * BSCALE + BZERO`` from *cards*, NaN where ``raw == BLANK``.
+
+    A card counts under its key as the writers read it, stripped and in any
+    case, and the first card of a name wins, as on write: the float image
+    drops a padded ``"BSCALE  "`` or a lowercase ``"bzero"`` with the scale
+    cards, so they must be applied as the bare keys are.
+    """
     import torch
 
+    entries = (
+        cards.cards
+        if hasattr(cards, "cards")
+        else [(key, value) for key, value in cards.items()]
+    )
+    scale: Dict[str, Any] = {}
+    for entry in entries:
+        name = str(entry[0]).strip().upper()
+        if name in _INTEGER_SCALE_CARDS:
+            scale.setdefault(name, entry[1])
+
     def _number(key: str, default: float) -> float:
-        value = cards.get(key)
+        value = scale.get(key)
         return default if value is None else float(value)
 
     bscale = _number("BSCALE", 1.0)
@@ -399,10 +416,10 @@ def integer_values_as_float(data: Any, cards: Any) -> Any:
         # Signed-byte convention: CFITSIO stores the int8 tensor's values as
         # unsigned bytes (value + 128) under BZERO = -128.
         raw = data.to(torch.int16) - SIGNED_BYTE_ZERO
-        if "BZERO" not in cards:
+        if "BZERO" not in scale:
             bzero = float(SIGNED_BYTE_ZERO)
     values = raw.to(torch.float64) * bscale + bzero
-    blank = cards.get("BLANK")
+    blank = scale.get("BLANK")
     if blank is not None:
         values = values.masked_fill(raw == int(blank), float("nan"))
     return values.to(torch.float32)
