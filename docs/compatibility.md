@@ -49,7 +49,7 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 - **Windows is unsupported in 1.4; use WSL2.**
 - **Python 3.15 on macOS needs PyTorch 2.15+:** PyTorch 2.14's cp315 macOS wheels were built against CPython 3.15.0b3 headers and segfault on the first tensor operation outside the main thread ([pytorch/pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)). torchfits requires `torch>=2.15` there, so `pip` installs a working pair.
 - **Runtime env knobs:** every `TORCHFITS_*` variable the library reads, with its default and effect, is listed under [Environment variables](architecture.md#environment-variables). Those knobs are not a stable public API and may change without notice.
-- **`KMP_DUPLICATE_LIB_OK`:** importing `torchfits` runs `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")` before PyTorch loads. macOS otherwise aborts when PyTorch's `libomp` and a second OpenMP runtime (Homebrew or conda) are both mapped. An existing value is left alone. See [Install](install.md) if you import `torch` first.
+- **`KMP_DUPLICATE_LIB_OK`:** on macOS, importing `torchfits` runs `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")` before PyTorch loads; other platforms leave the variable alone. macOS otherwise aborts when PyTorch's `libomp` and a second OpenMP runtime (Homebrew or conda) are both mapped. An existing value is left alone. See [Install](install.md) if you import `torch` first.
 - **CFITSIO DNS:** `http`/`https`/`ftp`/`ftps` paths (and CFITSIO's `httpmem://`, `httpfile://`, `root://`, `gsiftp://` and similar driver variants) are classified at guard time: any address that is not globally routable (private, loopback, link-local, shared `100.64.0.0/10`, reserved) is blocked, and a numeric host must be canonical dotted-decimal IPv4 (`0177.0.0.1`, `127.1` or `2130706433` are refused because resolvers disagree on them). Python fetches (`http_open`) dial the addresses from that lookup, or, when `http_proxy`/`https_proxy` applies, connect to the proxy, which resolves the (still guarded) target itself. A URL that CFITSIO opens itself is only checked then; the driver re-resolves the host afterwards (residual TOCTOU, DNS rebinding). CFITSIO follows an `http` 301/302 redirect only when it stays on the same host; a redirect to another host fails the open instead of reaching an unchecked target (libcurl `https` opens never follow redirects). Pinning those connections would need a custom CFITSIO driver and is not implemented.
 
 ---
@@ -59,7 +59,13 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 1.4.1 is a bug-fix release and most code needs no change. Some reads of valid
 files return different values or dtypes, because 1.4.0 read them wrongly.
 Check the items below if you read ASCII tables, unsigned images that have a
-`BLANK` card, uncommon binary-table formats, or header values.
+`BLANK` card, images with a negative `BSCALE`, random groups, uncommon
+binary-table formats, time columns or header values.
+
+1.4.1 adds `read_header(..., decompress=True)`, `torchfits.set_num_threads()`
+and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
+`read_hdus()` now defaults to `mmap="auto"`, as `read()` does, instead of
+`True`; its results are the same.
 
 **Tables**
 
@@ -98,6 +104,24 @@ Check the items below if you read ASCII tables, unsigned images that have a
 - Row edits store a scaled integer variable-length cell as
   `(value - TZERO) / TSCAL` rounded half away from zero, as `table.write`
   does; 1.4.0 truncated before scaling and refused some valid values.
+- Bit (`X`) columns ignore `TNULL`, which applies to integer columns. 1.4.0
+  read zero bits as nulls from `table.read`, and every bit as `True` when
+  `TSCAL` was also present.
+- String cells with blanks before trailing NULs (`'ab '` and a NUL) read
+  trimmed, as `'ab'`, on the ASCII and UTF-8 paths too, so `where=`
+  equality matches them.
+- A column with no, an empty or a repeated `TTYPE` gets a name no other
+  column has (`COL2`, then `COL2_1`). 1.4.0 could give two columns one name
+  and return only one of them.
+- `time_columns=` adds `TIMEOFFS` (1.4.0 ignored it), uses a split
+  `MJDREFI`/`MJDREFF` or `JDREFI`/`JDREFF` pair only when it is complete or
+  the single `MJDREF`/`JDREF` is absent (1.4.0 took `MJDREFI` alone), and
+  reads the time keywords from the table HDU a name selects (1.4.0 used the
+  first HDU of that name).
+- `to_arrow(..., vla_policy="drop")` keeps a column of strings; 1.4.0
+  dropped it with the variable-length columns.
+- A `None` element of a string array is written as a blank cell; 1.4.0
+  stored the text `'None'`.
 
 **Images**
 
@@ -131,6 +155,19 @@ Check the items below if you read ASCII tables, unsigned images that have a
   stored only as a `BLANK` inside the stored range; with a `BLANK` outside
   it, NaN raises `ValueError`, as with no `BLANK`, where 1.4.0 stored a
   wrapped number.
+- An `int16` or `int32` image with a negative or zero `BSCALE` reads as
+  scaled floats, like any other scaled image. 1.4.0's `read()` and
+  `read_subset()` returned the stored integers.
+- A `.fits.gz` image is decompressed by CFITSIO on every read path. 1.4.0
+  could take the pixels of some images, and `raw_scale=True` reads, from the
+  gzip bytes, which gave wrong values.
+- Random groups data follow the image dtype rules: the unsigned and
+  signed-byte `BZERO` conventions read as integers (`BITPIX = 64` with
+  `BZERO = 2**63` as `uint64`) where 1.4.0 returned `float32` or `float64`,
+  and a logical `BLANK = T` no longer turns pixels into NaN.
+- The dtype that an HDU's `repr()`, `dtype_str`, `hdul.info()` and
+  `torchfits info` show is the one `to_tensor()` returns (`float32` for a
+  scaled image, `uint16`, `int8`), not the storage type.
 
 **Headers**
 
@@ -159,6 +196,29 @@ Check the items below if you read ASCII tables, unsigned images that have a
 - A `KEY_COMMENT` entry of `read(..., return_header=True)` holds the comment
   of the card the mapping shows, with a long string's `CONTINUE` comments
   joined.
+- A card indented by a blank (its name in column 2) is commentary, as in
+  CFITSIO; 1.4.0 read `' BSCALE = 99.0'` as a keyword that could take the
+  place of the real `BSCALE` in the mapping.
+- A complex value with `D` exponents, `(1.0D0, -2.5D-1)`, reads as
+  `complex`; 1.4.0 returned the text.
+- A header byte above `0x7F` reads as a blank. 1.4.0 removed it, which
+  shifted every later card and garbled their keywords.
+- A long string whose `&` is followed by blanks inside the quotes drops the
+  `&` when its `CONTINUE` cards are joined, on every path.
+
+**Reads and writes**
+
+- `read([a, b], hdu=None)` autodetects the HDU of each file. 1.4.0 read
+  every file at the HDU it found in the first.
+- `write(path, x, compress="NONE")` writes `x` as the primary HDU, as
+  `compress=False` does; 1.4.0 wrote an empty primary and put `x` in HDU 1.
+- `uint16`, `uint32` and `int8` data written with a caller's `BZERO` or
+  `TZERO` of 0 read back unchanged: a table column stores the values with
+  that offset in a wider signed column, and an image keeps its convention's
+  offset. 1.4.0 read both back shifted by the convention's offset.
+- An edit that rewrites a `.fits.bz2` file (`delete_hdu`, `insert_column`,
+  ...) keeps it bzip2-compressed; 1.4.0 wrote plain FITS under the `.bz2`
+  name.
 
 **Datasets**
 
@@ -170,6 +230,11 @@ Check the items below if you read ASCII tables, unsigned images that have a
   in `FitsMultiBandDataset` and `FitsImageDataset.from_bands`, as `int32` by
   NumPy's promotion rule (`uint64` with `int64` gives `float64`). 1.4.0
   raised `RuntimeError`.
+- `FitsSpectrumDataset` and `FitsSpectrumIterableDataset` with a named
+  `hdu=` read `label_key` from that HDU; 1.4.0 read it from the primary.
+- `FitsImageDataset.from_bands` reads a band by `EXTNAME` only when that
+  name is unique, else by index, so repeated `SCI` extensions return their
+  own pixels; 1.4.0 read the first `SCI` for each.
 
 **Transforms**
 
@@ -180,6 +245,27 @@ Check the items below if you read ASCII tables, unsigned images that have a
 - `FITSHeaderNormalize` of a tile-compressed image uses its `ZBITPIX`;
   1.4.0 used the table's `BITPIX` of 8 and mapped an `int16` image by the
   `uint8` range.
+- `LogStretch`, `ArcsinhStretch` and the inverse-variance weights compute
+  in float64 (float32 on MPS) and return the input dtype, so large
+  `float32` or `float16` values no longer overflow to `inf` or 0.
+- `InterquantileScale(weighted=True, zero_preserving=False)` is centred on
+  the weighted median; 1.4.0 used the unweighted median.
+- `mask_from_dq` tests signed DQ codes in their stored width (`bad_bits=16`
+  on `int16` matches nothing), `apply_mask` keeps a complex dtype,
+  `TNullToNan.from_header` compares stored codes, and a transform of a dict
+  payload sets `ivar` to 0 where it blanks the flux.
+
+**CLI**
+
+- `transform` computes integer images wider than 16 bits in float64, not
+  float32, so `int32` pixels stay exact, and `arith` keeps `int64` pixels
+  past 2^53 exact; 1.4.0 rounded them.
+- A `cutout` of a scaled float image drops `BSCALE`/`BZERO`, and `convert`
+  (like `table.insert_column`) no longer scales a scaled variable-length
+  column twice; 1.4.0's output read back scaled twice.
+- `header` text output quotes every string value and prints `HIERARCH`
+  keywords as such, and `diff` reports cards whose values differ only in
+  type.
 
 **Paths and staging**
 
@@ -198,9 +284,12 @@ Check the items below if you read ASCII tables, unsigned images that have a
   for `"x.fits "`, `"file:x.fits"` and `"x.fits+1"`, and HDU 1 of it for
   the last.
 - A URL after leading spaces (`" s3://b/k.fits"`) is read as that URL; 1.4.0
-  passed it to CFITSIO as a local name. A `/` inside a filter section is
-  part of the filter: `"t.fits[1][X/2 > 3]"` reads `t.fits`, where 1.4.0
-  raised `FITSFileNotFoundError`.
+  passed it to CFITSIO as a local name. Only a scheme at the start makes a
+  URL: `d/http://x.fits` is a local file, which 1.4.0 handed to CFITSIO's
+  URL parser. A `/` inside a filter section is part of the filter, not a
+  directory separator: `"t.fits[1][X/2 > 3]"` names `t.fits`, where 1.4.0
+  raised `FITSFileNotFoundError` (CFITSIO row filters in a name are
+  otherwise unsupported; use `where=`).
 
 **Files cut short**
 
@@ -513,7 +602,7 @@ variables are listed with their effect under
 
 | Setting | Default | Why |
 |---|---|---|
-| `TORCHFITS_NUM_THREADS` | the CPUs the process may use (on Linux the affinity mask and cgroup CPU quota, so a container's share, not its node's), capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores. One pool per process, which CLI `-J` shares instead of multiplying threads; torchfits' datasets cap it in each `DataLoader` worker at that worker's share of the CPUs. |
+| `TORCHFITS_NUM_THREADS` | the CPUs the process may use (on Linux the affinity mask and cgroup CPU quota, so a container's share, not its node's), capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores. One pool per process, which CLI `-J` shares instead of multiplying threads; torchfits' datasets cap it in each `DataLoader` worker at that worker's share of the CPUs, and [`set_num_threads()`](api-core-io.md#threads) lowers the cap at run time. |
 | CLI `-j` / `--jobs` | `0` = all cores | Intra-file threads for one file at a time. Output does not depend on it (byte-identical compressed files). |
 | CLI `-J` / `--file-jobs` | `0` = all cores when 2+ files, else 1 | Files are independent; each worker caps PyTorch to one intra-op thread so the two knobs do not oversubscribe. |
 
@@ -535,6 +624,6 @@ variables are listed with their effect under
 | Setting | Default | Why |
 |---|---|---|
 | `overwrite=` | `False` | An existing file is never replaced by accident. |
-| Atomic publish | always | Every write goes to a temp file renamed into place when complete, so a failure or Ctrl-C never leaves a partial file. |
+| Atomic publish | always | Every whole-file write goes to a temp file renamed into place when complete, so a failure or Ctrl-C never leaves a partial file. Edits made in place are listed under [Atomic writes](api-core-io.md#atomic-writes). |
 | `TORCHFITS_FSYNC` | unset | Atomic but not synced: an `fsync` per write costs a disk flush; set it to `1` for durability against power loss. |
 | `checksum=` | `False` | `DATASUM` / `CHECKSUM` cost a pass over the data; opt in when the file is archived or shared. |

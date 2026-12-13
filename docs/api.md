@@ -28,7 +28,7 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Table colnames / info (skinny) | `read_colnames` / `read_table_info` | [Core I/O](api-core-io.md#skinny-colnames-table-info) |
 | Multi-HDU context manager | `open(path, mode="r")` | [Core I/O](api-core-io.md#open) |
 | Batch-read many files | `read_batch(file_paths, hdu=0)` | [Core I/O](api-core-io.md#read_batch) |
-| Inspect a batch before reading | `read_batch_info(file_paths)` | [Core I/O](api-core-io.md#read_batch_info) |
+| Count the existing files of a batch | `read_batch_info(file_paths)` | [Core I/O](api-core-io.md#read_batch_info) |
 | Write images, tables, or HDU lists | `write(path, data, overwrite=False)` | [Core I/O](api-core-io.md#write) |
 | Write an image larger than memory | `image.writer(path, shape, dtype)` | [Core I/O](api-core-io.md#imagewriter) |
 | Update a box of an image in place | `write_subset(path, data, start, hdu=0)` | [Core I/O](api-core-io.md#write_subset) |
@@ -314,9 +314,9 @@ against the live annotations, so it cannot drift.
 - `TableHDU.head(n)` requires `n >= 0` and raises `ValueError` otherwise;
   `TableHDURef.head(n)` treats a negative `n` as a count from the end of the
   current row window.
-- `TableHDURef(row_slice=...)`, `read(row_slice=...)` and `head()` accept
-  the same row windows: a `(start, stop)` tuple or a slice with
-  `start >= 0`, a non-negative `stop` and step 1.
+- `TableHDURef(row_slice=...)` and `read(row_slice=...)` accept the same
+  row windows (`head()` produces one): a `(start, stop)` tuple or a slice
+  with `start >= 0`, a non-negative `stop` and step 1.
 - `TableHDURef.select(cols)` and `TableHDURef(columns=...)` need at least
   one column; an empty list raises `ValueError`.
 - `iter_rows(batch_size)` on `TableHDU` and `TableHDURef` needs
@@ -334,10 +334,13 @@ against the live annotations, so it cannot drift.
 
 ## Limitations
 
-- VLA columns use buffered I/O; mmap reads and in-place updates are not supported.
-- Scaled table columns do not support mmap updates; use the buffered path.
-- Non-CPU image tensors are copied to host before FITS writes; table-column
-  handling has a separate backend path.
-- Compressed writes accept tensor-convertible IMAGE-HDU payloads; table mappings
-  are also supported, but dict image descriptors must contain tensor-convertible
-  data.
+- Variable-length (VLA) and scaled table columns are updated through
+  buffered I/O: `table.update_rows()` handles them with its default
+  `mmap="auto"` or `mmap=False`, and refuses them with `mmap=True`. A read
+  with `mmap=True` falls back to buffered I/O for a VLA column.
+- Non-CPU tensors, image data and table columns alike, are copied to the
+  host before they are written.
+- `write(..., compress=)` tile-compresses image HDUs only: a table (a
+  `dict` of columns, or a table HDU of an `HDUList`) is written as an
+  ordinary binary table. Use `table.write(..., compress=True)` for a
+  tile-compressed table.
