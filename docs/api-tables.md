@@ -23,8 +23,9 @@ from every reader's `columns=` and
 `where=`, every mutation helper, and the `TableHDU` / `TableHDURef` column
 accessors (`hdu[name]`, `select`, `drop_columns`, `rename_column`,
 `append_rows`). The message names the file and HDU, lists the table's
-columns and suggests a close match; the attributes `columns`, `path` and
-`hdu` carry the same values:
+columns and suggests a close match. The attributes `columns` (a tuple of the
+unknown names, not the table's columns), `path` and `hdu` hold what the
+message names (`None` when the call does not know it):
 
 ```python
 try:
@@ -48,6 +49,9 @@ except torchfits.ColumnExistsError as exc:
     # Column 'RA' already exists in HDU 1 of catalog.fits; choose a new name,
     # or use torchfits.table.replace_column() to overwrite it
 ```
+
+`ColumnExistsError` carries the same three attributes; its `columns` holds
+the names that already exist.
 
 An unparseable `where=` expression raises `ValueError` quoting the
 expression.
@@ -97,7 +101,7 @@ torchfits.table.read(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `path` | `str` | *(required)* | FITS file path or HTTP(S) URL (read partially, see below) |
+| `path` | `str` | *(required)* | FITS file path or URL (`http(s)://` and object-store URLs are read partially; see *Remote tables* below) |
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Columns to read (`None` = all) |
 | `row_slice` | `slice` or `tuple[int,int]` or `None` | `None` | Row range |
@@ -158,7 +162,16 @@ CFITSIO writes none of these codes: `append_rows`, `insert_rows` and
 while `update_rows` with `mmap=True` or `"auto"` writes the values a read
 returns.
 
-**Remote tables.** For an `http(s)://` URL, `table.read`, `table.scan`,
+**Complex columns.** Arrow has no complex type: a `C` or `M` column makes
+`table.read` and the other Arrow readers (`scan`, `reader`, `schema`,
+`read_polars`, `read_astropy`, `to_pandas`, ...) raise `NotImplementedError`
+naming it, unless `columns=` leaves it out. `table.read_torch` and
+`table.scan_torch` return it as a `complex64` / `complex128` tensor.
+Variable-length complex and bit columns (`PC`, `PM`, `PX` and their `Q`
+forms) are refused by every reader; leave them out with `columns=`.
+
+**Remote tables.** For an `http(s)://` or object-store (`s3://`, `gs://`,
+`az://`) URL, `table.read`, `table.scan`, `table.reader`,
 `table.read_torch`, `table.scan_torch` and `torchfits.read(url, hdu=...)`
 fetch the headers, then only the requested row window (`row_slice`, `rows`,
 `start_row`/`num_rows`) of the requested columns: whole rows when the rows
@@ -166,9 +179,11 @@ are narrow, each column's bytes alone when a narrow projection meets wide
 rows. `where=` adds its columns to what is fetched (over the window, or the
 whole table without one) and filters locally, and variable-length columns
 fetch the heap cells of the selected rows only. Results are identical to a
-read of the downloaded file; see
-[Remote files](api-core-io.md#remote-files) for the cache, the opt-out and
-what falls back to a full download.
+read of the downloaded file. A `vos:` / `vault:` URL is downloaded whole
+into the cache first. See [Remote files](api-core-io.md#remote-files) for
+the byte-range cache, the opt-out and what falls back to a full download,
+and [Partial reads and whole downloads](api-remote.md#partial-reads-and-whole-downloads)
+for every call.
 
 ```python
 rows = torchfits.table.read(
@@ -207,7 +222,7 @@ torchfits.table.read_torch(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `path` | `str` | *(required)* | FITS file path |
+| `path` | `str` | *(required)* | FITS file path or URL (remote URLs as for `table.read`) |
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Columns to return (`None` = all) |
 | `row_slice` | `slice`, `(start, stop)` or `None` | `None` | 0-based row window, the same argument `table.read`, `table.scan`, `table.scan_torch` and `table.reader` take; a window past the last row is empty |
@@ -224,19 +239,17 @@ torchfits.table.read_torch(
 **Returns:** `dict[str, torch.Tensor]` (scalar columns; VLA columns use
 list/tuple values), or `(dict, Header)` when `return_header=True`.
 
-#### Scalar-column shapes
-
-FITS scalar columns (repeat == 1) are returned as rank-1 tensors of shape
-`(N,)` on every access path: `table.read_torch`, `torchfits.read`,
-`hdul[n].data[col]`, `hdul[n][col]`, `TableHDURef`, `iter_rows`, and
-streaming chunks. Vector columns (repeat > 1) keep `(N, repeat)`; packed
-string columns stay `(N, width)` uint8 matrices.
+`TNULL` is not applied to the returned values: an integer cell holding its
+column's `TNULLn` comes back as that stored sentinel, and a scaled
+(`TSCAL`/`TZERO`) column's `TNULL` cells read as NaN. Use `table.read` to get
+nulls.
 
 `where=` on `read_torch` accepts only **simple** predicates: comparisons
-(`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those. Expressions
-with `OR`, `IN`, `IS NULL`, or `NOT` raise `ValueError` — use
+(`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those, on scalar
+numeric or logical columns. Expressions with `OR`, `IN`, `IS NULL`, or `NOT`,
+and comparisons of a character or vector column, raise `ValueError` — use
 `table.read(..., where=...)` for the full dialect. The predicate is evaluated
-one row window (about 64 MB of rows) at a time and only matching rows are
+one row window (about 64 MiB of rows) at a time and only matching rows are
 kept, so memory follows the result, not the table. With `mmap=True` (or
 `"auto"`) on an uncompressed local binary table, a conjunction of integer and
 float comparisons runs in the native scan, which gathers only the matching
@@ -258,6 +271,14 @@ bright = torchfits.table.read_torch(
 
 For many unfiltered column reads on one file, use
 `torchfits.open_table_reader(path, hdu=1)` (no `where=` on the handle).
+
+### Scalar-column shapes
+
+FITS scalar columns (repeat == 1) are returned as rank-1 tensors of shape
+`(N,)` on every access path: `table.read_torch`, `torchfits.read`,
+`hdul[n].data[col]`, `hdul[n][col]`, `TableHDURef`, `iter_rows`, and
+streaming chunks. Vector columns (repeat > 1) keep `(N, repeat)`; packed
+string columns stay `(N, width)` uint8 matrices.
 
 ---
 
@@ -516,7 +537,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `data` | `dict`, `Table`, DataFrame, or batch stream | *(required)* | Column dictionary, Astropy Table, PyArrow Table/RecordBatch, or DataFrame; or a stream of batches -- a `pyarrow.RecordBatchReader`, or an iterable / generator of `RecordBatch`, `pyarrow.Table` or column dicts -- written incrementally (see [`table.writer()`](#tablewriter)) |
 | `schema` | `dict[str, dict[str, Any]]` or `None` | `None` | Per-column FITS layout overrides: `format`/`tform` (e.g. `{"bits": {"format": "4X"}}`), `unit`/`tunit`, `null`/`tnull`, `bscale`, `bzero`, `dim`/`tdim` |
 | `header` | `dict` or `None` | `None` | FITS header key-value pairs (a repeated keyword is written as [`write()`](api-core-io.md#write) writes it) |
-| `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`) |
+| `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`, overriding an `EXTNAME` there). With neither, the HDU is named `Table` |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
 | `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector, N-D or variable-length cells (or a `P`/`Q` `schema=` format), `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. For a batch stream the first batch with rows fixes each column's scale (see [`table.writer()`](#tablewriter)). |
@@ -614,10 +635,11 @@ without changing what any reader returns. Refused, naming the column:
   later `table.writer` batch: `TypeError`.
 
 A list of 1-D arrays (or an Arrow list column) is written as a
-variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are
+variable-length column (`TFORM = '1P<code>'`, such as `1PD` for `float64`
+cells; cells in the heap). Its descriptors are
 32-bit `P` unless the heap would pass 2^31 - 1 bytes (or one cell 2^31 - 1
 elements): then every variable-length column of the table is written with
-64-bit `Q` descriptors (`1QX`). `schema={"V": {"format": "1QJ"}}` asks for
+64-bit `Q` descriptors (`1Q<code>`). `schema={"V": {"format": "1QJ"}}` asks for
 `Q` up front; a `P` in `schema=` is widened when the heap needs it, and a
 `TFORMn` card in `header=` never relabels the descriptors. A
 variable-length character column (`schema={"S": {"format": "PA"}}`, or
@@ -824,7 +846,7 @@ Pass `where=` to keep matching rows.
 
 | Call | Dialect | How it filters |
 |---|---|---|
-| `table.read` / `table.scan` / `table.scan_torch` | Full (see operators below) | Native filtered scan when eligible (see below); otherwise read then Arrow filter. Arrow `where=` reads never import PyTorch |
+| `table.read` / `table.scan` / `table.reader` / `table.scan_torch` | Full (see operators below) | Native filtered scan when eligible (see below); otherwise read then Arrow filter. Arrow `where=` reads never import PyTorch |
 | `table.read_torch` | Simple only: compare / `BETWEEN` / `AND` | Read projected columns and torch-mask them one row window at a time. `OR` / `IN` / `IS NULL` / `NOT` raise `ValueError` |
 
 Root `torchfits.read()` has no `where=` parameter.
@@ -838,11 +860,12 @@ inside the requested window (`row_slice=`, and each `table.scan` /
 `scan_torch` batch window), so every window is read once and only its
 matching rows are gathered. It needs `mmap=True` (or `backend="cpp"`), an
 uncompressed local binary table, and a projection without VLA or scaled
-(`TSCAL`/`TZERO`) columns. Anything else -- string, logical or vector
-predicates, `OR` / `IN` / `NOT` / `IS NULL`, `rows=`, `mmap=False` -- uses
-the Arrow evaluator; both give the same rows and values.
+(`TSCAL`/`TZERO`) columns. Anything else -- string or logical predicates,
+`OR` / `IN` / `NOT` / `IS NULL`, `rows=`, `mmap=False` -- uses the Arrow
+evaluator; both give the same rows and values. A predicate on a vector, N-D
+or variable-length column raises `ValueError` on every path.
 
-**Operators on `table.read` / `table.scan`:**
+**Operators (full dialect):**
 
 | Operator | Example |
 |---|---|
@@ -850,14 +873,17 @@ the Arrow evaluator; both give the same rows and values.
 | `<` / `>` / `<=` / `>=` | `where="MAG_G < 20"` |
 | `AND` / `OR` | `where="MAG_G < 20 AND DEC > 0"` |
 | `NOT` | `where="NOT CLASS == 'star'"` |
-| `IN (...)` | `where="id IN (1, 2, 3)"` |
-| `NOT IN (...)` | `where="id NOT IN (4, 5)"` |
-| `BETWEEN ... AND ...` | `where="MAG_G BETWEEN 15 AND 20"` |
+| `IN (...)` | `where="ID IN (1, 2, 3)"` |
+| `NOT IN (...)` | `where="ID NOT IN (4, 5)"` |
+| `BETWEEN ... AND ...` / `NOT BETWEEN` | `where="MAG_G BETWEEN 15 AND 20"` |
 | `IS NULL` / `IS NOT NULL` | `where="DEC IS NOT NULL"` |
+
+Keywords are case-insensitive; column names are case-sensitive.
 
 !!! note "Use `==` for equality"
     The WHERE dialect is Python-expression based — single `=` is not an
-    operator; write `==` (also accepts `&&` / `||` / `~` C-style forms).
+    operator; write `==`. The C-style forms `&&` / `&`, `||` / `|` and `~`
+    stand for `AND`, `OR` and `NOT`.
 
 !!! note "String literals are literal"
     Quote strings with `'...'` or `"..."`. A doubled quote is one quote
@@ -915,9 +941,9 @@ outside of table reads.
 ```python
 from torchfits.where import evaluate_where, parse_where_expression
 
-ast = parse_where_expression("MAG_G < 20 AND DEC IS NOT NULL")
-mask = evaluate_where(ast, {"MAG_G": magnitudes, "DEC": declinations})
-# mask: np.ndarray[bool]
+expr = parse_where_expression("MAG_G < 20 AND DEC IS NOT NULL")
+mask = evaluate_where(expr, {"MAG_G": magnitudes, "DEC": declinations})
+# mask: numpy bool array, one entry per row
 ```
 
 Additional public names: `parse_where_literal`, `tokenize_where_expression`,
@@ -1026,6 +1052,7 @@ torchfits.table.write(
     "s.fits",
     {"f": np.array([100, 200], dtype=np.int16)},
     schema={"f": {"format": "I", "bscale": 0.5, "bzero": 10.0}},
+    overwrite=True,
 )
 torchfits.table.replace_column("s.fits", "f", [11.5, 12.0])
 assert torchfits.table.read_arrow("s.fits").column("f").to_pylist() == [11.5, 12.0]
@@ -1037,8 +1064,8 @@ import torchfits
 
 torchfits.table.write("t.fits", {"a": np.arange(3, dtype=np.int64)}, overwrite=True)
 u16 = np.array([0, 40000, 65535], dtype=np.uint16)
-torchfits.table.replace_column("t.fits", "a", u16)  # now TFORM 'I', TZERO 32768
-assert torchfits.read("t.fits", hdu=1)["a"].dtype.is_floating_point is False
+torchfits.table.replace_column("t.fits", "a", u16)  # now TFORM '1I', TZERO 32768
+torchfits.table.read_torch("t.fits")["a"].dtype  # torch.uint16
 torchfits.table.replace_column("t.fits", "a", u16, format="1J")  # plain int32
 ```
 
@@ -1159,7 +1186,9 @@ Native DataFrame path — FITS table → Polars dataframe in one call.
 ```python
 # One-call FITS to Polars (preserves FITS metadata)
 df = torchfits.table.read_polars("catalog.fits", hdu=1)
-# df: FITSPolarsFrame — wraps pl.DataFrame with .field_meta, .table_meta
+# df: FITSPolarsFrame, not a pl.DataFrame subclass: df.frame is the DataFrame,
+# df.field_meta / df.table_meta the FITS metadata; other attributes (df.height,
+# df.filter(...)) are the DataFrame's
 
 # Streaming FITS to Polars (no full materialization)
 for batch in torchfits.table.scan_polars("catalog.fits", hdu=1):
@@ -1202,8 +1231,9 @@ result = torchfits.table.duckdb_query(
     hdu=1,
     relation_name="tbl",
 )
-# result: pyarrow object (Table or RecordBatchReader by version);
-# call result.read_all() to force a pyarrow.Table
+# result: a pyarrow.Table or pyarrow.RecordBatchReader, depending on the DuckDB
+# version; pyarrow.table(result) gives a Table either way.
+# return_arrow=False returns the DuckDB relation instead.
 ```
 
 ### Arrow and Pandas
@@ -1269,14 +1299,16 @@ torchfits.table.group_members(path, hdu="GROUPING")
 - `path`: the member's file. A blank `MEMBER_LOCATION` is the grouping
   table's own file; a relative location is resolved against its directory
   (or its URL). A `MEMBER_URI_TYPE` other than `URL` raises `ValueError`.
-- `hdu`: the 0-based index of the HDU whose `EXTNAME` / `EXTVER` (and
-  `XTENSION`) match `MEMBER_NAME` / `MEMBER_VERSION` (and
+- `hdu`: the 0-based index of the HDU whose `EXTNAME` (or `HDUNAME`) /
+  `EXTVER` (and `XTENSION`) match `MEMBER_NAME` / `MEMBER_VERSION` (and
   `MEMBER_XTENSION`); else `MEMBER_POSITION - 1` (the convention counts the
-  primary HDU as 1); else the `EXTNAME`. A remote member file is not opened
-  for the lookup (it would be downloaded whole), so its position is used.
+  primary HDU as 1); else the `MEMBER_NAME` string, or `None` when the row
+  gives neither a name nor a position. A remote or missing member file is
+  not opened for the lookup (a remote one would be downloaded whole), so
+  its position is used.
 - the other fields are the row as stored, `None` for a missing column or a
-  blank cell. A table with none of the `MEMBER_*` columns raises
-  `ValueError`.
+  blank cell (and for a `MEMBER_VERSION` or `MEMBER_POSITION` of 0). A table
+  with none of the `MEMBER_*` columns raises `ValueError`.
 
 ```python
 for member in torchfits.table.group_members("observation.fits"):
@@ -1295,6 +1327,16 @@ sc = torchfits.table.scanner("catalog.fits", columns=["RA", "DEC"])
 # Cache cleanup
 torchfits.table.clear_cache()
 ```
+
+- `table.dataset(path, **kwargs)` reads the whole table into memory
+  (through `table.reader`, which takes the keywords) and returns it as an
+  in-memory `pyarrow.dataset.Dataset`.
+- `table.scanner(path, *, columns=None, where=None, filter=None,
+  batch_size=65536, use_threads=True, **kwargs)` streams
+  `table.reader(path, where=where, **kwargs)` through a
+  `pyarrow.dataset.Scanner`, which applies `columns=` and the Arrow `filter=`
+  expression to each batch.
+- `table.clear_cache()` calls [`torchfits.cache.clear_cache()`](api-core-io.md#cache-utilities).
 
 The public constant `torchfits.table.TABLE_BACKENDS` lists recognized table
 backend names for callers that select an explicit backend.
