@@ -158,9 +158,12 @@ assert torch.equal(row["MAG"], eager[123][0]["MAG"])
 torchfits' datasets cap it at the worker's share of the CPUs (the CPUs the
 process may use divided by `num_workers`, at least one), so four workers on
 four CPUs decode on one thread each instead of four; an explicit
-`TORCHFITS_NUM_THREADS` is left alone. A dataset of your own that reads with
-torchfits in workers can set `TORCHFITS_NUM_THREADS=1` (or a small number)
-([Tile-compressed images](architecture.md#tile-compressed-images)).
+`TORCHFITS_NUM_THREADS` is left alone. Every public read applies the same
+share, so a dataset of your own that reads with torchfits in workers gets it
+too. Other worker pools (`multiprocessing`, `concurrent.futures`) can call
+`torchfits.set_num_threads(n)` in their initializer
+([Threads](api-core-io.md#threads),
+[Tile-compressed images](architecture.md#tile-compressed-images)).
 
 **Device prefetch.** `make_loader(dataset, device="cuda")` pins host
 batches and copies the next one on a side stream while the model runs the

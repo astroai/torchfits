@@ -149,6 +149,7 @@ The root `torchfits.__all__` (public surface; see `__all__`):
 - **Checksums / header and HDU mutation:** `verify_checksums`,
   `write_checksums`, `update_header`, `insert_hdu`, `replace_hdu`, `delete_hdu`
 - **Cache:** `get_cache_performance`, `clear_all_caches`, `clear_file_cache`
+- **Threads:** `set_num_threads`, `get_num_threads`
 - **Remote:** `stage` (see [Remote sources and caching](api-remote.md))
 - **Interop:** `to_astropy`, `to_pandas`, `to_arrow`, `to_polars`
 - **HDU types:** `Header`, `Card`, `HDUList`, `TensorHDU`, `TableHDU`,
@@ -216,6 +217,8 @@ against the live annotations, so it cannot drift.
 | `torchfits.get_cache_performance()` | `dict[str, Any]` |
 | `torchfits.clear_all_caches()` | `None` |
 | `torchfits.clear_file_cache()` | `None` |
+| `torchfits.set_num_threads()` | `None` |
+| `torchfits.get_num_threads()` | `int` |
 | `torchfits.stage()` | `StageResult` |
 | `torchfits.to_arrow()` | `pa.Table` (`pyarrow.Table`) |
 | `torchfits.to_pandas()` | `pd.DataFrame` (`pandas.DataFrame`) |

@@ -231,6 +231,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - header: Read a tile-compressed image's own header with read_header(decompress=True)
 - transforms: Convert uncertainty planes with ivar_from and sigma_from
+- threads: Cap native threads per process with set_num_threads
 
 ## [1.4.0] — 2026-12-06
 

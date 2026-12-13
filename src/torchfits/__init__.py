@@ -58,6 +58,8 @@ _ROOT_FUNCTIONS: dict[str, tuple[str, str]] = {
     "get_cache_performance": ("torchfits.io", "get_cache_performance"),
     "clear_file_cache": ("torchfits.io", "clear_file_cache"),
     "clear_all_caches": ("torchfits.cache", "clear_all_caches"),
+    "set_num_threads": ("torchfits._worker_threads", "set_num_threads"),
+    "get_num_threads": ("torchfits._worker_threads", "get_num_threads"),
     "verify_checksums": ("torchfits.io", "verify_checksums"),
     "insert_hdu": ("torchfits.io", "insert_hdu"),
     "replace_hdu": ("torchfits.io", "replace_hdu"),
@@ -171,6 +173,8 @@ __all__ = tuple(
         "get_cache_performance",
         "clear_all_caches",
         "clear_file_cache",
+        "set_num_threads",
+        "get_num_threads",
         "verify_checksums",
         "insert_hdu",
         "replace_hdu",
@@ -299,6 +303,8 @@ if TYPE_CHECKING:
     from .http_util import HttpBlockedError as HttpBlockedError
     from ._progress import Progress as Progress
     from .cache import clear_all_caches as clear_all_caches
+    from ._worker_threads import get_num_threads as get_num_threads
+    from ._worker_threads import set_num_threads as set_num_threads
     from .io import clear_file_cache as clear_file_cache
     from .io import delete_hdu as delete_hdu
     from .io import read_batch_info as read_batch_info

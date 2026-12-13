@@ -494,8 +494,9 @@ one-call-per-column pattern of a table decode, and the scan-then-gather of a
 filtered read, do not pay a thread wake-up per call (on a busy shared host a
 wake-up costs more than the work). The XOR parallel branch starts at 256 KiB and uses 1 MiB chunks.
 `TORCHFITS_NUM_THREADS` sizes the core pool; `torch.set_num_threads` does not
-affect it. `torchfits._core.set_thread_limit(n)` caps how many of its threads one
-call may use at run time (the CLI's `-j` sets it; `0` removes the cap).
+affect it. `torchfits.set_num_threads(n)` caps how many of its threads one
+call may use at run time (it sets `torchfits._core.set_thread_limit(n)`,
+which the CLI's `-j` also sets; `0` there removes the cap).
 
 ### Tile-compressed images
 
@@ -538,9 +539,11 @@ keeps its state per call (see "Vendored CFITSIO patches"): a 4096x4096
 worker, torchfits' datasets cap the pool at that worker's share of the CPUs
 (the CPUs the process may use divided by `num_workers`, at least one), as
 PyTorch runs its workers on one intra-op thread: the workers are the
-parallelism. An explicit `TORCHFITS_NUM_THREADS` is left alone; a dataset of
-your own that reads with torchfits in workers can set it to 1 (or a small
-number) so the workers do not each fan out over every core.
+parallelism. Every public read applies the share, so a dataset of your own
+gets it too. An explicit `TORCHFITS_NUM_THREADS`, or a cap set with
+`torchfits.set_num_threads`, is left alone; other worker pools can call
+`set_num_threads` in their initializer so the workers do not each fan out
+over every core.
 
 ### Tile-compressed tables
 
@@ -855,7 +858,7 @@ logging to diagnose scaling.
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` (64 MiB) | Process-wide budget for the HDU header offsets read-only handles learn (8 bytes per HDU, one table per path); a table that does not fit is not recorded. `0` disables the cache, so reaching HDU *n* always walks the *n*-1 headers before it |
 | `TORCHFITS_BLOCK_CACHE_BYTES` | `67108864` (64 MiB) | Bytes of freed tensor storage the extension keeps for reuse. Storage of 1 MiB and more is mapped directly; when its last tensor dies it is kept, oldest dropped first, and the next tensor of about its size (at most a quarter smaller) reuses it, already faulted in. `0` unmaps every block when its tensor dies. Per process: a forked worker starts with none |
 | `TORCHFITS_NETWORK_FS` | detected (`statfs`, once per device) | `1` (or `true`, `yes`, `on`): read cutouts (`read_subset`, `open_subset_reader`) with concurrent preads, as on a network file system (CephFS, NFS, SMB, Lustre, GPFS, BeeGFS, PanFS, AFS, 9p, FUSE), on every file system; `0` (or `false`, `no`, `off`): through a memory mapping everywhere |
-| `TORCHFITS_NUM_THREADS` | CPUs the process may use: affinity mask and cgroup CPU quota on Linux (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe |
+| `TORCHFITS_NUM_THREADS` | CPUs the process may use: affinity mask and cgroup CPU quota on Linux (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe. Read once per process: in a worker forked after the parent read, use `torchfits.set_num_threads` |
 
 ### Debug / bench-only
 

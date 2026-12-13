@@ -1381,3 +1381,30 @@ untouched, so pointing either at a shared directory such as `$HOME` cannot
 lose your files. Remote-capable image, tensor, cube, and spectrum datasets
 accept `cache_dir=` to override the remote root; see
 [Data module](api-data.md#cache-how-and-when).
+
+## Threads
+
+`set_num_threads(n)` caps the threads torchfits' native pool uses in this
+process, like `torch.set_num_threads` does for PyTorch's (which does not size
+torchfits' pool). The pool runs the tile decode and encode of compressed
+images and the parallel table decodes. The cap applies to every call that
+starts afterwards and never raises the pool above the size fixed at its first
+use (`TORCHFITS_NUM_THREADS`, else the CPUs the process may use, at most 64).
+`get_num_threads()` returns the threads a call started now may use.
+
+```python
+import torchfits
+
+workers = 8
+share = max(1, torchfits.get_num_threads() // workers)
+
+
+def init_worker(_):
+    torchfits.set_num_threads(share)
+```
+
+`TORCHFITS_NUM_THREADS` is read once per process, so a worker forked after
+the parent has read cannot lower it; `set_num_threads` in the worker's
+initializer can. In a `DataLoader` worker torchfits applies a share of the
+CPUs on its own ([Workers and threads](performance.md#datasets-and-loaders)); once
+`set_num_threads` has been called, that share is left alone.

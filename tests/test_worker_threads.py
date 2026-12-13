@@ -91,6 +91,7 @@ def _table_file(tmp_path):
     [
         ("image", torchfits.read),
         ("image", torchfits.read_tensor),
+        ("image", lambda p: torchfits.read_hdus(p, [0])[0]),
         ("image", lambda p: torchfits.read_subset(p, 0, 0, 0, 4, 4)),
         ("image", lambda p: torchfits.open_subset_reader(p, 0)(0, 0, 4, 4)),
         ("image", lambda p: torchfits.open(p)[0].data),
@@ -100,6 +101,7 @@ def _table_file(tmp_path):
     ids=[
         "read",
         "read_tensor",
+        "read_hdus",
         "read_subset",
         "open_subset_reader",
         "open",
@@ -118,3 +120,49 @@ def test_a_plain_dataset_reads_on_its_share_of_the_cpus(
     ds = _PlainDataset(_table_file(tmp_path) if kind == "table" else files, read)
     assert _worker_limits(ds, 2) == {max(1, _core.usable_cpus() // 2)}
     assert _core.thread_limit() == before
+
+
+@pytest.fixture()
+def restore_cap(monkeypatch):
+    """set_num_threads changes this process: put the cap and flag back."""
+    from torchfits import _worker_threads
+
+    before = _core.thread_limit()
+    monkeypatch.setattr(_worker_threads, "_EXPLICIT", False)
+    try:
+        yield
+    finally:
+        _core.set_thread_limit(before)
+
+
+def test_set_num_threads_caps_this_process(restore_cap):
+    torchfits.set_num_threads(1)
+    assert _core.thread_limit() == 1
+    assert torchfits.get_num_threads() == 1
+    torchfits.set_num_threads(10_000)
+    # The cap never raises the pool above its size.
+    assert torchfits.get_num_threads() == _core.thread_count()
+
+
+@pytest.mark.parametrize("bad", [0, -2, 1.5, True, "2", None])
+def test_set_num_threads_rejects_anything_but_a_positive_int(restore_cap, bad):
+    before = _core.thread_limit()
+    with pytest.raises(ValueError, match="integer >= 1"):
+        torchfits.set_num_threads(bad)
+    assert _core.thread_limit() == before
+
+
+def test_get_num_threads_without_a_cap_is_the_pool_size(restore_cap):
+    _core.set_thread_limit(0)
+    assert torchfits.get_num_threads() == _core.thread_count()
+
+
+def test_set_num_threads_wins_over_the_worker_share(files, monkeypatch, restore_cap):
+    """A loader that chose its threads (here in the parent, inherited by the
+    forked workers) keeps them: the automatic share stays out of its way.
+    TORCHFITS_NUM_THREADS cannot do this once the parent has read, since it
+    is read once per process."""
+    monkeypatch.delenv("TORCHFITS_NUM_THREADS", raising=False)
+    torchfits.set_num_threads(3)
+    ds = _PlainDataset(files, torchfits.read)
+    assert _worker_limits(ds, 2) == {3}
