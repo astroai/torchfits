@@ -10,8 +10,8 @@ cards (``HISTORY = 'h1'``).
 The boundary also drops an ASCII table's ``TBCOLn`` (a copy moved the new
 fields and they read as other numbers) and a tile-compressed table's
 ``ZTABLE`` / ``ZFORMn`` / ``ZCTYPn`` / ``ZTILELEN`` (a copy made the new
-file unreadable). The writer's ``TDIMn`` of an N-D cell column wins over a
-copied one.
+file unreadable). ``extname=`` keeps every HISTORY / COMMENT card, and the
+writer's ``TDIMn`` of an N-D cell column wins over a copied one.
 """
 
 from __future__ import annotations
@@ -57,14 +57,15 @@ def test_a_copied_table_header_does_not_rename_columns(tmp_path, kwargs):
 
 
 @PATHS
-def test_table_history_and_comment_cards_are_written_once(tmp_path, kwargs):
+@pytest.mark.parametrize("extname", [None, "CAT"])
+def test_table_history_and_comment_cards_are_written_once(tmp_path, kwargs, extname):
     header = Header()
     header["OBSERVER"] = "x"
     header["HISTORY"] = "h1"
     header["HISTORY"] = "h2"
     header["COMMENT"] = "c1"
     path = str(tmp_path / "t.fits")
-    _write(path, header, kwargs)
+    _write(path, header, dict(kwargs, extname=extname))
     cards = [
         (c.key, c.value)
         for c in torchfits.read_header(path, hdu=1).cards
@@ -76,6 +77,18 @@ def test_table_history_and_comment_cards_are_written_once(tmp_path, kwargs):
         ("HISTORY", "h2"),
         ("COMMENT", "c1"),
     ]
+
+
+def test_stream_writer_extname_keeps_every_history_card(tmp_path):
+    header = Header()
+    header["HISTORY"] = "h1"
+    header["HISTORY"] = "h2"
+    path = str(tmp_path / "t.fits")
+    with torchfits.table.writer(path, header=header, extname="CAT") as out:
+        out.write({"a": np.arange(3, dtype=np.int32)})
+    cards = torchfits.read_header(path, hdu=1).cards
+    history = [c.value for c in cards if c.key == "HISTORY"]
+    assert history == ["h1", "h2"]
 
 
 def test_a_copied_ascii_header_does_not_move_the_fields(tmp_path):

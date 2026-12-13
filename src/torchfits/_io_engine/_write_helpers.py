@@ -191,6 +191,17 @@ def _write_boundary_header(header: Any) -> Header:
     return kept
 
 
+def _header_with_extname(header: Any, extname: Any) -> Header:
+    """*header* with ``EXTNAME`` set, copied card by card.
+
+    A ``dict(header)`` copy kept one value per keyword: every HISTORY and
+    COMMENT card but the last was lost whenever ``extname=`` was given.
+    """
+    out = Header(header) if header else Header()
+    out["EXTNAME"] = str(extname)
+    return out
+
+
 def _without_derived_tdim_cards(
     header: Any, columns: list[str], schema: Optional[Dict[str, Any]]
 ) -> Any:

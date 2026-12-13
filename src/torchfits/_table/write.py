@@ -176,8 +176,9 @@ def _write_single_table(
         raise ValueError("quantize= is only supported for binary tables")
     hdr: dict[str, Any] | None = None
     if extname is not None:
-        hdr = dict(header or {})
-        hdr["EXTNAME"] = str(extname)
+        from .._io_engine._write_helpers import _header_with_extname
+
+        hdr = _header_with_extname(header, extname)
     else:
         hdr = header
     if table_kind == "ascii":

@@ -361,8 +361,9 @@ class _StreamTableWriter(TableWriter):
             )
         hdr: Any = header
         if extname is not None:
-            hdr = dict(header or {})
-            hdr["EXTNAME"] = str(extname)
+            from .._io_engine._write_helpers import _header_with_extname
+
+            hdr = _header_with_extname(header, extname)
         self._path = path
         self._ascii = kind == "ascii"
         self._table_type = kind
