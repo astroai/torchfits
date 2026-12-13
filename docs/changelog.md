@@ -226,6 +226,7 @@ results that change. The benchmark evidence for this release is published in
 - compatibility: Add the upgrade notes for 1.4.0 to 1.4.1
 - paper: Update the JOSS paper's counts and AI disclosure
 - paper: Count the tests of the 1.4.1 suite
+- paper: Give the software references a year, a version and a link
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
