@@ -30,6 +30,7 @@
 #include <fitsio.h>
 
 #include "native_tensor.h"
+#include "fits_handle.h"
 #include "table_types.h"
 
 namespace nb = nanobind;
@@ -45,17 +46,6 @@ struct TableReaderUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// A table whose data unit runs past the end of its file: the file was cut
-// short, usually an interrupted download or copy. Bound so that Python sees
-// torchfits.TruncatedFITSError with the HDU set (table_bindings.cpp), as a
-// cut image or header is reported; the message keeps "Invalid table
-// geometry", which the Python readers re-raise instead of falling back.
-struct TableDataTruncated : std::runtime_error {
-    TableDataTruncated(const std::string& what, std::string path_, int hdu_)
-        : std::runtime_error(what), path(std::move(path_)), hdu(hdu_) {}
-    std::string path;
-    int hdu;
-};
 
 // The integer dtype a variable-length column reads in under an offset
 // convention, or nullopt (table_reader_vla.cpp).

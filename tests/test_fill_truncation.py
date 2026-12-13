@@ -352,3 +352,81 @@ def test_checksums_grow_a_full_header_over_a_stray_byte(tmp_path: Path) -> None:
     _same(torchfits.read(str(path)), torch.from_numpy(arr))
     result = torchfits.verify_checksums(str(path))
     assert result["present"] and result["ok"], result
+
+
+# A data unit cut inside its data is refused before anything is written.
+# CFITSIO completes the data unit a handle open for writing leaves, on close
+# or on a move to another HDU, writing the records the file lacks as zeros:
+# the file would then read as whole, its lost data as zeros. 1.4.0 wrote
+# those zeros from where the file ended, out of place, whether the edit was
+# made or raised: a cut table then read without an error, with zeros for
+# the rows it had lost.
+
+
+@pytest.fixture
+def image_cuts(tmp_path: Path) -> dict[str, str]:
+    path = tmp_path / "image.fits"
+    raw = _primary_image(np.arange(19 * BLOCK + 100, dtype=np.uint8), ("DROPME", 1))
+    path.write_bytes(raw + bytes(-len(raw) % BLOCK))
+    return {"whole": str(path), **_cuts(path)}
+
+
+IMAGE_EDITS: dict[str, Callable[[str], Any]] = {
+    "update_header": lambda p: torchfits.update_header(p, {"EDITED": 1}),
+    "update_header delete": lambda p: torchfits.update_header(p, delete="DROPME"),
+    "update_header rewrite": lambda p: torchfits.update_header(
+        p, {f"K{i:03d}": i for i in range(40)}
+    ),
+    "write_checksums": lambda p: torchfits.write_checksums(p),
+}
+
+TABLE_EDITS: dict[str, Callable[[str], Any]] = {
+    "update_header": lambda p: torchfits.update_header(p, {"EDITED": 1}, hdu=1),
+    "write_checksums": lambda p: torchfits.write_checksums(p, hdu=1),
+    "append_rows": lambda p: table.append_rows(
+        p, {"A": np.array([9], np.int32), "B": np.array([9.5])}
+    ),
+    "insert_rows": lambda p: table.insert_rows(
+        p, {"A": np.array([9], np.int32), "B": np.array([9.5])}, row=0
+    ),
+    "update_rows": lambda p: table.update_rows(
+        p, {"A": np.array([9], np.int32)}, (0, 1)
+    ),
+    "delete_rows": lambda p: table.delete_rows(p, 0),
+    "rename_columns": lambda p: table.rename_columns(p, {"A": "C"}),
+    "drop_columns": lambda p: table.drop_columns(p, ["B"]),
+}
+
+
+@pytest.mark.parametrize("name", list(IMAGE_EDITS))
+def test_edit_of_image_cut_inside_its_data_is_refused(
+    image_cuts: dict[str, str], name: str
+) -> None:
+    path = Path(image_cuts["data"])
+    before = path.read_bytes()
+    with pytest.raises(TruncatedFITSError, match="truncated") as info:
+        IMAGE_EDITS[name](str(path))
+    assert info.value.hdu == 0
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", list(TABLE_EDITS))
+def test_edit_of_table_cut_inside_its_data_is_refused(
+    table_cuts: dict[str, str], name: str
+) -> None:
+    path = Path(table_cuts["data"])
+    before = path.read_bytes()
+    with pytest.raises(TruncatedFITSError, match="truncated") as info:
+        TABLE_EDITS[name](str(path))
+    assert info.value.hdu == 1
+    assert path.read_bytes() == before
+
+
+def test_edit_of_the_hdu_before_a_cut_one_is_made(table_cuts: dict[str, str]) -> None:
+    path = Path(table_cuts["data"])
+    size = path.stat().st_size
+    torchfits.update_header(str(path), {"EDITED": 1}, hdu=0)
+    assert torchfits.read_header(str(path), hdu=0)["EDITED"] == 1
+    assert path.stat().st_size == size
+    with pytest.raises(TruncatedFITSError):
+        table.read(str(path), hdu=1)

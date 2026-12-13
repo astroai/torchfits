@@ -669,7 +669,9 @@ void TableReader::validate_physical_table_extent() const {
     const LONGLONG file_size = internal::checked_nonnegative_cast<LONGLONG>(
         st.st_size, "Invalid table geometry: physical file size");
     if (required > file_size) {
-        throw TableDataTruncated(
+        // DataUnitTruncated (fits_handle.h): the message keeps "Invalid table
+        // geometry", which the Python readers re-raise instead of falling back.
+        throw DataUnitTruncated(
             "Invalid table geometry: declared HDU data extent " +
             std::to_string(required) + " exceeds physical file size " +
             std::to_string(file_size),

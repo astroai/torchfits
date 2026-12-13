@@ -117,6 +117,7 @@ fitsfile* open_table_hdu_for_write(const char* filename, int hdu_num) {
         );
     }
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -1283,6 +1284,7 @@ void delete_rows(const char* filename, int hdu_num, long start_row, long num_row
     }
 
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -1384,6 +1386,7 @@ void rename_columns(const char* filename, int hdu_num,
     }
 
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -1486,6 +1489,7 @@ void drop_columns(const char* filename, int hdu_num, const std::vector<std::stri
     }
 
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -1540,6 +1544,7 @@ TableStreamWriter::TableStreamWriter(const std::string& filename, int hdu_num)
     }
     int hdu_type = 0;
     fits_movabs_hdu(fptr_, hdu_num + 1, &hdu_type, &status);
+    torchfits::refuse_cut_data_unit(fptr_, filename_);
     if (status == 0 && hdu_type != BINARY_TBL && hdu_type != ASCII_TBL) {
         close_file_ignore_status(fptr_);
         fptr_ = nullptr;

@@ -19,7 +19,7 @@ the built-in types shown, so an `except` clause on any of them catches it:
 | `torchfits.HDUTypeError` | an image HDU given to a table call (`read_nrows`, `read_colnames`, `read_table_info`, `table.*`, `read(mode="table")`) or a table HDU given to an image call (`read_shape`, `read(mode="image")`) | `TypeError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.KeywordNotFoundError` | `read_keys`, `header[key]` or `update_header(delete=/rename=)` names a keyword the HDU does not carry | `KeyError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, has an unparseable header, or is compressed as a whole in a format CFITSIO cannot read (zip, pack, LZH) | `OSError`, `RuntimeError`, `TorchFitsError` |
-| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy). A file that ends inside the fill after its last data unit holds all its data and reads | `FITSFormatError` |
+| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy); an edit made in place of such a data unit raises it before it writes. A file that ends inside the fill after its last data unit holds all its data, reads and takes edits | `FITSFormatError` |
 | `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see [Column errors](api-tables.md#column-errors) | `KeyError`, `ValueError`, `TorchFitsError` |
 | `UnsupportedURLSchemeError` | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones. Not exported: catch `ValueError` | `ValueError`, `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.TorchFitsError` | the base of every exception on this page; catches any error torchfits raises on purpose | `Exception` |
@@ -1332,6 +1332,7 @@ leaves the file unchanged:
 | `HISTORY`/`COMMENT` in `updates` (use `history=` / `comment=`), a keyword CFITSIO would rewrite (`BAD=K`), a non-finite float, non-ASCII text | `ValueError` |
 | a value of another type (a list, bytes, ...) | `TypeError` |
 | an HDU the file does not have | `HDUNotFoundError` |
+| an HDU whose data unit the file ends inside of (an interrupted download or copy) | `TruncatedFITSError` (attribute `hdu`) |
 | a whole-file compressed file (`.gz`, `.bz2`, `.Z`, `.zip`), a remote URL, or a path with a CFITSIO `[...]` filter | `ValueError`: decompress or download the file first |
 
 `update_header()`, [`write_checksums()`](#checksums) and

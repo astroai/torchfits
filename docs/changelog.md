@@ -81,13 +81,12 @@ dtypes. Those changes are listed under **Results that change** below.
   made in place that fails on such a read, or partway through a long write
   (a full disk), changes only the bytes it wrote before the failure; 1.4.0
   could also overwrite the rest of the 2880-byte record it failed in when
-  it closed the file. An edit of a file that ends inside a 2880-byte record
-  pads that record when it closes the file, as in 1.4.0, and an HDU
-  appended to such a file reads back; 1.4.0 wrote the appended records out
-  of place. A header that would have to grow over a data unit cut inside
-  its data raises and leaves the data as it was; 1.4.0 let the header grow,
-  and left a file that did not open, or whose data was wrong from the
-  record before the cut.
+  it closed the file. An edit made in place (`update_header`,
+  `write_checksums`, row and column edits) of an HDU whose data unit is cut
+  short raises `TruncatedFITSError` and changes nothing; 1.4.0 made the
+  edit, or raised, and could write zeros for the missing bytes, out of
+  place, when it closed the file: a cut table then read without an error,
+  with zeros for the rows it had lost.
 
 ### Highlights
 
@@ -230,6 +229,7 @@ results that change. The benchmark evidence for this release is published in
 - io: Stop a failed write from rewriting the record it failed in
 - io: Make the write after a failed one seek to its record
 - io: Edit in place a file that ends inside a 2880-byte record
+- io: Refuse an edit in place of a data unit cut short
 - table: Raise TruncatedFITSError for a cut table data unit
 - io: Check a compressed cutout against its table's extent
 - data: Fetch again a cached copy cut short in place (#298)

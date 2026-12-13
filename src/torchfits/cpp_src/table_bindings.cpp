@@ -826,11 +826,13 @@ void bind_table(nb::module_& m) {
     // A cut table raises torchfits.TruncatedFITSError, as a cut image or
     // header does (_hdu_lookup.format_error). Every table reader (read,
     // scan, where=, rows=, ...) meets this check, so callers catch one type
-    // for a cut file. RuntimeError if the error class cannot be imported.
+    // for a cut file; so does every edit made in place of a cut data unit
+    // (refuse_cut_data_unit, fits_handle.h). The translator is global to the
+    // module. RuntimeError if the error class cannot be imported.
     nb::register_exception_translator([](const std::exception_ptr& p, void*) {
         try {
             std::rethrow_exception(p);
-        } catch (const torchfits::TableDataTruncated& e) {
+        } catch (const torchfits::DataUnitTruncated& e) {
             try {
                 nb::object cls =
                     nb::module_::import_("torchfits._errors").attr("TruncatedFITSError");

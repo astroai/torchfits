@@ -2435,6 +2435,7 @@ void bind_fits(nb::module_& m) {
         FitsHandleGuard guard;
         guard.fptr = fptr;
         move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
         if (status != 0) {
             throw std::runtime_error("Could not move to HDU");
         }
@@ -2464,6 +2465,7 @@ void bind_fits(nb::module_& m) {
         FitsHandleGuard guard;
         guard.fptr = fptr;
         move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
         if (status != 0) {
             throw std::runtime_error("Could not move to HDU");
         }
@@ -2544,14 +2546,11 @@ void bind_fits(nb::module_& m) {
         }
         FitsHandleGuard guard;
         guard.fptr = fptr;
-        auto move_to_hdu = [](fitsfile* fptr, int hdu_num) {
-            int status = 0;
-            move_to_hdu_from_opened(fptr, hdu_num, &status);
-            if (status != 0) {
-                throw std::runtime_error("Could not move to HDU");
-            }
-        };
-        move_to_hdu(fptr, hdu_num);
+        move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
+        if (status != 0) {
+            throw std::runtime_error("Could not move to HDU");
+        }
 
         write_header_card_list(fptr, cards);
         guard.close_checked("writing FITS header cards");
@@ -2570,6 +2569,7 @@ void bind_fits(nb::module_& m) {
         FitsHandleGuard guard;
         guard.fptr = fptr;
         move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
         if (status != 0) {
             throw std::runtime_error("Could not move to HDU for header-key deletion");
         }
