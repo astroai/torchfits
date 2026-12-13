@@ -16,10 +16,15 @@ Train a convolutional neural network on real astronomical survey data: Galaxy Zo
 | **Image Cutouts** | [DESI Legacy Survey `fits-cutout`](https://www.legacysurvey.org/viewer/fits-cutout) ($g, r, z$ bands, $64 \times 64$ pixels) |
 
 ```bash
-# Fetch sample Galaxy Zoo catalog and download Legacy Survey cutouts
+# Fetch the Galaxy Zoo catalog (with the other example samples)
 bash scripts/fetch_example_samples.sh
+# Download up to GZ_N (default 200) Legacy Survey cutouts, then train
 python examples/example_ml_galaxyzoo_legacy.py
 ```
+
+The script trains for one epoch on the CPU (`num_workers=0`, batches of 16,
+the pipeline below as the dataset's `transform=`). The snippets below show the
+same pipeline set up for a GPU.
 
 ### 1. Preprocessing Pipeline & Dataset Setup
 
@@ -55,7 +60,7 @@ transform = Compose(
 dataset = FitsImageDataset(
     file_paths,
     hdu=0,
-    labels=target_labels,  # 0: Spiral, 1: Elliptical
+    labels=target_labels,  # 1: spiral, 0: elliptical
 )
 
 # 3. Batches arrive on the GPU and are preprocessed there, per image and band
@@ -94,14 +99,17 @@ model = GalaxyClassifier().cuda()
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 criterion = torch.nn.CrossEntropyLoss()
 
-# Training epoch: images and labels are already on the GPU
-model.train()
-for images, labels in loader:
-    optimizer.zero_grad()
-    outputs = model(images)
-    loss = criterion(outputs, labels)
-    loss.backward()
-    optimizer.step()
+# Training epoch: images and labels are already on the GPU. The loader has
+# num_workers=4, so iterate it under the __main__ guard (spawned workers
+# re-import this module).
+if __name__ == "__main__":
+    model.train()
+    for images, labels in loader:
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
 ```
 
 ![Lupton RGB sample of Legacy Survey galaxy cutouts](assets/gallery/ml_gz_class_grid.png)
@@ -169,13 +177,20 @@ from torchfits.data import FitsImageDataset, discover_bands
 
 for info in discover_bands("cutout_000.fits"):
     print(info.name, info.role, info.shape, info.zeropoint)
-# G flux (32, 32) 26.0 / G_IVAR ivar (32, 32) None / G_DQ mask (32, 32) None
+# G flux (32, 32) 26.0
+# G_IVAR ivar (32, 32) None
+# R flux (32, 32) 26.0
+# ...
+# Z_DQ mask (32, 32) None
 
 dataset = FitsImageDataset.from_bands("cutout_*.fits", labels=labels)
 dataset.band_zeropoints()  # {'G': 26.0, 'R': 26.0, 'Z': 26.0}
 ```
 
-`from_bands` decodes a `*_DQ` bitfield into a validity mask (`bad_bits=` names the fatal bits); see [Masks](api-transforms.md#masks).
+`from_bands` decodes a `*_DQ` bitfield into a validity mask: by default any
+set bit is fatal, and `bad_bits=` restricts that to the bits you name (the
+script's frames carry a benign bit 10 next to a fatal bit 2); see
+[Masks](api-transforms.md#masks).
 
 ### 2. Preprocess with masks and IVAR intact
 

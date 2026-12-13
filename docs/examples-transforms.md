@@ -118,19 +118,26 @@ from torchfits.transforms import AsymmetricSigmaClip, SigmaClip
 flux = torch.randn(100, dtype=torch.float32)
 
 # Symmetric rejection for 1D series (dim=(-1,))
-clipped_symmetric = SigmaClip(n_sigma=3.0, dim=(-1,))(flux)
+clipped_symmetric = SigmaClip(n_sigma=4.0, dim=(-1,))(flux)
 
-# Asymmetric rejection (e.g. strict lower clipping for dips, relaxed upper clipping for flares)
-clipped_asymmetric = AsymmetricSigmaClip(n_low=2.5, n_high=5.0, dim=(-1,))(flux)
+# Asymmetric rejection: a wide lower limit keeps transit dips, a tight upper
+# limit clips upward spikes (cosmic rays, glitches)
+clipped_asymmetric = AsymmetricSigmaClip(n_low=5.0, n_high=3.0, dim=(-1,))(flux)
 ```
+
+The figures below apply these two calls to a synthetic transit light curve
+with upward spikes.
 
 ### Symmetric Sigma Clipping
 ![Light-curve symmetric sigma clipping](assets/gallery/lightcurve_sigma_clip.png)
 
-### Asymmetric Sigma Clipping (Flare / Transit isolation)
+### Asymmetric Sigma Clipping (keep transits, clip spikes)
 ![Light-curve asymmetric sigma clipping](assets/gallery/lightcurve_asymmetric_sigma_clip.png)
 
-Corresponding script: [`example_time_series.py`](published-examples/example_time_series.py).
+Corresponding scripts: [`example_time_series.py`](published-examples/example_time_series.py)
+(a transit light curve written to and read back from a FITS table, then
+clipped) and [`gallery_tables_lc.py`](published-examples/gallery_tables_lc.py)
+(the figures).
 
 ---
 
@@ -207,6 +214,6 @@ model_input = augment(batch)
 ```
 
 To write your own transform, see
-[Writing a custom transform](api-transforms.md#writing-a-custom-transform).
-
-Corresponding script: [`example_custom_transform.py`](published-examples/example_custom_transform.py).
+[Writing a custom transform](api-transforms.md#writing-a-custom-transform);
+its runnable version is
+[`example_custom_transform.py`](published-examples/example_custom_transform.py).

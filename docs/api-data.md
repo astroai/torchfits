@@ -116,8 +116,8 @@ loader = make_loader(ds, batch_size=32, num_workers=4)
 | `mmap` | `bool` or `str` | `"auto"` | `"auto"`: images read with `pread`, tables mapped; `True` / `False` force one path |
 | `add_channel_dim` | `bool` | `False` | Prepend channel dim for 2D |
 | `cache_dir` | `str` or `Path` or `None` | `None` | Override remote prefetch directory |
-| `mask_is_dq` | `bool` | `False` | Decode `mask_hdu` as a FITS `DQ` bitfield via `mask_from_dq` |
-| `bad_bits` | `int` or `sequence` or `None` | `None` | Fatal DQ bit positions; default treats any non-zero value as invalid |
+| `mask_is_dq` | `bool` | `False` | Keyword-only. Decode `mask_hdu` as a FITS `DQ` bitfield via `mask_from_dq` |
+| `bad_bits` | `int` or `sequence` or `None` | `None` | Keyword-only. Fatal DQ bit positions; default treats any non-zero value as invalid |
 | `return_label` | `bool` or `None` | `None` | Keyword-only. `None`/`True`: items are `(payload, label)`; `False`: the payload alone (cannot be combined with `labels` / `label_key`) |
 | `cache_layout` | `"blocks"`, `"fits"` or `None` | `None` | Keyword-only. Read each file through a [decoded cache entry](api-remote.md#decoded-cache-layouts), derived on first use, so warm epochs do no tile decompression: `"blocks"` maps native-endian arrays (no decode, scaling or byte swap), `"fits"` reads an uncompressed FITS copy. Items are identical to plain reads |
 
@@ -151,11 +151,13 @@ shape `[1, H, W]`, so `mask[0]` is channel 0 rather than row 0.
 
 ## `FitsImageDataset` / `FitsCubeDataset`
 
-Subclasses of `FitsTensorDataset` — same constructor signature and returns,
-with two defaults changed:
+Subclasses of `FitsTensorDataset` with the same options and returns. Pass
+every option after `hdu` by keyword: the positional order differs.
 
 - **Image** — 2D; `add_channel_dim=True` by default; multi-band HDUs → `[C,H,W]`.
-- **Cube** — 3D+; `add_channel_dim=False` by default; adds `slice_index`.
+- **Cube** — 3D+; `add_channel_dim=False` (as in `FitsTensorDataset`); adds
+  `slice_index` and `spectral_slice`, the only parameters accepted
+  positionally after `hdu`.
 
 ```python
 from torchfits.data import FitsImageDataset, FitsCubeDataset
@@ -170,8 +172,8 @@ cubes = FitsCubeDataset("cubes/*.fits", hdu=0, slice_index=None)
 | `hdu` | `int` or `str` or `sequence` | `0` | Flux HDU(s); multi → channel stack; must be non-empty |
 | `add_channel_dim` | `bool` | `True` (Image) / `False` (Cube) | Prepend channel dim for rank-2 payloads |
 | `slice_index` | `int` or `None` | `None` (`Cube` only) | Index the leading (spectral) axis after read; must be `>= 0` |
-| `spectral_slice` | `(int, int)` or `None` | `None` (`Cube` only) | Half-open spectral/channel window on the leading axis; mutually exclusive with `slice_index` |
-| `ivar_hdu` / `mask_hdu` / `label_key` / `labels` / `transform` / `device` / `mmap` / `cache_dir` / `cache_layout` | — | see `FitsTensorDataset` | Passed through unchanged |
+| `spectral_slice` | `(int, int)` or `None` | `None` (`Cube` only) | Half-open spectral/channel window `(start, stop)` on the leading axis, `0 <= start < stop`; mutually exclusive with `slice_index` |
+| `ivar_hdu` / `mask_hdu` / `label_key` / `labels` / `transform` / `device` / `mmap` / `cache_dir` / `mask_is_dq` / `bad_bits` / `return_label` / `cache_layout` | — | see `FitsTensorDataset` | Keyword-only. Passed through unchanged |
 
 Every dataset in `torchfits.data` refuses an empty selection (`paths must be
 non-empty`, `hdu sequence must be non-empty`, `cutouts must be non-empty`);
@@ -245,9 +247,10 @@ override, `bad_bits=` to name the fatal bits); mixing `*_DQ` and `*_MASK`
 companions across bands is rejected as ambiguous. Each band is read from
 `BandInfo.selector`: its `EXTNAME` when that names it alone, else its HDU index
 (companions are matched on `BandInfo.extver`). Zeropoints come from
-`PHOTZEROPOINT`, `PHOTZP`,
-`ZP`, `MAGZERO`, `MAGZP`, `ABMAGZERO` or `ZEROPOINT` (first present wins;
-`ZP` and friends are read as HIERARCH where needed):
+`PHOTZEROPOINT`, `PHOTZP`, `ZP`, `MAGZERO`, `MAGZP`, `ABMAGZERO` or
+`ZEROPOINT`, checked in that order: the first card with a numeric value wins
+(a non-numeric one is skipped). `PHOTZEROPOINT`, longer than eight
+characters, is a `HIERARCH` card:
 
 ```python
 zp = discover_bands("mosaic.fits")[0].zeropoint
@@ -257,9 +260,11 @@ counts_to_flux = 10 ** (-0.4 * zp)
 ds.band_zeropoints()  # {'G': 25.3, 'R': 25.1, 'Z': 24.8}
 ```
 
-`BandInfo.flux_scale(exptime_normalized=False)` returns that factor divided by
-`EXPTIME` for flux per second. Feed it to
-[`AffineTransform`](api-transforms.md) to apply it inside a pipeline.
+`BandInfo.flux_scale()` returns that factor (`None` when the band has no
+zeropoint); `flux_scale(exptime_normalized=False)` (keyword-only) divides it
+by `EXPTIME` for flux per second, and raises `ValueError` when the header has
+no positive `EXPTIME`. Feed it to [`AffineTransform`](api-transforms.md) to
+apply it inside a pipeline.
 
 ---
 
@@ -307,12 +312,14 @@ legacy = FitsMultiBandDataset(samples, [g])
 | `bands` | `list[Band]` | *(required)* | One `Band` per output channel, in order |
 | `transform` | `callable` or `None` | `None` | Applied to each assembled payload |
 | `labels` | `list[int]` or `None` | `None` | One label per sample |
-| `return_label` | `bool` or `None` | `None` | `None`: items are `(payload, label)` exactly when `labels=` is given |
+| `return_label` | `bool` or `None` | `None` | `None`: items are `(payload, label)` exactly when `labels=` is given; `True` without `labels=` raises `ValueError` |
 | `keep_dq` | `bool` | `False` | Also return the raw DQ bitfields under `"dq"` (zeros for a band without one), e.g. for augmentations that carry them |
 | `device` | `str` | `"cpu"` | Torch device |
 | `mmap` | `bool` or `str` | `True` | `"auto"`: images read with `pread`, tables mapped; `True` / `False` force one path |
 | `cache_dir` | `str` or `Path` or `None` | `None` | Override remote prefetch directory |
 | `cache_layout` | `"blocks"`, `"fits"` or `None` | `None` | Keyword-only. Read each of the sample's files through a [decoded cache entry](api-remote.md#decoded-cache-layouts), as in `FitsTensorDataset` (one entry per file, multi-file samples included). Items are identical to plain reads |
+
+Every parameter after `bands` is keyword-only.
 
 **`Band(name, sci, *, ivar=None, variance=None, sigma=None, mask=None,
 dq=None, file=None, bad_bits=None)`.** Each plane is an HDU index, an
@@ -377,12 +384,12 @@ ds = FitsSpectrumDataset(
 | `hdu` | `int` or `str` or `sequence` | `0` | IMAGE flux HDU(s), one per arm |
 | `ivar_hdu` | same arity as `hdu` (one entry per arm) | `None` | Companion inverse-variance IMAGE HDUs; a single shared HDU raises `ValueError` |
 | `mask_hdu` | same arity as `hdu`, or one shared HDU | `None` | Companion mask IMAGE HDUs per arm |
-| `column` | `str` or `None` | `None` | Table flux column (mutually exclusive with `hdu` image path) |
+| `column` | `str` or `None` | `None` | Table flux column, read from the table HDU `hdu` (then one integer index, e.g. `hdu=1`; the default `0` is the primary HDU). Companions then come from the `*_column` parameters; an `*_hdu` companion raises `ValueError` |
 | `ivar_column` | `str` or `None` | `None` | Table ivar column |
 | `mask_column` | `str` or `None` | `None` | Table mask / DQ column |
 | `wavelength_hdu` / `wavelength_column` | same arity as `hdu`, or one shared HDU | `None` | Parallel wavelength array, attached as `payload["wavelength"]`; with `row=`, a 1-D wavelength HDU is the grid every row shares (DESI `B_WAVELENGTH`) |
-| `mask_is_dq` | `bool` | `False` | Read the mask extension/column as a FITS `DQ` bitfield and return a boolean validity mask |
-| `bad_bits` | `int` or `sequence` or `None` | `None` | Bit positions passed to `mask_from_dq` when `mask_is_dq=True` (default: any non-zero DQ value is invalid) |
+| `mask_is_dq` | `bool` | `False` | Keyword-only. Read the mask extension/column as a FITS `DQ` bitfield and return a boolean validity mask; needs `mask_hdu=` or `mask_column=` |
+| `bad_bits` | `int` or `sequence` or `None` | `None` | Keyword-only. Bit positions passed to `mask_from_dq` when `mask_is_dq=True` (default: any non-zero DQ value is invalid) |
 | `label_key` / `labels` | `str` / `list[int]` or `None` | `None` | Per-file classification labels |
 | `row` | `int` or `None` | `None` | Row index into a DESI-style `[nspec, nwave]` HDU/column; the HDU must have rank ≥ 2, otherwise this raises `ValueError` |
 | `layout` | `str` | `"dict"` | `"dict"`, `"stack"`, or `"concat"` |
@@ -423,7 +430,7 @@ ds = FitsSpectrumIterableDataset(
 | `row` | `int` or `None` | `None` | Optional row index within multi-spectrum HDUs |
 | `layout` | `str` | `"dict"` | Layout format: `"dict"`, `"stack"`, or `"concat"` |
 | `mask_column` / `wavelength_column` / `wavelength_hdu` | `str` / `str` / HDU spec or `None` | `None` | Same companions as `FitsSpectrumDataset` |
-| `mask_is_dq` / `bad_bits` | `bool` / sequence or `None` | `False` / `None` | Interpret the mask source as a `DQ` bitfield |
+| `mask_is_dq` / `bad_bits` | `bool` / sequence or `None` | `False` / `None` | Keyword-only. Interpret the mask source as a `DQ` bitfield |
 | `label_key` / `labels` | `str` / `list[int]` or `None` | `None` | Per-file labels; items become `(payload, label)` |
 | `transform` / `device` / `mmap` / `cache_dir` | | `None` / `"cpu"` / `"auto"` / `None` | As in `FitsSpectrumDataset` |
 | `shuffle` / `seed` | `bool` / `int` | `False` / `0` | Shuffle file order per epoch, from this base seed |
@@ -521,7 +528,7 @@ ds = FitsTableDataset(
     hdu=1,
     columns=["RA", "DEC", "MAG_G"],
     where="MAG_G < 20",  # predicate pushdown at load time
-    labels=[0, 1, 0, 1, 0, 1],  # optional per-row labels (default 0)
+    labels=None,  # or one int per row that where= keeps (default label 0)
     transform=None,
 )
 ```
@@ -532,7 +539,7 @@ ds = FitsTableDataset(
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Column names (None = all) |
 | `where` | `str` or `None` | `None` | SQL-like predicate for row filtering |
-| `labels` | `list[int]` or `None` | `None` | Per-row integer labels (default 0 when omitted) |
+| `labels` | `list[int]` or `None` | `None` | Per-row integer labels (default 0 when omitted); one per row that `row_slice=` and `where=` keep, else `ValueError` |
 | `transform` | `callable` or `None` | `None` | Applied to each row dict |
 | `device` | `str` | `"cpu"` | Torch device |
 | `mmap` | `bool` or `str` | `"auto"` | Memory-mapped reads |
@@ -637,13 +644,13 @@ ds = FitsTableIterableDataset(
 | `columns` | `list[str]` or `None` | `None` | Column projection |
 | `where` | `str` or `None` | `None` | SQL-like predicate |
 | `batch_size` | `int` | `65536` | Rows per internal scan batch |
-| `as_batches` | `bool` | `False` | Yield `dict[str, Tensor]` chunks of rows instead of one dict per row; character and bit columns are omitted |
+| `as_batches` | `bool` | `False` | Keyword-only. Yield `dict[str, Tensor]` chunks of rows instead of one dict per row; character and bit columns are omitted |
 | `row_slice` | `slice`, `(start, stop)` or `None` | `None` | Keyword-only. Stream only this 0-based table row window (applied before `where=`); workers and ranks shard the window |
 | `cache_layout` | `"blocks"`, `"fits"` or `None` | `None` | Keyword-only. Read through a decoded cache entry, as in `FitsTableDataset` |
 | `transform` | `callable` or `None` | `None` | Applied to each row dict (or each chunk when `as_batches=True`) |
 | `device` | `str` | `"cpu"` | Torch device |
 | `mmap` | `bool` or `str` | `"auto"` | Memory-mapped reads |
-| `shuffle_buffer_size` | `int` or `None` | `None` | Reservoir shuffle of rows (per-row mode only) |
+| `shuffle_buffer_size` | `int` or `None` | `None` | Reservoir shuffle of rows (per-row mode only: `ValueError` with `as_batches=True`) |
 | `seed` | `int` | `0` | Base seed for the shuffle buffer |
 | `rank` / `world_size` | `int` or `None` | `None` | Distributed shard; `None` resolves automatically (see [Distributed & Worker Sharding](#distributed-worker-sharding)) |
 
@@ -771,9 +778,9 @@ Use a plain `DataLoader` when you already own `collate_fn` or samplers. See
 | `device_transform` | `callable` or `None` | `None` | Keyword-only. Applied to each batch on the device after the copy (needs `device`); a `(payload, label)` batch (a tuple, or the two-item list a default-collating `DataLoader` yields) passes only the payload |
 | `non_blocking` | `bool` | `True` | Keyword-only. Asynchronous host-to-device copies |
 | `prefetch_depth` | `int` | `1` | Keyword-only. Batches copied ahead of the one in use |
-| `pad` | `bool` | `False` | Keyword-only. Pad variable-shape samples and add a validity mask (see [`fits_collate_fn`](#fits_collate_fn)) |
+| `pad` | `bool` | `False` | Keyword-only. Pad variable-shape samples and add a validity mask (see [`fits_collate_fn`](#fits_collate_fn)); needs a `batch_size` |
 | `pad_value` | `float` | `0.0` | Keyword-only. Fill value for padded flux |
-| `bucket_by` | sequence, `callable` or `None` | `None` | Keyword-only. One key per index (or `index -> key`); each batch holds one key only (see [`ShapeBucketBatchSampler`](#shapebucketbatchsampler)); map-style only |
+| `bucket_by` | sequence, `callable` or `None` | `None` | Keyword-only. One key per index (or `index -> key`); each batch holds one key only (see [`ShapeBucketBatchSampler`](#shapebucketbatchsampler)); map-style only, needs a `batch_size` |
 | `seed` | `int` or `None` | `None` | Keyword-only. Seeds the shuffle order and, through it, each worker's `torch` / `random` / NumPy seeds |
 | `stage` | `bool` or path | `False` | Keyword-only. Stage the dataset's `files` (pinned) before the first epoch and point the dataset at the local copies; see [`make_loader(stage=...)`](api-remote.md#stage) |
 | `**loader_kwargs` | | | Passed to `DataLoader` (`collate_fn` defaults to `fits_collate_fn`) |
@@ -956,8 +963,12 @@ trace.
 
 ## `FitsStagedCutoutIterableDataset`
 
-Asynchronous staged cutout extraction for massive astronomical survey mosaics (CFHT MegaCam, HSC, Rubin LSST, MegaPipe).
-Downloads remote mosaics to fast ephemeral scratch (e.g. `$SLURM_TMPDIR`), samples $K$ random stamps rapidly using `open_subset_reader`, and automatically deletes the staged file upon completion.
+Streams random cutouts from large survey mosaics (CFHT MegaCam, HSC, Rubin,
+MegaPipe). Each remote mosaic is downloaded to local scratch (e.g.
+`$SLURM_TMPDIR`), the next two in the background while the current one is
+sampled; `cutouts_per_file` random windows are read from it with
+`open_subset_reader`, and with `cleanup=True` the staged copy is deleted once
+its cutouts have been read. Local files are read in place.
 
 ```python
 from torchfits.data import FitsStagedCutoutIterableDataset
@@ -966,7 +977,7 @@ ds = FitsStagedCutoutIterableDataset(
     paths=["https://archive.org/mosaic1.fits", "https://archive.org/mosaic2.fits"],
     cutouts_per_file=500,  # 500 cutouts sampled per staged mosaic
     cutout_size=(128, 128),
-    staging_dir=None,  # Auto-detects $SLURM_TMPDIR, $TMPDIR, or scratch
+    staging_dir=None,  # torchfits_staging under $SLURM_TMPDIR, $TMPDIR or the system temp dir
     cleanup=True,  # Delete staged mosaic when finished sampling
     shuffle_buffer_size=1000,  # Mix stamps across mosaics in-flight
 )
@@ -976,13 +987,13 @@ ds = FitsStagedCutoutIterableDataset(
 |---|---|---|---|
 | `paths` | `str` or `list[str]` | *(required)* | Mosaic file paths or remote URLs |
 | `cutouts_per_file` | `int` | `100` | Number of cutouts to sample per mosaic; must be `>= 1` |
-| `cutout_size` | `int` or `tuple[int, int]` | `128` | Output cutout dimensions `(H, W)` |
+| `cutout_size` | `int` or `tuple[int, int]` | `128` | Output cutout dimensions `(H, W)`; positive |
 | `hdu` | `int` or `str` or `sequence` | `0` | Primary/flux HDU(s); sequence stacks channels |
 | `ivar_hdu` | `int` or `str` or `sequence` or `None` | `None` | Companion inverse variance HDU(s) |
 | `mask_hdu` | `int` or `str` or `sequence` or `None` | `None` | Companion mask HDU(s) |
 | `mask_is_dq` / `bad_bits` | `bool` / sequence or `None` | `False` / `None` | Interpret the mask source as a `DQ` bitfield |
-| `staging_dir` | `str` or `Path` or `None` | `None` | Ephemeral scratch directory (defaults to `$SLURM_TMPDIR` / `$TMPDIR`) |
-| `cleanup` | `bool` | `True` | Automatically delete downloaded mosaic after sampling |
+| `staging_dir` | `str` or `Path` or `None` | `None` | Scratch directory for downloads; `None` uses `torchfits_staging` under `$SLURM_TMPDIR`, else `$TMPDIR`, else the system temporary directory |
+| `cleanup` | `bool` | `True` | Delete each downloaded mosaic after sampling (each iterator stages into its own subdirectory, removed when it ends); `False` keeps the copies for reuse across epochs |
 | `cutout_generator` | `callable` or `None` | `None` | Custom spatial coordinate sampler `(height, width, ch, cw) -> (x1, y1, x2, y2)` |
 | `transform` | `callable` or `None` | `None` | Applied to each cutout tensor or companion dict |
 | `device` | `str` | `"cpu"` | Torch device |
@@ -992,25 +1003,31 @@ ds = FitsStagedCutoutIterableDataset(
 | `seed` | `int` | `0` | Base seed for the shuffles and the default cutout sampler |
 | `rank` / `world_size` | `int` or `None` | `None` | Distributed shard; `None` resolves automatically (see [Distributed & Worker Sharding](#distributed-worker-sharding)) |
 
-Every flux band and every `ivar_hdu` / `mask_hdu` companion must have the
-same shape as the first flux band; a misaligned file raises `ValueError` when
-it is reached. Closing an iterator early cancels its look-ahead downloads.
+Every parameter after `mask_hdu` is keyword-only. Every flux band and every
+`ivar_hdu` / `mask_hdu` companion must have the same shape as the first flux
+band; a misaligned file raises `ValueError` when it is reached. Closing an
+iterator early cancels its look-ahead downloads.
 
 ---
 
 ## Distributed & Worker Sharding
 
-torchfits iterable datasets natively partition across both **multi-process DataLoader workers** and **multi-GPU / multi-node distributed training** (`rank` and `world_size`).
+torchfits iterable datasets partition their work across both **multi-process DataLoader workers** and **multi-GPU / multi-node distributed training** (`rank` and `world_size`).
 
-### Automatic Coordinate Resolution
-When `rank` and `world_size` are omitted, torchfits automatically checks:
+### Resolving `rank` and `world_size`
+
+When `rank` and `world_size` are omitted, torchfits checks, in order:
+
 1. Cluster environment variables, first present wins. Rank: `RANK` (`torchrun`, DeepSpeed, FSDP), `SLURM_PROCID` (SLURM), then `LOCAL_RANK`. World size: `WORLD_SIZE`, `SLURM_NTASKS`, then `SLURM_NPROCS`.
-2. `torch.distributed` process group (if initialized).
-3. Single-worker fallback (`rank=0, world_size=1`).
+2. The `torch.distributed` process group, if initialized.
+3. The single-process fallback (`rank=0, world_size=1`).
 
-### 2-Level Strided Sharding
-1. **Rank Sharding**: Datasets first partition files across distributed ranks: `files[rank::world_size]`. Each GPU or node processes a disjoint subset of files.
-2. **Worker Sharding**: Within each rank, the rank's subset is partitioned across DataLoader workers:
+A pair outside `0 <= rank < world_size` raises `ValueError`.
+
+### Two-level sharding
+
+1. **Ranks**: the file datasets first partition files across distributed ranks, `files[rank::world_size]`, so each GPU or node reads a disjoint subset of files.
+2. **Workers**: within each rank, the rank's subset is split into one contiguous slice per DataLoader worker:
    ```
    per_worker = total // num_workers
    remainder  = total %  num_workers
@@ -1018,15 +1035,18 @@ When `rank` and `world_size` are omitted, torchfits automatically checks:
    size       = per_worker + (1 if worker_id < remainder else 0)
    ```
 
-Every file is seen exactly once across the entire cluster without duplication.
+Every file is seen exactly once across the cluster. `FitsTableIterableDataset`
+splits rows instead: each (rank, worker) pair reads one contiguous, near-equal
+row range.
 
-### Reservoir Shuffle Buffer
+### Reservoir shuffle buffer
+
 Because streaming datasets do not load all samples into memory at once, setting `shuffle_buffer_size=N` enables an $O(N)$ streaming reservoir shuffle. Incoming items from the dataset stream are mixed with past items in a rolling buffer, yielding pseudo-random batches across files and mosaics.
 
 The buffer is re-seeded every epoch, so each epoch mixes differently. It is a
 *reservoir* shuffle, not a uniform permutation: an item's chance of landing in
 a given output slot rises with its position in the stream, which is the
-standard streaming trade-off (measured here over 20,000 seeds with $N=8$ and
-buffer 3: the last input item ended up in the final slot 33.6% of the time,
-the first 4.4%). The buffer size is therefore the shuffle window — raise it
-towards the dataset size when you need a stronger mix, at $O(N)$ memory.
+standard streaming trade-off (measured over 20,000 seeds with 8 items and a
+buffer of 3: the last input item ended up in the final slot 33.6% of the
+time, the first 4.4%). The buffer size is therefore the shuffle window — raise
+it towards the dataset size when you need a stronger mix, at $O(N)$ memory.

@@ -67,9 +67,9 @@ For the **nonlinear stretches** — `ArcsinhStretch`, `LogStretch`, `SqrtStretch
 pass `propagate_ivar=True` to propagate `ivar` by the delta method
 (`ivar / (df/dx)²`). For `SqrtStretch` on Poisson counts (`var(x) = x`) this
 recovers the classic variance-stabilised constant `ivar = 4`. Where a stretch
-clamps — `LogStretch`/`SqrtStretch` below zero — the map is locally flat and the
-output no longer constrains the input, so `ivar` is set to `0` there instead of
-a spuriously finite value.
+clamps — `LogStretch`/`SqrtStretch` at or below zero — the map is locally flat
+and the output no longer constrains the input, so `ivar` is set to `0` there
+instead of a spuriously finite value.
 
 Left at the default (`False`), a companion `ivar` is passed through unchanged
 and a warning fires **once per instance**, because it no longer strictly
@@ -115,8 +115,9 @@ payload that already declares a state, so `FITSHeaderScale` on a `STORED`
 payload yields a `PHYSICAL` one and a second `FITSHeaderScale` in the same
 pipeline raises instead of scaling twice. `inverse()` accepts what its own
 `forward()` produced and restores the state it consumed, so
-`t.inverse(t(payload))` round-trips. Payloads that never declared a state are
-left exactly as they were (no `state` key is added).
+`t.inverse(t(payload))` round-trips. The exception is `FITSHeaderNormalize`,
+whose `inverse()` removes the declared state instead. Payloads that never
+declared a state are left exactly as they were (no `state` key is added).
 
 Flux-scaling transforms (the normalizers, `BackgroundSubtract`,
 `MeshBackgroundSubtract`, `FITSHeaderNormalize`) accept `STORED`, `PHYSICAL`
@@ -170,12 +171,12 @@ Transforms run on whatever device the input lives on (CPU, CUDA, MPS) and
 never read a value back to the host on the way: no `.item()`, no
 `.cpu()`, no Python branch on a tensor value and no output whose shape depends
 on the data, so a pipeline never stalls the device queue. Iterative clips
-(`SigmaClip`, the per-tile clip of `MeshBackgroundSubtract`, IRAF zscale)
-stop early once nothing changes only for CPU tensors, where checking is free;
-on an accelerator they run their fixed number of passes, which gives the
-same result. Sampled statistics (below) use a fixed seed, so every transform
-is deterministic: the same input gives the same output on every call and
-every device.
+(`SigmaClip`, the per-tile clip of `MeshBackgroundSubtract`) stop early once
+nothing changes only for CPU tensors, where checking is free; on an
+accelerator they run their fixed number of passes, which gives the same
+result. IRAF zscale always runs its five passes. Sampled statistics (below)
+use a fixed seed, so every transform is deterministic: the same input gives
+the same output on every call and every device.
 
 ### Missing data, NaN and dtypes
 
@@ -279,7 +280,7 @@ same tensor passes.
 | `RandomFlip`, `RandomRot90`, `RandomDihedral` | Yes — undo the last draw (a `Payload` carries its own) |
 | `Rebin` | A flux-conserving upsampling: `Rebin()(Rebin().inverse(y)) == y` |
 | `RandomCrop`, `RandomCutout`, `IvarNoise` | No |
-| Any transform you instantiate but never call `forward()` on | Raises `RuntimeError` (there are no cached limits yet) |
+| A data-dependent transform (the normalizers, `BackgroundSubtract`, `MeshBackgroundSubtract`, `RandomFlip` / `RandomRot90` / `RandomDihedral`, `FITSHeaderNormalize(scale_floats=True)` on a float header) before any `forward()` on this thread | Raises `RuntimeError` (no cached statistics yet); stretches, `AffineTransform`, `FITSHeaderScale` and `Rebin` need no prior `forward()` |
 
 Every transform traces under `torch.compile` without a graph break (also
 inside `Compose` and on `Payload` input); the once-per-instance `ivar`
@@ -292,7 +293,7 @@ warning is only issued outside a compiled region.
 Stateless, with analytic inverses. `LogStretch` / `SqrtStretch` clamp
 negative input to zero, so their inverse cannot recover negatives.
 
-### `ArcsinhStretch(a=1.0)`
+### `ArcsinhStretch(a=1.0, *, propagate_ivar=False)`
 
 Lupton+ (2004) arcsinh stretch — LSST/SDSS standard.
 
@@ -302,14 +303,14 @@ $$\text{output} = \frac{\operatorname{arcsinh}(a \cdot x)}{\operatorname{arcsinh
 
 | Param | Default | Description |
 |---|---|---|
-| `a` | `1.0` | Softening parameter — smaller values are more linear near zero |
-| `propagate_ivar` | `False` | Delta-method propagation of a companion `ivar` |
+| `a` | `1.0` | Softening parameter — smaller values are more linear near zero; must be > 0 |
+| `propagate_ivar` | `False` | Keyword-only. Delta-method propagation of a companion `ivar` |
 
 !!! info "When to use"
     The default choice for astronomical image display. Handles the huge dynamic
     range of sky images gracefully — stars and galaxies both remain visible.
 
-### `LogStretch(a=1000.0, eps=1e-9)`
+### `LogStretch(a=1000.0, eps=1e-9, *, propagate_ivar=False)`
 
 Logarithmic stretch for heavy-tailed flux distributions. Negative input is
 clamped to zero (inverse cannot recover negatives).
@@ -320,15 +321,15 @@ $$\text{output} = \frac{\log_{10}(1 + a \cdot \max(x, 0))}{\log_{10}(1 + a)}$$
 
 | Param | Default | Description |
 |---|---|---|
-| `a` | `1000.0` | Scale factor before log — larger compresses low flux more gently |
-| `eps` | `1e-9` | Floor to prevent log(0) |
-| `propagate_ivar` | `False` | Delta-method propagation of a companion `ivar` |
+| `a` | `1000.0` | Scale factor before log — larger compresses low flux more gently; must be > 0 |
+| `eps` | `1e-9` | Floor on the log argument; since that argument is `1 + a·max(x, 0) ≥ 1`, it only matters for pathological input |
+| `propagate_ivar` | `False` | Keyword-only. Delta-method propagation of a companion `ivar` |
 
 !!! info "When to use"
     When you need stronger compression than arcsinh, e.g., for very wide-field
     images with bright stars and faint diffuse emission.
 
-### `SqrtStretch()`
+### `SqrtStretch(*, propagate_ivar=False)`
 
 Square-root stretch — stabilizes Poisson variance. Negative input is clamped
 to zero (inverse cannot recover negatives).
@@ -339,7 +340,7 @@ $$\text{output} = \sqrt{\max(x, 0)}$$
 
 | Param | Default | Description |
 |---|---|---|
-| `propagate_ivar` | `False` | Delta-method propagation of a companion `ivar`; for Poisson counts (`ivar = 1/x`) the stretched data then carry a near-constant `ivar ≈ 4` |
+| `propagate_ivar` | `False` | Keyword-only. Delta-method propagation of a companion `ivar`; for Poisson counts (`ivar = 1/x`) the stretched data then carry a near-constant `ivar ≈ 4` |
 
 !!! info "When to use"
     Quick and simple. Good default for photon-counting data where Poisson
@@ -385,9 +386,10 @@ $$\text{output} = \frac{x - z_1}{z_2 - z_1}$$
 !!! note "Proxy vs IRAF limits"
     `algorithm="proxy"` is fast but is *not* IRAF's algorithm. Pass
     `algorithm="iraf"` for astropy-parity zscale limits (thin sampling,
-    iterative `krej=2.5` rejection); it is still fully differentiable-free and
-    runs on GPU, just slower. `zscale_limits(x, algorithm="iraf")` exposes the
-    raw limits.
+    iterative `krej=2.5` rejection); it runs on the same devices without a
+    host synchronisation, just slower. Neither algorithm passes gradients
+    through the limits (they are computed under `torch.no_grad()`).
+    `zscale_limits(x, algorithm="iraf")` exposes the raw limits.
 
 ### `RobustNormalize(dim=(-2, -1), *, weighted=False, exact=False)`
 
@@ -412,10 +414,9 @@ where $\text{MAD} = \text{median}(|x - \text{median}(x)|)$.
 
 ### `SigmaNormalize(dim=(-2, -1), *, stat="mad", zero_preserving=True, eps=1e-12, weighted=False, exact=False)`
 
-Rescale so the sky noise is unit variance. This is the normalization the
-image foundation-model papers actually use (AstroCLIP / AstroPT style
-per-frame robust scaling), and unlike `RobustNormalize` it does **not** shift
-the data by default:
+Rescale so the sky noise is unit variance: the per-frame robust scaling of
+AstroCLIP / AstroPT-style image foundation models. Unlike `RobustNormalize`
+it does **not** shift the data by default:
 
 $$\sigma = \text{MAD} \times 1.4826 \quad (\text{or the population RMS about the median for } \text{stat="std"})$$
 
@@ -526,9 +527,12 @@ $$\text{output} = \frac{\text{clamp}(x,\ \text{lower},\ \text{upper}) - \text{lo
 
 ### `MinMaxNormalize(dim=(-2, -1))`
 
-Min-max normalization to [0, 1] with ULP-safe epsilon.
+Min-max normalization to [0, 1].
 
 $$\text{output} = \frac{x - \min(x)}{\max(x) - \min(x)}$$
+
+A constant group maps to `0`: its divisor falls back to
+$\max(10^{-6},\ 10^{-6} \cdot |\min(x)|)$ instead of zero.
 
 **Inverse:** $x = \text{output} \cdot (v_{\max} - v_{\min}) + v_{\min}$
 
@@ -544,10 +548,12 @@ $$\text{output} = \frac{x - \min(x)}{\max(x) - \min(x)}$$
 
 Divide by a single scalar statistic. Minimal linear prep.
 
-$$\text{output} = \frac{x}{\max(\text{scalar},\ 10^{-30})}$$
+$$\text{output} = \frac{x}{\operatorname{sign}(\text{scalar}) \cdot \max(|\text{scalar}|,\ 10^{-30})}$$
 
 where scalar is one of: `median(x)`, `max(x)`, `mean(x)`, or
-$\sqrt{\text{mean}(x^2)}$ (RMS).
+$\sqrt{\text{mean}(x^2)}$ (RMS). The floor keeps the sign, so a negative
+statistic (the max of a negative background) divides by itself rather than
+by $+10^{-30}$.
 
 **Inverse:** $x = \text{output} \times \text{scalar}$
 
@@ -583,8 +589,8 @@ $$\text{output} = \frac{x - \text{median}(x)}{s}$$
 
 | Param | Default | Description |
 |---|---|---|
-| `q_low` | `0.05` | Lower quantile (0.0 to 1.0) |
-| `q_high` | `0.95` | Upper quantile (0.0 to 1.0) |
+| `q_low` | `0.05` | Lower quantile. Must satisfy `0.0 <= q_low < q_high <= 1.0` |
+| `q_high` | `0.95` | Upper quantile (same constraint) |
 | `dim` | `None` | Dimensions for joint quantiles (None = all dims, **including a batch dim**: pass `(-3, -2, -1)` for one scale per sample) |
 | `zero_preserving` | `True` | Scale without subtracting offset (preserves colours and zero-point) |
 | `eps` | `1e-9` | Positive, finite divisor floor |
@@ -722,7 +728,8 @@ flux becomes `fill`, `ivar` becomes `0` and `mask` becomes `False`. A dict
 payload or `Payload` without a mask gets one, so a finite `fill` (`0.0` for a
 model input) still records which pixels are missing; a bare tensor carries
 only the fill. `dq` is left as is. Integer flux is promoted to float when
-`fill` is not an integer. Not invertible.
+`fill` is not an integer. A `mask=` argument is ignored: carry the mask in the
+payload to have the cut recorded in it. Not invertible.
 
 ### `Rebin(factor=2, *, reduce="sum", partial="invalid", extra_keys=())`
 
@@ -753,17 +760,19 @@ recovered.
 ### `IvarNoise(scale=1.0, *, propagate_ivar=True, generator=None)`
 
 Add `scale × N(0, 1) / sqrt(ivar)` to every pixel: `scale=1` doubles the
-variance (data about half as deep), a small `scale` is a gentle jitter.
-Pixels without information (`ivar <= 0` or non-finite), non-finite flux and
-`mask` `False` (the payload's or the `mask=` argument) get no noise. With
-`propagate_ivar=True` the output `ivar` is `ivar / (1 + scale²)`, the inverse
-variance of the noisier data. Needs an `ivar` companion. Not invertible.
+variance (data about half as deep), a small `scale` is a gentle jitter;
+`scale` must be finite and `>= 0`. Pixels without information (`ivar <= 0` or
+non-finite), non-finite flux and `mask` `False` (the payload's or the `mask=`
+argument) get no noise. With `propagate_ivar=True` the output `ivar` is
+`ivar / (1 + scale²)`, the inverse variance of the noisier data; with
+`False` the input `ivar` is returned unchanged (no warning). Needs an `ivar`
+companion (`ValueError` without one). Not invertible.
 
 ---
 
 ## Outlier Rejection
 
-### `SigmaClip(n_sigma=3.0, max_iter=5, dim=(-2,-1), fill="mean")`
+### `SigmaClip(n_sigma=3.0, max_iter=5, dim=(-2, -1), fill="mean")`
 
 Iterative sigma-clipping with mean or median fill.
 
@@ -791,7 +800,7 @@ rounding at the threshold (see [Accuracy](#accuracy-of-the-robust-statistics)).
     `fill="median"` for more robust replacement in the presence of many
     outliers.
 
-### `AsymmetricSigmaClip(n_low=3.0, n_high=3.0, dim=(-2,-1), fill="median", *, weighted=False, exact=False)`
+### `AsymmetricSigmaClip(n_low=3.0, n_high=3.0, dim=(-2, -1), fill="median", *, weighted=False, exact=False)`
 
 One-pass asymmetric sigma-clip via `estimate_background` (median + MAD).
 
@@ -803,8 +812,8 @@ Outliers replaced with the median (`fill="median"`) or NaN (`fill="nan"`).
 
 | Param | Default | Description |
 |---|---|---|
-| `n_low` | `3.0` | Std below median to clip |
-| `n_high` | `3.0` | Std above median to clip |
+| `n_low` | `3.0` | Std below median to clip; must be > 0 |
+| `n_high` | `3.0` | Std above median to clip; must be > 0 |
 | `dim` | `(-2, -1)` | Dimensions for statistics |
 | `fill` | `"median"` | `"median"` or `"nan"` (keeps the rejection visible) |
 | `weighted` | `False` | Inverse-variance weighted median/MAD when `ivar` is present |
@@ -852,11 +861,11 @@ invent one.
 
 | Function | Role |
 |---|---|
-| `mask_from_dq(dq, bad_bits=None, good_bits=None, require_good=False)` | `DQ` bitfield → validity mask. Bits are 0-based positions, so `bad_bits=[0, 11]` rejects DQ values `1` and `2048`; the default `bad_bits=None` treats any non-zero value as invalid |
-| `mask_from_ivar(ivar, min_ivar=0.0, require_finite=True)` | `ivar > min_ivar` and finite; `require_finite=False` keeps `+inf` (zero variance) valid. NaN is always invalid |
+| `mask_from_dq(dq, *, bad_bits=None, good_bits=None, require_good=False)` | `DQ` bitfield → validity mask. Bits are 0-based positions, so `bad_bits=[0, 11]` rejects DQ values `1` and `2048`; the default `bad_bits=None` treats any non-zero value as invalid. `require_good=True` also requires every `good_bits` position to be set. `dq` must be an integer tensor (`TypeError` otherwise) |
+| `mask_from_ivar(ivar, *, min_ivar=0.0, require_finite=True)` | `ivar > min_ivar` and finite; `require_finite=False` keeps `+inf` (zero variance) valid. NaN is always invalid |
 | `mask_from_nan(x)` | Finite values are valid |
 | `combine_masks(*masks)` | Logical AND, skipping `None`; returns `None` when all are `None` |
-| `apply_mask(x, mask, fill=nan)` | Replace invalid pixels with `fill` (promotes integers for a NaN fill) |
+| `apply_mask(x, mask, *, fill=nan)` | Replace invalid pixels with `fill` (integers are promoted to float so a NaN fill fits) |
 | `ivar_from(x, kind)` | Inverse variance from a plane stored as `kind` (`"ivar"`, `"variance"` or `"sigma"`); a variance that is not finite and positive gives `0`. The rule `FitsMultiBandDataset` uses |
 | `sigma_from(x, kind)` | Standard deviation from a plane stored as `kind`; a variance or inverse variance that is not finite and positive gives `+inf`, so `torch.isfinite` is its validity mask |
 
@@ -925,6 +934,8 @@ a FITS header dict, as the image read takes them (of a repeated card, the one
 the pixels are read with: see [`read_keys`](api-core-io.md#read_keys)). A card
 the read takes as no number (`BSCALE = F`, a quoted `'2.0'`: it applies 1 for
 BSCALE, 0 for BZERO) raises `ValueError`, here and in `FITSHeaderNormalize`.
+`FITSHeaderScale.from_path(path, hdu=0, *, state=None)` does the same from the
+HDU's header in a file (absent cards default to 1 and 0).
 
 A bare tensor follows the same missing-data rule as a payload: a `mask=`
 blanks its pixels and non-finite input comes back `NaN` (the identity
@@ -969,12 +980,16 @@ HDU, whose own `BITPIX` is its table's). Integer types mapped to [0, 1].
   native range scaled by BSCALE/BZERO.
 - **Float types** (BITPIX -32/-64): identity unless `scale_floats=True`.
 
-**Inverse:** Yes (for normalized types).
+**Inverse:** Yes (for normalized types); it removes the declared data state
+rather than restoring the input's.
 
 | Param | Default | Description |
 |---|---|---|
 | `header` | *(required)* | FITS header dict |
 | `scale_floats` | `False` | Also normalize float data (min/max over the whole tensor, every dim) |
+
+Factory: `FITSHeaderNormalize.from_path(path, hdu=0, *, scale_floats=False)`
+reads the header of the HDU in a file.
 
 ---
 
@@ -1061,8 +1076,9 @@ class ScaleOffset(FITSTransform):
         return (x - self.offset) / self.scale
 ```
 
-Compose it with built-in transforms — `Compose` calls each child with the
-same tensor and `mask=` kwarg, and unwinds `inverse()` in reverse order:
+Compose it with built-in transforms — `Compose` feeds each child the previous
+child's output with the same `mask=` kwarg, and unwinds `inverse()` in
+reverse order:
 
 ```python
 from torchfits.transforms import BackgroundSubtract, Compose
@@ -1092,14 +1108,16 @@ dataset = FitsImageDataset("images/*.fits", hdu=0, transform=xf)
 
     ```python
     def forward(self, x, mask=None):
-        view = self.view(x)  # validates the declared data state
+        view = self.view(x, mask=mask)  # validates the declared data state
         flux = view.flux * self.scale + self.offset
         return view.replace(flux, ivar=self.scale_ivar(view.ivar, self.scale))
     ```
 
     `view.effective_mask(mask)` returns the explicit mask when given and the
     payload's own mask otherwise, and `view.replace(...)` rebuilds whatever
-    container the caller passed in.
+    container the caller passed in, blanking the pixels that mask (or a
+    non-finite input) marks invalid. Pass `mask=mask` to `self.view`, as the
+    built-ins do: without it `replace` ignores an explicit `mask=` argument.
 
 Full runnable version, including the `FitsImageDataset` wiring above:
 `examples/example_custom_transform.py`.
