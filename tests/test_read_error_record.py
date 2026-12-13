@@ -14,24 +14,44 @@ Each test cuts the file under a ``torchfits.open`` handle, reads (and
 fails), puts the bytes back in place, and reads again through the same
 handle. A file rewritten in place while a handle has it open, or a network
 file system that fails a read once, gives the same sequence.
+
+Each runs through stdio and through read-ahead windows
+(extern/patches/cfitsio-4.7.0-readonly-read-ahead.patch), forced to a
+4 KiB block: larger windows would hold the whole file from the first read
+and serve it, cut or not, as CFITSIO's own buffer does a record it holds.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 import torchfits
+from torchfits import _core
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="cuts a file that an open handle holds"
 )
 
 BLOCK = 2880
+
+
+@pytest.fixture(autouse=True, params=[-1, 4096], ids=["stdio", "windows"])
+def read_policy(request: pytest.FixtureRequest) -> Iterator[int]:
+    """Read files opened in the test through stdio, or 4 KiB windows."""
+    previous = _core.read_block_bytes()
+    torchfits.clear_file_cache()
+    _core.set_read_block_bytes(request.param)
+    try:
+        yield request.param
+    finally:
+        _core.set_read_block_bytes(previous)
+        torchfits.clear_file_cache()
 
 
 def _card(key: str, value: object) -> str:
