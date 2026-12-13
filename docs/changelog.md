@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: about 290 fixes, each with a test that failed
+reviews of those fixes: about 300 fixes, each with a test that failed
 before it. The public API is unchanged but for three additions, listed under
 **Added**. Some reads of valid files now return different values or
 dtypes. Those changes are listed under **Results that change** below.
@@ -220,6 +220,9 @@ results that change. The benchmark evidence for this release is published in
 - io: Read files on Lustre, CephFS and NFS through read-ahead windows
 - io: Keep read-ahead windows to the bytes a read needs
 - table: Extend a stream's table once per batch
+- table: Encode an ASCII numpy string column without a cast per cell
+  (numpy casts a `U` column to bytes one cell at a time: a 2000-row table
+  write with one string column took 0.62 ms in 1.4.0, 0.36 ms now)
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -546,6 +549,12 @@ results that change. The benchmark evidence for this release is published in
 - write: Drop a KEY_COMMENT entry along with the card a writer drops
 - table: Drop a TDIM that does not fit on a compressed table write too
 - table: Drop the column cards of columns past the last one written
+- write: Read (value, comment) pairs and lists of cards as cards
+- table: Keep each comment on its column when TableHDU renumbers them
+- write: Fold a skipped empty primary's comment entries on a compressed write
+- write: Drop a caller TNULLn over a quantized column in write(dict) too
+- table: Take every column card stale with its column, alternates included
+- write: Create a path with parentheses literally
 
 ## [1.4.0] — 2026-12-06
 
