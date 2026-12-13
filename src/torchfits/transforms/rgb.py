@@ -63,6 +63,16 @@ def _native_band(band: Any) -> Any:
     return band
 
 
+def _is_float32_band(band: Any) -> bool:
+    """A float32 tensor or NumPy array. A list or Python number of floats is
+    float64 data, which ``torch.as_tensor`` would take as float32."""
+    if isinstance(band, torch.Tensor):
+        return band.dtype == torch.float32
+    import numpy as np
+
+    return bool(np.asarray(band).dtype == np.float32)
+
+
 def lupton_rgb(
     r: Any,
     g: Any,
@@ -79,12 +89,13 @@ def lupton_rgb(
     linear intensity scale (smaller → brighter preview); Astropy's default is
     ``5``, while ``0.5`` suits typical survey cutout previews.
 
-    ``dtype`` casts only the returned image; the stretch is always evaluated
-    in the working dtype (float64 on CPU) for accuracy. Pass
-    ``torch.float32`` when feeding a network so the preview does not cost 2×
-    the memory of the data it came from. Must be a floating dtype — integer
-    requests raise ``TypeError`` because an un-scaled float→int cast would
-    truncate the image to zeros.
+    The stretch is computed in float32 when the three bands are float32
+    tensors or arrays (or on MPS), and in float64 otherwise: mixed bands,
+    integer bands, and lists or numbers of floats. ``dtype`` casts only the
+    returned image; pass ``torch.float32`` when feeding a network so the
+    preview does not cost 2× the memory of the data it came from. Must be a
+    floating dtype — integer requests raise ``TypeError`` because an
+    un-scaled float→int cast would truncate the image to zeros.
     """
     if Q < 0:
         raise ValueError(f"Q must be non-negative, got {Q}")
@@ -100,18 +111,16 @@ def lupton_rgb(
         q = _LUPTON_Q_MAX
 
     sources = [_native_band(band) for band in (r, g, b)]
-    bands = [torch.as_tensor(band) for band in sources]
     # Three float32 bands stay float32 (display path, full survey tiles);
-    # anything else, mixed bands included, is computed in float64 for
-    # accuracy (MPS has no float64).
-    if any(t.device.type == "mps" for t in bands) or all(
-        t.dtype == torch.float32 for t in bands
-    ):
+    # anything else, mixed bands and lists of floats included, is computed in
+    # float64 for accuracy (MPS has no float64). Each band is converted from
+    # its source: a list taken through torch's float32 lost that precision.
+    if any(
+        isinstance(band, torch.Tensor) and band.device.type == "mps" for band in sources
+    ) or all(_is_float32_band(band) for band in sources):
         work_dtype = torch.float32
     else:
         work_dtype = torch.float64
-    # Each band converted from its source: a list of floats taken through
-    # torch's float32 lost the precision a float64 computation keeps.
     red, green, blue = (
         torch.as_tensor(band, dtype=work_dtype) - float(minimum) for band in sources
     )

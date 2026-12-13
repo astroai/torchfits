@@ -5,9 +5,11 @@ in float32 (the float64 bands rounded) and returned float32, where the
 reference promises that mixed bands promote.
 
 A band given as a list of floats is converted to the working dtype directly
-(through torch's float32 it lost the precision float64 keeps), and a NumPy
-band in big-endian byte order (an astropy FITS read) or with a negative
-stride is accepted (torch refused both), by ``rgb`` as well.
+(through torch's float32 it lost the precision float64 keeps) and counts as
+float64, as the reference says: three such lists, or one beside float32
+bands, computed in float32. A NumPy band in big-endian byte order (an
+astropy FITS read) or with a negative stride is accepted (torch refused
+both), by ``rgb`` as well.
 """
 
 from __future__ import annotations
@@ -43,9 +45,19 @@ def test_three_float32_bands_stay_float32():
     assert out.dtype == torch.float32
 
 
-def test_list_bands_keep_float64_precision():
-    as_lists = lupton_rgb(BANDS[0], BANDS[1].tolist(), BANDS[2].tolist())
-    assert torch.equal(as_lists, lupton_rgb(*BANDS))
+@pytest.mark.parametrize("lists", [1, 2, 3])
+def test_list_bands_keep_float64_precision(lists):
+    bands = [b.tolist() if i < lists else b for i, b in enumerate(BANDS)]
+    out = lupton_rgb(*bands)
+    assert out.dtype == torch.float64
+    assert torch.equal(out, lupton_rgb(*BANDS))
+
+
+def test_list_and_number_bands_are_float64_data():
+    float32 = [b.to(torch.float32).numpy() for b in BANDS]
+    assert lupton_rgb(*float32).dtype == torch.float32
+    assert lupton_rgb(*float32[:2], BANDS[2].tolist()).dtype == torch.float64
+    assert lupton_rgb(1.5, 2.5, 3.5).dtype == torch.float64
 
 
 @pytest.mark.parametrize(
