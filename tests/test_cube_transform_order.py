@@ -4,7 +4,9 @@
 the whole cube and selected ``slice_index`` / ``spectral_slice`` from its
 output, so a transform written for the item the dataset returns (one
 channel, or the window) got the full cube: a per-channel normalisation
-used every channel's statistics, and a shape-dependent one failed.
+used every channel's statistics, and a shape-dependent one failed. A
+companion with no spectral axis (an ivar or mask image every plane shares)
+is returned whole.
 """
 
 from __future__ import annotations
@@ -82,6 +84,26 @@ def test_transform_sees_the_selected_channels_of_every_companion(
     assert torch.equal(item["ivar"], (expected + 1000) * 2)
 
 
+# A companion image every plane shares: the flux's shape without its
+# spectral axis. The selection cut it like the cube, so slice_index=2
+# returned the weights of image row 2 and a window those of rows 1 to 3.
+IMAGE = (torch.arange(4 * 5, dtype=torch.float32).reshape(4, 5) % 3).to(torch.uint8)
+
+
+@pytest.mark.parametrize("kind", ["ivar", "mask"])
+@pytest.mark.parametrize("cls", [FitsCubeDataset, FitsCubeIterableDataset])
+@pytest.mark.parametrize("selection, expected", SELECTIONS, ids=["index", "window"])
+def test_a_companion_without_a_spectral_axis_is_not_cut(
+    tmp_path, kind, cls, selection, expected
+):
+    path = str(tmp_path / "cube_image.fits")
+    torchfits.write(path, [CUBE, IMAGE])
+    (item,) = _items(cls, path, **{f"{kind}_hdu": 1}, **selection)
+    assert torch.equal(item["flux"], expected)
+    want = IMAGE.to(torch.bool) if kind == "mask" else IMAGE
+    assert torch.equal(item[kind], want)
+
+
 @pytest.mark.parametrize("cls", [FitsCubeDataset, FitsCubeIterableDataset])
 def test_labels_still_follow_the_selected_item(cube, cls):
     (item,) = _items(cls, cube, slice_index=0, labels=[np.int64(7)])
@@ -124,3 +146,4 @@ def test_a_subclass_post_processing_the_cube_sees_the_whole_cube(cube):
     dataset = _PostProcessesTheCube(cube, slice_index=2, return_label=False)
     expected = (CUBE - CUBE.mean(dim=0, keepdim=True))[2]
     assert torch.allclose(dataset[0], expected)
+

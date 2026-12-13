@@ -903,7 +903,10 @@ def _slice_leading(
     """Index and/or window the spectral axis of a cube payload.
 
     ``axis`` locates the spectral axis of each tensor: 0 for a single cube
-    HDU, 1 when several cube HDUs were stacked on a leading channel axis.
+    HDU, 1 when several cube HDUs were stacked on a leading channel axis. A
+    companion with one axis fewer than the flux (an ivar or mask image every
+    plane shares) has no spectral axis and is returned whole: cut, it gave
+    the weights of one row of the image, without an error.
     """
     if index is None and window is None:
         return payload
@@ -916,8 +919,14 @@ def _slice_leading(
         return tensor
 
     if isinstance(payload, dict):
+        flux = payload.get("flux")
+        ndim = flux.ndim if torch.is_tensor(flux) else None
         return {
-            key: _apply(value) if torch.is_tensor(value) else value
+            key: (
+                _apply(value)
+                if torch.is_tensor(value) and (ndim is None or value.ndim == ndim)
+                else value
+            )
             for key, value in payload.items()
         }
     return _apply(payload)
