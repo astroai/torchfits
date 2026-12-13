@@ -78,7 +78,8 @@ def lupton_rgb(
     elif q > _LUPTON_Q_MAX:
         q = _LUPTON_Q_MAX
 
-    bands = [torch.as_tensor(band) for band in (r, g, b)]
+    sources = (r, g, b)
+    bands = [torch.as_tensor(band) for band in sources]
     # Three float32 bands stay float32 (display path, full survey tiles);
     # anything else, mixed bands included, is computed in float64 for
     # accuracy (MPS has no float64).
@@ -88,7 +89,11 @@ def lupton_rgb(
         work_dtype = torch.float32
     else:
         work_dtype = torch.float64
-    red, green, blue = (t.to(work_dtype) - float(minimum) for t in bands)
+    # Each band converted from its source: a list of floats taken through
+    # torch's float32 lost the precision a float64 computation keeps.
+    red, green, blue = (
+        torch.as_tensor(band, dtype=work_dtype) - float(minimum) for band in sources
+    )
     if not red.shape == green.shape == blue.shape:
         # Broadcasting would copy a shorter band into every row.
         raise ValueError(

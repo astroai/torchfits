@@ -3,6 +3,9 @@
 It looked at the red band alone: a float32 r with float64 g and b computed
 in float32 (the float64 bands rounded) and returned float32, where the
 reference promises that mixed bands promote.
+
+A band given as a list of floats is converted to the working dtype directly
+(through torch's float32 it lost the precision float64 keeps).
 """
 
 from __future__ import annotations
@@ -35,3 +38,8 @@ def test_one_float32_band_among_float64_promotes(single):
 def test_three_float32_bands_stay_float32():
     out = lupton_rgb(*[b.to(torch.float32) for b in BANDS])
     assert out.dtype == torch.float32
+
+
+def test_list_bands_keep_float64_precision():
+    as_lists = lupton_rgb(BANDS[0], BANDS[1].tolist(), BANDS[2].tolist())
+    assert torch.equal(as_lists, lupton_rgb(*BANDS))
