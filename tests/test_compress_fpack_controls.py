@@ -388,6 +388,8 @@ def test_cli_quantize_split_hdu_keeps_integer_hdus_lossless(tmp_path):
         (["--dither-seed", "5"], "unless --quantize-level is set"),
         (["--algorithm", "RICE_1", "--dither-seed", "0"], "1..10000"),
         (["--quantize-method", "bogus"], "invalid choice"),
+        # A bare keyword is the flag alone: "use another --algorithm  codec".
+        (["--algorithm", "PLIO_1", "--int-to-float"], "use another --algorithm codec"),
     ],
 )
 def test_cli_quantize_usage_errors(tmp_path, capsys, argv, message):

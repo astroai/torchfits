@@ -282,11 +282,23 @@ _QUANTIZE_OPTIONS = ("quantize_level", "quantize_method", "dither_seed")
 
 
 def _cli_option_names(message: str) -> str:
-    """Spell library keyword names in a validation message as CLI flags."""
-    for key in ("tile_shape", "int_to_float", *_QUANTIZE_OPTIONS):
-        flag = "--tile" if key == "tile_shape" else "--" + key.replace("_", "-")
-        message = message.replace(f"{key}=", f"{flag} ").replace(key, flag)
-    return message.replace("compress=", "--algorithm ")
+    """Spell library keyword names in a validation message as CLI flags.
+
+    ``key=value`` becomes ``--flag value``; a bare ``key=`` (``use another
+    compress= codec``) becomes the flag alone.
+    """
+    import re
+
+    names = [("tile_shape", "--tile")]
+    names += [(key, "--" + key.replace("_", "-")) for key in ("int_to_float",)]
+    names += [(key, "--" + key.replace("_", "-")) for key in _QUANTIZE_OPTIONS]
+    names.append(("compress", "--algorithm"))
+    for key, flag in names:
+        message = re.sub(rf"{key}=(?=[\s/;,)]|$)", flag, message)
+        message = message.replace(f"{key}=", f"{flag} ")
+        if key != "compress":
+            message = message.replace(key, flag)
+    return message
 
 
 def _parse_tile(text: str | None) -> tuple[int, ...] | None:
