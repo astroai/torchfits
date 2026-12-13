@@ -239,3 +239,27 @@ def test_a_table_hdu_with_columns_renumbered_keeps_each_comment_on_its_column(
     } == {"b": ("kg", ["unit b"]), "c": ("s", ["unit c"])}
     tnull = f"TNULL{index['c']}"
     assert (header[tnull], header.comments(tnull)) == (7, ["null c"])
+
+
+@pytest.mark.parametrize("payload", ["list", "hdulist"])
+def test_a_compressed_write_folds_a_skipped_empty_primary_s_entries(tmp_path, payload):
+    # A compressed write skips an empty primary and replays its header on
+    # the primary it writes: that header went out as given, every entry of
+    # a read header as a card of its own.
+    src = str(tmp_path / "src.fits")
+    image = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    torchfits.write(src, [torch.empty(0), image], header={"OBJECT": OBJECT})
+    _, primary = torchfits.read(src, hdu=0, return_header=True)
+    assert primary["OBJECT_COMMENT"] == "the target"
+    out = str(tmp_path / "out.fits")
+    if payload == "list":
+        torchfits.write(out, [torch.empty(0), image], header=primary, compress="GZIP_1")
+    else:
+        # A header-only HDU takes no NAXIS cards (nor their entries).
+        cards = {k: v for k, v in primary.items() if not k.startswith("NAXIS")}
+        hdus = torchfits.HDUList(
+            [torchfits.TensorHDU(header=cards), torchfits.TensorHDU(image)]
+        )
+        torchfits.write(out, hdus, compress="GZIP_1")
+    _check(out, 0)
+    assert torch.equal(torchfits.read(out, hdu=1), image)

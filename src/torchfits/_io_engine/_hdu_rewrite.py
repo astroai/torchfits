@@ -506,8 +506,11 @@ def _write_hdus_with_optional_compression(
         # A compressed FITS file uses an empty primary HDU followed by compressed
         # image extensions; skip this placeholder to avoid duplicating it.
         if _is_skippable_empty_primary(idx, hdu):
-            # Its user cards still belong on the primary the writer emits.
-            primary_header = getattr(hdu, "header", None)
+            # Its user cards still belong on the primary the writer emits,
+            # through the boundary every other header takes (the KEY_COMMENT
+            # entries of a read header went out as cards of their own).
+            given = getattr(hdu, "header", None)
+            primary_header = _write_boundary_header(given) if given else None
             continue
 
         if _is_header_only_image_hdu(hdu):
