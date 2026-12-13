@@ -48,6 +48,51 @@ def test_keyword_prefixes_only_reserve_indexed_names(tmp_path, writer):
     assert {key: got[key] for key in header} == header
 
 
+# A header kept over new data (replace_hdu without header=, the CLI's
+# transform and cutout) loses its compression cards. Their prefixed ones are
+# indexed too, so a keyword that only starts like one stays: ZVALUE, ZNAMES,
+# ZTILES and the rest were dropped, and later ZFORMAT and ZCTYPE as well.
+LOOKALIKES = {
+    "ZVALUE": "a",
+    "ZNAMES": "b",
+    "ZTILES": "c",
+    "ZNAXISER": 1,
+    "ZDITHERS": 2,
+    "ZFORMAT": "fits",
+    "ZCTYPE": "redshift",
+    "ZFORM": 3,
+}
+
+
+def test_replace_hdu_keeps_keywords_that_only_start_like_compression_cards(
+    tmp_path,
+):
+    path = str(tmp_path / "kept.fits")
+    torchfits.write(path, torch.zeros(2, 2), overwrite=True)
+    header = {"EXTNAME": "SCI", **LOOKALIKES}
+    torchfits.insert_hdu(path, torch.ones(3, 3), index=1, header=header)
+    torchfits.replace_hdu(path, "SCI", torch.full((3, 3), 2.0))
+    got = torchfits.read_header(path, "SCI")
+    assert {key: got.get(key) for key in LOOKALIKES} == LOOKALIKES
+
+
+def test_a_kept_header_still_loses_its_indexed_compression_cards():
+    from torchfits._io_engine._hdu_rewrite import without_storage_cards
+    from torchfits.hdu import Header
+
+    indexed = {
+        "ZNAXIS1": 4,
+        "ZTILE1": 4,
+        "ZNAME1": "BLOCKSIZE",
+        "ZVAL1": 32,
+        "ZDITHER0": 3,
+        "ZFORM2": "1PB",
+        "ZCTYP2": "RICE_1",
+    }
+    kept = without_storage_cards(Header({**LOOKALIKES, **indexed, "BZERO": 0.0}))
+    assert dict(kept) == LOOKALIKES
+
+
 @pytest.mark.parametrize("writer", ["write", "rice", "dict", "hdulist", "write_tensor"])
 @pytest.mark.parametrize(
     "header", [{"BZERO": 0}, {"bzero": 0, "BSCALE": 1}, {"BITPIX": 8, "BZERO": 0}]

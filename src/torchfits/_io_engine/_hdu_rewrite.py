@@ -382,15 +382,15 @@ _COMPRESSION_HEADER_PREFIXES = _COMPRESSION_CARD_PREFIXES
 
 
 def _strip_compression_cards(header: Header) -> Header:
-    """Drop CompImage Z* cards so an uncompressed rewrite cannot lie."""
-    preserved = Header(header)
-    for key in list(preserved.keys()):
-        ku = str(key).upper()
-        if ku in _COMPRESSION_HEADER_KEYS or any(
-            ku.startswith(prefix) for prefix in _COMPRESSION_HEADER_PREFIXES
-        ):
-            del preserved[key]
-    return preserved
+    """Drop CompImage Z* cards so an uncompressed rewrite cannot lie.
+
+    The prefixed cards are indexed (ZVAL1, ZFORM2), and only those match: a
+    keyword that just starts like one, such as ZVALUE or ZFORMAT, is the
+    user's own and stays.
+    """
+    return _filter_header_cards(
+        header, _COMPRESSION_HEADER_KEYS, _COMPRESSION_HEADER_PREFIXES
+    )
 
 
 # Cards that describe how the original pixels were stored (scaling, null
