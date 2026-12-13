@@ -124,6 +124,47 @@ def test_commentary_cards_in_a_list_take_one_card_per_line(tmp_path):
     assert "5" in header.get_comment()
 
 
+def _commentary_header(how, value):
+    from torchfits.hdu import Header
+
+    if how == "dict":
+        return Header({"HISTORY": value})
+    if how == "list":
+        return Header([("HISTORY", value, "")])
+    header = Header()
+    if how == "append":
+        header.append(("HISTORY", value))
+    else:
+        header["HISTORY"] = value
+    return header
+
+
+@pytest.mark.parametrize("how", ["dict", "list", "append", "setitem"])
+@pytest.mark.parametrize(
+    "value",
+    [b"reduced v2", np.bytes_(b"reduced v2"), [b"reduced v2"], np.array([b"a"])],
+    ids=["bytes", "np-bytes", "list-of-bytes", "bytes-array"],
+)
+def test_commentary_text_given_as_bytes_is_refused(tmp_path, how, value):
+    # str() wrote the repr as the text ("b'reduced v2'"); bytes are refused
+    # for any other key.
+    with pytest.raises(TypeError, match="HISTORY text must be a str"):
+        torchfits.write(
+            str(tmp_path / "h.fits"),
+            torch.ones(2),
+            header=_commentary_header(how, value),
+        )
+
+
+@pytest.mark.parametrize("how", ["dict", "list", "append", "setitem"])
+def test_commentary_lines_given_as_an_array_take_one_card_each(tmp_path, how):
+    # str() wrote the array's repr, "['step 1' 'step 2']", as one line.
+    path = str(tmp_path / "h.fits")
+    lines = np.array(["step 1", "step 2"])
+    torchfits.write(path, torch.ones(2), header=_commentary_header(how, lines))
+    assert torchfits.read_header(path).get_history() == ["step 1", "step 2"]
+
+
 @pytest.mark.parametrize("how", ["dict", "setitem", "update"])
 def test_a_none_comment_in_a_pair_is_no_comment(how):
     from torchfits.hdu import Header

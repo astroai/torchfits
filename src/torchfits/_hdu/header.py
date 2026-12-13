@@ -33,22 +33,34 @@ def _normalize_header_value(value: Any) -> Any:
     return value
 
 
-def _commentary_lines(value: Any) -> list[Any]:
+def _commentary_lines(value: Any, key: str = "HISTORY/COMMENT") -> list[Any]:
     """Expand a HISTORY/COMMENT payload into one text card per line.
 
-    A list/tuple unfolds into consecutive cards (the FITS way to write a
-    multi-line comment); anything else becomes a single line.  Lines are
-    ``str()``-coerced because the card is text: an int used to reach the C++
-    writer as an unchecked ``nb::cast<std::string>`` and fail with an opaque
-    ``std::bad_cast``.  ``None`` is kept, since the writer substitutes the card
-    comment for it (``Header["HISTORY"] = (None, "comment")``).
+    A list/tuple or a numpy array unfolds into consecutive cards (the FITS
+    way to write a multi-line comment); anything else becomes a single line.
+    Lines are ``str()``-coerced because the card is text: an int used to
+    reach the C++ writer as an unchecked ``nb::cast<std::string>`` and fail
+    with an opaque ``std::bad_cast``.  ``None`` is kept, since the writer
+    substitutes the card comment for it (``Header["HISTORY"] = (None,
+    "comment")``).  Bytes are refused, as for any other key: ``str()`` wrote
+    their repr (``"b'...'"``) as the text.
     """
+    if type(value) is str:
+        return [value]
     if isinstance(value, (list, tuple)):
         lines: list[Any] = []
         for item in value:
-            lines.extend(_commentary_lines(item))
+            lines.extend(_commentary_lines(item, key))
         return lines
     norm = _normalize_header_value(value)
+    if isinstance(norm, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"{key} text must be a str, got {type(value).__name__}: decode it first"
+        )
+    if type(norm).__module__ == "numpy" and hasattr(norm, "tolist"):
+        # An array of lines (0-d arrays are scalars by now): str() wrote
+        # its repr, "['step 1' 'step 2']", as one line.
+        return _commentary_lines(norm.tolist(), key)
     return [norm if norm is None else str(norm)]
 
 
@@ -109,7 +121,7 @@ class Header(dict[str, Any]):
                         # A list of lines or a number: one text card per
                         # line, as append() and the dict form write them (the
                         # writers refused such a card's value).
-                        lines = _commentary_lines(parsed.value)
+                        lines = _commentary_lines(parsed.value, parsed.key)
                         for line in lines:
                             card_list.append(Card(parsed.key, line, parsed.comment))
                         if lines:
@@ -311,7 +323,7 @@ class Header(dict[str, Any]):
             # line of ``insert(-1, ...)`` at index 0.
             self._cards[at:at] = [
                 Card(parsed.key, line, parsed.comment)
-                for line in _commentary_lines(parsed.value)
+                for line in _commentary_lines(parsed.value, parsed.key)
             ]
             self._rebuild_mapping_for_key(parsed.key)
             self._version += 1
@@ -400,7 +412,7 @@ class Header(dict[str, Any]):
 
     def _set_card(self, key: str, value: Any, comment: str, *, bump: bool) -> None:
         if key in _COMMENTARY_KEYS:
-            for line in _commentary_lines(value):
+            for line in _commentary_lines(value, key):
                 self._append_card(
                     Card(key, line, comment), update_mapping=True, bump=bump
                 )
