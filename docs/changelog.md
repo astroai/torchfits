@@ -514,6 +514,7 @@ results that change. The benchmark evidence for this release is published in
 - write: Explain the uint32 offset only for a uint32 PLIO_1 image
 - cli: Spell a bare keyword as its flag in compress usage errors
 - cli: Keep compress -T free of PyTorch
+- cli: Report an out-of-range arith --hdu2 as a usage error
 
 ## [1.4.0] — 2026-12-06
 
