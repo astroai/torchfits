@@ -558,11 +558,20 @@ def _write_hdus_with_optional_compression(
                 if lo < 0 or hi >= 2**24:
                     # CFITSIO fails mid-write with a bare "error compressing
                     # image" (status 413); say why before anything is written.
+                    unsigned32 = (
+                        dtype_name(stored) == "int32"
+                        and scale.get("BZERO") == CONVENTION_OFFSET["J"]
+                        and scale.get("BSCALE", 1) == 1
+                    )
+                    note = (
+                        " (uint32 images are stored offset by -2**31)"
+                        if unsigned32
+                        else ""
+                    )
                     raise ValueError(
                         "PLIO_1 can only store pixel values 0..2**24-1, but "
-                        f"HDU {idx} holds stored values {lo}..{hi} (uint32 "
-                        "images are stored offset by -2**31); use RICE_1 or "
-                        "GZIP_1"
+                        f"HDU {idx} holds stored values {lo}..{hi}{note}; use "
+                        "RICE_1 or GZIP_1"
                     )
         if options is not None:
             data = hdu_dict["data"]

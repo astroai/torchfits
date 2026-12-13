@@ -511,6 +511,7 @@ results that change. The benchmark evidence for this release is published in
 - transforms: Pick the lupton_rgb working dtype from all three bands
 - table: Refuse bool cells for a variable-length bit column up front
 - table: Read only the projected columns in table.scanner
+- write: Explain the uint32 offset only for a uint32 PLIO_1 image
 
 ## [1.4.0] — 2026-12-06
 

@@ -31,8 +31,12 @@ def test_plio_out_of_range_pixels_are_refused_up_front(tmp_path, dtype, value):
     # "error compressing image" (status 413). uint32 pixels are stored offset
     # by -2**31, so every ordinary uint32 image hit it.
     path = tmp_path / "plio.fits"
-    with pytest.raises(ValueError, match=r"PLIO_1 can only store pixel values"):
+    with pytest.raises(ValueError, match=r"PLIO_1 can only store pixel values") as info:
         torchfits.write(
             str(path), np.full((4, 4), value, dtype=dtype), compress="PLIO_1"
         )
     assert not path.exists()
+    # The uint32 offset explains only a uint32 image's stored values.
+    assert ("uint32 images are stored offset" in str(info.value)) == (
+        dtype is np.uint32
+    )
