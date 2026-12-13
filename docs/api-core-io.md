@@ -24,7 +24,7 @@ the built-in types shown, so an `except` clause on any of them catches it:
 | `UnsupportedURLSchemeError` | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones. Not exported: catch `ValueError` | `ValueError`, `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.TorchFitsError` | the base of every exception on this page; catches any error torchfits raises on purpose | `Exception` |
 | `torchfits.QuantizeError` | an invalid `quantize=` specification, or a column `quantize=` cannot apply to | `ValueError`, `TorchFitsError` |
-| `torchfits.TransientFetchError` | a remote read still failing after its retries (dropped connection, `429`, `5xx`); `retry_after` holds a server-requested delay | `OSError`, `TorchFitsError` |
+| `torchfits.TransientFetchError` | a remote read still failing after its retries (a dropped connection, a timeout, or a retryable status such as `429` or `503`: see [Integrity and failures](api-remote.md#integrity-and-failures)); `retry_after` holds a server-requested delay | `OSError`, `TorchFitsError` |
 | `torchfits.SourceAuthError` | a remote source rejected the credentials (missing or expired) | `PermissionError`, `TorchFitsError` |
 | `torchfits.HttpBlockedError` | a URL or redirect that targets a blocked (internal) host | `OSError`, `TorchFitsError` |
 | `torchfits.OfflineError`, `torchfits.CacheFullError`, `torchfits.IntegrityError` | remote sources and the cache (also importable from `torchfits.cache`); see [Errors of remote reads](api-remote.md#errors-of-remote-reads) | `OSError`, `TorchFitsError` |
@@ -916,8 +916,9 @@ or `"r"`), `GZIP_1` (`"gzip"`, `"g"`), `GZIP_2`, `HCOMPRESS_1`
 - Integer images are lossless with every codec.
 - Float images are lossless only with `GZIP_1` (or `GZIP_2` with
   `quantize_level=0`); float `GZIP_2`, `BZIP2_1`, `RICE_1` and `HCOMPRESS_1`
-  use CFITSIO default quantization (lossy, as astropy and fitsio do by
-  default) unless `quantize_level=` says otherwise.
+  use CFITSIO's default quantization (lossy) unless `quantize_level=` says
+  otherwise. astropy quantizes `GZIP_1` floats as well by default, so a
+  float image it writes with that codec is lossy.
 - NaN pixels survive every codec (quantized codecs store them as `ZBLANK`
   nulls).
 - `PLIO_1` stores integers only, with pixel values `0..2**24-1`: a

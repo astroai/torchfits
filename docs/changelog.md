@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
 reviews of those fixes: about 250 fixes, each with a test that failed
-before it. The public API is unchanged but for two additions, listed under
+before it. The public API is unchanged but for three additions, listed under
 **Added**. Some reads of valid files now return different values or
 dtypes. Those changes are listed under **Results that change** below.
 
@@ -229,6 +229,11 @@ results that change. The benchmark evidence for this release is published in
 - paper: Give the software references a year, a version and a link
 - readme: Add an edge-docs badge and trim the wheel line
 - assets: Ship KaTeX's MIT licence beside the vendored copy
+- guides: Correct where=, codec, open() and install claims
+- api: Fix stale table and remote-cache reference details
+- ml: Correct data/transform API details and ML example notes
+- api: Correct core I/O reference and 1.4.1 upgrade notes
+- Correct the GPU fallback, retry and GZIP_1 notes
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
