@@ -77,7 +77,11 @@ dtypes. Those changes are listed under **Results that change** below.
   tiles raises it too, as an uncompressed cutout does; 1.4.0 returned the
   tiles the file still held. A read retried through an open handle after a
   read failed, as on a file rewritten in place, reads the file again; 1.4.0
-  could return the bytes the failed read left, without an error.
+  could return the bytes the failed read left, without an error. An edit
+  made in place that fails on such a read, or partway through a long write
+  (a full disk), changes only the bytes it wrote before the failure; 1.4.0
+  could also overwrite the rest of the 2880-byte record it failed in when
+  it closed the file.
 
 ### Highlights
 
@@ -217,6 +221,7 @@ results that change. The benchmark evidence for this release is published in
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
 - io: Report end of file for a byte past a file cut inside its last record
 - io: Read a record again after a failed read instead of serving stale bytes
+- io: Stop a failed write from rewriting the record it failed in
 - table: Raise TruncatedFITSError for a cut table data unit
 - io: Check a compressed cutout against its table's extent
 - data: Fetch again a cached copy cut short in place (#298)

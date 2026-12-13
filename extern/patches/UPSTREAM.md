@@ -54,7 +54,8 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.7.0-net-address-alignment.patch` | not thread-safe |
 | 27 | RICE_1 decoders read the bit stream one byte at a time | `cfitsio-4.7.0-ricecomp-word-decode.patch` | performance |
 | 28 | A read-only file that ends inside a record: buffered reads fail where direct reads succeed | `cfitsio-4.7.0-partial-final-record.patch` | spurious read error |
-| 29 | A record whose read failed stays loaded, and the next read skips its seek | `cfitsio-4.7.0-read-error-record.patch` | wrong values without an error |
+| 29 | A record whose read failed stays loaded, and the next read skips its seek | `cfitsio-4.7.0-read-error-record.patch` | wrong values without an error; a write rewrites the record |
+| 30 | The byte routines copy through a buffer that holds no record | `cfitsio-4.7.0-read-error-record.patch` | crash, file corruption |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1440,7 +1441,13 @@ had been read. Two things follow:
   skip the read, and `ffgbyt` copies whatever the buffer held with status 0:
   the bytes the failed read left there, zeros, or another record's data.
   Handles open on the same file share the `FITSfile`, so all of them see
-  it.
+  it. On a file open for writing, a write into the record -- a retried
+  write, or the rest of the write that ran into it -- copies its bytes into
+  that buffer and marks it modified, so the flush writes the bytes the
+  failed read left over the record on disk. The direct branch of `ffpbyt`
+  does the same with its last record when reading that record fails, or
+  when the direct write before it fails: it then reads the record from
+  wherever the failed write left the stream.
 - The next read of the bytes that follow skips its seek, because `io_pos`
   already equals their offset. It reads from wherever the failed read left
   the stream. glibc keeps the end-of-file mark of a short read, so that read
@@ -1451,7 +1458,8 @@ had been read. Two things follow:
 A read fails like this when a file shrinks under an open handle (a file
 rewritten in place, or a copy being replaced), or when a network file
 system fails a read once. A caller that retries then gets wrong values
-without an error.
+without an error, and a writer damages the record around the bytes it
+wrote, even when its own call reported the error.
 
 **Reproducer.** Each case writes a float image in HDU 2, opens it
 read-only, cuts the file inside the data, reads (and fails), writes the
@@ -1478,16 +1486,90 @@ record 4 rows 16 to 21) and, for the direct read, 20000x2 floats:
     read of pixels 101 to 3100 and the restore: status 108.
 - patched: every read after the restore returns the right values.
 
-**Suggested fix.** After a failed read in `ffldrc`, set `io_pos` to -1 so
-that the next read seeks. On a read-only file, also set `bufrecnum[nbuff]`
-to -1, as `ffflsh(clearbuf)` does, so that the next access reads the record
-again. Keep `curbuf` on that buffer: the copy loops of `ffgbyt` and
-`ffgbytoff` go on indexing it after a load inside the loop fails. The
-`curbuf < 0` reloads at the top of `ffgbyt` and `ffgbytoff` then return the
-error, instead of computing an offset from a record number of -1. In the
-direct branch of `ffgbyt`, set `io_pos` to -1 after a failed read.
+On a file open for writing (`tests/cpp/test_cfitsio_record_buffers.cpp`,
+a 20-record `BYTE_IMG` cut inside data record 5, run on 2026-12-13):
 
-A write-mode buffer keeps its record number. The write loops mark the
-buffer modified after `ffldrc` returns, and `ffbfwt` writes it at
-`bufrecnum * IOBUFLEN`. The read of the next record in `ffpbyt` advances
-`io_pos` after a failure in the same way; torchfits leaves it unchanged.
+```c
+fits_open_file(&f, name, READWRITE, &status);
+truncate(name, 2880 * 6 + 100);
+fits_write_img(f, TBYTE, 6 * 2880 + 11, 10, mine, &status);  /* 108 */
+pwrite(fd, saved, saved_size, 0);                  /* restore in place */
+status = 0;
+fits_write_img(f, TBYTE, 6 * 2880 + 11, 10, mine, &status);  /* retry */
+fits_close_file(f, &status);
+```
+
+- `develop` 639120c:
+  - the retried write and the close return 0, and 2,859 bytes of the
+    record are wrong;
+  - a write that runs into the record from the one before it (buffered,
+    direct, or in groups with `ffpbytoff`) returns 108; after the restore
+    the close returns 0, and 2,784 to 2,880 bytes of the record are wrong;
+  - a direct write (`ffpbyt`, 4 x 2880 + 100 bytes) that a file size limit
+    stops partway (`EFBIG`) returns 106; with the limit lifted the close
+    returns 0, and the 2,680 bytes after the write are wrong.
+- patched: only the bytes written before the failure change.
+
+**Suggested fix.** After a failed read in `ffldrc`, set `io_pos` to -1 so
+that the next read seeks, and set `bufrecnum[nbuff]` to -1, as
+`ffflsh(clearbuf)` does, so that the next access reads the record again.
+Keep `curbuf` on that buffer: the copy loops of `ffgbyt` and `ffgbytoff` go
+on indexing it after a load inside the loop fails. The write loops of
+`ffpbyt` and `ffpbytoff` must then return after a load that failed, instead
+of copying into the buffer and marking it modified (`ffbfwt` would write it
+at record -1). In the direct branch of `ffgbyt`, set `io_pos` to -1 after a
+failed read; in the direct branch of `ffpbyt`, return with `io_pos` at -1
+when the direct write or the read of its last record fails. The reloads at
+the top of the four byte routines must also take a buffer that holds no
+record (§30).
+
+Not patched, seen in the code: `ffbfwt` sets `io_pos` past the record it
+wrote, and counts an appended record in `filesize`, when `ffwrite` failed.
+A later write of the next record then skips its seek. torchfits closes a
+handle after the first error, but the close writes the handle's other
+modified buffers.
+
+## 30. The byte routines copy through a buffer that holds no record
+
+**Patch:** `extern/patches/cfitsio-4.7.0-read-error-record.patch` (the code
+is unchanged in `develop` 639120c, 2026-12-10).
+
+**Symptom.** `ffgbyt`, `ffgbytoff`, `ffpbyt` and `ffpbytoff` reload the
+current buffer only when there is none (`curbuf < 0`); otherwise they copy
+at `bytepos - bufrecnum[curbuf] * IOBUFLEN` into or out of it.
+`fits_flush_buffer(f, 1)` leaves every buffer holding no record
+(`bufrecnum` -1) and keeps `curbuf`, so the offset lies past the buffer and
+the length to copy is negative. The copy loops then move the caller's
+pointer and `bytepos` back by that length and go on. A read made after the
+flush without a move (`ffmbyt`) first writes the file's bytes over the
+caller's memory before its buffer; a write puts the caller's memory before
+its buffer over earlier records of the file. Every CFITSIO caller moves
+first, so only code that calls these internal routines directly meets it;
+torchfits calls `ffgbyt` and `ffpbyt`, always after `ffmbyt`. The fix for
+§29 leaves a buffer in the same state after a failed load.
+
+**Reproducer.** `tests/cpp/test_cfitsio_record_buffers.cpp`, a 20-record
+`BYTE_IMG`:
+
+```c
+fits_open_file(&f, name, READWRITE, &status);
+ffmbyt(f, datastart + 100, REPORT_EOF, &status);
+fits_flush_buffer(f, 1, &status);
+ffpbyt(f, 50, bytes, &status);                     /* no move first */
+fits_close_file(f, &status);
+```
+
+Run on 2026-12-13:
+
+- `develop` 639120c: `ffpbyt` returns 0 and the close 252 (`UNKNOWN_REC`):
+  the primary header was overwritten. The same with `ffpbytoff`; with 4 x
+  2880 + 100 bytes (the direct branch of `ffpbyt`), 19,847 bytes of the data
+  are wrong. On a read-only handle, a 50-byte `ffgbyt` after the flush
+  returns 0 and writes 3,342 bytes over the memory in front of the
+  caller's buffer (`SIGSEGV` when that buffer is on the stack; ASan reports
+  `negative-size-param` in the `memcpy`).
+- patched: the bytes are written (or read) at the file position.
+
+**Suggested fix.** At the top of each of the four routines, reload when
+`curbuf < 0 || bufrecnum[curbuf] < 0`, and return the error of a reload
+that fails instead of copying.

@@ -225,6 +225,12 @@ Check the items below if you read ASCII tables, unsigned images that have a
   rewritten in place while the handle has it open, or when a network file
   system fails a read once. 1.4.0 could return the bytes the failed read
   left, without an error, or fail the next read of the bytes that follow.
+- An edit made in place (`write_subset`, `update_header`, row edits) that
+  fails on such a read, or partway through a long write (a full disk),
+  changes only the bytes it wrote before the failure; it still raises. 1.4.0
+  could also overwrite the rest of the 2880-byte record the edit failed in,
+  with the bytes the failed read left or bytes read from the wrong place,
+  when it closed the file.
 
 **Errors**
 

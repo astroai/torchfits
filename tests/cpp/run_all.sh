@@ -136,6 +136,7 @@ CASES=(
   "test_hcompress_parallel|yes||"
   "test_cfitsio_open_close_threads|yes||"
   "test_rice_decode_reference|yes||"
+  "test_cfitsio_record_buffers|yes||@WORK"
 )
 
 # --- run one check under a timeout -----------------------------------------
