@@ -978,12 +978,13 @@ def _load_image_payload(
     device: str,
     mmap: bool | str,
     add_channel_dim: bool,
-    transform: Callable[..., Any] | None,
     mask_is_dq: bool = False,
     bad_bits: Any = None,
     layout: str | None = None,
     fallback: Callable[[], str] | None = None,
 ) -> torch.Tensor | dict[str, torch.Tensor]:
+    """An image item as read, before the dataset's ``transform``: the flux
+    tensor, or a payload dict with its ivar / mask companions."""
     if (
         ivar_hdus is None
         and mask_hdus is None
@@ -995,7 +996,7 @@ def _load_image_payload(
         flux = _read_image(path, hdus[0], device=device, mmap=mmap)
         if add_channel_dim and flux.ndim == 2:
             flux = flux.unsqueeze(0)
-        return flux if transform is None else transform(flux)
+        return flux
     wanted = [*hdus, *(ivar_hdus or ()), *(mask_hdus or ())]
     if layout is not None and fallback is not None:
         tensors = _read_decoded_images(
@@ -1037,10 +1038,7 @@ def _load_image_payload(
         # frame handed to the stats as an integer "mask" would mark *every*
         # pixel invalid and turn each reduction into NaN.
         mask = _as_validity_mask(mask, is_dq=mask_is_dq, bad_bits=bad_bits)
-    payload = _pack_payload(flux, ivar, mask)
-    if transform is not None:
-        payload = transform(payload)
-    return payload
+    return _pack_payload(flux, ivar, mask)
 
 
 class FitsTensorDataset(Dataset[Any]):
@@ -1128,8 +1126,8 @@ class FitsTensorDataset(Dataset[Any]):
         *,
         layout: str | None = None,
         fallback: Callable[[], str] | None = None,
-    ) -> torch.Tensor | dict[str, torch.Tensor]:
-        return _load_image_payload(
+    ) -> Any:
+        payload = _load_image_payload(
             path,
             hdus=self.hdus,
             ivar_hdus=self.ivar_hdus,
@@ -1137,12 +1135,16 @@ class FitsTensorDataset(Dataset[Any]):
             device=self.device,
             mmap=self.mmap,
             add_channel_dim=self.add_channel_dim,
-            transform=self.transform,
             mask_is_dq=self.mask_is_dq,
             bad_bits=self.bad_bits,
             layout=layout,
             fallback=fallback,
         )
+        return self._finish(payload)
+
+    def _finish(self, payload: Any) -> Any:
+        """The item from its read payload: ``transform`` applied, if any."""
+        return payload if self.transform is None else self.transform(payload)
 
     def __getitem__(self, idx: int) -> Any:
         share_cpus_in_worker()
@@ -1179,6 +1181,7 @@ class FitsTensorDataset(Dataset[Any]):
             or len(self.hdus) != 1
             or type(self).__getitem__ is not FitsTensorDataset.__getitem__
             or type(self)._load is not FitsTensorDataset._load
+            or type(self)._finish is not FitsTensorDataset._finish
         ):
             return [self[i] for i in indices]
         from torchfits import read
@@ -1387,16 +1390,16 @@ class FitsCubeDataset(FitsTensorDataset):
         )
         super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
 
-    def __getitem__(self, idx: int) -> Any:
-        item = super().__getitem__(idx)
-        payload, label = item if self._return_label else (item, None)
-        sliced = _slice_leading(
-            payload,
-            index=self.slice_index,
-            window=self.spectral_slice,
-            axis=1 if len(self.hdus) > 1 else 0,
+    def _finish(self, payload: Any) -> Any:
+        # The channel or window first: ``transform`` sees the item it returns.
+        return super()._finish(
+            _slice_leading(
+                payload,
+                index=self.slice_index,
+                window=self.spectral_slice,
+                axis=1 if len(self.hdus) > 1 else 0,
+            )
         )
-        return (sliced, label) if self._return_label else sliced
 
     def __repr__(self) -> str:
         return (
@@ -1467,6 +1470,10 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
         self.add_channel_dim = add_channel_dim
         self.hdu = self.hdus[0] if len(self.hdus) == 1 else self.hdus
 
+    def _finish(self, payload: Any) -> Any:
+        """The item from its read payload: ``transform`` applied, if any."""
+        return payload if self.transform is None else self.transform(payload)
+
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
             self.files, self.rank, self.world_size, self._epoch, self.shuffle
@@ -1502,10 +1509,10 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
                 device=self.device,
                 mmap=self.mmap,
                 add_channel_dim=self.add_channel_dim,
-                transform=self.transform,
                 mask_is_dq=self.mask_is_dq,
                 bad_bits=self.bad_bits,
             )
+            payload = self._finish(payload)
             if sharded_labels is None:
                 yield payload
             else:
@@ -1561,16 +1568,16 @@ class FitsCubeIterableDataset(FitsTensorIterableDataset):
         )
         super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
 
-    def __iter__(self) -> Iterator[Any]:
-        for item in super().__iter__():
-            payload, label = item if self.labels is not None else (item, None)
-            sliced = _slice_leading(
+    def _finish(self, payload: Any) -> Any:
+        # The channel or window first: ``transform`` sees the item it yields.
+        return super()._finish(
+            _slice_leading(
                 payload,
                 index=self.slice_index,
                 window=self.spectral_slice,
                 axis=1 if len(self.hdus) > 1 else 0,
             )
-            yield sliced if self.labels is None else (sliced, label)
+        )
 
     def __repr__(self) -> str:
         return (

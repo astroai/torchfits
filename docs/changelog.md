@@ -507,6 +507,7 @@ results that change. The benchmark evidence for this release is published in
 - hdu: Do not call an out-of-range negative HDUList index invalid
 - write: Name both 64-bit dtypes in the tile-compression refusal
 - hdu: List an unnamed extension with a blank name, not PRIMARY
+- data: Select the cube channel or window before the transform
 
 ## [1.4.0] — 2026-12-06
 

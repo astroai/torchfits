@@ -1,0 +1,89 @@
+"""The cube datasets select the channel / window before ``transform``.
+
+``FitsCubeDataset`` and ``FitsCubeIterableDataset`` ran ``transform`` on
+the whole cube and selected ``slice_index`` / ``spectral_slice`` from its
+output, so a transform written for the item the dataset returns (one
+channel, or the window) got the full cube: a per-channel normalisation
+used every channel's statistics, and a shape-dependent one failed.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+import torchfits
+from torchfits.data import FitsCubeDataset, FitsCubeIterableDataset
+
+CUBE = torch.arange(6 * 4 * 5, dtype=torch.float32).reshape(6, 4, 5)
+
+
+@pytest.fixture()
+def cube(tmp_path):
+    path = str(tmp_path / "cube.fits")
+    torchfits.write(path, CUBE)
+    return path
+
+
+@pytest.fixture()
+def cube_with_ivar(tmp_path):
+    path = str(tmp_path / "cube_ivar.fits")
+    torchfits.write(path, [CUBE, CUBE + 1000])
+    return path
+
+
+class Recorder:
+    def __init__(self):
+        self.seen = []
+
+    def __call__(self, payload):
+        self.seen.append(payload)
+        if isinstance(payload, dict):
+            return {k: v * 2 for k, v in payload.items()}
+        return payload * 2
+
+
+def _items(cls, path, **kwargs):
+    if cls is FitsCubeIterableDataset:
+        return list(cls(path, **kwargs))
+    if "labels" not in kwargs:
+        kwargs["return_label"] = False  # map-style items pair a label by default
+    dataset = cls(path, **kwargs)
+    return [dataset[i] for i in range(len(dataset))]
+
+
+SELECTIONS = [
+    ({"slice_index": 2}, CUBE[2]),
+    ({"spectral_slice": (1, 4)}, CUBE[1:4]),
+]
+
+
+@pytest.mark.parametrize("cls", [FitsCubeDataset, FitsCubeIterableDataset])
+@pytest.mark.parametrize("selection, expected", SELECTIONS, ids=["index", "window"])
+def test_transform_sees_the_selected_channels(cube, cls, selection, expected):
+    record = Recorder()
+    (item,) = _items(cls, cube, transform=record, **selection)
+    (seen,) = record.seen
+    assert torch.equal(seen, expected)
+    assert torch.equal(item, expected * 2)
+
+
+@pytest.mark.parametrize("cls", [FitsCubeDataset, FitsCubeIterableDataset])
+@pytest.mark.parametrize("selection, expected", SELECTIONS, ids=["index", "window"])
+def test_transform_sees_the_selected_channels_of_every_companion(
+    cube_with_ivar, cls, selection, expected
+):
+    record = Recorder()
+    (item,) = _items(cls, cube_with_ivar, ivar_hdu=1, transform=record, **selection)
+    (seen,) = record.seen
+    assert torch.equal(seen["flux"], expected)
+    assert torch.equal(seen["ivar"], expected + 1000)
+    assert torch.equal(item["ivar"], (expected + 1000) * 2)
+
+
+@pytest.mark.parametrize("cls", [FitsCubeDataset, FitsCubeIterableDataset])
+def test_labels_still_follow_the_selected_item(cube, cls):
+    (item,) = _items(cls, cube, slice_index=0, labels=[np.int64(7)])
+    data, label = item
+    assert torch.equal(data, CUBE[0]) and int(label) == 7
