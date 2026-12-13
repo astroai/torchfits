@@ -510,6 +510,7 @@ results that change. The benchmark evidence for this release is published in
 - data: Select the cube channel or window before the transform
 - transforms: Pick the lupton_rgb working dtype from all three bands
 - table: Refuse bool cells for a variable-length bit column up front
+- table: Read only the projected columns in table.scanner
 
 ## [1.4.0] — 2026-12-06
 

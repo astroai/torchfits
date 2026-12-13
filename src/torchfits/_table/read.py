@@ -833,6 +833,14 @@ def scanner(
     use_threads: bool = True,
     **kwargs: Any,
 ) -> Any:
+    """A ``pyarrow.dataset.Scanner`` over a FITS table, a dataset or a table.
+
+    For a path, :func:`reader` streams the table (``where=`` and ``**kwargs``
+    go to it) and the scanner applies ``columns=`` and the Arrow ``filter=``
+    expression to each batch. A list of column names without ``filter=`` is
+    read alone, as by :func:`scan`; with ``filter=``, which may test other
+    columns, every column is read.
+    """
     share_cpus_in_worker()
     try:
         import pyarrow.dataset as ds
@@ -844,6 +852,15 @@ def scanner(
         kwargs["where"] = where
 
     if isinstance(data, str):
+        if (
+            filter is None
+            and isinstance(columns, list)
+            and all(isinstance(c, str) for c in columns)
+            and "columns" not in kwargs
+        ):
+            # Read only the projection: a column it leaves out (a complex
+            # one the Arrow readers refuse, a wide one) is never read.
+            kwargs = {**kwargs, "columns": columns}
         rdr = reader(data, **kwargs)
         return ds.Scanner.from_batches(
             rdr,

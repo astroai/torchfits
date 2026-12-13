@@ -1339,7 +1339,9 @@ torchfits.table.clear_cache()
   batch_size=65536, use_threads=True, **kwargs)` streams
   `table.reader(path, where=where, **kwargs)` through a
   `pyarrow.dataset.Scanner`, which applies `columns=` and the Arrow `filter=`
-  expression to each batch.
+  expression to each batch. A list of column names without `filter=` is read
+  alone (as `scan(columns=...)` reads it); with `filter=`, which may test any
+  column, every column is read.
 - `table.clear_cache()` calls [`torchfits.cache.clear_cache()`](api-core-io.md#cache-utilities).
 
 The public constant `torchfits.table.TABLE_BACKENDS` lists recognized table
