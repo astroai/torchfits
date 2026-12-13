@@ -238,6 +238,7 @@ results that change. The benchmark evidence for this release is published in
 - examples: Credit the gallery images and name their scripts
 - dev: Correct architecture, release and CLI pages
 - release: Merge the release PR with a merge commit
+- dev: Give macOS the CPython 3.15 cell in the build-script notes
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
