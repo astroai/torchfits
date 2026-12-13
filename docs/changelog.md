@@ -228,6 +228,7 @@ results that change. The benchmark evidence for this release is published in
 - paper: Count the tests of the 1.4.1 suite
 - paper: Give the software references a year, a version and a link
 - readme: Add an edge-docs badge and trim the wheel line
+- assets: Ship KaTeX's MIT licence beside the vendored copy
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -487,6 +488,7 @@ results that change. The benchmark evidence for this release is published in
 - transforms: Normalize a compressed image by its ZBITPIX
 - io: Scale a repeated BSCALE or BZERO by the card the read applies
 - io: Null by the BLANK the read applies in copies and random groups
+- packaging: Ship every bundled licence and leave out the cfortran wrappers
 
 ## [1.4.0] — 2026-12-06
 
