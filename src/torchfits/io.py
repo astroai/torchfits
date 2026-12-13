@@ -494,10 +494,14 @@ def read_hdus(
     hdus: list[int | str] | tuple[int | str, ...],
     *,
     device: str = "cpu",
-    mmap: bool = True,
+    mmap: bool | str = "auto",
     return_header: bool = False,
 ) -> list[Any]:
-    """Read multiple HDUs from a single FITS file. Returns a list of tensors."""
+    """Read multiple HDUs from a single FITS file. Returns a list of tensors.
+
+    ``mmap`` is ``True``, ``False`` or ``"auto"`` (the default, as for
+    :func:`read`: a plain read, no mapping).
+    """
     share_cpus_in_worker()
     from ._io_engine.image import read_hdus as _read_hdus_impl
 

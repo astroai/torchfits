@@ -121,11 +121,14 @@ def read_hdus(
     hdus: Sequence[Union[int, str]],
     *,
     device: str = "cpu",
-    mmap: bool = True,
+    mmap: bool | str = "auto",
     return_header: bool = False,
     fallback_get_header: Callable[[str, int], Header] | None = None,
 ) -> Any:
-    """Read multiple image HDUs from one file using a direct one-handle path."""
+    """Read multiple image HDUs from one file using a direct one-handle path.
+
+    ``mmap="auto"`` resolves as for ``read()`` (:func:`resolve_image_mmap`).
+    """
     path = coerce_fits_path(path)
     if not isinstance(path, str):
         raise ValueError("path must be a string")
@@ -134,8 +137,10 @@ def read_hdus(
     if not isinstance(hdus, (list, tuple)) or len(hdus) == 0:
         raise ValueError("hdus must be a non-empty list/tuple of HDU indices or names")
     validate_device(device)
-    if not isinstance(mmap, bool):
-        raise ValueError("mmap must be a bool for read_hdus")
+    if not isinstance(mmap, bool) and not (
+        isinstance(mmap, str) and mmap.strip().lower() == "auto"
+    ):
+        raise ValueError("mmap must be bool or 'auto'")
     if is_remote_read_url(path) and all(
         isinstance(h, (int, str)) and not isinstance(h, bool) for h in hdus
     ):
@@ -156,8 +161,11 @@ def read_hdus(
             continue
         raise ValueError("each item in hdus must be an int or str")
 
+    from .image_meta import resolve_image_mmap
+
+    use_mmap = resolve_image_mmap(path, resolved_hdus[0], mmap, 0)
     try:
-        data = _cpp.read_hdus_batch(path, resolved_hdus, mmap)
+        data = _cpp.read_hdus_batch(path, resolved_hdus, use_mmap)
     except Exception as exc:
         raise_lookup_failures(path, resolved_hdus, exc)
         raise

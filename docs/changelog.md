@@ -226,6 +226,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - read: Apply a negative or zero BSCALE to int16 and int32 images
 - hdu: Count only an integer BLANK as a code in the dtype label
 - remote: Retry transient vos client failures; type missing and refused ones
+- read: Resolve read_hdus mmap like read, "auto" by default
 
 ### Added
 - header: Read a tile-compressed image's own header with read_header(decompress=True)

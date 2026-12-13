@@ -447,7 +447,7 @@ with torchfits.open_subset_reader("mosaic.fits", hdu=0) as reader:
 Read multiple image HDUs from a single FITS file as a list of tensors.
 
 ```python
-torchfits.read_hdus(path, hdus, *, device="cpu", mmap=True, return_header=False)
+torchfits.read_hdus(path, hdus, *, device="cpu", mmap="auto", return_header=False)
 ```
 
 | Parameter | Type | Default | Description |
@@ -455,7 +455,7 @@ torchfits.read_hdus(path, hdus, *, device="cpu", mmap=True, return_header=False)
 | `path` | `str` | *(required)* | FITS file path |
 | `hdus` | `list[int or str]` or `tuple[int or str, ...]` | *(required)* | Image HDU indices or EXTNAME strings |
 | `device` | `str` | `"cpu"` | Target device |
-| `mmap` | `bool` | `True` | Request the eligible memory-mapped input path |
+| `mmap` | `bool` or `str` | `"auto"` | `True`, `False`, or `"auto"` (as for `read()`: a plain read) |
 | `return_header` | `bool` | `False` | Also return a parallel list of `Header` objects |
 
 **Returns:** `list[torch.Tensor]`, or `(list[torch.Tensor], list[Header])`
