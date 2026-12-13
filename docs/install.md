@@ -177,6 +177,25 @@ pip install pandas polars duckdb
 
 ---
 
+## Licences
+
+torchfits is [MIT](https://github.com/astroai/torchfits/blob/main/LICENSE).
+Each wheel also contains code under other permissive licences, and their texts
+ship in the wheel's `dist-info/licenses/` folder:
+
+| Component | Where it ends up | Licence |
+|---|---|---|
+| [CFITSIO](https://heasarc.gsfc.nasa.gov/fitsio/) | compiled into `libtorchfits_core` | CFITSIO (NASA) licence, plus the H-compress and `iraffits.c` notices |
+| [nanobind](https://github.com/wjakob/nanobind) and its robin-map | compiled into `_C` and `_core` | BSD-3-Clause; MIT |
+| libbz2 | bundled in Linux wheels | bzip2 licence (BSD-style) |
+
+zlib, and libcurl on macOS, come from the system. PyTorch, NumPy and PyArrow
+are installed as separate packages under their own licences (BSD-3-Clause,
+BSD-3-Clause, Apache-2.0). The build leaves out CFITSIO's Fortran wrappers,
+which use `cfortran.h` (LGPL-2+ or its own cfortran licence).
+
+---
+
 ## Troubleshooting
 
 **`OMP: Error #15: Initializing libomp.dylib`**

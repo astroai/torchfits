@@ -126,7 +126,16 @@ def _make_wheel(tmp_path: Path, tag: str, native: tuple[str, ...]) -> Path:
         ),
         f"{dist_info}/WHEEL": "Wheel-Version: 1.0\n",
         f"{dist_info}/licenses/LICENSE": "MIT\n",
-        f"{dist_info}/licenses/extern/licenses/CFITSIO-LICENSE.txt": "CFITSIO\n",
+        **{
+            f"{dist_info}/licenses/extern/licenses/{name}": f"{name}\n"
+            for name in (
+                "CFITSIO-LICENSE.txt",
+                "CFITSIO-NOTICES.txt",
+                "BZIP2-LICENSE.txt",
+                "NANOBIND-LICENSE.txt",
+                "ROBIN-MAP-LICENSE.txt",
+            )
+        },
     }
     for name in native:
         # A name carrying a "/" is a full wheel path and is used verbatim, so a

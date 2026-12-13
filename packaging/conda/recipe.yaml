@@ -83,6 +83,9 @@ about:
   license_file:
     - LICENSE
     - extern/licenses/CFITSIO-LICENSE.txt
+    - extern/licenses/CFITSIO-NOTICES.txt
+    - extern/licenses/NANOBIND-LICENSE.txt
+    - extern/licenses/ROBIN-MAP-LICENSE.txt
   summary: FITS I/O for PyTorch with native tensor reads, datasets, and transforms
   description: |
     torchfits provides FITS I/O for PyTorch with native tensor reads,

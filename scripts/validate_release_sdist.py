@@ -26,7 +26,11 @@ REQUIRED = {
     # extern/cfitsio carries no stamp of the inputs it was vendored from.
     "extern/cfitsio/.torchfits-vendor-stamp",
     "extern/vendor_stamp.cmake",
+    "extern/licenses/BZIP2-LICENSE.txt",
     "extern/licenses/CFITSIO-LICENSE.txt",
+    "extern/licenses/CFITSIO-NOTICES.txt",
+    "extern/licenses/NANOBIND-LICENSE.txt",
+    "extern/licenses/ROBIN-MAP-LICENSE.txt",
     "pyproject.toml",
     "src/torchfits/__init__.py",
 }

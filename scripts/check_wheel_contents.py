@@ -24,8 +24,17 @@ from archive_safety import zip_safety_problems
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Third-party licence text that must travel with the wheel (vendored CFITSIO).
-REQUIRED_LICENCE_SUFFIXES = ("LICENSE", "CFITSIO-LICENSE.txt")
+# Licence text that must travel with the wheel: the project's own, vendored
+# CFITSIO, the libbz2 Linux wheels bundle, and nanobind + robin-map, which are
+# compiled into the extension.
+REQUIRED_LICENCE_SUFFIXES = (
+    "LICENSE",
+    "CFITSIO-LICENSE.txt",
+    "CFITSIO-NOTICES.txt",
+    "BZIP2-LICENSE.txt",
+    "NANOBIND-LICENSE.txt",
+    "ROBIN-MAP-LICENSE.txt",
+)
 
 # Paths that must never ship: C++ sources, test suites, build scratch.
 FORBIDDEN_SUBSTRINGS = (
@@ -181,7 +190,7 @@ def check(wheel: Path) -> int:
         return _fail(problems)
     print(
         f"[ OK ] {wheel.name}: {len(names)} entries, extension + py.typed + stub + "
-        "both licences, metadata consistent",
+        f"{len(REQUIRED_LICENCE_SUFFIXES)} licence files, metadata consistent",
         flush=True,
     )
     return 0

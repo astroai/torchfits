@@ -246,8 +246,9 @@ GitHub appends its generated PR list. Curate the changelog section
 `Comprehensive CI` builds one wheel per PR (job `Wheel smoke`) and asserts the
 packaging contract before any tag exists: the native extension and
 `torchfits/py.typed` are present, the generated `torchfits/_C.pyi` stub is
-shipped and not truncated, both licence files (project + vendored CFITSIO)
-are under `dist-info/licenses/`, the metadata version matches
+shipped and not truncated, every licence file (the project's, plus those of
+CFITSIO, libbz2, nanobind and robin-map) is under `dist-info/licenses/`, the
+metadata version matches
 `pyproject.toml`, and no C++ source or test tree leaked in. It then installs
 that wheel into a clean venv and runs the same release smoke tests
 cibuildwheel runs at tag time.

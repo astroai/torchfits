@@ -416,6 +416,15 @@ else()
         endif()
         message(STATUS "Vendored CFITSIO https/ftps (libcurl): ${_TORCHFITS_CFITSIO_HAS_CURL}")
 
+        # CFITSIO's Fortran-77 wrappers (f77_wrap*.c) expand cfortran.h, which
+        # is licensed LGPL-2+ or under its own cfortran terms, not CFITSIO's.
+        # torchfits calls none of them, and torchfits_core links this archive
+        # with --whole-archive, so they used to ship in every wheel and export
+        # about 500 ft*_ symbols. Build CFITSIO without them.
+        get_target_property(_cfitsio_sources cfitsio SOURCES)
+        list(FILTER _cfitsio_sources EXCLUDE REGEX "(^|/)f77_wrap[0-9]*\\.c$")
+        set_target_properties(cfitsio PROPERTIES SOURCES "${_cfitsio_sources}")
+
         # The vendored cfitsio CMakeLists publishes its dependency include
         # dirs (zlib/curl/bzip2) as PUBLIC usage requirements. A dep resolved
         # inside the source tree (e.g. pixi's .pixi/bld/ build prefix) fails
