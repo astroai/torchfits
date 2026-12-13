@@ -73,13 +73,15 @@ the rc state as that base version. A plain `--apply` (no `--prerelease`) always
 finalizes back to `torchfits_version`.
 
 **Release-candidate gate.** Every stable tag is preceded by an `rc` tag for
-the same version, and the stable tree differs from the last rc only in
-`docs/changelog.md`, `packaging/conda/recipe.yaml`, `pixi.toml`,
-`pyproject.toml` and `src/torchfits/__init__.py`
-(`scripts/check_release_rc.py`, which `build_wheels.yml` runs too). So every
-other change, including deleting the temporary files in `docs/work/`, lands
-before the final rc. The wheel, Comprehensive CI and sanitizer runs must
-pass for the rc commit on `main` before a stable build can proceed.
+the same version, the last rc tag is an ancestor of the stable commit, and
+the stable tree differs from the last rc only in `docs/changelog.md`,
+`packaging/conda/recipe.yaml`, `pixi.toml`, `pyproject.toml` and
+`src/torchfits/__init__.py`, and in the last four only in their version
+strings (`scripts/check_release_rc.py`, which `build_wheels.yml` runs too).
+So every other change, including deleting the temporary files in
+`docs/work/`, lands before the final rc. The wheel, Comprehensive CI and
+sanitizer runs must pass for the rc commit on `main` before a stable build
+can proceed.
 
 `check-lane` fails unless all four files agree with
 `scripts/torch_support.json`, and when a workflow hard-codes a torch pin
@@ -98,7 +100,14 @@ edge docs must never name an unreleased version.
   pixi run changelog-update          # merge commits since the newest tag (deduped)
   pixi run changelog-check           # CI-style drift check
   ```
-  For a release with many commits, write concise notes on user-visible
+- When cutting a release, rc or final, stamp the real version and date (this
+  also refreshes the `[Unreleased]` / compare link refs at the bottom of the
+  file and opens a fresh empty `## Unreleased`):
+  ```bash
+  pixi run changelog-release <version>
+  ```
+  Run it before `git tag`, so the tag points at the finalized changelog.
+- For a release with many commits, write concise notes on user-visible
   additions, fixes and upgrade requirements, then replace the stamped
   section with them (`--curate` takes the stamped version and a Markdown file
   whose headings are level 3 or deeper):
@@ -106,13 +115,6 @@ edge docs must never name an unreleased version.
   ```bash
   pixi run python scripts/update_changelog.py --curate <version> --notes <file>
   ```
-- When cutting a release, stamp the real version and date (this also refreshes
-  the `[Unreleased]` / compare link refs at the bottom of the file and opens a
-  fresh empty `## Unreleased`):
-  ```bash
-  pixi run changelog-release -- <version>
-  ```
-  Run it before `git tag`, so the tag points at the finalized changelog.
 
 ## 3. Tests and gates
 
@@ -138,9 +140,9 @@ make new performance claims unless the run is archived there.
 
 ## 5. Local artifact check (optional)
 
-Wheels (one cp311 wheel and one cp312-abi3 wheel, built in tar copies so the
-working tree stays clean), then each verified against the torch floor and the
-newest tested minor:
+Wheels (one cp311 wheel and one cp312-abi3 wheel, each built in a throwaway
+copy of the tree so the working tree stays clean), then each verified against
+the torch floor and the newest tested minor:
 
 ```bash
 bash scripts/build_wheels_local.sh --pythons 3.11,3.13 dist-local
@@ -154,9 +156,13 @@ pixi run build
 # verify: import + torchfits --help in a fresh pixi env
 ```
 
-CANFAR CUDA tier (optional, soft-fail): see
-`scripts/verify_wheel_cuda_canfar.sh` (`TORCHFITS_WHEEL_URL` for unpublished
-wheels). A wheel built and smoke-imported in a fresh venv:
+CANFAR CUDA tier (optional; it exits 0 on failures unless
+`TORCHFITS_CUDA_VERIFY_STRICT=1`): `scripts/verify_wheel_cuda_canfar.sh`
+installs the wheel against CUDA PyTorch at the floor and the newest tested
+minor on CANFAR GPU sessions. It installs `torchfits==<version>` from PyPI
+unless `TORCHFITS_WHEEL_URL` names an unpublished wheel.
+
+One wheel built and smoke-imported in a fresh venv:
 
 ```bash
 bash scripts/clean_install_smoke.sh
@@ -182,7 +188,7 @@ Releases are cut on `astroai/torchfits` `main`. In the maintainer checkout
    The subject must be a Conventional Commit (`changelog-check`); `chore`
    keeps it out of the changelog.
 2. Open a PR from `sfabbro:main` into `astroai/torchfits` `main` and merge it
-   once CI is green:
+   once CI is green, without a merge commit (`main` keeps a linear history):
 
    ```bash
    gh pr create -R astroai/torchfits --head sfabbro:main --title "chore(release): torchfits X.Y.Z" --body "..."
@@ -262,7 +268,7 @@ Local / out-of-band builds (same `[tool.cibuildwheel]` config):
 ```bash
 bash scripts/cibuildwheel.sh                 # host arch (Linux Docker or macOS)
 CIBW_ARCHS=aarch64 bash scripts/cibuildwheel.sh
-bash scripts/verify_wheel_cuda_canfar.sh     # CUDA torch vs the CPU-linked wheel
+bash scripts/verify_wheel_cuda_canfar.sh     # the wheel against CUDA PyTorch
 ```
 
 ## 8. Post-release verification

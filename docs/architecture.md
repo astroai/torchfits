@@ -10,7 +10,7 @@ Internal architecture and design of `torchfits` — covering C++/Python layering
 flowchart TB
   py["Python API<br/>read / table.read / Dataset"]
   eng["_io_engine<br/>dispatch · cache · pipeline"]
-  ext["torchfits._C<br/>nanobind extension"]
+  ext["torchfits._core · torchfits._C<br/>nanobind extensions"]
   cfitsio["Vendored CFITSIO"]
   raw["Raw fd pread / mmap"]
   py --> eng --> ext
@@ -21,12 +21,14 @@ flowchart TB
 `torchfits.io` holds the public read, write and header functions and owns
 `read()` dispatch: HDU-type routing, the mmap policy, and the small-read fast
 path that replays a plan an identical earlier read resolved. It imports its
-data modules inside the functions that need them. `_io_engine/` (about 34
-modules) does the rest: the read pipeline, image, subset and table readers,
-writes and HDU edits, checksums, the in-process caches, and partial remote
-reads. Both call into `torchfits._C`, built by scikit-build-core and nanobind
-against the CPython stable ABI over a statically vendored CFITSIO. It links no
-libtorch (see [PyTorch version compatibility](#pytorch-version-compatibility)).
+data modules inside the functions that need them. `_io_engine/` (36 modules)
+does the rest: the read pipeline, image, subset and table readers, writes and
+HDU edits, checksums, the in-process caches, and partial remote reads. Both
+call into two nanobind extensions, built by scikit-build-core against the
+CPython stable ABI: `torchfits._core` for path-based metadata (through
+`_core_api`) and `torchfits._C` for data. Both sit over `libtorchfits_core`,
+which links the vendored CFITSIO statically, and none of them links libtorch
+(see [PyTorch version compatibility](#pytorch-version-compatibility)).
 
 ---
 
@@ -122,7 +124,7 @@ flowchart LR
 Used for every uncompressed image whose pixels need at most a byte swap
 and an unsigned offset: `pread` into the tensor by default (`mmap="auto"`
 or `False`), a mapping of the file with `mmap=True`. Float images under
-2 MiB, read on one thread or with `BSCALE`/`BZERO` go to CFITSIO instead,
+2 MiB, read on one thread, or with `BSCALE`/`BZERO` go to CFITSIO instead,
 which needs no scale or compression lookup first (a data loader's small
 stamps would pay for one).
 
@@ -135,29 +137,38 @@ stamps would pay for one).
    a page-aligned `mmap()`
 4. Byte-swap (SIMD) and add an unsigned `BZERO` offset (2^15, 2^31 or
    2^63): each pool piece while it is still in cache, otherwise one pass
-5. Apply BSCALE/BZERO in the same parallel pass or on-device (controlled by
-   `scale_on_device`)
+5. For a non-CPU `device=`, move the finished tensor in one host-to-device
+   transfer
 6. Return the tensor. It owns its memory: no mapping stays alive, and
    mutating it never touches the file
 
 This path bypasses `fits_read_img` entirely. The performance advantage comes
 from avoiding CFITSIO's per-row overhead and enabling parallel byte-swapping.
 
-### 2. Signed-byte mmap path
+### 2. Signed-byte path
 
-Special case for `BYTE_IMG` with `BSCALE=1, BZERO=-128` (signed byte
-convention). After the raw mmap read, applies `_xor_sign_bit_u8` (XOR 0x80
-on every byte) in parallel. Faster than arithmetic negation.
+Special case for `BYTE_IMG` with `BSCALE=1`, `BZERO=-128` and no `BLANK`
+(the signed-byte convention). The bytes take the raw fast path's `pread`
+whatever `mmap=` says, and `xor_sign_bit_u8` flips the top bit of each one
+(XOR `0x80`), each pool piece while it is still in cache. Flipping the top
+bit is the same as adding `BZERO` to the stored unsigned byte, so the tensor
+is `int8` without an arithmetic pass. `read_subset` applies the same XOR to
+the bytes it copies.
 
 ### 3. CFITSIO fallback
 
 Used when:
 
 - Image is compressed (`fits_is_compressed_image` returns true)
-- File path contains `[` (multi-extension syntax)
-- The image is scaled other than by an unsigned-integer `BZERO` (below
-  2 MiB, or on one thread; see below)
-- The raw read fails (no descriptor, short file)
+- The name ends in CFITSIO's extended filename syntax (`file.fits[2]`, an
+  image section, a row filter); a `[` in a directory name does not count
+- A float image under 2 MiB, read on one thread, or with `BSCALE`/`BZERO`
+  (see above)
+- An integer image scaled other than by an unsigned or signed-byte `BZERO`,
+  under 2 MiB or read on one thread (see below)
+- The raw read cannot be used or fails: a `.gz` file (CFITSIO decompresses
+  it into memory), a URL, an image whose `PCOUNT` puts parameters before its
+  pixels, no descriptor, a short file
 - `read_subset` on a compressed image
 
 Calls `fits_read_img` in 128 MB chunks for large images. For compressed
@@ -257,8 +268,10 @@ in-process:
 4. For EQ/NE on integers: compare raw bytes directly (zero bswap per row)
 5. For GT/LT/GE/LE: byte-swap per row then compare
 
-The Python layer (`where.py`) parses the SQL-like `where=` string into
-`(column, operator, value)` tuples for both paths.
+The SQL-like `where=` string is parsed in Python (`torchfits.where`,
+implemented in `_where.py`) into an expression tree. For both entry points
+above, `_native_where_filters` lowers a predicate the native scan supports to
+the `(column, operator, value)` triples it takes.
 
 ---
 
@@ -374,7 +387,8 @@ repeated header probing for hot files without sharing CFITSIO CHDU state.
 
 `static thread_local` `LocalHduMeta` map in `read_full_cached`, keyed by
 `(meta_uid, hdu)`. Eliminates cross-thread mutex contention in hot loops.
-Cleared when exceeding 4096 entries.
+An LRU of at most 4096 entries per thread: a new key evicts the least
+recently used one.
 
 ---
 
@@ -481,7 +495,7 @@ opens its own `FITSFile`, and the first failing file, in input order, raises.
 
 ### Parallel byte-swapping
 
-Table column decoding and the sign-bit XOR for signed-byte columns run on
+Table column decoding and the sign-bit XOR for signed-byte images run on
 `libtorchfits_core`'s own thread pool (`core/parallel.cpp`); the extension does
 not use PyTorch's intra-op pool. Column decodes split a range the way
 `at::parallel_for` did -- at most one chunk per pool thread, each at least one
@@ -494,9 +508,11 @@ one-call-per-column pattern of a table decode, and the scan-then-gather of a
 filtered read, do not pay a thread wake-up per call (on a busy shared host a
 wake-up costs more than the work). The XOR parallel branch starts at 256 KiB and uses 1 MiB chunks.
 `TORCHFITS_NUM_THREADS` sizes the core pool; `torch.set_num_threads` does not
-affect it. `torchfits.set_num_threads(n)` caps how many of its threads one
-call may use at run time (it sets `torchfits._core.set_thread_limit(n)`,
-which the CLI's `-j` also sets; `0` there removes the cap).
+affect it. `torchfits.set_num_threads(n)` (`n >= 1`) caps how many of its
+threads one call may use at run time by calling
+`torchfits._core.set_thread_limit(n)`, where `0` removes the cap. The CLI's
+`-j N` sets the same limit, and `-j 0` sets it to the CPUs the process may
+use.
 
 ### Tile-compressed images
 
@@ -586,8 +602,8 @@ On a 4-core host a 1 M-row, 59 MB catalog compresses in about 0.35 s
 
 ### Handle / metadata thread safety
 
-Each concurrent read owns a private `fitsfile*`. `SharedReadMeta` uses
-per-entry `std::mutex`. Thread-local `LocalHduMeta` avoids cross-thread
+Each concurrent read owns a private `fitsfile*`. `SharedReadMeta` uses a
+per-entry `std::shared_mutex`. Thread-local `LocalHduMeta` avoids cross-thread
 contention on hot image metadata.
 
 ---
@@ -689,9 +705,14 @@ BZERO=2**63 for uint64) are
 handled by applying the offset rather than promoting to a wider signed type.
 This preserves the narrow dtype for GPU transfer.
 
-BSCALE/BZERO and TSCAL/TZERO scaling is applied by torchfits' own C++ code,
-not by CFITSIO's internal scaling. This gives control over the exact output
-dtype and avoids CFITSIO's float promotion.
+The integer conventions (an unsigned `BZERO`, and `BZERO=-128` for signed
+bytes) are applied by torchfits' own SIMD code and keep an integer dtype. Any
+other `BSCALE`/`BZERO`, or a `BLANK`, gives `float32` for 8-bit, 16-bit and
+`float32` images and `float64` for 32-bit, 64-bit and `float64` images,
+converted by CFITSIO's own routines (`fits_read_img`, or its `fffi2r4`-family
+converters on the core pool; see the CFITSIO fallback above), so scaled
+pixels are bit for bit CFITSIO's. Table `TSCALn`/`TZEROn` are applied by
+torchfits' own code after the read.
 
 ---
 
@@ -851,10 +872,10 @@ update re-checks it along with the patch set.
 
 ## Environment variables
 
-This is the canonical list. `docs/api-data.md`, `docs/api-core-io.md`, and
-`docs/install.md` link here rather than repeating rows — `tests/test_docs_integrity.py`
-enforces that every `TORCHFITS_*` variable actually read by `src/torchfits`
-(Python + `cpp_src`) is documented in one of the tables below.
+This is the canonical list: other pages link here instead of repeating rows.
+`tests/test_docs_integrity.py` checks that every `TORCHFITS_*` variable read
+by `src/torchfits` (Python and `cpp_src`) is documented in one of the tables
+below.
 
 ### User-facing
 
@@ -884,7 +905,7 @@ Set them before starting workers, so every process inherits the same policy.
 | `TORCHFITS_CACHE_KEY_IGNORE_PARAMS` | unset | Comma-separated query parameters left out of remote cache keys besides the URL-signing ones (AWS, GCS, Azure SAS), which are always dropped so a re-signed URL hits. Any other parameter (`token=`, `id=`) may select the object and stays in the key unless named here |
 | `TORCHFITS_LOCK_TIMEOUT` | `3600` | Seconds a process waits for a cache lock another process holds (a remote-cache entry being fetched, a range-cache index) before raising `TimeoutError` naming the lock file; `0` waits forever |
 | `TORCHFITS_FETCH_RETRIES` | `3` | Retries after a transient fetch failure (dropped connection, timeout, 429, 5xx), with exponential backoff and jitter; a server `Retry-After` is honoured |
-| `TORCHFITS_FSYNC` | unset | `1`, `true`, `yes`, or `on` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic, not synced](api-core-io.md)); remote-cache and staged files are `fsync`ed before promotion too |
+| `TORCHFITS_FSYNC` | unset | `1`, `true`, `yes`, or `on` makes every whole-file write durable: the new file is `fsync`ed before it is published and its directory after (see [Atomic writes](api-core-io.md#atomic-writes)); remote-cache and staged files are `fsync`ed before promotion too |
 
 ### Expert
 
@@ -925,14 +946,16 @@ torchfits-harness, not this repository.
 
 - **CMake** (`-DTORCHFITS_...=` at build time): `TORCHFITS_PGO`,
   `TORCHFITS_FINITE_MATH_ONLY`, `TORCHFITS_USE_VENDORED_CFITSIO`,
-  `TORCHFITS_AUTO_VENDOR_DEPS`, `TORCHFITS_NIOBUF`, `TORCHFITS_MINDIRECT`,
-  `TORCHFITS_COVERAGE`.
+  `TORCHFITS_AUTO_VENDOR_DEPS`, `TORCHFITS_USE_BZIP2`, `TORCHFITS_NIOBUF`,
+  `TORCHFITS_MINDIRECT`, `TORCHFITS_COVERAGE`.
 - **Docs build** (`scripts/build_docs_pages.sh`): `TORCHFITS_DOCS_OUT`,
   `TORCHFITS_DOCS_URL`.
 - **CANFAR CUDA wheel check** (`scripts/verify_wheel_cuda_canfar.sh`):
   `TORCHFITS_CANFAR_CPU`, `TORCHFITS_CANFAR_IMAGE`,
   `TORCHFITS_CANFAR_MAX_WAIT_SECS`, `TORCHFITS_CANFAR_MEMORY`,
-  `TORCHFITS_CANFAR_POLL_SECS`, `TORCHFITS_CU_FLAVORS`.
+  `TORCHFITS_CANFAR_POLL_SECS`, `TORCHFITS_CU_FLAVORS`,
+  `TORCHFITS_CUDA_VERIFY_STRICT`, `TORCHFITS_GIT_REF`, `TORCHFITS_GIT_URL`,
+  `TORCHFITS_JOBS`, `TORCHFITS_LANES`, `TORCHFITS_WHEEL_URL`.
 
 ---
 
@@ -942,7 +965,8 @@ The native extension is internal. User-facing code should use `torchfits.read`,
 `torchfits.table`, and `torchfits.open`. Within the package, `torchfits._cpp` is
 the private stability boundary that wraps raw `torchfits._C` symbols with SSRF
 path guards — new native symbols remain private until promoted to
-`torchfits._cpp.__all__`.
+`torchfits._cpp.__all__`. The class and function lists below are that
+`__all__`, grouped by role.
 
 ### Type stub (`torchfits/_C.pyi`)
 
@@ -977,15 +1001,17 @@ promises `torch.Tensor` fails the build.
 
 ### Image functions
 
-`read_full` (3 overloads), `read_full_cached`, `read_full_nocache`,
-`read_full_unmapped_raw`, `read_full_raw`,
+`read_full` (2 overloads: a path or a `FITSFile`), `read_full_cached`,
+`read_full_nocache`, `read_full_unmapped_raw`, `read_full_raw` (2 overloads),
 `read_full_raw_with_scale`,
 `read_images_batch`, `read_hdus_batch`
 
-### Header functions
+### Header and metadata functions
 
 `read_header`, `read_header_string`, `read_header_dict`,
-`resolve_hdu_name_cached`, `get_num_hdus`, `get_hdu_type`
+`resolve_hdu_name_cached`, `get_num_hdus`, `get_hdu_type`, `read_keys`,
+`read_colnames`, `read_nrows`, `read_num_hdus`, `read_shape`, `read_hdu_type`,
+`read_table_info`
 
 ### Table functions
 
@@ -1001,7 +1027,8 @@ promises `torch.Tensor` fails the build.
 ### Write functions
 
 `write_fits_file`, `write_fits_file_compressed_images`,
-`write_hdu_checksums`, `verify_hdu_checksums`, `write_hdu_header_cards`
+`write_hdu_checksums`, `verify_hdu_checksums`, `write_hdu_header_cards`,
+`delete_hdu_header_key`
 
 ### Cache functions
 

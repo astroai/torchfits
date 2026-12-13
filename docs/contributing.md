@@ -75,7 +75,8 @@ scripts/                CI, docs, and release helpers
 Benchmarks, parity checks, and migration notes live in
 [torchfits-harness](https://github.com/astroai/torchfits-harness).
 
-Local-only (gitignored): `build/`, `site/`.
+Local-only (gitignored): `build/`, `site/`, `site_pages/` and
+`docs/published-examples/` (the last three are docs build output).
 
 Plans and task lists for work in progress go in `docs/work/`, one Markdown
 file each, and are deleted in the commit that finishes them, and before a
@@ -140,8 +141,8 @@ full gallery with downloads:
 pixi run python examples/test_examples.py
 ```
 
-`pixi run docs-contract` copies `examples/` into `docs/published-examples/`
-for the site build; it does not run them.
+`pixi run docs-contract` copies `examples/` into `docs/published-examples/`,
+builds the site and runs the docs tests; it does not run the examples.
 
 `tests/test_docs_recipes.py` runs `docs/cookbook.md` and
 `docs/performance.md` top to bottom in one process. The cookbook's astropy and
@@ -202,7 +203,9 @@ runpy.run_path(script, run_name="__main__")
 PY
 ```
 
-Run this audit when adding a new metadata entry point.
+Fetch the example's sample first (`bash scripts/fetch_example_samples.sh`):
+without it the example prints `SKIP:` and exits 0, which proves nothing. Run
+this audit when adding a new metadata entry point.
 
 ## Benchmarks
 
@@ -216,13 +219,39 @@ Include benchmark evidence in PRs that touch performance-sensitive paths.
 - `docs/api.md`: public API reference. Update if a PR changes a public API.
 - `docs/roadmap.md`: FITS I/O roadmap.
 - `docs/evaluation.md`: pointer to benchmarks, parity, and migration notes in torchfits-harness.
-- `docs/changelog.md`: release notes, [Keep a Changelog](https://keepachangelog.com/) format.
-- Published site: **stable** = latest `v*` tag at
-  [astroai.github.io/torchfits](https://astroai.github.io/torchfits/);
+- `docs/changelog.md`: release notes in
+  [Keep a Changelog](https://keepachangelog.com/) format, generated from
+  commit subjects by `pixi run changelog-update` (see
+  [Commits and history](#commits-and-history)).
+- Published site: **stable** = the newest final release tag (`vX.Y.Z`, not
+  an rc) at [astroai.github.io/torchfits](https://astroai.github.io/torchfits/);
   **edge** = tip of `main` at
   [astroai.github.io/torchfits/edge](https://astroai.github.io/torchfits/edge/)
-  (no SemVer release required). Local dual tree:
-  `pixi run docs-build-pages` or `bash scripts/build_docs_pages.sh`.
+  (no SemVer release required). Both trees build into `site_pages/`:
+  `pixi run docs-build-pages` takes the stable root from HEAD (a local smoke
+  test), `bash scripts/build_docs_pages.sh` from the newest final tag
+  reachable from HEAD, as the docs workflow does.
+
+## Commits and history
+
+- Commit subjects are [Conventional Commits](https://www.conventionalcommits.org/):
+  `type(scope): summary`, for example `fix(io): reject empty HDU`, with one of
+  the types `feat`, `fix`, `perf`, `security`, `revert`, `docs`, `deps`,
+  `refactor`, `chore`, `ci`, `test`, `build` or `style`.
+  `pixi run changelog-check` (part of `preflight-push` and of the CI Lint
+  job) fails on any non-merge subject since the newest `v*` tag that is not
+  one.
+- `docs/changelog.md` is generated from those subjects, and
+  `changelog-check` also fails while it is stale. After committing, run
+  `pixi run changelog-update` and commit its change, amended into the commit
+  or as a commit that touches only the changelog, such as
+  `docs(changelog): update` (the generator lists no commit that touches only
+  the changelog). `feat`, `fix`, `perf`, `security`, `revert`, `docs` and
+  `deps` become entries; `chore`, `ci`, `test`, `build`, `style` and
+  `refactor` are skipped; a `!` before the colon (`feat(io)!: ...`) marks a
+  breaking change, which is always listed.
+- `main` keeps a linear history: rebase a branch on `main` instead of merging
+  `main` into it.
 
 ## PR guidelines
 
