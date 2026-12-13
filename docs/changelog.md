@@ -58,8 +58,8 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   header as the default, and every writer writes a repeated keyword with
   the first value, the one `read_header` shows. Every writer takes the
   `KEY_COMMENT` entries of a header from `read(..., return_header=True)`
-  back as the comments of their cards; 1.4.0 wrote each as a
-  `HIERARCH KEY_COMMENT` card. A repeated `BSCALE` or
+  back as the comments of their cards, and drops the entry of a card it
+  drops; 1.4.0 wrote each as a `HIERARCH KEY_COMMENT` card. A repeated `BSCALE` or
   `BZERO` scales an image by the card CFITSIO and astropy apply (the last,
   or the first in a tile-compressed image); 1.4.0 read the image with the
   first. `DataView.dtype`, the image metadata, the header transforms and
@@ -543,6 +543,9 @@ results that change. The benchmark evidence for this release is published in
 - data: Hold only the selected channels in a cube shuffle buffer
 - table: Drop a copied TDIM that does not fit its flat column
 - Write a read header's KEY_COMMENT entries as card comments
+- write: Drop a KEY_COMMENT entry along with the card a writer drops
+- table: Drop a TDIM that does not fit on a compressed table write too
+- table: Drop the column cards of columns past the last one written
 
 ## [1.4.0] — 2026-12-06
 
