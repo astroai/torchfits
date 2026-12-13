@@ -261,6 +261,7 @@ results that change. The benchmark evidence for this release is published in
 - dev: Give macOS the CPython 3.15 cell in the build-script notes
 - api: Correct five docstrings that misstated behaviour
 - hdu: Say that an HDU reads a dict or list header when it is built
+- hdu: Note that an empty Header given to an HDU is replaced
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -567,6 +568,11 @@ results that change. The benchmark evidence for this release is published in
 - write: Apply a padded or lowercase scale card on int_to_float writes
 - header: Unfold an array of HISTORY lines and refuse bytes as text
 - write: Append CONTINUE and padded COMMENT/HISTORY cards on write
+- write: Drop a stale scale card in any key spelling
+- write: Pick header cards by the keyword the writers write
+- write: Let the writer's offset cards replace the header's in any spelling
+- header: Check a short HIERARCH name in update_header as the card it writes
+- write: Keep the base CONTINUE cards under a header= overlay
 
 ## [1.4.0] — 2026-12-06
 
