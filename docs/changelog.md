@@ -509,6 +509,7 @@ results that change. The benchmark evidence for this release is published in
 - hdu: List an unnamed extension with a blank name, not PRIMARY
 - data: Select the cube channel or window before the transform
 - transforms: Pick the lupton_rgb working dtype from all three bands
+- table: Refuse bool cells for a variable-length bit column up front
 
 ## [1.4.0] — 2026-12-06
 

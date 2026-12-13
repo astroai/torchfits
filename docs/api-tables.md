@@ -169,6 +169,10 @@ naming it, unless `columns=` leaves it out. `table.read_torch` and
 `table.scan_torch` return it as a `complex64` / `complex128` tensor.
 Variable-length complex and bit columns (`PC`, `PM`, `PX` and their `Q`
 forms) are refused by every reader; leave them out with `columns=`.
+`table.write` still writes complex cells as `PC` / `PM` (valid FITS, read
+by astropy and fitsio), so such a table does not read back with torchfits.
+It refuses bool cells for a `PX` / `QX` format: without `format=` they are
+written as variable-length logicals (`PL`), which every reader reads back.
 
 **Remote tables.** For an `http(s)://` or object-store (`s3://`, `gs://`,
 `az://`) URL, `table.read`, `table.scan`, `table.reader`,
