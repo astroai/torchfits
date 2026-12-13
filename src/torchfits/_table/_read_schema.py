@@ -543,15 +543,18 @@ def _validate_where_columns(header: Any, where: Any, *, path: Any, hdu: Any) -> 
 
     referenced = where_columns_from_ast(parse_where_expression(where))
     ordered = _reader_column_list(header)
-    known = set(ordered)
-    missing = [name for name in referenced if name not in known]
+    position = {name: index for index, name in enumerate(ordered, 1)}
+    missing = [name for name in referenced if name not in position]
     if missing:
         raise UnknownColumnError.for_names(
             missing, ordered, path=path, hdu=hdu, prefix=f"where={where!r}: "
         )
-    for col in fits_schema.iter_table_columns(header, selected=set(referenced)):
-        if col.tform_info.vla:
-            raise ValueError(f"where does not support list/VLA column '{col.name}'")
+    # Only the referenced columns' TFORMs: a full column walk costs every read
+    # several times the rest of this check.
+    for name in referenced:
+        tform = header.get(f"TFORM{position[name]}")
+        if tform and fits_schema.parse_tform(tform).vla:
+            raise ValueError(f"where does not support list/VLA column '{name}'")
 
 
 def _schema_from_header(
