@@ -75,7 +75,8 @@ _STALE_CHECKSUM_KEYS = frozenset({"CHECKSUM", "DATASUM"})
 # from a different table -- must never override the derived cards: a wrong
 # TFORM relabels the stored bytes, a wrong NAXIS2 forges rows and a wrong
 # TBCOL (an ASCII table's field start) reads each field from the wrong bytes.
-# TUNIT/TDIM/TNULL are annotations the writer does not derive and are kept.
+# TUNIT/TDIM/TNULL are annotations and are kept, except a TDIM over a column
+# the writer shapes itself (_without_derived_tdim_cards).
 _TABLE_DERIVED_KEYS = frozenset(
     {
         "SIMPLE",
@@ -188,6 +189,30 @@ def _write_boundary_header(header: Any) -> Header:
     for key in {str(card.key) for card in kept.cards}:
         _check_keyword_name(key)
     return kept
+
+
+def _without_derived_tdim_cards(
+    header: Any, columns: list[str], schema: Optional[Dict[str, Any]]
+) -> Any:
+    """*header* without the ``TDIMn`` of columns the writer shapes itself.
+
+    A column with N-D cells (or a schema ``dim``) gets its ``TDIMn`` from
+    the writer. A ``TDIMn`` in the caller's header, typically copied from
+    another table, was replayed over it and relabeled the cell shape:
+    (3, 2) cells were stored as (2, 3).
+    """
+    if not header or not schema:
+        return header
+    owned = set()
+    for index, name in enumerate(columns, start=1):
+        meta = schema.get(name)
+        if isinstance(meta, dict) and (
+            meta.get("dim") is not None or meta.get("tdim") is not None
+        ):
+            owned.add(f"TDIM{index}")
+    if not owned or not any(str(k).strip().upper() in owned for k in header.keys()):
+        return header
+    return _filter_header_cards(header, frozenset(owned))
 
 
 def _check_keyword_name(key: str) -> None:

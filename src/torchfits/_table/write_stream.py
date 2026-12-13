@@ -860,6 +860,7 @@ class _StreamTableWriter(TableWriter):
             _normalize_cpp_table_data,
             _prepare_unsigned_table_data_for_write,
             _warn_clipped_string_columns,
+            _without_derived_tdim_cards,
             _write_header_cards_if_supported,
             split_logical_nulls,
         )
@@ -903,6 +904,9 @@ class _StreamTableWriter(TableWriter):
             replay_header = without_quantized_column_cards(
                 replay_header, list(cols), set(self._qparams)
             )
+        # The TDIM of an N-D cell column is the writer's, not the header's.
+        header = _without_derived_tdim_cards(header, list(cols), schema)
+        replay_header = _without_derived_tdim_cards(replay_header, list(cols), schema)
         cpp.write_fits_table(
             self._temp,
             data,

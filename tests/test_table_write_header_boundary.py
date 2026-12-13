@@ -10,7 +10,8 @@ cards (``HISTORY = 'h1'``).
 The boundary also drops an ASCII table's ``TBCOLn`` (a copy moved the new
 fields and they read as other numbers) and a tile-compressed table's
 ``ZTABLE`` / ``ZFORMn`` / ``ZCTYPn`` / ``ZTILELEN`` (a copy made the new
-file unreadable).
+file unreadable). The writer's ``TDIMn`` of an N-D cell column wins over a
+copied one.
 """
 
 from __future__ import annotations
@@ -112,3 +113,33 @@ def test_a_compressed_table_header_keeps_the_file_readable(tmp_path, kwargs):
     header = torchfits.read_header(path, hdu=1)
     assert not [k for k in header.keys() if str(k).startswith("Z")]
     assert torchfits.table.read(path).to_pydict() == {"x": [0.0, 1.0, 2.0]}
+
+
+def _tdim_source(tmp_path):
+    src = str(tmp_path / "src.fits")
+    torchfits.table.write(src, {"m": np.arange(12.0).reshape(2, 2, 3)})
+    header = torchfits.read_header(src, hdu=1)
+    assert header["TDIM1"] == "(3,2)"
+    return header
+
+
+def test_a_copied_tdim_does_not_relabel_nd_cells(tmp_path):
+    path = str(tmp_path / "t.fits")
+    cells = np.arange(12.0).reshape(2, 3, 2)
+    torchfits.table.write(path, {"m": cells}, header=_tdim_source(tmp_path))
+    assert torchfits.read_header(path, hdu=1)["TDIM1"] == "(2,3)"
+
+
+def test_a_copied_tdim_does_not_relabel_streamed_nd_cells(tmp_path):
+    path = str(tmp_path / "t.fits")
+    with torchfits.table.writer(path, header=_tdim_source(tmp_path)) as out:
+        out.write({"m": np.arange(12.0).reshape(2, 3, 2)})
+    assert torchfits.read_header(path, hdu=1)["TDIM1"] == "(2,3)"
+
+
+def test_a_tdim_annotation_of_a_flat_column_is_kept(tmp_path):
+    # Read back flat, a shaped column round-trips with its own header.
+    path = str(tmp_path / "t.fits")
+    flat = np.arange(12.0).reshape(2, 6)
+    torchfits.table.write(path, {"m": flat}, header=_tdim_source(tmp_path))
+    assert torchfits.read_header(path, hdu=1)["TDIM1"] == "(3,2)"

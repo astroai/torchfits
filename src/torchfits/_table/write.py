@@ -241,6 +241,7 @@ def _write_single_table(
         from .._io_engine._write_helpers import (
             _cpp_header_mapping,
             _replay_cards,
+            _without_derived_tdim_cards,
             _write_boundary_header,
         )
 
@@ -248,7 +249,9 @@ def _write_single_table(
         # must not rename the columns (TTYPEn) or leave cards for columns the
         # new table lacks, and HISTORY/COMMENT go in by replay only (the card
         # loop wrote them as value cards as well).
-        header_obj = _write_boundary_header(hdr)
+        header_obj = _without_derived_tdim_cards(
+            _write_boundary_header(hdr), list(data), schema
+        )
         with atomic_write_target(path, overwrite) as write_path:
             cpp.write_fits_table(
                 write_path,
