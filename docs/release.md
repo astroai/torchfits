@@ -188,7 +188,10 @@ Releases are cut on `astroai/torchfits` `main`. In the maintainer checkout
    The subject must be a Conventional Commit (`changelog-check`); `chore`
    keeps it out of the changelog.
 2. Open a PR from `sfabbro:main` into `astroai/torchfits` `main` and merge it
-   once CI is green, without a merge commit (`main` keeps a linear history):
+   with a merge commit once CI is green. The fork's commits keep their
+   hashes, so the rc tag stays an ancestor of the fork's `main` and the fork
+   fast-forwards to `upstream/main` afterwards (a rebase or squash merge
+   would rewrite them):
 
    ```bash
    gh pr create -R astroai/torchfits --head sfabbro:main --title "chore(release): torchfits X.Y.Z" --body "..."

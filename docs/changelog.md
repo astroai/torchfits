@@ -234,6 +234,10 @@ results that change. The benchmark evidence for this release is published in
 - ml: Correct data/transform API details and ML example notes
 - api: Correct core I/O reference and 1.4.1 upgrade notes
 - Correct the GPU fallback, retry and GZIP_1 notes
+- examples: Correct claims, add data credits, fix MaNGA H-alpha
+- examples: Credit the gallery images and name their scripts
+- dev: Correct architecture, release and CLI pages
+- release: Merge the release PR with a merge commit
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)

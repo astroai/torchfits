@@ -199,7 +199,7 @@ against the live annotations, so it cannot drift.
 | `torchfits.read_header()` | `Header` |
 | `torchfits.read_keys()` | `dict[str, Any]` |
 | `torchfits.read_colnames()` | `list[str]` |
-| `torchfits.read_extname()` | `str \| None` |
+| `torchfits.read_extname()` | `str`, or `None` when the HDU has no `EXTNAME` |
 | `torchfits.read_hdu_type()` | `str` (`"IMAGE"`, `"BINARY_TABLE"`, `"ASCII_TABLE"`, `"RANDOM_GROUPS"`) |
 | `torchfits.read_nrows()` | `int` |
 | `torchfits.read_num_hdus()` | `int` |
@@ -272,7 +272,7 @@ against the live annotations, so it cannot drift.
 | `cache.set_cache_policy()` | `None` |
 | `cache.clear_cache()` | `None` |
 | `cache.clear_all_caches()` | `None` |
-| `data.make_loader()` | `DataLoader[Any] \| DevicePrefetcher` (a `DevicePrefetcher` when `device=` is given) |
+| `data.make_loader()` | `DataLoader[Any]`, or a `DevicePrefetcher` when `device=` is given |
 | `data.fits_collate_fn()` | `Any`: the batch, shaped like one sample (tensors stacked, dicts and payloads collated per field) |
 | `data.discover_bands()` | `list[BandInfo]` |
 | `transforms.as_module()` | `AsModule` |
@@ -280,7 +280,7 @@ against the live annotations, so it cannot drift.
 | `transforms.mask_from_dq()` | `torch.Tensor` |
 | `transforms.mask_from_ivar()` | `torch.Tensor` |
 | `transforms.mask_from_nan()` | `torch.Tensor` |
-| `transforms.combine_masks()` | `torch.Tensor \| None` |
+| `transforms.combine_masks()` | `torch.Tensor`, or `None` when every mask is `None` |
 | `transforms.apply_mask()` | `torch.Tensor` |
 | `transforms.ivar_from()` | `torch.Tensor` |
 | `transforms.sigma_from()` | `torch.Tensor` |

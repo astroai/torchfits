@@ -250,8 +250,10 @@ Include benchmark evidence in PRs that touch performance-sensitive paths.
   `deps` become entries; `chore`, `ci`, `test`, `build`, `style` and
   `refactor` are skipped; a `!` before the colon (`feat(io)!: ...`) marks a
   breaking change, which is always listed.
-- `main` keeps a linear history: rebase a branch on `main` instead of merging
-  `main` into it.
+- Rebase a branch on `main` instead of merging `main` into it, so the
+  branch's own history stays linear. A pull request lands on
+  `astroai/torchfits` as one merge commit, which keeps the branch's commit
+  hashes.
 
 ## PR guidelines
 
