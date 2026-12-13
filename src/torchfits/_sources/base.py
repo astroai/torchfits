@@ -230,7 +230,9 @@ _SIGNATURE_PARAM_SETS: tuple[tuple[str, frozenset[str], str], ...] = (
         "names",
     ),
 )
-# Always-secret parameter names (redacted in display, dropped from keys).
+# Always-secret parameter names: redact_uri masks their values in display.
+# Cache keys keep them (hashed, never stored in clear); canonical_cache_key
+# drops only the signature parameters and TORCHFITS_CACHE_KEY_IGNORE_PARAMS.
 _SECRET_PARAMS = frozenset(
     {
         "token",

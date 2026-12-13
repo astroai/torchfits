@@ -605,12 +605,14 @@ def write(
     ``quantize="robust"`` (or a ``lo_q``/``hi_q`` dict) packs float images to
     ``BITPIX=16`` with robust ``BSCALE``/``BZERO``. Default keeps native float.
 
-    ``compress`` accepts an algorithm string (``"RICE_1"``, ``"GZIP_1"``,
-    ``"HCOMPRESS_1"``, ``"PLIO_1"``, ``"BZIP2_1"`` when the build links
-    libbz2). GZIP_1 and integer RICE_1 writes are lossless; float RICE_1,
-    HCOMPRESS_1, PLIO_1 and BZIP2_1 use CFITSIO's default quantization
-    (lossy, matching astropy/fitsio defaults). Note BZIP2_1 files are only
-    readable by CFITSIO builds compiled with bzip2.
+    ``compress`` takes a codec name: ``"RICE_1"``, ``"GZIP_1"``, ``"GZIP_2"``,
+    ``"HCOMPRESS_1"``, ``"PLIO_1"`` or ``"BZIP2_1"`` (when the build links
+    libbz2); ``True`` is ``"RICE_1"``. Integer images are lossless with every
+    codec. Float images are lossless with ``GZIP_1`` (and with ``GZIP_2``
+    under ``quantize_level=0``); ``GZIP_2``, ``RICE_1``, ``HCOMPRESS_1`` and
+    ``BZIP2_1`` quantize them (lossy) at CFITSIO's default level unless
+    ``quantize_level`` says otherwise, and ``PLIO_1`` refuses them. BZIP2_1
+    files are only readable by CFITSIO builds compiled with bzip2.
 
     ``checksum=True`` writes CFITSIO DATASUM/CHECKSUM keywords for every HDU
     after the payload lands; verify later with :func:`verify_checksums`.
@@ -912,7 +914,11 @@ def read_batch(
 
 
 def read_batch_info(file_paths: list[str]) -> Any:
-    """Inspect shape and dtype consistency across files for batched reading."""
+    """Count how many of *file_paths* exist before a batch read.
+
+    Returns ``{"num_files": ..., "existing_files": ...}``. It neither opens
+    the files nor compares their shapes or dtypes.
+    """
     from ._io_engine.batch import get_batch_info as _get_batch_info_impl
 
     return _get_batch_info_impl(file_paths)

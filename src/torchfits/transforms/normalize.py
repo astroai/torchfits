@@ -73,8 +73,10 @@ class AffineTransform(FITSTransform):
 class ZScaleNormalize(FITSTransform):
     """IRAF zscale auto-contrast normalisation.
 
-    ``forward`` maps data to [0, 1] using dynamically computed limits.
-    ``inverse`` uses the limits from the most recent forward pass.
+    ``forward`` maps the zscale display range ``[z1, z2]``, computed per
+    call, to ``[0, 1]``; pixels outside that range land outside ``[0, 1]``
+    (the output is not clipped). ``inverse`` uses the limits from the most
+    recent forward pass.
 
     Parameters
     ----------

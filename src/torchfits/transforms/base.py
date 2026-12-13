@@ -361,12 +361,12 @@ class FITSTransform:
 
     All transforms accept an optional ``mask`` parameter
     (``torch.Tensor | None``) on both :meth:`forward` and
-    :meth:`inverse``.  The mask is a boolean tensor where ``True``
-    indicates a valid pixel, and it means **no data there**, not merely
-    "leave this out of the statistics".  Every transform therefore does two
-    things with it: the statistics that need it exclude those pixels, and the
-    result marks them NaN (:attr:`PayloadView.replace` does this in one place,
-    so no transform can forget).  Masking an outlier is the point -- otherwise
+    :meth:`inverse`.  The mask is a boolean tensor where ``True`` marks a
+    valid pixel; ``False`` means **no data there**, not merely "leave this
+    out of the statistics".  Every transform therefore does two things with a
+    masked-out pixel: the statistics that need it exclude it, and the result
+    marks it NaN (:attr:`PayloadView.replace` does this in one place, so no
+    transform can forget).  Masking an outlier is the point -- otherwise
     the pixel is divided by limits computed without it and comes back
     amplified.  A payload's own ``mask`` field counts the same way, and
     non-finite input is always treated as no data.
