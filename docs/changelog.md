@@ -555,6 +555,10 @@ results that change. The benchmark evidence for this release is published in
 - write: Drop a caller TNULLn over a quantized column in write(dict) too
 - table: Take every column card stale with its column, alternates included
 - write: Create a path with parentheses literally
+- header: Read a card in a list as its tuple and append() read it
+- header: Read a None comment in a (value, comment) pair as no comment
+- write: Drop a padded key at the write boundary as its bare name
+- hdu: Read a dict or list header given to an HDU as cards
 
 ## [1.4.0] — 2026-12-06
 
