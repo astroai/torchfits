@@ -130,6 +130,10 @@ class TableHDU:
     pre-1.3 signature had ``col_stats`` in the second position, so positional
     callers would otherwise bind a header as ``source_path`` and silently
     drop the header cards on write.
+
+    A ``header`` given as a dict or a list of cards is read into a
+    :class:`Header` when the HDU is built, as the columns are snapshotted:
+    set later keys on ``hdu.header``. A ``Header`` is kept as given.
     """
 
     def __init__(
@@ -166,7 +170,8 @@ class TableHDU:
         self._source_hdu = source_hdu
         if isinstance(header, (dict, list, tuple)) and not isinstance(header, Header):
             # A dict or list of cards is read as cards (the writers and
-            # the header caches read a Header's cards and version).
+            # the header caches read a Header's cards and version), once:
+            # later changes to the caller's dict do not reach the HDU.
             header = Header(header or None)
         self.header = header or Header()
 

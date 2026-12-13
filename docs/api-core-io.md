@@ -586,6 +586,11 @@ A `TensorHDU` built with a header and no data writes a header-only HDU
 (`NAXIS = 0`), for example a primary that carries only metadata. A header
 that declares axes (`NAXIS` > 0) without data raises `ValueError`.
 
+A header given to `TensorHDU` or `TableHDU` as a dict or a list of cards is
+read into a `Header` when the HDU is built: a key added to that dict
+afterwards is not written, so set it on `hdu.header`. A `Header` is kept as
+given.
+
 ```python
 hdul = torchfits.HDUList(
     [

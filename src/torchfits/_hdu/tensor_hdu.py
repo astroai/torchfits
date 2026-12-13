@@ -45,7 +45,8 @@ class TensorHDU:
         self._data = data
         if isinstance(header, (dict, list, tuple)) and not isinstance(header, Header):
             # A dict or list of cards is read as cards (the writers and
-            # the header caches read a Header's cards and version).
+            # the header caches read a Header's cards and version), once:
+            # later changes to the caller's dict do not reach the HDU.
             header = Header(header or None)
         self._header = header or Header()
         self._file_handle = file_handle
