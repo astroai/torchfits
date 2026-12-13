@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Cache the offset convention of each column dtype
 - header: Test for a value card first in both text parsers
 - io: Read files on Lustre, CephFS and NFS through read-ahead windows
+- io: Keep read-ahead windows to the bytes a read needs
 
 ### Docs
 - architecture: Describe the ASCII-table row read

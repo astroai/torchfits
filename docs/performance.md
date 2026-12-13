@@ -93,10 +93,10 @@ byte-identical to a one-thread run. Evidence: harness compressed-image cases
 ([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
 On Lustre, CephFS and NFS, read-only files are read through read-ahead
 windows of up to the file system's block (4 MiB on Lustre) rather than
-stdio's 8 KiB buffer: three 4100² planes took about 16,000 read calls
-through stdio and a few hundred through the windows, and on Lustre each call
-costs more as more threads read the file
-([File-system reads](api-core-io.md#file-system-reads)).
+stdio's 8 KiB buffer, and read the same bytes: on narval an HSC coadd (three
+4100² planes) took 13,500 read calls through stdio and 78 through the
+windows on one thread (255 on four), at the same wall and system time in a
+quiet 12-CPU job ([File-system reads](api-core-io.md#file-system-reads)).
 
 **On the GPU.** `device="cuda"` reads into host memory and copies once;
 there is no GPU decode in 1.4. For training, prefer a loader that copies

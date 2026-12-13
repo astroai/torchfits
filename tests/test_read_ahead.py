@@ -6,7 +6,8 @@ on a file system that prefers larger I/O (st_blksize above 8 KiB: Lustre and
 CephFS report 4 MiB) read with pread() through read-ahead windows instead
 (extern/patches/cfitsio-4.7.0-readonly-read-ahead.patch). Local file systems
 keep stdio, so these tests force the windows with ``set_read_block_bytes``:
-every byte must come back the same, in far fewer read calls.
+every byte must come back the same, in far fewer read calls, and no more
+bytes than stdio reads.
 """
 
 from __future__ import annotations
@@ -161,6 +162,62 @@ def test_a_compressed_plane_takes_far_fewer_read_calls(tmp_path, read_block):
     windows = read_calls()
     assert stdio > 256, stdio
     assert windows * 10 < stdio, (stdio, windows)
+
+
+_BYTES_READ = r"""
+import sys
+import torchfits
+from torchfits import _core
+
+path, block, parallel = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
+_core.set_tile_parallel_min_pixels(1 if parallel else 1 << 62)
+torchfits.read(path, hdu=1)  # imports and the pool, outside the count
+torchfits.clear_file_cache()
+_core.set_read_block_bytes(block)
+
+
+def rchar():
+    with open("/proc/self/io") as f:
+        return int(next(line for line in f if line.startswith("rchar")).split()[1])
+
+
+before = rchar()
+torchfits.read(path, hdu=1)
+print(rchar() - before)
+"""
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="needs /proc/self/io")
+@pytest.mark.parametrize("parallel", [False, True], ids=["serial", "parallel"])
+def test_windows_read_no_more_bytes_than_stdio(tmp_path, parallel):
+    """A thread's windows stop at the end of its band of tiles, and every
+    window at the end of the HDU's data. Without those ranges, eight threads
+    with 1 MiB windows read 1.9x the bytes stdio reads (each band's last
+    window ran on into the next band, which another handle decodes), and one
+    thread 1.07x (into the next HDU)."""
+    noise = torch.from_numpy(
+        np.random.default_rng(3).normal(size=(1024, 2048)).astype(np.float32)
+    )
+    path = str(tmp_path / "noise.fits")
+    torchfits.write(path, noise, compress="GZIP_1", tile_shape=(1, 2048))
+    torchfits.insert_hdu(path, noise, index=2)  # bytes to read on into
+    env = dict(os.environ, TORCHFITS_NUM_THREADS="8", PYTHONNOUSERSITE="1")
+    env.pop("TORCHFITS_READ_BLOCK", None)
+
+    def bytes_read(block: int) -> int:
+        out = subprocess.run(
+            [sys.executable, "-c", _BYTES_READ, path, str(block), str(int(parallel))],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return int(out.stdout)
+
+    stdio = bytes_read(-1)
+    windows = bytes_read(1 << 20)
+    assert stdio > 7_000_000, stdio
+    assert windows <= stdio * 1.02, (stdio, windows)
 
 
 @pytest.mark.parametrize("block", [-1, 4096, 1 << 20])

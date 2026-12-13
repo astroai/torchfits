@@ -565,6 +565,10 @@ if(TARGET cfitsio)
     # .patch; an environment CFITSIO does not have it (fits_core.cpp then falls
     # back to stat()ing the path around each open).
     target_compile_definitions(torchfits_core PRIVATE TORCHFITS_CFITSIO_HAS_DISKFILE_FD=1)
+    # fits_set_read_block_policy() and fits_set_diskfile_read_ranges() come from
+    # cfitsio-4.7.0-readonly-read-ahead.patch; with an environment CFITSIO
+    # every file reads through stdio.
+    target_compile_definitions(torchfits_core PRIVATE TORCHFITS_CFITSIO_HAS_READ_AHEAD=1)
     # A static archive only contributes the members something references, so
     # the core would export just the subset its own sources happen to call --
     # ffpcks/ffvcks (the checksum paths _C owns) would be missing and _C would

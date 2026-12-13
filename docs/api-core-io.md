@@ -1413,9 +1413,12 @@ CPUs on its own ([Workers and threads](performance.md#datasets-and-loaders)); on
 
 On a file system that prefers large I/O (`st_blksize` above 8 KiB: Lustre
 and CephFS report 4 MiB, NFS its `rsize`), read-only files are read with
-`pread` through read-ahead windows that grow from 128 KiB to that block,
-instead of through stdio's 8 KiB buffer. A tile-compressed image then takes
-tens of read calls instead of about one per tile. Local file systems keep
-stdio. `TORCHFITS_READ_BLOCK` overrides it for files opened afterwards: `0`
+`pread` through read-ahead windows that grow, as the kernel's own
+read-ahead does, from 16 KiB to that block, instead of through stdio's 8 KiB
+buffer. A tile-compressed image then takes tens of read calls instead of
+about one per tile, and no more bytes: a parallel decode keeps each
+thread's windows to its own band of tiles, and every window stops at the
+end of the image's data. Local file systems keep stdio, and so does a build
+against an environment CFITSIO. `TORCHFITS_READ_BLOCK` overrides it for files opened afterwards: `0`
 or `off` keeps stdio everywhere, a byte count forces that block
 ([Environment variables](architecture.md#environment-variables)).
