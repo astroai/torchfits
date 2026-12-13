@@ -196,3 +196,19 @@ def test_a_malformed_tdim_over_a_flat_column_is_dropped(tmp_path):
     torchfits.table.write(path, {"x": flat}, header={"TDIM1": "(2,two)"})
     assert "TDIM1" not in torchfits.read_header(path, hdu=1)
     assert torchfits.table.read(path)["x"].to_pylist() == flat.tolist()
+
+
+@pytest.mark.parametrize("payload", ["dict", "list"])
+def test_a_compressed_table_drops_a_tdim_that_does_not_fit(tmp_path, payload):
+    # compress=True builds a dict table's header on a path of its own, which
+    # skipped the check: TDIM1 = '(3,2)' went out over 4 elements per cell.
+    path = str(tmp_path / "t.fits")
+    table = {"x": np.arange(8.0).reshape(2, 4)}
+    data = table if payload == "dict" else [table]
+    torchfits.write(path, data, header={"TDIM1": "(3,2)"}, compress=True)
+    header = torchfits.read_header(path, hdu=1)
+    assert header["TFORM1"] == "4D" and "TDIM1" not in header
+    torchfits.write(
+        path, data, header={"TDIM1": "(2,2)"}, compress=True, overwrite=True
+    )
+    assert torchfits.read_header(path, hdu=1)["TDIM1"] == "(2,2)"

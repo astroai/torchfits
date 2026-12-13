@@ -2429,7 +2429,9 @@ class _TableHDUWriteProxy:
         )
         self._schema = schema
         full = _merge_fits_write_header(
-            _write_boundary_header(header),
+            _without_derived_tdim_cards(
+                _write_boundary_header(header), self._raw_data, schema
+            ),
             _table_schema_scale_header_cards(schema),
         )
         self._replay = full
@@ -2442,7 +2444,11 @@ class _TableHDUWriteProxy:
         clone._logical_nulls = self._logical_nulls
         clone._schema = self._schema
         full = _merge_fits_write_header(
-            _write_boundary_header(_merged_write_header(self._replay, overlay)),
+            _without_derived_tdim_cards(
+                _write_boundary_header(_merged_write_header(self._replay, overlay)),
+                self._raw_data,
+                self._schema,
+            ),
             _table_schema_scale_header_cards(self._schema),
         )
         clone._replay = full
