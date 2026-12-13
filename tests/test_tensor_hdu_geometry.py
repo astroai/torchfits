@@ -30,8 +30,7 @@ def test_compressed_image_hdu_reports_image_shape_and_dtype(tmp_path) -> None:
         assert hdu.shape_str == "(30, 50)"
         assert hdu.dtype_str == "int16"
         assert repr(hdu) == (
-            "TensorHDU(name='PRIMARY', shape=(30, 50), dtype=int16, "
-            "compression='RICE_1')"
+            "TensorHDU(name='', shape=(30, 50), dtype=int16, compression='RICE_1')"
         )
         buf = io.StringIO()
         hdul.info(buf)

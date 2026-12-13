@@ -98,6 +98,15 @@ def _image_format(hdu: Any) -> str:
     return f"{dtype} ({codec})" if codec else dtype
 
 
+def _display_name(idx: int, hdu: Any) -> str:
+    """The ``info()`` name: ``EXTNAME``, else ``PRIMARY`` for HDU 0 and blank
+    for an unnamed extension (as astropy's ``info()``)."""
+    name = hdu.header.get("EXTNAME")
+    if name is not None:
+        return str(name)
+    return "PRIMARY" if idx == 0 else ""
+
+
 class HDUList:
     def __init__(
         self, hdus: Optional[List[Union[TensorHDU, TableHDU, TableHDURef]]] = None
@@ -429,17 +438,14 @@ class HDUList:
         lines.append("No.    Name         Type       Cards   Dimensions   Format")
 
         for idx, hdu in enumerate(self._hdus):
-            name = str(hdu.header.get("EXTNAME", "PRIMARY"))
+            name = _display_name(idx, hdu)
 
             if self._is_table_hdu(hdu):
                 hdu_type = "TableHDU"
             elif type(hdu).__name__ == "GroupsHDU":
                 hdu_type = "GroupsHDU"
             else:
-                if idx == 0 and name == "PRIMARY":
-                    hdu_type = "PrimaryHDU"
-                else:
-                    hdu_type = "ImageHDU"
+                hdu_type = "PrimaryHDU" if idx == 0 else "ImageHDU"
 
             cards = (
                 len(hdu.header._cards)
@@ -468,7 +474,7 @@ class HDUList:
     def _repr_html_(self) -> str:
         rows = []
         for idx, hdu in enumerate(self._hdus):
-            name = str(hdu.header.get("EXTNAME", "PRIMARY"))
+            name = _display_name(idx, hdu)
             if self._is_table_hdu(hdu):
                 hdu_type = "TableHDU"
                 dims = (
@@ -480,7 +486,7 @@ class HDUList:
                     "GroupsHDU"
                     if type(hdu).__name__ == "GroupsHDU"
                     else "PrimaryHDU"
-                    if idx == 0 and name == "PRIMARY"
+                    if idx == 0
                     else "ImageHDU"
                 )
                 dims = getattr(hdu, "_get_shape_str")()

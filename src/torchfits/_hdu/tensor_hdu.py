@@ -257,8 +257,16 @@ class TensorHDU:
         codec = self.header.get("ZCMPTYPE")
         return str(codec).strip() if codec else "compressed"
 
+    def _display_name(self) -> str:
+        """``EXTNAME``; an unnamed HDU shows ``PRIMARY`` unless its header
+        says it is an extension (``XTENSION``), which shows blank."""
+        name = self.header.get("EXTNAME")
+        if name is not None:
+            return str(name)
+        return "" if "XTENSION" in self.header else "PRIMARY"
+
     def __repr__(self) -> str:
-        name = self.header.get("EXTNAME", "PRIMARY")
+        name = self._display_name()
         codec = self._compression()
         extra = f", compression='{codec}'" if codec else ""
         return (
@@ -272,7 +280,7 @@ class TensorHDU:
             ["Name", "Shape", "Dtype", "Compression"],
             [
                 [
-                    self.header.get("EXTNAME", "PRIMARY"),
+                    self._display_name(),
                     self._get_shape_str(),
                     self._get_dtype_str(),
                     self._compression() or "",
