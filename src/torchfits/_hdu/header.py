@@ -99,6 +99,16 @@ class Header(dict[str, Any]):
                         )
                     else:
                         parsed = self._coerce_card(card)
+                    if parsed.key in _COMMENTARY_KEYS and type(parsed.value) is not str:
+                        # A list of lines or a number: one text card per
+                        # line, as append() and the dict form write them (the
+                        # writers refused such a card's value).
+                        lines = _commentary_lines(parsed.value)
+                        for line in lines:
+                            card_list.append(Card(parsed.key, line, parsed.comment))
+                        if lines:
+                            set_mapping(parsed.key, lines[-1])
+                        continue
                     card_list.append(parsed)
                     # Commentary keys map to their latest line, value keys to
                     # their first occurrence (see _set_mapping_for_card).
@@ -355,10 +365,22 @@ class Header(dict[str, Any]):
     @staticmethod
     def _coerce_card(card: Card | tuple[str, Any] | tuple[str, Any, str]) -> Card:
         if isinstance(card, Card):
-            # Normalize Card values that may hold numpy scalars.
-            norm = _normalize_header_value(card.value)
-            if norm is not card.value:
-                return Card(card.key, norm, card.comment)
+            # As a (key, value, comment) tuple is read: a numpy scalar value
+            # becomes a Python scalar, and a None or non-str comment or key
+            # text (the native writers cast each to a C++ string, so
+            # Card("OBJECT", "M31", None) failed with std::bad_cast).
+            key, value, comment = card
+            norm = _normalize_header_value(value)
+            key_s = key if type(key) is str else str(key)
+            comment_s = (
+                ""
+                if comment is None
+                else comment
+                if type(comment) is str
+                else str(comment)
+            )
+            if norm is not value or key_s is not key or comment_s is not comment:
+                return Card(key_s, norm, comment_s)
             return card
         if not isinstance(card, (list, tuple)):
             raise TypeError("card must be a Card or tuple")
