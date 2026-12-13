@@ -1005,7 +1005,9 @@ def _warm_up(source: str, scratch: str, codec: str, tables: dict[str, Any]) -> N
     with torchfits.open(source) as hdul:
         with_table = bool(_table_hdus(hdul))
     tiny = os.path.join(scratch, "warm.fits")
-    torchfits.write(tiny, np.zeros((16, 16), dtype=np.float32))
+    # torchfits.io.write, not torchfits.write: the root name sets up the
+    # tensor runtime (imports torch), which -T otherwise never needs.
+    torchfits.io.write(tiny, np.zeros((16, 16), dtype=np.float32))
     if with_table:
         with torchfits.table.writer(tiny, append=True) as writer:
             writer.write({"X": np.arange(4, dtype=np.int32)})

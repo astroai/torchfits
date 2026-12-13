@@ -28,6 +28,8 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NoReturn, Optional, Self
 
+from .._native_arrays import is_tensor
+
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
 _EMPTY_STREAM = (
@@ -71,11 +73,15 @@ def _is_string_list(values: Any) -> bool:
 
 
 def _canonical_column(value: Any) -> Any:
-    """One batch column as a numpy array, or a list for string / VLA cells."""
-    import numpy as np
-    import torch
+    """One batch column as a numpy array, or a list for string / VLA cells.
 
-    if isinstance(value, torch.Tensor):
+    Torch-free for numpy and list columns: a tensor exists only once its
+    caller has imported torch (``torchfits compress -T`` writes its warm-up
+    table through here without it).
+    """
+    import numpy as np
+
+    if is_tensor(value):
         value = value.detach()
         if value.device.type != "cpu":
             value = value.cpu()
@@ -84,7 +90,7 @@ def _canonical_column(value: Any) -> Any:
         return value
     if isinstance(value, (list, tuple)):
         items = list(value)
-        if any(isinstance(v, (list, tuple, np.ndarray, torch.Tensor)) for v in items):
+        if any(isinstance(v, (list, tuple, np.ndarray)) or is_tensor(v) for v in items):
             # A sequence of arrays is a VLA column for table.write even when
             # every cell has the same length; lay it out the same way.
             return items
@@ -121,14 +127,13 @@ def _vla_dtype(cells: Any) -> Any:
     cell (the native writer types the column from it), else of its first
     cell; None for a column of None cells."""
     import numpy as np
-    import torch
 
     first = None
     for cell in cells:
         if cell is None:
             continue
-        if isinstance(cell, torch.Tensor):
-            dtype, size = torch.empty(0, dtype=cell.dtype).numpy().dtype, cell.numel()
+        if is_tensor(cell):
+            dtype, size = _tensor_numpy_dtype(cell), cell.numel()
         else:
             arr = np.asarray(cell)
             dtype, size = arr.dtype, arr.size
@@ -137,6 +142,14 @@ def _vla_dtype(cells: Any) -> Any:
         if size:
             return dtype
     return first
+
+
+def _tensor_numpy_dtype(cell: Any) -> Any:
+    """The numpy dtype of tensor *cell*'s elements (torch is loaded: *cell*
+    is a tensor)."""
+    import torch
+
+    return torch.empty(0, dtype=cell.dtype).numpy().dtype
 
 
 # The cell dtype of each variable-length TFORM element code.
@@ -172,14 +185,13 @@ def _vla_element_dtypes(cells: Any) -> set[Any]:
     """The numpy dtypes of a VLA column's non-empty cells (a cell with no
     element has nothing to lose, whatever its dtype)."""
     import numpy as np
-    import torch
 
     found = set()
     for cell in cells:
         if cell is None:
             continue
-        if isinstance(cell, torch.Tensor):
-            dtype, size = torch.empty(0, dtype=cell.dtype).numpy().dtype, cell.numel()
+        if is_tensor(cell):
+            dtype, size = _tensor_numpy_dtype(cell), cell.numel()
         else:
             arr = np.asarray(cell)
             dtype, size = arr.dtype, arr.size
@@ -191,11 +203,10 @@ def _vla_element_dtypes(cells: Any) -> set[Any]:
 def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
     """Every cell of a VLA column as a numpy array of *dtype* (None kept)."""
     import numpy as np
-    import torch
 
     out: list[Any] = []
     for cell in cells:
-        if isinstance(cell, torch.Tensor):
+        if is_tensor(cell):
             cell = cell.detach().cpu().numpy()
         out.append(None if cell is None else np.asarray(cell).astype(dtype))
     return out

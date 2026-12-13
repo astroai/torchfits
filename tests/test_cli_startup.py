@@ -144,6 +144,8 @@ _CASES = {
     ],
     "compress-split": ["compress", "{mef}", "--split", "hdu", "--out-dir", "{out}/s"],
     "compress-table-only": ["compress", "--table-only", "{cat}", "{out}/ct.fits.fz"],
+    "compress-test-codecs": ["compress", "-T", "{i16}"],
+    "compress-test-codecs-tables": ["compress", "-T", "{mixed}"],
     "compress-with-tables": ["compress", "{mixed}", "{out}/cmx.fits.fz"],
     "compress-tables-too": ["compress", "--table", "{mixed}", "{out}/cmz.fits.fz"],
     "decompress-with-tables": ["decompress", "{out}/mixed.fits.fz", "{out}/dmx.fits"],
