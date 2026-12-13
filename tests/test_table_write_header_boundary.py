@@ -308,3 +308,39 @@ def test_the_cards_of_a_position_another_column_took_go_stale(tmp_path):
     written = torchfits.read_header(path, hdu=1)
     assert written["TTYPE1"] == "b"
     assert [k for k in stale if k in written] == []
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("TNULL3  ", 5),  # past the last column
+        ("TCNAM3  ", "x"),
+        ("TCTYP3A ", "x"),
+        ("TSCAL1  ", 2.0),  # derived from the payload
+        ("TTYPE1  ", "renamed"),
+        ("TFORM1  ", "E"),
+        ("CHECKSUM  ", "stale"),
+    ],
+)
+def test_a_padded_key_is_dropped_as_its_bare_name_is(tmp_path, key, value):
+    """A key with blanks around it (a name cut from a card image) passed
+    every write-boundary drop, and the writer wrote it under its bare name:
+    a padded TSCAL1 rescaled the column, TTYPE1 renamed it, TNULL3 outlived
+    its column."""
+    data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
+    padded, bare = str(tmp_path / "padded.fits"), str(tmp_path / "bare.fits")
+    torchfits.table.write(padded, data, header={key: value})
+    torchfits.table.write(bare, data, header={key.strip(): value})
+    assert dict(torchfits.read_header(padded, 1)) == dict(
+        torchfits.read_header(bare, 1)
+    )
+    back = torchfits.table.read(padded)
+    assert back.column_names == ["a", "b"]
+    assert back["a"].to_pylist() == [0, 1, 2]
+
+
+def test_a_padded_tzero_leaves_unsigned_values_as_they_are(tmp_path):
+    path = str(tmp_path / "u.fits")
+    values = np.array([0, 1, 32768, 65535], dtype=np.uint16)
+    torchfits.table.write(path, {"u": values}, header={"TZERO1  ": 0})
+    assert torchfits.table.read(path)["u"].to_pylist() == values.tolist()

@@ -148,7 +148,12 @@ def _filter_header_cards(
     drop_prefixes: tuple[str, ...] = (),
 ) -> Header:
     """Card-faithful copy of *header* minus the matching cards (duplicates and
-    card order preserved)."""
+    card order preserved).
+
+    A key matches in any case and with any surrounding blanks, as the
+    writers spell it: a padded ``"TSCAL1  "`` (a name cut from a card
+    image) kept its card past every drop and rescaled the column.
+    """
     source = header if isinstance(header, Header) else Header(header or {})
     # One bulk Header build (a 100k-card HISTORY block): appending
     # card by card cost ~3 us per card.
@@ -157,7 +162,7 @@ def _filter_header_cards(
             card
             for card in source.cards
             if not (
-                (key_u := str(card.key).upper()) in drop_keys
+                (key_u := str(card.key).strip().upper()) in drop_keys
                 or _is_indexed_header_key(key_u, drop_prefixes)
             )
         ]
