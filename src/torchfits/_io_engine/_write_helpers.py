@@ -195,6 +195,24 @@ def _write_boundary_header(header: Any) -> Header:
     return kept
 
 
+def _as_card_header(header: Any) -> Any:
+    """*header* in a form whose values the write helpers can read.
+
+    A Header, or a dict of plain values, comes back as given. A dict that
+    holds ``(value, comment)`` pairs, or a list of cards, comes back as a
+    Header: read as given, ``{"BITPIX": (16, "...")}`` gave the stale-scale
+    check a tuple for BITPIX (the source's BSCALE/BZERO stayed over float
+    pixels), and a list has no ``get`` or ``keys``.
+    """
+    if not header or isinstance(header, Header):
+        return header
+    if isinstance(header, dict) and not any(
+        isinstance(value, tuple) for value in header.values()
+    ):
+        return header
+    return Header(header)
+
+
 def _fold_key_comments(header: Any) -> Any:
     """*header* with each ``KEY_COMMENT`` entry taken as the comment of its
     ``KEY`` card.
@@ -206,22 +224,19 @@ def _fold_key_comments(header: Any) -> Any:
     entry next to a ``KEY`` card is read as that convention; the card's own
     comment, if it has one, comes first.
 
-    Every helper that drops cards from a caller's header before the write
-    boundary folds first, so an entry leaves with its card. A header with
-    no entry comes back as it was given.
+    Every helper that reads or drops cards of a caller's header before the
+    write boundary folds first, so an entry leaves with its card, and reads
+    the header as ``_as_card_header`` gives it. A header with no entry
+    comes back as that.
     """
     if not header:
         return header
+    header = _as_card_header(header)
     # One pass over the distinct keywords for the usual header, which has
     # no such entry (a Header or dict iterates its keywords).
-    if (
-        isinstance(header, dict)
-        and "_COMMENT" not in "\n".join(map(str, header)).upper()
-    ):
+    if "_COMMENT" not in "\n".join(map(str, header)).upper():
         return header
     source = header if isinstance(header, Header) else Header(header)
-    if "_COMMENT" not in "\n".join(source).upper():
-        return header
     cards = source.cards
     candidates = [
         card
@@ -2349,6 +2364,8 @@ def _prepare_unsigned_table_data_for_write(
     if ascii_table:
         _check_ascii_table_columns(table_dict, prepared_schema)
     changed = False
+    # A TZEROn given as a (value, comment) pair, or in a list of cards.
+    header = _as_card_header(header)
 
     for colnum, (name, value) in enumerate(table_dict.items(), 1):
         col_name = str(name)

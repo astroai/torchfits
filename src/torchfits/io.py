@@ -588,7 +588,7 @@ def open(path: str, mode: str = "r", *, inherit: bool = False) -> HDUList:
 def write(
     path: str | os.PathLike[str],
     data: Any,
-    header: Header | dict[str, Any] | None = None,
+    header: Header | dict[str, Any] | Sequence[Any] | None = None,
     overwrite: bool = False,
     compress: bool | str = False,
     quantize: Any = None,
@@ -632,6 +632,10 @@ def write(
     """
     from ._io_engine.write_api import write as _write_impl
 
+    if header is not None and not isinstance(header, dict):
+        from .hdu import Header as CardHeader  # a list of cards
+
+        header = CardHeader(header)
     return _write_impl(
         path,
         data,

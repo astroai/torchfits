@@ -42,7 +42,9 @@ def blank_as_stored_code(header: Any, data: Any) -> Any:
         )
     out = Header(header)
     for key in [k for k in out.keys() if str(k).strip().upper() == "BLANK"]:
-        out[key] = blank - offset
+        # A plain value would reset the card's comment.
+        comments = out.comments(key)
+        out[key] = (blank - offset, comments[0] if comments else "")
     # The header now describes stored codes: a later pass over it (the
     # compressed writers build the HDU, then its payload) must not move
     # BLANK again.
