@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import torch
 
 import torchfits
 from torchfits import Header
@@ -156,3 +157,42 @@ def test_a_tdim_annotation_of_a_flat_column_is_kept(tmp_path):
     flat = np.arange(12.0).reshape(2, 6)
     torchfits.table.write(path, {"m": flat}, header=_tdim_source(tmp_path))
     assert torchfits.read_header(path, hdu=1)["TDIM1"] == "(3,2)"
+
+
+@pytest.mark.parametrize("cells", [4, 1], ids=["vector", "scalar"])
+@pytest.mark.parametrize("stream", [False, True], ids=["write", "writer"])
+def test_a_copied_tdim_that_does_not_fit_a_flat_column_is_dropped(
+    tmp_path, cells, stream
+):
+    # '(3,2)' over a 4-element (or scalar) column asked every reader for six.
+    path = str(tmp_path / "t.fits")
+    flat = np.arange(2.0 * cells).reshape(2, cells) if cells > 1 else np.arange(2.0)
+    header = _tdim_source(tmp_path)
+    if stream:
+        with torchfits.table.writer(path, header=header) as out:
+            out.write({"x": flat})
+    else:
+        torchfits.table.write(path, {"x": flat}, header=header)
+    assert "TDIM1" not in torchfits.read_header(path, hdu=1)
+    assert torchfits.table.read(path)["x"].to_pylist() == flat.tolist()
+
+
+def test_an_hdulist_table_drops_a_tdim_that_does_not_fit(tmp_path):
+    path = str(tmp_path / "t.fits")
+    flat = np.arange(8.0).reshape(2, 4)
+    table = torchfits.TableHDU({"x": flat}, header={"TDIM1": "(3,2)"})
+    torchfits.HDUList([torchfits.TensorHDU(torch.zeros(1)), table]).write(path)
+    assert "TDIM1" not in torchfits.read_header(path, hdu=1)
+    fits_ok = torchfits.TableHDU({"x": flat}, header={"TDIM1": "(2,2)"})
+    torchfits.HDUList([torchfits.TensorHDU(torch.zeros(1)), fits_ok]).write(
+        path, overwrite=True
+    )
+    assert torchfits.read_header(path, hdu=1)["TDIM1"] == "(2,2)"
+
+
+def test_a_malformed_tdim_over_a_flat_column_is_dropped(tmp_path):
+    path = str(tmp_path / "t.fits")
+    flat = np.arange(8.0).reshape(2, 4)
+    torchfits.table.write(path, {"x": flat}, header={"TDIM1": "(2,two)"})
+    assert "TDIM1" not in torchfits.read_header(path, hdu=1)
+    assert torchfits.table.read(path)["x"].to_pylist() == flat.tolist()

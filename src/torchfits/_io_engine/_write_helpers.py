@@ -76,7 +76,8 @@ _STALE_CHECKSUM_KEYS = frozenset({"CHECKSUM", "DATASUM"})
 # TFORM relabels the stored bytes, a wrong NAXIS2 forges rows and a wrong
 # TBCOL (an ASCII table's field start) reads each field from the wrong bytes.
 # TUNIT/TDIM/TNULL are annotations and are kept, except a TDIM over a column
-# the writer shapes itself (_without_derived_tdim_cards).
+# the writer shapes itself or one that does not fit its column
+# (_without_derived_tdim_cards).
 _TABLE_DERIVED_KEYS = frozenset(
     {
         "SIMPLE",
@@ -203,27 +204,48 @@ def _header_with_extname(header: Any, extname: Any) -> Header:
 
 
 def _without_derived_tdim_cards(
-    header: Any, columns: list[str], schema: Optional[Dict[str, Any]]
+    header: Any, data: Dict[str, Any], schema: Optional[Dict[str, Any]]
 ) -> Any:
-    """*header* without the ``TDIMn`` of columns the writer shapes itself.
+    """*header* without the ``TDIMn`` cards the written columns cannot take.
 
     A column with N-D cells (or a schema ``dim``) gets its ``TDIMn`` from
     the writer. A ``TDIMn`` in the caller's header, typically copied from
     another table, was replayed over it and relabeled the cell shape:
-    (3, 2) cells were stored as (2, 3).
+    (3, 2) cells were stored as (2, 3). Over a flat numeric column a copied
+    ``TDIMn`` stays as the cell shape only when it describes exactly the
+    column's elements: ``'(3,2)'`` over a 4-element column asked every
+    reader for six. *data* is the prepared columns, in order.
     """
-    if not header or not schema:
+    if not header:
         return header
-    owned = set()
-    for index, name in enumerate(columns, start=1):
-        meta = schema.get(name)
+    tdims = {
+        key_u: value
+        for key, value in header.items()
+        if (key_u := str(key).strip().upper()).startswith("TDIM")
+    }
+    if not tdims:
+        return header
+    from .._table._cell_shape import parse_tdim
+
+    dropped = set()
+    for index, (name, value) in enumerate(data.items(), start=1):
+        key = f"TDIM{index}"
+        if key not in tdims:
+            continue
+        meta = schema.get(name) if schema else None
         if isinstance(meta, dict) and (
             meta.get("dim") is not None or meta.get("tdim") is not None
         ):
-            owned.add(f"TDIM{index}")
-    if not owned or not any(str(k).strip().upper() in owned for k in header.keys()):
+            dropped.add(key)
+            continue
+        layout = _derived_column_layout(value)
+        if layout is not None and layout[0] == "num":
+            dims = parse_tdim(tdims[key])
+            if dims is None or math.prod(dims) != layout[1]:
+                dropped.add(key)
+    if not dropped:
         return header
-    return _filter_header_cards(header, frozenset(owned))
+    return _filter_header_cards(header, frozenset(dropped))
 
 
 def _check_keyword_name(key: str) -> None:

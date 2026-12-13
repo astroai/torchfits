@@ -40,6 +40,7 @@ from ._write_helpers import (
     _prepare_quantized_table_data_for_write,
     _prepare_unsigned_table_data_for_write,
     _write_boundary_header,
+    _without_derived_tdim_cards,
     _replay_cards,
 )
 
@@ -211,7 +212,9 @@ def _write_dict_table(
     data, nulls = split_logical_nulls(
         _normalize_cpp_table_data(data, fixed_strings=True)
     )
-    header_obj = _write_boundary_header(header)
+    header_obj = _without_derived_tdim_cards(
+        _write_boundary_header(header), data, table_schema
+    )
     # The full card list and the checksums go in through the creating handle.
     cpp.write_fits_table(
         path,

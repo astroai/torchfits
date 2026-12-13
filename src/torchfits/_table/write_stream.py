@@ -905,9 +905,10 @@ class _StreamTableWriter(TableWriter):
             replay_header = without_quantized_column_cards(
                 replay_header, list(cols), set(self._qparams)
             )
-        # The TDIM of an N-D cell column is the writer's, not the header's.
-        header = _without_derived_tdim_cards(header, list(cols), schema)
-        replay_header = _without_derived_tdim_cards(replay_header, list(cols), schema)
+        # The TDIM of an N-D cell column is the writer's, not the header's,
+        # and one that does not fit a flat column is dropped.
+        header = _without_derived_tdim_cards(header, data, schema)
+        replay_header = _without_derived_tdim_cards(replay_header, data, schema)
         cpp.write_fits_table(
             self._temp,
             data,
