@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: about 275 fixes, each with a test that failed
+reviews of those fixes: about 280 fixes, each with a test that failed
 before it. The public API is unchanged but for three additions, listed under
 **Added**. Some reads of valid files now return different values or
 dtypes. Those changes are listed under **Results that change** below.
@@ -523,6 +523,12 @@ results that change. The benchmark evidence for this release is published in
 - cli: Spell a bare keyword as its flag in compress usage errors
 - cli: Keep compress -T free of PyTorch
 - cli: Report an out-of-range arith --hdu2 as a usage error
+- table: Drop a copied header's TBCOL and tile-compressed-table cards
+- table: Keep a copied TDIM from relabeling N-D cells
+- table: Keep every HISTORY card when extname= is given
+- table: Write a column named data as a column in TableHDU.to_fits
+- hdu: Explain the refusal of {"data": ...} in insert_hdu and replace_hdu
+- transforms: Accept big-endian and flipped NumPy bands in lupton_rgb and rgb
 
 ## [1.4.0] — 2026-12-06
 
