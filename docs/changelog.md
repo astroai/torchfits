@@ -500,6 +500,7 @@ results that change. The benchmark evidence for this release is published in
 - packaging: Ship every bundled licence and leave out the cfortran wrappers
 - staging: See a source rewritten in the clock tick of its copy
 - table: Check where= columns in read_torch and scan_torch
+- table: Keep table.write headers to the write boundary on every path
 
 ## [1.4.0] — 2026-12-06
 

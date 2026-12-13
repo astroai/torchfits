@@ -229,20 +229,29 @@ def _write_single_table(
         # reaches fits_create_file("!path"), which unlinks the target before the
         # payload is validated. A rejected overwrite therefore destroyed the
         # caller's file. Same wrapper, same protection.
-        from .._io_engine._write_helpers import _replay_cards
+        from .._io_engine._write_helpers import (
+            _cpp_header_mapping,
+            _replay_cards,
+            _write_boundary_header,
+        )
 
+        # The cards torchfits.write keeps: a header copied from another table
+        # must not rename the columns (TTYPEn) or leave cards for columns the
+        # new table lacks, and HISTORY/COMMENT go in by replay only (the card
+        # loop wrote them as value cards as well).
+        header_obj = _write_boundary_header(hdr)
         with atomic_write_target(path, overwrite) as write_path:
             cpp.write_fits_table(
                 write_path,
                 data,
-                hdr if hdr else {},
+                _cpp_header_mapping(header_obj),
                 # The temp path does not exist; asking CFITSIO to overwrite it
                 # would be meaningless, and False fails loudly if one ever does.
                 False,
                 schema if schema else None,
                 table_kind,
                 # Card replay and checksums in the creating handle.
-                _replay_cards(hdr),
+                _replay_cards(header_obj),
                 checksum,
                 nulls,
             )
