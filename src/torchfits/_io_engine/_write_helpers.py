@@ -1023,8 +1023,18 @@ def _frame_column(series: Any) -> Any:
 def _merge_fits_write_header(
     header: Optional[Dict[str, Any]], extra: Dict[str, Any]
 ) -> Header:
-    """Copy a header and overlay write-time FITS convention metadata."""
+    """Copy a header and overlay write-time FITS convention metadata.
+
+    A convention card replaces the header's cards of its keyword in every
+    spelling (:func:`written_key_name`). Left beside the writer's BZERO, a
+    lowercase ``"bzero"`` card was the one the replay kept (it writes the
+    first card of each upper-cased key) and shifted every unsigned value,
+    and ``int_to_float`` applied a padded ``"BZERO   "`` over it.
+    """
     out = Header(header or {})
+    names = {written_key_name(key) for key in extra}
+    for key in [k for k in out if k not in extra and written_key_name(k) in names]:
+        out.remove(key, remove_all=True)
     for key, value in extra.items():
         out[key] = value
     return out

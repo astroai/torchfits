@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import torchfits
+from torchfits import Header
 from torchfits.cli.main import main
 
 
@@ -538,6 +539,73 @@ def test_int_to_float_applies_a_scale_card_named_as_the_writers_read_it(
     got = torchfits.read(str(path), hdu=1)
     assert torch.isnan(got[0, 0])
     assert torch.allclose(got.flatten()[1:], torch.tensor(24.0), atol=0.01)
+
+
+_UNSIGNED_VALUES = {
+    torch.uint16: [7, 100, 32868, 65535],
+    # float32-exact, so int_to_float keeps them too
+    torch.uint32: [7, 100, 2**31 + 256, 2**32 - 256],
+}
+
+
+@pytest.mark.parametrize("key", ["BZERO   ", "bzero", " BZERO", "BSCALE  ", "bscale"])
+@pytest.mark.parametrize("dtype", [torch.uint16, torch.uint32], ids=str)
+@pytest.mark.parametrize("how", ["plain", "write", "writer"])
+def test_the_unsigned_offset_beats_a_scale_card_spelled_otherwise(
+    tmp_path, key, dtype, how
+):
+    # BSCALE = 1 and BZERO = 2**15 / 2**31 are the writer's own cards: one
+    # in the header spelled otherwise stayed beside them, and won in the
+    # replay (lowercase) or in int_to_float (padded), shifting every value.
+    values = _UNSIGNED_VALUES[dtype]
+    raw = torch.tensor([values], dtype=dtype)
+    header = {key: 0.0 if "ZERO" in key.upper() else 2.0, "OBJECT": "M31"}
+    path = tmp_path / "u.fits"
+    options = {"compress": "RICE_1"}
+    if how != "plain":
+        options.update(int_to_float=True, quantize_level=-0.01)
+    if how == "writer":
+        with torchfits.image.writer(
+            path, raw.shape, raw.dtype, header=header, **options
+        ) as w:
+            w.write(raw)
+    else:
+        torchfits.write(str(path), raw, header=header, **options)
+    got = torchfits.read(str(path), hdu=1).double().flatten()
+    # within the quantize step (int_to_float); a shift is 2**15 or more
+    assert torch.allclose(got, torch.tensor(values, dtype=torch.double), atol=0.01)
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        [("BSCALE  ", 3.0), ("BSCALE", 2.0)],
+        [("BSCALE", 2.0), ("BSCALE  ", 3.0)],
+        [("bscale", 3.0), ("BSCALE", 2.0)],
+        [("BSCALE", 2.0), ("HIERARCH BSCALE", 3.0)],
+    ],
+    ids=["padded-first", "padded-last", "lowercase-first", "hierarch-last"],
+)
+@pytest.mark.parametrize("how", ["write", "writer"])
+def test_int_to_float_applies_the_scale_card_a_plain_write_keeps(tmp_path, cards, how):
+    # Two spellings of BSCALE: the plain write keeps the first card of each
+    # upper-cased spelling and writes the later one last; int_to_float took
+    # the first and scaled by the other value.
+    raw = torch.tensor([[7, 100, 300, -5]], dtype=torch.int16)
+    header = Header([(key, value, "") for key, value in cards])
+    plain = tmp_path / "plain.fits"
+    torchfits.write(str(plain), raw, header=header)
+    want = torchfits.read(str(plain)).float()
+    path = tmp_path / "i2f.fits"
+    options = {"compress": "RICE_1", "int_to_float": True, "quantize_level": -0.01}
+    if how == "write":
+        torchfits.write(str(path), raw, header=header, **options)
+    else:
+        with torchfits.image.writer(
+            path, raw.shape, raw.dtype, header=header, **options
+        ) as w:
+            w.write(raw)
+    assert torch.allclose(torchfits.read(str(path), hdu=1), want, atol=0.01)
 
 
 def test_int_to_float_leaves_float_images_alone(tmp_path):

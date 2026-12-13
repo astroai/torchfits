@@ -387,25 +387,17 @@ def integer_values_as_float(data: Any, cards: Any) -> Any:
     """Integer storage values *data* (a tensor) as float32 physical values:
     ``raw * BSCALE + BZERO`` from *cards*, NaN where ``raw == BLANK``.
 
-    A card counts under its key as the writers read it, stripped and in any
-    case, and the first card of a name wins, as on write: the float image
-    drops a padded ``"BSCALE  "`` or a lowercase ``"bzero"`` with the scale
-    cards, so they must be applied as the bare keys are.
+    The scale cards are the ones a plain write leaves in the file
+    (:func:`written_values`): the float image drops a padded ``"BSCALE  "``
+    or a lowercase ``"bzero"`` with the scale cards, so each applies as on
+    disk, and of two spellings of one keyword the later one, which the
+    replay writes last.
     """
     import torch
 
-    from .._hdu.card import written_key_name
+    from .._hdu.card import written_values
 
-    entries = (
-        cards.cards
-        if hasattr(cards, "cards")
-        else [(key, value) for key, value in cards.items()]
-    )
-    scale: Dict[str, Any] = {}
-    for entry in entries:
-        name = written_key_name(entry[0])
-        if name in _INTEGER_SCALE_CARDS:
-            scale.setdefault(name, entry[1])
+    scale = written_values(cards, _INTEGER_SCALE_CARDS)
 
     def _number(key: str, default: float) -> float:
         value = scale.get(key)

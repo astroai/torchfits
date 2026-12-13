@@ -40,20 +40,25 @@ def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
     """The values the writers leave in the file for the keywords *names*.
 
     Keys compare as :func:`written_key_name`. The replay writes the first
-    card of each key spelling and updates its keyword in place, so of two
-    spellings of one keyword (``"BSCALE  "`` then ``"BSCALE"``) the later
-    one wins. A ``Header`` maps each key to its first card.
+    card of each key spelling, in card order, and updates its keyword in
+    place, so of two spellings of one keyword (``"BSCALE  "`` then
+    ``"BSCALE"``) the later one wins.
     """
+    cards = getattr(header, "cards", None)
+    entries = cards if cards is not None else header.items()
     seen: set[str] = set()
     out: dict[str, Any] = {}
-    for key, value in header.items():
+    for entry in entries:
+        key = entry[0]
+        if key in _COMMENTARY_KEYS:
+            continue
         spelled = str(key).upper()
         if spelled in seen:
             continue
         seen.add(spelled)
         name = written_key_name(spelled)
         if name in names:
-            out[name] = value
+            out[name] = entry[1]
     return out
 
 
