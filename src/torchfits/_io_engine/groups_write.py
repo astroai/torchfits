@@ -111,7 +111,11 @@ def write_random_groups(
 
     from .._hdu.groups import RandomGroups
     from ..hdu import Header, HDUList, TensorHDU
-    from ._write_helpers import _convention_storage, _merged_write_header
+    from ._write_helpers import (
+        _convention_storage,
+        _fold_key_comments,
+        _merged_write_header,
+    )
 
     if compress:
         raise ValueError(
@@ -212,7 +216,15 @@ def write_random_groups(
     if bzero is not None:
         cards.append(_card("BZERO", bzero, "data offset (unsigned convention)"))
 
-    user = Header([c for c in merged.cards if not _DERIVED.match(str(c.key).upper())])
+    # Fold the KEY_COMMENT entries of a read() header first: an entry whose
+    # card is dropped here would be written as a card of its own.
+    user = Header(
+        [
+            c
+            for c in _fold_key_comments(merged).cards
+            if not _DERIVED.match(str(c.key).upper())
+        ]
+    )
     scratch = f"{path}.groups-scratch.fits"
     from .write_api import _write_new_file
 

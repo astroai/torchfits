@@ -443,6 +443,9 @@ def without_quantized_column_cards(
     """
     if not header:
         return header
+    from ._write_helpers import _fold_key_comments
+
+    header = _fold_key_comments(header)
     owned = {
         f"{card}{index}"
         for index, name in enumerate(columns, start=1)

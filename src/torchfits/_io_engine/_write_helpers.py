@@ -195,7 +195,7 @@ def _write_boundary_header(header: Any) -> Header:
     return kept
 
 
-def _fold_key_comments(header: Any) -> Header:
+def _fold_key_comments(header: Any) -> Any:
     """*header* with each ``KEY_COMMENT`` entry taken as the comment of its
     ``KEY`` card.
 
@@ -205,12 +205,23 @@ def _fold_key_comments(header: Any) -> Header:
     the source, while the cards themselves lost their comments. A string
     entry next to a ``KEY`` card is read as that convention; the card's own
     comment, if it has one, comes first.
+
+    Every helper that drops cards from a caller's header before the write
+    boundary folds first, so an entry leaves with its card. A header with
+    no entry comes back as it was given.
     """
-    source = header if isinstance(header, Header) else Header(header or {})
+    if not header:
+        return header
     # One pass over the distinct keywords for the usual header, which has
-    # no such entry.
+    # no such entry (a Header or dict iterates its keywords).
+    if (
+        isinstance(header, dict)
+        and "_COMMENT" not in "\n".join(map(str, header)).upper()
+    ):
+        return header
+    source = header if isinstance(header, Header) else Header(header)
     if "_COMMENT" not in "\n".join(source).upper():
-        return source
+        return header
     cards = source.cards
     candidates = [
         card
@@ -1060,6 +1071,7 @@ def _drop_stale_integer_scale_cards(
     """
     if header is None:
         return header
+    header = _fold_key_comments(header)
     header = blank_as_stored_code(header, tensor)
     name = dtype_name(tensor)
     floating = is_floating(tensor)
@@ -2195,6 +2207,7 @@ def _ascii_table_header(header: Any) -> Any:
     (a header copied from a binary table has them); warns when it drops one."""
     if not header:
         return header
+    header = _fold_key_comments(header)
     stale = [
         k
         for k in header.keys()

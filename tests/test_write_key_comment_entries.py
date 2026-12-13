@@ -97,3 +97,112 @@ def test_a_comment_entry_without_its_card_is_a_keyword(tmp_path):
     out = str(tmp_path / "out.fits")
     torchfits.write(out, torch.ones(2), header={"NOTE_COMMENT": "kept"})
     assert torchfits.read_header(out)["NOTE_COMMENT"] == "kept"
+
+
+# A writer that drops cards before the write boundary (the old storage's
+# BITPIX/BSCALE/BZERO under new pixels, TDIMn in an ASCII table, a quantized
+# column's TNULLn, the cards random groups derive) left their entries without
+# a card to fold into, written as cards of their own.
+
+
+def _scaled_image(tmp_path):
+    # int16 storage with BSCALE/BZERO: read() returns the physical floats.
+    src = str(tmp_path / "scaled.fits")
+    torchfits.write(
+        src,
+        torch.arange(16, dtype=torch.int16).reshape(4, 4),
+        header={
+            "BSCALE": (0.5, "linear factor"),
+            "BZERO": (100.0, "zero point"),
+            "OBJECT": OBJECT,
+        },
+    )
+    data, header = torchfits.read(src, return_header=True)
+    assert data.dtype == torch.float32
+    assert header["BSCALE_COMMENT"] == "linear factor"
+    return data, header
+
+
+def _unsigned_image_as_floats(tmp_path):
+    src = str(tmp_path / "unsigned.fits")
+    pixels = torch.arange(16, dtype=torch.int32).reshape(4, 4).to(torch.uint16)
+    torchfits.write(src, pixels, header={"OBJECT": OBJECT})
+    data, header = torchfits.read(src, return_header=True)
+    assert data.dtype == torch.uint16 and "BITPIX_COMMENT" in header
+    return data.to(torch.float32) * 1.5, header
+
+
+@pytest.mark.parametrize("source", ["scaled", "unsigned"])
+@pytest.mark.parametrize(
+    "writer", ["write", "compressed", "hdulist", "insert", "replace"]
+)
+def test_new_pixels_under_a_read_header_leave_no_comment_cards(
+    tmp_path, source, writer
+):
+    make = _scaled_image if source == "scaled" else _unsigned_image_as_floats
+    data, header = make(tmp_path)
+    out = str(tmp_path / "out.fits")
+    hdu = 0
+    if writer == "write":
+        torchfits.write(out, data, header=header)
+    elif writer == "compressed":
+        torchfits.write(out, data, header=header, compress="GZIP_1")
+        hdu = 1
+    elif writer == "hdulist":
+        torchfits.HDUList([torchfits.TensorHDU(data, header=header)]).write(out)
+    else:
+        torchfits.write(out, torch.zeros(1))
+        torchfits.insert_hdu(out, torch.zeros(3), index=1)
+        if writer == "insert":
+            torchfits.insert_hdu(out, data, index=1, header=header)
+        else:
+            torchfits.replace_hdu(out, 1, data, header=header)
+        hdu = 1
+    _check(out, hdu)
+    assert torch.equal(torchfits.read(out, hdu=hdu), data)
+
+
+@pytest.mark.parametrize("writer", ["table.write", "writer"])
+@pytest.mark.parametrize("case", ["ascii", "quantize"])
+def test_a_table_card_the_writer_drops_takes_its_comment_entry(tmp_path, writer, case):
+    src = str(tmp_path / "src.fits")
+    torchfits.table.write(
+        src,
+        {"v": np.zeros((3, 2, 2), np.float32), "f": np.arange(3, dtype=np.float32)},
+        header={"TNULL2": (7, "null code"), "OBJECT": OBJECT},
+    )
+    cols, header = torchfits.table.read_torch(src, return_header=True)
+    assert header["TNULL2_COMMENT"] == "null code"
+    # The entry read() gives for a TDIM1 card with a comment.
+    header["TDIM1_COMMENT"] = "cell shape"
+    if case == "ascii":
+        # An ASCII table has no TDIMn: TDIM1 is dropped (with a warning).
+        data, options = {"f": cols["f"]}, {"table_type": "ascii"}
+    else:
+        # The quantizer writes its own null code: TNULL2 is dropped.
+        data, options = dict(cols), {"quantize": {"f": "robust"}}
+    out = str(tmp_path / "out.fits")
+    with pytest.warns(UserWarning, match="TDIM1" if case == "ascii" else "TNULL2"):
+        if writer == "table.write":
+            torchfits.table.write(out, data, header=header, **options)
+        else:
+            with torchfits.table.writer(out, header=header, **options) as stream:
+                stream.write(data)
+    _check(out, 1)
+
+
+def test_random_groups_under_an_image_s_read_header_leave_no_comment_cards(
+    tmp_path,
+):
+    from torchfits.hdu import RandomGroups
+
+    _, header = _image_header(tmp_path)
+    assert "SIMPLE_COMMENT" in header
+    groups = RandomGroups(
+        torch.arange(12, dtype=torch.float32).reshape(3, 2, 2),
+        torch.arange(6, dtype=torch.float32).reshape(3, 2),
+        ("UU", "VV"),
+    )
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, groups, header=header)
+    _check(out, 0)
