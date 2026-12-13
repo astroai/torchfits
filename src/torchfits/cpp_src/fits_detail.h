@@ -112,11 +112,15 @@ inline ImageReadType image_read_type(int bitpix, const ScaleDetectionResult& s) 
 // uint64 convention was lost on disk. Keep the familiar 15-digit spelling
 // when it reads back exactly, otherwise write 17 digits (always exact).
 inline void update_key_double(fitsfile* fptr, const char* key, double value,
-                              const char* comment, int* status) {
+                              const char* comment, int* status, bool append = false) {
     char buf[40];
     std::snprintf(buf, sizeof(buf), "%.15G", value);
     const int decimals = (std::strtod(buf, nullptr) == value) ? -15 : -17;
-    fits_update_key_dbl(fptr, key, value, decimals, comment, status);
+    if (append) {
+        fits_write_key_dbl(fptr, key, value, decimals, comment, status);
+    } else {
+        fits_update_key_dbl(fptr, key, value, decimals, comment, status);
+    }
 }
 
 // BZERO/TZERO for the uint64 convention: the exact integer 2^63 (FITS 4.0

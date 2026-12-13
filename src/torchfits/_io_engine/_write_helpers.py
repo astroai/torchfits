@@ -670,15 +670,31 @@ def _char_matrices_as_strings(
     return data, kept
 
 
+# Keys the dict writers leave to the replay step, which appends their cards:
+# HISTORY/COMMENT and blank-key text, and CONTINUE value cards (read_header
+# keeps a detached one so). Updated in place, a CONTINUE card rewrote the
+# first CONTINUE card of the header, the continuation of another key's long
+# string. Keys compare stripped, as the writers spell them: a padded
+# "COMMENT " was written as a value card over the first line of CFITSIO's
+# standard COMMENT block.
+_NOT_UPDATED_KEYS = _COMMENTARY_HEADER_KEYS | {"CONTINUE"}
+
+
+def _is_not_updated_key(key: Any) -> bool:
+    """Whether a card named *key* stays out of the ``fits_update_key`` writers."""
+    return str(key).strip().upper() in _NOT_UPDATED_KEYS
+
+
 def _cpp_header_mapping(header: Header) -> Dict[str, Any]:
     """Mapping view of a write-boundary header for the C++ dict writers.
 
     HISTORY/COMMENT are excluded: the C++ ``fits_update_key`` loop mangles
-    them into value cards (the replay step writes them properly).
+    them into value cards (the replay step writes them properly), and so are
+    CONTINUE value cards (see ``_NOT_UPDATED_KEYS``).
     """
     out = dict(header)
     for key in list(out):
-        if str(key).upper() in _COMMENTARY_HEADER_KEYS:
+        if _is_not_updated_key(key):
             del out[key]
     return out
 
@@ -694,7 +710,7 @@ def _merged_write_header(base: Any, overlay: Any) -> Header:
     replaced: set[str] = set()
     for card in user.cards:
         key = str(card.key).upper()
-        if key not in _COMMENTARY_HEADER_KEYS and key not in replaced:
+        if key.strip() not in _COMMENTARY_HEADER_KEYS and key not in replaced:
             # A keyword the overlay repeats replaces the base's once: removing
             # again dropped the overlay's own first card, whose value the
             # overlay shows (the writers keep it, as read_header does).
@@ -1375,9 +1391,13 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     written: set[str] = set()
     for card in header_obj.cards:
         key = str(card.key).upper()
-        if key == "HISTORY" or not key.strip():
+        bare = key.strip()
+        if bare in ("HISTORY", "CONTINUE") or not bare:
+            # Cards the writer appends, each once, padded names included: a
+            # second "HISTORY " card was taken for a repeated keyword and
+            # dropped (see _NOT_UPDATED_KEYS for CONTINUE).
             append(card)
-        elif key == "COMMENT":
+        elif bare == "COMMENT":
             # CFITSIO writes its standard COMMENT block into every primary it
             # creates; replaying the source copy appended one more per rewrite.
             if str(card.value).strip() not in _CFITSIO_STANDARD_COMMENTS:

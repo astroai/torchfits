@@ -1126,6 +1126,11 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
             std::string text = commentary_text(value, comment, "COMMENT");
             text = d::require_fits_ascii(text, "COMMENT text");
             fits_write_comment(fptr, text.c_str(), &key_status);
+        } else if (key_upper == "CONTINUE") {
+            // A CONTINUE value card (read_header keeps a detached one so) is
+            // appended: an update in place rewrote the first CONTINUE card,
+            // the continuation of another key's long string.
+            update_header_value(fptr, key, value, comment_ptr, &key_status, true);
         } else {
             update_header_value(fptr, key, value, comment_ptr, &key_status);
         }
@@ -1141,14 +1146,22 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
 }
 
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
-                         const char* comment, int* status) {
+                         const char* comment, int* status, bool append) {
     switch (fits_header_value_type(value)) {
         case kNullCard:
-            fits_update_key_null(fptr, key.c_str(), comment, status);
+            if (append) {
+                fits_write_key_null(fptr, key.c_str(), comment, status);
+            } else {
+                fits_update_key_null(fptr, key.c_str(), comment, status);
+            }
             return;
         case TLOGICAL: {
             int val = nb::cast<bool>(value) ? 1 : 0;
-            fits_update_key(fptr, TLOGICAL, key.c_str(), &val, comment, status);
+            if (append) {
+                fits_write_key(fptr, TLOGICAL, key.c_str(), &val, comment, status);
+            } else {
+                fits_update_key(fptr, TLOGICAL, key.c_str(), &val, comment, status);
+            }
             return;
         }
         case TSTRING: {
@@ -1156,7 +1169,11 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
             if (val.size() > 68) {
                 // fits_update_key truncates at 68 chars silently;
                 // fits_update_key_longstr splits into CONTINUE cards.
-                fits_update_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                if (append) {
+                    fits_write_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                } else {
+                    fits_update_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                }
                 // Declare the convention (fitsverify warns without it), once.
                 if (*status == 0) {
                     char existing[FLEN_VALUE];
@@ -1171,6 +1188,8 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
                                         status);
                     }
                 }
+            } else if (append) {
+                fits_write_key(fptr, TSTRING, key.c_str(), (void*)val.c_str(), comment, status);
             } else {
                 fits_update_key(fptr, TSTRING, key.c_str(), (void*)val.c_str(), comment, status);
             }
@@ -1178,18 +1197,27 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
         }
         case TLONGLONG: {
             long long val = PyLong_AsLongLong(value.ptr());
-            fits_update_key(fptr, TLONGLONG, key.c_str(), &val, comment, status);
+            if (append) {
+                fits_write_key(fptr, TLONGLONG, key.c_str(), &val, comment, status);
+            } else {
+                fits_update_key(fptr, TLONGLONG, key.c_str(), &val, comment, status);
+            }
             return;
         }
         case kBigIntCard: {
             std::string literal = big_int_literal(value, key);
             char card[FLEN_CARD];
             fits_make_key(key.c_str(), literal.data(), comment, card, status);
-            fits_update_card(fptr, key.c_str(), card, status);
+            if (append) {
+                fits_write_record(fptr, card, status);
+            } else {
+                fits_update_card(fptr, key.c_str(), card, status);
+            }
             return;
         }
         case TDOUBLE:
-            d::update_key_double(fptr, key.c_str(), nb::cast<double>(value), comment, status);
+            d::update_key_double(fptr, key.c_str(), nb::cast<double>(value), comment, status,
+                                 append);
             return;
         case TDBLCOMPLEX: {
             double parts[2] = {PyComplex_RealAsDouble(value.ptr()),
@@ -1200,7 +1228,11 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
                 std::snprintf(buf, sizeof(buf), "%.15G", part);
                 if (std::strtod(buf, nullptr) != part) decimals = -17;
             }
-            fits_update_key_dblcmp(fptr, key.c_str(), parts, decimals, comment, status);
+            if (append) {
+                fits_write_key_dblcmp(fptr, key.c_str(), parts, decimals, comment, status);
+            } else {
+                fits_update_key_dblcmp(fptr, key.c_str(), parts, decimals, comment, status);
+            }
             return;
         }
         default:

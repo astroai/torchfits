@@ -644,6 +644,56 @@ def test_writers_keep_what_read_header_gave(tmp_path, writer, name):
     )
 
 
+_STANDARD_COMMENTS = (
+    b"FITS (Flexible Image Transport System) format is defined in 'Astronomy",
+    b"and Astrophysics', volume 376, page 359; bibcode: 2001A&A...376..359H",
+)
+
+
+def _card_images(path) -> list[bytes]:
+    raw = open(path, "rb").read()
+    return [raw[i : i + 80] for i in range(0, len(raw), 80)]
+
+
+@pytest.mark.parametrize("writer", sorted(set(WRITERS) - {"update_header"}))
+def test_a_continue_card_is_added_after_a_long_string(tmp_path, writer):
+    """A CONTINUE value card (read_header keeps a detached one) was updated
+    in place: it rewrote the first CONTINUE card, the continuation of the
+    long string written before it, and that string read back cut short."""
+    header = Header(
+        [("OBJECT", "x" * 100, ""), ("NUM", 1, ""), ("CONTINUE", "orphan", "c")]
+    )
+    out = str(tmp_path / "out.fits")
+    back = torchfits.read_header(out, WRITERS[writer](out, header))
+    assert back["OBJECT"] == "x" * 100
+    assert [tuple(c) for c in back.cards if c.key == "CONTINUE"] == [
+        ("CONTINUE", "orphan", "c")
+    ]
+
+
+@pytest.mark.parametrize("writer", sorted(set(WRITERS) - {"update_header"}))
+@pytest.mark.parametrize("form", ["dict", "cards"])
+def test_a_padded_commentary_key_is_written_as_text(tmp_path, writer, form):
+    """A padded "COMMENT " / "HISTORY " key passed the dict writers'
+    commentary check: written as a value card, "COMMENT " replaced the first
+    line of CFITSIO's standard COMMENT block, and a second padded HISTORY
+    card was dropped as a repeated keyword."""
+    entries = [("COMMENT ", "c", ""), ("HISTORY ", "h", ""), ("HISTORY ", "h2", "")]
+    header = (
+        Header({"COMMENT ": "c", "HISTORY ": "h"})
+        if form == "dict"
+        else Header(entries)
+    )
+    out = str(tmp_path / "out.fits")
+    back = torchfits.read_header(out, WRITERS[writer](out, header))
+    assert "c" in back.get_comment()
+    assert back.get_history() == (["h"] if form == "dict" else ["h", "h2"])
+    images = _card_images(out)
+    assert not [i for i in images if i.startswith((b"COMMENT =", b"HISTORY ="))]
+    for line in _STANDARD_COMMENTS:
+        assert sum(line in image for image in images) == 1
+
+
 @pytest.mark.parametrize("tail", ["", " " * 80], ids=["no-blank", "blank"])
 @pytest.mark.parametrize(
     ("cards", "value"),

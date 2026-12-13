@@ -84,13 +84,14 @@ void validate_hdu_list_headers(nb::list hdus);
 // Write one keyword value card (not HISTORY/COMMENT): bool, str (long values
 // as LONGSTRN CONTINUE chains), int of any size, float, complex, or None for
 // an undefined value -- every value read_header produces. Throws for any
-// other type; CFITSIO failures land in *status.
+// other type; CFITSIO failures land in *status. The card replaces the first
+// card of that name, or with append=true is added after the last card.
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
-                         const char* comment, int* status);
+                         const char* comment, int* status, bool append = false);
 // Write a header card list (objects with key/value[/comment] attributes, or
 // (key, value[, comment]) tuples) to the current HDU, as write_hdu_header_cards
-// does: HISTORY/COMMENT are appended, other keys updated, structural keys
-// skipped. Needs the GIL; throws on any failure.
+// does: HISTORY/COMMENT and CONTINUE value cards are appended, other keys
+// updated, structural keys skipped. Needs the GIL; throws on any failure.
 void write_header_card_list(fitsfile* fptr, nb::handle cards);
 // Write an image HDU's header mapping (structural keys skipped), as the
 // uncompressed HDU-list writer does. Needs the GIL; throws on failure.
