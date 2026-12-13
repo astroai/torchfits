@@ -8,6 +8,7 @@ opened and created literally.
 
 from __future__ import annotations
 
+import errno
 import os
 
 import numpy as np
@@ -115,7 +116,13 @@ def test_clobber_of_a_literal_name_deletes_nothing_when_the_create_fails(tmp_pat
     deep = tmp_path / "[br]"
     while len(str(deep)) < 1100:
         deep = deep / ("d" * 200)
-    deep.mkdir(parents=True)
+    try:
+        deep.mkdir(parents=True)
+    except OSError as exc:
+        # macOS caps a path at PATH_MAX = 1024 bytes, so no such file can exist.
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        pytest.skip("the OS refuses paths longer than 1024 bytes")
     long_path = _planted(str(deep / "exists.fits"))
     with pytest.raises(RuntimeError):
         cpp.FITSFile("!" + long_path, 1)
