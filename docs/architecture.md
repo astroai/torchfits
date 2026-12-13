@@ -704,7 +704,7 @@ exit 3) in `atomic_write_target`; pass `overwrite=True` instead.
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 37 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 38 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes and
 either names the upstream `develop` commit it backports or says it is a
 torchfits fix, with its drafted report in `extern/patches/UPSTREAM.md`. The
@@ -798,6 +798,20 @@ lets the build set `NIOBUF` and `MINDIRECT`, and `diskfile-fd` adds
 `fits_get_diskfile_fd()`, which ties cached metadata to the open file's
 version.
 
+**Performance:** `readonly-read-ahead` (torchfits-only) reads read-only disk
+files on file systems that prefer large I/O (`st_blksize` above 8 KiB) with
+`pread` through four read-ahead windows per handle, instead of through stdio,
+whose buffer glibc caps at 8 KiB. Each window follows one sequential stream:
+a miss opens one with Linux's default read-ahead (128 KiB) and a stream read
+on past its end doubles its window, up to the file system's block (at most
+4 MiB). A compressed-image decode interleaves the tile table, the heap and
+headers, which a single stdio buffer turned into about one `read()` per
+tile; on Lustre the per-call cost grows with the threads reading the file
+(narval, 2026-12-12: 4.6 s of system time for three 4100² planes on one
+thread, 70 s on 64). `fits_set_read_block_policy()` (and
+`TORCHFITS_READ_BLOCK`) choose stdio or force a block; local file systems
+keep stdio.
+
 `src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO 4.7.0's
 `imcomp_compress_tile()` and re-declares CFITSIO internals, so a CFITSIO
 update re-checks it along with the patch set.
@@ -859,6 +873,7 @@ logging to diagnose scaling.
 | `TORCHFITS_BLOCK_CACHE_BYTES` | `67108864` (64 MiB) | Bytes of freed tensor storage the extension keeps for reuse. Storage of 1 MiB and more is mapped directly; when its last tensor dies it is kept, oldest dropped first, and the next tensor of about its size (at most a quarter smaller) reuses it, already faulted in. `0` unmaps every block when its tensor dies. Per process: a forked worker starts with none |
 | `TORCHFITS_NETWORK_FS` | detected (`statfs`, once per device) | `1` (or `true`, `yes`, `on`): read cutouts (`read_subset`, `open_subset_reader`) with concurrent preads, as on a network file system (CephFS, NFS, SMB, Lustre, GPFS, BeeGFS, PanFS, AFS, 9p, FUSE), on every file system; `0` (or `false`, `no`, `off`): through a memory mapping everywhere |
 | `TORCHFITS_NUM_THREADS` | CPUs the process may use: affinity mask and cgroup CPU quota on Linux (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe. Read once per process: in a worker forked after the parent read, use `torchfits.set_num_threads` |
+| `TORCHFITS_READ_BLOCK` | from `st_blksize` (read-ahead windows when it exceeds 8 KiB, at most 4 MiB) | How read-only disk files are read, for files opened afterwards. On a file system that prefers large I/O (Lustre, CephFS, NFS) CFITSIO's reads go through `pread` read-ahead windows that grow from 128 KiB to that block instead of stdio's 8 KiB buffer (vendored patch `cfitsio-4.7.0-readonly-read-ahead`). Each open read-only handle holds up to four windows, each at most that block. `0` or `off`: stdio for every file; a byte count: force that block (rounded down to a power of two) on every file system |
 
 ### Debug / bench-only
 

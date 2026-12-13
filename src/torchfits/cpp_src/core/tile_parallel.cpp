@@ -1204,6 +1204,12 @@ ProgressSlot* current_progress_slot() { return t_progress_slot; }
 
 void set_current_progress_slot(ProgressSlot* slot) { t_progress_slot = slot; }
 
+int64_t set_read_block_bytes(int64_t nbytes) {
+    return static_cast<int64_t>(fits_set_read_block_policy(static_cast<long>(nbytes)));
+}
+
+int64_t read_block_bytes() { return static_cast<int64_t>(fits_get_read_block_policy()); }
+
 void set_tile_parallel_min_pixels(int64_t pixels) {
     g_min_pixels.store(pixels < 1 ? 1 : pixels, std::memory_order_relaxed);
 }

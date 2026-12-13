@@ -1408,3 +1408,14 @@ the parent has read cannot lower it; `set_num_threads` in the worker's
 initializer can. In a `DataLoader` worker torchfits applies a share of the
 CPUs on its own ([Workers and threads](performance.md#datasets-and-loaders)); once
 `set_num_threads` has been called, that share is left alone.
+
+## File-system reads
+
+On a file system that prefers large I/O (`st_blksize` above 8 KiB: Lustre
+and CephFS report 4 MiB, NFS its `rsize`), read-only files are read with
+`pread` through read-ahead windows that grow from 128 KiB to that block,
+instead of through stdio's 8 KiB buffer. A tile-compressed image then takes
+tens of read calls instead of about one per tile. Local file systems keep
+stdio. `TORCHFITS_READ_BLOCK` overrides it for files opened afterwards: `0`
+or `off` keeps stdio everywhere, a byte count forces that block
+([Environment variables](architecture.md#environment-variables)).

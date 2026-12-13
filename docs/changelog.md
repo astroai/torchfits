@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - io: Skip the magic table for a file that is not compressed
 - io: Cache the offset convention of each column dtype
 - header: Test for a value card first in both text parsers
+- io: Read files on Lustre, CephFS and NFS through read-ahead windows
 
 ### Docs
 - architecture: Describe the ASCII-table row read

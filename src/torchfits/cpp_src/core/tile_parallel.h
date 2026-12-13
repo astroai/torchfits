@@ -85,6 +85,16 @@ TORCHFITS_CORE_API int write_image_pixels(fitsfile* fptr, int datatype, LONGLONG
 
 // Tuning and observability (tests, benchmarks). The minimum is the number of
 // pixels a request must decode or encode before it is split across threads.
+// Read-only disk files whose file system prefers large I/O (Lustre and
+// CephFS: 4 MiB) are read with pread() in blocks of that size instead of
+// through stdio's 8 KiB buffer (vendored CFITSIO patch
+// readonly-block-cache). Policy for files opened afterwards: 0 picks the
+// block from st_blksize (the default), > 0 forces that many bytes (rounded
+// down to a power of two), < 0 keeps stdio. Returns the previous policy.
+// TORCHFITS_READ_BLOCK sets it when torchfits._core is imported.
+TORCHFITS_CORE_API int64_t set_read_block_bytes(int64_t nbytes);
+TORCHFITS_CORE_API int64_t read_block_bytes();
+
 TORCHFITS_CORE_API void set_tile_parallel_min_pixels(int64_t pixels);
 TORCHFITS_CORE_API int64_t tile_parallel_min_pixels();
 // Requests that took the parallel path so far (reads, writes).

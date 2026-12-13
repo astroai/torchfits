@@ -23,6 +23,7 @@
 #include "core/metadata_api.h"
 #include "core/parallel.h"
 #include "core/tile_parallel.h"
+#include "internal_utils.h"
 
 #ifndef TORCHFITS_CORE_BUILD_ID
 #define TORCHFITS_CORE_BUILD_ID "unknown"
@@ -94,6 +95,16 @@ NB_MODULE(_core, m) {
     // Identity of the shared object this module actually loaded, which can
     // differ from the identity the module itself was compiled with.
     m.def("core_library_build_id", []() { return std::string(d::core_library_build_id()); });
+    // TORCHFITS_READ_BLOCK: "0" or "off" keeps stdio for every file, a
+    // positive byte count forces that block; unset (or anything else) picks
+    // the block from st_blksize.
+    if (!torchfits::internal::env_flag_default_true("TORCHFITS_READ_BLOCK")) {
+        d::set_read_block_bytes(-1);
+    } else if (const int64_t forced =
+                   torchfits::internal::env_nonnegative_int("TORCHFITS_READ_BLOCK", 0);
+               forced > 0) {
+        d::set_read_block_bytes(forced);
+    }
     m.def("thread_count", []() { return c::thread_count(); });
     // CPUs this process may run on: affinity mask and cgroup quota on Linux.
     m.def("usable_cpus", []() { return c::usable_cpus(); });
@@ -105,6 +116,12 @@ NB_MODULE(_core, m) {
     // Tile-parallel compressed image I/O: the pixel count a request
     // must reach before it is split across threads, and how many requests took
     // the parallel path. For tests and benchmarks.
+    // Block reads of read-only files on big-block file systems (Lustre,
+    // CephFS, NFS): 0 picks the block from st_blksize, > 0 forces it, < 0
+    // keeps stdio; files opened afterwards. Returns the previous policy.
+    m.def("set_read_block_bytes", [](int64_t nbytes) { return d::set_read_block_bytes(nbytes); },
+          nb::arg("nbytes"));
+    m.def("read_block_bytes", []() { return d::read_block_bytes(); });
     m.def("set_tile_parallel_min_pixels",
           [](int64_t pixels) { d::set_tile_parallel_min_pixels(pixels); }, nb::arg("pixels"));
     m.def("tile_parallel_min_pixels", []() { return d::tile_parallel_min_pixels(); });
