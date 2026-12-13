@@ -53,8 +53,8 @@ torchfits.table.write(
 
 **Whole images.** `read()` (or `read_tensor()`, which only reads images)
 is the fast path. `torchfits.open()` is for exploring a file:
-it parses headers lazily, and `.data` adds a dispatch per access. Evidence:
-the image `read_full` cases of the harness scorecard
+it parses every header when it opens the file, and `.data` adds a dispatch
+per access. Evidence: the image `read_full` cases of the harness scorecard
 ([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
 
 ```python
@@ -62,13 +62,14 @@ full = torchfits.read("mosaic.fits")
 also_full = torchfits.read_tensor("mosaic.fits", hdu=0)
 ```
 
-**mmap or not.** Leave `mmap="auto"`: it `pread`s an uncompressed image
+**mmap or not.** Leave `read()` at `mmap="auto"`: it `pread`s an uncompressed image
 into the output tensor and converts each piece as it arrives (on the core
 thread pool from 2 MiB up), which is as fast as a mapping or faster (on
 Linux at every size; on macOS a map, its page faults and its unmap cost
-5-15 us a file below 1 MB)
+5-15 µs a file below 1 MB)
 ([Defaults → Reading](compatibility.md#reading)). `mmap=True` maps the file
-instead; the scorecard runs every case with mmap on and off
+instead. `read_tensor()` maps by default (`mmap=True`); its `mmap=False` is
+the `pread` path. The scorecard runs every case with mmap on and off
 ([transport matrix](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#io-transport-and-backend)).
 A mapped read counts the file's pages in RSS; the kernel reclaims them like
 page cache ([Scale limits](compatibility.md#scale-limits)).
@@ -93,10 +94,11 @@ byte-identical to a one-thread run. Evidence: harness compressed-image cases
 ([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
 On Lustre, CephFS and NFS, read-only files are read through read-ahead
 windows of up to the file system's block (4 MiB on Lustre) rather than
-stdio's 8 KiB buffer, and read the same bytes: on narval an HSC coadd (three
-4100² planes) took 13,500 read calls through stdio and 78 through the
-windows on one thread (255 on four), at the same wall and system time in a
-quiet 12-CPU job ([File-system reads](api-core-io.md#file-system-reads)).
+stdio's 8 KiB buffer, and read the same bytes: on the Lustre file system of
+the narval cluster, a Hyper Suprime-Cam (HSC) coadd (three 4100² planes)
+took 13,500 read calls through stdio and 78 through the windows on one
+thread (255 on four), at the same wall and system time in a quiet 12-CPU job
+([File-system reads](api-core-io.md#file-system-reads)).
 
 **On the GPU.** `device="cuda"` reads into host memory and copies once;
 there is no GPU decode in 1.4. For training, prefer a loader that copies
@@ -173,8 +175,9 @@ too. Other worker pools (`multiprocessing`, `concurrent.futures`) can call
 
 **Device prefetch.** `make_loader(dataset, device="cuda")` pins host
 batches and copies the next one on a side stream while the model runs the
-current one. `examples/bench_training_loop.py` measures a training step fed
-this way against an in-memory loader on four reference workloads.
+current one. [`bench_training_loop.py`](published-examples/bench_training_loop.py)
+measures a training step fed this way against an in-memory loader on four
+reference workloads ([Is the GPU waiting for data?](examples-ml.md#gpu-never-idle)).
 
 <!-- recipe: compile-only -->
 ```python
@@ -198,8 +201,9 @@ Evidence: harness remote lane cases `http_header_cold`,
 
 **Stage a working set.** For files read in full, every epoch, copy them to
 node-local storage once: `torchfits.stage()` or
-`make_loader(..., stage=True)` fetch in parallel, one fetch per node, with a
-manifest ([`stage()`](api-remote.md#stage),
+`make_loader(..., stage=True)` fetch in parallel, one fetch per node;
+`stage(..., manifest=True)` also writes a JSON manifest of what it staged
+([`stage()`](api-remote.md#stage),
 [Defaults → Datasets, loaders and remote files](compatibility.md#datasets-loaders-and-remote-files)).
 Harness cases `http_small_files_cold`, `s3_small_files_cold`,
 `http_loader_epoch_cold` / `_warm` and `fs_stage_small_files` compare it with

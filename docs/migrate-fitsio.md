@@ -5,10 +5,10 @@ The [Cookbook](cookbook.md) shows every common task with the
 equivalent side by side, and runs both. This page lists what else changes,
 then maps CFITSIO and CCfits calls and the command-line tools.
 
-torchfits is built on CFITSIO like fitsio, so files, keywords, compression
-codecs and row-filter semantics carry over. What changes is that data come
-back as `torch.Tensor` and Arrow tables, and that every call opens, reads
-and closes on its own: no handle to manage, safe in DataLoader workers.
+torchfits is built on CFITSIO like fitsio, so files, keywords and
+compression codecs carry over. What changes is that data come back as
+`torch.Tensor` and Arrow tables, and that every call opens, reads and closes
+on its own: no handle to manage, safe in DataLoader workers.
 
 ## What else changes
 
@@ -19,9 +19,9 @@ and closes on its own: no handle to manage, safe in DataLoader workers.
 - **Cutout boxes are `(x1, y1, x2, y2)`.** `read_subset()` takes the column
   range first, 0-based and half-open; fitsio's `fits[0][y1:y2, x1:x2]` takes
   rows first.
-- **`device=`.** `device="cuda"` decodes on the host, then copies the decoded
-  tensor to the GPU. `raw_scale=True` returns the stored integers of a scaled
-  image without applying `BSCALE`/`BZERO`.
+- **`device=` and `raw_scale=`.** `device="cuda"` decodes on the host, then
+  copies the decoded tensor to the GPU. `raw_scale=True` returns the stored
+  integers of a scaled image without applying `BSCALE`/`BZERO`.
 - **Row filters return rows.** fitsio's `where()` takes CFITSIO's row-filter
   syntax and returns indices; torchfits' `where=` takes a SQL-style predicate
   (`AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `IS NULL`; `&&` and `||` are
@@ -30,12 +30,12 @@ and closes on its own: no handle to manage, safe in DataLoader workers.
 - **Row numbers.** `row_slice=(a, b)` is 0-based and half-open, `rows=[...]`
   takes explicit indices, and `read_torch(start_row=, num_rows=)` is 1-based,
   as in CFITSIO.
-- **Write keywords.** `overwrite=` is fitsio's `clobber=`. Whole-file writes are
+- **Write options.** `overwrite=` is fitsio's `clobber=`. Whole-file writes are
   atomic ([Atomic writes](api-core-io.md#atomic-writes)). To add an HDU to an
   existing file use `torchfits.insert_hdu()` (fitsio:
   `FITS(path, "rw").write(...)`); for a table HDU,
   `table.writer(path, append=True)`.
-- **Compression keywords.** `tile_shape=` is fitsio's `tile_dims=`,
+- **Compression options.** `tile_shape=` is fitsio's `tile_dims=`,
   `quantize_level=` its `qlevel=`, `quantize_method=` its `qmethod=`;
   `dither_seed=` is the same. Tiles are encoded and decoded on all cores,
   with output byte-identical to a one-thread run.
@@ -60,10 +60,10 @@ The C and C++ calls and the torchfits call that does the same job:
 |---|---|---|
 | `fits_open_file` + `fits_get_num_hdus` + `fits_get_hdu_type` | `FITS f(path)`; `f.extension()` | `torchfits.open(path)`, `read_num_hdus()`, `read_hdu_type()` |
 | `fits_movnam_hdu(f, ANY_HDU, "SCI", 0, ...)` | `f.extension("SCI")` | `hdu="SCI"` on every call |
-| `fits_read_img` / `fits_read_pix` | `PHDU().read(array)` | `torchfits.read(path)` / `read_tensor()` |
+| `fits_read_img` / `fits_read_pix` | `f.pHDU().read(array)` | `torchfits.read(path)` / `read_tensor()` |
 | `fits_read_subset` | `ExtHDU::read(array, first, last, stride)` | `torchfits.read_subset(path, hdu, x1, y1, x2, y2)` |
 | `fits_read_col` (per column) | `Column::read` | `torchfits.table.read_torch(path, columns=[...])` |
-| `fits_select_rows` / `file.fits[1][MAG < 18]` | `Table::filter` (extended syntax) | `table.read(path, where="MAG < 18")` |
+| `fits_select_rows` / `file.fits[1][MAG < 18]` | `FITS::filter` (extended syntax) | `table.read(path, where="MAG < 18")` |
 | `fits_read_key` / `fits_read_record` | `HDU::readKey` | `read_keys(path, ["EXPTIME"])`, `read_header()` |
 | `fits_update_key` | `HDU::addKey` | `update_header(path, {"KEY": value})` |
 | `fits_write_chksum` / `fits_verify_chksum` | `HDU::writeChecksum` / `verifyChecksum` | `write_checksums()` / `verify_checksums()` |

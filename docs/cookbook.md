@@ -105,9 +105,9 @@ List the HDUs of a multi-extension file and read one header.
         header = fits["CCD3"].read_header()
     ```
 
-`torchfits.open()` reads headers lazily and maps no data until you ask for
-`.data`. `read_header()`, `read_keys()`, `read_shape()` and `read_nrows()`
-read only what they return.
+`torchfits.open()` reads every header when it opens the file, and no data
+until you ask for `.data`. `read_header()`, `read_keys()`, `read_shape()` and
+`read_nrows()` read only what they return.
 
 ## Read an image
 
@@ -301,14 +301,15 @@ Rows with `MAG < 18` and `CLASS == 1`, selected inside the reader.
 
 `where=` takes a SQL-style predicate (`AND`, `OR`, `NOT`, `IN`, `BETWEEN`,
 `IS NULL`; `&&` and `||` are accepted too) and works the same in
-`table.scan()`, `table.read_torch()`, the table datasets and the CLI's
-`convert -w`. Nulls follow SQL rules; see
+`table.scan()`, `table.scan_torch()`, the table datasets and the CLI's
+`convert -w`; `table.read_torch()` takes only comparisons, `BETWEEN` and
+`AND`. Nulls follow SQL rules; see
 [Row filters](api-tables.md#row-filters-where).
 
 ## Convert
 
 The whole catalog to Parquet, and a Parquet file back to FITS (streamed,
-one row group at a time).
+one batch at a time).
 
 === "torchfits"
 
@@ -460,15 +461,19 @@ float image with fpack's controls.
     )
     ```
 
-RICE, HCOMPRESS and GZIP_2 quantize float images as astropy and fpack do;
-`GZIP_1` is lossless. Tiles are encoded and decoded on all cores, with
-output byte-identical to a one-thread run. Tables compress too
+Integers are lossless with every codec. Float images are quantized (lossy)
+by `RICE_1`, `GZIP_2`, `HCOMPRESS_1` and `BZIP2_1`, and stored exactly by
+`GZIP_1`, which astropy quantizes by default
+([Tile-compression controls](api-core-io.md#tile-compression-controls)).
+Tiles are encoded and decoded on all cores, with output byte-identical to a
+one-thread run. Tables compress too
 (`table.write(..., compress=True)`, the tiled-table format of
 `fpack -table`).
 
 ## Edit a header keyword
 
-Set keywords in place, without rewriting the data.
+Set keywords in an existing file. The data is rewritten only when the new
+cards do not fit in the header's padding.
 
 === "torchfits"
 

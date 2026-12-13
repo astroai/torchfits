@@ -31,7 +31,7 @@ title: FITS I/O for PyTorch Tensors and Tables
 
     [:octicons-arrow-right-24: Table Workflows](python-workflows.md#tables-as-dataframes)
 
--   :material-telescope:{ .lg .middle } **Cutouts**
+-   :material-telescope:{ .lg .middle } **Cutouts and training**
 
     ---
 
@@ -50,12 +50,12 @@ title: FITS I/O for PyTorch Tensors and Tables
     ```python
     import torchfits
 
-    # Read an image. device= places the tensor after the read.
+    # Read an image HDU by EXTNAME. device= places the tensor after the read.
     tensor = torchfits.read_tensor("science.fits", hdu="SCI", device="cuda")
     print(f"Loaded tensor on {tensor.device} with shape {tensor.shape}")
 
-    # Read pixel data alongside header cards
-    data, header = torchfits.read("science.fits", return_header=True)
+    # The same HDU with its header cards
+    data, header = torchfits.read("science.fits", hdu="SCI", return_header=True)
     print("Object:", header.get("OBJECT"))
     ```
 
@@ -77,7 +77,7 @@ title: FITS I/O for PyTorch Tensors and Tables
 | Capability | Astropy (`io.fits`) / `fitsio` | `torchfits` |
 |---|---|---|
 | **GPU Tensor Placement** | Manual host read $\rightarrow$ `.to(device)` copy | Host decode, then `device="cuda"` / `"mps"` places the tensor |
-| **Catalog Query & Slicing** | Load full table to Python $\rightarrow$ boolean mask | C++ in-engine `where=` pushdown to PyArrow |
+| **Catalog Query & Slicing** | astropy: load the table $\rightarrow$ boolean mask; fitsio: `where()` row indices $\rightarrow$ second read | One `where=` read returns an Arrow table; numeric comparisons are filtered in the C++ scan |
 | **Mosaic Cutouts** | Section indexing or full-frame slicing | `read_subset` & `open_subset_reader` read only the rows a box covers |
 | **Machine Learning Pipelines** | Custom boilerplate wrapper classes | Native `FitsImageDataset` + multi-worker `make_loader` |
 | **Command-Line Suite** | Disparate tools (`fitsinfo`, `fitsverify`, `fpack`) | One multi-core CLI: `torchfits info *.fits`, `torchfits verify --strict *.fits`, `torchfits compress *.fits --out-dir packed` |
