@@ -106,10 +106,15 @@ inline bool has_url_scheme(const std::string& filename) {
 // filter and fail, so such names are opened/created with the *_diskfile entry
 // points, which take the name literally.
 // So is a local path with a "://" that is not a leading URL scheme, which
-// CFITSIO's parser would take as one ("Name of urltype is too long").
+// CFITSIO's parser would take as one ("Name of urltype is too long"), and
+// one with a '(': a create reads "name(template)" as a file made from a
+// template, so "data (1)/x.fits" failed and "image (1).fits" made ".image ".
+// Writes refuse a path ending in a (...) section (paths.py), so a '(' a
+// create sees is part of the name.
 inline bool needs_literal_disk_name(const std::string& filename) {
     return !has_url_scheme(filename) && !has_cfitsio_extended_filename_syntax(filename) &&
            (filename.find('[') != std::string::npos ||
+            filename.find('(') != std::string::npos ||
             filename.find("://") != std::string::npos);
 }
 
