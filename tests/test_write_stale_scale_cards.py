@@ -66,3 +66,35 @@ def test_quantize_keeps_its_scale_over_float_header(tmp_path):
         torchfits.write(out, img, header=h, quantize="robust", compress=compress)
         got = torchfits.read(out, hdu=1 if compress else 0)
         assert torch.allclose(got.float(), img, atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "spell",
+    [str.lower, lambda key: f"{key:<8}", lambda key: f" {key}"],
+    ids=["lowercase", "padded", "leading-blank"],
+)
+@pytest.mark.parametrize("compress", [False, True])
+def test_stale_scale_cards_go_in_any_key_spelling(tmp_path, spell, compress):
+    # The writers name "bzero" and "BZERO   " BZERO: a stale card spelled so
+    # survived the drop and shifted every value read back by 32768.
+    ints = torch.tensor([[7, 100, -5, 40000]], dtype=torch.int32)
+    header = {spell("BITPIX"): 16, spell("BZERO"): 32768.0, spell("BSCALE"): 1.0}
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, ints, header=header, compress=compress)
+    got = torchfits.read(out, hdu=1 if compress else 0)
+    assert got.tolist() == ints.tolist()
+
+
+@pytest.mark.parametrize(
+    "spell",
+    [str.lower, lambda key: f"{key:<8}", lambda key: f" {key}"],
+    ids=["lowercase", "padded", "leading-blank"],
+)
+def test_stale_bscale_in_any_key_spelling_leaves_floats_unscaled(tmp_path, spell):
+    # A quantized source header (BITPIX = 16 plus BSCALE) over physical
+    # floats: a padded or lowercase BSCALE was replayed and doubled them.
+    floats = torch.tensor([[1.5, 2.5, -3.0, 4.0]])
+    header = {spell("BITPIX"): 16, spell("BSCALE"): 2.0, spell("BZERO"): 1.0}
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, floats, header=header)
+    assert torchfits.read(out).tolist() == floats.tolist()

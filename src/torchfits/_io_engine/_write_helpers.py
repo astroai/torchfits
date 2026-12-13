@@ -1158,8 +1158,17 @@ def _drop_stale_integer_scale_cards(
         header = _without_cards(header, tuple(_stale_int8_scale_cards(header)))
     if floating and header:
         header = _without_float_blank(header)
-    getter = getattr(header, "get", None)
-    bitpix = getter("BITPIX") if getter is not None else None
+    # Every card is found and dropped under the name the writer gives it:
+    # a padded "BZERO   " or a lowercase "bzero" left behind still wrote
+    # BZERO and shifted every value.
+    bitpix = next(
+        (
+            value
+            for key, value in header.items()
+            if str(key).strip().upper() == "BITPIX"
+        ),
+        None,
+    )
     try:
         bp = int(bitpix) if bitpix is not None else None
     except (TypeError, ValueError):
@@ -1171,14 +1180,10 @@ def _drop_stale_integer_scale_cards(
             return header
     elif _STORAGE_BITPIX.get(name, bp) == bp:
         return header
-    out = Header(header)
     # BITPIX goes too: it no longer describes this payload, and a later pass
     # on the converted storage must not mistake the convention cards for
     # stale ones.
-    for key in (*_INTEGER_STORAGE_SCALE_KEYS, "BITPIX"):
-        if key in out:
-            del out[key]
-    return out
+    return _without_cards(header, (*_INTEGER_STORAGE_SCALE_KEYS, "BITPIX"))
 
 
 def _apply_image_quantize(
