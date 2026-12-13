@@ -4,8 +4,9 @@
 ``{"data": ..., "header": ...}``. ``table.write`` handed its column dict to
 ``write()``, so ``{"data": x}`` came out as an IMAGE and ``{"data": x,
 "flux": y}`` raised; an Arrow / pandas table with a ``data`` column was
-read the same way by ``write()`` (an image, or ``std::bad_cast``), and
-``insert_hdu`` refused such a dict outright.
+read the same way by ``write()`` (an image, or ``std::bad_cast``),
+``insert_hdu`` refused such a dict outright, and ``TableHDU.to_fits``
+wrote the column as an image (or raised next to other columns).
 """
 
 from __future__ import annotations
@@ -77,3 +78,25 @@ def test_insert_hdu_takes_a_column_named_data(tmp_path):
     torchfits.write(path, torch.zeros(2, 2))
     torchfits.insert_hdu(path, {"data": np.arange(3.0)}, index=1)
     assert _columns(path) == {"data": [0.0, 1.0, 2.0]}
+
+
+@pytest.mark.parametrize(
+    "cols",
+    [
+        {"data": np.arange(3.0)},
+        {"data": np.arange(3.0), "flux": np.arange(3.0) * 2},
+    ],
+    ids=["data", "data+flux"],
+)
+def test_table_hdu_to_fits_keeps_a_column_named_data(tmp_path, cols):
+    path = str(tmp_path / "t.fits")
+    torchfits.TableHDU(cols).to_fits(path)
+    assert torchfits.read_header(path, hdu=1)["XTENSION"] == "BINTABLE"
+    assert _columns(path) == {k: v.tolist() for k, v in cols.items()}
+
+
+def test_table_hdu_from_fits_round_trips_a_data_column(tmp_path):
+    src, copy = str(tmp_path / "src.fits"), str(tmp_path / "copy.fits")
+    torchfits.table.write(src, {"data": np.arange(3.0), "flux": np.arange(3.0)})
+    torchfits.TableHDU.from_fits(src, 1).to_fits(copy)
+    assert _columns(copy) == {"data": [0.0, 1.0, 2.0], "flux": [0.0, 1.0, 2.0]}

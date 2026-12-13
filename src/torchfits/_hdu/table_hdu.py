@@ -812,7 +812,7 @@ class TableHDU:
             raise
 
     def to_fits(self, file_path: str, overwrite: bool = False) -> None:
-        import torchfits
+        from .._table.write import write as write_table
 
         payload = (
             dict(self._raw_data)
@@ -843,12 +843,10 @@ class TableHDU:
             header = Header(
                 remap_table_column_cards(header.cards, old_names, list(payload))
             )
-        torchfits.write(
-            file_path,
-            payload,
-            header=header,
-            overwrite=overwrite,
-        )
+        # The table writer: torchfits.write reads a dict with a "data" key
+        # as the image form {"data", "header"}, so a column of that name
+        # became a primary image (or, next to other columns, an error).
+        write_table(file_path, payload, header=header, overwrite=overwrite)
 
     def __repr__(self) -> str:
         name = self.header.get("EXTNAME", "TABLE")
