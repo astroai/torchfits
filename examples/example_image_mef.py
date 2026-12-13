@@ -20,7 +20,7 @@ def _create_test_file(path: str) -> None:
     }
     HDUList(
         [
-            TensorHDU(torch.empty(0)),
+            TensorHDU(),  # header-only primary (NAXIS = 0)
             TensorHDU(
                 torch.from_numpy(np.arange(100, dtype=np.float32).reshape(10, 10)),
                 {"EXTNAME": "SCI"},
@@ -46,14 +46,14 @@ def main() -> None:
             print(f"HDU count: {len(hdul)}")
             for i, hdu in enumerate(hdul):
                 extname = hdu.header.get("EXTNAME", "PRIMARY")
-                if hdu.data is None:
-                    print(f"  [{i}] {extname}: empty")
-                elif hasattr(hdu.data, "keys"):
+                if hasattr(hdu.data, "keys"):
                     print(f"  [{i}] {extname}: table, columns={list(hdu.data.keys())}")
+                elif hdu.header.get("NAXIS", 0) == 0:
+                    print(f"  [{i}] {extname}: no data (NAXIS = 0)")
                 else:
                     print(f"  [{i}] {extname}: image, shape={hdu.data.shape}")
 
-            # Filter table rows in-place on the HDU handle
+            # Filter table rows on the HDU handle (returns a new in-memory TableHDU)
             filtered = hdul["CATALOG"].filter("flux > 11")
             print(f"filter(flux > 11): {len(filtered.data['ra'])} rows")
 

@@ -158,6 +158,11 @@ def _run_example(name: str) -> tuple[bool, str]:
             return True, f"skipped (timed out after {timeout}s, optional)"
         return False, f"timeout after {timeout}s: {exc}"
     if result.returncode == 0:
+        # An example whose sample data is missing prints "SKIP: ..." and exits
+        # 0. Say so in the report, so that a skip does not read as a full run.
+        for line in (result.stdout or "").splitlines():
+            if line.strip().lower().startswith("skip:"):
+                return True, f"skipped: {line.strip()[5:].strip()}"
         return True, ""
 
     output = (result.stderr or "") + (result.stdout or "")

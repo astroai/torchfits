@@ -2,6 +2,10 @@
 
 Uses the HorseHead sample when cached, else a synthetic image (always
 succeeds — no network dependency for this one).
+
+Data: the HorseHead nebula (Barnard 33) from the Digitized Sky Survey
+(STScI/AURA; UK Schmidt Telescope SERC-ER plate), as distributed with the
+astropy FITS-images tutorial (data.astropy.org).
 """
 
 from __future__ import annotations

@@ -4,9 +4,14 @@ Real labels (Galaxy Zoo 1 DR table2 FITS) + real multi-band FITS cutouts
 (Legacy Survey ``fits-cutout`` service) — no HDF5 / Galaxy10 bundle.
 
 Filters ``UNCERTAIN == 0`` and ``SPIRAL == 1 or ELLIPTICAL == 1``, downloads
-up to ``GZ_N`` (default 200) grz cutouts keyed by RA/Dec, trains one epoch of
-a tiny CNN, and prints loss/accuracy. Skips cleanly under
+up to ``GZ_N`` (default 200) grz cutouts (cached by Galaxy Zoo ``OBJID``),
+drops blank ones (no survey coverage), trains one epoch of a tiny CNN, and
+prints the training loss and accuracy of that epoch. Skips cleanly under
 ``TORCHFITS_EXAMPLE_FAST=1`` or when the network/samples are unavailable.
+
+Data: Galaxy Zoo 1 morphologies (Lintott et al. 2008, MNRAS 389, 1179;
+Lintott et al. 2011, MNRAS 410, 166); grz images from the DESI Legacy Imaging
+Surveys DR10 (Dey et al. 2019, AJ 157, 168; legacysurvey.org).
 """
 
 from __future__ import annotations
@@ -55,7 +60,7 @@ DEFAULT_GZ_N = 200
 CUTOUT_TIMEOUT_S = 20.0
 CUTOUT_URL = (
     "https://www.legacysurvey.org/viewer/fits-cutout"
-    "?ra={ra}&dec={dec}&layer=ls-dr10-south&pixscale=0.262&bands=grz&size={size}"
+    "?ra={ra}&dec={dec}&layer=ls-dr10&pixscale=0.262&bands=grz&size={size}"
 )
 
 
@@ -69,7 +74,7 @@ def _fast_mode() -> bool:
 
 
 class NanToZero(FITSTransform):
-    """Replace NaN pixels (Legacy Survey off-footprint gaps) with 0.
+    """Replace NaN and infinite pixels with 0 before the background estimate.
 
     NOTE: not meaningfully invertible; ``inverse`` is identity.
     """
@@ -98,9 +103,11 @@ def _dms_to_deg(s: str) -> float:
 
 
 def _ensure_cutout(
-    idx: int, ra_deg: float, dec_deg: float, dest_dir: Path
+    objid: int, ra_deg: float, dec_deg: float, dest_dir: Path
 ) -> Path | None:
-    dest = dest_dir / f"{idx:04d}.fits"
+    # Keyed by object, not by position in the sample: another GZ_N draws a
+    # different set of galaxies, which must not reuse these files and labels.
+    dest = dest_dir / f"{objid}.fits"
     if dest.is_file() and dest.stat().st_size > 0:
         return dest
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -117,6 +124,12 @@ def _ensure_cutout(
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         return None
+
+
+def _is_blank(path: Path) -> bool:
+    """True when the cutout has no data: the service returns zeros there."""
+    img = torchfits.read_tensor(str(path), hdu=0)
+    return not bool(torch.nan_to_num(img, nan=0.0).any())
 
 
 class TinyCNN(nn.Module):
@@ -193,16 +206,23 @@ def main() -> int:
     dest_dir = gz_legacy_cutouts_dir()
     paths: list[Path] = []
     labels: list[int] = []
+    n_blank = 0
     for i in range(n_sample):
         ra_deg = _hms_to_deg(sub["RA"][i])
         dec_deg = _dms_to_deg(sub["DEC"][i])
-        path = _ensure_cutout(i, ra_deg, dec_deg, dest_dir)
+        path = _ensure_cutout(int(sub["OBJID"][i]), ra_deg, dec_deg, dest_dir)
         if path is None:
+            continue
+        if _is_blank(path):
+            n_blank += 1
             continue
         paths.append(path)
         labels.append(int(sub["SPIRAL"][i]))  # 1=spiral, 0=elliptical
 
-    print(f"cutouts: {len(paths)}/{n_sample} downloaded to {dest_dir}")
+    print(
+        f"cutouts: {len(paths)}/{n_sample} usable in {dest_dir}"
+        f" ({n_blank} blank, {n_sample - len(paths) - n_blank} failed)"
+    )
     if not paths:
         print("SKIP: no Legacy Survey cutouts available (no network?)")
         return 0

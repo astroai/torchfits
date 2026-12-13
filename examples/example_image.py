@@ -1,5 +1,9 @@
 """
 Example: read and write FITS images with torchfits.
+
+Data: the HorseHead nebula (Barnard 33) from the Digitized Sky Survey
+(STScI/AURA; UK Schmidt Telescope SERC-ER plate), as distributed with the
+astropy FITS-images tutorial (data.astropy.org).
 """
 
 import os

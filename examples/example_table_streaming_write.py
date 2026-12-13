@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -100,7 +101,7 @@ def main() -> None:
 
         # 4. Atomic: a stream that fails part way publishes nothing, and an
         #    existing file at the path stays byte-identical.
-        before = open(bright, "rb").read()
+        before = Path(bright).read_bytes()
 
         def _failing():
             yield from _batches()
@@ -112,7 +113,7 @@ def main() -> None:
             print(f"failed stream: {exc!s} -> existing file untouched")
         else:
             raise AssertionError("the failing stream should have raised")
-        assert open(bright, "rb").read() == before
+        assert Path(bright).read_bytes() == before
         assert sorted(os.listdir(tmp)) == sorted(
             ["catalog.fits", "catalog.parquet", "from_parquet.fits", "bright.fits"]
         ), os.listdir(tmp)

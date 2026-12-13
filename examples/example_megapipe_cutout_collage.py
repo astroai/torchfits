@@ -7,6 +7,10 @@ catalog. Skips cleanly if absent — fetch via
 Gallery stamps use ``MAG_AUTO ∈ [17, 22]`` (pretty galaxies). Timing uses a
 separate random box list, one subprocess per backend so an earlier reader
 cannot silently warm the OS page cache for the next.
+
+Data: CFHTLS Deep field D1 g/r/i stacks and SExtractor catalogue from MegaPipe
+(Gwyn 2008, PASP 120, 212), based on CFHT MegaCam observations and served by
+the Canadian Astronomy Data Centre (CADC).
 """
 
 from __future__ import annotations

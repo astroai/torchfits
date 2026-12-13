@@ -1,10 +1,11 @@
 """Example: Time-domain workflows (e.g., exoplanet light curves).
 
 Demonstrates:
-- Creating a synthetic exoplanet transit light curve.
+- Creating a synthetic exoplanet transit light curve with injected spikes.
 - Writing the light curve to a FITS table using torchfits.table.write.
 - Reading the table columns back as PyTorch Tensors.
-- Applying AsymmetricSigmaClip to filter out random outlier spikes.
+- Applying AsymmetricSigmaClip, which replaces samples outside its limits with
+  the median, to remove the upward spikes while keeping the transit.
 """
 
 import os
@@ -19,8 +20,8 @@ from torchfits.transforms import AsymmetricSigmaClip
 
 def _generate_synthetic_lightcurve(
     n_points: int = 2400,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Generate a synthetic exoplanet transit light curve."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Synthetic transit light curve: time, flux, flux error, spike indices."""
     rng = np.random.default_rng(42)
     time = np.linspace(0.0, 100.0, n_points)
 
@@ -36,7 +37,7 @@ def _generate_synthetic_lightcurve(
     spike_indices = rng.choice(n_points, size=10, replace=False)
     flux[spike_indices] += rng.uniform(0.015, 0.03, size=10)
 
-    return time, flux, flux_err
+    return time, flux, flux_err, spike_indices
 
 
 def main() -> None:
@@ -44,7 +45,7 @@ def main() -> None:
         path = fh.name
 
     try:
-        time_np, flux_np, err_np = _generate_synthetic_lightcurve()
+        time_np, flux_np, err_np, spikes = _generate_synthetic_lightcurve()
         print(f"Generated synthetic time series with {len(time_np)} observations.")
 
         data = {
@@ -55,7 +56,7 @@ def main() -> None:
         torchfits.table.write(
             path,
             data,
-            header={"EXTNAME": "LIGHTCURVE", "PERIOD": 5.0, "OBJECT": "WASP-12b"},
+            header={"EXTNAME": "LIGHTCURVE", "PERIOD": 5.0, "OBJECT": "SYNTHETIC"},
             overwrite=True,
         )
 
@@ -80,6 +81,11 @@ def main() -> None:
         in_transit = (phase < 0.02) | (phase > 0.98)
         print("\nOutlier Rejection (AsymmetricSigmaClip):")
         print(f"  Clipped {n_clipped} outlier spike(s).")
+        n_found = int(clipped_mask[torch.from_numpy(spikes)].sum())
+        print(
+            f"  {n_found} of {len(spikes)} injected spikes among them, plus "
+            f"{n_clipped - n_found} noise sample(s) above the 3-sigma limit."
+        )
         print(f"  Min flux after clip: {clean_flux.min().item():.4f}")
         print(f"  Max flux after clip: {clean_flux.max().item():.4f}")
         print(f"  In-transit min flux: {clean_flux[in_transit].min().item():.4f}")

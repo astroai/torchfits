@@ -2,7 +2,9 @@
 Example: opt-in robust float → BITPIX=16 / TFORM=I packing.
 
 Default write keeps native float. When size forces int16, use
-quantize="robust" (percentile bulk range + clip) instead of global min→max.
+quantize="robust" (percentile bulk range + clip) instead of global min→max:
+the int16 codes span the 0.1-99.9 percentile range, and values outside it
+are clipped to its ends, as the brightest pixel below shows.
 """
 
 from __future__ import annotations
@@ -53,6 +55,11 @@ def main() -> None:
             f"packed BITPIX={bitpix_p} BSCALE={hdr['BSCALE']:.6g} BZERO={hdr['BZERO']:.6g}"
         )
         print(f"bulk MAE (p99 interior): {mae_bulk:.4g}")
+        y, x = divmod(int(image.argmax()), image.shape[1])
+        print(
+            f"brightest pixel: {image[y, x].item():.0f} -> "
+            f"{recovered[y, x].item():.1f} (clipped to the robust range)"
+        )
 
         flux = image.reshape(-1)[:1000]
         torchfits.table.write(

@@ -1,8 +1,13 @@
 """Example: cutouts from a real multi-extension CFHT MegaCam exposure.
 
 Scans ``benchmarks_data/cfht_megacam`` for ``*.fits.fz`` (tile-compressed MEF)
-files. Skips cleanly if none are present — fetch via
-``bash scripts/fetch_cfht_megacam_sample.sh``.
+files, lists the first one (one image HDU per CCD, ``EXTNAME`` ``ccd00``,
+``ccd01``, ...: 36 CCDs in older exposures, 40 in recent ones) and reads a
+64x64 cutout from the centre of each of the first three CCDs. Skips cleanly if
+none are present — fetch via ``bash scripts/fetch_cfht_megacam_sample.sh``.
+
+Data: CFHT MegaCam exposures (Canada-France-Hawaii Telescope) from the
+Canadian Astronomy Data Centre (CADC).
 """
 
 from __future__ import annotations
@@ -32,15 +37,24 @@ def main() -> int:
     print(f"file: {path.name}")
     with torchfits.open(str(path)) as hdul:
         hdul.info()
-        image_hdus = [
-            i
+        # Shapes come from the headers; no pixels are decompressed here.
+        ccds = [
+            (i, hdu.header.get("EXTNAME"), tuple(hdu.data.shape))
             for i, hdu in enumerate(hdul)
             if hasattr(hdu.data, "shape") and len(hdu.data.shape) == 2
         ]
 
-    for i in image_hdus[:3]:
-        cutout = torchfits.read_subset(str(path), hdu=i, x1=0, y1=0, x2=64, y2=64)
-        print(f"  hdu[{i}] cutout shape={tuple(cutout.shape)} dtype={cutout.dtype}")
+    # Box centred on the CCD: raw MegaCam CCDs have overscan strips along their
+    # edges, so a box at the origin would be partly bias, not sky.
+    for i, extname, (h, w) in ccds[:3]:
+        x1, y1 = w // 2 - 32, h // 2 - 32
+        cutout = torchfits.read_subset(
+            str(path), hdu=i, x1=x1, y1=y1, x2=x1 + 64, y2=y1 + 64
+        )
+        print(
+            f"  hdu[{i}] {extname}: cutout at x={x1}, y={y1} "
+            f"shape={tuple(cutout.shape)} dtype={cutout.dtype}"
+        )
     return 0
 
 

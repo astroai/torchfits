@@ -2,7 +2,7 @@
 
 Demonstrates:
 - Creating and writing a 3D spectral data cube [velocity, y, x].
-- Slicing 3D cubes on CPU and GPU.
+- Slicing the cube, and reading it straight onto a GPU when one is available.
 - Creating and writing a 4D hypercube [polarization, velocity, y, x] representing multi-Stokes channels.
 - Multi-dimensional slicing to extract sub-cubes, spatial planes, and 1D spectra.
 """
@@ -58,7 +58,7 @@ def main() -> None:
         )
         if device != "cpu":
             gpu_cube = torchfits.read_tensor(path_3d, hdu=0, device=device)
-            print(f"  Successfully loaded 3D cube directly to GPU ({gpu_cube.device})")
+            print(f"  Read the 3D cube straight onto {gpu_cube.device}")
 
     finally:
         if os.path.exists(path_3d):
@@ -87,7 +87,11 @@ def main() -> None:
                 "CTYPE2": "DEC--TAN",
                 "CTYPE3": "VELO-LSR",
                 "CTYPE4": "STOKES",
-                "CRVAL4": 1.0,  # Stokes parameters (1=I, 2=Q)
+                # Stokes = CRVAL4 + CDELT4 * (p - CRPIX4), FITS pixel p = index + 1:
+                # index 0 is Stokes 1 (I), index 1 is Stokes 2 (Q). Without
+                # CRPIX4 (default 0.0), index 0 would be Q.
+                "CRPIX4": 1.0,
+                "CRVAL4": 1.0,
                 "CDELT4": 1.0,
             },
             overwrite=True,

@@ -1,6 +1,6 @@
 """
-Example: extract image cutouts with read_subset, CFITSIO strings, and
-open_subset_reader for repeated reads.
+Example: extract image cutouts with read_subset, open_subset_reader for
+repeated reads, and FitsCutoutDataset for a fixed list of boxes.
 """
 
 import os
@@ -45,6 +45,7 @@ def main() -> None:
 
         # Compare with the equivalent slice from a full read
         full = torchfits.read_tensor(path, hdu=0)
+        print(f"read_tensor full shape: {full.shape}")
         manual = full[y1:y2, x1:x2]
         if not torch.equal(cutout, manual):
             raise RuntimeError(
@@ -57,10 +58,6 @@ def main() -> None:
             stamp_a = reader(0, 0, 16, 16)
             stamp_b = reader(16, 16, 32, 32)
             print(f"subset_reader stamps: {stamp_a.shape}, {stamp_b.shape}")
-
-        # Full image via read_tensor (contrast with cutout APIs)
-        full = torchfits.read_tensor(path, hdu=0)
-        print(f"read_tensor full shape: {full.shape}")
 
         # Dataset wrapper for a fixed cutout list (see example_data_catalogs.py)
         from torchfits.data import FitsCutoutDataset

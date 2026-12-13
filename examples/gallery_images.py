@@ -1,5 +1,10 @@
 #!/usr/bin/env python
-"""Image transform gallery — before/after PNGs (HorseHead or synthetic)."""
+"""Image transform gallery — before/after PNGs (HorseHead or synthetic).
+
+Data: the HorseHead nebula (Barnard 33) from the Digitized Sky Survey
+(STScI/AURA; UK Schmidt Telescope SERC-ER plate), as distributed with the
+astropy FITS-images tutorial (data.astropy.org).
+"""
 
 from __future__ import annotations
 

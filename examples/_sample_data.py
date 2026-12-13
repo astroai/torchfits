@@ -93,7 +93,7 @@ def megapipe_dir() -> Path:
 
 
 def gz_legacy_cutouts_dir() -> Path:
-    """Cache dir for Legacy Survey grz cutouts keyed to Galaxy Zoo 1 rows."""
+    """Cache dir for Legacy Survey grz cutouts, one file per Galaxy Zoo 1 OBJID."""
     return CACHE_DIR / "gz_legacy_cutouts"
 
 

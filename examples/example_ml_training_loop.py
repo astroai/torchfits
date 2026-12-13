@@ -8,11 +8,11 @@ on:
 
 1. ``discover_bands`` + ``FitsImageDataset.from_bands`` — a multi-band dataset
    built from extension names, with IVAR/DQ companions decoded for you.
-2. The transform state contract — instrumentation that the reader already
-   applied is not applied twice, and an already continuum-normalized spectrum
-   is left alone instead of being silently re-normalized.
-3. Mask/IVAR awareness — DQ bitfields become validity masks, and the mask
-   reaches the loss instead of being dropped on the floor.
+2. The transform state contract — a payload declares its processing state,
+   and a normalizer handed an already continuum-normalized spectrum raises
+   ``DataStateError`` instead of silently re-scaling it.
+3. Mask/IVAR awareness — DQ bitfields become validity masks, and the mask is
+   applied to the model input instead of being dropped on the floor.
 4. Spectra, IFU cubes and tables, not just images.
 5. A training loop whose loss goes down.
 
@@ -218,13 +218,15 @@ def section_bands(paths: list[str]) -> FitsImageDataset:
 
 
 def section_state_contract() -> None:
-    print("\n2. The state contract — calibration is never applied twice")
+    print("\n2. The state contract — a normalizer refuses continuum-normalized data")
     counts = torch.ones(8, 8) * 500.0
     continuum_normalized = Payload(flux=counts, state=DataState.CONTINUUM_NORMALIZED)
     try:
         SigmaNormalize()(continuum_normalized)
     except DataStateError as exc:
         print(f"   refused, as it should be:\n     {exc}")
+    else:
+        raise AssertionError("SigmaNormalize accepted a continuum-normalized payload")
     # The physical-state payload is the one normalizers are for.
     physical = Payload(flux=counts, state=DataState.PHYSICAL)
     out = SigmaNormalize()(physical)
@@ -295,9 +297,9 @@ def section_spectra(spectra: list[str]) -> None:
     wave = payload["wavelength"]
     print(f"   wavelength range: {float(wave.min()):.1f} .. {float(wave.max()):.1f} A")
 
-    # A survey spectrum is usually already continuum-normalized before it
-    # reaches you. Say so and the normalizers leave it alone instead of
-    # dividing out the common scale the reduction established.
+    # Some survey products deliver spectra already continuum-normalized. Say
+    # so, and a normalizer refuses them instead of dividing out the common
+    # scale the reduction established.
     declared = Payload(flux=payload["flux"], state=DataState.CONTINUUM_NORMALIZED)
     try:
         SigmaNormalize()(declared)
@@ -306,6 +308,8 @@ def section_spectra(spectra: list[str]) -> None:
             "   continuum-normalized spectrum -> DataStateError "
             "(a normalizer refuses to re-scale it)"
         )
+    else:
+        raise AssertionError("SigmaNormalize accepted a continuum-normalized spectrum")
 
 
 def section_ifu(cube_path: str) -> None:
@@ -388,8 +392,11 @@ def section_training(dataset: FitsImageDataset) -> None:
         losses.append(total / count)
         print(f"   epoch {epoch}: loss={losses[-1]:.4f} accuracy={correct / count:.2f}")
 
-    accuracy = _evaluate(model, train_ds)
-    print(f"   loss {losses[0]:.4f} -> {losses[-1]:.4f}; final accuracy={accuracy:.2f}")
+    accuracy = _evaluate(model, train_ds)  # on the training set: no held-out data
+    print(
+        f"   loss {losses[0]:.4f} -> {losses[-1]:.4f}; "
+        f"final train-set accuracy={accuracy:.2f}"
+    )
     if not losses[-1] < losses[0]:
         raise AssertionError(
             f"training loss did not fall: {losses[0]:.4f} -> {losses[-1]:.4f}"
@@ -425,8 +432,8 @@ def main() -> None:
         # The library's own mask helper is useful standalone too.
         dq = torch.tensor([[0, 4], [1024, 0]], dtype=torch.int16)
         print(
-            "\n8. mask_from_dq: clean frame -> all valid, "
-            f"bad_bits=[2] -> {mask_from_dq(dq, bad_bits=[2]).tolist()}"
+            f"\n8. mask_from_dq: DQ {dq.tolist()} with bad_bits=[2] (value 4) "
+            f"-> valid {mask_from_dq(dq, bad_bits=[2]).tolist()}"
         )
     finally:
         shutil.rmtree(root, ignore_errors=True)

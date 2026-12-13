@@ -1,8 +1,10 @@
 """Example: FitsImageDataset + make_loader.
 
 Prefer ``read_tensor`` for a single file. Use a Dataset when you need many
-files as a PyTorch Dataset (shuffle, workers, epochs). ``make_loader`` is
-DataLoader with torchfits cache warm-up defaults — not a separate API.
+files as a PyTorch Dataset (shuffle, workers, epochs). ``make_loader`` builds
+a ``DataLoader`` with torchfits defaults (``fits_collate_fn``, shuffling for
+map-style datasets) plus opt-ins such as ``seed=``, ``pad=`` and ``device=``
+prefetching; it is not a separate loader class.
 """
 
 from __future__ import annotations
