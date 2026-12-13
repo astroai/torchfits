@@ -426,9 +426,11 @@ def _reject_64bit_integer_tile_compression(data: Any, algorithm: str, idx: int) 
         return
     name = dtype_name(data) if hasattr(data, "dtype") else ""
     if name in ("int64", "uint64"):
+        # A uint64 image arrives as its int64 storage (BZERO = 2**63): the
+        # message names both rather than a dtype the caller did not pass.
         raise ValueError(
             "tile compression does not support 64-bit integer images "
-            f"(HDU {idx} is {name}); "
+            f"(HDU {idx} holds int64 or uint64 pixels); "
             "write uncompressed or convert to int32/float64"
         )
 

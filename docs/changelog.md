@@ -505,6 +505,7 @@ results that change. The benchmark evidence for this release is published in
 - write: Refuse an unknown compress= codec up front
 - table: Report an image HDU to open_table_reader as HDUTypeError
 - hdu: Do not call an out-of-range negative HDUList index invalid
+- write: Name both 64-bit dtypes in the tile-compression refusal
 
 ## [1.4.0] — 2026-12-06
 
