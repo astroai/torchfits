@@ -87,3 +87,40 @@ def test_labels_still_follow_the_selected_item(cube, cls):
     (item,) = _items(cls, cube, slice_index=0, labels=[np.int64(7)])
     data, label = item
     assert torch.equal(data, CUBE[0]) and int(label) == 7
+
+
+class _ReadsItsOwnCube(FitsCubeDataset):
+    def _load(self, path, **kwargs):
+        return torchfits.read(path, hdu=0)
+
+
+class _PostProcessesTheCube(FitsCubeDataset):
+    def _load(self, path, **kwargs):
+        cube = super()._load(path, **kwargs)
+        return cube - cube.mean(dim=0, keepdim=True)
+
+
+class _GeneratesItsOwnCubes(FitsCubeIterableDataset):
+    def _generate(self):
+        for path in self.files:
+            yield torchfits.read(path, hdu=0)
+
+
+@pytest.mark.parametrize("selection, expected", SELECTIONS, ids=["index", "window"])
+@pytest.mark.parametrize("cls", [_ReadsItsOwnCube, _GeneratesItsOwnCubes])
+def test_a_subclass_reading_its_own_cube_still_gets_the_selection(
+    cube, cls, selection, expected
+):
+    record = Recorder()
+    if cls is _GeneratesItsOwnCubes:
+        items = list(cls(cube, transform=record, **selection))
+    else:
+        items = [cls(cube, transform=record, return_label=False, **selection)[0]]
+    assert torch.equal(items[0], expected * 2)
+    assert torch.equal(record.seen[0], expected)
+
+
+def test_a_subclass_post_processing_the_cube_sees_the_whole_cube(cube):
+    dataset = _PostProcessesTheCube(cube, slice_index=2, return_label=False)
+    expected = (CUBE - CUBE.mean(dim=0, keepdim=True))[2]
+    assert torch.allclose(dataset[0], expected)

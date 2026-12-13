@@ -1365,6 +1365,18 @@ class FitsImageDataset(FitsTensorDataset):
         )
 
 
+def _finish_cube_item(dataset: Any, payload: Any) -> Any:
+    """A cube dataset's item: the channel or window selected from the whole
+    cube first, so ``transform`` sees the item the dataset returns."""
+    sliced = _slice_leading(
+        payload,
+        index=dataset.slice_index,
+        window=dataset.spectral_slice,
+        axis=1 if len(dataset.hdus) > 1 else 0,
+    )
+    return sliced if dataset.transform is None else dataset.transform(sliced)
+
+
 class FitsCubeDataset(FitsTensorDataset):
     """3D+ datacube peer (IFU / velocity / radio cubes).
 
@@ -1391,15 +1403,15 @@ class FitsCubeDataset(FitsTensorDataset):
         super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
 
     def _finish(self, payload: Any) -> Any:
-        # The channel or window first: ``transform`` sees the item it returns.
-        return super()._finish(
-            _slice_leading(
-                payload,
-                index=self.slice_index,
-                window=self.spectral_slice,
-                axis=1 if len(self.hdus) > 1 else 0,
-            )
-        )
+        # ``_load`` (or a subclass's override of it) hands over the whole
+        # cube; __getitem__ selects from it, then applies ``transform``.
+        return payload
+
+    def __getitem__(self, idx: int) -> Any:
+        item = super().__getitem__(idx)
+        payload, label = item if self._return_label else (item, None)
+        finished = _finish_cube_item(self, payload)
+        return (finished, label) if self._return_label else finished
 
     def __repr__(self) -> str:
         return (
@@ -1569,15 +1581,15 @@ class FitsCubeIterableDataset(FitsTensorIterableDataset):
         super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
 
     def _finish(self, payload: Any) -> Any:
-        # The channel or window first: ``transform`` sees the item it yields.
-        return super()._finish(
-            _slice_leading(
-                payload,
-                index=self.slice_index,
-                window=self.spectral_slice,
-                axis=1 if len(self.hdus) > 1 else 0,
-            )
-        )
+        # ``_generate`` (or a subclass's override of it) yields whole cubes;
+        # __iter__ selects from each, then applies ``transform``.
+        return payload
+
+    def __iter__(self) -> Iterator[Any]:
+        for item in super().__iter__():
+            payload, label = item if self.labels is not None else (item, None)
+            finished = _finish_cube_item(self, payload)
+            yield finished if self.labels is None else (finished, label)
 
     def __repr__(self) -> str:
         return (
