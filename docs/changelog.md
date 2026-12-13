@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: about 280 fixes, each with a test that failed
+reviews of those fixes: about 290 fixes, each with a test that failed
 before it. The public API is unchanged but for three additions, listed under
 **Added**. Some reads of valid files now return different values or
 dtypes. Those changes are listed under **Results that change** below.
@@ -56,7 +56,10 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   value card, as in CFITSIO. `read_keys` returns what `read_header` returns
   for every key, `read(..., fast_header=False)` returns the same typed
   header as the default, and every writer writes a repeated keyword with
-  the first value, the one `read_header` shows. A repeated `BSCALE` or
+  the first value, the one `read_header` shows. Every writer takes the
+  `KEY_COMMENT` entries of a header from `read(..., return_header=True)`
+  back as the comments of their cards; 1.4.0 wrote each as a
+  `HIERARCH KEY_COMMENT` card. A repeated `BSCALE` or
   `BZERO` scales an image by the card CFITSIO and astropy apply (the last,
   or the first in a tile-compressed image); 1.4.0 read the image with the
   first. `DataView.dtype`, the image metadata, the header transforms and
@@ -73,7 +76,11 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   `FitsCubeIterableDataset` take `slice_index` / `spectral_slice` before
   `transform=` runs, so the transform sees the item they return; 1.4.0
   transformed the whole cube first, so a per-channel normalisation used
-  every channel's statistics.
+  every channel's statistics. An ivar or mask companion without the
+  spectral axis, an image every plane shares, is returned whole; 1.4.0 cut
+  it like the cube, so `slice_index=2` gave the weights of image row 2.
+- Transforms: `lupton_rgb` computes bands given as lists or Python numbers
+  in float64, as documented, and returns float64; 1.4.0 used float32.
 - Files cut short: a file that ends inside the fill after its last data
   unit holds every byte its headers declare, and it reads on every path;
   1.4.0 failed on its small float images, scaled images and cutouts with
@@ -529,6 +536,13 @@ results that change. The benchmark evidence for this release is published in
 - table: Write a column named data as a column in TableHDU.to_fits
 - hdu: Explain the refusal of {"data": ...} in insert_hdu and replace_hdu
 - transforms: Accept big-endian and flipped NumPy bands in lupton_rgb and rgb
+- hdu: Keep keywords that only start like a compression card
+- table: Read a time_columns iterable once for all batches
+- transforms: Compute lupton_rgb on list bands in float64
+- data: Leave a cube companion without a spectral axis whole
+- data: Hold only the selected channels in a cube shuffle buffer
+- table: Drop a copied TDIM that does not fit its flat column
+- Write a read header's KEY_COMMENT entries as card comments
 
 ## [1.4.0] — 2026-12-06
 
