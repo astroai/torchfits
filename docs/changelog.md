@@ -227,6 +227,7 @@ results that change. The benchmark evidence for this release is published in
 - paper: Update the JOSS paper's counts and AI disclosure
 - paper: Count the tests of the 1.4.1 suite
 - paper: Give the software references a year, a version and a link
+- readme: Add an edge-docs badge and trim the wheel line
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
