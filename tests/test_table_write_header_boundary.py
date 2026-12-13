@@ -212,3 +212,38 @@ def test_a_compressed_table_drops_a_tdim_that_does_not_fit(tmp_path, payload):
         path, data, header={"TDIM1": "(2,2)"}, compress=True, overwrite=True
     )
     assert torchfits.read_header(path, hdu=1)["TDIM1"] == "(2,2)"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["write", "writer"])
+def test_a_tdim_that_fits_the_schema_format_is_kept(tmp_path, stream):
+    # A 0-row column given 1-D has no cell shape to count: the writer stores
+    # the schema's 4E, which (2,2) describes.
+    path = str(tmp_path / "t.fits")
+    data, schema = {"a": np.zeros(0, np.float32)}, {"a": {"format": "4E"}}
+    if stream:
+        with torchfits.table.writer(
+            path, header={"TDIM1": "(2,2)"}, schema=schema
+        ) as out:
+            out.write(data)
+    else:
+        torchfits.table.write(path, data, header={"TDIM1": "(2,2)"}, schema=schema)
+    header = torchfits.read_header(path, hdu=1)
+    assert (header["TFORM1"], header["TDIM1"]) == ("4E", "(2,2)")
+    torchfits.table.write(
+        path, data, header={"TDIM1": "(3,2)"}, schema=schema, overwrite=True
+    )
+    assert "TDIM1" not in torchfits.read_header(path, hdu=1)
+
+
+def test_the_tdim_check_reads_no_string_or_variable_length_rows(monkeypatch):
+    # It worked out the layout of every row (+60 ms for 1M strings, +200 ms
+    # for 200k variable-length rows) only to discard all but a numeric one.
+    from torchfits._io_engine import _write_helpers as helpers
+
+    def scanned(value):
+        raise AssertionError("the TDIM check scanned the rows")
+
+    monkeypatch.setattr(helpers, "_derived_column_layout", scanned)
+    header = Header({"TDIM1": "(5,2)", "TDIM2": "(3)"})
+    data = {"s": ["abcdeABCDE"] * 3, "v": [np.arange(3.0)] * 3}
+    assert helpers._without_derived_tdim_cards(header, data, None) is header

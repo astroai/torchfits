@@ -276,7 +276,8 @@ def _without_derived_tdim_cards(
     (3, 2) cells were stored as (2, 3). Over a flat numeric column a copied
     ``TDIMn`` stays as the cell shape only when it describes exactly the
     column's elements: ``'(3,2)'`` over a 4-element column asked every
-    reader for six. *data* is the prepared columns, in order.
+    reader for six. *data* is the prepared columns, in order. String, bit
+    and variable-length columns keep the caller's ``TDIMn`` unchecked.
     """
     if not header:
         return header
@@ -300,14 +301,40 @@ def _without_derived_tdim_cards(
         ):
             dropped.add(key)
             continue
-        layout = _derived_column_layout(value)
-        if layout is not None and layout[0] == "num":
+        size = _numeric_cell_size(value, meta)
+        if size is not None:
             dims = parse_tdim(tdims[key])
-            if dims is None or math.prod(dims) != layout[1]:
+            if dims is None or math.prod(dims) != size:
                 dropped.add(key)
     if not dropped:
         return header
     return _filter_header_cards(header, frozenset(dropped))
+
+
+_FIXED_NUMERIC_TFORM_CODES = frozenset("LBIJKEDCM")
+
+
+def _numeric_cell_size(value: Any, meta: Any) -> Optional[int]:
+    """Elements per cell of a fixed-width numeric column as it is written.
+
+    The schema's ``format``/``tform``, when given, is the TFORM the writer
+    stores (a 0-row ``(0,)`` column under ``'4E'`` holds four per cell);
+    otherwise the prepared column's shape. None for strings, bits,
+    variable-length or unknown columns, without scanning their rows.
+    """
+    from ..fits_schema import tform_code_and_repeat
+
+    tform = (
+        (meta.get("format") or meta.get("tform")) if isinstance(meta, dict) else None
+    )
+    if tform is not None:
+        parsed = tform_code_and_repeat(tform)
+        if parsed is None or parsed[0] not in _FIXED_NUMERIC_TFORM_CODES:
+            return None
+        return parsed[1]
+    if _prepared_tform_code(value) is None:
+        return None
+    return math.prod(int(n) for n in value.shape[1:])
 
 
 def _check_keyword_name(key: str) -> None:
