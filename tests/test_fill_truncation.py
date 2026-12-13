@@ -296,3 +296,59 @@ def test_random_groups_cut_inside_their_fill(tmp_path: Path) -> None:
         _same(got.par_array, expected.par_array)
     with pytest.raises(TruncatedFITSError):
         torchfits.read(cuts["data"])
+
+
+# ---- edits in place ---------------------------------------------------------
+#
+# An edit made in place opens the file for writing through CFITSIO, and the
+# close pads the last record of a data unit with its fill, as it always did.
+# Once a record whose read failed stopped counting as loaded
+# (extern/patches/cfitsio-4.7.0-read-error-record), that last record, cut
+# short, no longer loaded for a write: the close failed with ``status=108``,
+# and a header growing over a stray end-of-file byte failed. It now loads as
+# it does for a read (extern/patches/cfitsio-4.7.0-write-partial-final-record).
+
+
+@pytest.mark.parametrize("cut", ["fill", "unfilled"])
+def test_header_edit_of_image_cut_inside_its_fill_pads_it(
+    tmp_path: Path, cut: str
+) -> None:
+    arr = np.arange(19 * BLOCK + 100, dtype=np.uint8)
+    raw = _primary_image(arr)
+    path = tmp_path / "cut.fits"
+    path.write_bytes(raw + (bytes(50) if cut == "fill" else b""))
+    torchfits.update_header(str(path), {"EDITED": 1})
+    assert path.read_bytes()[len(raw) :] == bytes(-len(raw) % BLOCK)
+    assert torchfits.read_header(str(path))["EDITED"] == 1
+    _same(torchfits.read(str(path)), torch.from_numpy(arr))
+
+
+def test_header_edit_of_table_cut_inside_its_fill_pads_it(
+    table_cuts: dict[str, str],
+) -> None:
+    expected = table.read(table_cuts["whole"], hdu=1)
+    for name in ("fill", "unfilled"):
+        path = table_cuts[name]
+        torchfits.update_header(path, {"EDITED": 1}, hdu=1)
+        assert Path(path).stat().st_size == Path(table_cuts["whole"]).stat().st_size
+        got = table.read(path, hdu=1)
+        for column in ("A", "B"):
+            np.testing.assert_array_equal(
+                np.asarray(got[column]), np.asarray(expected[column])
+            )
+
+
+def test_checksums_grow_a_full_header_over_a_stray_byte(tmp_path: Path) -> None:
+    # 31 keys fill the header's one record (36 cards with END), so the
+    # checksum cards need a new one: CFITSIO moves every record down a
+    # block, the last over the record of the stray byte after the data.
+    arr = np.arange(20 * BLOCK, dtype=np.uint8)
+    path = tmp_path / "stray.fits"
+    path.write_bytes(
+        _primary_image(arr, *[(f"K{i:03d}", i) for i in range(31)]) + b"\n"
+    )
+    torchfits.write_checksums(str(path))
+    assert path.stat().st_size == 22 * BLOCK
+    _same(torchfits.read(str(path)), torch.from_numpy(arr))
+    result = torchfits.verify_checksums(str(path))
+    assert result["present"] and result["ok"], result

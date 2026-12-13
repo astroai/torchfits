@@ -24,19 +24,32 @@
 // write fail partway (a file size limit), after which ffpbyt read its last
 // record from wherever the failed write left the file; a sixth makes the
 // write of a modified buffer fail the same way (ffbfwt, in a flush), which
-// CFITSIO counted as made, so the next access did not seek; the last appends
-// an HDU to a file that ends with a stray end-of-file byte, which fails to
-// load the same way, and requires the HDU or the file unchanged.
+// CFITSIO counted as made, so the next access did not seek.
 //
-// Measured against CFITSIO develop, all thirteen fail: the reads return other
-// bytes or crash; the writes after the flush land elsewhere (over the primary
-// header, or across 19,847 bytes of the data); a write into a record whose
-// load failed rewrites 2,784 to 2,880 bytes of that record, and a retried one
-// 2,859; the long write that fails rewrites the 2,680 bytes after it; the
-// flush that fails writes 100 bytes of one record at the start of another,
-// and a write after it 2,869 bytes from elsewhere in the file; the append
-// leaves a second HDU that does not read. Each case runs in a forked child,
-// so a crash fails that case alone.
+// The last eight open for writing a file that ends inside a record, whose
+// last record CFITSIO loaded with a read that failed: cut at the end of its
+// data or inside its fill, with stray bytes after its last record, or cut
+// inside its data. An edit must pad the last record when it closes the
+// file, a header must grow over a stray byte, and an HDU appended after
+// stray bytes or after a data unit without its fill must read back. A
+// header that would have to grow over a data unit cut inside its data must
+// fail, and leave the data that is there as it was (ffiblk moved the data
+// unit's address even when moving its blocks failed).
+//
+// Measured against CFITSIO develop, seventeen of the twenty fail: the reads
+// return other bytes or crash; the writes after the flush land elsewhere
+// (over the primary header, or across some 19,850 bytes of the data); a
+// write into a record whose load failed rewrites 2,784 to 2,880 bytes of
+// that record, and a retried one 2,859; the long write that fails rewrites
+// the 2,680 bytes after it; the flush that fails writes 100 bytes of one
+// record at the start of another, and a write after it 2,869 bytes from
+// elsewhere in the file; the appends fail (NO_BITPIX) or leave a second HDU
+// that does not read; the header grows over the cut data unit, and leaves a
+// file that does not open or whose data is wrong from byte 11,620. The
+// edits and the header growth over a stray byte pass, because develop keeps
+// the failed load's buffer as loaded; with only the fix for that
+// (read-error-record), they fail. Each case runs in a forked child, so a
+// crash fails that case alone.
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -81,18 +94,18 @@ std::vector<unsigned char> mine(long first, long n) {
     return v;
 }
 
-// A primary HDU of kDataBytes unsigned bytes, byte i of the data unit being
-// pattern(i). Returns the data unit's offset in the file, or -1.
-long write_fixture(const std::string& path) {
+// A primary HDU of n (kDataBytes) unsigned bytes, byte i of the data unit
+// being pattern(i). Returns the data unit's offset in the file, or -1.
+long write_fixture(const std::string& path, long n = kDataBytes) {
     std::remove(path.c_str());
     fitsfile* f = nullptr;
     int st = 0;
-    long naxes[1] = {kDataBytes};
-    std::vector<unsigned char> data(kDataBytes);
-    for (long i = 0; i < kDataBytes; ++i) data[i] = pattern(i);
+    long naxes[1] = {n};
+    std::vector<unsigned char> data(n);
+    for (long i = 0; i < n; ++i) data[i] = pattern(i);
     fits_create_file(&f, path.c_str(), &st);
     fits_create_img(f, BYTE_IMG, 1, naxes, &st);
-    fits_write_img(f, TBYTE, 1, kDataBytes, data.data(), &st);
+    fits_write_img(f, TBYTE, 1, n, data.data(), &st);
     LONGLONG headstart = 0, datastart = 0, dataend = 0;
     fits_get_hduaddrll(f, &headstart, &datastart, &dataend, &st);
     fits_close_file(f, &st);
@@ -444,17 +457,83 @@ void a_write_after_a_failed_flush(const std::string& dir) {
     expect_data_unit("the data unit after the failed flush", path, {{at, after}}, {{first, modified}});
 }
 
-// An HDU appended to a file that ends with a stray end-of-file byte after its
-// last record (as some editors add): either it is there and reads back, or
-// the append fails and the file is as it was.
-void append_after_a_stray_byte(const std::string& dir) {
-    const std::string path = dir + "/stray.fits";
+// ---- files that end inside a record (open for writing) ----------------------
+
+long file_size(const std::string& path) { return static_cast<long>(file_bytes(path).size()); }
+
+// The primary data unit must read back as pattern(i) for its first n bytes.
+void expect_primary(const std::string& what, const std::string& path, long n) {
+    std::vector<unsigned char> got(n);
+    fitsfile* f = nullptr;
+    int st = 0, anynul = 0;
+    fits_open_diskfile(&f, path.c_str(), READONLY, &st);
+    fits_read_img(f, TBYTE, 1, n, nullptr, got.data(), &anynul, &st);
+    if (f) {
+        int closed = 0;
+        fits_close_file(f, &closed);
+    }
+    if (st) {
+        fail(what + ": read back", st);
+        return;
+    }
+    expect_pattern(what, got.data(), 0, n);
+}
+
+// A file whose data unit stops at the end of its data, or inside its fill,
+// opened for writing to edit a keyword: the close pads the last record with
+// its fill, as CFITSIO always did. Once a failed load left its buffer
+// holding no record, the close failed with READ_ERROR.
+void edit_a_file_cut_short_of_its_fill(const std::string& dir, long past_data) {
+    const std::string path = dir + "/cut-fill.fits";
+    const long n = 19 * kRecord + 100;  // 100 data bytes in the last record
+    const long ds = write_fixture(path, n);
+    if (ds < 0 || !cut(path, ds + n + past_data)) return;
+    fitsfile* f = nullptr;
+    int st = 0, closed = 0;
+    fits_open_diskfile(&f, path.c_str(), READWRITE, &st);
+    fits_update_key_lng(f, "EDITED", 1, "", &st);
+    fits_close_file(f, &closed);
+    if (st || closed) fail("the edit and close", st ? st : closed);
+    if (file_size(path) != ds + 20 * kRecord) fail("the last record was not padded", 0);
+    expect_primary("the data unit after the edit", path, n);
+}
+
+// A file with a stray end-of-file byte after its last record, whose header
+// grows by a block: ffiblk moves every block down and writes the last over
+// the stray byte's record. Once a failed load left its buffer holding no
+// record, that write failed and the block it carried was lost.
+void grow_a_header_over_a_stray_byte(const std::string& dir) {
+    const std::string path = dir + "/stray-grow.fits";
     if (write_fixture(path) < 0) return;
     if (FILE* fp = std::fopen(path.c_str(), "ab")) {
         std::fputc('\n', fp);
         std::fclose(fp);
     }
-    const std::vector<char> before = file_bytes(path);
+    fitsfile* f = nullptr;
+    int st = 0, closed = 0;
+    fits_open_diskfile(&f, path.c_str(), READWRITE, &st);
+    for (int k = 0; k < 40 && st == 0; ++k)
+        fits_write_key_lng(f, ("KEY" + std::to_string(k)).c_str(), k, "", &st);
+    fits_close_file(f, &closed);
+    if (st || closed) fail("the header growth and close", st ? st : closed);
+    expect_primary("the data unit after the header grew", path, kDataBytes);
+}
+
+// An HDU appended to a file whose last data unit has no fill, or that ends
+// with stray bytes after its last record (as some editors add). CFITSIO
+// wrote the new records on from the end of the file, out of place, or
+// failed to read back the header it wrote over the stray bytes.
+void append_after(const std::string& dir, const char* tail, bool cut_fill) {
+    const std::string path = dir + "/append.fits";
+    const long n = cut_fill ? 100 : kDataBytes;
+    const long ds = write_fixture(path, n);
+    if (ds < 0 || (cut_fill && !cut(path, ds + n))) return;
+    if (*tail) {
+        if (FILE* fp = std::fopen(path.c_str(), "ab")) {
+            std::fputs(tail, fp);
+            std::fclose(fp);
+        }
+    }
     long naxes[1] = {100};
     std::vector<unsigned char> data = mine(0, 100);
     fitsfile* f = nullptr;
@@ -463,20 +542,53 @@ void append_after_a_stray_byte(const std::string& dir) {
     fits_create_img(f, BYTE_IMG, 1, naxes, &st);
     fits_write_img(f, TBYTE, 1, 100, data.data(), &st);
     fits_close_file(f, &closed);
-    const bool appended = st == 0 && closed == 0;
-    fits_clear_errmsg();
-    if (!appended) {
-        if (file_bytes(path) != before) fail("the append failed and changed the file", st ? st : closed);
+    if (st || closed) {
+        fail("the append and close", st ? st : closed);
         return;
     }
+    expect_primary("the first HDU after the append", path, n);
     std::vector<unsigned char> got(100);
-    int anynul = 0;
+    int anynul = 0, nhdus = 0;
     st = 0;
     fits_open_diskfile(&f, path.c_str(), READONLY, &st);
+    fits_get_num_hdus(f, &nhdus, &st);
     fits_movabs_hdu(f, 2, nullptr, &st);
     fits_read_img(f, TBYTE, 1, 100, nullptr, got.data(), &anynul, &st);
-    fits_close_file(f, &st);
-    if (st || got != data) fail("the appended HDU does not read back", st);
+    if (f) {
+        int c = 0;
+        fits_close_file(f, &c);
+    }
+    if (st || nhdus != 2 || got != data) fail("the appended HDU does not read back", st);
+}
+
+// A data unit cut inside its data, open for writing. A read of the missing
+// bytes fails, as on a read-only file. The header cannot grow: ffiblk would
+// have to move the record the file is cut in, which does not read; it moved
+// the data unit's address anyway, and the close wrote the end of the header
+// over the data (the single-block move also moved the blocks before the cut
+// one, and lost the last). The key that does not fit fails; the data that is
+// there must read back, and the file must open.
+void grow_a_header_over_a_cut_data_unit(const std::string& dir, long cut_record) {
+    const std::string path = dir + "/cut-data.fits";
+    const long ds = write_fixture(path);
+    const long present = cut_record * kRecord + 100;
+    if (ds < 0 || !cut(path, ds + present)) return;
+    fitsfile* f = nullptr;
+    int st = 0, closed = 0;
+    std::vector<unsigned char> got(kDataBytes);
+    int anynul = 0;
+    fits_open_diskfile(&f, path.c_str(), READWRITE, &st);
+    fits_read_img(f, TBYTE, 1, kDataBytes, nullptr, got.data(), &anynul, &st);
+    if (st != READ_ERROR) fail("a read of the missing data, open for writing", st);
+    st = 0;
+    fits_clear_errmsg();
+    int k = 0;
+    for (; k < 40 && st == 0; ++k)
+        fits_write_key_lng(f, ("KEY" + std::to_string(k)).c_str(), k, "", &st);
+    if (st == 0) fail("the header grew over the cut record", 0);
+    fits_close_file(f, &closed);
+    fits_clear_errmsg();
+    expect_primary("the data unit after the header could not grow", path, present);
 }
 
 struct Case {
@@ -506,8 +618,21 @@ const Case kCases[] = {
      [](const std::string& d) { a_long_write_that_fails_partway(d); }},
     {"a write after a flush that failed partway",
      [](const std::string& d) { a_write_after_a_failed_flush(d); }},
+    {"an edit of a file cut at the end of its data",
+     [](const std::string& d) { edit_a_file_cut_short_of_its_fill(d, 0); }},
+    {"an edit of a file cut inside its fill",
+     [](const std::string& d) { edit_a_file_cut_short_of_its_fill(d, 50); }},
+    {"a header that grows over a stray end-of-file byte",
+     [](const std::string& d) { grow_a_header_over_a_stray_byte(d); }},
     {"an HDU appended after a stray end-of-file byte",
-     [](const std::string& d) { append_after_a_stray_byte(d); }},
+     [](const std::string& d) { append_after(d, "\n", false); }},
+    {"an HDU appended after two stray bytes", [](const std::string& d) { append_after(d, "\n\n", false); }},
+    {"an HDU appended after a data unit without its fill",
+     [](const std::string& d) { append_after(d, "", true); }},
+    {"a header that cannot grow over its data unit cut in its first record",
+     [](const std::string& d) { grow_a_header_over_a_cut_data_unit(d, 0); }},
+    {"a header that cannot grow over its data unit cut in its sixth record",
+     [](const std::string& d) { grow_a_header_over_a_cut_data_unit(d, 5); }},
 };
 
 }  // namespace

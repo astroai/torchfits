@@ -231,6 +231,17 @@ Check the items below if you read ASCII tables, unsigned images that have a
   could also overwrite the rest of the 2880-byte record the edit failed in,
   with the bytes the failed read left or bytes read from the wrong place,
   when it closed the file.
+- An edit made in place of a file that ends inside a 2880-byte record (cut
+  inside the fill after its last data unit, or with stray bytes after its
+  last HDU) pads that record when it closes the file, as 1.4.0 did, and an
+  HDU appended to such a file reads back; 1.4.0 wrote the appended records
+  out of place, or failed to append after stray bytes. When the file ends
+  inside the data of its last data unit, a read of the missing data through
+  the edit still fails, a header that would have to grow over it raises
+  and leaves the data as it was, and closing the file completes the data
+  unit with zeros, as CFITSIO always did for a file cut at a record
+  boundary. 1.4.0 let the header grow, and left a file that did not open,
+  or whose data was wrong from the record before the cut.
 
 **Errors**
 
