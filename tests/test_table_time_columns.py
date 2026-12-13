@@ -338,6 +338,32 @@ def test_bad_column_requests(tmp_path):
         torchfits.table.read(path, time_columns=["NAME"])
     with pytest.raises(TypeError, match="time_columns must be"):
         torchfits.table.read(path, time_columns=3)
+    with pytest.raises(TypeError, match="time_columns must be"):
+        torchfits.table.scanner(path, columns=["TIME"], time_columns=3)
+
+
+@pytest.mark.parametrize("api", ["scan", "reader", "scanner"])
+def test_a_one_shot_spec_converts_every_batch(tmp_path, api):
+    """A reader converts each batch with the spec: an iterator was used up by
+    the first batch (``reader`` then refused the mixed schemas), and the
+    scanner's projection used it up before the reader saw it."""
+    path = _write(
+        tmp_path / "ev.fits",
+        {"TIME": torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64), "a": [1, 2, 3]},
+        FERMI,
+    )
+    spec = iter(["TIME"])
+    if api == "scan":
+        batches = list(torchfits.table.scan(path, time_columns=spec, batch_size=1))
+        assert len(batches) == 3
+        types = {batch.schema.field("TIME").type for batch in batches}
+    elif api == "reader":
+        reader = torchfits.table.reader(path, time_columns=spec, batch_size=1)
+        types = {reader.read_all().schema.field("TIME").type}
+    else:
+        scan = torchfits.table.scanner(path, columns=["a", "TIME"], time_columns=spec)
+        types = {scan.to_table().schema.field("TIME").type}
+    assert types == {pa.timestamp("ns")}
 
 
 def test_leap_second_table_matches_erfa():

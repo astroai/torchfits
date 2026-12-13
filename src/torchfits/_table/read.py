@@ -274,10 +274,11 @@ def _read_prelude(
     return header, columns
 
 
-def _wants_time_columns(spec: Any) -> bool:
-    from .time_columns import check_spec
+def _time_spec(spec: Any) -> Any:
+    """The ``time_columns=`` spec read once (``None``: no conversion)."""
+    from .time_columns import resolved_spec
 
-    return check_spec(spec)
+    return resolved_spec(spec)
 
 
 def scan(
@@ -303,7 +304,8 @@ def scan(
     share_cpus_in_worker()
     path = coerce_fits_path(path)
     guard_fits_path(path)
-    if _wants_time_columns(time_columns):
+    time_columns = _time_spec(time_columns)
+    if time_columns is not None:
         header = _time_header(path, hdu)
         batches = scan(
             path,
@@ -426,7 +428,8 @@ def read(
     share_cpus_in_worker()
     path = coerce_fits_path(path)
     guard_fits_path(path)
-    if _wants_time_columns(time_columns):
+    time_columns = _time_spec(time_columns)
+    if time_columns is not None:
         from .time_columns import convert_time_columns
 
         header = _time_header(path, hdu)
@@ -746,7 +749,8 @@ def reader(
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
     path = coerce_fits_path(path)
-    time_header = _time_header(path, hdu) if _wants_time_columns(time_columns) else None
+    time_columns = _time_spec(time_columns)
+    time_header = _time_header(path, hdu) if time_columns is not None else None
     # A compressed table is decoded here, so the empty-result fallback below
     # types its schema from the uncompressed header.
     if not (isinstance(path, str) and has_url_scheme(path)):  # URLs: scan() decodes
@@ -824,10 +828,11 @@ def dataset(
 
 
 def _with_time_columns(columns: list[str], spec: Any) -> list[str]:
-    """*columns* plus the column names a ``time_columns`` spec gives."""
-    named = [spec] if isinstance(spec, str) else spec
-    if named is None or isinstance(named, bool):
+    """*columns* plus the column names a resolved ``time_columns`` spec
+    (see :func:`_time_spec`) gives."""
+    if spec is None or spec is True:
         return columns
+    named = [spec] if isinstance(spec, str) else spec
     extra = [name for name in named if isinstance(name, str) and name not in columns]
     return [*columns, *extra] if extra else columns
 
@@ -861,6 +866,9 @@ def scanner(
         kwargs["where"] = where
 
     if isinstance(data, str):
+        if "time_columns" in kwargs:
+            # Read once: the projection below and the reader both use it.
+            kwargs = {**kwargs, "time_columns": _time_spec(kwargs["time_columns"])}
         if (
             filter is None
             and isinstance(columns, list)

@@ -302,6 +302,18 @@ def check_spec(spec: Any) -> bool:
     )
 
 
+def resolved_spec(spec: Any) -> Any:
+    """*spec* checked and read once: ``None`` when it asks for no conversion,
+    else ``True``, a column name or a list of names. A reader converts each
+    batch with it, so a one-shot iterator read per batch converted the first
+    batch only."""
+    if not check_spec(spec):
+        return None
+    if spec is True or isinstance(spec, str):
+        return spec
+    return list(spec)
+
+
 def _convert_column(
     pa: Any, array: Any, name: str, header: Mapping[str, Any]
 ) -> tuple[Any, Any]:
