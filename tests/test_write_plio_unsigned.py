@@ -40,3 +40,35 @@ def test_plio_out_of_range_pixels_are_refused_up_front(tmp_path, dtype, value):
     assert ("uint32 images are stored offset" in str(info.value)) == (
         dtype is np.uint32
     )
+
+
+_CODES = (torch.arange(16, dtype=torch.int32).reshape(4, 4) * 100 - 32768).to(
+    torch.int16
+)
+
+
+@pytest.mark.parametrize("key", ["BZERO", "bzero", "BZERO ", "HIERARCH BZERO"])
+def test_plio_reads_the_unsigned_offset_in_any_key_spelling(tmp_path, key):
+    # int16 codes with BZERO = 32768 are uint16 pixels, and PLIO_1 is handed
+    # those. A "bzero", padded or HIERARCH BZERO card is the BZERO card the
+    # file gets, yet only the plain spelling was read and the others were
+    # refused as negative pixels (1.4.0 did the same).
+    path = str(tmp_path / "plio.fits")
+    torchfits.write(path, _CODES, header={key: 32768}, compress="PLIO_1")
+    got = torchfits.read(path, hdu=1)
+    assert got.dtype == torch.uint16
+    assert torch.equal(got.to(torch.int32), _CODES.to(torch.int32) + 32768)
+
+
+@pytest.mark.parametrize("key", ["BSCALE", "bscale", "BSCALE ", "HIERARCH BSCALE"])
+def test_plio_reads_a_scale_in_any_key_spelling(tmp_path, key):
+    # With BSCALE = 2 the codes are not uint16 pixels and PLIO_1 cannot store
+    # them. A "bscale" or padded BSCALE card was not read, so the codes were
+    # handed to PLIO_1 as uint16 and the file read back doubled (1.4.0 did
+    # the same).
+    path = tmp_path / "plio.fits"
+    with pytest.raises(ValueError, match=r"PLIO_1 can only store pixel values"):
+        torchfits.write(
+            str(path), _CODES, header={"BZERO": 32768, key: 2.0}, compress="PLIO_1"
+        )
+    assert not path.exists()

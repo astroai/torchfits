@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
 from .._int_codes import CONVENTION_OFFSET
-from .._hdu.card import written_key_name
+from .._hdu.card import written_key_name, written_values
 from .._hdu.dataview import repeated_scale_cards
 from .._hdu.tensor_hdu import _image_geometry_keys
 from .._native_arrays import (
@@ -83,6 +83,8 @@ from ._write_helpers import (
     _without_unfit_column_cards,
     _write_header_cards_if_supported,
 )
+
+_SCALE_NAMES = frozenset({"BZERO", "BSCALE"})
 
 
 def _sanitize_header_for_compressed_write(
@@ -538,7 +540,11 @@ def _write_hdus_with_optional_compression(
             d: Any = hdu_dict.get("data")
             if hasattr(d, "dtype") and is_floating(d):
                 _reject_plio_float(idx)
-            scale = replay_header if replay_header is not None else {}
+            # The scale cards as written: a "bzero" or "BSCALE " card is the
+            # BZERO or BSCALE card the file gets.
+            scale = written_values(
+                replay_header if replay_header is not None else {}, _SCALE_NAMES
+            )
             if (
                 hasattr(d, "dtype")
                 and dtype_name(d) == "int16"
