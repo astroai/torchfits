@@ -62,6 +62,7 @@ from ._write_helpers import (
     _COMPRESSION_CARD_KEYS,
     _COMPRESSION_CARD_PREFIXES,
     _NOT_UPDATED_KEYS,
+    _aligned_table_header,
     _char_matrices_as_strings,
     _cpp_header_mapping,
     _filter_header_cards,
@@ -298,17 +299,20 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         hasattr(hdu, "_raw_data") and hasattr(hdu, "header")
     ):
         raw_data = dict(getattr(hdu, "_raw_data", {}))
+        # select(), drop_columns() and add_column() keep the source header:
+        # its column cards go to the columns of their names.
+        source = _aligned_table_header(hdu.header, list(raw_data))
         # The header's TZEROn decides an unsigned column's storage, as
         # TableHDU.to_fits (table.write) decides it.
         raw_data, schema, _ = _prepare_unsigned_table_data_for_write(
-            raw_data, header=hdu.header
+            raw_data, header=source
         )
         scale_cards = _table_schema_scale_header_cards(schema)
         # Source TFORMn spellings (astropy bare 'J'/'I', exotic '8X'/'PJ') are
         # re-added verbatim only for the same column with the same cell
         # layout; decoded scaled columns re-derive instead. Bit and
         # wide string spellings are laid down by the writer via the schema.
-        preserved, formats, stale = _preserved_table_tform_cards(hdu.header, raw_data)
+        preserved, formats, stale = _preserved_table_tform_cards(source, raw_data)
         raw_data, formats = _char_matrices_as_strings(raw_data, formats)
         if formats:
             schema = {
@@ -321,7 +325,7 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         header = _merge_fits_write_header(
             _merge_fits_write_header(
                 _filter_header_cards(
-                    _sanitize_table_header_for_write(hdu.header), frozenset(stale)
+                    _sanitize_table_header_for_write(source), frozenset(stale)
                 ),
                 preserved,
             ),

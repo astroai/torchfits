@@ -843,8 +843,7 @@ class TableHDU:
                 )
 
         from .._io_engine._write_helpers import _fold_key_comments
-        from ..fits_schema import iter_table_columns, remap_table_column_cards
-        from .card import written_cards, written_keys
+        from .card import written_cards
 
         # from_fits keeps read_torch's KEY_COMMENT entries: they become card
         # comments before the cards are renumbered, so each moves with its
@@ -856,21 +855,10 @@ class TableHDU:
         # two cards so named ("TUNIT1" then "tunit1") the replay kept the
         # earlier one, where the writer keeps the later spelling's value.
         header = Header(written_cards(header.cards))
-        # drop_columns/select/add_column keep the source header: renumber its
-        # column cards (TUNITn, TNULLn, TDISPn, ...) onto the written columns
-        # by name, and drop those of columns no longer present.
-        old_names = {col.index: col.name for col in iter_table_columns(header)}
-        # Only a header that names its columns (TFIELDS or TTYPEn) is
-        # renumbered by name. A hand-built one annotating the written columns
-        # by position (TDIM3 and TUNIT3, no TTYPE3) named column 3 "COL3",
-        # which is not written, and lost its cards, as in 1.4.0; table.write
-        # keeps them.
-        if old_names and written_keys(
-            header, frozenset({"TFIELDS", *(f"TTYPE{i}" for i in old_names)})
-        ):
-            header = Header(
-                remap_table_column_cards(header.cards, old_names, list(payload))
-            )
+        # drop_columns/select/add_column keep the source header: the table
+        # writer gives its column cards (TUNITn, TNULLn, TDISPn, ...) to the
+        # written columns of their names and drops those of columns no
+        # longer present (_aligned_table_header), as every table writer does.
         # The table writer: torchfits.write reads a dict with a "data" key
         # as the image form {"data", "header"}, so a column of that name
         # became a primary image (or, next to other columns, an error).

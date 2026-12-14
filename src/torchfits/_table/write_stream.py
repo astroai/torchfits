@@ -856,12 +856,14 @@ class _StreamTableWriter(TableWriter):
         import torchfits._C as cpp
 
         from .._io_engine._write_helpers import (
+            _aligned_table_header,
             _can_use_cpp_table_writer,
             _cpp_header_mapping,
             _normalize_cpp_table_data,
             _prepare_unsigned_table_data_for_write,
             _warn_clipped_string_columns,
             _without_unfit_column_cards,
+            _write_boundary_header,
             _write_header_cards_if_supported,
             split_logical_nulls,
         )
@@ -878,6 +880,12 @@ class _StreamTableWriter(TableWriter):
             self._schema = merged
         given = dict(cols)
         flat, self._schema = shape_cells_for_write(given, self._schema)
+        # A header that names its columns annotates the columns of those
+        # names; the first batch names the columns.
+        aligned = _aligned_table_header(self._caller_header, list(cols))
+        if aligned is not self._caller_header:
+            self._caller_header = aligned
+            self._header = _write_boundary_header(aligned)
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(
             flat, self._schema, ascii_table=self._ascii, header=self._caller_header
         )

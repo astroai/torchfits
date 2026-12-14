@@ -682,10 +682,11 @@ def test_a_table_hdu_drops_the_cards_of_a_column_its_header_names_otherwise(
     tmp_path, how, key
 ):
     # A TableHDU whose header names column 1 "FOO" holds another column
-    # there: the header's TUNIT1 and TNULL1 describe FOO and are dropped.
-    # The rewrite read TTYPE1 in its plain spelling only, so any other
-    # spelling kept them on column "a" (1.4.0 also renamed column "a" to
-    # FOO on disk for a padded or HIERARCH spelling).
+    # there: the header's TUNIT1 and TNULL1 describe FOO and are dropped,
+    # as is TUNIT2, the card of a column the header does not name. The
+    # rewrite read TTYPE1 in its plain spelling only, so any other spelling
+    # kept them on column "a" (1.4.0 also renamed column "a" to FOO on disk
+    # for a padded or HIERARCH spelling).
     from torchfits.hdu import HDUList, TableHDU, TensorHDU
 
     data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
@@ -706,8 +707,7 @@ def test_a_table_hdu_drops_the_cards_of_a_column_its_header_names_otherwise(
         torchfits.replace_hdu(out, 1, TableHDU(dict(data), header=header))
     written = torchfits.read_header(out, hdu=1)
     assert written["TTYPE1"] == "a"
-    assert "TUNIT1" not in written and "TNULL1" not in written
-    assert written.get("TUNIT2") == "s"
+    assert not {"TUNIT1", "TNULL1", "TUNIT2"} & set(written)
 
 
 @pytest.mark.parametrize("key", ["tunit1", " TUNIT1", "TUNIT1 ", "HIERARCH TUNIT1"])

@@ -176,13 +176,16 @@ def test_a_table_card_the_writer_drops_takes_its_comment_entry(tmp_path, writer,
     # The entry read() gives for a TDIM1 card with a comment.
     header["TDIM1_COMMENT"] = "cell shape"
     if case == "ascii":
-        # An ASCII table has no TDIMn: TDIM1 is dropped (with a warning).
+        # An ASCII table has no TDIMn: f's is dropped (with a warning). v's
+        # TDIM1 goes with v, which is not written.
+        header["TDIM2"] = "(1)"
+        header["TDIM2_COMMENT"] = "cell shape"
         data, options = {"f": cols["f"]}, {"table_type": "ascii"}
     else:
         # The quantizer writes its own null code: TNULL2 is dropped.
         data, options = dict(cols), {"quantize": {"f": "robust"}}
     out = str(tmp_path / "out.fits")
-    with pytest.warns(UserWarning, match="TDIM1" if case == "ascii" else "TNULL2"):
+    with pytest.warns(UserWarning, match="TDIM" if case == "ascii" else "TNULL2"):
         if writer == "table.write":
             torchfits.table.write(out, data, header=header, **options)
         else:

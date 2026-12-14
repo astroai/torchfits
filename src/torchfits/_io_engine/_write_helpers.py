@@ -2557,17 +2557,136 @@ def _column_storage(
     return None
 
 
+_NAMING_KEY_PARTS = ("TTYPE", "TFORM", "TDIM", "TFIELDS")
+_TTYPE_KEY_RE = re.compile(r"TTYPE[0-9]{1,3}\Z")
+
+
+def _header_column_positions(
+    header: Any, columns: List[str]
+) -> Optional[tuple[Dict[int, int], Dict[int, Any], set[int]]]:
+    """``({header column: written column}, {header column: TTYPE value},
+    {column with a card})`` for a header that names its columns; None for
+    one that annotates the written columns by position.
+
+    The header's columns are named as the readers name them (``TFIELDS``
+    and the ``TTYPEn``/``TFORMn``/``TDIMn`` cards), from the cards the
+    writers write: of two spellings of ``TTYPE1``, the later; ``COL<n>``
+    for a column with no, an empty or a repeated name. A name is matched
+    exactly, else without case or outer blanks when that singles out one
+    column on each side (FITS 4.0 compares TTYPE values without case).
+
+    A header with ``TTYPEn`` cards names its columns, even none of the
+    written ones (then its column cards describe no written column). One
+    without names them only through the readers' ``COL<n>`` names of a
+    written column (a table read from a file without TTYPE cards): a
+    hand-built ``{"TFIELDS": 1, "TZERO1": 0}`` annotates by position.
+    """
+    # The distinct keys (a Header maps each to its first card's value): a
+    # header of thousands of HISTORY cards has one HISTORY key.
+    keys = [key for key in header if isinstance(key, str)]
+    if not any(part in "\n".join(keys).upper() for part in _NAMING_KEY_PARTS):
+        return None
+    named: List[Any] = []
+    carded: set[int] = set()
+    for key in keys:
+        match = _COLUMN_CARD_RE.match(written_key_name(key))
+        if match is not None:
+            carded.add(int(match.group(2)))
+        if any(part in key.upper() for part in _NAMING_KEY_PARTS):
+            named.append(Card(key, header[key], ""))
+    naming = Header(written_cards(named))
+    names = {idx: name for idx, name, _tform, _tdim in _iter_tfields_indexed(naming)}
+    position: Dict[str, int] = {}
+    for n, column in enumerate(columns, 1):
+        position.setdefault(column, n)
+    found = {idx: position[name] for idx, name in names.items() if name in position}
+    taken = set(found.values())
+    wanted: Dict[str, List[int]] = {}
+    for idx, name in names.items():
+        if idx not in found:
+            wanted.setdefault(name.strip().casefold(), []).append(idx)
+    free: Dict[str, List[int]] = {}
+    for n, column in enumerate(columns, 1):
+        if n not in taken:
+            free.setdefault(column.strip().casefold(), []).append(n)
+    for key, idxs in wanted.items():
+        if len(idxs) == 1 and len(free.get(key, ())) == 1:
+            found[idxs[0]] = free[key][0]
+    ttypes = {
+        int(name[5:]): card[1]
+        for card in naming.cards
+        if _TTYPE_KEY_RE.match(name := written_key_name(card[0]))
+    }
+    if not found and not ttypes:
+        return None
+    return found, ttypes, carded
+
+
+def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
+    """*header* with each column card on the written column it annotates.
+
+    A header that names its columns (``TTYPEn``, as one read from a file
+    does) annotates the written columns it names: the cards of a header
+    column (``TUNITn``, ``TNULLn``, ``TDISPn``, ``TZEROn``, ...) go to the
+    written column of its name, renumbered to its place, and those of a
+    column not written, or one the header does not name (``TUNIT3`` past
+    ``TFIELDS = 2``), go. Taken by position, a subset or reordered table
+    took another column's cards: under the source's ``TNULL1 = 7`` the
+    valid 7s of the column written first read back as null. A header
+    without names (a hand-built ``{"TUNIT1": "m"}``) annotates the written
+    columns by position, as given. See :func:`_header_column_positions`.
+    """
+    if not header:
+        return header
+    columns = [str(column) for column in columns]
+    found = _header_column_positions(header, columns)
+    if found is None:
+        return header
+    positions, ttypes, carded = found
+    ncols = len(columns)
+    if (
+        all(target == idx for idx, target in positions.items())
+        and all(idx in positions for idx in carded if idx <= ncols)
+        and all(
+            str(ttypes[idx]) == columns[idx - 1] for idx in positions if idx in ttypes
+        )
+    ):
+        # The header names the written columns it has cards for, in their
+        # places (a table written back as read). Cards past the last column
+        # the writers drop (_without_unfit_column_cards). A card of a column
+        # the header does not name (TUNIT3 past TFIELDS = 2) is no written
+        # column's: kept here, it annotated column 3 until the columns moved.
+        return header
+    folded = _fold_key_comments(header)
+    if not isinstance(folded, Header):
+        folded = Header(folded)
+    out = []
+    for card in written_cards(folded.cards):
+        match = _COLUMN_CARD_RE.match(written_key_name(card[0]))
+        if match is None:
+            out.append(card)
+            continue
+        stem, index, alt = match.groups()
+        target = positions.get(int(index))
+        if target is None:
+            continue
+        # The column's own name: the writer writes TTYPEn from the data,
+        # and the rewrites match a source card to its column by it.
+        value = columns[target - 1] if stem == "TTYPE" and not alt else card[1]
+        out.append(type(card)(f"{stem}{target}{alt}", value, card[2]))
+    return Header(out)
+
+
 def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
     """The header's ``TZEROn`` values, keyed ``TZERO<n>`` for the n-th of *columns*.
 
-    A header that names its columns (``TFIELDS`` or ``TTYPEn``, as one read
-    from a file does) gives a column the TZERO of the header column of its
-    name, as TableHDU.to_fits renumbers the column cards by name:
-    ``select()`` and ``drop_columns()`` keep the source header, whose
-    ``TZERO1`` belongs to the source's first column. Taken by position, a
-    uint16 column's ``TZERO1 = 32768`` offset the uint64 column written
-    first, which then read back as float64, its low bits lost. A header
-    that names no column (``{"TZERO1": 0}``) gives them by position.
+    A header that names its columns gives a column the TZERO of the header
+    column of its name (:func:`_aligned_table_header`): ``select()`` and
+    ``drop_columns()`` keep the source header, whose ``TZERO1`` belongs to
+    the source's first column. Taken by position, a uint16 column's
+    ``TZERO1 = 32768`` offset the uint64 column written first, which then
+    read back as float64, its low bits lost. A header that names no column
+    (``{"TZERO1": 0}``) gives them by position.
 
     A TZEROn whose column the header also gives a ``TFORMn`` is none: it is
     the card of the column the header was read with. Taken as the offset of
@@ -2582,29 +2701,16 @@ def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
     if "TZERO" not in keys:
         # No key writes a TZEROn (the usual header): nothing to look up.
         return {}
-    names: Dict[int, str] = {}
-    if "TFIELDS" in keys or "TTYPE" in keys:
-        names = {
-            idx: name for idx, name, _tform, _tdim in _iter_tfields_indexed(header)
-        }
-    if not names or not (
-        written_keys(header, frozenset({"TFIELDS"}))
-        or written_keys(header, frozenset(f"TTYPE{idx}" for idx in names))
-    ):
-        found = {n: n for n in range(1, len(columns) + 1)}
-    else:
-        position: Dict[str, int] = {}
-        for n, name in enumerate(columns, 1):
-            position.setdefault(str(name), n)
-        found = {idx: position[name] for idx, name in names.items() if name in position}
+    aligned = _aligned_table_header(header, columns)
+    count = range(1, len(columns) + 1)
     values = written_values(
-        header,
-        frozenset(key for idx in found for key in (f"TZERO{idx}", f"TFORM{idx}")),
+        aligned,
+        frozenset(key for n in count for key in (f"TZERO{n}", f"TFORM{n}")),
     )
     return {
-        f"TZERO{found[idx]}": values[f"TZERO{idx}"]
-        for idx in found
-        if f"TZERO{idx}" in values and f"TFORM{idx}" not in values
+        f"TZERO{n}": values[f"TZERO{n}"]
+        for n in count
+        if f"TZERO{n}" in values and f"TFORM{n}" not in values
     }
 
 
@@ -2753,6 +2859,7 @@ class _TableHDUWriteProxy:
     """
 
     def __init__(self, raw_data: Dict[str, Any], header: Any, quantize: Any = None):
+        header = _aligned_table_header(header, list(raw_data))
         # The caller's TZEROn decides an unsigned column's storage, as in
         # table.write (see _write_dict_table).
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(

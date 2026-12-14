@@ -174,6 +174,10 @@ def _write_single_table(
     data, schema = shape_cells_for_write(data, schema)
     if quantize is not None and table_kind == "ascii":
         raise ValueError("quantize= is only supported for binary tables")
+    from .._io_engine._write_helpers import _aligned_table_header
+
+    # A header that names its columns annotates the columns of those names.
+    header = _aligned_table_header(header, list(data))
     hdr: dict[str, Any] | None = None
     if extname is not None:
         from .._io_engine._write_helpers import _header_with_extname

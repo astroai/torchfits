@@ -31,6 +31,7 @@ from ._write_coerce import (
     image_hdu_dicts_for_write,
 )
 from ._write_helpers import (
+    _aligned_table_header,
     _can_use_cpp_table_writer,
     encode_logical_nulls,
     split_logical_nulls,
@@ -197,6 +198,8 @@ def _write_dict_table(
     """Write a dict table through the native CFITSIO table writer."""
     import torchfits._C as cpp
 
+    # A header that names its columns annotates the columns of those names.
+    header = _aligned_table_header(header, list(data))
     # The caller's TZEROn decides an unsigned column's storage, as in
     # table.write: a TZERO1 = 0 was overridden by the convention offset.
     data, table_schema, _ = _prepare_unsigned_table_data_for_write(data, header=header)
