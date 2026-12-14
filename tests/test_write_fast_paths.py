@@ -322,6 +322,85 @@ def test_a_written_header_is_not_parsed_again(tmp_path, monkeypatch, how):
     )
 
 
+def _hdu_inserted(out, columns, header):
+    from torchfits.hdu import TableHDU
+
+    torchfits.write(out, np.zeros((2, 2), np.float32))
+    torchfits.insert_hdu(out, TableHDU(columns, header=header), index=1)
+
+
+def _hdu_replaced(out, columns, header):
+    from torchfits.hdu import TableHDU
+
+    torchfits.table.write(out, {"x": np.arange(3, dtype=np.int32)})
+    torchfits.replace_hdu(out, 1, TableHDU(columns, header=header))
+
+
+def _two_batches(out, columns, header):
+    with torchfits.table.writer(out, header=header) as writer:
+        writer.write(columns)
+        writer.write(columns)
+
+
+def _hdu_to_fits(out, columns, header):
+    from torchfits.hdu import TableHDU
+
+    TableHDU(columns, header=header).to_fits(out)
+
+
+def _hdu_list(out, columns, header):
+    from torchfits import Header
+    from torchfits.hdu import HDUList, TableHDU, TensorHDU
+
+    HDUList([TensorHDU(header=Header()), TableHDU(columns, header=header)]).write(out)
+
+
+_TABLE_WRITERS = {
+    "table.write": lambda o, c, h: torchfits.table.write(o, c, header=h),
+    "table.write-compress": lambda o, c, h: torchfits.table.write(
+        o, c, header=h, compress=True
+    ),
+    "write": lambda o, c, h: torchfits.write(o, c, header=h),
+    "write-compress": lambda o, c, h: torchfits.write(o, c, header=h, compress=True),
+    "table.writer": _two_batches,
+    "to_fits": _hdu_to_fits,
+    "hdulist": _hdu_list,
+    "insert-hdu": _hdu_inserted,
+    "replace-hdu": _hdu_replaced,
+}
+
+
+@pytest.mark.parametrize("how", sorted(_TABLE_WRITERS))
+def test_a_table_write_names_its_headers_columns_once(tmp_path, monkeypatch, how):
+    """A table write names its header's columns once: each writer puts the
+    header's column cards on the columns of their names, then read the
+    columns' TZEROn from the header so aligned after aligning it again,
+    which named its columns a second time (2 ms of a 30 ms write of 300
+    columns under their read header)."""
+    from torchfits._io_engine import _write_helpers
+
+    src = str(tmp_path / "src.fits")
+    unsigned = np.array([0, 1, 65535], np.uint16)
+    torchfits.table.write(src, {"a": np.arange(3, dtype=np.int16), "u": unsigned})
+    header = torchfits.read_header(src, hdu=1)
+    columns = {"u": unsigned, "a": np.arange(3, dtype=np.int16)}
+    out = str(tmp_path / "out.fits")
+    named = []
+    positions = _write_helpers._header_column_positions
+
+    def counted(header, columns):
+        named.append(list(columns))
+        return positions(header, columns)
+
+    monkeypatch.setattr(_write_helpers, "_header_column_positions", counted)
+    _TABLE_WRITERS[how](out, columns, header)
+    monkeypatch.undo()
+    assert named == [["u", "a"]]
+    back = torchfits.table.read(out, hdu=1)
+    assert back["u"].to_pylist()[:3] == [0, 1, 65535]
+    assert back["a"].to_pylist()[:3] == [0, 1, 2]
+
+
 def test_large_header_does_not_move_written_data(tmp_path):
     """Cards go in before the pixels: a header that needs several blocks is
     laid out like one written up front, and the data reads back intact."""

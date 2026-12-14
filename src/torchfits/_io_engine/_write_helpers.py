@@ -2750,13 +2750,15 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
 def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
     """The header's ``TZEROn`` values, keyed ``TZERO<n>`` for the n-th of *columns*.
 
-    A header that names its columns gives a column the TZERO of the header
-    column of its name (:func:`_aligned_table_header`): ``select()`` and
-    ``drop_columns()`` keep the source header, whose ``TZERO1`` belongs to
-    the source's first column. Taken by position, a uint16 column's
-    ``TZERO1 = 32768`` offset the uint64 column written first, which then
-    read back as float64, its low bits lost. A header that names no column
-    (``{"TZERO1": 0}``) gives them by position.
+    *header* is the header written, its column cards already on the written
+    columns they annotate (:func:`_aligned_table_header`, which every table
+    writer runs first), so its ``TZEROn`` is the n-th column's. A header
+    that names its columns gives a column the TZERO of the header column of
+    its name: ``select()`` and ``drop_columns()`` keep the source header,
+    whose ``TZERO1`` belongs to the source's first column. Taken by
+    position, a uint16 column's ``TZERO1 = 32768`` offset the uint64 column
+    written first, which then read back as float64, its low bits lost.
+    Aligned again here, the header's columns were named twice a write.
 
     A TZEROn whose column the header also gives a ``TFORMn`` is none: it is
     the card of the column the header was read with. Taken as the offset of
@@ -2771,10 +2773,9 @@ def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
     if "TZERO" not in keys:
         # No key writes a TZEROn (the usual header): nothing to look up.
         return {}
-    aligned = _aligned_table_header(header, columns)
     count = range(1, len(columns) + 1)
     values = written_values(
-        aligned,
+        header,
         frozenset(key for n in count for key in (f"TZERO{n}", f"TFORM{n}")),
     )
     return {
@@ -2785,7 +2786,8 @@ def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
 
 
 def _caller_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
-    """The ``TZEROn`` *header* gives *columns* (:func:`_header_zeros`).
+    """The ``TZEROn`` *header*, aligned to *columns*, gives them
+    (:func:`_header_zeros`).
 
     A TZEROn given as a (value, comment) pair, or in a list of cards, and
     in any key spelling: the write boundary drops a "tzero1" or
@@ -2808,10 +2810,11 @@ def _prepare_unsigned_table_data_for_write(
 
     A ``TZERO`` the caller set (schema ``bzero`` or a ``TZEROn`` card in
     ``header``, see ``_header_zeros``) replaces the convention offset (see
-    ``_caller_offset``). *zeros*, the header's (:func:`_caller_zeros`), is
-    for a caller that writes the same columns again (table.writer's
-    batches). Also types 0-row numpy string columns, which carry no cell to
-    infer from.
+    ``_caller_offset``). *header* is the header written, aligned to the
+    columns (:func:`_aligned_table_header`). *zeros*, the header's
+    (:func:`_caller_zeros`), is for a caller that writes the same columns
+    again (table.writer's batches). Also types 0-row numpy string columns,
+    which carry no cell to infer from.
     """
     out: Dict[str, Any] = {}
     prepared_schema: Dict[str, Dict[str, Any]] = {
