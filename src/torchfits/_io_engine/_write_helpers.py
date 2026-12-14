@@ -2568,6 +2568,12 @@ def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
     uint16 column's ``TZERO1 = 32768`` offset the uint64 column written
     first, which then read back as float64, its low bits lost. A header
     that names no column (``{"TZERO1": 0}``) gives them by position.
+
+    A TZEROn whose column the header also gives a ``TFORMn`` is none: it is
+    the card of the column the header was read with. Taken as the offset of
+    a column of that name and another dtype, uint32's ``TZERO = 2**31``
+    stored a uint64 column as ``K`` under 2**31, which every reader reads as
+    float64.
     """
     try:
         keys = "\n".join(header).upper()
@@ -2585,18 +2591,20 @@ def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
         written_keys(header, frozenset({"TFIELDS"}))
         or written_keys(header, frozenset(f"TTYPE{idx}" for idx in names))
     ):
-        return written_values(
-            header, frozenset(f"TZERO{n}" for n in range(1, len(columns) + 1))
-        )
-    position: Dict[str, int] = {}
-    for n, name in enumerate(columns, 1):
-        position.setdefault(str(name), n)
-    found = {idx: position[name] for idx, name in names.items() if name in position}
-    values = written_values(header, frozenset(f"TZERO{idx}" for idx in found))
+        found = {n: n for n in range(1, len(columns) + 1)}
+    else:
+        position: Dict[str, int] = {}
+        for n, name in enumerate(columns, 1):
+            position.setdefault(str(name), n)
+        found = {idx: position[name] for idx, name in names.items() if name in position}
+    values = written_values(
+        header,
+        frozenset(key for idx in found for key in (f"TZERO{idx}", f"TFORM{idx}")),
+    )
     return {
         f"TZERO{found[idx]}": values[f"TZERO{idx}"]
         for idx in found
-        if f"TZERO{idx}" in values
+        if f"TZERO{idx}" in values and f"TFORM{idx}" not in values
     }
 
 

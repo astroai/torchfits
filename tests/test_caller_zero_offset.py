@@ -366,3 +366,122 @@ def test_a_header_tzero_float64_cannot_hold_is_refused_on_every_writer(tmp_path,
     path = str(tmp_path / "t.fits")
     with pytest.raises(ValueError, match="'c': TZERO = 9007199254740993 cannot"):
         _written_by(how, path, np.array(U16, np.uint16), 2**53 + 1)
+
+
+def _source_hdu(path):
+    from torchfits.hdu import TableHDU
+
+    with torchfits.open(path) as hdus:
+        hdu = hdus[1]
+        return hdu if isinstance(hdu, TableHDU) else hdu.materialize(device="cpu")
+
+
+def _recast_hdu(src, new):
+    return _source_hdu(src).add_column("id", new, overwrite=True)
+
+
+def _renamed_hdu(src, new):
+    hdu = _source_hdu(src).drop_columns(["id"]).add_column("tmp", new)
+    return hdu.rename_column("tmp", "id")
+
+
+def _recast_dict(src, new, *, read_header):
+    data, header = torchfits.read(src, hdu=1, return_header=True)
+    data = {name: value.numpy() for name, value in data.items()}
+    data["id"] = new
+    return data, (torchfits.read_header(src, hdu=1) if read_header else header)
+
+
+def _recast_hdulist(out, src, new):
+    from torchfits import Header
+    from torchfits.hdu import HDUList, TensorHDU
+
+    HDUList([TensorHDU(header=Header()), _recast_hdu(src, new)]).write(out)
+
+
+def _recast_inserted(out, src, new):
+    torchfits.write(out, np.zeros((2, 2), np.float32))
+    torchfits.insert_hdu(out, _recast_hdu(src, new), index=1)
+
+
+def _recast_replaced(out, src, new):
+    table.write(out, {"x": np.arange(3, dtype=np.int32)})
+    torchfits.replace_hdu(out, 1, _recast_hdu(src, new))
+
+
+def _recast_streamed(out, src, new):
+    data, header = _recast_dict(src, new, read_header=True)
+    with table.writer(out, header=header) as writer:
+        writer.write(data)
+
+
+def _recast_written(write, out, src, new, *, read_header=True, **kwargs):
+    data, header = _recast_dict(src, new, read_header=read_header)
+    write(out, data, header=header, **kwargs)
+
+
+_RECAST_PATHS = {
+    "to_fits": lambda o, s, n: _recast_hdu(s, n).to_fits(o),
+    "to_fits-renamed": lambda o, s, n: _renamed_hdu(s, n).to_fits(o),
+    "hdulist": _recast_hdulist,
+    "insert-hdu": _recast_inserted,
+    "replace-hdu": _recast_replaced,
+    "table.write": lambda o, s, n: _recast_written(table.write, o, s, n),
+    "table.write-read": lambda o, s, n: _recast_written(
+        table.write, o, s, n, read_header=False
+    ),
+    "write": lambda o, s, n: _recast_written(torchfits.write, o, s, n),
+    "write-read": lambda o, s, n: _recast_written(
+        torchfits.write, o, s, n, read_header=False
+    ),
+    "write-compress": lambda o, s, n: _recast_written(
+        torchfits.write, o, s, n, compress=True
+    ),
+    "table.writer": _recast_streamed,
+}
+# Column "id" in the file, then the column of another dtype that replaces it.
+_RECAST = {
+    "uint64 for uint32": (
+        np.array([1, 2, 3], np.uint32),
+        np.array([2**62 + 1, 2**62 + 3, 2**63 + 7], np.uint64),
+    ),
+    "uint32 for uint16": (
+        np.array([0, 1, 65535], np.uint16),
+        np.array([0, 2**31 + 1, 2**32 - 1], np.uint32),
+    ),
+    "uint16 for uint64": (
+        np.array([0, 1, 2**63], np.uint64),
+        np.array([0, 1, 65535], np.uint16),
+    ),
+    "int8 for uint16": (
+        np.array([0, 1, 65535], np.uint16),
+        np.array([-128, 0, 127], np.int8),
+    ),
+    "uint64 for int8": (
+        np.array([-128, 0, 127], np.int8),
+        np.array([0, 2**63, 2**64 - 1], np.uint64),
+    ),
+}
+_CONVENTION = {"uint16": 32768, "uint32": 2**31, "uint64": 2**63, "int8": -128}
+
+
+@pytest.mark.parametrize("how", sorted(_RECAST_PATHS))
+@pytest.mark.parametrize("recast", sorted(_RECAST))
+def test_a_read_header_tzero_does_not_offset_a_recast_column(tmp_path, how, recast):
+    # A header read from a file gives every column's TFORMn and TZEROn: they
+    # describe the column as it was in the file. Taken as the offset of a
+    # column of the same name and another dtype, uint32's TZERO = 2**31
+    # stored a uint64 column as K under 2**31, which every reader reads as
+    # float64: distinct IDs beyond 2**53 read back as one value.
+    old, new = _RECAST[recast]
+    src, out = str(tmp_path / "src.fits"), str(tmp_path / "out.fits")
+    table.write(src, {"id": old, "n": np.arange(3, dtype=np.int16)})
+    _RECAST_PATHS[how](out, src, new)
+    header = torchfits.read_header(out, hdu=1)
+    index = next(
+        i for i in range(1, int(header["TFIELDS"]) + 1) if header[f"TTYPE{i}"] == "id"
+    )
+    assert int(header[f"TZERO{index}"]) == _CONVENTION[str(new.dtype)]
+    got = torchfits.read(out, hdu=1)["id"]
+    assert str(got.dtype) == f"torch.{new.dtype}"
+    assert [int(v) for v in got.tolist()] == [int(v) for v in new]
