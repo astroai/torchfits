@@ -844,13 +844,18 @@ class TableHDU:
 
         from .._io_engine._write_helpers import _fold_key_comments
         from ..fits_schema import iter_table_columns, remap_table_column_cards
-        from .card import written_keys
+        from .card import written_cards, written_keys
 
         # from_fits keeps read_torch's KEY_COMMENT entries: they become card
         # comments before the cards are renumbered, so each moves with its
         # card (an entry named for the old column number went to another).
         header = _fold_key_comments(self.header)
         header = header if isinstance(header, Header) else Header(header or None)
+        # A keyword in two spellings becomes the one card the writers leave:
+        # the column cards are renumbered under their written names, and of
+        # two cards so named ("TUNIT1" then "tunit1") the replay kept the
+        # earlier one, where the writer keeps the later spelling's value.
+        header = Header(written_cards(header.cards))
         # drop_columns/select/add_column keep the source header: renumber its
         # column cards (TUNITn, TNULLn, TDISPn, ...) onto the written columns
         # by name, and drop those of columns no longer present.

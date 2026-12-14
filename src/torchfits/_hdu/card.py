@@ -172,6 +172,37 @@ def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
     return out
 
 
+def written_cards(cards: Sequence[Any]) -> list[Any]:
+    """*cards* with each keyword once, as the writers leave it in the file.
+
+    The replay writes the first card of each key spelling and the writer
+    updates its keyword in place: a later spelling of a keyword
+    (:func:`written_key_name`) gives the keyword's first card its value, and
+    its comment unless that is empty, and keeps the first card's key and
+    place. Commentary cards (COMMENT, HISTORY, CONTINUE, blank) are kept as
+    they are. Cards are ``(key, value, comment)`` records and keep their type.
+    """
+    out: list[Any] = []
+    first: dict[str, int] = {}
+    spellings: dict[str, set[Any]] = {}
+    for card in cards:
+        key = card[0]
+        name = written_key_name(key)
+        if name in _COMMENTARY_KEYS or name == "CONTINUE":
+            out.append(card)
+            continue
+        at = first.get(name)
+        if at is None:
+            first[name] = len(out)
+            spellings[name] = {key}
+            out.append(card)
+        elif key not in spellings[name]:
+            spellings[name].add(key)
+            kept = out[at]
+            out[at] = type(kept)(kept[0], card[1], card[2] or kept[2])
+    return out
+
+
 def _is_string_typed(key: str, value: str) -> bool:
     """Whether the header text parsers type ``value`` as ``str`` (_type_value).
 

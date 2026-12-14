@@ -657,3 +657,30 @@ def test_a_table_hdu_drops_the_cards_of_a_column_its_header_names_otherwise(
     assert written["TTYPE1"] == "a"
     assert "TUNIT1" not in written and "TNULL1" not in written
     assert written.get("TUNIT2") == "s"
+
+
+@pytest.mark.parametrize("key", ["tunit1", " TUNIT1", "TUNIT1 ", "HIERARCH TUNIT1"])
+@pytest.mark.parametrize("how", ["to_fits", "select"])
+def test_a_table_hdu_writes_the_later_spelling_of_a_column_card(tmp_path, how, key):
+    # Of a keyword given twice in two spellings ("TUNIT1" then "tunit1") the
+    # writers keep the later value, as table.write does. TableHDU.to_fits
+    # renumbers the column cards under their written names first, and of two
+    # cards so named the earlier one was written.
+    from torchfits.hdu import TableHDU
+
+    data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
+    header = torchfits.Header(
+        [
+            ("TTYPE1", "a", ""),
+            ("TUNIT1", "km", ""),
+            ("OBJECT", "M31", ""),
+            (key, "m", ""),
+        ]
+    )
+    out = str(tmp_path / "t.fits")
+    table = TableHDU(dict(data), header=header)
+    (table if how == "to_fits" else table.select(["a"])).to_fits(out)
+    assert torchfits.read_header(out, hdu=1)["TUNIT1"] == "m"
+    ref = str(tmp_path / "ref.fits")
+    torchfits.table.write(ref, dict(data), header=header)
+    assert torchfits.read_header(ref, hdu=1)["TUNIT1"] == "m"
