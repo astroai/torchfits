@@ -228,6 +228,7 @@ results that change. The benchmark evidence for this release is published in
   (numpy casts a `U` column to bytes one cell at a time: a 2000-row table
   write with one string column took 0.60 ms in 1.4.0, 0.35 ms now)
 - write: Find a header keyword without a scan of every card
+- write: Find header keywords in one pass over the keys
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -578,6 +579,8 @@ results that change. The benchmark evidence for this release is published in
 - write: Keep the stored-code BZERO of an int8 BLANK beside a stale one
 - table: Take a caller's TZEROn card in any key spelling
 - table: Let extname= replace an EXTNAME card in any key spelling
+- write: Refuse a non-ASCII BSCALE/BZERO/BLANK key instead of dropping it
+- write: Keep a KEY_COMMENT card that is not the comment of its KEY card
 
 ## [1.4.0] — 2026-12-06
 
