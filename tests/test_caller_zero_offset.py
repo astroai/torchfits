@@ -164,3 +164,77 @@ def test_tzero_float64_holds_is_written_exactly(tmp_path):
     )
     assert torchfits.read_header(path, hdu=1)["TZERO1"] == float(zero)
     assert table.read(path)["c"].to_pylist() == [float(zero), float(zero + 2048)]
+
+
+def _replaced(path, column, zero):
+    from torchfits.hdu import TableHDU
+
+    table.write(path, {"x": np.arange(3.0)})
+    torchfits.replace_hdu(path, 1, TableHDU({"c": column}), header={"TZERO1": zero})
+
+
+def _inserted(path, column, zero):
+    from torchfits.hdu import TableHDU
+
+    torchfits.write(path, np.zeros((2, 2), np.float32))
+    torchfits.insert_hdu(
+        path, TableHDU({"c": column}), index=1, header={"TZERO1": zero}
+    )
+
+
+def _hdulist(path, column, zero):
+    from torchfits import Header
+    from torchfits.hdu import HDUList, TableHDU, TensorHDU
+
+    hdus = [
+        TensorHDU(header=Header()),
+        TableHDU({"c": column}, header={"TZERO1": zero}),
+    ]
+    HDUList(hdus).write(path)
+
+
+_TABLE_PATHS = {
+    "write": lambda p, c, z: torchfits.write(p, {"c": c}, header={"TZERO1": z}),
+    "write-compress": lambda p, c, z: torchfits.write(
+        p, {"c": c}, header={"TZERO1": z}, compress=True
+    ),
+    "hdulist": _hdulist,
+    "insert-hdu": _inserted,
+    "replace-hdu": _replaced,
+}
+
+
+@pytest.mark.parametrize("how", sorted(_TABLE_PATHS))
+@pytest.mark.parametrize(
+    "column, zero",
+    [
+        (np.array(U16, np.uint16), 0),
+        (np.array(I8, np.int8), 100),
+        (np.array([0, 5, 2**32 - 1], np.uint32), 5),
+        ([np.array(I8, np.int8), np.array([3], np.int8)], 0),
+    ],
+    ids=["uint16", "int8", "uint32", "int8 cells"],
+)
+def test_every_table_writer_takes_a_header_tzero_as_table_write_does(
+    tmp_path, how, column, zero
+):
+    # write(dict), its compress= form, HDUList and the HDU rewrites stored the
+    # column through its dtype's convention and dropped the header's TZEROn,
+    # where table.write, table.writer and TableHDU.to_fits keep it: uint16
+    # under TZERO = 0 was 1I + 32768 instead of 1J + 0.
+    from torchfits._io_engine._hdu_splice import hdu_byte_spans
+
+    written, other = str(tmp_path / "w.fits"), str(tmp_path / "o.fits")
+    table.write(written, {"c": column}, header={"TZERO1": zero})
+    _TABLE_PATHS[how](other, column, zero)
+    data = []
+    for path in (written, other):
+        _, start, end = hdu_byte_spans(path)[1]
+        data.append(open(path, "rb").read()[start:end])
+    assert data[0] == data[1]
+    cards = [dict(torchfits.read_header(p, hdu=1)) for p in (written, other)]
+    # The compressed writer spells a table's TFORM with its repeat count
+    # ("1J" for "J"), as 1.4.0 did: the same column.
+    for card in cards:
+        card["TFORM1"] = card["TFORM1"].removeprefix("1")
+    assert cards[0] == cards[1] and float(cards[1]["TZERO1"]) == zero

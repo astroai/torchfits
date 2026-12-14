@@ -2682,7 +2682,11 @@ class _TableHDUWriteProxy:
     """
 
     def __init__(self, raw_data: Dict[str, Any], header: Any, quantize: Any = None):
-        prepared, schema, _ = _prepare_unsigned_table_data_for_write(dict(raw_data))
+        # The caller's TZEROn decides an unsigned column's storage, as in
+        # table.write (see _write_dict_table).
+        prepared, schema, _ = _prepare_unsigned_table_data_for_write(
+            dict(raw_data), header=header
+        )
         unpacked = dict(prepared)
         prepared, schema, quantized = _prepare_quantized_table_data_for_write(
             prepared, quantize, schema

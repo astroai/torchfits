@@ -298,7 +298,11 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         hasattr(hdu, "_raw_data") and hasattr(hdu, "header")
     ):
         raw_data = dict(getattr(hdu, "_raw_data", {}))
-        raw_data, schema, _ = _prepare_unsigned_table_data_for_write(raw_data)
+        # The header's TZEROn decides an unsigned column's storage, as
+        # TableHDU.to_fits (table.write) decides it.
+        raw_data, schema, _ = _prepare_unsigned_table_data_for_write(
+            raw_data, header=hdu.header
+        )
         scale_cards = _table_schema_scale_header_cards(schema)
         # Source TFORMn spellings (astropy bare 'J'/'I', exotic '8X'/'PJ') are
         # re-added verbatim only for the same column with the same cell
