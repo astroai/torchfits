@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: 346 fixes, 321 of them with a test shown to fail
+reviews of those fixes: 372 fixes, 347 of them with a test shown to fail
 without the fix. The public API is unchanged but for three additions,
 listed under **Added**. Some reads and writes of valid files now give
 different values, dtypes or cards. Those changes are listed under
@@ -25,16 +25,29 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
 - ASCII table fields are typed by their width, as CFITSIO does: `Iw` is
   int16 up to 4 digits, int32 up to 9 and int64 beyond, and wide `Fw.d` and
   `Ew.d` fields are float64. `I10` and wider fields, read as int32 before,
-  read as int64. The schema and empty reads, which typed a field by its
-  binary-table code, now agree with full reads.
-- `TZERO = 32768` on an ASCII field of 5 or more digits is a plain scale:
-  `table.read` returns float64, as tensor reads did, instead of a uint16 that
-  wrapped values past 65535. Integers beyond 2^53 in magnitude are refused
-  for ASCII tables, which CFITSIO stores through float64.
+  read as int64, exactly: CFITSIO's converter summed the digits in a double
+  (1234567890123456789 read as 1234567890123456768). `F`, `E` and `D`
+  fields read as the float nearest the number they spell, where CFITSIO's
+  converters could be 2 ulps off (`-2.03D+02` read as -202.99999999999997),
+  and floats written to an ASCII table are `E24.16` (float64) or `E16.8`
+  (float32), which give every value back; `E25.15` and `E15.7` did not.
+  The schema and empty reads, which typed a field by its binary-table code,
+  now agree with full reads.
+- `TSCALn` and `TZEROn` on an ASCII field are a plain linear map, whatever
+  their values: `table.read` returns float64, as tensor reads did. 1.4.0 read
+  an `I4` field under `TZERO = 32768` as a uint16, an `I5`–`I9` field under
+  2^31 as a uint32 (`I20` under 2^63 as a uint64), and wider fields under
+  32768 as a uint16 that wrapped values past 65535. Integers beyond 2^53 in
+  magnitude are refused for ASCII tables, which CFITSIO stores through
+  float64.
 - Integer images with an unsigned offset (`BZERO` of 32768, 2^31, 2^63 or
   -128) and an integer `BLANK` read as float with NaN at the blank pixels.
   `BLANK` is compared with the stored code. Previously the blank pixel came
   back as a valid unsigned value.
+- An image's null code is its last `BLANK` card, as CFITSIO and astropy
+  read it, and only when that card holds an integer. 1.4.0 decided from the
+  first card: `BLANK = 'x'` then `BLANK = 2` kept the 2s, and `BLANK = 2`
+  then `BLANK = 'x'` read as float with nothing nulled.
 - `TFORM U` columns read as uint16 and `TFORM V` columns as uint32 on
   every path, and filters compare them unsigned: 1.4.0 read 40000 in a `U`
   column as -25536. `PU`, `PV` and `PW` cells read as uint16, uint32 and
@@ -117,12 +130,49 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   under the header's -1. A binary table takes an ASCII table header's
   `TNULLn` only when it is an integer, and an ASCII table drops the card
   of a header integer column written as a floating-point field.
-- ASCII tables: a null field (its text is the column's `TNULLn`) reads as
+- ASCII tables: a null field reads as
   a null from `table.read`, `table.scan` and `where=`, and from
   `read_torch` as NaN in a floating-point column and, in an integer one,
   as the `TNULLn` when the column's dtype holds it, else the dtype's
   minimum. 1.4.0 read whatever the cell's memory held, which changed from
-  run to run.
+  run to run. A field is null when its text, leading and trailing blanks
+  aside, is the `TNULLn`'s, or, in an `Iw` field whose `TNULLn` is an
+  integer of the field's dtype, when it holds that integer. CFITSIO's
+  prefix match (`TNULLn = '-9'` made `-99` null) is not used.
+- Table writes: a null the input marks -- a masked element, None,
+  `pandas.NA` or an Arrow null, also inside a variable-length cell, and NaN
+  for an integer column -- is written as its column's null on every table
+  writer, column write and row mutation: the `TNULLn` of an integer column
+  (picked when the column has none), NaN in a floating-point cell (in both parts of a
+  complex one), the logical null (byte 0) in a logical column, blanks in a
+  string one, and the `TNULLn` text in an ASCII table. 1.4.0 wrote a masked
+  element as its hidden value, `pandas.NA` among strings as `'<NA>'`, a NaN
+  for a `J` column as -2147483648 whatever its `TNULLn`, and a column of
+  nulls only under a `J`, `K`, `B`, `E` or `D` format as zeros. A binary
+  table's `TNULLn` is written as an integer (`'-5'` as -5), and the HDU
+  rewrites keep the `TNULLn` of a `Q`-descriptor column and of a
+  tile-compressed table's columns, which 1.4.0 dropped.
+- Table writes check values against their column before anything is
+  written, and raise `ValueError` naming the column. A list of Python
+  integers is int64 when int64 holds them, else uint64 (stored under
+  `TZERO = 2^63`): 1.4.0 wrote `[1, 2**64 - 1]` as float64, rounding it.
+  A value an integer column cannot hold raises (1.4.0's `replace_column`
+  stored 2^63 as -2^63 in a `K` column); a fraction an integer column drops
+  warns. A value of another kind than the format's (text under `J`, a
+  number under `A`) raises, and so do a `schema=` key torchfits does not
+  know and a setting given under both its names with different values;
+  1.4.0 ignored them, and
+  wrote some of those values wrong. int8 and unsigned data in a column the
+  caller scales (`bscale` other than 1, or a fractional `bzero`) are stored
+  as given: 1.4.0 shifted them by their offset convention before the scale
+  (uint16 `[100, 1]` under `bscale = 2` read back as `[-32568, -32766]`).
+  A byte matrix (a string column as `read_torch` returns it) under a
+  character format is written as text; 1.4.0 wrote it as a `wB` byte
+  column.
+- An offset-convention `TZEROn` (32768 on `I`, 2^31 on `J`, 2^63 on `K`,
+  -128 on `B`) makes an unsigned or int8 column only under a `TSCALn` of
+  exactly 1, as CFITSIO reads it: `TSCAL1 = 1.000001` is a scaled column,
+  read as float64. 1.4.0 read it as uint16 and dropped the scale.
 - Paths: a name with leading spaces reads, writes and edits the one file
   CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
   created a file whose name began with the spaces. Edits open a plain local
@@ -682,6 +732,32 @@ results that change. The benchmark evidence for this release is published in
 - table: Read an ASCII field that matches its TNULLn as a null
 - table: Write a header's TNULLn only as its column's stored null
 - table: Rename a column's TTYPEn wherever the writers find it
+- hdu: Read a 1-D image through its DataView
+- read: Null an image by its last BLANK card, and only an integer one
+- table: Keep a compressed table header's TNULLn on its columns
+- table: Null an ASCII field by its whole TNULLn, and never read it unsigned
+- table: Read 64-bit ASCII integer fields exactly
+- table: Write an ASCII table's null cells as its TNULLn text, on every writer
+- table: Write null cells as each column's null on every table writer
+- table: Write a header's TNULLn as each table kind stores it
+- table: Read ASCII float fields as the numbers they spell, and write every float back
+- table: Take every table form table.write takes on every writer
+- table: Keep the integers of a list exact on every table writer
+- table: Pick a writer's TNULL by one rule, for any integer width
+- table: Check column writes against an integer column's range
+- table: Store int8 and unsigned data in a scaled column as given
+- table: One rule for VLA cells and integer formats on every writer
+- table: Check schema= keys and columns on table.write and writer
+- table: One rule for columns of nulls only on every writer
+- table: One rule for complex nulls and complex formats on every writer
+- table: One rule for values of another kind under a column's format
+- table: An ASCII float column with nulls gets a null text
+- table: Write a string column given as bytes as text under a character format
+- io: Keep a Q-descriptor column's TNULL through an HDU rewrite
+- table: Write a list column of no rows as its element type's cells
+- table: Write a null element inside a variable-length cell as NaN
+- table: Take an offset convention under TSCAL exactly 1 only
+- transforms: Read an ASCII table's null text in TNullToNan.from_header
 
 ## [1.4.0] — 2026-12-06
 
