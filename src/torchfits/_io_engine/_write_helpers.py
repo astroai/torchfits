@@ -62,6 +62,7 @@ from ._caller_offset import (
     caller_zero,
     check_zero_is_exact,
     convention_cells,
+    scaled_storage,
 )
 from ._blank_code import blank_as_stored_code
 from .._errors import TorchFitsError
@@ -3517,19 +3518,40 @@ class _Storage(NamedTuple):
     infer_format: Optional[str] = None
 
 
+def _schema_scaled(meta: Dict[str, Any], zero: Optional[int]) -> bool:
+    """Whether a column's schema scales it -- a ``bscale`` other than 1, or a
+    ``bzero`` that is no integer (*zero*, ``caller_zero``, is then None) --
+    rather than offsetting it: its values are then the stored integers,
+    whatever their dtype. An integral ``bzero`` alone is the offset of an
+    int8 or unsigned column (``value - TZERO`` is stored)."""
+    scale = meta.get("bscale")
+    if scale is not None and float(scale) != 1.0:
+        return True
+    return meta.get("bzero") is not None and zero is None
+
+
 def _column_storage(
-    name: str, value: Any, tform: Any, *, ascii_table: bool, zero: Optional[int]
+    name: str,
+    value: Any,
+    tform: Any,
+    *,
+    ascii_table: bool,
+    zero: Optional[int],
+    scaled: bool = False,
 ) -> Optional[_Storage]:
     """How ``_prepare_unsigned_table_data_for_write`` writes a column, or
-    None to write it as given. *tform* is the caller's TFORM and *zero* the
-    caller's integral TZERO (``caller_zero``), or None.
+    None to write it as given. *tform* is the caller's TFORM, *zero* the
+    caller's integral TZERO (``caller_zero``), or None, and *scaled* whether
+    the caller scales the column (:func:`_schema_scaled`).
 
     The first strategy that applies wins: a numpy string dtype's width; in
     an ASCII table, int8 and unsigned values in a signed dtype that holds
     them (an ``Iw`` field is text, with no offset convention) and nothing
-    else; the caller's TZERO on an int8 / uint16 / uint32 / uint64 column
-    or variable-length cells of those dtypes; that dtype's offset
-    convention, for the column or for its variable-length cells.
+    else; in a scaled column, int8 and unsigned values as the stored
+    integers they are (:func:`scaled_storage`); the caller's TZERO on an
+    int8 / uint16 / uint32 / uint64 column or variable-length cells of those
+    dtypes; that dtype's offset convention, for the column or for its
+    variable-length cells.
     """
     width = _string_column_width(value)
     if width is not None:
@@ -3541,6 +3563,16 @@ def _column_storage(
     if ascii_table:
         widened = _ascii_signed_integer_column(name, value)
         return None if widened is None else _Storage(widened)
+    if scaled:
+        # Shifting the values by an offset the TSCAL then multiplied made
+        # uint16 [100, 1] under bscale 2 read back as [-32568, -32766].
+        found = scaled_storage(name, value, tform)
+        if found is None:
+            return None
+        stored, code = found
+        if isinstance(stored, list) or code is None:
+            return _Storage(stored)
+        return _Storage(stored, infer_format=_unsigned_table_tform(value, code))
     if zero is not None:
         caller = caller_offset_storage(name, value, tform, zero)
         if caller is not None:
@@ -3865,7 +3897,12 @@ def _prepare_unsigned_table_data_for_write(
             # dropped, and 1.4.0 wrote those tables.
             check_zero_is_exact(col_name, zero)
         storage = _column_storage(
-            col_name, value, tform, ascii_table=ascii_table, zero=zero
+            col_name,
+            value,
+            tform,
+            ascii_table=ascii_table,
+            zero=zero,
+            scaled=_schema_scaled(meta, zero),
         )
         if storage is None:
             out[col_name] = value

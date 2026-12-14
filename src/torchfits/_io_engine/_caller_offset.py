@@ -20,6 +20,7 @@ from .._int_codes import (
     CONVENTION_DTYPE,
     as_integral,
     dtype_convention,
+    shifted_range,
 )
 from .._native_arrays import is_tensor
 from ..fits_schema import parse_tform
@@ -69,6 +70,16 @@ def check_zero_is_exact(name: str, zero: Optional[int]) -> None:
         )
 
 
+def narrowest_code(low: int, high: int) -> str:
+    """The narrowest signed TFORM code ('B' is unsigned) whose range holds
+    ``[low, high]``, else ``'K'``."""
+    for code in ("I", "J", "K"):
+        code_low, code_high = CODE_RANGE[code]
+        if code_low <= low and high <= code_high:
+            return code
+    return "K"
+
+
 def offset_storage(
     name: str, value: Any, zero: int, code: Optional[str]
 ) -> Tuple[Any, str]:
@@ -89,14 +100,7 @@ def offset_storage(
     else:
         data_lo, data_hi = 0, 0
     if code is None:
-        # The narrowest signed code ('B' is unsigned).
-        for candidate in ("I", "J", "K"):
-            low, high = CODE_RANGE[candidate]
-            if low <= dtype_lo - zero and dtype_hi - zero <= high:
-                code = candidate
-                break
-        else:
-            code = "K"
+        code = narrowest_code(dtype_lo - zero, dtype_hi - zero)
     if code not in CODE_RANGE:
         raise ValueError(
             f"column {name!r}: TZERO = {zero} needs an integer TFORM "
@@ -104,15 +108,57 @@ def offset_storage(
         )
     low, high = CODE_RANGE[code]
     if not (low <= data_lo - zero and data_hi - zero <= high):
+        shift = f" minus TZERO = {zero}" if zero else ""
         raise ValueError(
-            f"column {name!r}: values [{data_lo}, {data_hi}] minus TZERO = "
-            f"{zero} do not fit TFORM {code} [{low}, {high}]"
+            f"column {name!r}: values [{data_lo}, {data_hi}]{shift} do not "
+            f"fit TFORM {code} [{low}, {high}]"
         )
     # Modulo 2**64 and reinterpreted as int64: exact, since every result was
     # just checked to fit (no float64 round trip for uint64 values).
     shifted = arr.astype(np.uint64) - np.uint64(zero % 2**64)
     stored = shifted.view(np.int64).astype(CODE_DTYPE[code])
     return np.ascontiguousarray(stored), code
+
+
+def scaled_storage(
+    name: str, value: Any, tform: Any
+) -> Optional[Tuple[Any, Optional[str]]]:
+    """The stored values of a scaled column (a ``bscale`` other than 1, or a
+    ``bzero`` that is no integer) of int8 / uint16 / uint32 / uint64 values,
+    or variable-length cells of those, with their TFORM code: the values as
+    given, which such a column holds as any other dtype's (they are not
+    shifted by an offset). Under an integer TFORM they are its integers (a
+    value that does not fit raises before anything is written), without
+    one those of the narrowest signed code that holds every value of the
+    dtype (``J`` for uint16); under ``E`` / ``D`` they are float64, which
+    the writer converts (code None). None for any other column or TFORM."""
+    import numpy as np
+
+    code = parse_tform(tform).code if tform is not None else None
+    if code in ("E", "D"):
+        found = convention_cells(value)
+        if found is not None:
+            return [cell.astype(np.float64) for cell in found[0]], None
+        if (is_tensor(value) or isinstance(value, np.ndarray)) and dtype_convention(
+            value.dtype
+        ) is not None:
+            arr = value.detach().cpu().numpy() if is_tensor(value) else value
+            return np.asarray(arr, dtype=np.float64), None
+        return None
+    if code is not None and code not in CODE_RANGE:
+        return None
+    return caller_offset_storage(name, value, tform, 0)
+
+
+def stored_integer_code(dtype: Any) -> Optional[str]:
+    """The TFORM code a scaled column of int8 / uint16 / uint32 / uint64
+    values takes without a format (:func:`scaled_storage`): the narrowest
+    signed one that holds every value of the dtype. None for any other
+    dtype."""
+    convention = dtype_convention(dtype)
+    if convention is None:
+        return None
+    return narrowest_code(*shifted_range(*convention))
 
 
 def convention_cells(value: Any) -> Optional[Tuple[List[Any], Tuple[str, int]]]:

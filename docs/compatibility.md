@@ -178,6 +178,13 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   which failed with `RuntimeError` ("datatype conversion overflow"), stored
   `[-1, 2**63]` in a `K` column as `[-1, -2**63]`, and dropped fractions
   without a warning.
+- `int8` and unsigned data in a column scaled by `bscale` / `tscal=` (or
+  by a `bzero` / `tzero=` that is no integer) is the column's stored
+  integers, as any other dtype's (`table.write`, `table.writer`,
+  `insert_column`, `replace_column`). 1.4.0 shifted it by its
+  offset convention first, which the `TSCAL` then multiplied: `uint16`
+  `[100, 1]` under `bscale = 2` read back as `[-32568, -32766]` (in an `E`
+  column too), and variable-length cells were refused.
 - `TFORM U` and `TFORM V` columns are 2- and 4-byte unsigned integers and
   read as `uint16` and `uint32` on every path; `where=` filters compare them
   unsigned. 1.4.0 read a `U` value of 40000 as -25536. `PU`, `PV` and `PW`

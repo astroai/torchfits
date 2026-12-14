@@ -571,12 +571,18 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 - With `bscale`/`bzero`, the column data you pass is written as the stored
   integers and the file's readers apply `value = stored * TSCAL + TZERO`.
   `{"F": {"format": "I", "bscale": 0.5, "bzero": 10.0}}` with data `[100, 200]`
-  reads back as `[60.0, 110.0]`.
+  reads back as `[60.0, 110.0]`. `int8` and unsigned data too: without a
+  `format` they take the narrowest signed TFORM that holds their dtype
+  (`J` for `uint16`), and a value the TFORM cannot hold raises `ValueError`
+  naming the column. The exception is an integer `bzero` alone (no
+  `bscale`, or 1) on such data: it is the column's offset, and the column
+  stores `value - bzero` (see `TZEROn` below).
 - `null`/`tnull` is written verbatim as `TNULLn`, which FITS compares with
   the stored value before `TSCAL`/`TZERO`. The exception is a column written
   from `uint16`/`uint32`/`uint64`/`int8` data: torchfits stores it with the
   standard `TZERO` offset, so give `tnull` as a value of that dtype (for
-  example `65535` for `uint16`) and it is written as `65535 - 32768`.
+  example `65535` for `uint16`) and it is written as `65535 - 32768` (as
+  given in a scaled column, which stores the data as given).
   A `tnull` outside the dtype's range raises `ValueError`, and so does a
   `tnull` for a binary-table column that is not an integer one (only an
   integer column has a `TNULL`; a floating-point column's null is NaN).
@@ -1255,7 +1261,10 @@ from zero for an integer TFORM). A value the column cannot hold (`70000` for
 `uint16`, a fraction for an unsigned column, an infinity for an integer
 TFORM) raises `ValueError` naming the column, before anything is written.
 Passing `tscal=` or `tzero=` sets a new scaling, and the values are then the
-stored integers, as with `bscale` / `bzero` in `table.write`.
+stored integers, as with `bscale` / `bzero` in `table.write`: `int8` and
+unsigned values too (without `format=`, in the TFORM `table.write` gives
+them, `J` for `uint16`), except under an integer `tzero=` alone, which is
+their offset (`value - tzero` is stored).
 
 `insert_column` and `replace_column` take null cells as the row mutations
 do, NaN for an integer column included. An integer column's null is its

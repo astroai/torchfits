@@ -715,7 +715,9 @@ def _widened_for_nulls(values: Any, nulls: Any) -> tuple[Any, Any]:
     return widened, None
 
 
-def _check_column_codes(name: str, values: Any, fmt: str, *, ascii_table: bool) -> None:
+def _check_column_codes(
+    name: str, values: Any, fmt: str, *, ascii_table: bool, scaled: bool = False
+) -> None:
     """Check the payload ``insert_column`` / ``replace_column`` writes into
     an integer column -- its stored values, after any ``TSCAL`` / ``TZERO``
     conversion -- as the row mutations check theirs
@@ -724,14 +726,16 @@ def _check_column_codes(name: str, values: Any, fmt: str, *, ascii_table: bool) 
     failed with "datatype conversion overflow", or, for a float64 past
     int64, the value wrapped), an infinity too, and a fraction a plain
     column drops warns. A payload of the offset-convention dtype of its
-    code (``uint16`` for ``I``) is judged as values of that dtype."""
+    code (``uint16`` for ``I``) is judged as values of that dtype, unless
+    the column is scaled (*scaled*, :func:`_scales`): its values are then
+    stored integers."""
     import numpy as np
 
     arr = values.detach().cpu().numpy() if isinstance(values, torch.Tensor) else values
     if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iuf" or not arr.size:
         return
     unsigned = None
-    if not ascii_table:
+    if not ascii_table and not scaled:
         info = parse_tform(fmt)
         convention = OFFSET_CONVENTION.get(arr.dtype.name)
         if convention is not None and not info.vla and convention[0] == info.code:
@@ -1885,12 +1889,42 @@ def _coerce_table_complex_values(
 _ASCII_FLOAT_TFORM = {"E": "E16.8", "D": "E24.16"}
 
 
+def _scales(tscal: Any, tzero: Any) -> bool:
+    """Whether ``insert_column`` / ``replace_column``'s ``tscal=`` /
+    ``tzero=`` scale the column -- a TSCAL other than 1, or a TZERO that is
+    no integer -- rather than offset it, as ``_schema_scaled`` decides for
+    ``table.write``: its values are then the stored integers, whatever their
+    dtype."""
+    if tscal is not None and float(tscal) != 1.0:
+        return True
+    return tzero is not None and not float(tzero).is_integer()
+
+
+def _scaled_column_format(fmt: str, values: Any) -> str:
+    """*fmt*, inferred for int8 / unsigned values (or variable-length cells
+    of those) as their offset convention's code, with the code a scaled
+    column of them takes instead (:func:`stored_integer_code`, ``J`` for
+    uint16): it holds them as stored integers, not shifted by an offset."""
+    import re
+
+    from .._io_engine._caller_offset import convention_cells, stored_integer_code
+
+    dtype = _offset_convention_dtype(values)
+    if dtype is None:
+        found = convention_cells(values)
+        dtype = found[0][0].dtype if found is not None else None
+    code = stored_integer_code(dtype) if dtype is not None else None
+    if code is None:
+        return fmt
+    return re.sub(r"[BIJK](?=(\(\d*\))?$)", code, fmt, count=1)
+
+
 def _infer_column_format_for_insert(
-    name: str, values: Any, *, ascii_table: bool = False
+    name: str, values: Any, *, ascii_table: bool = False, scaled: bool = False
 ) -> str:
     fmt = _infer_binary_column_format(name, values)
     if not ascii_table:
-        return fmt
+        return _scaled_column_format(fmt, values) if scaled else fmt
     # An ASCII table holds scalar I/F/E/D/A fields only; a binary TFORM such
     # as '1D' made the rewrite fail with "Failed to create table".
     repeat, code = fmt[:-1], fmt[-1]

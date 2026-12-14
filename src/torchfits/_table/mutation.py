@@ -43,6 +43,7 @@ from ._mutation_coerce import (
     _infer_column_format_for_insert,
     _is_logical_tform,
     _refuse_booleans,
+    _scales,
     _split_null_cells,
     _picked_tnull,
     _widened_for_nulls,
@@ -178,10 +179,13 @@ def insert_column(
     if dim is None:
         dim = cell_tdim
 
+    scaled = _scales(tscal, tzero)
     fmt = (
         str(format).strip().upper()
         if format is not None
-        else _infer_column_format_for_insert(name, values, ascii_table=ascii_table)
+        else _infer_column_format_for_insert(
+            name, values, ascii_table=ascii_table, scaled=scaled
+        )
     )
     _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
     _refuse_booleans(name, values, fmt)
@@ -193,7 +197,9 @@ def insert_column(
     if nulls is not None:
         values = _with_null_placeholders(values, nulls, 0.0)
     normalized_values = _normalize_column_values_for_format(name, values, fmt, num_rows)
-    _check_column_codes(name, normalized_values, fmt, ascii_table=ascii_table)
+    _check_column_codes(
+        name, normalized_values, fmt, ascii_table=ascii_table, scaled=scaled
+    )
     if nulls is not None:
         normalized_values = _apply_column_nulls(
             name, normalized_values, nulls, fmt, tnull, ascii_table=ascii_table
@@ -343,7 +349,13 @@ def replace_column(
             existing_meta,
             ascii_table=ascii_table,
         )
-    _check_column_codes(name, normalized_values, fmt, ascii_table=ascii_table)
+    _check_column_codes(
+        name,
+        normalized_values,
+        fmt,
+        ascii_table=ascii_table,
+        scaled=_scales(tscal, tzero),
+    )
     if nulls is not None:
         # The column's TNULL, in the domain of the values the rewrite gets
         # (the unsigned conventions': a value; any other scaled column's: a
