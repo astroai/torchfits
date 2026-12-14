@@ -1350,6 +1350,10 @@ def _image_hdu_dict_for_fits_write(
     return hdu_dict
 
 
+_NAXIS_NAME = frozenset({"NAXIS"})
+_PRIMARY_NAMES = frozenset({"NAXIS", "XTENSION"})
+
+
 def _is_header_only_image_hdu(hdu: Any, header: Any = None) -> bool:
     """True for a ``TensorHDU(header=...)`` built without data or a file.
 
@@ -1368,9 +1372,10 @@ def _is_header_only_image_hdu(hdu: Any, header: Any = None) -> bool:
         return False
     if header is None:
         header = getattr(hdu, "header", None)
-    header = header or {}
+    # NAXIS as written: "naxis" or "HIERARCH NAXIS" is the NAXIS card.
+    declared = written_values(header or {}, _NAXIS_NAME).get("NAXIS", 0)
     try:
-        naxis = int(header.get("NAXIS", 0) or 0)
+        naxis = int(declared or 0)
     except (TypeError, ValueError, OverflowError):
         naxis = 0
     if naxis > 0:
@@ -1473,11 +1478,12 @@ def _is_skippable_empty_primary(idx: int, hdu: Any) -> bool:
     """
     if idx != 0:
         return False
-    hdr = getattr(hdu, "header", {}) or {}
-    if str(hdr.get("XTENSION", "")).strip().upper():
+    # Read as written: an "xtension" or "HIERARCH NAXIS" card is that card.
+    given = written_values(getattr(hdu, "header", {}) or {}, _PRIMARY_NAMES)
+    if str(given.get("XTENSION", "")).strip().upper():
         return False
     try:
-        naxis = int(hdr.get("NAXIS", -1))
+        naxis = int(given.get("NAXIS", -1))
     except (TypeError, ValueError, OverflowError):
         naxis = -1
     if naxis == 0 or _is_header_only_image_hdu(hdu):

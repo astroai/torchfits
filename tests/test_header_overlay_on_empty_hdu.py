@@ -92,3 +92,40 @@ def test_an_empty_hdu_written_with_a_header_declaring_axes_is_refused(tmp_path, 
             hdul = HDUList([empty, TensorHDU(_IMAGE)])
             torchfits.write(path, hdul, header=_DECLARES_AXES, overwrite=True)
     assert torchfits.read_num_hdus(path) == 2
+
+
+@pytest.mark.parametrize("key", ["NAXIS", "naxis", " NAXIS", "HIERARCH NAXIS"])
+@pytest.mark.parametrize("how", ["hdulist", "compressed", "insert", "replace"])
+def test_a_header_only_hdu_declaring_axes_in_any_spelling_is_refused(
+    tmp_path, how, key
+):
+    # The NAXIS a header-only HDU declares is read as written: a "naxis" or
+    # "HIERARCH NAXIS" card is the NAXIS card, yet only the plain spelling
+    # was refused and the others wrote an HDU without the axes it declared
+    # (1.4.0 did the same).
+    path = str(tmp_path / "f.fits")
+    torchfits.write(path, [torch.zeros(2, 2), _IMAGE])
+    empty = TensorHDU(header=Header([(key, 3, "")]))
+    with pytest.raises(ValueError, match="NAXIS = 3"):
+        if how == "insert":
+            torchfits.insert_hdu(path, empty, index=1)
+        elif how == "replace":
+            torchfits.replace_hdu(path, 1, empty)
+        else:
+            hdul = HDUList([empty, TensorHDU(_IMAGE)])
+            torchfits.write(path, hdul, compress=how == "compressed", overwrite=True)
+    assert torchfits.read_num_hdus(path) == 2
+
+
+@pytest.mark.parametrize(
+    "key", ["XTENSION", "xtension", "XTENSION ", "HIERARCH XTENSION"]
+)
+def test_a_compressed_header_only_primary_with_xtension_in_any_spelling(tmp_path, key):
+    # A header-only first HDU whose header carries XTENSION is not the empty
+    # primary the compressed writer may write it as, in any spelling of
+    # XTENSION: an "xtension" card made it one, where "XTENSION" refused the
+    # write (1.4.0 did the same).
+    path = str(tmp_path / "f.fits")
+    hdul = HDUList([TensorHDU(header=Header([(key, "IMAGE", "")])), TensorHDU(_IMAGE)])
+    with pytest.raises(ValueError, match="header-only HDU cannot be tile-compr"):
+        torchfits.write(path, hdul, compress=True)
