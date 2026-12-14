@@ -806,3 +806,62 @@ def test_a_copy_keeps_the_float_value_the_tnull_named(tmp_path):
     table.write(target, table.read(source), header=header, overwrite=True)
     assert _card(target, "TNULL1") is None
     _same(_values(target), [-1.0, 2.0, float("nan")])
+
+
+def _nullable_ints(form, values, mask):
+    """An integer column holding *values*, null where *mask*, in *form*."""
+    present = [None if m else v for v, m in zip(values, mask)]
+    if form == "masked":
+        return {"a": np.ma.MaskedArray(np.array(values, np.int64), mask=mask)}
+    if form == "none":
+        return {"a": present}
+    if form == "arrow":
+        return pa.table({"a": pa.array(present, pa.int64())})
+    if form == "pandas":
+        return pd.DataFrame({"a": pd.array(present, dtype="Int64")})
+    assert form == "polars"
+    return pl.DataFrame({"a": pl.Series(present, dtype=pl.Int64)})
+
+
+@pytest.mark.parametrize("big", [False, True], ids=["small", "past-2**53"])
+@pytest.mark.parametrize("form", ["masked", "none", "arrow", "pandas", "polars"])
+@pytest.mark.parametrize("fmt", ["E", "D"])
+@pytest.mark.parametrize("writer", ["table.write", "writer"])
+def test_integer_nulls_under_a_floating_point_format_are_nan(
+    tmp_path, writer, fmt, form, big
+):
+    # A floating-point format stores the column's nulls as NaN: a TNULL is
+    # an integer column's only, and the one the writers picked failed the
+    # write ("only an integer column has a TNULL").
+    if big and writer == "writer" and form == "none":
+        pytest.skip("a list past 2**53 with None is typed int64 in a batch too")
+    path = str(tmp_path / "t.fits")
+    value = 2**53 + 1 if big else 5
+    _write(
+        writer,
+        path,
+        _nullable_ints(form, [0, value], [True, False]),
+        schema={"a": {"format": fmt}},
+    )
+    dtype = np.float32 if fmt == "E" else np.float64
+    _same(_values(path), [float("nan"), float(dtype(value))])
+    assert (_card(path, "TFORM1"), _card(path, "TNULL1")) == (fmt, None)
+
+
+@pytest.mark.parametrize("fmt", ["C", "M"])
+@pytest.mark.parametrize("writer", ["table.write", "writer"])
+def test_integer_nulls_under_a_complex_format_are_nan_in_both_parts(
+    tmp_path, writer, fmt
+):
+    path = str(tmp_path / "t.fits")
+    _write(
+        writer,
+        path,
+        _nullable_ints("arrow", [0, 5], [True, False]),
+        schema={"a": {"format": fmt}},
+    )
+    with fits.open(path) as hdul:
+        got = hdul[1].data["a"]
+        assert math.isnan(got[0].real) and math.isnan(got[0].imag)
+        assert got[1] == 5
+        assert hdul[1].header.get("TNULL1") is None

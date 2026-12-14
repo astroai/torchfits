@@ -3715,6 +3715,7 @@ def _binary_null_cells(
     null, a string one blank. An integer column with nulls takes the
     schema's ``null``/``tnull`` at them; without one it is widened to
     float64 with NaN, as an Arrow integer column with nulls always was,
+    under a floating-point schema format (:func:`float_format_code`) or
     when float64 holds its values, and otherwise -- or for vector and N-D
     cells, which keep their TFORM -- it gets a ``tnull`` in *schema*, as
     ``table.writer`` picks one (:func:`pick_integer_tnull`). Returns the
@@ -3757,7 +3758,11 @@ def _binary_null_cells(
                         f"column {col_name!r}: its null {given!r} is not a "
                         f"{data.dtype} value"
                     )
-            elif data.ndim == 1 and _float64_holds(data[~mask]):
+            elif float_format_code(meta) is not None or (
+                data.ndim == 1 and _float64_holds(data[~mask])
+            ):
+                # Under a floating-point format the values are stored as
+                # floats whatever float64 holds of them.
                 widened = data.astype(np.float64)
                 widened[mask] = np.nan
                 out[name] = widened
@@ -4192,6 +4197,26 @@ def _schema_format(meta: Any) -> Any:
     if not isinstance(meta, dict):
         return None
     return meta.get("format", meta.get("tform"))
+
+
+def float_format_code(meta: Any) -> Optional[str]:
+    """The code of schema entry *meta*'s format when it stores
+    floating-point or complex values in fixed-width cells (``E``, ``D``,
+    ``C``, ``M``); None for any other format, a variable-length one, or
+    none. An integer column with nulls under such a format stores them as
+    NaN (a complex one as NaN in both parts): only an integer column has a
+    ``TNULL``, and a picked one failed the write."""
+    from ..fits_schema import parse_tform
+
+    fmt = _schema_format(meta)
+    if fmt is None:
+        return None
+    try:
+        info = parse_tform(str(fmt))
+    except ValueError:
+        return None  # refused where the format is checked
+    code = (info.code or "").upper()
+    return code if code in ("E", "D", "C", "M") and not info.vla else None
 
 
 def check_bit_rows(name: str, value: Any, tform: Any) -> None:

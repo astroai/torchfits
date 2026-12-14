@@ -487,6 +487,9 @@ class _StreamTableWriter(TableWriter):
         )
         # Integer columns whose nulls are stored as a TNULL this writer chose.
         self._auto_tnull: dict[str, int] = {}
+        # Integer columns stored as floats under a floating-point schema
+        # format (their nulls are NaN): integers to quantize=, which skips them.
+        self._float_integers: set[str] = set()
         self._native: Any = None
         self._columns: Optional[list[str]] = None
         self._kinds: dict[str, tuple[Any, ...]] = {}
@@ -987,7 +990,11 @@ class _StreamTableWriter(TableWriter):
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        from .._io_engine._write_helpers import _arrow_column_values
+        from .._io_engine._write_helpers import (
+            _arrow_column_values,
+            float_format_code,
+            null_float,
+        )
         from ..fits_schema import _ASCII_INTEGER_TNULL_RE
 
         names = [str(n) for n in batch.column_names]
@@ -1028,6 +1035,28 @@ class _StreamTableWriter(TableWriter):
             if pa.types.is_fixed_size_list(typ):
                 self._check_auto_tnull(name, col)
                 col = self._fill_vector_nulls(name, col)
+            elif (
+                pa.types.is_integer(typ)
+                and col.null_count
+                and not self._ascii
+                and (code := float_format_code((self._schema or {}).get(name)))
+                is not None
+            ):
+                # Under a floating-point or complex format the nulls are NaN
+                # (NaN in both parts), as table.write stores them: a picked
+                # TNULL, an integer column's only, failed the batch.
+                self._float_integers.add(name)
+                widened = np.asarray(
+                    pc.cast(col, pa.float64(), safe=False).to_numpy(
+                        zero_copy_only=False
+                    )
+                )
+                if code in ("C", "M"):
+                    nulls = np.isnan(widened)
+                    widened = widened.astype(np.complex128)
+                    widened[nulls] = null_float(widened.dtype)
+                out[name] = _canonical_column(widened, name)
+                continue
             elif pa.types.is_integer(typ):
                 self._check_auto_tnull(name, col)
                 header_tnull = None
