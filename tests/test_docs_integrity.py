@@ -1286,6 +1286,17 @@ def test_every_documented_repository_path_is_tracked_or_ignored() -> None:
     such as ``docs/published-examples/`` is a legitimate reason). Being neither
     is the incoherence this catches.
     """
+    inside = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        # An sdist or an exported tree: no git index to compare against.
+        pytest.skip("not a git checkout")
+
     cited: dict[str, set[str]] = {}
     for page in _doc_pages_citing_paths():
         for match in _DOC_PATH_IN_CODE.finditer(page.read_text(encoding="utf-8")):
