@@ -1041,6 +1041,71 @@ def _char_matrices_as_strings(
     return data, kept
 
 
+_CHARACTER_TFORM_RE = re.compile(r"\s*(\d*)\s*[Aa](\d*)\s*")
+
+
+def _character_width(tform: Any) -> Optional[int]:
+    """The width of a fixed character format, a binary ``wA`` or an ASCII
+    ``Aw``; None for any other format."""
+    match = None if tform is None else _CHARACTER_TFORM_RE.fullmatch(str(tform))
+    if match is None or (match.group(1) and match.group(2)):
+        return None
+    return int(match.group(1) or match.group(2) or 1)
+
+
+def text_bytes_for_format(value: Any, tform: Any) -> Any:
+    """*value* as text when *tform* is a fixed character format and *value*
+    a uint8 byte matrix of text (:func:`text_byte_formats`), as the column
+    writes and row mutations take it; else *value*."""
+    if getattr(value, "ndim", 0) != 2 or dtype_name(value) != "uint8":
+        return value
+    width = _character_width(tform)
+    if width is None:
+        return value
+    return _char_matrices_as_strings({"v": value}, {"v": f"{width}A"})[0]["v"]
+
+
+def text_byte_formats(
+    table_dict: Dict[str, Any], schema: Any, header: Any
+) -> Dict[str, str]:
+    """``{name: 'wA'}`` for each column of *table_dict* given as a uint8
+    byte matrix -- how ``read_torch`` returns a string column -- whose
+    format is a character one: its ``schema=`` format, else its ``TFORMn``
+    in *header* (aligned to the columns), a binary ``wA`` or an ASCII
+    ``Aw``. :func:`_char_matrices_as_strings` writes such a matrix as text
+    when its bytes are. The dict writers and ``table.writer`` wrote it as a
+    ``wB`` byte vector (an ASCII table refused it), so a table read with
+    ``read_torch`` and written under its header lost its strings, and an
+    HDU rewrite missed an ASCII ``A1`` field's."""
+    names = [str(name) for name in table_dict]
+    candidates = {}
+    for index, (name, value) in enumerate(table_dict.items(), 1):
+        if getattr(value, "ndim", 0) == 2 and dtype_name(value) == "uint8":
+            candidates[index] = str(name)
+    if not candidates:
+        return {}
+    keys = frozenset(f"TFORM{index}" for index in candidates)
+    cards = written_values(_as_card_header(header), keys) if header else {}
+    formats: Dict[str, str] = {}
+    for index, name in candidates.items():
+        fmt = _schema_format((schema or {}).get(name))
+        width = _character_width(cards.get(f"TFORM{index}") if fmt is None else fmt)
+        if width is not None:
+            formats[names[index - 1]] = f"{width}A"
+    return formats
+
+
+def text_byte_columns(
+    table_dict: Dict[str, Any], schema: Any, header: Any
+) -> Dict[str, Any]:
+    """*table_dict* with its byte matrices under a character format as text
+    (:func:`text_byte_formats`)."""
+    formats = text_byte_formats(table_dict, schema, header)
+    if not formats:
+        return table_dict
+    return _char_matrices_as_strings(table_dict, formats)[0]
+
+
 # Keys the dict writers leave to the replay step, which appends their cards:
 # HISTORY/COMMENT and blank-key text, and CONTINUE value cards (read_header
 # keeps a detached one so). Updated in place, a CONTINUE card rewrote the
@@ -4815,7 +4880,9 @@ def _prepare_unsigned_table_data_for_write(
     # exactly (a list past int64 went to float64, rounding them), and a
     # column of nulls only as the nulls of its format (typed_null_column).
     # Its values must then be of a kind its schema format stores, laid out
-    # as the native writer takes them (values_for_format).
+    # as the native writer takes them (values_for_format). A byte matrix
+    # under a character format is text (text_byte_columns).
+    table_dict = text_byte_columns(table_dict, prepared_schema, header)
     table_dict = {
         name: values_for_format(
             str(name),

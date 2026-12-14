@@ -855,7 +855,7 @@ def _normalize_mutation_rows(
     columns replaced by exact stored codes, which the writer must store
     without TSCAL/TZERO.
     """
-    from .._io_engine._write_helpers import check_column_kind
+    from .._io_engine._write_helpers import check_column_kind, text_bytes_for_format
 
     rows_by_name = {str(k): v for k, v in rows.items()}
     input_columns = set(rows_by_name)
@@ -899,7 +899,8 @@ def _normalize_mutation_rows(
             deferred_defaults.append(col_name)
             continue
 
-        value = rows_by_name[col_name]
+        # A string column as read_torch returns it, bytes, is text.
+        value = text_bytes_for_format(rows_by_name[col_name], tform_map.get(col_name))
         check_column_kind(
             col_name, value, tform_map.get(col_name), ascii_table=not binary_table
         )
@@ -1063,13 +1064,14 @@ def _normalize_update_rows(
     columns replaced by exact stored codes (see ``_check_numeric_coercion``).
     Every column must have the same row count as the first one.
     """
-    from .._io_engine._write_helpers import check_column_kind
+    from .._io_engine._write_helpers import check_column_kind, text_bytes_for_format
 
     normalized: dict[str, Any] = {}
     expected_rows: Optional[int] = None
     stored: list[str] = []
     for name, value in rows.items():
         col_name = str(name)
+        value = text_bytes_for_format(value, tform_map.get(col_name))
         check_column_kind(
             col_name, value, tform_map.get(col_name), ascii_table=ascii_table
         )

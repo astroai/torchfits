@@ -147,6 +147,14 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   and complex values given another fixed-width format raise `TypeError`
   (1.4.0 wrote two rows per row; see
   [Complex columns](api-tables.md#tableread)).
+- A string column read with `read_torch` (a `(rows, w)` `uint8` byte
+  matrix) is written as text under a character format: its `schema=` or
+  `format=` one, or the column's `TFORMn` in `header=`, on every writer,
+  column write and row mutation. 1.4.0 wrote it as a `wB` byte column
+  (`table.write`, `torchfits.write`, `table.writer`, an `HDUList`), and
+  failed on it in an ASCII table, a column write ("string dtype is not
+  supported") and a row mutation; so a table read with `read_torch` and
+  written back under its header lost its strings.
 - A column of nulls only (`None` or `pandas.NA` in a list, tuple, object
   array or pandas `object` or `string` column; an Arrow `null` or polars
   `Null` column) is the nulls of its column's format on every writer: the

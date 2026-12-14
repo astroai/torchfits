@@ -28,7 +28,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NoReturn, Optional, Self
 
-from .._native_arrays import is_tensor
+from .._native_arrays import dtype_name, is_tensor
 
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
@@ -494,6 +494,9 @@ class _StreamTableWriter(TableWriter):
         # Each column's TFORM as the first batch laid it out: a later batch
         # holds values of a kind it stores (check_column_kind).
         self._tforms: dict[str, str] = {}
+        # Byte-matrix columns of a character format, written as text
+        # (text_byte_formats): fixed by the first batch.
+        self._text_formats: Optional[dict[str, str]] = None
         self._pending_empty: Optional[dict[str, Any]] = None
         self._append_hdu = append
         self._hdu = 1
@@ -1062,6 +1065,27 @@ class _StreamTableWriter(TableWriter):
         names = list(cols)
         if not names:
             raise ValueError("a batch must have at least one column")
+        if self._text_formats is None:
+            self._text_formats = {}
+            if any(
+                getattr(value, "ndim", 0) == 2 and dtype_name(value) == "uint8"
+                for value in cols.values()
+            ):
+                # (Only then: _begin names the header's columns once.)
+                from .._io_engine._write_helpers import (
+                    _aligned_table_header,
+                    text_byte_formats,
+                )
+
+                self._text_formats = text_byte_formats(
+                    cols,
+                    self._schema,
+                    _aligned_table_header(self._caller_header, names),
+                )
+        if self._text_formats:
+            from .._io_engine._write_helpers import _char_matrices_as_strings
+
+            cols = _char_matrices_as_strings(cols, self._text_formats)[0]
         expected = self._columns or (
             list(self._pending_empty) if self._pending_empty is not None else None
         )

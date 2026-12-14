@@ -12,6 +12,7 @@ from ._cell_shape import flatten_cells
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
     check_column_kind,
+    text_bytes_for_format,
     null_only_rows,
     nulls_for_format,
     split_logical_nulls,
@@ -199,6 +200,7 @@ def insert_column(
         )
     )
     _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
+    values = text_bytes_for_format(values, fmt)  # (read_torch's strings)
     check_column_kind(name, values, fmt, ascii_table=ascii_table)
     nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
     if nulls is not None and tnull is None and format is None:
@@ -333,6 +335,7 @@ def replace_column(
     if not fmt:
         fmt = _infer_column_format_for_insert(name, values, ascii_table=ascii_table)
     _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
+    values = text_bytes_for_format(values, fmt)  # (read_torch's strings)
     check_column_kind(name, values, fmt, ascii_table=ascii_table)
     nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
     keeps_scaling = tscal is None and tzero is None

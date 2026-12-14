@@ -712,9 +712,18 @@ row mutation or `replace_column` writes into. A fixed-width format takes a
 value per row, or a cell of its repeat per row (cells of one length are its
 rows, as one `(rows, r)` array). Cells of different lengths go only in a
 variable-length (`P`/`Q`) column, whose cells take elements of the kind its
-code takes (a `PA` cell `uint8` bytes too, a `PB` cell text too); a value
-per row is a cell of one value, the rows of a 2-D array or tensor are its
-cells, and a masked, `None` or `pandas.NA` value is an empty cell. An ASCII
+code takes (a `PA` cell `uint8` bytes too, a `PB` cell text too). A
+character format also takes a `(rows, w)` `uint8` byte matrix of text, how
+`read_torch` returns a string column; so does the column's character
+`TFORMn` in `header=` (a binary `wA`, an ASCII `Aw`) on `table.write`,
+`torchfits.write`, `table.writer` and an `HDUList`, so a table read with
+`read_torch` and written back under its header keeps its strings (bytes
+that are not printable ASCII stay a `wB` byte column under a header's
+`TFORMn`). torchfits 1.4.0 wrote such a matrix as a `wB` byte column, and
+failed on it in an ASCII table, a column write and a row mutation. Under a
+variable-length format, a value per row is a cell of one value, the rows of
+a 2-D array or tensor are its cells, and a masked, `None` or `pandas.NA`
+value is an empty cell. An ASCII
 table takes no cells. Nulls are of no kind. A list of values of several
 kinds is of the kind NumPy makes of it: text with anything is text
 (`[1, "a"]` under `4A` is `"1"` and `"a"`), complex values with real ones
