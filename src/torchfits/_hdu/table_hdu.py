@@ -844,6 +844,7 @@ class TableHDU:
 
         from .._io_engine._write_helpers import _fold_key_comments
         from ..fits_schema import iter_table_columns, remap_table_column_cards
+        from .card import written_keys
 
         # from_fits keeps read_torch's KEY_COMMENT entries: they become card
         # comments before the cards are renumbered, so each moves with its
@@ -854,7 +855,14 @@ class TableHDU:
         # column cards (TUNITn, TNULLn, TDISPn, ...) onto the written columns
         # by name, and drop those of columns no longer present.
         old_names = {col.index: col.name for col in iter_table_columns(header)}
-        if old_names:
+        # Only a header that names its columns (TFIELDS or TTYPEn) is
+        # renumbered by name. A hand-built one annotating the written columns
+        # by position (TDIM3 and TUNIT3, no TTYPE3) named column 3 "COL3",
+        # which is not written, and lost its cards, as in 1.4.0; table.write
+        # keeps them.
+        if old_names and written_keys(
+            header, frozenset({"TFIELDS", *(f"TTYPE{i}" for i in old_names)})
+        ):
             header = Header(
                 remap_table_column_cards(header.cards, old_names, list(payload))
             )

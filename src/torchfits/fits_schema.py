@@ -186,6 +186,9 @@ def table_column_names(header: Mapping[str, Any]) -> list[str]:
     return [name for _idx, name, _tform, _tdim in _iter_tfields_indexed(header)]
 
 
+_CARD_SCAN_RE = re.compile(r"(TTYPE|TFORM|TDIM)([0-9]{1,3})\Z")
+
+
 def _iter_tfields_indexed(
     header: Mapping[str, Any],
 ) -> Iterator[tuple[int, str, str, str | None]]:
@@ -222,22 +225,15 @@ def _iter_tfields_indexed(
     name_by_idx: dict[int, str] = {}
     tform_by_idx: dict[int, str] = {}
     tdim_by_idx: dict[int, str] = {}
+    by_stem = {"TTYPE": name_by_idx, "TFORM": tform_by_idx, "TDIM": tdim_by_idx}
     for key, value in header.items():
         if not isinstance(key, str):
             continue
-        key_u = key.upper()
-        if key_u.startswith("TTYPE"):
-            suffix = key_u[5:]
-            if suffix.isdigit():
-                name_by_idx[int(suffix)] = str(value)
-        elif key_u.startswith("TFORM"):
-            suffix = key_u[5:]
-            if suffix.isdigit():
-                tform_by_idx[int(suffix)] = str(value)
-        elif key_u.startswith("TDIM"):
-            suffix = key_u[4:]
-            if suffix.isdigit():
-                tdim_by_idx[int(suffix)] = str(value)
+        # As written: " TDIM2" and "HIERARCH TTYPE2" are those cards, and
+        # "TDIM\u0662" (a non-ASCII digit) none, as the writers have it.
+        match = _CARD_SCAN_RE.match(written_key_name(key))
+        if match is not None:
+            by_stem[match.group(1)][int(match.group(2))] = str(value)
 
     all_indices = (
         set(name_by_idx.keys()) | set(tform_by_idx.keys()) | set(tdim_by_idx.keys())

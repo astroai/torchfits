@@ -574,3 +574,25 @@ def test_a_selected_table_writes_an_extname_set_in_any_spelling(tmp_path, key):
     # any spelling is the one written. "extname" lost to the earlier card.
     header = _selected_table_header(tmp_path, key, "SCI")
     assert header["EXTNAME"] == "SCI"
+
+
+@pytest.mark.parametrize("key", ["TDIM3", "tdim3", " TDIM3", "HIERARCH TDIM3"])
+def test_a_table_hdu_keeps_column_cards_given_by_position(tmp_path, key):
+    # A hand-built header that annotates the written columns by position
+    # (TDIM3 and TUNIT3, no TTYPE3) is written as table.write writes it.
+    # TableHDU.to_fits renumbered it by name, and column 3, named "COL3"
+    # from its TDIM3 card, is not written: the plain and lowercase spellings
+    # lost both cards (as in 1.4.0), the padded and HIERARCH ones kept them.
+    from torchfits.hdu import TableHDU
+
+    data = {
+        "a": np.arange(3, dtype=np.int16),
+        "b": np.arange(3.0),
+        "c": np.arange(6, dtype=np.int32).reshape(3, 2),
+    }
+    header = torchfits.Header([(key, "(2)", ""), ("TUNIT3", "km", "")])
+    out = str(tmp_path / "t.fits")
+    TableHDU(dict(data), header=header).to_fits(out)
+    written = torchfits.read_header(out, hdu=1)
+    assert (written.get("TDIM3"), written.get("TUNIT3")) == ("(2)", "km")
+    assert torchfits.read(out, hdu=1)["c"].tolist() == data["c"].tolist()
