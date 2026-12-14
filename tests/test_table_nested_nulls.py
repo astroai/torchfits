@@ -443,14 +443,15 @@ def test_the_native_writers_take_the_null_mask_as_an_argument(tmp_path):
         cpp.write_fits_table(path, {"F": values}, {}, True, logical_nulls={"G": mask})
 
 
-def test_a_users_masked_boolean_array_is_written_as_its_values(tmp_path):
-    """astropy and fitsio write a masked boolean column's values, mask
-    ignored; torchfits does too (its own null carrier is a private type)."""
+def test_a_users_masked_boolean_array_writes_its_masked_elements_as_nulls(tmp_path):
+    """A masked element is a null on every writer (test_table_null_inputs.py):
+    in a boolean column the FITS logical null, byte 0. torchfits 1.4.0 wrote
+    the element's value, as astropy and fitsio do (they ignore the mask)."""
     path = str(tmp_path / "masked.fits")
     T.write(
         path, {"F": np.ma.masked_array([True, True, False], mask=[False, True, False])}
     )
-    assert _data_unit(path, 3) == b"TTF"
+    assert _data_unit(path, 3) == b"T\0F"
 
 
 @pytest.mark.parametrize(

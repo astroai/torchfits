@@ -90,11 +90,45 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
 - A null written to an ASCII table is its column's `TNULLn` text, on every
   writer (see [Nulls in an ASCII table](api-tables.md#nulls-in-an-ascii-table)):
   `schema=` and `insert_column` take a text `TNULLn` such as `'NULL'`, an
-  integer column with nulls and no `TNULLn` gets one, and a floating-point
-  column with nulls and no `TNULLn` raises `ValueError`, as does an
-  infinite value. 1.4.0 refused a text `TNULLn`, wrote a NaN from
+  integer column with nulls and no `TNULLn` gets one from `table.write` and
+  `table.writer` (the row and column mutations raise `ValueError`), and a
+  floating-point column with nulls and no `TNULLn` raises `ValueError`, as
+  does an infinite value. 1.4.0 refused a text `TNULLn`, wrote a NaN from
   `append_rows` or `update_rows` as the text `nan`, after which the table
   no longer read, and refused NaN in `table.write`.
+- Null cells are nulls on every table writer (`table.write`,
+  `torchfits.write`, an `HDUList`'s tables, `table.writer`, the row
+  mutations, `insert_column`, `replace_column`): a masked element (NumPy
+  masked array, astropy `MaskedColumn`), `None` or `pandas.NA` among
+  numbers, `None`, `pandas.NA` or NaN among strings, a pandas / polars null
+  and an Arrow null (see [Null cells](api-tables.md#tablewrite)). 1.4.0
+  wrote a masked element as its underlying value (a masked boolean too: it
+  is now the logical null, which every reader reads as `False`), wrote
+  `pandas.NA` among strings as the text `<NA>`, refused a pandas `string`
+  column with nulls, and its row mutations refused `None` and Arrow nulls.
+  An integer column stores them as its `TNULL`; the mutations raise
+  `ValueError` for a column without one, and `table.write` keeps an `int64`
+  column with values past 2^53 as integers under a `TNULL` it picks (1.4.0
+  rounded them through float64). `table.write` writes a polars integer
+  column with nulls as float64, as a pandas or Arrow one (1.4.0: float32
+  for 8- and 16-bit ones), and `table.writer` writes a pandas or polars one
+  as integers under a `TNULL` it picks, as an Arrow one (1.4.0: float).
+- Booleans written by the row mutations or a column rewrite into a column
+  that is neither logical (`L`) nor bit (`X`) raise `TypeError` before
+  anything is written; 1.4.0 raised `RuntimeError` ("not a logical (L)
+  column"). `table.writer` refuses a later batch's masked booleans for an
+  integer column (`TypeError`); 1.4.0 wrote them as 1.
+- The row mutations take what `table.write` takes: `rows=` may be a pandas
+  or polars DataFrame or an astropy `Table`, and a column a pandas or polars
+  Series or an Arrow array. 1.4.0 refused a DataFrame, and took a Series or
+  Arrow array given for a string column as a single row.
+- A NaN written to an integer column is a null: its `TNULL`.
+  `table.write` with an integer `format` in `schema=`, the row mutations
+  and `replace_column` stored it in 1.4.0 as an arbitrary integer
+  (`-2147483648` for `J`) whatever the `TNULL`, the row mutations with a
+  warning that it "will become undefined". An infinity for an integer
+  column raises `ValueError` (1.4.0 warned, wrote it as the `TNULL` in a
+  scaled `replace_column`, or failed with an opaque `RuntimeError`).
 - `TFORM U` and `TFORM V` columns are 2- and 4-byte unsigned integers and
   read as `uint16` and `uint32` on every path; `where=` filters compare them
   unsigned. 1.4.0 read a `U` value of 40000 as -25536. `PU`, `PV` and `PW`
@@ -120,7 +154,11 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   does; 1.4.0 truncated before scaling and refused some valid values.
 - Bit (`X`) columns ignore `TNULL`, which applies to integer columns. 1.4.0
   read zero bits as nulls from `table.read`, and every bit as `True` when
-  `TSCAL` was also present.
+  `TSCAL` was also present. Floating-point, complex, logical and string
+  columns of a binary table ignore it too: 1.4.0's `table.read` read a
+  float column's values equal to its `TNULLn` card as nulls (`read_torch`
+  and astropy did not). The writers refuse a `tnull` for such a column, and
+  a rewrite (`insert_column`, `replace_column`, ...) drops the card.
 - String cells with blanks before trailing NULs (`'ab '` and a NUL) read
   trimmed, as `'ab'`, on the ASCII and UTF-8 paths too, so `where=`
   equality matches them.

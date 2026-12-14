@@ -107,6 +107,30 @@ def _canonical_column(value: Any) -> Any:
     return np.asarray(value)
 
 
+def _null_marked_arrow(value: Any) -> Any:
+    """Batch column *value* as an Arrow array with nulls when it marks null
+    cells (a masked array, a list of numbers with ``None``:
+    :func:`null_marked_column`), vector and N-D cells as nested fixed-size
+    lists; None for any other column."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import is_logical_nulls, null_marked_column
+
+    marked = null_marked_column(value)
+    if not isinstance(marked, np.ma.MaskedArray) or is_logical_nulls(marked):
+        return None
+    mask = np.ma.getmaskarray(marked)
+    if not mask.any():
+        return None
+    import pyarrow as pa
+
+    data = np.asarray(marked.data)
+    arr = pa.array(data.reshape(-1), mask=mask.reshape(-1))
+    for size in reversed(data.shape[1:]):
+        arr = pa.FixedSizeListArray.from_arrays(arr, int(size))
+    return arr
+
+
 def _column_kind(value: Any) -> tuple[Any, ...]:
     """``("num", dtype, cell_shape)``, ``("str",)`` or ``("vla", dtype)``."""
     import numpy as np
@@ -639,6 +663,36 @@ class _StreamTableWriter(TableWriter):
             self._auto_tnull[name] = int(sentinel)
         return filled
 
+    def _keep_picked_tnulls(
+        self, flat: dict[str, Any], schema: Optional[dict[str, Any]]
+    ) -> None:
+        """Keep the TNULL the first batch's write picked for a floating-point
+        column with NaN stored in an integer TFORM (``_integer_format_nulls``):
+        later batches store their NaN under it, and one holding it as a value
+        is refused (``_check_auto_tnull``)."""
+        from .._io_engine._write_helpers import _column_dtype_kind
+
+        given = self._schema or {}
+        picked = {}
+        for name, meta in (schema or {}).items():
+            before = given.get(name) or {}
+            tnull = (meta or {}).get("tnull")
+            if (
+                tnull is None
+                or before.get("tnull") is not None
+                or before.get("null") is not None
+                or name in self._auto_tnull
+                or _column_dtype_kind(flat.get(name)) != "f"
+            ):
+                continue
+            picked[name] = int(tnull)
+        if picked:
+            merged = {str(k): dict(v or {}) for k, v in given.items()}
+            for name, tnull in picked.items():
+                merged.setdefault(name, {})["tnull"] = tnull
+                self._auto_tnull[name] = tnull
+            self._schema = merged
+
     def _check_auto_tnull(self, name: str, values: Any) -> None:
         """A value equal to an automatic TNULL would read back as null."""
         import numpy as np
@@ -662,8 +716,12 @@ class _StreamTableWriter(TableWriter):
                 return  # the column's type cannot hold the sentinel at all
             hit = bool(pc.any(pc.equal(values, probe)).as_py())
         else:
-            arr = np.asarray(values)
-            hit = arr.dtype.kind in "iu" and bool((arr == tnull).any())
+            arr = values.numpy() if hasattr(values, "numpy") else np.asarray(values)
+            if arr.dtype.kind == "f":
+                # Stored in an integer TFORM: truncated, as CFITSIO does.
+                hit = bool((np.trunc(arr[~np.isnan(arr)]) == tnull).any())
+            else:
+                hit = arr.dtype.kind in "iu" and bool((arr == tnull).any())
         if hit:
             raise ValueError(
                 f"column {name!r} holds the value {tnull}, which this stream "
@@ -681,22 +739,35 @@ class _StreamTableWriter(TableWriter):
         if hasattr(batch, "column_names") and hasattr(batch, "column"):
             return self._arrow_columns(batch)
         if isinstance(batch, Mapping):
-            out = {str(k): _canonical_column(v) for k, v in batch.items()}
+            cols = {str(k): v for k, v in batch.items()}
         else:
             from .._io_engine._write_helpers import _normalize_table_input
 
-            cols = _normalize_table_input(batch)
-            if not isinstance(cols, dict):
+            given = _normalize_table_input(batch)
+            if not isinstance(given, dict):
                 raise TypeError(
                     "each batch must be a pyarrow RecordBatch/Table, a column "
                     f"dictionary, or a dataframe; got {type(batch).__name__}"
                 )
-            out = {str(k): _canonical_column(v) for k, v in cols.items()}
-        for name, value in out.items():
-            self._check_auto_tnull(name, value)
+            cols = {str(k): v for k, v in given.items()}
+        names = list(cols)
+        out: dict[str, Any] = {}
+        for name, value in cols.items():
+            nulls = _null_marked_arrow(value)
+            if nulls is not None:
+                # Null cells go the way an Arrow batch's go: one TNULL for
+                # the stream, chosen by its first batch.
+                import pyarrow as pa
+
+                out[name] = self._arrow_columns(pa.table({name: nulls}), names)[name]
+                continue
+            out[name] = _canonical_column(value)
+            self._check_auto_tnull(name, out[name])
         return out
 
-    def _arrow_columns(self, batch: Any) -> dict[str, Any]:
+    def _arrow_columns(
+        self, batch: Any, all_names: Optional[list[str]] = None
+    ) -> dict[str, Any]:
         """Arrow batch -> columns, with the one-shot writer's null handling.
 
         Float nulls become NaN and string nulls blank, as ``table.write``
@@ -709,15 +780,15 @@ class _StreamTableWriter(TableWriter):
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        from .._io_engine._write_helpers import (
-            _arrow_column_values,
-            arrow_integer_nulls_masked,
-        )
+        from .._io_engine._write_helpers import _arrow_column_values
         from ..fits_schema import _ASCII_INTEGER_TNULL_RE
 
         names = [str(n) for n in batch.column_names]
         if len(set(names)) != len(names):
             raise ValueError(f"batch has duplicate column names: {names}")
+        # The batch's columns, which the header's column cards align to (a
+        # dict batch hands its null-marked columns here one at a time).
+        header_names = all_names if all_names is not None else names
         out: dict[str, Any] = {}
         for i, name in enumerate(names):
             col = batch.column(i)
@@ -729,15 +800,13 @@ class _StreamTableWriter(TableWriter):
                 self._check_auto_tnull(name, col)
                 header_tnull = None
                 if col.null_count and self._ascii:
-                    tnull = self._ascii_tnull(name, names)
+                    tnull = self._ascii_tnull(name, header_names)
                     if tnull is not None and (
                         _ASCII_INTEGER_TNULL_RE.fullmatch(str(tnull)) is None
                     ):
                         # A null string such as 'NULL': the null fields are
                         # written as its text (_ascii_null_cells).
-                        out[name] = arrow_integer_nulls_masked(pa.table({name: col}))[
-                            name
-                        ]
+                        out[name] = _arrow_column_values(col, batch.schema.field(i))
                         continue
                     if tnull is not None and self._user_tnull(name) is None:
                         # The header's card: the column's TNULL unless a
@@ -936,6 +1005,7 @@ class _StreamTableWriter(TableWriter):
             # An ASCII column's TNULLn: the text its null fields are written as.
             header=self._caller_header if self._ascii else None,
         )
+        self._keep_picked_tnulls(flat, schema)
         # A schema (the caller's, or the TDIM of N-D cells) may lay out what
         # the native writer would not infer on its own.
         if (

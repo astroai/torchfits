@@ -29,10 +29,18 @@ from .._table.write import (
 )
 
 from ._mutation_coerce import (
+    _apply_column_nulls,
+    _check_tnull_column,
+    _column_null_cells,
     _column_scaling_map,
     _coerce_rows_from_arrow,
     _exact_int_list,
     _infer_column_format_for_insert,
+    _is_logical_tform,
+    _refuse_booleans,
+    _split_null_cells,
+    _widened_for_nulls,
+    _with_null_placeholders,
     _mutation_cache_barrier,
     _normalize_column_values_for_format,
     _normalize_mutation_rows,
@@ -142,6 +150,17 @@ def insert_column(
         if str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
         else "binary"
     )
+    ascii_table = table_type == "ascii"
+    # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
+    # integer column): see _apply_column_nulls.
+    values, nulls = _split_null_cells(
+        name,
+        values,
+        _is_logical_tform(format) if format is not None else 0,
+        booleans=format is None,
+    )
+    if nulls is not None and format is None and tnull is None and not ascii_table:
+        values, nulls = _widened_for_nulls(values, nulls)
     # (nrows, *cell) values are stored flat with TDIM.
     values, cell_tdim = flatten_cells(name, values, dim)
     if dim is None:
@@ -150,11 +169,18 @@ def insert_column(
     fmt = (
         str(format).strip().upper()
         if format is not None
-        else _infer_column_format_for_insert(
-            name, values, ascii_table=table_type == "ascii"
-        )
+        else _infer_column_format_for_insert(name, values, ascii_table=ascii_table)
     )
+    _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
+    _refuse_booleans(name, values, fmt)
+    nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
+    if nulls is not None:
+        values = _with_null_placeholders(values, nulls, 0.0)
     normalized_values = _normalize_column_values_for_format(name, values, fmt, num_rows)
+    if nulls is not None:
+        normalized_values = _apply_column_nulls(
+            name, normalized_values, nulls, fmt, tnull, ascii_table=ascii_table
+        )
 
     existing_data = _read_table_for_rewrite(path, target_hdu, columns)
     existing_data.update(_scaled_columns_as_stored(path, target_hdu, header_map))
@@ -228,10 +254,6 @@ def replace_column(
         )
 
     num_rows = _naxis2_row_count(header_map, path)
-    values, cell_tdim = flatten_cells(name, values, dim)
-    if dim is None:
-        dim = cell_tdim
-
     existing_schema = _extract_table_schema_from_header(header_map, columns)
     existing_meta = dict(existing_schema.get(name, {}))
     fmt = (
@@ -244,6 +266,15 @@ def replace_column(
         if str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
         else "binary"
     )
+    ascii_table = table_type == "ascii"
+    # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
+    # integer column): see _apply_column_nulls.
+    values, nulls = _split_null_cells(
+        name, values, _is_logical_tform(fmt), booleans=not fmt
+    )
+    values, cell_tdim = flatten_cells(name, values, dim)
+    if dim is None:
+        dim = cell_tdim
     reset_scaling = False
     if format is None and float(existing_meta.get("bzero") or 0.0) == 2.0**63:
         # A uint64 column: keep a Python int list exact (numpy makes it float).
@@ -261,9 +292,16 @@ def replace_column(
         for key in ("bzero", "bscale", "tnull"):
             existing_meta.pop(key, None)
     if not fmt:
-        fmt = _infer_column_format_for_insert(
-            name, values, ascii_table=table_type == "ascii"
-        )
+        fmt = _infer_column_format_for_insert(name, values, ascii_table=ascii_table)
+    _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
+    _refuse_booleans(name, values, fmt)
+    nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
+    keeps_scaling = tscal is None and tzero is None
+    if nulls is not None:
+        # A null cell's placeholder value: one of the others, else the one
+        # stored as 0 (TZERO, when the values are physical).
+        fill = float(existing_meta.get("bzero") or 0.0) if keeps_scaling else 0.0
+        values = _with_null_placeholders(values, nulls, fill)
 
     vla_dtype = None
     info = parse_tform(fmt)
@@ -277,18 +315,27 @@ def replace_column(
     normalized_values = _normalize_column_values_for_format(
         name, values, fmt, num_rows, vla_dtype=vla_dtype
     )
-    if tscal is None and tzero is None:
+    if keeps_scaling:
         # The column keeps its TSCAL/TZERO: values are physical, as a read
         # returns them and update_rows takes them.
-        scaling = dict(existing_meta)
-        if tnull is not None:
-            scaling["tnull"] = tnull
         normalized_values = _physical_to_stored_column(
             name,
             normalized_values,
             fmt,
-            scaling,
-            ascii_table=table_type == "ascii",
+            existing_meta,
+            ascii_table=ascii_table,
+        )
+    if nulls is not None:
+        # The column's TNULL, in the domain of the values the rewrite gets
+        # (the unsigned conventions': a value; any other scaled column's: a
+        # stored code).
+        normalized_values = _apply_column_nulls(
+            name,
+            normalized_values,
+            nulls,
+            fmt,
+            tnull if tnull is not None else existing_meta.get("tnull"),
+            ascii_table=ascii_table,
         )
 
     table_header = _rewrite_table_header(path, target_hdu, header_map, columns)
@@ -540,6 +587,7 @@ def update_rows(
         unsigned_names,
         scaling,
         ascii_table=not _is_binary_table(header_map),
+        tnull_map=_column_tnull_map(header_map),
     )
     if expected_rows is None:
         return

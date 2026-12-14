@@ -155,12 +155,6 @@ def _write_single_table(
     # column keeps its fixed TFORM instead of turning variable-length.
     data, schema = fill_table_cell_nulls(data, schema)
     table_kind = str(table_type).lower().strip()
-    if table_kind == "ascii":
-        from .._io_engine._write_helpers import arrow_integer_nulls_masked
-
-        # An integer column with nulls keeps its integer field (the binary
-        # writer widens it to float64).
-        data = arrow_integer_nulls_masked(data)
     data = _normalize_table_input(data)
     if not isinstance(data, dict) or not data:
         raise ValueError(
@@ -673,8 +667,14 @@ def _extract_table_schema_from_header(
     header_map: dict[str, Any], columns: list[str]
 ) -> dict[str, dict[str, Any]]:
     from .._int_codes import OFFSET_CONVENTION
-    from ..fits_schema import decoded_tnull, unsigned_column_dtype_names_from_header
+    from ..fits_schema import (
+        NON_INTEGER_TFORM_CODES,
+        decoded_tnull,
+        parse_tform,
+        unsigned_column_dtype_names_from_header,
+    )
 
+    binary_table = str(header_map.get("XTENSION", "")).strip().upper() != "TABLE"
     name_by_idx = _column_name_index_map(header_map)
     index_by_name = {name: idx for idx, name in name_by_idx.items()}
     unsigned = unsigned_column_dtype_names_from_header(header_map)
@@ -694,6 +694,15 @@ def _extract_table_schema_from_header(
         if tdim is not None:
             meta["dim"] = str(tdim)
         tnull = header_map.get(f"TNULL{idx}")
+        if (
+            tnull is not None
+            and binary_table
+            and (parse_tform(str(tform or "")).code or "") in NON_INTEGER_TFORM_CODES
+        ):
+            # Not the column's: only an integer column has a TNULL, and the
+            # writers refuse one on any other (_check_stored_tnull). The
+            # rewrite drops the card.
+            tnull = None
         if tnull is not None and _text_tnull(header_map, tnull):
             # An ASCII null string ('NULL'): the text the writer writes the
             # column's null fields as (_rewrite_table_header keeps its card).

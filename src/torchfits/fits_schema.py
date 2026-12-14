@@ -545,6 +545,11 @@ def ascii_null_field_value(tform: Any, tnull: Any) -> Any:
     return tnull  # unreachable: the last range has no width limit
 
 
+# Binary-table TFORM codes of columns with no TNULL (FITS 4.0, 7.3.2: only
+# integer columns have one).
+NON_INTEGER_TFORM_CODES = frozenset("EDCMLAX")
+
+
 def decoded_tnull(
     tnull: Any,
     tform: Any,
@@ -562,8 +567,12 @@ def decoded_tnull(
     columns decode a TNULL cell to NaN, so the sentinel is NaN. A non-integer
     TNULL (ASCII-table null strings) is returned unchanged, unless
     *ascii_table*: then it is the value the column's null fields read as
-    (:func:`ascii_null_field_value`; NaN in a scaled column). A bit (``X``)
-    column has no undefined value, so its TNULL is ignored (None).
+    (:func:`ascii_null_field_value`; NaN in a scaled column). In a binary
+    table only an integer column (``B``/``I``/``J``/``K``, fixed or
+    variable-length) has a TNULL: a floating-point or complex column's null
+    is NaN, a logical column's its null byte, and a string or bit (``X``)
+    column has none, so their TNULL is ignored (None), as CFITSIO and
+    astropy ignore it.
 
     *unsigned* says whether the column follows an unsigned convention; None
     works it out from TFORM and TZERO, which is right for a binary table only
@@ -578,8 +587,8 @@ def decoded_tnull(
     if tnull is None:
         return None
     code = parse_tform(str(tform or "")).code or ""
-    if code == "X":
-        return None  # bit columns have no undefined value
+    if code == "X" or (not ascii_table and code in NON_INTEGER_TFORM_CODES):
+        return None  # no integer null: the TNULL is not the column's
     scal = float(tscal) if tscal not in (None, "") else 1.0
     zero = float(tzero) if tzero not in (None, "") else 0.0
     if ascii_table:

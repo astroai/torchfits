@@ -114,7 +114,7 @@ torchfits.table.read(
 | `decode_errors` | `str` | `"strict"` | `"strict"`, `"replace"` or `"ignore"`; see below |
 | `strip` | `bool` | `True` | Strip trailing spaces on strings |
 | `include_fits_metadata` | `bool` | `False` | Attach FITS column metadata on the Arrow schema |
-| `apply_fits_nulls` | `bool` | `True` | Honor `TNULL` as nulls |
+| `apply_fits_nulls` | `bool` | `True` | Honor `TNULL` as nulls (in a binary table, of integer columns: a `TNULLn` on a floating-point, logical, string or bit column is not FITS and is ignored, as CFITSIO and astropy ignore it) |
 | `backend` | `str` | `"auto"` | `"auto"`, `"cpp"`, or `"torch"` |
 | `shape_cells` | `bool` | `False` | Read a column with a multi-axis `TDIMn` as N-D cells; see [N-D cells](#n-d-cells-tdim) |
 | `time_columns` | `True`, `str`, `list[str]` or `None` | `None` | Read FITS time columns as Arrow timestamps; see [Time columns](#time-columns) |
@@ -577,7 +577,9 @@ torchfits.table.write(path, data, *, schema=None, header=None,
   from `uint16`/`uint32`/`uint64`/`int8` data: torchfits stores it with the
   standard `TZERO` offset, so give `tnull` as a value of that dtype (for
   example `65535` for `uint16`) and it is written as `65535 - 32768`.
-  A `tnull` outside the dtype's range raises `ValueError`.
+  A `tnull` outside the dtype's range raises `ValueError`, and so does a
+  `tnull` for a binary-table column that is not an integer one (only an
+  integer column has a `TNULL`; a floating-point column's null is NaN).
 - A `tnull` that is not an integer (or an integer string), and a `bscale` /
   `bzero` that is not a finite number, raise `ValueError` naming the field;
   so do the `tnull=` / `tscal=` / `tzero=` arguments of `insert_column` and
@@ -674,10 +676,29 @@ torchfits.table.write(
 )
 ```
 
+**Null cells** are the same on every writer: a masked element (a NumPy
+masked array, an astropy `MaskedColumn`), `None` or `pandas.NA` among
+numbers in a list or object array, `None`, `pandas.NA` or NaN among strings
+(how pandas marks a missing string), a null of a pandas nullable, pandas
+`string` or polars column, and an Arrow null. A floating-point or complex column stores them as
+NaN, a boolean one as the FITS logical null (see below), a string one as
+blanks. An integer column stores them as its `TNULLn`: the `null`/`tnull`
+in `schema=`; without one, a column of one value per row whose values
+float64 holds exactly is written as float64 with NaN (as an Arrow integer
+column with nulls always was), and any other keeps its integers under a
+`TNULLn` it never holds, picked as [`table.writer`](#tablewriter) picks one
+(an `int64` column with values past `2**53` is not rounded). A
+floating-point column given an integer `format` in `schema=` stores its NaN
+elements as that column's `TNULLn` (given, else picked), and an infinity
+there raises `ValueError`; CFITSIO stored a NaN as an arbitrary integer
+(`-2147483648` in a `J` column) whatever the `TNULLn`. torchfits 1.4.0
+wrote a masked element as its underlying value and `pandas.NA` among strings
+as the text `<NA>`, and refused a pandas `string` column with nulls.
+
 An Arrow table or batch converts its columns as follows: a fixed-size list of
 numbers or booleans (how the readers return a vector column) is written as a
-fixed-width vector column (`TFORM rX`, with `TDIM` when nested); float nulls
-are written as NaN and string nulls as blanks.
+fixed-width vector column (`TFORM rX`, with `TDIM` when nested), and its
+nulls as above.
 
 **Nulls in vector and N-D cells** keep that fixed layout (`table.write`):
 
@@ -698,8 +719,9 @@ sentinel from `read_torch`. An integer column that uses every value of its
 dtype cannot store them this way and is written as a variable-length float
 column.
 
-**Boolean nulls** -- `None`, `pandas.NA` or NaN among booleans, in a list,
-an object array, a pandas `boolean` column or an Arrow column -- are
+**Boolean nulls** -- a masked element, `None`, `pandas.NA` or NaN among
+booleans in a list or an object array, a null of a pandas `boolean` or
+polars `Boolean` column, and an Arrow null -- are
 written as the FITS logical null, the byte `0` CFITSIO's
 `fits_write_colnull` writes: in scalar columns, and in vector and N-D cells
 of one shape (nested lists or arrays of one shape, an Arrow
@@ -717,8 +739,12 @@ without changing what any reader returns. Refused, naming the column:
 - boolean nulls written to a bit (`X`) column, which has no null value:
   `ValueError` from `table.write` and `table.writer`, `TypeError` from the
   row mutations;
-- boolean nulls written into a numeric column by the row mutations or by a
-  later `table.writer` batch: `TypeError`.
+- booleans, with nulls or without, written into a column that is neither
+  logical nor bit by the row mutations or a column rewrite, and boolean
+  nulls in a later `table.writer` batch for a numeric column: `TypeError`,
+  before anything is written (torchfits 1.4.0 raised an opaque
+  `RuntimeError` for the plain booleans, and its `table.writer` wrote a
+  later batch's masked booleans as 1).
 
 A list of 1-D arrays (or an Arrow list column) is written as a
 variable-length column (`TFORM = '1P<code>'`, such as `1PD` for `float64`
@@ -745,9 +771,9 @@ writer of an ASCII table writes the null cells of a numeric column so:
 `table.write`, `table.writer`, `append_rows`, `insert_rows` and
 `update_rows` (and an omitted column of `append_rows` / `insert_rows`),
 `insert_column` and `replace_column`. A cell is null when the input marks
-it (a NaN in a floating-point column, and for `table.write` and
-`table.writer` a masked element or an Arrow null) or holds what the readers
-return for a null field: the column's `TNULLn` when it is an integer, or
+it (a NaN, or a null cell as [above](#tablewrite): a masked element, `None`
+among numbers, an Arrow null) or holds what the readers return for a null
+field: the column's `TNULLn` when it is an integer, or
 under any other `TNULLn` a signed dtype's minimum, which
 [`read_torch`](#tableread_torch) gives such a field in an integer column. A
 table read with `read_torch` or `table.read` and written back under its
@@ -757,10 +783,13 @@ The `TNULLn` is the column's `null`/`tnull` in `schema=` (or the `tnull=`
 of `insert_column` / `replace_column`), else the column's `TNULLn` card in
 `header=`, else, for the row mutations, the column's card in the file.
 
-- An integer column with nulls and no `TNULLn` gets one, as
-  [`table.writer`](#tablewriter) picks it: the dtype's most negative value
-  (the largest for an unsigned dtype), else the other extreme, else a value
-  just outside the range of its other cells. It keeps its `Iw` field.
+- An integer column with nulls and no `TNULLn` gets one from `table.write`
+  and `table.writer`, as [`table.writer`](#tablewriter) picks it: the
+  dtype's most negative value (the largest for an unsigned dtype), else the
+  other extreme, else a value just outside the range of its other cells. It
+  keeps its `Iw` field. The row and column mutations do not make one up:
+  they raise `ValueError` (give `insert_column` / `replace_column` a
+  `tnull=`).
 - A floating-point column with nulls and no `TNULLn` raises `ValueError`:
   give it one (`schema={"FLUX": {"null": "NULL"}}`), or write a binary
   table, which stores NaN.
@@ -824,10 +853,12 @@ with torchfits.table.writer(
   into it is not) and the same cell shape. String widths are fixed too: a longer string raises `ValueError`
   naming the column -- pass `schema={"NAME": {"format": "32A"}}` to size it
   up front.
-- **Nulls.** As `table.write()`: float nulls become NaN, string nulls
-  blanks. An integer column cannot widen to float mid-stream the way the
-  one-shot writer widens a nullable integer column, so its nulls are stored
-  as a `TNULL` sentinel and read back as nulls. `schema={"ID": {"tnull": -1}}`
+- **Nulls.** The null cells of `table.write()` (masked elements, `None`
+  among numbers, pandas / polars / Arrow nulls): float nulls become NaN,
+  string nulls blanks. An integer column cannot widen to float mid-stream the
+  way the one-shot writer widens a nullable integer column, so its nulls are
+  stored as a `TNULL` sentinel and read back as nulls; so are the NaN of a
+  floating-point column given an integer `format` in `schema=`. `schema={"ID": {"tnull": -1}}`
   sets it (values equal to it then read as null too). Otherwise, when the
   first batch with rows has nulls in the column, the writer picks one: the
   type's most negative value (`-2**31` for `int32`; the largest value for
@@ -1123,6 +1154,10 @@ def drop_columns(path, columns, hdu=1): ...
 `delete_rows` also takes a single row index. `insert_rows` requires the
 keyword `row=` (0-based insert index; no default).
 
+`rows` is a dict of columns (lists, NumPy arrays, tensors, pandas or polars
+Series, Arrow arrays), an Arrow table or record batch, a pandas or polars
+DataFrame, or an astropy `Table`; torchfits 1.4.0 refused a DataFrame, and
+took a Series or Arrow array given for a string column as one row.
 `append_rows` / `insert_rows` accept a subset of the columns. On a binary
 table an omitted column is filled with its undefined value: `TNULL` for an
 integer column that has one (stored as-is, so it reads back as null whatever
@@ -1131,6 +1166,22 @@ ASCII table an omitted numeric column that has a `TNULLn` gets null fields
 (its `TNULLn` text), and a NaN written to an ASCII column is a null field
 too (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Other
 omitted columns get zeros (blank strings, empty variable-length arrays).
+
+**Null cells** in `append_rows`, `insert_rows` and `update_rows` -- masked
+elements, `None` or `pandas.NA` among numbers, `None`, `pandas.NA` or NaN
+among strings, Arrow, pandas and polars nulls, and a NaN for an integer
+column -- are written as the column's null:
+NaN in a floating-point or complex column, the logical null in a logical
+one, blanks in a string one, the `TNULLn` text in an ASCII table, and in an
+integer column its `TNULL`, stored as is (it reads back as null whatever the
+column's `TSCAL` / `TZERO`). An integer column without a `TNULL` has no
+null: the call raises `ValueError` and writes nothing
+(`torchfits.update_header(path, {"TNULL3": -1}, hdu=1)` gives column 3
+one). An infinity for an integer column raises `ValueError`. A null inside a
+variable-length cell raises `ValueError`. torchfits 1.4.0 wrote a masked
+element as its underlying value and `pandas.NA` among strings as the text
+`<NA>`, refused `None` and Arrow nulls, and wrote a NaN into an integer
+column as an arbitrary integer (`-2147483648` for `J`) with a warning.
 
 `update_rows`, `append_rows` and `insert_rows` raise `ValueError`, before
 writing anything, when a value does not fit an integer column (for example
@@ -1167,10 +1218,20 @@ values, the ones a read returns, as `update_rows` does: `[1, 2, 3]` on a
 `uint16` column reads back as `[1, 2, 3]`, and on a `TSCAL = 0.5`,
 `TZERO = 10` column it is stored as `(value - 10) / 0.5` (rounded half away
 from zero for an integer TFORM). A value the column cannot hold (`70000` for
-`uint16`, a fraction for an unsigned column, NaN without a `TNULL`) raises
-`ValueError` naming the column, before anything is written. Passing `tscal=`
-or `tzero=` sets a new scaling, and the values are then the stored integers,
-as with `bscale` / `bzero` in `table.write`.
+`uint16`, a fraction for an unsigned column, an infinity for an integer
+TFORM) raises `ValueError` naming the column, before anything is written.
+Passing `tscal=` or `tzero=` sets a new scaling, and the values are then the
+stored integers, as with `bscale` / `bzero` in `table.write`.
+
+`insert_column` and `replace_column` take null cells as the row mutations
+do, NaN for an integer column included. An integer column's null is its
+`TNULL`: `tnull=`, else (`replace_column`) the column's card, in the domain
+of the values (a value of an unsigned convention, a stored integer of any
+other scaled column); without one the call raises `ValueError` -- except
+`insert_column` with neither `tnull=` nor `format=`, which writes integers
+with nulls as `table.write` does (float64 with NaN, when float64 holds the
+values). A `tnull=` outside the column's range, or for a column that is not
+an integer one, raises `ValueError`.
 
 ```python
 import numpy as np
