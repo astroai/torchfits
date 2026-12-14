@@ -1151,6 +1151,7 @@ def _where_mask_for_chunk(
     from .._table._read_schema import (
         _build_fits_metadata,
         _column_tforms_for_decode,
+        _is_ascii_table,
         _unsigned_column_dtypes,
     )
     from .._table._read_where import _where_mask_for_table
@@ -1171,6 +1172,7 @@ def _where_mask_for_chunk(
         apply_fits_nulls=True,
         column_tforms=_column_tforms_for_decode(path, hdu, pred_set, header=header),
         unsigned_dtypes=_unsigned_column_dtypes(path, hdu, pred_set, header=header),
+        ascii_table=_is_ascii_table(header),
     )
     # A pyarrow BooleanArray (the annotation says ndarray).
     mask: Any = _where_mask_for_table(

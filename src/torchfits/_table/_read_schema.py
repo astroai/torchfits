@@ -133,10 +133,12 @@ def _column_fits_metadata(header: Any, col: Any) -> dict[str, str]:
         "tscal": col.tscal,
         "tzero": col.tzero,
     }
+    # An ASCII table's empty TNULLn makes a blank field null (CFITSIO).
+    blank_null = _is_ascii_table(header) and col.tnull == ""
     out: dict[str, str] = {}
     for key in _COLUMN_FITS_META_FIELDS:
         value = values[key]
-        if value is None or value == "":
+        if value is None or (value == "" and not (key == "tnull" and blank_null)):
             continue
         out["fits_" + key] = str(value)
     return out
@@ -237,6 +239,14 @@ def _column_tforms_for_decode(
     for col in fits_schema.iter_table_columns(header, selected=selected_columns):
         out[col.name] = col.tform
     return out
+
+
+def _is_ascii_table(header: Any) -> bool:
+    """Whether *header* (None when it could not be read) is an ASCII table's."""
+    return (
+        header is not None
+        and str(header.get("XTENSION", "")).strip().upper() == "TABLE"
+    )
 
 
 def _unsigned_column_dtypes(

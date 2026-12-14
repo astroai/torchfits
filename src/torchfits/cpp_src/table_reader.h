@@ -207,6 +207,16 @@ private:
         const std::vector<int>& col_indices,
         long start_row, long num_rows,
         std::unordered_map<int, ColumnData>& result);
+    // fits_read_col skips an ASCII field that matches its column's TNULLn
+    // string, so the cell keeps what its allocation held. These give the
+    // fields *nulls* flags a value: NaN in a floating-point column, else the
+    // column's TNULLn when it is an integer of the column's dtype, else the
+    // dtype's minimum (fits_schema.decoded_tnull reads both as nulls).
+    // nan_ascii_null_fields does it again once scaling made a column float.
+    void fill_ascii_null_fields(int col_idx, native::Tensor& raw,
+                                const std::vector<char>& nulls);
+    static void nan_ascii_null_fields(native::Tensor& values,
+                                      const std::vector<char>& nulls);
 
     // --- variable-length arrays (table_reader_vla.cpp) ---
     std::vector<native::Tensor> read_vla_column(int col_idx, long start_row, long num_rows, const ColumnInfo& col);

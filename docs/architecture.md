@@ -203,6 +203,14 @@ field is converted with CFITSIO's own ASCII converters, the ones
 `fits_read_col` applies. Columns with a `TNULLn` go to the column-by-column
 path. Controlled by `TORCHFITS_TABLE_BUFFERED`.
 
+An ASCII field whose text is its column's `TNULLn` has no number, and
+`fits_read_col` without a null value leaves its cell as allocated. Those
+columns are read with `fits_read_colnull`, which flags the null fields; the
+reader then writes NaN into a flagged cell of a floating-point column (after
+scaling too), and in an integer column the `TNULLn` when it is an integer
+of the column's dtype, else the dtype's minimum. `fits_schema.decoded_tnull`
+gives the Python side the same value, so `table.read` reads them as nulls.
+
 ### Column-by-column path
 
 Uses `fits_read_col` per column. Handles VLA, BIT, complex and ASCII-table

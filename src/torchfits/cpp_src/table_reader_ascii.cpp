@@ -8,9 +8,13 @@
 // ~100 reads and trailed fitsio, which reads the same way (1.05x); reading
 // the span once makes the syscalls one per 8 MiB.
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -248,6 +252,95 @@ std::vector<int> TableReader::read_ascii_columns(
         done += rows;
     }
     return left;
+}
+
+namespace {
+
+// The integer an ASCII TNULLn spells: blanks, an optional sign and decimal
+// digits ("-5", " 42 "), as fits_schema.decoded_tnull reads an ASCII
+// table's TNULLn. 'NULL', '*' or '1.5' spell none.
+bool ascii_integer_text(const char* text, long long* out) {
+    const char* p = text;
+    while (*p == ' ') ++p;
+    const char* start = p;
+    if (*p == '+' || *p == '-') ++p;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') ++p;
+    const char* end = p;
+    while (*p == ' ') ++p;
+    if (*p != '\0') return false;
+    errno = 0;
+    char* stop = nullptr;
+    const long long value = std::strtoll(start, &stop, 10);
+    if (errno == ERANGE || stop != end) return false;
+    *out = value;
+    return true;
+}
+
+template <typename T>
+void fill_flagged(native::Tensor& tensor, const std::vector<char>& nulls, T value) {
+    T* data = tensor.data_ptr<T>();
+    const size_t n = std::min(nulls.size(), static_cast<size_t>(tensor.numel()));
+    for (size_t i = 0; i < n; ++i) {
+        if (nulls[i]) data[i] = value;
+    }
+}
+
+template <typename T>
+T integer_null(bool integer, long long value) {
+    if (integer && value >= static_cast<long long>(std::numeric_limits<T>::min()) &&
+        value <= static_cast<long long>(std::numeric_limits<T>::max())) {
+        return static_cast<T>(value);
+    }
+    return std::numeric_limits<T>::min();
+}
+
+}  // namespace
+
+void TableReader::fill_ascii_null_fields(int col_idx, native::Tensor& raw,
+                                         const std::vector<char>& nulls) {
+    // The TNULLn card itself: CFITSIO keeps 17 characters of it for the
+    // field compare, fewer than a 20-digit integer TNULL has.
+    char key[FLEN_KEYWORD];
+    std::snprintf(key, sizeof(key), "TNULL%d", col_idx + 1);
+    char text[FLEN_VALUE] = {0};
+    int status = 0;
+    fits_read_key(fptr_, TSTRING, key, text, nullptr, &status);
+    long long value = 0;
+    const bool integer = status == 0 && ascii_integer_text(text, &value);
+    switch (raw.scalar_type()) {
+        case native::kFloat32:
+            fill_flagged<float>(raw, nulls, std::numeric_limits<float>::quiet_NaN());
+            break;
+        case native::kFloat64:
+            fill_flagged<double>(raw, nulls, std::numeric_limits<double>::quiet_NaN());
+            break;
+        case native::kInt16:
+            fill_flagged<int16_t>(raw, nulls, integer_null<int16_t>(integer, value));
+            break;
+        case native::kInt32:
+            fill_flagged<int32_t>(raw, nulls, integer_null<int32_t>(integer, value));
+            break;
+        case native::kInt64:
+            fill_flagged<int64_t>(raw, nulls, integer_null<int64_t>(integer, value));
+            break;
+        default:
+            break;
+    }
+}
+
+void TableReader::nan_ascii_null_fields(native::Tensor& values,
+                                        const std::vector<char>& nulls) {
+    switch (values.scalar_type()) {
+        case native::kFloat32:
+            fill_flagged<float>(values, nulls, std::numeric_limits<float>::quiet_NaN());
+            break;
+        case native::kFloat64:
+            fill_flagged<double>(values, nulls, std::numeric_limits<double>::quiet_NaN());
+            break;
+        default:
+            break;
+    }
 }
 
 }  // namespace torchfits

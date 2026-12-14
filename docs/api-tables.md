@@ -248,6 +248,14 @@ column's `TNULLn` comes back as that stored sentinel, and a scaled
 (`TSCAL`/`TZERO`) column's `TNULL` cells read as NaN. Use `table.read` to get
 nulls.
 
+In an ASCII table a null field holds its column's `TNULLn` string and no
+number. `read_torch` gives it NaN in a floating-point column (`F`, `E`, `D`,
+or a scaled one) and, in an integer column, the `TNULLn` itself when it is an
+integer the column's dtype holds, else the dtype's minimum (`-2**15` for an
+`I1`–`I4` field, `-2**31` for `I5`–`I9`, `-2**63` for a wider one). An empty
+`TNULLn` (`''`) makes a blank field null. `table.read`, `table.scan` and the
+`where=` filters read these fields as nulls.
+
 `where=` on `read_torch` accepts only **simple** predicates: comparisons
 (`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those, on scalar
 numeric or logical columns. Expressions with `OR`, `IN`, `IS NULL`, or `NOT`,
@@ -959,7 +967,9 @@ Keywords are case-insensitive; column names are case-sensitive.
     On float columns a NaN pixel is treated the same way: IEEE makes
     `NaN != v` true, but the comparison is unknown, so the row is excluded,
     and `IS NULL` selects it. A scaled column's `TNULL` cells read as nulls
-    from `table.read` and as NaN from `read_torch`.
+    from `table.read` and as NaN from `read_torch`, and so does an ASCII
+    table's null field (its text is the column's `TNULLn`) in a
+    floating-point column.
     This holds identically on all three read backends (`auto`, `cpp`, `torch`)
     and matches the `torchfits.where` reference evaluator. Use `IS NULL` /
     `IS NOT NULL` to test for absence. `== NULL` / `!= NULL` on a numeric or

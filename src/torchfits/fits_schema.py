@@ -503,6 +503,36 @@ def remap_table_column_cards(
     return out
 
 
+# An ASCII table's TNULLn that is an integer: blanks, a sign and decimal
+# digits, as the native reader parses it (table_reader_ascii.cpp).
+_ASCII_INTEGER_TNULL_RE = re.compile(r" *[+-]?[0-9]+ *", re.ASCII)
+
+# The integer dtype an ASCII ``Iw`` field reads as: CFITSIO's TSHORT up to
+# ``I4``, TLONG up to ``I9``, and int64 from ``I10`` (table_reader_layout.cpp).
+_ASCII_FIELD_MIN = ((4, -(2**15)), (9, -(2**31)))
+
+
+def ascii_null_field_value(tform: Any, tnull: Any) -> Any:
+    """What an ASCII-table field matching a non-integer ``TNULLn`` reads as.
+
+    CFITSIO does not convert a field that matches its column's ``TNULLn``
+    string ('NULL', '*'); the native reader gives it NaN in a floating-point
+    (``F``, ``E``, ``D``) column and its dtype's smallest value in an integer
+    (``Iw``) one, a value too long for any field narrower than 20 characters.
+    Any other column (``Aw``) gets *tnull* back.
+    """
+    text = str(tform or "").strip().upper()
+    code, width = text[:1], text[1:].split(".")[0]
+    if code in ("F", "E", "D"):
+        return float("nan")
+    if code != "I" or not width.isdigit():
+        return tnull
+    for widest, smallest in _ASCII_FIELD_MIN:
+        if int(width) <= widest:
+            return smallest
+    return -(2**63)
+
+
 def decoded_tnull(
     tnull: Any,
     tform: Any,
@@ -510,6 +540,7 @@ def decoded_tnull(
     tzero: Any,
     *,
     unsigned: bool | None = None,
+    ascii_table: bool = False,
 ) -> Any:
     """TNULL in the domain of the decoded column values.
 
@@ -517,8 +548,10 @@ def decoded_tnull(
     ``TZEROn`` (FITS standard, CFITSIO). Unscaled columns decode to the stored
     value; unsigned-convention columns decode to ``raw + TZERO``; other scaled
     columns decode a TNULL cell to NaN, so the sentinel is NaN. A non-integer
-    TNULL (ASCII-table null strings) is returned unchanged. A bit (``X``)
-    column has no undefined value, so its TNULL is ignored (None).
+    TNULL (ASCII-table null strings) is returned unchanged, unless
+    *ascii_table*: then it is the value its null fields read as
+    (:func:`ascii_null_field_value`). A bit (``X``) column has no undefined
+    value, so its TNULL is ignored (None).
 
     *unsigned* says whether the column follows an unsigned convention; None
     works it out from TFORM and TZERO, which is right for a binary table only
@@ -535,12 +568,20 @@ def decoded_tnull(
     code = parse_tform(str(tform or "")).code or ""
     if code == "X":
         return None  # bit columns have no undefined value
-    try:
-        raw = int(str(tnull).strip())
-    except (TypeError, ValueError):
-        return tnull
     scal = float(tscal) if tscal not in (None, "") else 1.0
     zero = float(tzero) if tzero not in (None, "") else 0.0
+    if ascii_table:
+        # What the native reader does with a field matching this TNULLn.
+        if _ASCII_INTEGER_TNULL_RE.fullmatch(str(tnull)) is None:
+            if scal != 1.0 or zero != 0.0:
+                return float("nan")
+            return ascii_null_field_value(tform, tnull)
+        raw = int(str(tnull))
+    else:
+        try:
+            raw = int(str(tnull).strip())
+        except (TypeError, ValueError):
+            return tnull
     if scal == 1.0 and zero == 0.0:
         return raw
     offset = CONVENTION_OFFSET.get(code)
@@ -561,6 +602,7 @@ def column_null_sentinel_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
     """
     out: dict[str, Any] = {}
     unsigned = unsigned_column_dtype_names_from_header(header_map)
+    ascii_table = str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
     for col in iter_table_columns(header_map):
         if col.tnull is not None:
             out[col.name] = decoded_tnull(
@@ -569,6 +611,7 @@ def column_null_sentinel_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
                 col.tscal,
                 col.tzero,
                 unsigned=col.name in unsigned,
+                ascii_table=ascii_table,
             )
     return out
 

@@ -230,12 +230,14 @@ def _column_tnull_from_meta(
     null_meta: Optional[dict[str, dict[str, str]]],
     name: str,
     unsigned_dtypes: Optional[dict[str, str]] = None,
+    ascii_table: bool = False,
 ) -> Any:
     """The column's TNULL in the decoded domain (raw TNULL, before TSCAL/TZERO).
 
     *unsigned_dtypes* (the header's unsigned-convention columns, none for an
     ASCII table) settles whether TZERO is a convention; without it the TFORM
-    and TZERO decide, as for a binary table.
+    and TZERO decide, as for a binary table. *ascii_table* reads a TNULLn
+    that is not an integer as the value its null fields read as.
     """
     if not null_meta:
         return None
@@ -250,6 +252,7 @@ def _column_tnull_from_meta(
         field.get("fits_tscal"),
         field.get("fits_tzero"),
         unsigned=None if unsigned_dtypes is None else name in unsigned_dtypes,
+        ascii_table=ascii_table,
     )
 
 
@@ -639,6 +642,7 @@ def _chunk_to_record_batch(
     apply_fits_nulls: bool = False,
     column_tforms: Optional[dict[str, str]] = None,
     unsigned_dtypes: Optional[dict[str, str]] = None,
+    ascii_table: bool = False,
 ) -> Any:
     import numpy as np
 
@@ -680,7 +684,9 @@ def _chunk_to_record_batch(
             for name in ordered_names:
                 value = chunk[name]
                 null_sentinel = (
-                    _column_tnull_from_meta(null_meta, name, unsigned_dtypes)
+                    _column_tnull_from_meta(
+                        null_meta, name, unsigned_dtypes, ascii_table
+                    )
                     if apply_fits_nulls
                     else None
                 )
@@ -756,7 +762,7 @@ def _chunk_to_record_batch(
         for name in ordered_names:
             value = chunk[name]
             null_sentinel = (
-                _column_tnull_from_meta(null_meta, name, unsigned_dtypes)
+                _column_tnull_from_meta(null_meta, name, unsigned_dtypes, ascii_table)
                 if apply_fits_nulls
                 else None
             )

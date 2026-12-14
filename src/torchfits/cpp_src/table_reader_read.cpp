@@ -336,6 +336,9 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
 
     allocate_fixed_columns(fixed_shapes, use_buffered && num_rows > 0, result);
 
+    // ASCII-table fields that matched their column's TNULLn, by column.
+    std::unordered_map<int, std::vector<char>> ascii_nulls;
+
     auto read_column_by_column = [&](const std::vector<int>& cols) {
         // TFORM U and V: CFITSIO's column readers have no case for them ("bad
         // binary table datatype"), so their cells come out of the raw rows.
@@ -464,6 +467,18 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
                                           static_cast<long>(col.repeat), nullptr,
                                           dst + r * static_cast<long>(col.repeat), nullptr, &status);
                         }
+                    } else if (is_ascii_) {
+                        // A field matching the TNULLn string is skipped,
+                        // not converted: flag it and give it a value.
+                        std::vector<char> nulls(static_cast<size_t>(nelements), 0);
+                        int anynul = 0;
+                        fits_read_colnull(fptr_, datatype, col_idx + 1, start_row, firstelem,
+                                          nelements, tensor.data_ptr(), nulls.data(), &anynul,
+                                          &status);
+                        if (status == 0 && anynul) {
+                            fill_ascii_null_fields(col_idx, tensor, nulls);
+                            ascii_nulls[col_idx] = std::move(nulls);
+                        }
                     } else {
                         fits_read_col(fptr_, datatype, col_idx + 1, start_row, firstelem, nelements,
                                       nullptr, tensor.data_ptr(), nullptr, &status);
@@ -561,6 +576,14 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
         if (col.is_unsigned_int) {
             it->second.fixed_data = apply_unsigned_offset(
                 std::move(it->second.fixed_data), col.unsigned_target_type);
+        }
+        // (4) ASCII null fields of an integer column TSCAL/TZERO made
+        // float64: NaN, whatever their stored value scaled to.
+        if (!ascii_nulls.empty()) {
+            auto nulls = ascii_nulls.find(col_idx);
+            if (nulls != ascii_nulls.end()) {
+                nan_ascii_null_fields(it->second.fixed_data, nulls->second);
+            }
         }
     }
 
