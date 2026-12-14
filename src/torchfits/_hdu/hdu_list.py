@@ -154,7 +154,6 @@ class HDUList:
             from torchfits import _core_api as core
             from torchfits.header_parser import fast_parse_header_cards
 
-            num_hdus = int(core.read_num_hdus(path))
             from torchfits._table.ztable import uncompressed_header_text
 
             hdu_infos = [
@@ -171,9 +170,7 @@ class HDUList:
                         else header_text
                     ),
                 )
-                for i, (hdu_type, header_text) in enumerate(
-                    core.read_hdu_listing(path, num_hdus)
-                )
+                for i, (hdu_type, header_text) in enumerate(core.read_hdu_listing(path))
             ]
 
             from .._io_engine.caches import _register_open_hdulist

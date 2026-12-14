@@ -205,22 +205,39 @@ def read_shape(path: str, hdu: int) -> tuple[int, tuple[int, ...]]:
     return int(bitpix), tuple(int(d) for d in dims)
 
 
-def read_hdu_listing(path: str, num_hdus: int) -> list[tuple[str, str]]:
-    """``(hdu_type, header_string)`` for HDUs ``0 .. num_hdus - 1``.
+def read_hdu_listing(path: str) -> list[tuple[str, str]]:
+    """``(hdu_type, header_string)`` for every HDU of the file.
 
     One open handle walks the file once. Calling :func:`read_hdu_type` and
     :func:`read_header_string` per HDU opens the file each time, and CFITSIO
     re-scans every preceding header to reach HDU ``i``: quadratic in the HDU
     count (a 2,000-extension file took ~10 s to list).
+
+    The handle's own count has the last word. :func:`read_num_hdus` may answer
+    from the per-path metadata without opening the file, so for a file
+    replaced out of band within the validation interval it gave the old count:
+    the listing then failed ("Could not move to HDU") or left out the new
+    file's last HDUs. It is still where the walk starts: asked once the walk
+    has reached the last HDU, the handle knows its count without walking the
+    file again (asked first, it walked every header twice).
     """
     path = _guarded(path)
-    if gz_index.num_hdus(path) is not None:
+    count = gz_index.num_hdus(path)
+    if count is not None:
         # The gzip index already answers each HDU without decompressing.
         return [
-            (read_hdu_type(path, i), read_header_string(path, i))
-            for i in range(num_hdus)
+            (read_hdu_type(path, i), read_header_string(path, i)) for i in range(count)
         ]
+    expected = int(_core().read_num_hdus(path))
     with _core().Metadata(path) as meta:
-        return [
-            (str(meta.hdu_type(i)), str(meta.header_text(i))) for i in range(num_hdus)
-        ]
+        listing: list[tuple[str, str]] = []
+        try:
+            for i in range(expected):
+                listing.append((str(meta.hdu_type(i)), str(meta.header_text(i))))
+        except RuntimeError:
+            if len(listing) < int(meta.num_hdus()):
+                raise
+            return listing  # the file has fewer HDUs than the cached count
+        for i in range(expected, int(meta.num_hdus())):
+            listing.append((str(meta.hdu_type(i)), str(meta.header_text(i))))
+        return listing

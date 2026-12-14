@@ -237,6 +237,10 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
 - An edit that rewrites a `.fits.bz2` file (`delete_hdu`, `insert_column`,
   ...) keeps it bzip2-compressed; 1.4.0 wrote plain FITS under the `.bz2`
   name.
+- `torchfits.open` lists the HDUs of the file it opens. 1.4.0 took their
+  count from the per-path metadata, which trusts what it saw for
+  `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` (1 s): a file another program
+  replaced within that time raised, or had its last HDUs left out.
 
 **Datasets**
 
