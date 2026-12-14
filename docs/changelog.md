@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: 372 fixes, 347 of them with a test shown to fail
+reviews of those fixes: 381 fixes, 356 of them with a test shown to fail
 without the fix. The public API is unchanged but for three additions,
 listed under **Added**. Some reads and writes of valid files now give
 different values, dtypes or cards. Those changes are listed under
@@ -168,7 +168,18 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   (uint16 `[100, 1]` under `bscale = 2` read back as `[-32568, -32766]`).
   A byte matrix (a string column as `read_torch` returns it) under a
   character format is written as text; 1.4.0 wrote it as a `wB` byte
-  column.
+  column. A table with two columns of one name raises: 1.4.0 kept the
+  last Arrow column of the name and joined pandas' into one vector column.
+  A string array of two or more dimensions under an `A` format narrower
+  than its cells gives each element its share of the format, under a
+  `TDIM` that says so, and raises when a string does not fit that share;
+  1.4.0 wrote the cells under a larger `TDIM` and lost every element past
+  the first.
+- Table writes: `quantize=` leaves an integer column with nulls alone, as
+  it does one without (`Integer columns are left alone`); naming one in
+  `quantize=` raises `TypeError`. 1.4.0 packed one given in a pandas
+  DataFrame or an Arrow table into int16 under a scale, rounding its
+  values (2000000000 read back as 1994370370.37).
 - An offset-convention `TZEROn` (32768 on `I`, 2^31 on `J`, 2^63 on `K`,
   -128 on `B`) makes an unsigned or int8 column only under a `TSCALn` of
   exactly 1, as CFITSIO reads it: `TSCAL1 = 1.000001` is a scaled column,
@@ -344,6 +355,8 @@ results that change. The benchmark evidence for this release is published in
 - table: Realign only a header's column cards, in column order
 - write: Build the write boundary's header without parsing cards
 - table: Name a header's columns once a table write
+- write: Type list and string columns by the set of their item types
+- table: Read ASCII float fields without strtod where exact
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -758,6 +771,15 @@ results that change. The benchmark evidence for this release is published in
 - table: Write a null element inside a variable-length cell as NaN
 - table: Take an offset convention under TSCAL exactly 1 only
 - transforms: Read an ASCII table's null text in TNullToNan.from_header
+- table: A replaced column drops the TNULL and scale its format cannot hold
+- write: Move a compressed table's ZFORMn and ZCTYPn with their column
+- write: Refuse an Arrow or DataFrame table with two columns of one name
+- write: Take pandas extension arrays in a dict of columns
+- write: Store string arrays of two or more dimensions as cells
+- write: Store an integer column's nulls as NaN under a float format
+- write: Take big-endian masked columns in table.writer
+- write: Take an integer TNULL text for an ASCII float column
+- write: Leave integer columns with nulls out of quantize
 
 ## [1.4.0] — 2026-12-06
 
