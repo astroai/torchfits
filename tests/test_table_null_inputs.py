@@ -689,7 +689,6 @@ def test_insert_column_keeps_the_shape_of_masked_nd_cells(tmp_path):
     ("kind", "op", "values", "kwargs", "match"),
     [
         ("J", "replace", [None, 6], {}, "pass tnull="),
-        ("J", "insert", [None, 2**60 + 1], {}, "no TNULL"),
         ("J", "insert", np.array([np.nan, 5.0]), {"format": "J"}, "no TNULL"),
         ("J-tnull", "replace", np.array([np.inf, 6.0]), {}, "infinite"),
         ("J", "insert", np.array([1.0, 2.0]), {"tnull": -1}, "takes no TNULL"),
@@ -702,18 +701,15 @@ def test_insert_column_keeps_the_shape_of_masked_nd_cells(tmp_path):
         ),
         ("J", "replace", [None, 5], {"format": "I", "tnull": 2**40}, "outside"),
         ("ascii", "replace", np.ma.MaskedArray([0, 5], mask=[1, 0]), {}, "TNULLn"),
-        ("ascii", "insert", np.ma.MaskedArray([0, 5], mask=[1, 0]), {}, "TNULLn"),
     ],
     ids=[
         "no-tnull",
-        "past-2-53-no-tnull",
         "nan-format-J-no-tnull",
         "infinity",
         "tnull-for-floats",
         "tnull-for-format-D",
         "tnull-out-of-range",
         "ascii-replace",
-        "ascii-insert",
     ],
 )
 def test_column_rewrites_refuse_nulls_they_cannot_store(
@@ -727,6 +723,25 @@ def test_column_rewrites_refuse_nulls_they_cannot_store(
         else:
             table.insert_column(path, "b", values, **kwargs)
     assert open(path, "rb").read() == before
+
+
+@pytest.mark.parametrize(
+    ("kind", "values", "expected"),
+    [
+        ("J", [None, 2**60 + 1], [None, 2**60 + 1]),
+        ("ascii", np.ma.MaskedArray([0, 5], mask=[1, 0]), [None, 5]),
+    ],
+    ids=["past-2-53", "ascii"],
+)
+def test_insert_column_stores_nulls_under_the_tnull_table_write_picks(
+    tmp_path, kind, values, expected
+):
+    # Integers with nulls that float64 does not hold, and any in an ASCII
+    # table: table.write stores them under a TNULL it picks, and so does
+    # insert_column (it refused them before).
+    path = _base(tmp_path, kind)
+    table.insert_column(path, "b", values)
+    assert _values(path, "b") == expected
 
 
 @pytest.mark.parametrize("op", ["replace", "insert"])

@@ -102,12 +102,20 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
 - A null written to an ASCII table is its column's `TNULLn` text, on every
   writer (see [Nulls in an ASCII table](api-tables.md#nulls-in-an-ascii-table)):
   `schema=` and `insert_column` take a text `TNULLn` such as `'NULL'`, an
-  integer column with nulls and no `TNULLn` gets one from `table.write` and
-  `table.writer` (the row and column mutations raise `ValueError`), and a
+  integer column with nulls and no `TNULLn` gets one from `table.write`,
+  `table.writer` and `insert_column` (the row mutations and
+  `replace_column` raise `ValueError`), and a
   floating-point column with nulls and no `TNULLn` raises `ValueError`, as
   does an infinite value. 1.4.0 refused a text `TNULLn`, wrote a NaN from
   `append_rows` or `update_rows` as the text `nan`, after which the table
   no longer read, and refused NaN in `table.write`.
+- The `TNULL` a writer picks for an integer column with nulls is the
+  dtype's most negative value (the largest for an unsigned dtype), else the
+  other extreme, else the smallest value the column does not hold; in an
+  ASCII table, one the column's `Iw` field holds, and whose text begins no
+  full-width field (CFITSIO reads `TNULLn` as a prefix of the field). 1.4.0's
+  `table.writer` raised `ValueError` ("uses every int64 value") for a 32- or
+  64-bit column holding both ends of its type's range.
 - Null cells are nulls on every table writer (`table.write`,
   `torchfits.write`, an `HDUList`'s tables, `table.writer`, the row
   mutations, `insert_column`, `replace_column`): a masked element (NumPy

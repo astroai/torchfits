@@ -43,6 +43,7 @@ from ._mutation_coerce import (
     _is_logical_tform,
     _refuse_booleans,
     _split_null_cells,
+    _picked_tnull,
     _widened_for_nulls,
     _with_null_placeholders,
     _mutation_cache_barrier,
@@ -184,6 +185,10 @@ def insert_column(
     _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
     _refuse_booleans(name, values, fmt)
     nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
+    if nulls is not None and tnull is None and format is None:
+        # Integers with nulls that keep their integers (float64 does not
+        # hold them, or an ASCII table): under the TNULL table.write picks.
+        tnull = _picked_tnull(values, nulls, fmt, ascii_table=ascii_table)
     if nulls is not None:
         values = _with_null_placeholders(values, nulls, 0.0)
     normalized_values = _normalize_column_values_for_format(name, values, fmt, num_rows)

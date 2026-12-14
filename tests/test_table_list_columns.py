@@ -91,7 +91,7 @@ def test_a_list_past_int64_is_written_as_uint64(tmp_path, writer, values):
         assert hdul[hdu].data["a"].tolist() == [int(v) for v in values]
 
 
-@pytest.mark.parametrize("writer", WRITERS[:-1], ids=lambda w: w.__name__)
+@pytest.mark.parametrize("writer", WRITERS, ids=lambda w: w.__name__)
 def test_a_list_past_int64_with_nulls_keeps_its_values(tmp_path, writer):
     path = tmp_path / "t.fits"
     hdu = writer(path, {"a": [2**63 + 1, None, 7]})

@@ -535,14 +535,21 @@ def ascii_null_field_value(tform: Any, tnull: Any) -> Any:
         return float("nan")
     if code != "I" or not width.isdigit():
         return tnull
+    lo, hi = ascii_field_range(int(width))
+    if _ASCII_INTEGER_TNULL_RE.fullmatch(str(tnull)) is not None:
+        value = int(str(tnull))
+        if lo <= value <= hi:
+            return value
+    return lo
+
+
+def ascii_field_range(width: int) -> tuple[int, int]:
+    """``(min, max)`` of the integer dtype an ASCII-table ``Iw`` field of
+    *width* characters reads as (``_ASCII_FIELD_RANGE``)."""
     for widest, lo, hi in _ASCII_FIELD_RANGE:
-        if widest is None or int(width) <= widest:
-            if _ASCII_INTEGER_TNULL_RE.fullmatch(str(tnull)) is not None:
-                value = int(str(tnull))
-                if lo <= value <= hi:
-                    return value
-            return lo
-    return tnull  # unreachable: the last range has no width limit
+        if widest is None or width <= widest:
+            return lo, hi
+    raise AssertionError("unreachable: the last range has no width limit")
 
 
 # Binary-table TFORM codes of columns with no TNULL (FITS 4.0, 7.3.2: only

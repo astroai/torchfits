@@ -699,7 +699,7 @@ def _widened_for_nulls(values: Any, nulls: Any) -> tuple[Any, Any]:
     """An ``insert_column`` integer payload with nulls and no ``tnull``, as
     ``table.write`` stores one: float64 with NaN at the nulls, when float64
     holds every value of the column (one value per row). Any other comes
-    back as given (``_apply_column_nulls`` asks for a ``tnull``)."""
+    back as given (:func:`_picked_tnull` picks its ``tnull``)."""
     import numpy as np
 
     from .._io_engine._write_helpers import _float64_holds
@@ -713,6 +713,24 @@ def _widened_for_nulls(values: Any, nulls: Any) -> tuple[Any, Any]:
     widened = arr.astype(np.float64)
     widened[mask] = np.nan
     return widened, None
+
+
+def _picked_tnull(values: Any, nulls: Any, fmt: str, *, ascii_table: bool) -> Any:
+    """The ``TNULL`` ``table.write`` picks (:func:`pick_integer_tnull`, within
+    the column's field in an ASCII table) for an ``insert_column`` integer
+    payload with nulls *nulls* that has none and keeps its integers (float64
+    does not hold them, :func:`_widened_for_nulls`, or the table is ASCII);
+    None for any other payload."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import _ascii_field_width, pick_integer_tnull
+
+    arr = values.detach().cpu().numpy() if isinstance(values, torch.Tensor) else values
+    if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu":
+        return None
+    mask = np.asarray(nulls, dtype=bool).reshape(arr.shape)
+    width = _ascii_field_width({"format": fmt}, arr.dtype) if ascii_table else None
+    return pick_integer_tnull(arr[~mask], arr.dtype, width=width)
 
 
 def _with_null_placeholders(values: Any, nulls: Any, fill: float) -> Any:

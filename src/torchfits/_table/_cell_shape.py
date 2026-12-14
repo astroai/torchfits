@@ -596,23 +596,6 @@ def _split_metadata_strings(value: Any, tdim: str) -> Any:
 # -- nulls in vector / N-D cells -------------------------------------------
 
 
-def _free_sentinel(values: Any, dtype: Any) -> Optional[int]:
-    """An integer of *dtype* that *values* never holds (TNULL candidate)."""
-    import numpy as np
-
-    info = np.iinfo(dtype)
-    present = np.unique(values) if values.size else values
-    for candidate in (info.min, info.max) if info.min < 0 else (info.max, info.min):
-        if not np.isin(candidate, present):
-            return int(candidate)
-    if present.size >= int(info.max) - int(info.min) + 1:
-        return None  # every value is used
-    # The smallest value above the minimum that is not present.
-    expected = np.arange(int(info.min), int(info.min) + present.size + 1)
-    missing = np.setdiff1d(expected, present, assume_unique=True)
-    return int(missing[0]) if missing.size else None
-
-
 def flat_slots(pa: Any, arr: Any) -> tuple[Any, Any]:
     """``(leaf values, missing mask)`` of a (nested) fixed-size-list array.
 
@@ -641,11 +624,11 @@ def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
 
     Float elements -- and every element of a null cell -- become NaN; integer
     ones become a ``TNULL`` sentinel: *tnull* when given (the same logical
-    value ``schema={'tnull': ...}`` takes), else a value of the column's dtype
-    that it never holds. Returns ``(column, sentinel)`` with ``sentinel``
-    ``None`` for floats; returns ``(column, None)`` unchanged for any other
-    column, a column without nulls, or an integer column whose dtype has no
-    free value.
+    value ``schema={'tnull': ...}`` takes), else the one ``table.write``
+    picks for a scalar column (:func:`pick_integer_tnull`). Returns
+    ``(column, sentinel)`` with ``sentinel`` ``None`` for floats; returns
+    ``(column, None)`` unchanged for any other column, a column without
+    nulls, or an integer column whose dtype has no free value.
     """
     import numpy as np
     import pyarrow.compute as pc
@@ -681,7 +664,9 @@ def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
                     "tnull= the data never holds"
                 )
         else:
-            sentinel = _free_sentinel(present.astype(dtype), dtype)
+            from .._io_engine._write_helpers import pick_integer_tnull
+
+            sentinel = pick_integer_tnull(present, dtype)
             if sentinel is None:
                 return column, None
         filled = pc.if_else(pa.array(missing), pa.scalar(sentinel, type=inner), values)

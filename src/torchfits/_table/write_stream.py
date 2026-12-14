@@ -38,9 +38,12 @@ _EMPTY_STREAM = (
 )
 
 
-def _raise_tnull_exhausted(name: str, typ: Any) -> NoReturn:
+def _raise_tnull_exhausted(
+    name: str, typ: Any, width: Optional[int] = None
+) -> NoReturn:
+    held = "" if width is None else f" its {width}-character field holds"
     raise ValueError(
-        f"column {name!r} has null values and uses every {typ} value; "
+        f"column {name!r} has null values and uses every {typ} value{held}; "
         f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
     )
 
@@ -589,41 +592,37 @@ class _StreamTableWriter(TableWriter):
 
         The schema's ``tnull`` when given; else the one this writer chose for
         the column; else (first batch only) a new one: *header_tnull* (an
-        ASCII stream's header card for the column), or the dtype's most
-        negative value (largest for unsigned types), or the other extreme,
-        or a value just outside the batch's range -- the first that no
-        non-null value of the batch uses.
+        ASCII stream's header card for the column) when no non-null value of
+        the batch holds it, else the one ``table.write`` would pick
+        (:func:`pick_integer_tnull`; in an ASCII table, one its field holds).
         """
         import numpy as np
-        import pyarrow as pa
-        import pyarrow.compute as pc
+
+        from .._io_engine._write_helpers import _ascii_field_width, pick_integer_tnull
 
         tnull = self._known_tnull(name)
         if tnull is not None:
             return tnull
-        info = np.iinfo(col.type.to_pandas_dtype())
-        bounds = pc.min_max(col)
-        lo, hi = bounds["min"].as_py(), bounds["max"].as_py()
-        extremes = (info.max, info.min) if info.min == 0 else (info.min, info.max)
-        candidates = ([] if header_tnull is None else [header_tnull]) + list(extremes)
-        if lo is not None:
-            candidates += [lo - 1, hi + 1]
-        for value in candidates:
-            if not info.min <= value <= info.max:
-                continue
-            # A typed scalar: pyarrow cannot infer one for ints past int64
-            # (a uint64 column's extremes).
-            probe = pa.scalar(int(value), type=col.type)
-            if lo is None or not pc.any(pc.equal(col, probe)).as_py():
-                self._auto_tnull[name] = int(value)
-                return int(value)
-        if info.bits <= 16:
-            used = np.unique(col.drop_null().to_numpy())
-            free = np.setdiff1d(np.arange(info.min, info.max + 1, dtype=np.int64), used)
-            if free.size:
-                self._auto_tnull[name] = int(free[0])
-                return int(free[0])
-        _raise_tnull_exhausted(name, col.type)
+        dtype = np.dtype(col.type.to_pandas_dtype())
+        values = np.asarray(col.drop_null().to_numpy(zero_copy_only=False))
+        info = np.iinfo(dtype)
+        picked: Optional[int] = None
+        if (
+            header_tnull is not None
+            and info.min <= header_tnull <= info.max
+            and not bool((values == dtype.type(header_tnull)).any())
+        ):
+            picked = int(header_tnull)
+        width = None
+        if picked is None:
+            if self._ascii:
+                meta = (self._schema or {}).get(name) or {}
+                width = _ascii_field_width(meta, dtype)
+            picked = pick_integer_tnull(values, dtype, width=width)
+        if picked is None:
+            _raise_tnull_exhausted(name, col.type, width)
+        self._auto_tnull[name] = picked
+        return picked
 
     def _ascii_tnull(self, name: str, names: list[str]) -> Any:
         """The TNULLn of column *name* of an ASCII stream: the schema's

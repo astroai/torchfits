@@ -737,8 +737,8 @@ nulls as above.
 
 The integer sentinel is the `tnull` your `schema=` gives (a value of the
 column's dtype, as for scalar columns; one that the data also holds raises
-`ValueError`), else the dtype's minimum (signed) or maximum (unsigned), or
-the first value the column never holds; it is written as `TNULLn`. FITS
+`ValueError`), else the one [`table.writer`](#tablewriter) picks for a
+scalar column; it is written as `TNULLn`. FITS
 nulls are per element, so a null cell reads back as a cell of nulls
 (`[None, None, None]`, or NaN for floats), not as a null cell; integer
 elements read back as nulls with `apply_fits_nulls=True` and as the stored
@@ -810,13 +810,19 @@ The `TNULLn` is the column's `null`/`tnull` in `schema=` (or the `tnull=`
 of `insert_column` / `replace_column`), else the column's `TNULLn` card in
 `header=`, else, for the row mutations, the column's card in the file.
 
-- An integer column with nulls and no `TNULLn` gets one from `table.write`
-  and `table.writer`, as [`table.writer`](#tablewriter) picks it: the
-  dtype's most negative value (the largest for an unsigned dtype), else the
-  other extreme, else a value just outside the range of its other cells. It
-  keeps its `Iw` field. The row and column mutations do not make one up:
-  they raise `ValueError` (give `insert_column` / `replace_column` a
-  `tnull=`).
+- An integer column with nulls and no `TNULLn` gets one from `table.write`,
+  `table.writer` and `insert_column` (without `format=`), as
+  [`table.writer`](#tablewriter) picks it, among the integers its `Iw`
+  field holds (whose text fits the field, of the dtype
+  [`read_torch`](#tableread_torch) reads the field as): the dtype's most
+  negative value (the largest for an unsigned dtype), else the other
+  extreme, else the smallest value no cell holds whose text does not begin
+  a full-width field (CFITSIO takes `TNULLn` for a prefix of the field:
+  `'1'` would make `199` null in an `I3` field). It keeps its `Iw` field: a
+  `uint64` column (written in `I20`) gets `2**63 - 1`, an `int16` one in
+  `schema={"N": {"format": "I3"}}` gets `-99`. The row mutations and
+  `replace_column` do not make one up: they raise `ValueError` (give
+  `replace_column` a `tnull=`).
 - A floating-point column with nulls and no `TNULLn` raises `ValueError`:
   give it one (`schema={"FLUX": {"null": "NULL"}}`), or write a binary
   table, which stores NaN.
@@ -889,12 +895,12 @@ with torchfits.table.writer(
   sets it (values equal to it then read as null too). Otherwise, when the
   first batch with rows has nulls in the column, the writer picks one: the
   type's most negative value (`-2**31` for `int32`; the largest value for
-  unsigned types), else the other extreme, else a value just outside the
-  batch's range -- the first one no value of that batch uses (`ValueError`
-  if an 8- or 16-bit column uses every value). A later batch holding that
-  value raises `ValueError` (it would read back as null), and so does a null
-  in a column whose first batch had none (the column was laid out without a
-  `TNULL`; pass `schema=` for it). In an ASCII table nulls are the
+  unsigned types), else the other extreme, else the smallest value no value
+  of that batch holds (`ValueError` if an 8- or 16-bit column holds every
+  value); every writer that makes up a `TNULL` picks it so. A later batch
+  holding that value raises `ValueError` (it would read back as null), and
+  so does a null in a column whose first batch had none (the column was laid
+  out without a `TNULL`; pass `schema=` for it). In an ASCII table nulls are the
   column's `TNULLn` text (see
   [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Vector and N-D cells keep their fixed
   `TFORM` under the same rules: null elements (and every element of a null
@@ -1256,9 +1262,10 @@ do, NaN for an integer column included. An integer column's null is its
 of the values (a value of an unsigned convention, a stored integer of any
 other scaled column); without one the call raises `ValueError` -- except
 `insert_column` with neither `tnull=` nor `format=`, which writes integers
-with nulls as `table.write` does (float64 with NaN, when float64 holds the
-values). A `tnull=` outside the column's range, or for a column that is not
-an integer one, raises `ValueError`.
+with nulls as `table.write` does: float64 with NaN when float64 holds the
+values, else (and always in an ASCII table) the integers under the `TNULL`
+`table.write` picks. A `tnull=` outside the column's range, or for a column
+that is not an integer one, raises `ValueError`.
 
 ```python
 import numpy as np

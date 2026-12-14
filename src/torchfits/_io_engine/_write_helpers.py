@@ -40,6 +40,7 @@ from ..fits_schema import (
     _COLUMN_CARD_RE,
     _free_column_name,
     _tfields_count,
+    ascii_field_range,
     parse_tform,
 )
 from ..hdu import Header
@@ -2875,29 +2876,72 @@ def _ascii_tnull_text(value: Any) -> str:
     return str(value)
 
 
-def pick_integer_tnull(values: Any, dtype: Any) -> Optional[int]:
-    """A ``TNULL`` for an integer column with nulls, whose other values are
-    *values* (a NumPy array of *dtype*), as ``table.writer`` picks one: the
-    dtype's most negative value (largest for unsigned types), or the other
-    extreme, or a value just outside the values' range -- the first no value
-    uses -- else, for an 8- or 16-bit dtype, the smallest unused one. None
-    when the values use every value of the dtype."""
+def pick_integer_tnull(
+    values: Any, dtype: Any, *, width: Optional[int] = None
+) -> Optional[int]:
+    """The ``TNULL`` a writer gives an integer column with nulls that has
+    none, whose other values are *values* (an array of integer *dtype*): the
+    first of the dtype's most negative value (its largest for an unsigned
+    dtype), its other extreme, and its smallest value, that no value holds.
+    None when the values hold every value of the dtype, which only an 8- or
+    16-bit column can.
+
+    *width* is the field of an ASCII-table column (``Iw``), whose ``TNULLn``
+    is text: the pick is then among the values whose text fits the field
+    and that the field reads as (:func:`fits_schema.ascii_field_range`), and
+    passes over a value whose text begins a value's full-width field, which
+    CFITSIO reads as null (it takes ``TNULLn`` for a prefix: ``'1'`` makes
+    ``199`` in an ``I3`` field null). None when no such value is free.
+    """
     import numpy as np
 
     info = np.iinfo(dtype)
+    dtype = info.dtype
     values = np.asarray(values)
-    candidates = [info.max, info.min] if info.min == 0 else [info.min, info.max]
-    if values.size:
-        candidates += [int(values.min()) - 1, int(values.max()) + 1]
-    for value in candidates:
-        if info.min <= value <= info.max and not bool((values == value).any()):
-            return int(value)
-    if info.bits <= 16:
-        free = np.setdiff1d(
-            np.arange(info.min, info.max + 1, dtype=np.int64), np.unique(values)
-        )
-        if free.size:
-            return int(free[0])
+    if values.dtype != dtype:
+        values = values.astype(dtype)
+    lo, hi = int(info.min), int(info.max)
+    if width is not None:
+        field_lo, field_hi = ascii_field_range(width)
+        lo = max(lo, field_lo, 1 - 10 ** (width - 1))
+        hi = min(hi, field_hi, 10**width - 1)
+        if lo > hi:
+            return None
+
+    def holds(a: int, b: int) -> bool:
+        # Whether a value lies in [a, b] (taken within the dtype).
+        a, b = max(a, int(info.min)), min(b, int(info.max))
+        if a > b or not values.size:
+            return False
+        return bool(((values >= dtype.type(a)) & (values <= dtype.type(b))).any())
+
+    def begins_a_field(v: int) -> bool:
+        # Whether *v*'s text begins the full-width field of a value.
+        digits = width - len(str(v)) if width is not None else 0
+        if digits <= 0 or v == 0:
+            return False
+        scale = 10**digits
+        if v < 0:
+            return holds(v * scale - (scale - 1), v * scale)
+        return holds(v * scale, v * scale + scale - 1)
+
+    for v in (hi, lo) if info.min == 0 else (lo, hi):
+        if not holds(v, v) and not begins_a_field(v):
+            return v
+    # Both ends are held: the smallest value no value holds. Runs of held
+    # values are skipped whole (*ends*: the index each run ends at).
+    used = np.unique(values)
+    ends = np.flatnonzero(used[1:] - 1 != used[:-1])
+    v = lo
+    while v <= hi:
+        i = int(np.searchsorted(used, dtype.type(v)))
+        if i < used.size and int(used[i]) == v:
+            k = int(np.searchsorted(ends, i))
+            v = int(used[ends[k] if k < ends.size else used.size - 1]) + 1
+        elif begins_a_field(v):
+            v += 1
+        else:
+            return v
     return None
 
 
@@ -3263,6 +3307,7 @@ def _ascii_null_cells(
             # The header's integer TNULLn is a valid value of this column,
             # which marks its nulls: the column gets a TNULLn of its own.
             tnull = None
+        field = _ascii_field_width(meta, data.dtype)
         if tnull is None:
             if data.dtype.kind == "f":
                 raise ValueError(
@@ -3271,19 +3316,19 @@ def _ascii_null_cells(
                     f"TNULLn; give it one (schema={{{col_name!r}: {{'null': "
                     "'NULL'}}) or write a binary table (table_type='binary')"
                 )
-            tnull = pick_integer_tnull(data[~mask], data.dtype)
+            tnull = pick_integer_tnull(data[~mask], data.dtype, width=field)
             if tnull is None:
+                held = "" if field is None else f" its {field}-character field holds"
                 raise ValueError(
                     f"column {col_name!r} has null values and uses every "
-                    f"{data.dtype} value; pass schema={{{col_name!r}: "
-                    "{'null': 'NULL'}} to store them"
+                    f"{data.dtype} value{held}; pass "
+                    f"schema={{{col_name!r}: {{'null': 'NULL'}}}} to store them"
                 )
         if given is None:
             # The TNULLn the null fields hold is the column's, whatever the
             # header's card becomes on the way to the file.
             meta["null"] = tnull
         text = _ascii_tnull_text(tnull)
-        field = _ascii_field_width(meta, data.dtype)
         if field is not None and len(text) > field:
             raise ValueError(
                 f"column {col_name!r}: its TNULLn {text!r} ({len(text)} "
