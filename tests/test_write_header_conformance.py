@@ -166,13 +166,11 @@ def _write_ascii(path, data, *, stream, **kw):
 @pytest.mark.parametrize(
     "column, match",
     [
-        # A NaN is a null, the column's TNULLn text: refused without one.
-        (np.array([1.0, np.nan]), "no TNULLn"),
+        # (A NaN is a null, the column's TNULLn text: 'NULL' without one.)
         (np.array([1.0, np.inf], dtype=np.float32), "infinite"),
-        (torch.tensor([1.0, float("nan")]), "no TNULLn"),
         ([1.0, float("-inf")], "infinite"),
     ],
-    ids=["nan64", "inf32", "tensor", "list"],
+    ids=["inf32", "list"],
 )
 def test_ascii_table_refuses_non_finite(tmp_path, stream, column, match):
     path = tmp_path / "t.fits"

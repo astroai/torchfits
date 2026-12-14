@@ -104,11 +104,14 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   `schema=` and `insert_column` take a text `TNULLn` such as `'NULL'`, an
   integer column with nulls and no `TNULLn` gets one from `table.write`,
   `table.writer` and `insert_column` (the row mutations and
-  `replace_column` raise `ValueError`), and a
-  floating-point column with nulls and no `TNULLn` raises `ValueError`, as
-  does an infinite value. 1.4.0 refused a text `TNULLn`, wrote a NaN from
-  `append_rows` or `update_rows` as the text `nan`, after which the table
-  no longer read, and refused NaN in `table.write`.
+  `replace_column` raise `ValueError`), as does a floating-point column,
+  whose `TNULLn` is `'NULL'` (`'*'` in a field narrower than four
+  characters). An infinite value raises `ValueError`. 1.4.0 refused a text
+  `TNULLn`, wrote a NaN from `append_rows` or `update_rows` as the text
+  `nan`, after which the table no longer read, and refused NaN in
+  `table.write`; so an ASCII table whose scaled integer field held nulls,
+  read as floats, could not be written back to an ASCII table under its
+  header.
 - The `TNULL` a writer picks for an integer column with nulls is the
   dtype's most negative value (the largest for an unsigned dtype), else the
   other extreme, else the smallest value the column does not hold; in an

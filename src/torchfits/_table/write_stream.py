@@ -805,13 +805,25 @@ class _StreamTableWriter(TableWriter):
         """Keep the TNULL the first batch's write picked for a floating-point
         column with NaN stored in an integer TFORM (``_integer_format_nulls``):
         later batches store their NaN under it, and one holding it as a value
-        is refused (``_check_auto_tnull``)."""
+        is refused (``_check_auto_tnull``). So is the null text an ASCII
+        table's floating-point column with nulls got (``'NULL'``,
+        ``_ascii_null_cells``): a later batch's nulls are written as it."""
         from .._io_engine._write_helpers import _column_dtype_kind
 
         given = self._schema or {}
         picked = {}
+        texts = {}
         for name, meta in (schema or {}).items():
             before = given.get(name) or {}
+            if (
+                self._ascii
+                and (meta or {}).get("null") is not None
+                and before.get("null") is None
+                and before.get("tnull") is None
+                and _column_dtype_kind(flat.get(name)) == "f"
+            ):
+                texts[name] = meta["null"]
+                continue
             tnull = (meta or {}).get("tnull")
             if (
                 tnull is None
@@ -822,11 +834,13 @@ class _StreamTableWriter(TableWriter):
             ):
                 continue
             picked[name] = int(tnull)
-        if picked:
+        if picked or texts:
             merged = {str(k): dict(v or {}) for k, v in given.items()}
             for name, tnull in picked.items():
                 merged.setdefault(name, {})["tnull"] = tnull
                 self._auto_tnull[name] = tnull
+            for name, text in texts.items():
+                merged.setdefault(name, {})["null"] = text
             self._schema = merged
 
     def _check_auto_tnull(self, name: str, values: Any) -> None:

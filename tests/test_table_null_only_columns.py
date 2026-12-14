@@ -278,14 +278,13 @@ def test_nulls_only_take_an_ascii_format(tmp_path, how, fmt, tnull, expected):
     assert _values(path) == expected
 
 
-def test_ascii_float_nulls_only_need_a_null_as_any_float_nulls(tmp_path):
-    # As a float column with some nulls: an ASCII field has no NaN.
-    path = tmp_path / "t.fits"
-    with pytest.raises(ValueError, match="'x' has null values"):
-        _ascii(
-            str(path), {"x": [None, None], "k": K}, schema={"x": {"format": "E12.4"}}
-        )
-    assert not path.exists()
+def test_ascii_float_nulls_only_are_null_text_as_any_float_nulls(tmp_path):
+    # As a float column with some nulls: an ASCII field has no NaN, and the
+    # column's TNULLn is 'NULL'.
+    path = str(tmp_path / "t.fits")
+    _ascii(path, {"x": [None, None], "k": K}, schema={"x": {"format": "E12.4"}})
+    assert table.read(path).column("x").to_pylist() == [None, None]
+    assert torchfits.read_header(path, 1)["TNULL1"] == "NULL"
 
 
 # A stream's later batch of nulls only: the column's type.

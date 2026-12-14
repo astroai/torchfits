@@ -931,9 +931,16 @@ of `insert_column` / `replace_column`), else the column's `TNULLn` card in
   `schema={"N": {"format": "I3"}}` gets `-99`. The row mutations and
   `replace_column` do not make one up: they raise `ValueError` (give
   `replace_column` a `tnull=`).
-- A floating-point column with nulls and no `TNULLn` raises `ValueError`:
-  give it one (`schema={"FLUX": {"null": "NULL"}}`), or write a binary
-  table, which stores NaN.
+- A floating-point column with nulls and no `TNULLn` gets `'NULL'`
+  (`'*'` in a field narrower than four characters), which no number's text
+  begins with, from `table.write`, `table.writer` and `insert_column`; the
+  row mutations and `replace_column` raise `ValueError`, as for an integer
+  column, and so does a later `table.writer` batch with nulls in a column
+  its first batch wrote without them. A header's integer `TNULLn` (`'-99'`)
+  is no `TNULLn` of a column written as a floating-point field, such as a
+  scaled integer field read as floats: CFITSIO takes it for a prefix of the
+  field's text. torchfits 1.4.0 refused any NaN, so such a table could not
+  be written back under its header.
 - A `TNULLn` longer than the column's field (`'NULL'` in an `I3` field)
   raises `ValueError`.
 - An infinite value raises `ValueError`: no ASCII field reads back as one.

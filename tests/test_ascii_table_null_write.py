@@ -323,16 +323,63 @@ def test_integer_nulls_without_a_tnull_get_one(tmp_path):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_float_nulls_without_a_tnull_are_refused(tmp_path, stream):
+def test_float_nulls_without_a_tnull_are_null_text(tmp_path, stream):
+    # 'NULL', which no number's text begins with ('*' in a narrower field),
+    # as an integer column gets a TNULLn picked: they were refused.
+    out = str(tmp_path / "out.fits")
+    data = {"a": np.array([1.0, math.nan]), "n": np.array([2.5, math.nan])}
+    schema = {"n": {"format": "F3.1"}}
+    if stream:
+        with table.writer(out, table_type="ascii", schema=schema) as w:
+            w.write(data)
+            w.write({"a": np.array([math.nan]), "n": np.array([1.5])})
+    else:
+        table.write(out, data, table_type="ascii", schema=schema)
+    cards = torchfits.read_header(out, 1)
+    assert (cards["TNULL1"], cards["TNULL2"]) == ("NULL", "*")
+    got = table.read(out)
+    expected = [1.0, None, None] if stream else [1.0, None]
+    assert got.column("a").to_pylist() == expected
+    assert got.column("n").to_pylist()[:2] == [2.5, None]
+
+
+def test_float_nulls_in_a_later_batch_need_the_first_batchs_tnull(tmp_path):
+    # Its header is written: a null text picked now would read as no number.
     out = tmp_path / "out.fits"
-    data = {"a": np.array([1.0, math.nan])}
-    with pytest.raises(ValueError, match="TNULLn"):
-        if stream:
-            with table.writer(str(out), table_type="ascii") as w:
-                w.write(data)
-        else:
-            table.write(str(out), data, table_type="ascii")
+    with pytest.raises(ValueError, match="'a' has null values"):
+        with table.writer(str(out), table_type="ascii") as w:
+            w.write({"a": np.array([1.0, 2.0])})
+            w.write({"a": np.array([math.nan])})
     assert not out.exists()
+
+
+def test_float_nulls_in_a_row_mutation_need_a_tnull(tmp_path):
+    out = str(tmp_path / "out.fits")
+    table.write(out, {"a": np.array([1.0, 2.0])}, table_type="ascii")
+    before = open(out, "rb").read()
+    with pytest.raises(ValueError, match="'a' has null values"):
+        table.append_rows(out, {"a": np.array([math.nan])})
+    assert open(out, "rb").read() == before
+
+
+@pytest.mark.parametrize("how", ["read", "read_torch"])
+def test_a_scaled_integer_field_with_nulls_is_written_back_under_its_header(
+    tmp_path, how
+):
+    # Read as floats, its nulls had no TNULLn: the header's integer '-99'
+    # is no null of a float field, whose text CFITSIO matches by prefix.
+    fits = pytest.importorskip("astropy.io.fits")
+    src = str(tmp_path / "src.fits")
+    column = fits.Column(name="s", format="I5", null="-99", array=np.array([1, -99, 3]))
+    fits.TableHDU.from_columns([column]).writeto(src)
+    with fits.open(src, mode="update") as hdul:
+        hdul[1].header["TSCAL1"] = 2.0
+        hdul[1].header["TZERO1"] = 1.0
+    data = table.read(src) if how == "read" else table.read_torch(src)
+    out = str(tmp_path / "out.fits")
+    table.write(out, data, header=torchfits.read_header(src, 1), table_type="ascii")
+    assert table.read(out).column("s").to_pylist() == [3.0, None, 7.0]
+    assert torchfits.read_header(out, 1)["TNULL1"] == "NULL"
 
 
 def test_a_tnull_wider_than_the_field_is_refused(tmp_path):

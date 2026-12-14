@@ -4159,6 +4159,8 @@ def _ascii_null_cells(
     table_dict: Dict[str, Any],
     schema: Dict[str, Dict[str, Any]],
     header: Any,
+    *,
+    pick: bool = True,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """The null cells of the numeric columns of an ASCII-table write.
 
@@ -4179,8 +4181,14 @@ def _ascii_null_cells(
     (the stored null of the column the header was read with): then the
     column gets one of its own, as ``table.writer`` picks one
     (:func:`pick_integer_tnull`). So does an integer column with nulls and
-    no ``TNULLn``; a floating-point one, and a ``TNULLn`` that does not fit
-    the column's field, are refused. Returns *table_dict* with every null
+    no ``TNULLn``, and a floating-point one gets ``'NULL'`` (``'*'`` in a
+    field narrower than four characters), which no number's text begins
+    with: it was refused, so an ASCII table whose scaled integer field held
+    nulls could not be written back under its own header, whose integer
+    ``TNULLn`` a float field cannot take (:func:`_stale_tnull_keys`).
+    Without *pick* (a stream's later batch, whose header is written), a
+    column with nulls and no ``TNULLn`` is refused, as is a ``TNULLn`` that
+    does not fit the column's field. Returns *table_dict* with every null
     cell 0 (the value checks and storage conversions that follow see values
     only) and the null mask of each column that has nulls, for
     :func:`_ascii_null_payload`.
@@ -4249,8 +4257,10 @@ def _ascii_null_cells(
             # which marks its nulls: the column gets a TNULLn of its own.
             tnull = None
         field = _ascii_field_width(meta, data.dtype)
+        if tnull is None and pick and data.dtype.kind == "f":
+            tnull = "NULL" if field is None or field >= 4 else "*"
         if tnull is None:
-            if data.dtype.kind == "f":
+            if data.dtype.kind == "f" or not pick:
                 raise ValueError(
                     f"column {col_name!r} has null values, which an ASCII table "
                     "stores as the column's TNULLn text, and the column has no "
@@ -4831,7 +4841,9 @@ def _prepare_unsigned_table_data_for_write(
             name: null_marked_column(value, str(name))
             for name, value in table_dict.items()
         }
-        table_dict, null_masks = _ascii_null_cells(table_dict, prepared_schema, header)
+        table_dict, null_masks = _ascii_null_cells(
+            table_dict, prepared_schema, header, pick=not laid_out
+        )
         # String nulls are blanks, as in a binary table; a numeric column's
         # nulls are null_masks' fields (and its N-D cells are refused).
         for name, value in list(table_dict.items()):
