@@ -566,9 +566,17 @@ torchfits.table.write(path, data, *, schema=None, header=None,
   `bzero` that is not a finite number, raise `ValueError` naming the field;
   so do the `tnull=` / `tscal=` / `tzero=` arguments of `insert_column` and
   `replace_column`.
-- An integer `bzero` (or `TZEROn` card in `header=`) that a float64 cannot
-  hold, such as `2**63 + 1`, raises `ValueError` naming the column: FITS
-  readers read `TZERO` as a float64, so every value would read back shifted.
+- A `TZEROn` card in `header=` is the offset of an `int8` or unsigned
+  column, as `bzero` is: the column stores `value - TZERO`, so `uint16`
+  under `TZERO1 = 0` is written as `J`. A header that names its columns
+  (`TTYPEn`, as one read from a file does) gives a column the card of the
+  header column of its name; one that names none gives them by position.
+  The `TZEROn` card of any other column is dropped, and its values are
+  written as given. Every table writer takes the card so.
+- An integer `bzero`, or a `TZEROn` card on a column it offsets, that a
+  float64 cannot hold, such as `2**63 + 1`, raises `ValueError` naming the
+  column: FITS readers read `TZERO` as a float64, so every value would read
+  back shifted.
 
 A string value longer than the width `schema` gives its column (`"8A"`, or
 `"A8"` in an ASCII table) is clipped to that width with a `RuntimeWarning`,
