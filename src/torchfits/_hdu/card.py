@@ -42,44 +42,97 @@ def written_key_name(key: Any) -> str:
     return name
 
 
-def _upper_keys(header: Any) -> str:
-    """The keys of *header*, upper-cased, one per line."""
-    try:
-        return "\n".join(header).upper()
-    except TypeError:
-        return "\n".join(map(str, header)).upper()
+def _common_prefix(names: Any) -> str:
+    low, high = min(names), max(names)
+    size = 0
+    for a, b in zip(low, high):
+        if a != b:
+            break
+        size += 1
+    return str(low[:size])
 
 
-def _keyed_by_spelling(
-    header: Any, names: frozenset[str]
-) -> tuple[list[str], set[str]]:
-    """The names of *names* that are keys of *header* as spelled and found
-    nowhere else in its keys, and the names some other key may write.
-
-    A key spelled otherwise (``"bzero"``, ``"HIERARCH BZERO"``) holds the
-    name once upper-cased, so a name found once in the keys, and that as a
-    key of its own, is that key alone: the usual header needs no scan.
+def _plan_parts(names: frozenset[str]) -> tuple[str, ...]:
+    """The text to look for in the keys, to find every key that writes one
+    of the keywords *names*: their common prefix, or, for names that share
+    less than five characters (``BSCALE`` and ``BZERO``), that of each group
+    that shares five, so a common ``"B"`` does not read every key with a B.
     """
-    keys = _upper_keys(header)
-    exact: list[str] = []
-    other: set[str] = set()
-    for name in sorted(names):
-        found = keys.count(name)
-        if found == 1 and name in header:
-            exact.append(name)
-        elif found:
-            other.add(name)
-    return exact, other
+    prefix = _common_prefix(names)
+    if len(prefix) >= 5 or len(names) == 1:
+        return (prefix,)
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault(name[:5], []).append(name)
+    return tuple(_common_prefix(group) for group in groups.values())
 
 
-def written_keys(header: Any, names: frozenset[str]) -> list[str]:
-    """The keys of *header*, as spelled and in no particular order, that the
-    writers write as one of the keywords *names* (:func:`written_key_name`).
+_cached_plan_parts = functools.lru_cache(maxsize=128)(_plan_parts)
+
+
+def _spelled(header: Any, names: frozenset[str]) -> list[tuple[Any, str]]:
+    """``(key, keyword)`` for each key of *header*, in its order, that the
+    writers write as one of the keywords *names*.
+
+    A key that writes a keyword holds that keyword in its upper-cased
+    spelling, so only the keys that hold the text ``_plan_parts`` gives are
+    read: one pass over the keys, however many names (``TZERO1`` ...
+    ``TZEROn``) are asked for. One ``str.count`` per name over every key cost
+    each wide table write milliseconds. A keyword found once in the keys,
+    and that as a key of its own, is that key alone, as in the usual header.
+    """
+    if not names or not header:
+        return []
+    try:
+        text = "\n".join(header).upper()
+    except TypeError:
+        text = "\n".join(map(str, header)).upper()
+    parts = _cached_plan_parts(names) if len(names) <= 16 else _plan_parts(names)
+    found: dict[Any, tuple[int, str]] = {}
+    rest = []
+    for part in parts:
+        at = text.find(part)
+        if at < 0:
+            continue
+        if part in names and text.find(part, at + 1) < 0 and part in header:
+            # No other key holds the keyword, nor a longer one it begins.
+            found[part] = (at, part)
+        else:
+            rest.append(part)
+    if rest:
+        keys = list(header)
+        if text.count("\n") != len(keys) - 1:
+            # A key holds a line break, so the lines are not the keys.
+            return [
+                (key, name) for key in keys if (name := written_key_name(key)) in names
+            ]
+        for part in rest:
+            pos = line = 0
+            while True:
+                hit = text.find(part, pos)
+                if hit < 0:
+                    break
+                line += text.count("\n", pos, hit)
+                key = keys[line]
+                if key not in found:
+                    name = written_key_name(key)
+                    if name in names:
+                        found[key] = (hit, name)
+                end = text.find("\n", hit)
+                if end < 0:
+                    break
+                pos, line = end + 1, line + 1
+    return [
+        (key, name)
+        for key, (_, name) in sorted(found.items(), key=lambda item: item[1][0])
+    ]
+
+
+def written_keys(header: Any, names: frozenset[str]) -> list[Any]:
+    """The keys of *header*, as spelled and in its order, that the writers
+    write as one of the keywords *names* (:func:`written_key_name`).
     *header* is a Header or a dict."""
-    exact, other = _keyed_by_spelling(header, names)
-    if not other:
-        return exact
-    return [key for key in header if key in exact or written_key_name(key) in other]
+    return [key for key, _ in _spelled(header, names)]
 
 
 def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
@@ -90,8 +143,17 @@ def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
     place, so of two spellings of one keyword (``"BSCALE  "`` then
     ``"BSCALE"``) the later one wins. *header* is a Header or a dict.
     """
-    exact, other = _keyed_by_spelling(header, names)
-    out = {name: header[name] for name in exact}
+    spellings: dict[str, list[Any]] = {}
+    for key, name in _spelled(header, names):
+        spellings.setdefault(name, []).append(key)
+    out: dict[str, Any] = {}
+    other: set[Any] = set()
+    for name, keys in spellings.items():
+        if keys == [name]:
+            # The keyword's own spelling alone: its first card's value.
+            out[name] = header[name]
+        else:
+            other.update(keys)
     if not other:
         return out
     cards = getattr(header, "cards", None)
@@ -99,14 +161,13 @@ def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
     seen: set[str] = set()
     for entry in entries:
         key = entry[0]
-        name = written_key_name(key)
-        if name not in other or key in _COMMENTARY_KEYS:
+        if key not in other:
             continue
         spelled = str(key).upper()
         if spelled in seen:
             continue
         seen.add(spelled)
-        out[name] = entry[1]
+        out[written_key_name(key)] = entry[1]
     return out
 
 

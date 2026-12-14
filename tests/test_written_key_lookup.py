@@ -1,6 +1,6 @@
 """``written_values`` and ``written_keys`` find a keyword in every key
-spelling the native writers write as it, without a scan of every card for a
-header that holds the keyword once, as its own key.
+spelling the native writers write as it, in one pass over the keys however
+many keywords are asked for.
 
 The reference below is the plain scan: each card in order, the first card of
 each upper-cased spelling, the last spelling of a keyword winning (the
@@ -8,6 +8,7 @@ replay updates the keyword in place).
 """
 
 import random
+import time
 
 import pytest
 
@@ -43,6 +44,11 @@ _SPELLINGS = [
     "bzero\xa0",
     "\xa0BLANK",
     "BITPIX\t",
+    "TZERO2",
+    "TZERO29",
+    "tzero30",
+    "HIERARCH TZERO3",
+    "TZERO300",
 ]
 
 _NAMES = [
@@ -51,6 +57,8 @@ _NAMES = [
     frozenset({"BSCALE", "BZERO", "BLANK"}),
     frozenset({"TZERO1", "TZERO10"}),
     frozenset({"EXTNAME"}),
+    frozenset(f"TZERO{n}" for n in range(1, 31)),
+    frozenset({"BITPIX", "EXTNAME", "TZERO1"}),
 ]
 
 
@@ -86,9 +94,9 @@ def test_header_lookups_match_a_scan_of_every_card(seed):
         entries = [(card.key, card.value) for card in header.cards]
         for names in _NAMES:
             assert written_values(header, names) == _scanned_values(entries, names)
-            assert sorted(written_keys(header, names)) == sorted(
+            assert written_keys(header, names) == [
                 key for key in header if written_key_name(key) in names
-            )
+            ]
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -100,9 +108,9 @@ def test_dict_lookups_match_a_scan_of_every_key(seed):
             assert written_values(header, names) == _scanned_values(
                 header.items(), names
             )
-            assert sorted(written_keys(header, names)) == sorted(
+            assert written_keys(header, names) == [
                 key for key in header if written_key_name(key) in names
-            )
+            ]
 
 
 def test_a_keyword_held_once_is_read_from_its_own_key():
@@ -141,3 +149,58 @@ def test_a_key_that_is_not_printable_ascii_names_no_keyword(key):
     names = frozenset({"BSCALE", "BZERO", "BITPIX"})
     assert written_keys({key: 2}, names) == []
     assert written_values({key: 2}, names) == {}
+
+
+def test_a_key_with_a_line_break_does_not_shift_the_others():
+    header = {"A\nB": 1, "BZERO": 5, "OBJECT": "M31", "bscale": 2}
+    names = frozenset({"BZERO", "BSCALE"})
+    assert written_keys(header, names) == ["BZERO", "bscale"]
+    assert written_values(header, names) == {"BZERO": 5, "BSCALE": 2}
+
+
+def _best(fn, repeat=7):
+    best = float("inf")
+    for _ in range(repeat):
+        started = time.perf_counter()
+        fn()
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+@pytest.mark.parametrize("lookup", [written_keys, written_values])
+def test_a_lookup_of_keywords_sharing_one_letter_reads_few_keys(lookup):
+    # TSCAL1 and TZERO1 share only "T": the keys were read one by one for
+    # every key that holds a T, ten times the cost of looking for TZERO1.
+    header = Header(
+        [
+            (f"{prefix}{n}", "x", "")
+            for n in range(1, 1000)
+            for prefix in ("TTYPE", "TFORM", "TUNIT")
+        ]
+        + [("TZERO1", 0, "")]
+    )
+    pair = frozenset({"TSCAL1", "TZERO1"})
+    one = frozenset({"TZERO1"})
+    assert lookup(header, pair) == (
+        ["TZERO1"] if lookup is written_keys else {"TZERO1": 0}
+    )
+    ratio = _best(lambda: lookup(header, pair)) / _best(lambda: lookup(header, one))
+    assert ratio < 4, ratio
+
+
+@pytest.mark.parametrize("lookup", [written_keys, written_values])
+def test_a_lookup_of_many_keywords_reads_the_keys_once(lookup):
+    # A wide table asks for TZERO1 ... TZEROn. One str.count per keyword
+    # over the keys of a large header cost each such table write
+    # milliseconds: 999 keywords took about 400 times as long as one.
+    header = Header(
+        [(f"HIERARCH ESO INS DET{i:04d} PARAM NAME", i, "") for i in range(1200)]
+        + [("TZERO1", 0, ""), ("tzero7", 5, "")]
+    )
+    many = frozenset(f"TZERO{n}" for n in range(1, 1000))
+    one = frozenset({"TZERO1"})
+    assert lookup(header, many) == (
+        ["TZERO1", "tzero7"] if lookup is written_keys else {"TZERO1": 0, "TZERO7": 5}
+    )
+    ratio = _best(lambda: lookup(header, many)) / _best(lambda: lookup(header, one))
+    assert ratio < 30, ratio
