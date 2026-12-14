@@ -196,8 +196,13 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
 - A `KEY_COMMENT` entry of `read(..., return_header=True)` holds the comment
   of the card the mapping shows, with a long string's `CONTINUE` comments
   joined. Every writer takes such an entry back as the comment of its
-  `KEY` card; 1.4.0 wrote each as a `HIERARCH KEY_COMMENT` card and dropped
-  the comments.
+  `KEY` card; a comment the card has of its own comes first, and the entry
+  then goes, so `header[key] = (value, comment)` replaces the comment.
+  1.4.0 wrote each entry as a `HIERARCH KEY_COMMENT` card and dropped the
+  comments. An entry is spelled as that reader spells one (no padding, no
+  `HIERARCH` token) and holds text with no comment of its own; any other
+  card so named, such as a real `OBS_COMMENT` keyword with a comment, is
+  written as a card, as in 1.4.0.
 - A card indented by a blank (its name in column 2) is commentary, as in
   CFITSIO; 1.4.0 read `' BSCALE = 99.0'` as a keyword that could take the
   place of the real `BSCALE` in the mapping.

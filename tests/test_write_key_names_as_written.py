@@ -250,6 +250,23 @@ def test_extname_replaces_the_header_extname_in_any_spelling(tmp_path, key, how)
     assert torchfits.read_header(out, hdu=1)["EXTNAME"] == "B"
 
 
+@pytest.mark.parametrize("how", ["dict", "list", "hdulist", "hdulist-compressed"])
+@pytest.mark.parametrize("key", ["OBJECT", "OBJECT  ", "HIERARCH OBJECT", "object"])
+def test_an_overlay_card_with_its_own_comment_drops_the_read_entry(tmp_path, how, key):
+    # The overlay card keeps its own comment, and the read header's
+    # OBJECT_COMMENT entry, the comment of the card it replaces, goes with
+    # that card instead of being written as a card of its own.
+    from torchfits import Header
+
+    data, header = _read_with_comments(tmp_path)
+    out = str(tmp_path / "out.fits")
+    _write_with_overlay(how, out, data, header, Header([(key, "M33", "new")]))
+    back = torchfits.read_header(out, hdu=1 if how == "hdulist-compressed" else 0)
+    assert [card.key for card in back.cards if card.key.endswith("_COMMENT")] == []
+    card = back.card("OBJECT")
+    assert (card.value, card.comment) == ("M33", "new")
+
+
 @pytest.mark.parametrize(
     ("dtype", "key"),
     [

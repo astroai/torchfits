@@ -263,3 +263,117 @@ def test_a_compressed_write_folds_a_skipped_empty_primary_s_entries(tmp_path, pa
         torchfits.write(out, hdus, compress="GZIP_1")
     _check(out, 0)
     assert torch.equal(torchfits.read(out, hdu=1), image)
+
+
+@pytest.mark.parametrize(
+    "key", ["HIERARCH OBJECT", "OBJECT  "], ids=["hierarch", "padded"]
+)
+def test_an_entry_leaves_the_first_card_s_own_comment(tmp_path, key):
+    # The entry went onto the later spelling of OBJECT, whose update (in
+    # place, on the first card) replaced the comment the first card gives.
+    # The first card's own comment comes first, and the entry goes.
+    from torchfits import Header
+
+    cards = [
+        ("OBJECT", "M31", "own"),
+        (key, "M33", ""),
+        ("OBJECT_COMMENT", "entry", ""),
+    ]
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, torch.zeros(2, 2), header=Header(cards))
+    header = torchfits.read_header(out)
+    assert (header["OBJECT"], header.comments("OBJECT")) == ("M33", ["own"])
+    assert "OBJECT_COMMENT" not in header
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        [("OBS", "x", ""), ("OBS_COMMENT", "a real value", "real kw")],
+        [("OBS", "x", ""), ("HIERARCH OBS_COMMENT", "a real value", "")],
+        [("OBS", "x", ""), ("OBS_COMMENT  ", "a real value", "")],
+        [
+            ("HIERARCH ESO OBS NAME", "n", ""),
+            ("HIERARCH ESO OBS NAME_COMMENT", "a real value", ""),
+        ],
+    ],
+    ids=["own-comment", "hierarch", "padded", "eso"],
+)
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "compressed"])
+def test_a_real_key_comment_keyword_is_written_back(tmp_path, cards, compress):
+    # Only a card spelled as read(..., return_header=True) spells an entry,
+    # with no comment of its own, is the comment of its card. A real
+    # OBS_COMMENT keyword -- with its comment, as read_header gives it, or
+    # spelled with a HIERARCH token or padding -- was taken for the comment
+    # of OBS and left the file.
+    from torchfits import Header
+
+    out = str(tmp_path / "out.fits")
+    torchfits.write(
+        out,
+        torch.zeros(2, 2),
+        header=Header(cards),
+        compress="RICE_1" if compress else False,
+    )
+    header = torchfits.read_header(out, 1 if compress else 0)
+    (base, _, comment), (key, value, _) = cards
+    assert header[key.replace("HIERARCH ", "").strip()] == value
+    assert header.comments(base.replace("HIERARCH ", "")) == [comment]
+
+
+@pytest.mark.parametrize(
+    "how", ["image", "compressed", "hdulist", "table", "writer", "insert"]
+)
+def test_a_stale_entry_beside_a_commented_card_goes(tmp_path, how):
+    # header[key] = (value, comment) on a header from read(...,
+    # return_header=True) leaves the old comment as the OBJECT_COMMENT
+    # entry. It was written as a HIERARCH OBJECT_COMMENT card beside the
+    # card's new comment.
+    data, header = _image_header(tmp_path)
+    header["OBJECT"] = ("M33", "new target")
+    out = str(tmp_path / "out.fits")
+    table = {"x": np.arange(3.0)}
+    if how == "image":
+        torchfits.write(out, data, header=header)
+    elif how == "compressed":
+        torchfits.write(out, data, header=header, compress="RICE_1")
+    elif how == "hdulist":
+        torchfits.write(
+            out, torchfits.HDUList([torchfits.TensorHDU(data, header=header)])
+        )
+    elif how == "table":
+        torchfits.table.write(out, table, header=header)
+    elif how == "writer":
+        with torchfits.table.writer(out, header=header) as writer:
+            writer.write(table)
+    else:
+        torchfits.write(out, torch.zeros(1))
+        torchfits.insert_hdu(out, data, index=1, header=header)
+    back = torchfits.read_header(out, 0 if how in ("image", "hdulist") else 1)
+    assert [c.key for c in back.cards if c.key.endswith("_COMMENT")] == []
+    assert (back["OBJECT"], back.comments("OBJECT")) == ("M33", ["new target"])
+
+
+def test_a_read_header_updated_from_read_header_writes_no_entry(tmp_path):
+    from torchfits import Header
+
+    data, header = _image_header(tmp_path)
+    merged = Header(header)
+    merged.update(torchfits.read_header(str(tmp_path / "src_image.fits")))
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, data, header=merged)
+    _check(out, 0)
+
+
+def test_a_stale_entry_of_a_long_string_goes(tmp_path):
+    src = str(tmp_path / "src.fits")
+    torchfits.write(src, torch.ones(2), header={"LONGKEY": ("L" * 150, "long comment")})
+    data, header = torchfits.read(src, return_header=True)
+    assert header["LONGKEY_COMMENT"] == "long comment"
+    header["LONGKEY"] = ("M" * 150, "own")
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, data, header=header)
+    back = torchfits.read_header(out)
+    assert [c.key for c in back.cards if c.key.endswith("_COMMENT")] == []
+    assert back["LONGKEY"] == "M" * 150
+    assert back.comments("LONGKEY") == ["own"]

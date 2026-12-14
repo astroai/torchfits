@@ -223,23 +223,49 @@ def _as_card_header(header: Any) -> Any:
     return Header(header)
 
 
+def _comment_entry_keyword(card: Any) -> Optional[str]:
+    """The keyword whose comment *card*, a ``KEY_COMMENT`` entry, gives; or
+    None for any other card.
+
+    An entry is spelled as ``read(..., return_header=True)`` spells one:
+    ``KEY_COMMENT`` in any letter case, with no padding and no ``HIERARCH``
+    token, a text value and no comment of its own. Any other card so named
+    (``"HIERARCH OBS_COMMENT"``, or ``OBS_COMMENT`` with a comment, as
+    ``read_header`` gives a real keyword) is a keyword of its own.
+    """
+    if card.comment or not isinstance(card.value, str):
+        return None
+    name = written_key_name(card.key)
+    if (
+        str(card.key).upper() != name
+        or len(name) <= len("_COMMENT")
+        or not name.endswith("_COMMENT")
+    ):
+        return None
+    return name[: -len("_COMMENT")]
+
+
 def _fold_key_comments(header: Any) -> Any:
     """*header* with each ``KEY_COMMENT`` entry taken as the comment of its
     ``KEY`` card.
 
     ``read(..., return_header=True)`` gives every card comment as a
-    ``KEY_COMMENT`` entry next to ``KEY``. Written back as cards, a header
-    read that way gained a ``HIERARCH KEY_COMMENT`` card for every card of
-    the source, while the cards themselves lost their comments. A string
-    entry next to a ``KEY`` card is read as that convention; the card's own
-    comment, if it has one, comes first.
+    ``KEY_COMMENT`` entry next to ``KEY`` (``_comment_entry_keyword``).
+    Written back as cards, a header read that way gained a
+    ``HIERARCH KEY_COMMENT`` card for every card of the source, while the
+    cards themselves lost their comments.
 
-    Entries and cards match by the keyword the writers write
-    (``written_key_name``): a ``header=`` overlay card spelled
-    ``"HIERARCH ESO DET DIT"`` or ``"OBJECT  "`` takes the place of the read
-    header's card, and the entry of that card stayed behind as a
-    ``HIERARCH ESO DET DIT_COMMENT`` card of its own while the new card
-    went without its comment.
+    An entry is the comment of the first card of its keyword, by the
+    keyword the writers write (``written_key_name``): a ``header=`` overlay
+    card spelled ``"HIERARCH ESO DET DIT"`` takes the place of the read
+    ``"ESO DET DIT"`` card and takes its comment (given to a later spelling,
+    it replaced the comment of the first card). A comment of the card's own
+    comes first, and the entry goes either way: it is then the stale comment
+    of a card set as ``header[key] = (value, comment)``, or of a card that
+    an overlay card with a comment replaced. An entry with no card of its
+    keyword stays a card, as does any card so named that is not an entry
+    (``_comment_entry_keyword``), such as a real ``OBS_COMMENT`` keyword
+    with a comment of its own.
 
     Every helper that reads or drops cards of a caller's header before the
     write boundary folds first, so an entry leaves with its card, and reads
@@ -255,31 +281,38 @@ def _fold_key_comments(header: Any) -> Any:
         return header
     source = header if isinstance(header, Header) else Header(header)
     cards = source.cards
-    names = [written_key_name(card.key) for card in cards]
-    candidates = [
-        (name, card.value)
-        for name, card in zip(names, cards)
-        if len(name) > len("_COMMENT")
-        and name.endswith("_COMMENT")
-        and isinstance(card.value, str)
-    ]
-    if not candidates:
-        return source
-    keys = {name for name in names if name not in _COMMENTARY_HEADER_KEYS}
-    comments: Dict[str, str] = {}
-    for name, text in candidates:
-        base = name[: -len("_COMMENT")]
-        if base in keys:
-            comments.setdefault(base, text)
-    if not comments:
-        return source
-    entries = {f"{base}_COMMENT" for base in comments}
-    folded = []
-    for name, card in zip(names, cards):
-        if name in entries:
+    entries: Dict[int, str] = {}
+    for index, card in enumerate(cards):
+        if not card.key.upper().endswith("_COMMENT"):
             continue
-        if not card.comment and name in comments:
-            card = card._replace(comment=comments[name])
+        keyword = _comment_entry_keyword(card)
+        if keyword is not None:
+            entries[index] = keyword
+    if not entries:
+        return source
+    wanted = set(entries.values())
+    first: Dict[str, int] = {}
+    for index, card in enumerate(cards):
+        name = written_key_name(card.key)
+        if name in wanted and name not in first and name not in _COMMENTARY_HEADER_KEYS:
+            first[name] = index
+    comments: Dict[int, str] = {}
+    taken: set[str] = set()
+    for index, keyword in entries.items():
+        target = first.get(keyword)
+        if target is None or keyword in taken:
+            continue
+        taken.add(keyword)
+        if not cards[target].comment:
+            comments[target] = cards[index].value
+    if not taken:
+        return source
+    folded = []
+    for index, card in enumerate(cards):
+        if entries.get(index) in taken:
+            continue
+        if index in comments:
+            card = card._replace(comment=comments[index])
         folded.append(card)
     return Header(folded)
 
