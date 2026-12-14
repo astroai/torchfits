@@ -190,6 +190,10 @@ def _masked_arrow(marked: Any) -> Any:
     import pyarrow as pa
 
     data = np.asarray(marked.data)
+    if not data.dtype.isnative:
+        # Arrow takes native byte order only: a column read from a FITS file
+        # (astropy's are big-endian) failed with ArrowNotImplementedError.
+        data = data.astype(data.dtype.newbyteorder("="))
     arr = pa.array(data.reshape(-1), mask=mask.reshape(-1))
     for size in reversed(data.shape[1:]):
         arr = pa.FixedSizeListArray.from_arrays(arr, int(size))

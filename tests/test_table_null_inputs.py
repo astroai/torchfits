@@ -865,3 +865,41 @@ def test_integer_nulls_under_a_complex_format_are_nan_in_both_parts(
         assert math.isnan(got[0].real) and math.isnan(got[0].imag)
         assert got[1] == 5
         assert hdul[1].header.get("TNULL1") is None
+
+
+@pytest.mark.parametrize(
+    "writer", ["table.write", "torchfits.write", "writer", "HDUList"]
+)
+def test_big_endian_masked_columns_are_written(tmp_path, writer):
+    # A column read from a FITS file (astropy's are big-endian): table.writer
+    # failed with "Byte-swapped arrays not supported" (Arrow).
+    path = str(tmp_path / "t.fits")
+    data = {
+        "f": np.ma.MaskedArray(np.array([1.5, 2.0], ">f8"), mask=[1, 0]),
+        "i": np.ma.MaskedArray(np.array([7, 5], ">i4"), mask=[1, 0]),
+    }
+    _write(writer, path, data)
+    _same(_values(path, "f"), [float("nan"), 2.0])
+    if writer == "writer":
+        assert _values(path, "i") == [None, 5]
+    else:
+        _same(_values(path, "i"), [float("nan"), 5.0])
+
+
+def test_the_writer_takes_an_astropy_table_read_from_a_fits_file(tmp_path):
+    from astropy.table import Table
+
+    source = str(tmp_path / "src.fits")
+    columns = [
+        fits.Column(
+            name="i", format="J", null=-99, array=np.array([1, -99, 3], np.int32)
+        ),
+        fits.Column(
+            name="f", format="E", array=np.array([1.5, np.nan, 3.5], np.float32)
+        ),
+    ]
+    fits.BinTableHDU.from_columns(columns).writeto(source)
+    path = str(tmp_path / "t.fits")
+    _write("writer", path, Table.read(source))
+    assert _values(path, "i") == [1, None, 3]
+    _same(_values(path, "f"), [1.5, float("nan"), 3.5])
