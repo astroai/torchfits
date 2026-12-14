@@ -66,9 +66,11 @@ def write(
     untouched and no temp file remains.
     """
     from .._io_engine.paths import guard_write_path
+    from ._schema_keys import checked_schema
     from .write_stream import is_batch_stream, write_batches
 
     path = guard_write_path(path)
+    schema = checked_schema(schema)
     if compress is not None and compress is not False:
         _check_table_compression(compress, tile_rows, table_type)
         _write_compressed(
@@ -163,6 +165,9 @@ def _write_single_table(
         raise ValueError(
             "data must be a non-empty dictionary or table/dataframe object"
         )
+    from ._schema_keys import warn_unknown_schema_columns
+
+    warn_unknown_schema_columns(schema, data)
     from .._io_engine._write_helpers import encode_logical_nulls
 
     # Booleans with nulls (any cell shape) before cells are shaped for TDIM.
@@ -317,7 +322,7 @@ def _encode_text_vla_cells(
 
     out: dict[str, Any] | None = None
     for name, meta in schema.items():
-        fmt = meta.get("format") if isinstance(meta, dict) else None
+        fmt = meta.get("format", meta.get("tform")) if isinstance(meta, dict) else None
         if not isinstance(fmt, str) or name not in data:
             continue
         info = parse_tform(fmt)

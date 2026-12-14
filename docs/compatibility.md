@@ -207,6 +207,18 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   rounded `float64`. It flattened an N-D cell in `insert_column`
   (refused elsewhere) and took a number as a cell only there and in an
   `HDUList`.
+- A `schema=` entry of `table.write` and `table.writer` takes each setting
+  by its short or its card name (`format`/`tform`, `unit`/`tunit`,
+  `null`/`tnull`, `bscale`/`tscal`, `bzero`/`tzero`, `dim`/`tdim`), and a
+  setting given as `None` is no setting. Any other key raises `ValueError`
+  naming the column and the key, as does one setting given under both its
+  names with different values, and an entry that is not a `dict` raises
+  `TypeError`. An entry for a column the table does not have warns
+  (`UserWarning`) and is not applied. 1.4.0 checked `tscal` and `tzero`
+  and then wrote no `TSCALn`/`TZEROn` for them, failed with
+  `std::bad_cast` on a `None` setting and on text cells under a `tform` of
+  `PA` (which `format` took), and ignored any other key, such as a typo
+  (`nul`), and an entry for a missing column, without a word.
 - `int8` and unsigned data in a column scaled by `bscale` / `tscal=` (or
   by a `bzero` / `tzero=` that is no integer) is the column's stored
   integers, as any other dtype's (`table.write`, `table.writer`,

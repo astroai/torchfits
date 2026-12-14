@@ -379,8 +379,9 @@ class _StreamTableWriter(TableWriter):
         kind = str(table_type).lower().strip()
         if kind not in {"binary", "ascii"}:
             raise ValueError("table_type must be 'binary' or 'ascii'")
-        if schema is not None and not isinstance(schema, dict):
-            raise TypeError("schema must be a dictionary when provided")
+        from ._schema_keys import checked_schema
+
+        schema = checked_schema(schema)
         if os.path.isdir(path):
             raise IsADirectoryError(path)
         if append and overwrite:
@@ -411,9 +412,7 @@ class _StreamTableWriter(TableWriter):
         self._path = path
         self._ascii = kind == "ascii"
         self._table_type = kind
-        self._schema = (
-            {str(k): dict(v or {}) for k, v in schema.items()} if schema else None
-        )
+        self._schema = schema or None
         if kind == "ascii":
             from .._io_engine._write_helpers import _ascii_table_header
 
@@ -1013,6 +1012,9 @@ class _StreamTableWriter(TableWriter):
 
     def _begin(self, cols: dict[str, Any], *, replay_header: Any = None) -> None:
         """Create the table HDU from the first batch and open the stream."""
+        from ._schema_keys import warn_unknown_schema_columns
+
+        warn_unknown_schema_columns(self._schema, cols)
         import torchfits._C as cpp
 
         from .._io_engine._write_helpers import (

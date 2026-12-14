@@ -555,7 +555,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 |---|---|---|---|
 | `path` | `str` | *(required)* | Output path |
 | `data` | `dict`, `Table`, DataFrame, or batch stream | *(required)* | Column dictionary (NumPy arrays, tensors, lists, pandas or polars Series, Arrow arrays), Astropy Table, PyArrow Table/RecordBatch, or DataFrame; or a stream of batches -- a `pyarrow.RecordBatchReader`, or an iterable / generator of `RecordBatch`, `pyarrow.Table` or column dicts -- written incrementally (see [`table.writer()`](#tablewriter)) |
-| `schema` | `dict[str, dict[str, Any]]` or `None` | `None` | Per-column FITS layout overrides: `format`/`tform` (e.g. `{"bits": {"format": "4X"}}`), `unit`/`tunit`, `null`/`tnull`, `bscale`, `bzero`, `dim`/`tdim` |
+| `schema` | `dict[str, dict[str, Any]]` or `None` | `None` | Per-column FITS layout overrides, each by its short or its card name: `format`/`tform` (e.g. `{"bits": {"format": "4X"}}`), `unit`/`tunit`, `null`/`tnull`, `bscale`/`tscal`, `bzero`/`tzero`, `dim`/`tdim`. A setting given as `None` is no setting. Any other key raises `ValueError` naming the column and the key, as does one setting given under both its names with different values; an entry that is not a `dict` raises `TypeError`. An entry for a column the data does not have warns (`UserWarning`; names match exactly) and is not applied |
 | `header` | `dict` or `None` | `None` | FITS header key-value pairs (a repeated keyword is written as [`write()`](api-core-io.md#write) writes it) |
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`, overriding an `EXTNAME` there). With neither, the HDU is named `Table` |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
