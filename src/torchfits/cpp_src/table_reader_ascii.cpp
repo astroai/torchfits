@@ -17,14 +17,18 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cfloat>
+#include <charconv>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <unistd.h>
 
@@ -130,6 +134,88 @@ int parse_ascii_int64(const char* p, const char* end, long long* out) {
     return 1;
 }
 
+// Exact powers of ten: 10**10 is the last whose 5**10 fits a float's 24 bits,
+// 10**22 the last whose 5**22 fits a double's 53, and 10**27 the last whose
+// 5**27 fits the 64 of an x87 long double.
+constexpr float kFloatPowersOfTen[] = {
+    1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f};
+constexpr double kDoublePowersOfTen[] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+#if defined(__x86_64__)
+constexpr long double kExtendedPowersOfTen[] = {
+    1e0L,  1e1L,  1e2L,  1e3L,  1e4L,  1e5L,  1e6L,  1e7L,  1e8L,  1e9L,
+    1e10L, 1e11L, 1e12L, 1e13L, 1e14L, 1e15L, 1e16L, 1e17L, 1e18L, 1e19L,
+    1e20L, 1e21L, 1e22L, 1e23L, 1e24L, 1e25L, 1e26L, 1e27L};
+#endif
+
+// Whether the low *extra* bits of *significand*, the ones a narrower type
+// drops, are a 1 and then 0s: the value is a midpoint between two values of
+// the narrower type, where a second rounding can go the wrong way.
+inline bool on_narrower_midpoint(uint64_t significand, int extra) {
+    const uint64_t half = uint64_t{1} << (extra - 1);
+    return (significand & ((half << 1) - 1)) == half;
+}
+
+// mantissa * 10**power in T, rounded once (Clinger's fast path): exact when
+// both factors are exact in the type the one multiply or divide is carried
+// out in, so the result is the correctly rounded value strtod and strtof
+// give. A result rounded first to a wider type (a double for a float, an x87
+// long double for a double) rounds again to T without error unless it fell
+// exactly on a midpoint between two T values, where the first rounding may
+// have come from either side: every such midpoint is a value of the wider
+// type, and rounding is monotonic. Returns false where none of these apply,
+// and where float and double arithmetic is carried out wider than the type
+// (FLT_EVAL_METHOD != 0).
+template <typename T>
+bool exact_scaled(uint64_t mantissa, long long power, T* out) {
+#if FLT_EVAL_METHOD == 0
+    if constexpr (std::is_same_v<T, float>) {
+        if (mantissa <= (uint64_t{1} << 24) && power >= -10 && power <= 10) {
+            const float m = static_cast<float>(mantissa);
+            *out = power >= 0 ? m * kFloatPowersOfTen[power] : m / kFloatPowersOfTen[-power];
+            return true;
+        }
+    }
+    if (mantissa <= (uint64_t{1} << 53) && power >= -22 && power <= 22) {
+        const double m = static_cast<double>(mantissa);
+        const double value =
+            power >= 0 ? m * kDoublePowersOfTen[power] : m / kDoublePowersOfTen[-power];
+        if constexpr (std::is_same_v<T, float>) {
+            // |value| is within 1e-22 .. 9.1e37: a normal float.
+            uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof bits);
+            if (on_narrower_midpoint(bits, 52 - 23)) return false;
+            *out = static_cast<float>(value);
+        } else {
+            *out = value;
+        }
+        return true;
+    }
+#if defined(__x86_64__)
+    if constexpr (std::is_same_v<T, double> &&
+                  std::numeric_limits<long double>::digits == 64) {
+        if (power >= -27 && power <= 27) {
+            // Any uint64 converts exactly; |value| is within 1e-27 .. 1.9e46.
+            const long double m = static_cast<long double>(mantissa);
+            const long double value = power >= 0 ? m * kExtendedPowersOfTen[power]
+                                                 : m / kExtendedPowersOfTen[-power];
+            // The x87 format's first 8 bytes are its 64-bit significand.
+            uint64_t significand = 0;
+            std::memcpy(&significand, &value, sizeof significand);
+            if (on_narrower_midpoint(significand, 64 - 53)) return false;
+            *out = static_cast<double>(value);
+            return true;
+        }
+    }
+#endif
+#endif
+    (void)mantissa;
+    (void)power;
+    (void)out;
+    return false;
+}
+
 // The value of a floating-point field (Fw.d, Ew.d, Dw.d): the number its
 // text spells, rounded once to T. CFITSIO's converters (fffstrr4, fffstrr8)
 // sum the digits in a double and multiply by pow(10, exponent), rounding up
@@ -138,9 +224,14 @@ int parse_ascii_int64(const char* p, const char* end, long long* out) {
 // The text is the one they take: blanks anywhere, a sign, digits with a '.'
 // or ',' decimal point (without one, the last *decimals* digits, the TFORM's
 // d, are the decimals), and an exponent after 'E' or 'D'. Returns false for
-// any other text, which they refuse as well (BAD_C2D). *scratch* gets the
-// number as [-]digits'e'power, which strtod and strtof read the same way in
-// every locale.
+// any other text, which they refuse as well (BAD_C2D).
+// Most fields (up to 19 digits and a power of ten up to 27 for a double on
+// x86-64, else 15 and 22; up to 15 and 22 for a float) are scaled exactly
+// (exact_scaled). The others go
+// to *scratch* as [-]digits'e'power, which from_chars, strtod and strtof read
+// the same way in every locale; strtod and strtof, much slower, only where
+// the C++ library has no from_chars for T, and for a value past T's range,
+// which they read as infinity (from_chars refuses it).
 template <typename T>
 bool parse_ascii_real(const char* p, const char* end, int decimals,
                       std::string& scratch, T* out) {
@@ -149,24 +240,35 @@ bool parse_ascii_real(const char* p, const char* end, int decimals,
     };
     scratch.clear();
     skip_blanks();
+    bool negative = false;
     if (p < end && (*p == '-' || *p == '+')) {
-        if (*p == '-') scratch.push_back('-');
+        negative = *p == '-';
+        if (negative) scratch.push_back('-');
         ++p;
         skip_blanks();
     }
     const size_t first_digit = scratch.size();
-    long long power = 0;
-    while (p < end && *p >= '0' && *p <= '9') {
+    // The digits as an integer, while it is exact.
+    uint64_t mantissa = 0;
+    bool exact = true;
+    auto take_digit = [&] {
+        const uint64_t digit = static_cast<uint64_t>(*p - '0');
         scratch.push_back(*p++);
+        if (mantissa <= (std::numeric_limits<uint64_t>::max() - digit) / 10) {
+            mantissa = mantissa * 10 + digit;
+        } else {
+            exact = false;
+        }
         skip_blanks();
-    }
+    };
+    long long power = 0;
+    while (p < end && *p >= '0' && *p <= '9') take_digit();
     if (p < end && (*p == '.' || *p == ',')) {
         ++p;
         skip_blanks();
         while (p < end && *p >= '0' && *p <= '9') {
-            scratch.push_back(*p++);
+            take_digit();
             --power;
-            skip_blanks();
         }
     } else {
         power = -decimals;
@@ -174,9 +276,9 @@ bool parse_ascii_real(const char* p, const char* end, int decimals,
     if (p < end && (*p == 'E' || *p == 'D')) {
         ++p;
         skip_blanks();
-        bool negative = false;
+        bool negative_exponent = false;
         if (p < end && (*p == '-' || *p == '+')) {
-            negative = *p == '-';
+            negative_exponent = *p == '-';
             ++p;
             skip_blanks();
         }
@@ -187,12 +289,31 @@ bool parse_ascii_real(const char* p, const char* end, int decimals,
             ++p;
             skip_blanks();
         }
-        power += negative ? -exponent : exponent;
+        power += negative_exponent ? -exponent : exponent;
     }
     if (p != end) return false;
+    if (exact && mantissa == 0) {
+        *out = negative ? -T(0) : T(0);
+        return true;
+    }
+    if (exact && exact_scaled(mantissa, power, out)) {
+        if (negative) *out = -*out;
+        return true;
+    }
     if (scratch.size() == first_digit) scratch.push_back('0');
     scratch.push_back('e');
-    scratch += std::to_string(power);
+    char exponent_text[24];
+    const auto written = std::to_chars(exponent_text, exponent_text + sizeof exponent_text, power);
+    scratch.append(exponent_text, written.ptr);
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    T value{};
+    const char* last = scratch.data() + scratch.size();
+    const auto parsed = std::from_chars(scratch.data(), last, value);
+    if (parsed.ec == std::errc() && parsed.ptr == last) {
+        *out = value;
+        return true;
+    }
+#endif
     if constexpr (std::is_same_v<T, float>) {
         *out = std::strtof(scratch.c_str(), nullptr);
     } else {

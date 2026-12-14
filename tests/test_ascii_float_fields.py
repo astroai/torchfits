@@ -19,6 +19,8 @@ back as -130.9010323479691 and 12.33 as 12.330000000000002.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 from astropy.io import fits
@@ -199,3 +201,107 @@ def test_a_float_written_to_an_ascii_table_reads_back(tmp_path, write):
     with fits.open(path) as hdul:
         assert hdul[1].data["d"].tolist() == d[:n].tolist()
         assert hdul[1].data["f"].astype(np.float32).tolist() == f[:n].tolist()
+
+
+def _nearest_float32(text):
+    """The float32 nearest the decimal *text*, ties to even, exactly."""
+    from fractions import Fraction
+
+    x = Fraction(text.replace("D", "E").strip())
+    near = np.float32(float(x))
+    candidates = [
+        c
+        for c in (
+            near,
+            np.nextafter(near, np.float32(np.inf)),
+            np.nextafter(near, np.float32(-np.inf)),
+        )
+        if np.isfinite(c)
+    ]
+    return float(
+        min(
+            candidates,
+            key=lambda c: (abs(Fraction(float(c)) - x), int(c.view(np.uint32)) & 1),
+        )
+    )
+
+
+def _near_midpoints(bits, digits):
+    """Decimals of *digits* significant digits nearest the midpoints between
+    floats of *bits* bits (24 or 53), and one unit either side: the texts a
+    first rounding to a wider type can carry exactly onto a midpoint."""
+    from fractions import Fraction
+
+    texts = []
+    for k in range(1, 200, 2):
+        for e2 in (-40, 0, 3, 30):
+            mid = (2**bits + k) * Fraction(2) ** (e2 - bits)
+            exp10 = int(f"{float(mid):.0e}".split("e")[1])
+            m = round(mid * Fraction(10) ** (digits - 1 - exp10))
+            texts += [f"{m + d}E{exp10 - digits + 1}" for d in (-1, 0, 1)]
+    return texts
+
+
+@pytest.mark.parametrize(
+    ("code", "bits", "digits"),
+    [("D", 53, 19), ("D", 53, 20), ("E", 24, 15), ("E", 24, 16)],
+)
+def test_fields_beside_a_midpoint_read_as_the_nearest_float(
+    tmp_path, code, bits, digits
+):
+    # A double field of up to 19 digits is scaled in an x87 long double, a
+    # float32 one of up to 15 in a double, then rounded again: right unless
+    # the first rounding fell exactly on a midpoint between two floats of the
+    # field's type, which such a field is read in full for. These texts sit
+    # at and beside midpoints (rounded twice, 1 in 25 of them read wrong).
+    texts = _near_midpoints(bits, digits)
+    width = max(map(len, texts))
+    texts = [t.rjust(width) for t in texts]
+    path = _ascii_table(tmp_path / "mid.fits", f"{code}{width}.0", width, texts)
+    if bits == 53:
+        want = [float(t) for t in texts]
+    else:
+        want = [_nearest_float32(t) for t in texts]
+    arrow, tensor = _read_both(path)
+    wrong = [(t, got, w) for t, got, w in zip(texts, arrow, want) if got != w]
+    assert not wrong, (len(wrong), wrong[:3])
+    assert tensor.tolist() == want
+
+
+def test_float32_fields_read_as_the_nearest_float32(tmp_path):
+    rng = np.random.default_rng(20261215)
+    texts = []
+    for _ in range(3000):
+        digits = int(rng.integers(7, 18))
+        mantissa = str(rng.integers(1, 10)) + "".join(
+            map(str, rng.integers(0, 10, digits - 1))
+        )
+        exponent = int(rng.integers(-30, 31))
+        texts.append(f"{mantissa[0]}.{mantissa[1:]}E{exponent:+03d}")
+    width = max(map(len, texts))
+    texts = [t.rjust(width) for t in texts]
+    path = _ascii_table(tmp_path / "e.fits", f"E{width}.6", width, texts)
+    arrow, tensor = _read_both(path)
+    assert str(tensor.dtype) == "torch.float32"
+    want = [_nearest_float32(t) for t in texts]
+    wrong = [(t, got, w) for t, got, w in zip(texts, arrow, want) if got != w]
+    assert not wrong, (len(wrong), wrong[:3])
+
+
+@pytest.mark.parametrize(
+    ("tform", "field", "value"),
+    [
+        ("D12.1", "    1.0D+400", math.inf),
+        ("D12.1", "   -1.0D+400", -math.inf),
+        ("D12.1", "    1.0D-400", 0.0),
+        ("E12.1", "    1.0E+039", math.inf),
+        ("E12.1", "    1.0E-050", 0.0),
+        ("D11.1", "   4.9D-324", 5e-324),
+    ],
+)
+def test_a_field_past_its_types_range_reads_as_strtod_reads_it(
+    tmp_path, tform, field, value
+):
+    path = _ascii_table(tmp_path / "r.fits", tform, len(field), [field])
+    arrow, tensor = _read_both(path)
+    assert arrow == [value] and tensor.tolist() == [value]
