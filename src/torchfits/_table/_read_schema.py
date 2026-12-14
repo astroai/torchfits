@@ -462,7 +462,9 @@ def _column_arrow_type(
         # The native reader's test (ensure_column_scale), exact.
         return pa.float64() if tscal != 1.0 or tzero != 0.0 else arrow_type
     is_list = pa.types.is_fixed_size_list(arrow_type)
-    if abs(tscal - 1.0) > 1e-5:
+    if tscal != 1.0:
+        # The native reader's test, exact as CFITSIO's: a TSCAL near 1 scales
+        # (uint16 under TSCAL = 1.000001 cast its float64 values).
         new_elem = pa.float64()
     elif (convention := convention_dtype_of(code, tzero)) is not None:
         new_elem = getattr(pa, convention)()  # int8 / uint16 / uint32 / uint64

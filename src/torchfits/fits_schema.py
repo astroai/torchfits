@@ -417,7 +417,7 @@ def unsigned_column_dtype_names_from_header(
     for idx, name, tform, _tdim in _iter_tfields_indexed(header):
         tscal = _scale_card(f"TSCAL{idx}", get(f"TSCAL{idx}"), 1.0)
         tzero = _scale_card(f"TZERO{idx}", get(f"TZERO{idx}"), 0.0)
-        if tzero == 0.0 or abs(tscal - 1.0) > 1e-5:
+        if tzero == 0.0 or tscal != 1.0:  # exact, as the native reader's
             continue
         dtype = convention_dtype_of(parse_tform(tform).code, tzero)
         if dtype is not None:

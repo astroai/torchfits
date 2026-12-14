@@ -37,25 +37,33 @@ def test_build_table_schema_dict():
 
 
 def test_unsigned_columns_from_header():
+    """The offset conventions as the native reader takes them
+    (table_reader_layout.cpp): TSCAL exactly 1 and TZERO within 1e-5 of the
+    offset. Under any other TSCAL the column is scaled and reads as float64."""
     header = {
-        "TFIELDS": 3,
+        "TFIELDS": 4,
         "TTYPE1": "PIX",
         "TFORM1": "1J",
         "TSCAL1": 1.0,
         "TZERO1": 2147483648.0,
         "TTYPE2": "IMPRECISE_J",
         "TFORM2": "1J",
-        "TSCAL2": 1.0000000001,
-        "TZERO2": 2147483648.0000001,
+        "TSCAL2": 1.0,
+        "TZERO2": 2147483648.000001,
         "TTYPE3": "IMPRECISE_I",
         "TFORM3": "1I",
         "TSCAL3": 1.0,
         "TZERO3": 32768.0000000001,
+        "TTYPE4": "SCALED_J",
+        "TFORM4": "1J",
+        "TSCAL4": 1.0000000001,
+        "TZERO4": 2147483648.0,
     }
     dtypes = fits_schema.unsigned_column_dtypes_from_header(header)
     assert dtypes["PIX"] == torch.uint32
     assert dtypes["IMPRECISE_J"] == torch.uint32
     assert dtypes["IMPRECISE_I"] == torch.uint16
+    assert "SCALED_J" not in dtypes
 
 
 def test_case_variant_header_keys_resolve():

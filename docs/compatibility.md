@@ -213,6 +213,11 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   refused list cells holding `None`, raised "iteration over a 0-d array"
   for masked cells, and wrote a masked element's hidden value in
   `insert_column`, `append_rows` and under a variable-length format.
+- An offset convention (`TZERO = 32768` on `I` as `uint16`, and the
+  others) needs `TSCAL` exactly 1 on every reader, as CFITSIO and the native
+  reader decide: `table.read` took a `TSCAL` within 1e-5 of 1 for one, and
+  cast the column's scaled values into the unsigned type (`TSCAL =
+  1.000001` read -0.0328 as 0). 1.4.0 does the same.
 - An Arrow, polars or pandas list column of no rows (a table read with no
   rows, or sliced to none) is written as the variable-length column of its
   element type, by every writer, `insert_column` and `replace_column`.
