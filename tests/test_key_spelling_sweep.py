@@ -401,3 +401,32 @@ def _full_header_mismatches(tmp_path, write):
 def test_every_spelling_of_a_card_in_a_full_header_writes_the_same_file(tmp_path, how):
     found = _full_header_mismatches(tmp_path, _PATHS[how])
     assert not found, "\n".join(found)
+
+
+# A value too long for one card is written over CONTINUE cards, with a
+# LONGSTRN card; given again in another spelling, the keyword's later value
+# replaces it whole, as if the header gave that value alone. An edit of a
+# file in place applies its sets one by one, as two update_header calls
+# would, and keeps the LONGSTRN card a long value set first brought in.
+_LONG = "a" * 100
+
+
+@pytest.mark.parametrize("how", sorted(set(_PATHS) - {"update-header"}))
+def test_a_long_string_given_again_in_another_spelling_writes_the_later_value(
+    tmp_path, how
+):
+    write = _PATHS[how]
+
+    def outcome(cards):
+        header = Header(cards)
+        return _outcome(tmp_path, lambda path: write(path, header))
+
+    found = []
+    for first, later in ((_LONG, "b"), ("b", _LONG), (_LONG, _LONG + "b")):
+        expected = outcome([("OBJECT", later, "first"), ("BUNIT", "u", "")])
+        assert expected[0] == "file", expected[2]
+        for key in _spellings("OBJECT")[0]:
+            given = [("OBJECT", first, "first"), ("BUNIT", "u", ""), (key, later, "")]
+            if outcome(given)[:2] != expected[:2]:
+                found.append(f"{len(first)} chars then {key!r} = {len(later)} chars")
+    assert not found, "\n".join(found)

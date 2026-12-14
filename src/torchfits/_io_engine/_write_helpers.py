@@ -33,7 +33,14 @@ else:
 from ..fits_schema import _COLUMN_CARD_RE
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
-from .._hdu.card import Card, written_key_name, written_keys, written_values
+from .._hdu.card import (
+    Card,
+    named_written_cards,
+    written_cards,
+    written_key_name,
+    written_keys,
+    written_values,
+)
 from ._file_ops import (
     _invalidate_path_caches,
 )
@@ -763,11 +770,30 @@ def _cpp_header_mapping(header: Header) -> Dict[str, Any]:
     HISTORY/COMMENT are excluded: the C++ ``fits_update_key`` loop mangles
     them into value cards (the replay step writes them properly), and so are
     CONTINUE value cards (see ``_NOT_UPDATED_KEYS``).
+
+    Two spellings of one keyword are one entry, the later value under the
+    first key (:func:`written_cards`). Given both, the C++ loop updated the
+    keyword in place, and a long value overwritten by a short one left its
+    LONGSTRN card behind.
     """
     out = dict(header)
+    names: set[str] = set()
+    respelled = False
     for key in list(out):
-        if _is_not_updated_key(key):
+        name = written_key_name(key)
+        if name in _NOT_UPDATED_KEYS:
             del out[key]
+        elif name in names:
+            respelled = True
+        else:
+            names.add(name)
+    if respelled:
+        cards = header.cards if isinstance(header, Header) else Header(header).cards
+        out = {
+            card[0]: card[1]
+            for card in written_cards(cards)
+            if not _is_not_updated_key(card[0])
+        }
     return out
 
 
@@ -1523,28 +1549,21 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     header_obj = header if isinstance(header, Header) else Header(header)
     cards: List[Any] = []
     append = cards.append
-    written: set[str] = set()
-    for card in header_obj.cards:
-        key = str(card.key)
-        bare = written_key_name(key)
-        if bare in ("HISTORY", "CONTINUE") or not bare:
-            # Cards the writer appends, each once, padded names included: a
-            # second "HISTORY " card was taken for a repeated keyword and
-            # dropped (see _NOT_UPDATED_KEYS for CONTINUE).
-            append(card)
-        elif bare == "COMMENT":
+    # One card per keyword, as the writer leaves it (written_cards): a repeat
+    # keeps the first card, read_header's value, where the in-place replay
+    # kept the last; a later spelling gives the first card its value (and
+    # comment, unless empty), where replaying both spellings left a long
+    # value overwritten by a short one a LONGSTRN card.
+    # HISTORY, CONTINUE and blank cards are appended, each once, padded
+    # names included (see _NOT_UPDATED_KEYS for CONTINUE).
+    for name, card in named_written_cards(header_obj.cards):
+        if name == "COMMENT" and (
+            str(card.value).strip() in _CFITSIO_STANDARD_COMMENTS
+        ):
             # CFITSIO writes its standard COMMENT block into every primary it
             # creates; replaying the source copy appended one more per rewrite.
-            if str(card.value).strip() not in _CFITSIO_STANDARD_COMMENTS:
-                append(card)
-        elif key not in written:
-            # The replay updates a keyword in place, so a repeated one kept its
-            # last value; the header shows (and read_header reads back) its
-            # first. Two spellings of one keyword are two keys: the later one
-            # wins, "extname" after "EXTNAME" as " EXTNAME" does (one card per
-            # upper-cased key kept the first).
-            written.add(key)
-            append(card)
+            continue
+        append(card)
     return cards or None
 
 

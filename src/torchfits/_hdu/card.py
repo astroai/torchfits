@@ -182,24 +182,35 @@ def written_cards(cards: Sequence[Any]) -> list[Any]:
     place. Commentary cards (COMMENT, HISTORY, CONTINUE, blank) are kept as
     they are. Cards are ``(key, value, comment)`` records and keep their type.
     """
-    out: list[Any] = []
+    return [card for _name, card in named_written_cards(cards)]
+
+
+def named_written_cards(cards: Sequence[Any]) -> list[tuple[str, Any]]:
+    """:func:`written_cards`, each card with its :func:`written_key_name`."""
+    out: list[tuple[str, Any]] = []
     first: dict[str, int] = {}
-    spellings: dict[str, set[Any]] = {}
+    # The later spellings of a keyword given in more than one (rare: a set
+    # per keyword cost more than the merge on a header of thousands).
+    later: dict[str, set[Any]] = {}
     for card in cards:
         key = card[0]
         name = written_key_name(key)
         if name in _COMMENTARY_KEYS or name == "CONTINUE":
-            out.append(card)
+            out.append((name, card))
             continue
         at = first.get(name)
         if at is None:
             first[name] = len(out)
-            spellings[name] = {key}
-            out.append(card)
-        elif key not in spellings[name]:
-            spellings[name].add(key)
-            kept = out[at]
-            out[at] = type(kept)(kept[0], card[1], card[2] or kept[2])
+            out.append((name, card))
+            continue
+        kept = out[at][1]
+        if key == kept[0]:
+            continue
+        seen = later.setdefault(name, set())
+        if key in seen:
+            continue
+        seen.add(key)
+        out[at] = (name, type(kept)(kept[0], card[1], card[2] or kept[2]))
     return out
 
 

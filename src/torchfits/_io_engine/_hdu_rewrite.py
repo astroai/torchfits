@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
 from .._int_codes import CONVENTION_OFFSET
-from .._hdu.card import written_key_name, written_values
+from .._hdu.card import named_written_cards, written_values
 from .._hdu.dataview import repeated_scale_cards
 from .._hdu.tensor_hdu import _image_geometry_keys
 from .._native_arrays import (
@@ -61,6 +61,7 @@ from ._tile_compression import (
 from ._write_helpers import (
     _COMPRESSION_CARD_KEYS,
     _COMPRESSION_CARD_PREFIXES,
+    _NOT_UPDATED_KEYS,
     _char_matrices_as_strings,
     _cpp_header_mapping,
     _filter_header_cards,
@@ -71,7 +72,6 @@ from ._write_helpers import (
     _is_header_only_image_hdu,
     _is_skippable_empty_primary,
     _native_byte_order,
-    _is_not_updated_key,
     _merge_fits_write_header,
     _normalize_cpp_table_data,
     _payload_replay_header,
@@ -147,25 +147,24 @@ def _sanitize_header_for_compressed_write(
 
     source = header if isinstance(header, Header) else Header(header)
     out: Dict[str, Any] = {}
-    for card in source.cards:
-        key_str = str(card.key)
-        # As the writer names the card: "HIERARCH ZNAXIS1" set ZNAXIS1 and
-        # reshaped the image.
-        name = written_key_name(key_str)
+    # One card per keyword, the later spelling's value under the first key:
+    # given both, the native loop updated the keyword in place and a long
+    # value overwritten by a short one kept its LONGSTRN card.
+    # As the writer names the card: "HIERARCH ZNAXIS1" set ZNAXIS1 and
+    # reshaped the image.
+    for name, card in named_written_cards(source.cards):
         if (
             name in skip_exact
-            or _is_not_updated_key(name)
+            or name in _NOT_UPDATED_KEYS
             or _is_indexed_header_key(name, skip_prefix)
         ):
-            continue
-        if key_str in out:
             continue
         value = card.value
         if isinstance(value, np.generic):
             value = value.item()
         if isinstance(value, bytes):
             value = value.decode("ascii")
-        out[key_str] = value
+        out[str(card.key)] = value
     return out
 
 
