@@ -634,6 +634,8 @@ null of the written column:
   under that `TZEROn`, and drops it on any other: an `int16` column's
   `TNULL1 = -1` made a valid -1 null in an `int32` column written in its
   place, and 32767 null in a `uint16` one (stored under `TZERO = 32768`).
+  A header read from a tile-compressed table (`ZTABLE = T`) gives the
+  column's type as `ZFORMn`; its `TFORMn` is the compressed tile column.
   A header without `TFORMn` gives an integer column its `TNULLn` as is.
 - An ASCII table's `TNULLn` is the string a null field holds and goes with
   any field, except that of a header integer column on a column written as

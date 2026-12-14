@@ -271,3 +271,39 @@ def test_an_offset_column_stored_as_read_keeps_the_headers_tnull(tmp_path, how, 
     _WRITERS[how](out, {"a": values.copy()}, torchfits.read_header(src, hdu=1))
     tnull, got = _written(out)
     assert tnull is not None and got == [1, None, 3]
+
+
+def _compressed_read_header(tmp_path, values, null):
+    """The header ``read_header`` gives of a tile-compressed table whose
+    column ``a`` stores its nulls as *null*: its ``TFORM1`` is the
+    compressed tile column ('1QB(...)'), its ``ZFORM1`` the column's own."""
+    src = str(tmp_path / "zsrc.fits")
+    table.write(src, {"a": values}, schema={"a": {"null": null}}, compress=True)
+    header = torchfits.read_header(src, hdu=1)
+    assert header["ZTABLE"] is True
+    assert str(header["TFORM1"]).startswith("1Q")
+    assert header.get("TNULL1") is not None
+    return header
+
+
+@pytest.mark.parametrize("dtype", ["int16", *sorted(_OFFSET_NULLS)])
+@pytest.mark.parametrize("how", sorted(_WRITERS))
+def test_a_compressed_tables_header_keeps_the_tnull_of_its_columns(
+    tmp_path, how, dtype
+):
+    kind, null = _OFFSET_NULLS.get(dtype, (np.int16, -1))
+    values = np.array([1, null, 3], kind)
+    header = _compressed_read_header(tmp_path, values, null)
+    out = str(tmp_path / "out.fits")
+    _WRITERS[how](out, {"a": values.copy()}, header)
+    tnull, got = _written(out)
+    assert tnull == header["TNULL1"]
+    assert got == [1, None, 3]
+
+
+@pytest.mark.parametrize("how", sorted(_WRITERS))
+def test_a_compressed_tables_header_tnull_goes_from_another_layout(tmp_path, how):
+    header = _compressed_read_header(tmp_path, np.array([1, -1, 3], np.int16), -1)
+    out = str(tmp_path / "out.fits")
+    _WRITERS[how](out, {"a": np.array([0, -1, 70000], np.int32)}, header)
+    assert _written(out) == (None, [0, -1, 70000])

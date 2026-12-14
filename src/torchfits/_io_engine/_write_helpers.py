@@ -434,6 +434,17 @@ _TNULL_TFORM_CODES = frozenset("BIJK")
 _FLOAT_FIELD_CODES = frozenset("EDF")
 
 
+def _column_form_key(given: Dict[str, Any]) -> str:
+    """The key that gives a source header's column layouts: ``ZFORM`` for a
+    header read from a tile-compressed table (``ZTABLE = T``), whose
+    ``TFORMn`` lay down the compressed tiles (``'1QB(36)'``), else
+    ``TFORM``. *given* holds the header's ``ZTABLE`` value, if any."""
+    value = given.get("ZTABLE")
+    if isinstance(value, str):
+        value = value.strip().upper() in {"T", "TRUE"}
+    return "ZFORM" if value is True else "TFORM"
+
+
 def _written_cell_layout(value: Any, meta: Any) -> Optional[tuple[int, str]]:
     """``(repeat, element code)`` of a prepared column as the writer lays it
     down: the schema's ``format`` if it gives one, else the one the writer
@@ -485,7 +496,8 @@ def _stale_tnull_keys(
       ``TZERO``. An ``int16`` column's ``TNULL1 = -1`` on an ``int32``
       column, or on a ``uint16`` one stored under ``TZERO = 32768``, made a
       valid value null. The HDU rewrites dropped it already when the type
-      changed (_preserved_table_tform_cards).
+      changed (_preserved_table_tform_cards). A header read from a
+      tile-compressed table gives the column's layout as ``ZFORMn``.
 
     An ASCII table takes a ``TNULLn`` (a null string) on any field, so only
     the first rule and this one apply there: a header ``TFORMn`` of an
@@ -499,10 +511,17 @@ def _stale_tnull_keys(
     stale: set[str] = set()
     given: Dict[str, Any] = {}
     if source:
-        keys = {k for n in indices for k in (f"TFORM{n}", f"TZERO{n}", f"TNULL{n}")}
-        given = written_values(_as_card_header(source), frozenset(keys | {"XTENSION"}))
+        keys = {
+            k
+            for n in indices
+            for k in (f"TFORM{n}", f"ZFORM{n}", f"TZERO{n}", f"TNULL{n}")
+        }
+        given = written_values(
+            _as_card_header(source), frozenset(keys | {"XTENSION", "ZTABLE"})
+        )
     # An ASCII table's TFORMn ('I6', 'F8.2') is no binary layout to compare.
     ascii_source = str(given.get("XTENSION", "")).strip().upper() == "TABLE"
+    form = _column_form_key(given)
     for index in sorted(indices):
         name = names[index - 1]
         meta = schema.get(name) if schema else None
@@ -515,7 +534,7 @@ def _stale_tnull_keys(
             continue
         repeat, code = layout
         if ascii_table:
-            tform = given.get(f"TFORM{index}")
+            tform = given.get(f"{form}{index}")
             if (
                 tform is not None
                 and code in _FLOAT_FIELD_CODES
@@ -535,7 +554,7 @@ def _stale_tnull_keys(
             ):
                 stale.add(f"TNULL{index}")
             continue
-        tform = given.get(f"TFORM{index}")
+        tform = given.get(f"{form}{index}")
         if tform is None:
             # A hand-built header: its TNULLn is the caller's null for the
             # column written in its place.
@@ -770,12 +789,17 @@ def _preserved_table_tform_cards(
         frozenset(
             {
                 "XTENSION",
+                "ZTABLE",
                 *(f"TTYPE{i}" for i in range(1, ncols + 1)),
                 *(f"TFORM{i}" for i in range(1, ncols + 1)),
+                *(f"ZFORM{i}" for i in range(1, ncols + 1)),
             }
         ),
     )
     ascii_source = str(given.get("XTENSION", "")).strip().upper() == "TABLE"
+    # A header read from a tile-compressed table gives the column layouts as
+    # ZFORMn: its TFORMn ('1QB(36)') described no column's cells.
+    form = _column_form_key(given)
     by_index: Dict[int, list[str]] = {}
     for key in src.keys():
         card = _column_annotation(key)
@@ -795,7 +819,7 @@ def _preserved_table_tform_cards(
         if not same_column:
             stale.update(by_index.get(i, ()))
             continue
-        tform = given.get(f"TFORM{i}")
+        tform = given.get(f"{form}{i}")
         if tform is None:
             continue  # nothing describes the old cells; annotations stand
         parsed = _parse_binary_tform(tform)
