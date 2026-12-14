@@ -147,3 +147,64 @@ def test_cli_identity_transform_keeps_the_blank_pixel(tmp_path):
     argv = ["transform", src, "-o", out, "--name", "AffineTransform:scale=1,offset=0"]
     assert main(argv) == 0
     assert _values(torchfits.read(out)) == [0.0, 1.0, None, 65535.0]
+
+
+def _bzero_writers():
+    from torchfits import Header
+    from torchfits.hdu import HDUList, TensorHDU
+
+    def inserted(path, img, header):
+        torchfits.write(path, torch.zeros(2, 2), overwrite=True)
+        torchfits.insert_hdu(path, TensorHDU(img), index=1, header=header)
+
+    return {
+        "write": lambda p, img, h: torchfits.write(p, img, header=h),
+        "compressed": lambda p, img, h: torchfits.write(
+            p, img, header=h, compress="RICE_1"
+        ),
+        "hdulist": lambda p, img, h: HDUList([TensorHDU(img, header=h)]).write(p),
+        "hdulist-ext": lambda p, img, h: HDUList(
+            [TensorHDU(header=Header()), TensorHDU(img, header=h)]
+        ).write(p),
+        "insert-hdu": inserted,
+        "list": lambda p, img, h: torchfits.write(p, [img, img], header=h),
+    }
+
+
+@pytest.mark.parametrize("how", sorted(_bzero_writers()))
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.uint16, torch.uint32, torch.uint64],
+    ids=["uint16", "uint32", "uint64"],
+)
+@pytest.mark.parametrize(
+    "cards",
+    [
+        [("bzero", 0.0)],
+        [(" BZERO", 0.0)],
+        [("BZERO ", 0.0)],
+        [("HIERARCH BZERO", 0.0)],
+        [(" BZERO", 0.0), ("bzero", 0.0)],
+    ],
+    ids=["lower", "indented", "padded", "hierarch", "two spellings"],
+)
+def test_a_respelled_bzero_beside_a_value_blank_keeps_its_place(
+    tmp_path, how, dtype, cards
+):
+    # A value-domain BLANK moved to its stored code sets BZERO to the
+    # dtype's offset. A BZERO card spelled otherwise was removed and BZERO
+    # appended after BLANK, where the plain card is set in its place.
+    from torchfits import Header
+
+    if how == "compressed" and dtype == torch.uint64:
+        pytest.skip("tile compression has no 64-bit integer images")
+    img = torch.arange(12, dtype=torch.int64).reshape(3, 4).to(dtype)
+    files = []
+    for bzero in ([("BZERO", 0.0)], cards):
+        path = str(tmp_path / f"{len(files)}.fits")
+        given = [("BSCALE", 1.0), bzero[0], ("BUNIT", "adu"), ("BLANK", 7)]
+        header = Header([(k, v, "") for k, v in given + bzero[1:]])
+        _bzero_writers()[how](path, img, header)
+        with open(path, "rb") as f:
+            files.append(f.read())
+    assert files[0] == files[1]

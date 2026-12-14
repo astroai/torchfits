@@ -14,7 +14,7 @@ from typing import Any
 
 from .._int_codes import OFFSET_CONVENTION, as_integral, shifted_range
 from .._native_arrays import dtype_name
-from .._hdu.card import written_keys, written_values
+from .._hdu.card import Card, written_keys, written_values
 from ..hdu import Header
 
 
@@ -53,8 +53,19 @@ def blank_as_stored_code(header: Any, data: Any) -> Any:
     # BLANK again. The marker is the BZERO the header is written with: set
     # on "BZERO", it was outvoted by a later "bzero", and the next pass
     # moved BLANK again.
-    for key in written_keys(out, frozenset({"BZERO"})):
-        if key != "BZERO":
-            out.remove(key, remove_all=True)
-    out["BZERO"] = offset
-    return out
+    spelled = frozenset(written_keys(out, frozenset({"BZERO"})))
+    if spelled <= {"BZERO"}:
+        out["BZERO"] = offset
+        return out
+    # In the place of the first card written as BZERO, whatever its
+    # spelling, as the writers place it: removing a "bzero" card and setting
+    # BZERO put the card after BLANK.
+    cards = []
+    placed = False
+    for card in out.cards:
+        if card.key not in spelled:
+            cards.append(card)
+        elif not placed:
+            cards.append(Card("BZERO", offset, ""))
+            placed = True
+    return Header(cards)
