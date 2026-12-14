@@ -1480,7 +1480,9 @@ def _masked_frame_column(series: Any) -> Any:
     (``pandas.NA``, a polars null) as a NumPy masked array of its dtype;
     None for any other column. ``to_numpy`` gave an object array (pandas),
     which no writer takes, or float64 with NaN (polars), rounding integers
-    past 2**53."""
+    past 2**53. A pandas complex column marks a missing value NaN with a
+    zero imaginary part (``nan+0j``): it is masked too, so that it is
+    written as a complex null, NaN in both parts (:func:`null_float`)."""
     import numpy as np
 
     try:
@@ -1492,7 +1494,9 @@ def _masked_frame_column(series: Any) -> Any:
             values = np.asarray(series.fill_null(0).to_numpy())
         elif hasattr(series, "isna") and hasattr(series, "array"):  # pandas
             numpy_dtype = getattr(series.dtype, "numpy_dtype", None)
-            if numpy_dtype is None or numpy_dtype.kind not in "iuf":
+            if numpy_dtype is None and getattr(series.dtype, "kind", "") == "c":
+                numpy_dtype = series.dtype
+            if numpy_dtype is None or numpy_dtype.kind not in "iufc":
                 return None
             mask = np.asarray(series.isna().to_numpy(), dtype=bool)
             if not mask.any():
@@ -1502,7 +1506,7 @@ def _masked_frame_column(series: Any) -> Any:
             return None
     except (TypeError, ValueError, AttributeError):
         return None
-    if values.ndim != 1 or values.dtype.kind not in "iuf":
+    if values.ndim != 1 or values.dtype.kind not in "iufc":
         return None
     return np.ma.MaskedArray(values, mask=mask)
 
@@ -3116,6 +3120,17 @@ def null_float(dtype: Any) -> Any:
     return np.nan
 
 
+def filled_float_nulls(marked: Any) -> Any:
+    """Masked floating-point or complex array *marked* as a plain array with
+    its masked elements the column's null (:func:`null_float`); its data is
+    copied, never written."""
+    import numpy as np
+
+    filled = np.array(marked.data, copy=True)
+    filled[np.ma.getmaskarray(marked)] = null_float(filled.dtype)
+    return filled
+
+
 def null_only_rows(value: Any) -> int:
     """The rows of *value* when it is a column of nulls only with no type of
     its own: a list, tuple or 1-D object array of ``None`` and
@@ -3222,8 +3237,9 @@ def typed_null_column(
 def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     """Column *value* as a NumPy masked array when it marks null cells the
     writers store as nulls: a masked array, a list / object array of
-    numbers with ``None`` or ``pandas.NA`` among them (0 under the mask;
-    integers typed exactly, :func:`exact_integer_dtype`), or one of strings
+    numbers (real or complex) with ``None`` or ``pandas.NA`` among them (0
+    under the mask; integers typed exactly, :func:`exact_integer_dtype`),
+    or one of strings
     with ``None``, ``pandas.NA`` or NaN among them (how pandas marks a
     missing string; blank under the mask). Any other value comes back as
     given (booleans with nulls are logical nulls:
@@ -3251,8 +3267,10 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     import numbers
 
     rest = [x for x, null in zip(items, nulls) if not null]
+    # Complex numbers as the real ones: [1+2j, None] was refused where
+    # [1.5, None] was written.
     if any(isinstance(x, (bool, np.bool_)) for x in rest) or not all(
-        isinstance(x, numbers.Real) for x in rest
+        isinstance(x, numbers.Complex) for x in rest
     ):
         return value
     filled = [0 if null else x for x, null in zip(items, nulls)]
@@ -3264,7 +3282,7 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     exact = exact_integer_dtype(rest, data, name)
     if exact is not None:
         data = np.array(filled, dtype=exact)
-    if data.dtype.kind not in "iuf":
+    if data.dtype.kind not in "iufc":
         return value
     return np.ma.MaskedArray(data, mask=np.asarray(nulls, dtype=bool))
 
@@ -3336,9 +3354,7 @@ def _binary_null_cells(
             continue
         kind = data.dtype.kind
         if kind in "fc":
-            filled = np.array(data, copy=True)
-            filled[mask] = np.nan
-            out[name] = filled
+            out[name] = filled_float_nulls(value)
         elif kind == "b":
             out[name] = logical_nulls(data, mask)
         elif kind in "US":
@@ -3382,6 +3398,75 @@ def _binary_null_cells(
                 f"column {col_name!r}: masked {data.dtype} values have no "
                 "FITS null; fill them before writing"
             )
+    return out, changed
+
+
+def _complex_format_values(
+    table_dict: Dict[str, Any], schema: Dict[str, Dict[str, Any]]
+) -> tuple[Dict[str, Any], bool]:
+    """Columns whose schema ``format`` or values are complex, made to agree
+    before the native writer reads them. Real numbers given a complex TFORM
+    (``C``/``M``) become complex values with a zero imaginary part, and
+    their nulls (a masked element, ``None``, a NaN) the complex null,
+    NaN in both parts (:func:`null_float`): the native writer read their
+    bytes as (real, imaginary) pairs, so ``[1, 2]`` under ``C`` was one
+    cell ``1+2j`` and a zero. Complex values given a fixed-width TFORM
+    that is not complex raise ``TypeError``: the native writer wrote their
+    two parts as two rows, doubling the table and padding the other
+    columns with zeros. Returns the columns and whether any changed."""
+    import numpy as np
+
+    from ..fits_schema import parse_tform
+
+    out = dict(table_dict)
+    changed = False
+    for name, value in table_dict.items():
+        col_name = str(name)
+        meta = schema.get(col_name) or {}
+        tform = meta.get("format", meta.get("tform"))
+        if tform is None:
+            continue
+        info = parse_tform(str(tform))
+        if info.vla:
+            continue
+        target_complex = (info.code or "").upper() in ("C", "M")
+        if is_tensor(value):
+            if value.is_complex():
+                marked: Any = None if target_complex else value
+            elif target_complex:
+                marked = value.detach().cpu().numpy()
+            else:
+                continue
+        else:
+            marked = null_marked_column(value, col_name)
+        if (
+            marked is None
+            or not isinstance(marked, np.ndarray)
+            and not is_tensor(marked)
+        ):
+            continue
+        kind = "c" if is_tensor(marked) else marked.dtype.kind
+        if kind == "c":
+            if target_complex:
+                continue
+            raise TypeError(
+                f"Column '{col_name}' holds complex values, which its FITS "
+                f"format '{str(tform).strip()}' cannot store (a complex column "
+                "is C or M); nothing was written"
+            )
+        if not target_complex or kind not in "iuf":
+            continue
+        data = np.asarray(marked.data if np.ma.isMaskedArray(marked) else marked)
+        nulls = np.ma.getmaskarray(marked)
+        if kind == "f":
+            nulls = nulls | np.isnan(data)
+        converted = data.astype(
+            np.complex64 if (info.code or "").upper() == "C" else np.complex128
+        )
+        if bool(nulls.any()):
+            converted[nulls] = null_float(converted.dtype)
+        out[name] = converted
+        changed = True
     return out, changed
 
 
@@ -4287,9 +4372,10 @@ def _prepare_unsigned_table_data_for_write(
                 ][name]
         _check_ascii_table_columns(table_dict, prepared_schema)
     else:
+        table_dict, complexed = _complex_format_values(table_dict, prepared_schema)
         table_dict, changed = _binary_null_cells(table_dict, prepared_schema)
         table_dict, converted = _integer_format_nulls(table_dict, prepared_schema)
-        changed = changed or converted
+        changed = changed or converted or complexed
     if zeros is None:
         zeros = _caller_zeros(header, list(table_dict))
 

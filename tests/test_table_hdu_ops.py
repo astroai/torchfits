@@ -155,7 +155,7 @@ def test_ref_column_mutators(path):
 
 
 def test_ref_append_rejects_complex_for_real_column(path):
-    with pytest.raises(TypeError, match="complex dtype is not supported"):
+    with pytest.raises(TypeError, match="'ID' holds complex values, which its FITS"):
         _ref(path).append_rows_file(
             {
                 "ID": np.array([1j]),
@@ -166,16 +166,27 @@ def test_ref_append_rejects_complex_for_real_column(path):
         )
 
 
-def test_ref_append_rejects_real_for_complex_column(path):
+def test_ref_append_takes_real_tensor_for_complex_column(path):
+    # A real tensor is taken as a real NumPy array is: a zero imaginary part
+    # (it raised "must be complex"). A boolean one is no number.
     with pytest.raises(TypeError, match="must be complex"):
         _ref(path).append_rows_file(
             {
                 "ID": np.array([1], dtype=np.int32),
                 "X": np.array([1.0], dtype=np.float32),
                 "V": [[1]],
-                "Z": torch.tensor([1.0]),
+                "Z": torch.tensor([True]),
             }
         )
+    _ref(path).append_rows_file(
+        {
+            "ID": np.array([1], dtype=np.int32),
+            "X": np.array([1.0], dtype=np.float32),
+            "V": [[1]],
+            "Z": torch.tensor([1.5]),
+        }
+    )
+    assert complex(table.read_torch(path)["Z"][-1]) == 1.5 + 0j
 
 
 def test_in_memory_table_slices_numpy_and_tuple_columns():

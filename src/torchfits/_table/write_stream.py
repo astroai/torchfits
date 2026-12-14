@@ -132,12 +132,23 @@ def _null_marked_arrow(value: Any, name: str = "") -> Any:
     cells (a masked array, a list of numbers with ``None``:
     :func:`null_marked_column`), vector and N-D cells as nested fixed-size
     lists; None for any other column."""
+    from .._io_engine._write_helpers import null_marked_column
+
+    return _masked_arrow(null_marked_column(value, name))
+
+
+def _masked_arrow(marked: Any) -> Any:
+    """Masked array *marked* (:func:`null_marked_column`'s) as an Arrow
+    array with nulls, vector and N-D cells as nested fixed-size lists; None
+    for any other column, and for a complex one, which Arrow has no type
+    for (``_raw_batch_columns`` fills its nulls)."""
     import numpy as np
 
-    from .._io_engine._write_helpers import is_logical_nulls, null_marked_column
+    from .._io_engine._write_helpers import is_logical_nulls
 
-    marked = null_marked_column(value, name)
     if not isinstance(marked, np.ma.MaskedArray) or is_logical_nulls(marked):
+        return None
+    if marked.dtype.kind == "c":
         return None
     mask = np.ma.getmaskarray(marked)
     if not mask.any():
@@ -840,7 +851,14 @@ class _StreamTableWriter(TableWriter):
             cols = {str(k): v for k, v in given.items()}
         names = list(cols)
         out: dict[str, Any] = {}
-        from .._io_engine._write_helpers import null_only_rows
+        import numpy as np
+
+        from .._io_engine._write_helpers import (
+            _frame_column,
+            filled_float_nulls,
+            null_marked_column,
+            null_only_rows,
+        )
 
         for name, value in cols.items():
             rows = null_only_rows(value)
@@ -857,7 +875,18 @@ class _StreamTableWriter(TableWriter):
 
                 out[name] = self._arrow_columns(pa.table({name: arrow}), names)[name]
                 continue
-            nulls = _null_marked_arrow(value, name)
+            if type(value).__name__ == "Series":
+                # A Series Arrow cannot hold (a complex one): as table.write
+                # takes a dict's Series, its nulls masked.
+                value = _frame_column(value)
+            marked = null_marked_column(value, name)
+            if isinstance(marked, np.ma.MaskedArray) and marked.dtype.kind == "c":
+                # Arrow has no complex type: the nulls are filled here, NaN
+                # in both parts, as table.write fills them (a masked complex
+                # column failed with ArrowNotImplementedError).
+                out[name] = filled_float_nulls(marked)
+                continue
+            nulls = _masked_arrow(marked)
             if nulls is not None:
                 # Null cells go the way an Arrow batch's go: one TNULL for
                 # the stream, chosen by its first batch.

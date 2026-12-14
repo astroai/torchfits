@@ -133,6 +133,17 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   column with nulls as float64, as a pandas or Arrow one (1.4.0: float32
   for 8- and 16-bit ones), and `table.writer` writes a pandas or polars one
   as integers under a `TNULL` it picks, as an Arrow one (1.4.0: float).
+- A complex column's null (a masked element, `None` or `pandas.NA` among
+  numbers, a NaN of a pandas complex column or of real values written to a
+  complex format) is NaN in both parts on every writer, column write and
+  row mutation. 1.4.0 wrote a masked complex element as its underlying
+  value, refused a list of complex numbers with `None` among them, and
+  raised `TypeError` for `pandas.NA` among complex numbers in a row
+  mutation. Real values given a complex `format` are complex values with a
+  zero imaginary part (1.4.0 read their bytes as (real, imaginary) pairs),
+  and complex values given another fixed-width format raise `TypeError`
+  (1.4.0 wrote two rows per row; see
+  [Complex columns](api-tables.md#tableread)).
 - A column of nulls only (`None` or `pandas.NA` in a list, tuple, object
   array or pandas `object` or `string` column; an Arrow `null` or polars
   `Null` column) is the nulls of its column's format on every writer: the

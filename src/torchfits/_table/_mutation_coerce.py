@@ -502,12 +502,14 @@ def _with_null_cells(
     """
     import numpy as np
 
+    from .._io_engine._write_helpers import null_float
+
     code = _integer_target_code(tform, binary_table)
     if not binary_table or not code:
         # A float payload (float64 for an integer one): a NaN is the null.
         dtype = arr.dtype if arr.dtype.kind in "fc" else np.dtype(np.float64)
         payload = np.array(arr, dtype=dtype, copy=True)
-        payload[nulls] = np.nan
+        payload[nulls] = null_float(dtype)
         return payload, False
     if tnull is None:
         raise ValueError(
@@ -606,19 +608,23 @@ def _column_null_cells(
         nulls = np.asarray(nulls, dtype=bool)
         if arr is not None and nulls.size == arr.size:
             nulls = nulls.reshape(arr.shape)
-    if (
-        arr is not None
-        and arr.dtype.kind == "f"
-        and _integer_target_code(fmt, not ascii_table)
-    ):
-        if bool(np.isinf(arr).any()):
+    if arr is not None and arr.dtype.kind == "f":
+        integer = _integer_target_code(fmt, not ascii_table)
+        info = parse_tform(fmt)
+        # A complex column's null is NaN in both parts: a NaN of real values
+        # written there is one (it was nan+0j).
+        complex_target = (
+            not ascii_table and not info.vla and info.code in _COMPLEX_TFORM_CODES
+        )
+        if integer and bool(np.isinf(arr).any()):
             raise ValueError(
                 f"Column '{name}' has integer FITS format '{fmt}': infinite "
                 "values cannot be stored; nothing was written"
             )
-        nan = np.isnan(arr)
-        if nan.any():
-            nulls = nan if nulls is None else (nulls | nan)
+        if integer or complex_target:
+            nan = np.isnan(arr)
+            if nan.any():
+                nulls = nan if nulls is None else (nulls | nan)
     return nulls if nulls is not None and bool(nulls.any()) else None
 
 
@@ -725,7 +731,7 @@ def _apply_column_nulls(
     written."""
     import numpy as np
 
-    from .._io_engine._write_helpers import _past_ascii_int_exact
+    from .._io_engine._write_helpers import _past_ascii_int_exact, null_float
 
     arr = np.asarray(payload)
     nulls = np.asarray(nulls, dtype=bool).reshape(arr.shape)
@@ -781,7 +787,7 @@ def _apply_column_nulls(
         out = np.array(arr, copy=True)
     else:
         out = arr.astype(np.complex128 if code in "CM" else np.float64)
-    out[nulls] = np.nan
+    out[nulls] = null_float(out.dtype)
     return out
 
 
@@ -904,13 +910,7 @@ def _normalize_mutation_rows(
                 expected_rows = len(values)
             normalized[col_name] = values
         elif col_name in complex_codes:
-            arr = _coerce_table_complex_values(
-                col_name,
-                value,
-                complex_codes[col_name],
-                expected_rows=expected_rows,
-                allow_2d=True,
-            )
+            arr = _complex_rows(col_name, value, complex_codes[col_name], expected_rows)
             if expected_rows is None:
                 expected_rows = int(arr.shape[0])
             normalized[col_name] = arr
@@ -927,6 +927,7 @@ def _normalize_mutation_rows(
                 expected_rows=expected_rows,
                 allow_2d=True,
                 logical=logical,
+                tform=tform_map.get(col_name),
             )
             if expected_rows is None:
                 expected_rows = int(arr.shape[0])
@@ -1136,13 +1137,7 @@ def _normalize_update_rows(
                     )
             normalized[col_name] = arr
         elif col_name in codes.complex:
-            arr = _coerce_table_complex_values(
-                col_name,
-                value,
-                codes.complex[col_name],
-                expected_rows=expected_rows,
-                allow_2d=True,
-            )
+            arr = _complex_rows(col_name, value, codes.complex[col_name], expected_rows)
             if expected_rows is None:
                 expected_rows = int(arr.shape[0])
             normalized[col_name] = arr
@@ -1159,6 +1154,7 @@ def _normalize_update_rows(
                 expected_rows=expected_rows,
                 allow_2d=True,
                 logical=logical,
+                tform=tform_map.get(col_name),
             )
             if expected_rows is None:
                 expected_rows = int(arr.shape[0])
@@ -1347,6 +1343,7 @@ def _coerce_table_column_array(
     expected_rows: Optional[int] = None,
     allow_2d: bool = True,
     logical: int = 0,
+    tform: Any = None,
 ) -> "np.ndarray":
     """*value* as the numpy array a fixed-width column write takes.
 
@@ -1414,7 +1411,11 @@ def _coerce_table_column_array(
     if arr.dtype.kind in {"U", "S"}:
         raise TypeError(f"Column '{name}' string dtype is not supported")
     if arr.dtype.kind == "c":
-        raise TypeError(f"Column '{name}' complex dtype is not supported")
+        target = f"its FITS format '{str(tform).strip()}'" if tform else "its column"
+        raise TypeError(
+            f"Column '{name}' holds complex values, which {target} cannot store "
+            "(a complex column is C or M); nothing was written"
+        )
 
     if arr.ndim == 2 and not allow_2d:
         raise ValueError(f"Column '{name}' must be 1D for this operation")
@@ -1757,6 +1758,38 @@ def _round_half_away(item: Any) -> Any:
     return np.where(arr >= 0, np.floor(arr + 0.5), np.ceil(arr - 0.5))
 
 
+def _complex_rows(
+    name: str, value: Any, code: str, expected_rows: Optional[int]
+) -> "np.ndarray":
+    """A row mutation's complex column *value*, with its null cells (a
+    masked element, ``None`` or ``pandas.NA``: :func:`_split_null_cells`;
+    the NaN of real values) NaN in both parts. A masked element was written
+    as its underlying value, ``pandas.NA`` raised ``TypeError``, and a NaN
+    of real values was ``nan+0j``."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import null_float
+
+    value, nulls = _split_null_cells(name, value, 0)
+    arr = _coerce_table_complex_values(
+        name, value, code, expected_rows=expected_rows, allow_2d=True
+    )
+    real = value
+    if isinstance(real, torch.Tensor):
+        real = real.detach().cpu().numpy() if real.is_floating_point() else None
+    if isinstance(real, np.ndarray) and real.dtype.kind == "f":
+        # A real column's NaN is its null: the complex null here, as
+        # table.write writes it under a complex format.
+        nan = np.isnan(real)
+        if bool(nan.any()):
+            nulls = nan if nulls is None else (np.asarray(nulls, dtype=bool) | nan)
+    if nulls is None:
+        return arr
+    out = np.array(arr, copy=True)  # never the caller's array
+    out[np.asarray(nulls, dtype=bool).reshape(out.shape)] = null_float(out.dtype)
+    return out
+
+
 def _coerce_table_complex_values(
     name: str,
     value: Any,
@@ -1777,8 +1810,10 @@ def _coerce_table_complex_values(
         tensor = value.detach()
         if tensor.device.type != "cpu":
             tensor = tensor.cpu()
-        if not tensor.is_complex():
+        if tensor.dtype == torch.bool:
             raise TypeError(f"Column '{name}' must be complex")
+        # Real numbers as a NumPy array of them is taken: a zero imaginary
+        # part (a real tensor was refused).
         if tensor.dim() == 0:
             tensor = tensor.reshape(1)
         if tensor.dim() == 2 and not allow_2d:
@@ -2216,6 +2251,7 @@ def _normalize_column_values_for_format(
             expected_rows=expected_rows,
             allow_2d=True,
             logical=int(repeat or 1) if code == "L" else 0,
+            tform=fmt,
         )
 
     if repeat > 1 and arr.ndim == 1:

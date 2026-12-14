@@ -173,6 +173,15 @@ Variable-length complex and bit columns (`PC`, `PM`, `PX` and their `Q`
 forms) are refused by every reader; leave them out with `columns=`.
 `table.write` still writes complex cells as `PC` / `PM` (valid FITS, read
 by astropy and fitsio), so such a table does not read back with torchfits.
+Every writer, column write and row mutation writes real values given a
+complex `format` (`C`, `M`, in `schema=` or `format=`) as complex values
+with a zero imaginary part, their nulls and NaN as the complex null, NaN
+in both parts (see [Null cells](#tablewrite)), and refuses complex values
+given any other fixed-width format with `TypeError` before writing
+anything. torchfits 1.4.0 wrote a complex column given a real format as
+two rows per row (`NAXIS2` doubled, the other columns padded with zeros),
+and read the bytes of real values given a complex format as (real,
+imaginary) pairs (`[1, 2]` under `C` was `1+2j` and `0`).
 It refuses bool cells for a `PX` / `QX` format: without `format=` they are
 written as variable-length logicals (`PL`), which every reader reads back.
 
@@ -725,11 +734,13 @@ the column it goes into, whose checks then apply. torchfits 1.4.0 wrote
 
 **Null cells** are the same on every writer: a masked element (a NumPy
 masked array, an astropy `MaskedColumn`), `None` or `pandas.NA` among
-numbers in a list or object array, `None`, `pandas.NA` or NaN among strings
-(how pandas marks a missing string), a null of a pandas nullable, pandas
-`string` or polars column, and an Arrow null. A floating-point or complex column stores them as
-NaN, a boolean one as the FITS logical null (see below), a string one as
-blanks. An integer column stores them as its `TNULLn`: the `null`/`tnull`
+numbers (real or complex) in a list or object array, `None`, `pandas.NA`
+or NaN among strings (how pandas marks a missing string), a null of a
+pandas nullable, pandas `string` or polars column, a NaN of a pandas
+complex column (how pandas marks a missing complex value), and an Arrow
+null. A floating-point column stores them as NaN, a complex one as NaN in
+both parts (`nan+nanj`), a boolean one as the FITS logical null (see
+below), a string one as blanks. An integer column stores them as its `TNULLn`: the `null`/`tnull`
 in `schema=`; without one, a column of one value per row whose values
 float64 holds exactly is written as float64 with NaN (as an Arrow integer
 column with nulls always was), and any other keeps its integers under a
@@ -738,9 +749,12 @@ column with nulls always was), and any other keeps its integers under a
 floating-point column given an integer `format` in `schema=` stores its NaN
 elements as that column's `TNULLn` (given, else picked), and an infinity
 there raises `ValueError`; CFITSIO stored a NaN as an arbitrary integer
-(`-2147483648` in a `J` column) whatever the `TNULLn`. torchfits 1.4.0
-wrote a masked element as its underlying value and `pandas.NA` among strings
-as the text `<NA>`, and refused a pandas `string` column with nulls.
+(`-2147483648` in a `J` column) whatever the `TNULLn`. A complex NaN given
+as a value (`complex(nan, 0)` in a NumPy array) is written as given.
+torchfits 1.4.0 wrote a masked element as its underlying value and
+`pandas.NA` among strings as the text `<NA>`, and refused a pandas
+`string` column with nulls and a list of complex numbers with `None`
+among them.
 
 **A column of nulls only** -- every cell `None` or `pandas.NA`, in a list,
 tuple, object array or pandas `object` or `string` column, or an Arrow
@@ -1268,9 +1282,10 @@ omitted columns get zeros (blank strings, empty variable-length arrays).
 **Null cells** in `append_rows`, `insert_rows` and `update_rows` -- masked
 elements, `None` or `pandas.NA` among numbers, `None`, `pandas.NA` or NaN
 among strings, Arrow, pandas and polars nulls, and a NaN for an integer
-column -- are written as the column's null:
-NaN in a floating-point or complex column, the logical null in a logical
-one, blanks in a string one, the `TNULLn` text in an ASCII table, and in an
+or complex column -- are written as the column's null:
+NaN in a floating-point column, NaN in both parts in a complex one, the
+logical null in a logical one, blanks in a string one, the `TNULLn` text
+in an ASCII table, and in an
 integer column its `TNULL`, stored as is (it reads back as null whatever the
 column's `TSCAL` / `TZERO`). An integer column without a `TNULL` has no
 null: the call raises `ValueError` and writes nothing
@@ -1280,10 +1295,12 @@ variable-length cell raises `ValueError`. A column of nulls only (`[None]`,
 an Arrow `null` array) is the column's nulls whatever its form: empty cells
 in a variable-length column, every element null in a vector one, and a
 bit column (`X`), which has no null, raises `ValueError`. torchfits 1.4.0
-wrote a masked element as its underlying value and `pandas.NA` among strings
-as the text `<NA>`, refused `None` and Arrow nulls, and wrote a NaN into an
-integer column as an arbitrary integer (`-2147483648` for `J`) with a
-warning.
+wrote a masked element as its underlying value (and so, in a complex
+column, did 1.4.1's development series) and `pandas.NA` among strings as
+the text `<NA>`, refused `None` and Arrow nulls, raised `TypeError` for
+`pandas.NA` among complex numbers and for a real tensor written to a
+complex column, and wrote a NaN into an integer column as an arbitrary
+integer (`-2147483648` for `J`) with a warning.
 
 `update_rows`, `append_rows`, `insert_rows`, `insert_column` and
 `replace_column` raise `ValueError`, before writing anything, when a value
