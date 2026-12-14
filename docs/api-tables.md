@@ -583,8 +583,9 @@ torchfits.table.write(path, data, *, schema=None, header=None,
   `uint64` column written in place of a `uint32` one under the source's
   header is `K` under `TZERO = 2**63`, not under the `2**31` of the
   `uint32`. To set the offset of a column under such a header, give
-  `bzero` in `schema=`: a `TZEROn` changed in the header is still the
-  card of the stored column. The `TZEROn` card of any other column, and
+  `bzero` in `schema=`, or delete the header's `TFORMn`: a `TZEROn`
+  changed in a header that keeps the `TFORMn` is still the card of the
+  stored column. The `TZEROn` card of any other column, and
   of an ASCII table's, is dropped, and its values are written as given.
   Every table writer takes the card so.
 - An integer `bzero`, or a `TZEROn` card on a column it offsets, that a
