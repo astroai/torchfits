@@ -133,6 +133,22 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   column with nulls as float64, as a pandas or Arrow one (1.4.0: float32
   for 8- and 16-bit ones), and `table.writer` writes a pandas or polars one
   as integers under a `TNULL` it picks, as an Arrow one (1.4.0: float).
+- A column of nulls only (`None` or `pandas.NA` in a list, tuple, object
+  array or pandas `object` or `string` column; an Arrow `null` or polars
+  `Null` column) is the nulls of its column's format on every writer: the
+  `schema=` / `format=` format, a stream's laid-out type, the existing
+  column's type in a replacement or row mutation, and else blank `1A`
+  strings (`A1` in an ASCII table; see
+  [Null cells](api-tables.md#tablewrite)). 1.4.0 wrote `[None, None]` under
+  an integer, floating-point or vector `format` as zeros (in an ASCII
+  table, an object array or Arrow column of nulls as well), raised
+  `RuntimeError` for an object array or Arrow column of nulls under a
+  binary-table format ("not an ASCII (A) column", or `std::bad_cast`),
+  wrote a list of nulls with no format as `1PE` variable-length cells (an
+  ASCII table failed with "Failed to create table") and a polars `Null`
+  column as `float32` NaN, refused a pandas `string` column of nulls and
+  most later `table.writer` batches of nulls, and its row mutations
+  refused `None`.
 - Booleans written by the row mutations or a column rewrite into a column
   that is neither logical (`L`) nor bit (`X`) raise `TypeError` before
   anything is written; 1.4.0 raised `RuntimeError` ("not a logical (L)

@@ -1450,6 +1450,22 @@ def _frame_column(series: Any) -> Any:
     masked = _masked_frame_column(series)
     if masked is not None:
         return masked
+    dtype = getattr(series, "dtype", None)
+    if str(dtype) == "Null":
+        # A polars column of nulls only: None cells, as an Arrow null
+        # column's (to_numpy gave float32 NaN, a '1E' column, where
+        # table.writer, through to_arrow, wrote blank strings).
+        return np.full(len(series), None, dtype=object)
+    if type(dtype).__name__ == "StringDtype" or str(dtype) == "String":
+        if not len(series):
+            # No rows: a string column all the same, as an Arrow one.
+            return np.array([], dtype="U1")
+        polars = hasattr(series, "is_null") and hasattr(series, "fill_null")
+        if (series.null_count() if polars else int(series.isna().sum())) == len(series):
+            # Nulls only: None cells, as an Arrow string column's (pandas.NA
+            # or NaN cells, which pandas 'string' and 'str' columns give,
+            # were refused).
+            return np.full(len(series), None, dtype=object)
     values = series.to_numpy()
     if str(getattr(series, "dtype", "")).lower() != "boolean":
         return values
@@ -3088,6 +3104,121 @@ def pick_integer_tnull(
     return None
 
 
+def null_float(dtype: Any) -> Any:
+    """The null of a floating-point or complex *dtype*: NaN, and in a complex
+    one NaN in both parts (``nan+nanj``), as the row mutations write it; a
+    complex NaN with one finite part (``nan+0j``, what ``np.nan`` gives a
+    complex array) reads back as a value with a finite part."""
+    import numpy as np
+
+    if np.dtype(dtype).kind == "c":
+        return complex(np.nan, np.nan)
+    return np.nan
+
+
+def null_only_rows(value: Any) -> int:
+    """The rows of *value* when it is a column of nulls only with no type of
+    its own: a list, tuple or 1-D object array of ``None`` and
+    ``pandas.NA`` (as an Arrow ``null``, a polars ``Null`` and a pandas
+    ``object`` column of them arrive); 0 for any other value. A NaN is a
+    float, so ``[nan, None]`` is typed by it."""
+    import numpy as np
+
+    if isinstance(value, np.ndarray):
+        if value.dtype != np.object_ or value.ndim != 1:
+            return 0
+        items: Any = value.tolist()
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return 0
+    for item in items:
+        if item is not None and type(item).__name__ != "NAType":
+            return 0
+    return len(items)
+
+
+# The dtype a column of each binary TFORM code is written from.
+_FORMAT_NULL_DTYPES = {
+    "B": "uint8",
+    "I": "int16",
+    "J": "int32",
+    "K": "int64",
+    "E": "float32",
+    "D": "float64",
+    "C": "complex64",
+    "M": "complex128",
+}
+
+
+def nulls_for_format(
+    name: str, rows: int, tform: Any, *, ascii_table: bool = False
+) -> Any:
+    """*rows* null cells of a column of format *tform*, in the form the
+    writers store as that column's nulls: NaN in a floating-point or
+    complex column, masked integers (stored as the column's ``TNULLn``),
+    logical nulls, blank strings, or null variable-length cells (``None``,
+    which the column's own layout types). With no format (*tform* None),
+    blank one-character strings: nothing says what a column of nulls only
+    holds. A bit column (``X``) has no null, so it is refused. None for a
+    format this cannot read, which the writer then refuses."""
+    import numpy as np
+
+    if tform is None:
+        return np.full(rows, "", dtype="U1")
+    text = str(tform).strip().upper()
+    if ascii_table:
+        letter = text[:1]
+        if letter == "A":
+            return np.full(rows, "", dtype="U1")
+        if letter == "I":
+            return np.ma.MaskedArray(
+                np.zeros(rows, np.int64), mask=np.ones(rows, dtype=bool)
+            )
+        if letter in ("F", "E", "D"):
+            return np.full(rows, np.nan)
+        return None
+    info = parse_tform(text)
+    code = info.code or ""
+    if info.vla:
+        return [None] * rows
+    if code == "A":
+        return np.full(rows, "", dtype="U1")
+    if code == "X":
+        raise ValueError(
+            f"Column '{name}' of FITS format '{str(tform).strip()}' has no null "
+            "for its null values; nothing was written"
+        )
+    shape = (rows,) if info.repeat == 1 else (rows, info.repeat)
+    if code == "L":
+        return logical_nulls(np.zeros(shape, bool), np.ones(shape, bool))
+    dtype = _FORMAT_NULL_DTYPES.get(code)
+    if dtype is None:
+        return None
+    if code in ("E", "D", "C", "M"):
+        return np.full(shape, null_float(dtype), dtype=dtype)
+    return np.ma.MaskedArray(np.zeros(shape, dtype), mask=np.ones(shape, dtype=bool))
+
+
+def typed_null_column(
+    name: str, value: Any, meta: Optional[Dict[str, Any]], *, ascii_table: bool
+) -> Any:
+    """Column *value* as the nulls of its format (:func:`nulls_for_format`,
+    the ``format``/``tform`` of its schema entry *meta*) when it holds
+    nulls only and has no type of its own (:func:`null_only_rows`); any
+    other value unchanged. ``[None, None]`` under ``format='J'`` was
+    written as zeros, and with no format as variable-length cells
+    (``1PE``) by a list and as blanks (``1A``) by an object array."""
+    rows = null_only_rows(value)
+    if not rows:
+        return value
+    meta = meta or {}
+    nulls = nulls_for_format(
+        name, rows, meta.get("format", meta.get("tform")), ascii_table=ascii_table
+    )
+    return value if nulls is None else nulls
+
+
 def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     """Column *value* as a NumPy masked array when it marks null cells the
     writers store as nulls: a masked array, a list / object array of
@@ -4100,6 +4231,7 @@ def _prepare_unsigned_table_data_for_write(
     header: Any = None,
     zeros: Optional[Dict[str, Any]] = None,
     check_payloads: bool = True,
+    laid_out: bool = False,
 ) -> tuple[Dict[str, Any], Optional[Dict[str, Dict[str, Any]]], bool]:
     """Convert uint16/uint32 table columns to FITS pseudo-unsigned storage.
 
@@ -4111,7 +4243,9 @@ def _prepare_unsigned_table_data_for_write(
     again (table.writer's batches). Also types 0-row numpy string columns,
     which carry no cell to infer from, and checks each column written to an
     integer TFORM (:func:`_check_integer_payload`) unless *check_payloads*
-    is false (a column write, which checked its values).
+    is false (a column write, which checked its values). A column of nulls
+    only becomes the nulls of its format (:func:`typed_null_column`) unless
+    *laid_out*: a stream's later batch, whose columns the first one laid out.
     """
     out: Dict[str, Any] = {}
     prepared_schema: Dict[str, Dict[str, Any]] = {
@@ -4121,9 +4255,21 @@ def _prepare_unsigned_table_data_for_write(
         _validate_schema_numerics(col_name, meta, ascii_table=ascii_table)
     null_masks: Dict[str, Any] = {}
     # A list column is typed once, here, for every writer: its integers
-    # exactly (a list past int64 went to float64, rounding them).
+    # exactly (a list past int64 went to float64, rounding them), and a
+    # column of nulls only as the nulls of its format (typed_null_column).
     table_dict = {
-        name: typed_list_column(str(name), value) for name, value in table_dict.items()
+        name: typed_list_column(
+            str(name),
+            value
+            if laid_out
+            else typed_null_column(
+                str(name),
+                value,
+                prepared_schema.get(str(name)),
+                ascii_table=ascii_table,
+            ),
+        )
+        for name, value in table_dict.items()
     }
     changed = False
     if ascii_table:

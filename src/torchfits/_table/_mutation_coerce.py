@@ -256,6 +256,87 @@ def _column_scaling_map(
 # An ASCII-table integer field, ``Iw``. Only the table type tells it apart:
 # in a binary table ``I8`` is one 16-bit integer (``rTa``, the characters
 # after the code reserved).
+def nulls_of_format(name: str, value: Any, tform: Any, *, ascii_table: bool) -> Any:
+    """A column write's *value* (any form, :func:`column_write_cells`) as
+    the nulls of its column's format *tform* when it holds nulls only
+    (``nulls_for_format``; a variable-length column's as empty cells of
+    its element type), else unchanged. ``[None]`` into a ``2E`` or an
+    ``8X`` column was a payload of one element (an opaque repeat mismatch),
+    and ``[None, None]`` replacing a character or variable-length column
+    a float64 one (``TypeError``)."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import null_only_rows, nulls_for_format
+
+    value = column_write_cells(name, value)
+    rows = null_only_rows(value)
+    if not rows or not tform:
+        return value
+    info = parse_tform(str(tform))
+    if info.vla and not ascii_table:
+        # None cells of a column write are typed as zeros (_split_null_cells).
+        element = _VLA_NULL_CELL_DTYPES.get(info.code or "", "uint8")
+        return [np.empty(0, dtype=element) for _ in range(rows)]
+    nulls = nulls_for_format(name, rows, tform, ascii_table=ascii_table)
+    return value if nulls is None else nulls
+
+
+# The element dtype of a variable-length column's empty cells, by code.
+_VLA_NULL_CELL_DTYPES = {
+    "L": "bool",
+    "B": "uint8",
+    "I": "int16",
+    "J": "int32",
+    "K": "int64",
+    "E": "float32",
+    "D": "float64",
+    "C": "complex64",
+    "M": "complex128",
+}
+
+
+def column_write_cells(name: str, value: Any) -> Any:
+    """A column write's *value* as the cells the writes take: a pandas or
+    polars Series as NumPy (nulls masked, booleans with nulls logical
+    nulls, a column of nulls only ``None`` cells; ``_frame_column``), an
+    Arrow array as a list of strings (a null ``None``), ``None`` cells (an
+    Arrow ``null`` array, which was refused) or masked cells. Any other
+    value unchanged."""
+    module = type(value).__module__
+    if module.startswith(("pandas", "polars")):
+        from .._io_engine._write_helpers import _frame_column
+
+        return _frame_column(value)
+    if not module.startswith("pyarrow"):
+        return value
+    import pyarrow as pa
+
+    from .utils import _masked_arrow_cells
+
+    if isinstance(value, pa.ChunkedArray):
+        value = value.combine_chunks()
+    if not isinstance(value, pa.Array):
+        return value
+    if pa.types.is_null(value.type):
+        return [None] * len(value)
+    if (
+        pa.types.is_string(value.type)
+        or pa.types.is_large_string(value.type)
+        or pa.types.is_binary(value.type)
+        or pa.types.is_large_binary(value.type)
+    ):
+        return value.to_pylist()  # a null string: None, blank later
+    if value.null_count:
+        cells = _masked_arrow_cells(pa, value)
+        if cells is None:
+            raise ValueError(
+                f"Arrow column '{name}' contains nulls, which a FITS column "
+                "of its type cannot store"
+            )
+        return cells
+    return value
+
+
 def _split_null_cells(
     name: str, value: Any, logical: int, *, booleans: bool = False
 ) -> tuple[Any, Any]:
@@ -269,7 +350,6 @@ def _split_null_cells(
     import numpy as np
 
     from .._io_engine._write_helpers import (
-        _frame_column,
         _is_null,
         is_logical_nulls,
         logical_nulls,
@@ -279,32 +359,9 @@ def _split_null_cells(
 
     if is_logical_nulls(value):
         return value, None
-    module = type(value).__module__
-    if module.startswith(("pandas", "polars")):
-        value = _frame_column(value)  # nulls masked, booleans logical nulls
-        if is_logical_nulls(value):
-            return value, None
-    elif module.startswith("pyarrow"):
-        import pyarrow as pa
-
-        from .utils import _masked_arrow_cells
-
-        if isinstance(value, pa.ChunkedArray):
-            value = value.combine_chunks()
-        if isinstance(value, pa.Array) and (
-            pa.types.is_string(value.type)
-            or pa.types.is_large_string(value.type)
-            or pa.types.is_binary(value.type)
-            or pa.types.is_large_binary(value.type)
-        ):
-            value = value.to_pylist()  # a null string: None, blank below
-        elif isinstance(value, pa.Array) and value.null_count:
-            value = _masked_arrow_cells(pa, value)
-            if value is None:
-                raise ValueError(
-                    f"Arrow column '{name}' contains nulls, which a FITS column "
-                    "of its type cannot store"
-                )
+    value = column_write_cells(name, value)
+    if is_logical_nulls(value):
+        return value, None
     marked = null_marked_column(value, name)
     if not isinstance(marked, np.ma.MaskedArray):
         if (logical or booleans) and _is_object_payload(value):
@@ -859,6 +916,9 @@ def _normalize_mutation_rows(
             normalized[col_name] = arr
         else:
             logical = _is_logical_tform(tform_map.get(col_name, ""))
+            value = nulls_of_format(
+                col_name, value, tform_map.get(col_name), ascii_table=not binary_table
+            )
             value, nulls = _split_null_cells(col_name, value, logical)
             _refuse_booleans(col_name, value, tform_map.get(col_name))
             arr = _coerce_table_column_array(
@@ -1088,6 +1148,9 @@ def _normalize_update_rows(
             normalized[col_name] = arr
         else:
             logical = _is_logical_tform(tform_map.get(col_name, ""))
+            value = nulls_of_format(
+                col_name, value, tform_map.get(col_name), ascii_table=ascii_table
+            )
             value, nulls = _split_null_cells(col_name, value, logical)
             _refuse_booleans(col_name, value, tform_map.get(col_name))
             arr = _coerce_table_column_array(

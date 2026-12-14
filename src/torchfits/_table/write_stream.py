@@ -151,6 +151,15 @@ def _null_marked_arrow(value: Any, name: str = "") -> Any:
     return arr
 
 
+def _is_text_type(pa: Any, typ: Any) -> bool:
+    return bool(
+        pa.types.is_string(typ)
+        or pa.types.is_large_string(typ)
+        or pa.types.is_binary(typ)
+        or pa.types.is_large_binary(typ)
+    )
+
+
 def _column_kind(value: Any) -> tuple[Any, ...]:
     """``("num", dtype, cell_shape)``, ``("str",)`` or ``("vla", dtype)``."""
     import numpy as np
@@ -678,6 +687,45 @@ class _StreamTableWriter(TableWriter):
             )
         return None
 
+    def _column_nulls(self, name: str, rows: int) -> Any:
+        """*rows* nulls of column *name*, for a batch whose column holds
+        nulls only: of the type the first batch laid the column out with,
+        or, for the first batch, of the column's schema format (blank
+        strings without one; :func:`nulls_for_format`). None when that
+        format cannot be read. A later batch of nulls was refused (``batch
+        holds vla values``) by a string or numeric column, and failed with
+        ``std::bad_cast`` in a variable-length one."""
+        import numpy as np
+
+        from .._io_engine._write_helpers import (
+            logical_nulls,
+            null_float,
+            nulls_for_format,
+        )
+
+        kind = self._kinds.get(name)
+        if kind is None:
+            meta = (self._schema or {}).get(name) or {}
+            return nulls_for_format(
+                name,
+                rows,
+                meta.get("format", meta.get("tform")),
+                ascii_table=self._ascii,
+            )
+        if kind[0] == "str":
+            return np.full(rows, "", dtype="U1")
+        if kind[0] == "vla":
+            return [None] * rows
+        shape = (rows, *kind[2])
+        dtype = np.dtype(kind[1])
+        if dtype == np.bool_:
+            return logical_nulls(np.zeros(shape, bool), np.ones(shape, bool))
+        if dtype.kind in "fc":
+            return np.full(shape, null_float(dtype), dtype=dtype)
+        return np.ma.MaskedArray(
+            np.zeros(shape, dtype), mask=np.ones(shape, dtype=bool)
+        )
+
     def _fill_vector_nulls(self, name: str, col: Any) -> Any:
         """A vector / N-D numeric column's nulls, stored as ``table.write`` does:
         NaN for floats, a TNULL for integers -- the schema's, or the one this
@@ -792,7 +840,13 @@ class _StreamTableWriter(TableWriter):
             cols = {str(k): v for k, v in given.items()}
         names = list(cols)
         out: dict[str, Any] = {}
+        from .._io_engine._write_helpers import null_only_rows
+
         for name, value in cols.items():
+            rows = null_only_rows(value)
+            if rows:
+                nulls = self._column_nulls(name, rows)
+                value = value if nulls is None else nulls
             arrow = _arrow_of_frame_column(value)
             if arrow is not None:
                 # An Arrow array or a pandas / polars Series goes the way an
@@ -843,6 +897,21 @@ class _StreamTableWriter(TableWriter):
         for i, name in enumerate(names):
             col = batch.column(i)
             typ = col.type
+            if col.null_count == len(col) and (
+                name in self._kinds
+                or (len(col) and (pa.types.is_null(typ) or _is_text_type(pa, typ)))
+            ):
+                # Nulls only: of the column's type (_column_nulls). A typed
+                # column of a later batch takes it too, as it has no value
+                # to lose: an int64 batch of nulls into an int16 column.
+                nulls = self._column_nulls(name, len(col))
+                arrow = None if nulls is None else _null_marked_arrow(nulls, name)
+                if arrow is None:
+                    if nulls is not None:
+                        out[name] = _canonical_column(nulls, name)
+                        continue
+                else:
+                    col, typ = arrow, arrow.type
             if pa.types.is_fixed_size_list(typ):
                 self._check_auto_tnull(name, col)
                 col = self._fill_vector_nulls(name, col)
@@ -1216,6 +1285,7 @@ class _StreamTableWriter(TableWriter):
             ascii_table=self._ascii,
             zeros=self._zeros,
             header=self._caller_header if self._ascii else None,
+            laid_out=True,
         )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():

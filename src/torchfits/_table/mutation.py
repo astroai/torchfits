@@ -11,6 +11,8 @@ from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
+    null_only_rows,
+    nulls_for_format,
     split_logical_nulls,
     typed_list_column,
 )
@@ -40,6 +42,7 @@ from ._mutation_coerce import (
     _column_scaling_map,
     _coerce_rows_from_arrow,
     _exact_int_list,
+    nulls_of_format,
     _infer_column_format_for_insert,
     _is_logical_tform,
     _refuse_booleans,
@@ -158,6 +161,12 @@ def insert_column(
         else "binary"
     )
     ascii_table = table_type == "ascii"
+    # Nulls only, which have no type of their own, are the nulls of format=,
+    # else blank strings, as table.write writes them (nulls_for_format; a
+    # list went in as float64 NaN, and Arrow nulls were refused).
+    values = nulls_of_format(name, values, format, ascii_table=ascii_table)
+    if format is None and null_only_rows(values):
+        values = nulls_for_format(name, null_only_rows(values), None)
     # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
     # integer column): see _apply_column_nulls.
     values, nulls = _split_null_cells(
@@ -290,6 +299,9 @@ def replace_column(
         else "binary"
     )
     ascii_table = table_type == "ascii"
+    # Nulls only take the column's format (a character, variable-length or
+    # vector column refused them).
+    values = nulls_of_format(name, values, fmt, ascii_table=ascii_table)
     # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
     # integer column): see _apply_column_nulls.
     values, nulls = _split_null_cells(

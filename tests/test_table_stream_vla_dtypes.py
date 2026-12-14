@@ -53,12 +53,11 @@ def test_stream_judges_every_cell_of_a_batch(tmp_path, first, later):
     ids=["int8", "uint16"],
 )
 def test_stream_after_none_cells_stores_values(tmp_path, later, expected):
-    # A first batch of None cells lays the column out as 1PE, but did not
-    # record a dtype, so later cells went unchecked: int8 -1 and 5 were
-    # stored as their signed-byte codes and read 127 and 133, uint16 65535
-    # read 32767.
+    # A first batch of None cells laid out as 1PE did not record a dtype, so
+    # later cells went unchecked: int8 -1 and 5 were stored as their
+    # signed-byte codes and read 127 and 133, uint16 65535 read 32767.
     path = str(tmp_path / "s.fits")
-    _stream(path, [None, None], [later])
+    _stream(path, [None, None], [later], schema={"V": {"format": "PE"}})
     assert _cells(path) == [[], [], expected]
 
 
@@ -76,7 +75,7 @@ def test_stream_after_none_cells_refuses_lossy_cells(tmp_path, later):
     # float64 ones their precision.
     path = tmp_path / "s.fits"
     with pytest.raises(TypeError, match="'V'.*float32"):
-        _stream(str(path), [None], [later])
+        _stream(str(path), [None], [later], schema={"V": {"format": "PE"}})
     assert not path.exists()
 
 
