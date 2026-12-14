@@ -36,29 +36,71 @@ def written_key_name(key: Any) -> str:
     return name
 
 
+def _upper_keys(header: Any) -> str:
+    """The keys of *header*, upper-cased, one per line."""
+    try:
+        return "\n".join(header).upper()
+    except TypeError:
+        return "\n".join(map(str, header)).upper()
+
+
+def _keyed_by_spelling(
+    header: Any, names: frozenset[str]
+) -> tuple[list[str], set[str]]:
+    """The names of *names* that are keys of *header* as spelled and found
+    nowhere else in its keys, and the names some other key may write.
+
+    A key spelled otherwise (``"bzero"``, ``"HIERARCH BZERO"``) holds the
+    name once upper-cased, so a name found once in the keys, and that as a
+    key of its own, is that key alone: the usual header needs no scan.
+    """
+    keys = _upper_keys(header)
+    exact: list[str] = []
+    other: set[str] = set()
+    for name in sorted(names):
+        found = keys.count(name)
+        if found == 1 and name in header:
+            exact.append(name)
+        elif found:
+            other.add(name)
+    return exact, other
+
+
+def written_keys(header: Any, names: frozenset[str]) -> list[str]:
+    """The keys of *header*, as spelled and in no particular order, that the
+    writers write as one of the keywords *names* (:func:`written_key_name`).
+    *header* is a Header or a dict."""
+    exact, other = _keyed_by_spelling(header, names)
+    if not other:
+        return exact
+    return [key for key in header if key in exact or written_key_name(key) in other]
+
+
 def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
     """The values the writers leave in the file for the keywords *names*.
 
     Keys compare as :func:`written_key_name`. The replay writes the first
     card of each key spelling, in card order, and updates its keyword in
     place, so of two spellings of one keyword (``"BSCALE  "`` then
-    ``"BSCALE"``) the later one wins.
+    ``"BSCALE"``) the later one wins. *header* is a Header or a dict.
     """
+    exact, other = _keyed_by_spelling(header, names)
+    out = {name: header[name] for name in exact}
+    if not other:
+        return out
     cards = getattr(header, "cards", None)
     entries = cards if cards is not None else header.items()
     seen: set[str] = set()
-    out: dict[str, Any] = {}
     for entry in entries:
         key = entry[0]
-        if key in _COMMENTARY_KEYS:
+        name = written_key_name(key)
+        if name not in other or key in _COMMENTARY_KEYS:
             continue
         spelled = str(key).upper()
         if spelled in seen:
             continue
         seen.add(spelled)
-        name = written_key_name(spelled)
-        if name in names:
-            out[name] = entry[1]
+        out[name] = entry[1]
     return out
 
 

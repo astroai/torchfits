@@ -32,7 +32,7 @@ else:
 from ..fits_schema import _COLUMN_CARD_RE
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
-from .._hdu.card import written_key_name, written_values
+from .._hdu.card import written_key_name, written_keys, written_values
 from ._file_ops import (
     _invalidate_path_caches,
 )
@@ -1040,9 +1040,10 @@ def _merge_fits_write_header(
     and ``int_to_float`` applied a padded ``"BZERO   "`` over it.
     """
     out = Header(header or {})
-    names = {written_key_name(key) for key in extra}
-    for key in [k for k in out if k not in extra and written_key_name(k) in names]:
-        out.remove(key, remove_all=True)
+    names = frozenset(written_key_name(key) for key in extra)
+    for key in written_keys(out, names):
+        if key not in extra:
+            out.remove(key, remove_all=True)
     for key, value in extra.items():
         out[key] = value
     return out
@@ -1100,7 +1101,7 @@ def _without_cards(header: Any, names: tuple[str, ...]) -> Header:
     """A copy of *header* without the cards *names* (any key spelling the
     writer would upper-case to one of them)."""
     out = Header(header)
-    for key in [k for k in out.keys() if written_key_name(k) in names]:
+    for key in written_keys(out, frozenset(names)):
         del out[key]
     return out
 
@@ -1113,8 +1114,7 @@ def _without_float_blank(header: Any) -> Any:
     header copied from integer data, whose scale cards go the same way),
     with a ``UserWarning`` otherwise.
     """
-    keys = [k for k in header.keys() if written_key_name(k) == "BLANK"]
-    if not keys:
+    if not written_keys(header, frozenset({"BLANK"})):
         return header
     bitpix = written_values(header, frozenset({"BITPIX"})).get("BITPIX")
     try:

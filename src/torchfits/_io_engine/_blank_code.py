@@ -14,7 +14,7 @@ from typing import Any
 
 from .._int_codes import OFFSET_CONVENTION, as_integral, shifted_range
 from .._native_arrays import dtype_name
-from .._hdu.card import written_key_name, written_values
+from .._hdu.card import written_keys, written_values
 from ..hdu import Header
 
 
@@ -44,7 +44,7 @@ def blank_as_stored_code(header: Any, data: Any) -> Any:
             f"[{low}, {high}]"
         )
     out = Header(header)
-    for key in [k for k in out.keys() if written_key_name(k) == "BLANK"]:
+    for key in written_keys(out, frozenset({"BLANK"})):
         # A plain value would reset the card's comment.
         comments = out.comments(key)
         out[key] = (blank - offset, comments[0] if comments else "")
