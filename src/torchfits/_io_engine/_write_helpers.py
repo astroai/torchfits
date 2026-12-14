@@ -35,6 +35,7 @@ from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from .._hdu.card import (
     Card,
+    named_written_cards,
     written_cards,
     written_key_name,
     written_keys,
@@ -2703,13 +2704,26 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
         # (_without_unfit_column_cards).
         return header
     folded = _fold_key_comments(header)
-    if not isinstance(folded, Header):
-        folded = Header(folded)
-    out = []
-    for card in written_cards(folded.cards):
-        match = _COLUMN_CARD_RE.match(written_key_name(card[0]))
+    source = folded if isinstance(folded, Header) else Header(folded)
+    cards = source.cards
+    # Only the column cards move: every other card stays as given, for the
+    # writers to write as they write a header returned above. Rebuilding
+    # the whole header cost about 80 ms for 100k HISTORY cards.
+    column_keys = {
+        key
+        for key in source
+        if isinstance(key, str) and _COLUMN_CARD_RE.match(written_key_name(key))
+    }
+    slots = [at for at, card in enumerate(cards) if card[0] in column_keys]
+    # Of two spellings of TUNIT1, the later gives its value to the first
+    # card, in its place (written_cards).
+    first: Dict[str, int] = {}
+    for at in slots:
+        first.setdefault(written_key_name(cards[at][0]), at)
+    moved = []
+    for name, card in named_written_cards([cards[at] for at in slots]):
+        match = _COLUMN_CARD_RE.match(name)
         if match is None:
-            out.append(card)
             continue
         stem, index, alt = match.groups()
         target = positions.get(int(index))
@@ -2718,8 +2732,20 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
         # The column's own name: the writer writes TTYPEn from the data,
         # and the rewrites match a source card to its column by it.
         value = columns[target - 1] if stem == "TTYPE" and not alt else card[1]
-        out.append(type(card)(f"{stem}{target}{alt}", value, card[2]))
-    return Header(out)
+        moved.append(
+            (target, first[name], Card(f"{stem}{target}{alt}", value, card[2]))
+        )
+    # The cards kept take the places of the cards kept, in the order of the
+    # written columns: renumbered in place, TUNIT2 came before TUNIT1.
+    out: List[Any] = list(cards)
+    for at in slots:
+        out[at] = None
+    places = sorted(at for _target, at, _card in moved)
+    for at, (_target, _at, card) in zip(places, sorted(moved)):
+        out[at] = card
+    if len(moved) < len(slots):
+        out = [card for card in out if card is not None]
+    return Header._from_cards(out)
 
 
 def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:

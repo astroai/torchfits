@@ -282,3 +282,15 @@ def test_a_header_annotates_the_columns_of_its_names(tmp_path, how, case):
         assert header.get(f"TUNIT{i}") == unit, name
         assert header.get(f"TNULL{i}") == null, name
         assert got[name].to_pylist() == values, name
+
+
+@pytest.mark.parametrize("how", sorted(_PATHS))
+def test_a_reordered_header_writes_its_column_cards_in_column_order(tmp_path, how):
+    # Renumbered in place, the cards of the column written second came
+    # first: a's TNULL2 and TUNIT2 ahead of b's TUNIT1.
+    out = str(tmp_path / "out.fits")
+    _PATHS[how](out, {"b": B, "a": A}, _source_header(tmp_path))
+    header = torchfits.read_header(out, hdu=1)
+    keys = [card[0] for card in header.cards if card[0][:5] in ("TUNIT", "TNULL")]
+    assert sorted(keys) == ["TNULL2", "TUNIT1", "TUNIT2"]
+    assert keys[0] == "TUNIT1"

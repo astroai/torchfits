@@ -110,3 +110,23 @@ def test_or_returns_header_with_all_cards(merge):
     assert merged.get_history() == ["h1", "h2"]
     assert merged.card("OBJECT").comment == "target"
     assert "X" not in original
+
+
+def test_a_header_built_from_a_headers_cards_holds_them_as_header_does():
+    # The write boundary and the column realign build their headers from the
+    # cards of a header without parsing each again: the cards and the
+    # mapping, in its order, are Header(cards)'s.
+    import random
+
+    rng = random.Random(11)
+    keys = ["OBJECT", "object", "EXPTIME", "HISTORY", "COMMENT", "", "TUNIT1"]
+    values = ["a", "b", 1, 2.5, True, None, ""]
+    for _ in range(2000):
+        cards = [
+            (rng.choice(keys), rng.choice(values), rng.choice(["", "c"]))
+            for _ in range(rng.randint(0, 12))
+        ]
+        header = Header(cards)
+        built = Header._from_cards(list(header.cards))
+        assert built.cards == Header(list(header.cards)).cards == header.cards
+        assert list(built.items()) == list(header.items()), cards

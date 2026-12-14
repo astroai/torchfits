@@ -234,6 +234,55 @@ def test_header_replay_names_each_card_once(monkeypatch):
         assert _write_helpers._replay_cards(header) == (want(header) or None), cards
 
 
+def test_a_header_realigns_its_column_cards_only(monkeypatch):
+    """A header that names its columns, written reordered, has its column
+    cards renumbered in column order, and every other card as given: the
+    realign named and parsed every card of the header again, about 80 ms
+    for 100k HISTORY cards, and left TUNIT2 ahead of TUNIT1."""
+    from torchfits import Header
+    from torchfits._hdu import card as card_module
+    from torchfits._io_engine import _write_helpers
+
+    history = [("HISTORY", f"step {i}", "") for i in range(2000)]
+    header = Header(
+        [
+            ("TTYPE1", "a", ""),
+            ("TUNIT1", "m", ""),
+            ("TTYPE2", "b", ""),
+            ("TUNIT2", "s", "time"),
+            *history,
+        ]
+    )
+    named, parsed = [], []
+    written_key_name = card_module.written_key_name
+    coerce = Header._coerce_card
+
+    def counted(key):
+        named.append(key)
+        return written_key_name(key)
+
+    def counted_coerce(card):
+        parsed.append(card)
+        return coerce(card)
+
+    monkeypatch.setattr(card_module, "written_key_name", counted)
+    monkeypatch.setattr(_write_helpers, "written_key_name", counted)
+    monkeypatch.setattr(Header, "_coerce_card", staticmethod(counted_coerce))
+    aligned = _write_helpers._aligned_table_header(header, ["b", "a"])
+    monkeypatch.undo()
+    assert [tuple(card) for card in aligned.cards[:4]] == [
+        ("TTYPE1", "b", ""),
+        ("TUNIT1", "s", "time"),
+        ("TTYPE2", "a", ""),
+        ("TUNIT2", "m", ""),
+    ]
+    assert aligned.cards[4:] == header.cards[4:]
+    assert list(aligned.items()) == list(Header(list(aligned.cards)).items())
+    # A few names and parses per distinct key and column card (the naming
+    # cards are read as a header of their own), none per HISTORY card.
+    assert len(named) < 50 and len(parsed) < 10
+
+
 def test_large_header_does_not_move_written_data(tmp_path):
     """Cards go in before the pixels: a header that needs several blocks is
     laid out like one written up front, and the data reads back intact."""
