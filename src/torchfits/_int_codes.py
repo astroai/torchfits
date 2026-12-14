@@ -69,6 +69,83 @@ def convention_dtype_of(code: str | None, tzero: float) -> str | None:
     return None
 
 
+UINT64_MAX = 2**64 - 1
+
+
+def exact_integers(items: Any, arr: Any, name: str | None = None) -> Any:
+    """*arr*, ``numpy.asarray(items)``, with a list of integers typed exactly
+    (:func:`exact_integer_dtype`)."""
+    import numpy as np
+
+    dtype = exact_integer_dtype(items, arr, name)
+    return arr if dtype is None else np.array(items, dtype=dtype)
+
+
+def exact_integer_dtype(items: Any, arr: Any, name: str | None = None) -> Any:
+    """The dtype that holds the numbers of list *items* when
+    ``numpy.asarray(items)``, *arr*, does not; None when *arr*'s does.
+
+    NumPy types integers that int64 does not hold as float64 when one int64
+    holds is among them (``[1, 2**64 - 1]`` became ``[1.0,
+    1.8446744073709552e+19]``) and as object past uint64. A (nested) list of
+    integers only -- ``int`` or NumPy integers, and a ``bool`` among them as
+    the integer it is, as NumPy takes ``[True, 2]`` -- takes the first of
+    int64 and uint64 that holds every one; ``ValueError`` when neither does.
+    A float among them makes them float64, as NumPy does, also where NumPy
+    gives up and makes an object array (``[1.5, 2**64]``). *name* is the
+    column the error names.
+    """
+    import numpy as np
+
+    if arr.dtype.kind not in "fO" or arr.size == 0:
+        return None
+    ints: list[int] = []
+    floats = False
+    for x in leaves(items):
+        if isinstance(x, (int, np.integer, np.bool_)):
+            ints.append(int(x))
+        elif arr.dtype.kind == "O" and isinstance(x, (float, np.floating)):
+            floats = True
+        else:
+            # A float ends the scan of a float64 array at its first cell: a
+            # float list costs nothing.
+            return None
+    if not ints:
+        return None
+    low, high = min(ints), max(ints)
+    where = f"column {name!r}: " if name is not None else ""
+    if floats:
+        limit = int(np.finfo(np.float64).max)
+        if -limit <= low and high <= limit:
+            return np.dtype(np.float64)
+        raise ValueError(
+            f"{where}its integers run from {low} to {high}, past what float64 "
+            "(the type of a column of floats and integers) holds"
+        )
+    if INT64_MIN <= low and high <= INT64_MAX:
+        return np.dtype(np.int64)
+    if 0 <= low and high <= UINT64_MAX:
+        return np.dtype(np.uint64)
+    raise ValueError(
+        f"{where}its integers run from {low} to {high}, which no FITS "
+        "integer column holds (int64 holds -2**63 to 2**63 - 1, uint64 0 "
+        "to 2**64 - 1); convert them to float64 to store them rounded"
+    )
+
+
+def leaves(items: Any) -> Any:
+    """The scalars of a nested list, tuple or NumPy array, in order."""
+    import numpy as np
+
+    for x in items:
+        if isinstance(x, np.ndarray):
+            yield from x.ravel().tolist()
+        elif isinstance(x, (list, tuple)):
+            yield from leaves(x)
+        else:
+            yield x
+
+
 def as_integral(value: Any) -> int | None:
     """*value* as an int when it is an integral number (or numeric text);
     None for a bool, a fraction or anything that is not a number."""

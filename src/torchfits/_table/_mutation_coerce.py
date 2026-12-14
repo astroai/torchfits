@@ -20,10 +20,10 @@ from .._int_codes import (
     CODE_RANGE,
     CONVENTION_DTYPE,
     CONVENTION_OFFSET,
-    INT64_MAX,
     OFFSET_CONVENTION,
     ascii_integer_storage,
     ascii_iw_bounds,
+    exact_integer_dtype,
 )
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
 from .._table.utils import _arrow_column_to_python
@@ -435,7 +435,7 @@ def _split_null_cells(
                     f"Arrow column '{name}' contains nulls, which a FITS column "
                     "of its type cannot store"
                 )
-    marked = null_marked_column(value)
+    marked = null_marked_column(value, name)
     if not isinstance(marked, np.ma.MaskedArray):
         if (logical or booleans) and _is_object_payload(value):
             encoded = logical_with_nulls(value, name)
@@ -459,7 +459,8 @@ def _split_null_cells(
     if data.dtype == np.object_ and data.ndim == 1:
         # A masked object array: its unmasked cells type it.
         again = null_marked_column(
-            [None if null else item for item, null in zip(data.tolist(), mask)]
+            [None if null else item for item, null in zip(data.tolist(), mask)],
+            name,
         )
         if isinstance(again, np.ma.MaskedArray):
             mask, data = np.ma.getmaskarray(again), np.asarray(again.data)
@@ -1423,7 +1424,12 @@ def _coerce_table_column_array(
             arr = arr.reshape(1)
 
     if arr.dtype == np.object_:
-        raise TypeError(f"Column '{name}' with object dtype is not supported")
+        # Numbers NumPy leaves as objects: integers past uint64 (named,
+        # ValueError) and floats among them ([1.5, 2**64], float64).
+        exact = exact_integer_dtype(arr.ravel().tolist(), arr, name)
+        if exact is None:
+            raise TypeError(f"Column '{name}' with object dtype is not supported")
+        arr = np.array(arr.tolist(), dtype=exact)
     if arr.dtype.kind in {"U", "S"}:
         raise TypeError(f"Column '{name}' string dtype is not supported")
     if arr.dtype.kind == "c":
@@ -1943,21 +1949,23 @@ def _replacement_column_layout(
 
 
 def _exact_int_list(values: Any) -> Any:
-    """A flat list of Python ints as an exact uint64/int64 array.
-
-    ``np.asarray`` turns ``[2**63 + 1, 2]`` into float64 and loses the low
-    bits a uint64 column needs. Anything else is returned unchanged.
+    """A list or tuple of integers as the int64 or uint64 array that holds
+    them exactly (:func:`exact_integer_dtype`), for a column whose type is
+    set: ``np.asarray`` turns ``[2**63 + 1, 2]`` into float64 and loses the
+    low bits a uint64 column needs. Integers neither type holds, and
+    anything else, come back unchanged: the column's own checks decide
+    (a float column stores them rounded, an integer one refuses them).
     """
     import numpy as np
 
     if not isinstance(values, (list, tuple)) or not values:
         return values
-    if not all(type(v) is int for v in values):
+    try:
+        arr = np.asarray(values)
+        dtype = exact_integer_dtype(values, arr)
+    except (TypeError, ValueError, OverflowError):
         return values
-    lo, hi = min(values), max(values)
-    if lo >= 0 and hi > INT64_MAX and hi < 2**64:
-        return np.array(values, dtype=np.uint64)
-    return values
+    return values if dtype is None else np.array(values, dtype=dtype)
 
 
 def _physical_to_stored_column(

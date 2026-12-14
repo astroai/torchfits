@@ -687,6 +687,22 @@ torchfits.table.write(
 )
 ```
 
+**List columns.** A list or tuple of numbers is written as the array NumPy
+makes of it (`numpy.asarray`), its integers kept exact: an `int64` column
+when `int64` holds every one, else a `uint64` one (stored under
+`TZERO = 2**63`) when every one is between 0 and `2**64 - 1`; integers no
+64-bit column holds (`[-1, 2**63]`) raise `ValueError` naming the column and
+their range (convert them to float64 to store them rounded). A bool among
+the integers counts as the integer it is, as NumPy takes `[True, 2]`. A
+float among them makes the column float64, as NumPy does, also where NumPy
+gives up and makes an object array (`[1.5, 2**64]`). The Python-list cells
+of a variable-length column are typed together, as one list of all their
+numbers would be (`[[1.5, 2], [3]]` is two `float64` cells); array and
+tensor cells keep their own dtypes. Every table writer types a list so, and
+so does `insert_column`; the row mutations and `replace_column` type it for
+the column it goes into, whose checks then apply. torchfits 1.4.0 wrote
+`[1, 2**64 - 1]` and `[-1, 2**63 + 1]` as float64, rounding them.
+
 **Null cells** are the same on every writer: a masked element (a NumPy
 masked array, an astropy `MaskedColumn`), `None` or `pandas.NA` among
 numbers in a list or object array, `None`, `pandas.NA` or NaN among strings

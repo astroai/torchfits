@@ -9,7 +9,11 @@ from typing import Any, Callable, Optional
 from .._compression import sniff
 from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
-from .._io_engine._write_helpers import _validate_schema_numerics, split_logical_nulls
+from .._io_engine._write_helpers import (
+    _validate_schema_numerics,
+    split_logical_nulls,
+    typed_list_column,
+)
 from .._io_engine.paths import edit_path
 from .._int_codes import convention_dtype_of
 from ..fits_schema import parse_tform, unsigned_column_dtype_names_from_header
@@ -161,6 +165,12 @@ def insert_column(
     )
     if nulls is not None and format is None and tnull is None and not ascii_table:
         values, nulls = _widened_for_nulls(values, nulls)
+    if format is None:
+        # The values set the column's type: a list of numbers as table.write
+        # types it, its integers exactly ([1, 2**64 - 1] went to float64 and
+        # was stored under the uint64 TZERO, so 1 read back as 0.0), and
+        # Python-list cells together ([[1, 2**64 - 1], [3]] went to float64).
+        values = typed_list_column(name, values)
     # (nrows, *cell) values are stored flat with TDIM.
     values, cell_tdim = flatten_cells(name, values, dim)
     if dim is None:
@@ -276,9 +286,10 @@ def replace_column(
     if dim is None:
         dim = cell_tdim
     reset_scaling = False
-    if format is None and float(existing_meta.get("bzero") or 0.0) == 2.0**63:
-        # A uint64 column: keep a Python int list exact (numpy makes it float).
-        values = _exact_int_list(values)
+    # A Python int list is the array it makes, its integers exact (numpy
+    # makes [1, 2**64 - 1] float64): a uint64 one lays the column out as a
+    # uint64 array does.
+    values = _exact_int_list(values)
     if table_type == "binary" and tscal is None and tzero is None:
         layout_fmt, values, reset_scaling = _replacement_column_layout(
             name,

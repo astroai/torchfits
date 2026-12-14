@@ -19,6 +19,9 @@ from .._int_codes import (
     OFFSET_CONVENTION,
     ascii_integer_storage,
     dtype_convention,
+    exact_integer_dtype,
+    exact_integers,
+    leaves,
     shifted_range,
 )
 from .._native_arrays import LazyModule, dtype_name, is_floating, is_tensor, numel
@@ -2408,6 +2411,66 @@ def _normalize_vla_item(item: Any) -> np.ndarray:
     return out
 
 
+def typed_list_column(name: str, value: Any) -> Any:
+    """List or tuple column *value* typed as the writers store it.
+
+    A list of numbers is the NumPy array it makes (``numpy.asarray``), with
+    its integers typed exactly (:func:`exact_integers`): ``[1, 2**64 - 1]``
+    is uint64, not a float64 that rounds 2**64 - 1. A list of Python-list
+    cells (a variable-length column) has those cells typed together, so
+    ``[[1.5, 2], [3, 4]]`` is two float64 cells and ``[[], [7]]`` two int64
+    ones (each cell typed alone, their dtypes differed and the write was
+    refused). Any other value comes back as given: strings, and nulls among
+    the numbers (:func:`null_marked_column`), take their own paths.
+    """
+    import numpy as np
+
+    if not isinstance(value, (list, tuple)) or not value:
+        return value
+    probe = next((x for x in value if x is not None), None)
+    if probe is None or isinstance(probe, (str, bytes, np.str_, np.bytes_)):
+        return value
+    if _has_array_cells(value):
+        return _typed_python_cells(name, value)
+    try:
+        arr = np.asarray(value)
+    except (TypeError, ValueError, OverflowError):
+        return value
+    if arr.dtype.kind not in "biufcO":
+        return value
+    arr = exact_integers(value, arr, name)
+    return arr if arr.dtype.kind in "biufc" else value
+
+
+def _typed_python_cells(name: str, value: Any) -> Any:
+    """Variable-length *value* with its cells, when every one is a Python
+    list or tuple of numbers (or None), as arrays of the one dtype NumPy
+    gives all their numbers together (integers exactly); else as given:
+    array and tensor cells keep their own dtypes."""
+    import numpy as np
+
+    cells = [cell for cell in value if cell is not None]
+    if not all(isinstance(cell, (list, tuple)) for cell in cells):
+        return value
+    numbers = list(leaves(cells))
+    try:
+        arr = np.asarray(numbers)
+    except (TypeError, ValueError, OverflowError):
+        return value
+    if arr.dtype.kind not in "biufcO":
+        return value
+    exact = exact_integer_dtype(numbers, arr, name)
+    dtype = arr.dtype if exact is None else exact
+    if dtype.kind not in "biufc":
+        return value
+    try:
+        return [
+            None if cell is None else np.asarray(cell, dtype=dtype) for cell in value
+        ]
+    except (TypeError, ValueError):  # a ragged cell: refused where it always was
+        return value
+
+
 def _normalize_list_sequence(items: list[Any]) -> Any:
     """Normalize a list or tuple sequence."""
     import numpy as np
@@ -2838,14 +2901,15 @@ def pick_integer_tnull(values: Any, dtype: Any) -> Optional[int]:
     return None
 
 
-def null_marked_column(value: Any) -> Any:
+def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     """Column *value* as a NumPy masked array when it marks null cells the
     writers store as nulls: a masked array, a list / object array of
-    numbers with ``None`` or ``pandas.NA`` among them (0 under the mask), or
-    one of strings with ``None``, ``pandas.NA`` or NaN among them (how
-    pandas marks a missing string; blank under the mask). Any other value
-    comes back as given (booleans with nulls are logical nulls:
-    :func:`logical_with_nulls`)."""
+    numbers with ``None`` or ``pandas.NA`` among them (0 under the mask;
+    integers typed exactly, :func:`exact_integer_dtype`), or one of strings
+    with ``None``, ``pandas.NA`` or NaN among them (how pandas marks a
+    missing string; blank under the mask). Any other value comes back as
+    given (booleans with nulls are logical nulls:
+    :func:`logical_with_nulls`). *name* is the column an error names."""
     import numpy as np
 
     if isinstance(value, np.ma.MaskedArray):
@@ -2873,10 +2937,15 @@ def null_marked_column(value: Any) -> Any:
         isinstance(x, numbers.Real) for x in rest
     ):
         return value
+    filled = [0 if null else x for x, null in zip(items, nulls)]
     try:
-        data = np.asarray([0 if null else x for x, null in zip(items, nulls)])
+        data = np.asarray(filled)
     except (TypeError, ValueError, OverflowError):
         return value
+    # [2**63 + 1, None] went to float64, rounding the value.
+    exact = exact_integer_dtype(rest, data, name)
+    if exact is not None:
+        data = np.array(filled, dtype=exact)
     if data.dtype.kind not in "iuf":
         return value
     return np.ma.MaskedArray(data, mask=np.asarray(nulls, dtype=bool))
@@ -2937,7 +3006,7 @@ def _binary_null_cells(
     out = dict(table_dict)
     changed = False
     for name, raw in table_dict.items():
-        value = null_marked_column(raw)
+        value = null_marked_column(raw, str(name))
         if not isinstance(value, np.ma.MaskedArray) or is_logical_nulls(value):
             continue
         col_name = str(name)
@@ -3709,10 +3778,16 @@ def _prepare_unsigned_table_data_for_write(
     for col_name, meta in prepared_schema.items():
         _validate_schema_numerics(col_name, meta, ascii_table=ascii_table)
     null_masks: Dict[str, Any] = {}
+    # A list column is typed once, here, for every writer: its integers
+    # exactly (a list past int64 went to float64, rounding them).
+    table_dict = {
+        name: typed_list_column(str(name), value) for name, value in table_dict.items()
+    }
     changed = False
     if ascii_table:
         table_dict = {
-            name: null_marked_column(value) for name, value in table_dict.items()
+            name: null_marked_column(value, str(name))
+            for name, value in table_dict.items()
         }
         table_dict, null_masks = _ascii_null_cells(table_dict, prepared_schema, header)
         # String nulls are blanks, as in a binary table; a numeric column's

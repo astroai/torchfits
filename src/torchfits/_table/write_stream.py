@@ -72,7 +72,7 @@ def _is_string_list(values: Any) -> bool:
     )
 
 
-def _canonical_column(value: Any) -> Any:
+def _canonical_column(value: Any, name: str = "") -> Any:
     """One batch column as a numpy array, or a list for string / VLA cells.
 
     Torch-free for numpy and list columns: a tensor exists only once its
@@ -89,19 +89,14 @@ def _canonical_column(value: Any) -> Any:
     if isinstance(value, np.ndarray):
         return value
     if isinstance(value, (list, tuple)):
-        items = list(value)
-        if any(isinstance(v, (list, tuple, np.ndarray)) or is_tensor(v) for v in items):
-            # A sequence of arrays is a VLA column for table.write even when
-            # every cell has the same length; lay it out the same way.
-            return items
-        if items and not _is_string_list(items):
-            try:
-                arr = np.asarray(items)
-            except ValueError:
-                return items
-            if arr.dtype != np.object_:
-                return arr
-        return items
+        from .._io_engine._write_helpers import typed_list_column
+
+        # Typed as table.write types a list: numbers as a NumPy array, its
+        # integers exactly ([1, 2**64 - 1] went to float64), and a sequence
+        # of arrays as a VLA column even when every cell has the same length,
+        # its Python-list cells typed together.
+        typed = typed_list_column(name, value)
+        return typed if isinstance(typed, np.ndarray) else list(typed)
     if isinstance(value, (str, bytes)):
         return [value]
     return np.asarray(value)
@@ -129,7 +124,7 @@ def _arrow_of_frame_column(value: Any) -> Any:
         return None
 
 
-def _null_marked_arrow(value: Any) -> Any:
+def _null_marked_arrow(value: Any, name: str = "") -> Any:
     """Batch column *value* as an Arrow array with nulls when it marks null
     cells (a masked array, a list of numbers with ``None``:
     :func:`null_marked_column`), vector and N-D cells as nested fixed-size
@@ -138,7 +133,7 @@ def _null_marked_arrow(value: Any) -> Any:
 
     from .._io_engine._write_helpers import is_logical_nulls, null_marked_column
 
-    marked = null_marked_column(value)
+    marked = null_marked_column(value, name)
     if not isinstance(marked, np.ma.MaskedArray) or is_logical_nulls(marked):
         return None
     mask = np.ma.getmaskarray(marked)
@@ -785,7 +780,7 @@ class _StreamTableWriter(TableWriter):
 
                 out[name] = self._arrow_columns(pa.table({name: arrow}), names)[name]
                 continue
-            nulls = _null_marked_arrow(value)
+            nulls = _null_marked_arrow(value, name)
             if nulls is not None:
                 # Null cells go the way an Arrow batch's go: one TNULL for
                 # the stream, chosen by its first batch.
@@ -793,7 +788,7 @@ class _StreamTableWriter(TableWriter):
 
                 out[name] = self._arrow_columns(pa.table({name: nulls}), names)[name]
                 continue
-            out[name] = _canonical_column(value)
+            out[name] = _canonical_column(value, name)
             self._check_auto_tnull(name, out[name])
         return out
 
@@ -856,7 +851,7 @@ class _StreamTableWriter(TableWriter):
                 out[name] = np.array([], dtype="S1")
                 continue
             out[name] = _canonical_column(
-                _arrow_column_values(col, batch.schema.field(i))
+                _arrow_column_values(col, batch.schema.field(i)), name
             )
         return out
 

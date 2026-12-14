@@ -145,6 +145,17 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   writes a polars or Arrow boolean column with nulls as a logical column
   (1.4.0: variable-length cells). `insert_hdu` and `replace_hdu` take a
   NumPy image, as `write()` does; 1.4.0 refused it.
+- A list of integers keeps them exact on every table writer and in
+  `insert_column`: an `int64` column when `int64` holds them, else a
+  `uint64` one (under `TZERO = 2**63`), else `ValueError` naming the column.
+  A float among them makes the column float64, also where NumPy makes an
+  object array (`[1.5, 2**64]`), and the Python-list cells of a
+  variable-length column are typed together. 1.4.0 wrote `[1, 2**64 - 1]`
+  and `[-1, 2**63 + 1]` as float64, rounding them (`insert_column` too, and in
+  variable-length cells); refused `[2**64 - 1]` on `table.write`,
+  `torchfits.write`, `insert_hdu` and an `HDUList`, and `[1.5, 2**64]` on
+  every writer; and refused variable-length cells mixing integers and
+  floats in `table.write` ("VLA column rows must share a single dtype").
 - A NaN written to an integer column is a null: its `TNULL`.
   `table.write` with an integer `format` in `schema=`, the row mutations
   and `replace_column` stored it in 1.4.0 as an arbitrary integer
