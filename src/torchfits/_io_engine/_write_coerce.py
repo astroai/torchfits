@@ -199,7 +199,7 @@ def image_hdu_dicts_for_write(
                     if overlay
                     else item.header
                 )
-                if _is_header_only_image_hdu(item):
+                if _is_header_only_image_hdu(item, base):
                     hdus_to_write.append(_header_only_hdu_dict(base, native=True))
                 else:
                     from ._hdu_rewrite import _image_write_payload

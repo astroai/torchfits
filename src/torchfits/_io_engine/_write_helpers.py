@@ -1331,12 +1331,14 @@ def _image_hdu_dict_for_fits_write(
     return hdu_dict
 
 
-def _is_header_only_image_hdu(hdu: Any) -> bool:
+def _is_header_only_image_hdu(hdu: Any, header: Any = None) -> bool:
     """True for a ``TensorHDU(header=...)`` built without data or a file.
 
     Such an HDU has no pixels to read; it is written as ``NAXIS = 0``. A
     header that declares axes (``NAXIS`` > 0) with no data is refused rather
-    than written without the data it describes.
+    than written without the data it describes. *header* is the header the
+    HDU is written with, its own by default: a ``header=`` that replaces it
+    or is merged into it decides, not the one it no longer carries.
     """
     if getattr(hdu, "_data", None) is not None:
         return False
@@ -1345,7 +1347,9 @@ def _is_header_only_image_hdu(hdu: Any) -> bool:
             return False
     if not hasattr(hdu, "_read_native"):
         return False
-    header = getattr(hdu, "header", None) or {}
+    if header is None:
+        header = getattr(hdu, "header", None)
+    header = header or {}
     try:
         naxis = int(header.get("NAXIS", 0) or 0)
     except (TypeError, ValueError, OverflowError):
@@ -2664,6 +2668,11 @@ def _hdu_with_header(hdu: Any, header: Any) -> Any:
     from ..hdu import TableHDU, TableHDURef, TensorHDU
 
     if isinstance(hdu, TensorHDU):
+        if _is_header_only_image_hdu(hdu, header):
+            # No pixels and no file (the usual empty primary): to_tensor
+            # raised "No file handle available". Written as NAXIS = 0, as
+            # without header=, unless the new header declares axes.
+            return TensorHDU(header=header)
         return TensorHDU(data=hdu.to_tensor("cpu"), header=header)
     if isinstance(hdu, TableHDU):
         return TableHDU(dict(getattr(hdu, "_raw_data", {})), header=header)
