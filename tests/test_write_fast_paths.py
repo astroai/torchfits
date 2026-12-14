@@ -167,21 +167,33 @@ def test_header_cards_and_checksums_are_written_in_one_handle(tmp_path, monkeypa
     assert "calibrated" in str(torchfits.read_header(str(hdul_path), hdu=1))
 
 
-def test_header_replay_merges_only_a_keyword_given_in_two_spellings(monkeypatch):
-    """The replay merges the spellings of a keyword (named_written_cards)
-    only for a header that gives one in two: merging every header doubled
-    the replay of 100k HISTORY cards. Both are written_cards, less
-    CFITSIO's standard COMMENT block."""
+def test_header_replay_names_each_card_once(monkeypatch):
+    """The replay merges the spellings of a keyword as written_cards does,
+    less CFITSIO's standard COMMENT block, naming each card once. Merging
+    every header with named_written_cards doubled the replay of 100k
+    HISTORY cards; starting over with it at a keyword's second spelling
+    read such a header twice."""
+    import random
+
     from torchfits import Header
-    from torchfits._hdu.card import named_written_cards, written_cards
+    from torchfits._hdu import card as card_module
+    from torchfits._hdu.card import named_written_cards
     from torchfits._io_engine import _write_helpers
 
-    standard = sorted(_write_helpers._CFITSIO_STANDARD_COMMENTS)[0]
+    standard = sorted(_write_helpers._CFITSIO_STANDARD_COMMENTS)
+
+    def want(header):
+        return [
+            card
+            for name, card in named_written_cards(header.cards)
+            if not (name == "COMMENT" and str(card[1]).strip() in standard)
+        ]
+
     plain = Header(
         [
             ("OBJECT", "a", "first"),
             ("HISTORY", "h1", ""),
-            ("COMMENT", standard, ""),
+            ("COMMENT", standard[0], ""),
             ("OBJECT", "b", ""),
             ("history", "h2", ""),
             ("", "blank", ""),
@@ -191,21 +203,35 @@ def test_header_replay_merges_only_a_keyword_given_in_two_spellings(monkeypatch)
     respelled = Header(
         [("OBJECT", "a", "first"), ("HISTORY", "h", ""), ("object", "b", "")]
     )
-    calls = []
+    wanted = want(plain)
+    named = []
+    written_key_name = card_module.written_key_name
 
-    def counted(cards):
-        calls.append(len(cards))
-        return named_written_cards(cards)
+    def counted(key):
+        named.append(key)
+        return written_key_name(key)
 
-    monkeypatch.setattr(_write_helpers, "named_written_cards", counted)
-    want = [c for c in written_cards(plain.cards) if c[1] != standard]
-    assert _write_helpers._replay_cards(plain) == want
-    assert calls == []
+    monkeypatch.setattr(card_module, "written_key_name", counted)
+    monkeypatch.setattr(_write_helpers, "written_key_name", counted)
+    assert _write_helpers._replay_cards(plain) == wanted
     assert _write_helpers._replay_cards(respelled) == [
         ("OBJECT", "b", "first"),
         ("HISTORY", "h", ""),
     ]
-    assert calls == [3]
+    assert len(named) == len(plain.cards) + len(respelled.cards)
+    monkeypatch.undo()
+
+    keys = ["OBJECT", "object", "HIERARCH OBJECT", "EXPTIME", "exptime"]
+    keys += ["HISTORY", "history", "COMMENT", "comment", "", "CONTINUE"]
+    rng = random.Random(7)
+    for _ in range(2000):
+        cards = []
+        for _ in range(rng.randint(0, 10)):
+            key = rng.choice(keys)
+            value = rng.choice(["a", "b", 1, *standard[:2]])
+            cards.append((key, value, rng.choice(["", "c1", "c2"])))
+        header = Header(cards)
+        assert _write_helpers._replay_cards(header) == (want(header) or None), cards
 
 
 def test_large_header_does_not_move_written_data(tmp_path):

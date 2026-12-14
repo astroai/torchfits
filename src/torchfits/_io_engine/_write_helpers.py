@@ -35,7 +35,6 @@ from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from .._hdu.card import (
     Card,
-    named_written_cards,
     written_cards,
     written_key_name,
     written_keys,
@@ -1557,9 +1556,14 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     # value overwritten by a short one a LONGSTRN card.
     # HISTORY, CONTINUE and blank cards are appended, each once, padded
     # names included (see _NOT_UPDATED_KEYS for CONTINUE).
+    # In one pass, as named_written_cards merges (which pairs every card with
+    # its name: a header of 100k HISTORY cards took twice the time). Started
+    # over with it at a keyword's second spelling, such a header was read
+    # twice, and its replay took five times as long.
     cards: List[Any] = []
     append = cards.append
-    first: Dict[str, str] = {}  # keyword -> the key of its first card
+    first: Dict[str, int] = {}  # keyword -> the place of its card in cards
+    later: Dict[str, set[Any]] = {}  # keyword -> its later spellings (rare)
     for card in header_obj.cards:
         key = card[0]
         name = written_key_name(key)
@@ -1572,21 +1576,20 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
                 # more per rewrite.
                 continue
             append(card)
-        elif name not in first:
-            first[name] = key
+            continue
+        at = first.get(name)
+        if at is None:
+            first[name] = len(cards)
             append(card)
-        elif first[name] != key:
-            # A keyword in a second spelling (rare): merge as written_cards
-            # does. Merging every header cost a header of 100k HISTORY cards
-            # twice the time.
-            return [
-                card
-                for name, card in named_written_cards(header_obj.cards)
-                if not (
-                    name == "COMMENT"
-                    and str(card[1]).strip() in _CFITSIO_STANDARD_COMMENTS
-                )
-            ] or None
+            continue
+        kept = cards[at]
+        if key == kept[0]:
+            continue
+        seen = later.setdefault(name, set())
+        if key in seen:
+            continue
+        seen.add(key)
+        cards[at] = type(kept)(kept[0], card[1], card[2] or kept[2])
     return cards or None
 
 
