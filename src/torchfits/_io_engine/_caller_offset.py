@@ -30,8 +30,8 @@ def caller_zero(
 ) -> Optional[int]:
     """The integral ``TZERO`` the caller set for column ``index`` (1-based).
 
-    *zeros* holds the header's ``TZEROn`` values under the keyword each card
-    is written as (``written_values``). The schema's ``bzero`` wins over a
+    *zeros* holds the header's ``TZEROn`` values, keyed ``TZERO<index>`` for
+    the column they offset (``_header_zeros``). The schema's ``bzero`` wins over a
     ``TZEROn`` header card, as it does when the native writer stamps the
     column. A fractional offset is a scaled column, not an integer storage
     offset: ``None``.

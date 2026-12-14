@@ -30,7 +30,7 @@ else:
     # (``_native_arrays``); torch loads only for tensor payloads.
     torch = LazyModule("torch")
 
-from ..fits_schema import _COLUMN_CARD_RE
+from ..fits_schema import _COLUMN_CARD_RE, _iter_tfields_indexed
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from .._hdu.card import (
@@ -2537,6 +2537,49 @@ def _column_storage(
     return None
 
 
+def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
+    """The header's ``TZEROn`` values, keyed ``TZERO<n>`` for the n-th of *columns*.
+
+    A header that names its columns (``TFIELDS`` or ``TTYPEn``, as one read
+    from a file does) gives a column the TZERO of the header column of its
+    name, as TableHDU.to_fits renumbers the column cards by name:
+    ``select()`` and ``drop_columns()`` keep the source header, whose
+    ``TZERO1`` belongs to the source's first column. Taken by position, a
+    uint16 column's ``TZERO1 = 32768`` offset the uint64 column written
+    first, which then read back as float64, its low bits lost. A header
+    that names no column (``{"TZERO1": 0}``) gives them by position.
+    """
+    try:
+        keys = "\n".join(header).upper()
+    except TypeError:
+        keys = "\n".join(map(str, header)).upper()
+    if "TZERO" not in keys:
+        # No key writes a TZEROn (the usual header): nothing to look up.
+        return {}
+    names: Dict[int, str] = {}
+    if "TFIELDS" in keys or "TTYPE" in keys:
+        names = {
+            idx: name for idx, name, _tform, _tdim in _iter_tfields_indexed(header)
+        }
+    if not names or not (
+        written_keys(header, frozenset({"TFIELDS"}))
+        or written_keys(header, frozenset(f"TTYPE{idx}" for idx in names))
+    ):
+        return written_values(
+            header, frozenset(f"TZERO{n}" for n in range(1, len(columns) + 1))
+        )
+    position: Dict[str, int] = {}
+    for n, name in enumerate(columns, 1):
+        position.setdefault(str(name), n)
+    found = {idx: position[name] for idx, name in names.items() if name in position}
+    values = written_values(header, frozenset(f"TZERO{idx}" for idx in found))
+    return {
+        f"TZERO{found[idx]}": values[f"TZERO{idx}"]
+        for idx in found
+        if f"TZERO{idx}" in values
+    }
+
+
 def _prepare_unsigned_table_data_for_write(
     table_dict: Dict[str, Any],
     schema: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -2547,8 +2590,9 @@ def _prepare_unsigned_table_data_for_write(
     """Convert uint16/uint32 table columns to FITS pseudo-unsigned storage.
 
     A ``TZERO`` the caller set (schema ``bzero`` or a ``TZEROn`` card in
-    ``header``) replaces the convention offset (see ``_caller_offset``).
-    Also types 0-row numpy string columns, which carry no cell to infer from.
+    ``header``, see ``_header_zeros``) replaces the convention offset (see
+    ``_caller_offset``). Also types 0-row numpy string columns, which carry
+    no cell to infer from.
     """
     out: Dict[str, Any] = {}
     prepared_schema: Dict[str, Dict[str, Any]] = {
@@ -2564,13 +2608,7 @@ def _prepare_unsigned_table_data_for_write(
     # "HIERARCH TZERO1" card as TZERO1, and the column took the convention
     # offset instead of the caller's.
     header = _as_card_header(header)
-    zeros = (
-        written_values(
-            header, frozenset(f"TZERO{n}" for n in range(1, len(table_dict) + 1))
-        )
-        if header
-        else {}
-    )
+    zeros = _header_zeros(header, list(table_dict)) if header else {}
 
     for colnum, (name, value) in enumerate(table_dict.items(), 1):
         col_name = str(name)

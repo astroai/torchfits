@@ -238,3 +238,91 @@ def test_every_table_writer_takes_a_header_tzero_as_table_write_does(
     for card in cards:
         card["TFORM1"] = card["TFORM1"].removeprefix("1")
     assert cards[0] == cards[1] and float(cards[1]["TZERO1"]) == zero
+
+
+def _selected_b(path, columns):
+    """``select(["b"])`` of the table *columns* written to and read from *path*."""
+    from torchfits.hdu import TableHDU
+
+    table.write(path, columns)
+    with torchfits.open(path) as hdus:
+        hdu = hdus[1]
+        if not isinstance(hdu, TableHDU):
+            hdu = hdu.materialize(device="cpu")
+        return hdu.select(["b"])
+
+
+def _sel_hdulist(path, sel, b, header):
+    from torchfits import Header
+    from torchfits.hdu import HDUList, TensorHDU
+
+    HDUList([TensorHDU(header=Header()), sel]).write(path)
+
+
+def _sel_inserted(path, sel, b, header):
+    torchfits.write(path, np.zeros((2, 2), np.float32))
+    torchfits.insert_hdu(path, sel, index=1)
+
+
+def _sel_replaced(path, sel, b, header):
+    table.write(path, {"x": np.arange(3, dtype=np.int32)})
+    torchfits.replace_hdu(path, 1, sel)
+
+
+_RENUMBERED_PATHS = {
+    "hdulist": _sel_hdulist,
+    "insert-hdu": _sel_inserted,
+    "replace-hdu": _sel_replaced,
+    "table.write": lambda p, s, b, h: table.write(p, {"b": b}, header=h),
+    "write": lambda p, s, b, h: torchfits.write(p, {"b": b}, header=h),
+    "write-compress": lambda p, s, b, h: torchfits.write(
+        p, {"b": b}, header=h, compress=True
+    ),
+}
+# Column a, then column b, each with its dtype's offset convention.
+_SOURCES = {
+    # Under a's TZERO1 = 32768, b read back as float64, its low bits lost.
+    "uint64 after uint16": (
+        np.array([0, 1, 2], np.uint16),
+        np.array([2**62 + 1, 2**62 + 3, 2**62 + 5], np.uint64),
+    ),
+    "uint16 after uint64": (
+        np.array([0, 1, 2**63], np.uint64),
+        np.array([0, 1, 65535], np.uint16),
+    ),
+    "int8 after uint16": (
+        np.array([0, 1, 65535], np.uint16),
+        np.array([-128, 0, 127], np.int8),
+    ),
+}
+
+
+@pytest.mark.parametrize("how", sorted(_RENUMBERED_PATHS))
+@pytest.mark.parametrize("source", sorted(_SOURCES))
+def test_a_header_tzero_follows_its_column_by_name(tmp_path, how, source):
+    # select() and drop_columns() keep the source header, whose TZERO1 is
+    # the source's first column's; a header read from a file names the
+    # columns it describes. TableHDU.to_fits renumbers such a header's
+    # column cards by name; the other writers took TZEROn by position and
+    # offset another column with it.
+    from torchfits._io_engine._hdu_splice import hdu_byte_spans
+
+    a, b = _SOURCES[source]
+    src = str(tmp_path / "src.fits")
+    sel = _selected_b(src, {"a": a, "b": b})
+    header = torchfits.read_header(src, hdu=1)
+    reference, other = str(tmp_path / "ref.fits"), str(tmp_path / "o.fits")
+    sel.to_fits(reference)
+    _RENUMBERED_PATHS[how](other, sel, b, header)
+    data = []
+    for path in (reference, other):
+        _, start, end = hdu_byte_spans(path)[1]
+        data.append(open(path, "rb").read()[start:end])
+    assert data[0] == data[1]
+    cards = [torchfits.read_header(p, hdu=1) for p in (reference, other)]
+    tforms = [str(card["TFORM1"]).removeprefix("1") for card in cards]
+    assert tforms[0] == tforms[1]
+    assert cards[0].get("TZERO1") == cards[1].get("TZERO1")
+    got = torchfits.read(other, hdu=1)["b"]
+    assert got.dtype == torchfits.read(reference, hdu=1)["b"].dtype
+    assert [int(v) for v in got.tolist()] == [int(v) for v in b]
