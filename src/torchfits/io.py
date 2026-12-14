@@ -607,8 +607,10 @@ def write(
 
     ``compress`` takes a codec name: ``"RICE_1"``, ``"GZIP_1"``, ``"GZIP_2"``,
     ``"HCOMPRESS_1"``, ``"PLIO_1"`` or ``"BZIP2_1"`` (when the build links
-    libbz2); ``True`` is ``"RICE_1"``. Integer images are lossless with every
-    codec. Float images are lossless with ``GZIP_1`` (and with ``GZIP_2``
+    libbz2); ``True`` is ``"RICE_1"``. It compresses the image HDUs: a table
+    is written uncompressed, as ``fpack`` leaves one without ``-table``
+    (``torchfits.table.write(compress=)`` writes a tile-compressed table).
+    Integer images are lossless with every codec. Float images are lossless with ``GZIP_1`` (and with ``GZIP_2``
     under ``quantize_level=0``); ``GZIP_2``, ``RICE_1``, ``HCOMPRESS_1`` and
     ``BZIP2_1`` quantize them (lossy) at CFITSIO's default level unless
     ``quantize_level`` says otherwise, and ``PLIO_1`` refuses them. BZIP2_1

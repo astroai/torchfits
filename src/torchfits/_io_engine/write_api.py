@@ -89,7 +89,8 @@ def write(
         data: Data to write (Tensor, table mapping, or HDUList)
         header: Optional FITS header dictionary
         overwrite: Whether to overwrite existing files
-        compress: Whether to use tile compression (Rice algorithm)
+        compress: Tile-compress the image HDUs (True is RICE_1); tables
+            are written uncompressed, as fpack leaves them without -table
         quantize: Opt-in robust int16 packing for float images or table
             columns. ``None`` (default) keeps native float storage.
             For images: ``"robust"`` or ``{"lo_q", "hi_q", "keep_zero"}``.

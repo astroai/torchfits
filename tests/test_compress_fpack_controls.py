@@ -836,3 +836,26 @@ def test_compress_none_is_the_plain_write(tmp_path, compress) -> None:
     path = tmp_path / "none.fits"
     torchfits.write(str(path), data, compress=compress)
     assert torchfits.read(str(path), hdu=0).flatten().tolist() == [0, 1, 2, 3]
+
+
+def test_write_compresses_the_image_hdus_and_leaves_a_table_as_it_is(tmp_path):
+    # As documented (and as fpack does without -table): compress= is for the
+    # image HDUs; table.write(compress=) writes a tile-compressed table.
+    import numpy as np
+
+    from torchfits.hdu import HDUList, TableHDU, TensorHDU
+
+    columns = {"a": np.arange(4, dtype=np.int16), "b": np.arange(4.0)}
+    alone, mixed = str(tmp_path / "t.fits"), str(tmp_path / "m.fits")
+    torchfits.write(alone, dict(columns), compress=True)
+    image = TensorHDU(torch.arange(12, dtype=torch.int32).reshape(3, 4))
+    hdus = HDUList([TensorHDU(header=Header()), image, TableHDU(dict(columns))])
+    torchfits.write(mixed, hdus, compress=True)
+    tables = [torchfits.read_header(alone, 1), torchfits.read_header(mixed, 2)]
+    for header in tables:
+        assert header["XTENSION"] == "BINTABLE" and "ZTABLE" not in header
+        assert header["NAXIS2"] == 4
+    assert torchfits.read_header(mixed, 1)["ZIMAGE"] is True
+    for path, hdu in ((alone, 1), (mixed, 2)):
+        back = torchfits.table.read(path, hdu=hdu)
+        assert back.column("a").to_pylist() == [0, 1, 2, 3]
