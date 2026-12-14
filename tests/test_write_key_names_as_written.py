@@ -446,6 +446,30 @@ def test_a_long_hierarch_column_key_is_not_a_column_card(tmp_path, key, how):
 
 
 @pytest.mark.parametrize(
+    "key",
+    [
+        "HIERARCH QQQQQ1000",
+        "HIERARCH TTYPE1000",
+        "HIERARCH TFORM1000",
+        "HIERARCH TBCOL1000",
+    ],
+)
+def test_a_long_hierarch_column_key_goes_with_the_other_header_cards(tmp_path, key):
+    # A HIERARCH card goes in the file before the TSCALn/TZEROn cards the
+    # table writer derives for a uint16 column. The native table writer
+    # took "TTYPE1000", "TFORM1000" and "TBCOL1000" (9 characters, no
+    # column's keyword) for column 1000's cards, skipped them with the
+    # cards it had written, and the replay wrote them after TZERO1 (1.4.0
+    # did the same).
+    out = str(tmp_path / "out.fits")
+    data = {"u": np.array([0, 40000], dtype=np.uint16), "f": np.arange(2.0)}
+    torchfits.table.write(out, data, header={key: "FOO"})
+    keys = list(torchfits.read_header(out, hdu=1).keys())
+    name = key.removeprefix("HIERARCH ")
+    assert keys.index(name) < keys.index("TSCAL1") < keys.index("TZERO1")
+
+
+@pytest.mark.parametrize(
     "key", ["HIERARCH PTYPE12345678", "HIERARCH PSCAL1000", "HIERARCH PZERO1000"]
 )
 def test_random_groups_keep_a_long_hierarch_key_ending_in_digits(tmp_path, key):

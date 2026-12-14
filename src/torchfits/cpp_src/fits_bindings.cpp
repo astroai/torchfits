@@ -861,14 +861,17 @@ bool is_structural_header_key(const std::string& key_upper) {
 }
 
 // 1-based column index of an indexed table keyword such as TFORM12, or 0.
+// A keyword has at most 8 characters: "TTYPE1000" is a HIERARCH card of its
+// own, not column 1000's (TFIELDS <= 999), and is written with the others.
 long table_key_index(const std::string& key_upper, const char* prefix) {
     const size_t n = std::strlen(prefix);
-    if (key_upper.size() <= n || key_upper.compare(0, n, prefix) != 0) {
+    if (key_upper.size() <= n || key_upper.size() > 8 ||
+        key_upper.compare(0, n, prefix) != 0) {
         return 0;
     }
     long idx = 0;
     for (size_t i = n; i < key_upper.size(); ++i) {
-        if (!std::isdigit(static_cast<unsigned char>(key_upper[i])) || idx > 9999) {
+        if (!std::isdigit(static_cast<unsigned char>(key_upper[i]))) {
             return 0;
         }
         idx = idx * 10 + (key_upper[i] - '0');
