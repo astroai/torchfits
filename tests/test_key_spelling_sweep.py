@@ -154,6 +154,19 @@ _PATHS = {
     "image-compressed": lambda p, h: torchfits.write(
         p, _IMGF, header=h, compress="RICE_1", dither_seed=1, overwrite=True
     ),
+    "image-int8": lambda p, h: torchfits.write(
+        p, _IMG.to(torch.int8), header=h, overwrite=True
+    ),
+    "image-int8-compressed": lambda p, h: torchfits.write(
+        p, _IMG.to(torch.int8), header=h, compress="RICE_1", overwrite=True
+    ),
+    "image-uint16-compressed": lambda p, h: torchfits.write(
+        p,
+        _IMG.to(torch.int32).to(torch.uint16),
+        header=h,
+        compress="RICE_1",
+        overwrite=True,
+    ),
     "image-checksum": lambda p, h: torchfits.write(
         p, _IMG, header=h, checksum=True, overwrite=True
     ),

@@ -1244,26 +1244,29 @@ def _without_float_blank(header: Any) -> Any:
 
 
 def _stale_int8_scale_cards(header: Any) -> Iterator[str]:
-    """The keys of *header*'s BSCALE/BZERO cards, in any spelling, whose
-    value is not int8's own (1 and -128).
+    """The keys of *header*'s BSCALE/BZERO cards, in every spelling, of a
+    keyword written with a value that is not int8's own (1 and -128).
 
-    Keys as spelled, not the keyword they write: ``blank_as_stored_code``
-    marks a BLANK it moved with its own ``BZERO = -128``, and dropping every
-    BZERO card for a stale ``HIERARCH BZERO = 0`` dropped that marker too,
-    so the next pass (the compressed writers make two) moved BLANK again
-    and raised.
+    Judged by the value the keyword is written with (:func:`written_values`),
+    not each spelling's own: of ``BSCALE = 1`` then ``bscale = 2`` the first
+    was kept and replayed as ``BSCALE = 1.``, where the header that gave
+    ``BSCALE = 2`` alone got CFITSIO's ``BSCALE = 1``. The BZERO marker of
+    ``blank_as_stored_code`` is the BZERO a header it returns is written
+    with, so it stays.
     """
     own = {"BSCALE": 1, "BZERO": OFFSET_CONVENTION["int8"][1]}
-    for key in written_keys(header, frozenset(own)):
-        value = header[key]
+    names = frozenset(own)
+    stale = set()
+    for name, value in written_values(header, names).items():
         try:
-            if float(value) == own[written_key_name(key)] and not isinstance(
-                value, bool
-            ):
+            if float(value) == own[name] and not isinstance(value, bool):
                 continue
         except (TypeError, ValueError):
             pass
-        yield key
+        stale.add(name)
+    for key in written_keys(header, names):
+        if written_key_name(key) in stale:
+            yield key
 
 
 def _drop_stale_integer_scale_cards(

@@ -50,6 +50,11 @@ def blank_as_stored_code(header: Any, data: Any) -> Any:
         out[key] = (blank - offset, comments[0] if comments else "")
     # The header now describes stored codes: a later pass over it (the
     # compressed writers build the HDU, then its payload) must not move
-    # BLANK again.
+    # BLANK again. The marker is the BZERO the header is written with: set
+    # on "BZERO", it was outvoted by a later "bzero", and the next pass
+    # moved BLANK again.
+    for key in written_keys(out, frozenset({"BZERO"})):
+        if key != "BZERO":
+            out.remove(key, remove_all=True)
     out["BZERO"] = offset
     return out
