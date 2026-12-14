@@ -227,6 +227,7 @@ results that change. The benchmark evidence for this release is published in
 - table: Encode an ASCII numpy string column without a cast per cell
   (numpy casts a `U` column to bytes one cell at a time: a 2000-row table
   write with one string column took 0.60 ms in 1.4.0, 0.35 ms now)
+- write: Find a header keyword without a scan of every card
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -573,6 +574,10 @@ results that change. The benchmark evidence for this release is published in
 - write: Let the writer's offset cards replace the header's in any spelling
 - header: Check a short HIERARCH name in update_header as the card it writes
 - write: Keep the base CONTINUE cards under a header= overlay
+- write: Fold a KEY_COMMENT entry onto its keyword in any spelling
+- write: Keep the stored-code BZERO of an int8 BLANK beside a stale one
+- table: Take a caller's TZEROn card in any key spelling
+- table: Let extname= replace an EXTNAME card in any key spelling
 
 ## [1.4.0] — 2026-12-06
 
