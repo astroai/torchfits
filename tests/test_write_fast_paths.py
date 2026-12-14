@@ -410,6 +410,30 @@ def test_stream_batches_and_appends_round_trip(tmp_path):
     assert back["k"].tolist() == [0, 1, 2, 3, 9, 8]
 
 
+def test_stream_looks_up_the_header_tzero_once(tmp_path, monkeypatch):
+    """table.writer works out the header's TZEROn of its columns from the
+    first batch and stores every batch under them: looked up per batch, a
+    header of many cards was searched again for every batch."""
+    from torchfits._io_engine import _write_helpers
+
+    looked_up = []
+    header_zeros = _write_helpers._header_zeros
+
+    def counted(header, columns):
+        looked_up.append(list(columns))
+        return header_zeros(header, columns)
+
+    monkeypatch.setattr(_write_helpers, "_header_zeros", counted)
+    path = str(tmp_path / "s.fits")
+    batch = {"c": np.array([0, 1, 65535], np.uint16), "x": np.arange(3.0)}
+    with torchfits.table.writer(path, header={"TZERO1": 0}) as writer:
+        for _ in range(4):
+            writer.write(batch)
+    assert looked_up == [["c", "x"]]
+    assert int(torchfits.read_header(path, hdu=1)["TZERO1"]) == 0
+    assert torchfits.table.read(path)["c"].to_pylist() == [0, 1, 65535] * 4
+
+
 @pytest.mark.parametrize("dtype", [np.uint16, np.uint32])
 def test_unsigned_column_storage_has_no_widened_temporary(dtype):
     """Uint16/uint32 columns become signed storage by a sign-bit flip

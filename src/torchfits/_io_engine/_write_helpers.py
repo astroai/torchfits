@@ -2714,19 +2714,34 @@ def _header_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
     }
 
 
+def _caller_zeros(header: Any, columns: List[Any]) -> Dict[str, Any]:
+    """The ``TZEROn`` *header* gives *columns* (:func:`_header_zeros`).
+
+    A TZEROn given as a (value, comment) pair, or in a list of cards, and
+    in any key spelling: the write boundary drops a "tzero1" or
+    "HIERARCH TZERO1" card as TZERO1, and the column took the convention
+    offset instead of the caller's.
+    """
+    header = _as_card_header(header)
+    return _header_zeros(header, columns) if header else {}
+
+
 def _prepare_unsigned_table_data_for_write(
     table_dict: Dict[str, Any],
     schema: Optional[Dict[str, Dict[str, Any]]] = None,
     *,
     ascii_table: bool = False,
     header: Any = None,
+    zeros: Optional[Dict[str, Any]] = None,
 ) -> tuple[Dict[str, Any], Optional[Dict[str, Dict[str, Any]]], bool]:
     """Convert uint16/uint32 table columns to FITS pseudo-unsigned storage.
 
     A ``TZERO`` the caller set (schema ``bzero`` or a ``TZEROn`` card in
     ``header``, see ``_header_zeros``) replaces the convention offset (see
-    ``_caller_offset``). Also types 0-row numpy string columns, which carry
-    no cell to infer from.
+    ``_caller_offset``). *zeros*, the header's (:func:`_caller_zeros`), is
+    for a caller that writes the same columns again (table.writer's
+    batches). Also types 0-row numpy string columns, which carry no cell to
+    infer from.
     """
     out: Dict[str, Any] = {}
     prepared_schema: Dict[str, Dict[str, Any]] = {
@@ -2737,12 +2752,8 @@ def _prepare_unsigned_table_data_for_write(
     if ascii_table:
         _check_ascii_table_columns(table_dict, prepared_schema)
     changed = False
-    # A TZEROn given as a (value, comment) pair, or in a list of cards, and
-    # in any key spelling: the write boundary drops a "tzero1" or
-    # "HIERARCH TZERO1" card as TZERO1, and the column took the convention
-    # offset instead of the caller's.
-    header = _as_card_header(header)
-    zeros = _header_zeros(header, list(table_dict)) if header else {}
+    if zeros is None:
+        zeros = _caller_zeros(header, list(table_dict))
 
     for colnum, (name, value) in enumerate(table_dict.items(), 1):
         col_name = str(name)

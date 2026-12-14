@@ -378,6 +378,9 @@ class _StreamTableWriter(TableWriter):
         # Its TZEROn cards, which the boundary drops, still set the offset a
         # column is stored with, as in table.write.
         self._caller_header = hdr
+        # The header's TZEROn of the columns, by place: the first batch
+        # names the columns, which every batch repeats in order.
+        self._zeros: dict[str, Any] = {}
         self._checksum = bool(checksum)
         self._user_schema = schema is not None
         self._quantize = None if quantize is False else quantize
@@ -857,6 +860,7 @@ class _StreamTableWriter(TableWriter):
 
         from .._io_engine._write_helpers import (
             _aligned_table_header,
+            _caller_zeros,
             _can_use_cpp_table_writer,
             _cpp_header_mapping,
             _normalize_cpp_table_data,
@@ -886,8 +890,9 @@ class _StreamTableWriter(TableWriter):
         if aligned is not self._caller_header:
             self._caller_header = aligned
             self._header = _write_boundary_header(aligned)
+        self._zeros = _caller_zeros(self._caller_header, list(flat))
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(
-            flat, self._schema, ascii_table=self._ascii, header=self._caller_header
+            flat, self._schema, ascii_table=self._ascii, zeros=self._zeros
         )
         # A schema (the caller's, or the TDIM of N-D cells) may lay out what
         # the native writer would not infer on its own.
@@ -1023,9 +1028,11 @@ class _StreamTableWriter(TableWriter):
         from ._cell_shape import flatten_cells
 
         cols = {name: flatten_cells(name, value)[0] for name, value in cols.items()}
-        # The first batch's schema: a caller's TZERO stores every batch alike.
+        # The first batch's schema and the header's TZEROn: a caller's TZERO
+        # stores every batch alike. Looked up again per batch, a header of
+        # many cards was searched for every batch.
         prepared, _, _ = _prepare_unsigned_table_data_for_write(
-            cols, self._schema, ascii_table=self._ascii, header=self._caller_header
+            cols, self._schema, ascii_table=self._ascii, zeros=self._zeros
         )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():
