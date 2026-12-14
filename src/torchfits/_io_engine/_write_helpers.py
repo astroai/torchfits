@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import warnings
+from operator import itemgetter
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, TYPE_CHECKING
 
 from .._int_codes import (
@@ -165,19 +166,17 @@ def _filter_header_cards(
     so did ``"HIERARCH TSCAL1"``, which the writers write as ``TSCAL1``.
     """
     source = header if isinstance(header, Header) else Header(header or {})
+    cards = source.cards
     # One verdict per distinct key (a 100k-card HISTORY block has one).
-    verdicts: Dict[str, bool] = {}
-    kept = []
-    for card in source.cards:
-        drop = verdicts.get(card.key)
-        if drop is None:
-            name = written_key_name(card.key)
-            drop = name in drop_keys or _is_indexed_header_key(name, drop_prefixes)
-            verdicts[card.key] = drop
-        if not drop:
-            kept.append(card)
-    # One bulk Header build: appending card by card cost ~3 us per card.
-    return Header(kept)
+    dropped = set()
+    for key in set(map(itemgetter(0), cards)):
+        name = written_key_name(key)
+        if name in drop_keys or _is_indexed_header_key(name, drop_prefixes):
+            dropped.add(key)
+    kept = [card for card in cards if card[0] not in dropped]
+    # One bulk Header build of the cards of a Header: appending card by card
+    # cost ~3 us per card, parsing each again ~0.4 us.
+    return Header._from_cards(kept)
 
 
 def _is_indexed_header_key(key: str, prefixes: tuple[str, ...]) -> bool:

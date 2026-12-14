@@ -283,6 +283,45 @@ def test_a_header_realigns_its_column_cards_only(monkeypatch):
     assert len(named) < 50 and len(parsed) < 10
 
 
+@pytest.mark.parametrize("how", ["table.write", "write", "to_fits", "image"])
+def test_a_written_header_is_not_parsed_again(tmp_path, monkeypatch, how):
+    """The write boundary copies a header less the cards the writer derives:
+    rebuilt card by card, each card was parsed again, about 30 ms for 100k
+    HISTORY cards (twice for TableHDU.to_fits, which merges the spellings
+    of its keys first)."""
+    from torchfits import Header
+    from torchfits.hdu import TableHDU
+
+    header = Header(
+        [("TTYPE1", "a", ""), *[("HISTORY", f"step {i}", "") for i in range(2000)]]
+    )
+    column = {"a": np.arange(3, dtype=np.int16)}
+    out = str(tmp_path / "h.fits")
+    write = {
+        "table.write": lambda: torchfits.table.write(out, column, header=header),
+        "write": lambda: torchfits.write(out, column, header=header),
+        "to_fits": lambda: TableHDU(column, header=header).to_fits(out),
+        "image": lambda: torchfits.write(
+            out, np.zeros((2, 2), np.float32), header=header
+        ),
+    }[how]
+    parsed = []
+    coerce = Header._coerce_card
+
+    def counted(card):
+        parsed.append(card)
+        return coerce(card)
+
+    monkeypatch.setattr(Header, "_coerce_card", staticmethod(counted))
+    write()
+    monkeypatch.undo()
+    assert len(parsed) < 10
+    assert (
+        torchfits.read_header(out, hdu=1 if how != "image" else 0).get_history()[-1]
+        == "step 1999"
+    )
+
+
 def test_large_header_does_not_move_written_data(tmp_path):
     """Cards go in before the pixels: a header that needs several blocks is
     laid out like one written up front, and the data reads back intact."""

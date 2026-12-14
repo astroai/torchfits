@@ -854,7 +854,7 @@ class TableHDU:
         # the column cards are renumbered under their written names, and of
         # two cards so named ("TUNIT1" then "tunit1") the replay kept the
         # earlier one, where the writer keeps the later spelling's value.
-        header = Header(written_cards(header.cards))
+        header = Header._from_cards(written_cards(header.cards))
         # drop_columns/select/add_column keep the source header: the table
         # writer gives its column cards (TUNITn, TNULLn, TDISPn, ...) to the
         # written columns of their names and drops those of columns no
