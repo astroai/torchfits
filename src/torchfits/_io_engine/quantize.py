@@ -16,7 +16,7 @@ import os
 import sys
 from dataclasses import dataclass
 from types import FrameType
-from typing import TYPE_CHECKING, Any, Final, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Collection, Final, Mapping, Optional
 
 from .._native_arrays import LazyModule, is_tensor
 
@@ -99,6 +99,46 @@ def parse_image_quantize_spec(spec: Any) -> QuantizeOptions | None:
     return parse_quantize_options(spec)
 
 
+def is_integer_column(value: Any) -> bool:
+    """Whether table column *value*, as the caller gave it, holds integers:
+    an integer numpy (or masked) array or tensor, a pandas nullable integer
+    array (``Int64``), an Arrow or polars integer column, a list of Python
+    or numpy integers with nulls (``None``, ``pandas.NA``). A write stores
+    such a column's nulls as float64 NaN or under a ``TNULL``; ``quantize=``
+    leaves it alone either way ("Integer columns are left alone"), where it
+    packed the NaN-holding float64 a masked or nullable integer column
+    became."""
+    if is_tensor(value):
+        return not (
+            value.is_floating_point() or value.is_complex() or value.dtype == torch.bool
+        )
+    dtype = getattr(value, "dtype", None)
+    if getattr(dtype, "kind", None) in ("i", "u"):
+        return True  # numpy, numpy masked and pandas extension dtypes
+    is_integer = getattr(dtype, "is_integer", None)  # polars
+    if callable(is_integer):
+        try:
+            return bool(is_integer())
+        except TypeError:
+            return False
+    typ = getattr(value, "type", None)  # an Arrow array or chunked array
+    pa = sys.modules.get("pyarrow")
+    if typ is not None and pa is not None and isinstance(typ, pa.DataType):
+        return bool(pa.types.is_integer(typ))
+    if isinstance(value, (list, tuple)):
+        np = sys.modules.get("numpy")
+        integers: tuple[type, ...] = (int,) if np is None else (int, np.integer)
+        types = {
+            t
+            for t in set(map(type, value))
+            if t is not type(None) and t.__name__ != "NAType"
+        }
+        return bool(types) and all(
+            issubclass(t, integers) and not issubclass(t, bool) for t in types
+        )
+    return False
+
+
 def _is_floating_column(value: Any) -> bool:
     if is_tensor(value):
         return bool(value.is_floating_point())
@@ -113,11 +153,15 @@ def parse_table_quantize_spec(
     spec: Any,
     columns: list[str],
     data: Mapping[str, Any] | None = None,
+    integers: Collection[str] = (),
 ) -> dict[str, QuantizeOptions]:
     """Parse table ``write(..., quantize=)`` into per-column options.
 
     - ``\"robust\"`` / ``True`` → all *floating* columns (integer columns skipped)
     - ``{name: spec, ...}`` → only named columns (must be floating)
+
+    *integers* names the columns the caller gave as integers
+    (:func:`is_integer_column`), whatever *data* holds for them now.
     """
     if spec is None or spec is False:
         return {}
@@ -128,7 +172,7 @@ def parse_table_quantize_spec(
         return {
             name: opts
             for name in columns
-            if name in data and _is_floating_column(data[name])
+            if name in data and name not in integers and _is_floating_column(data[name])
         }
     if not isinstance(spec, Mapping):
         raise TypeError(
@@ -145,7 +189,7 @@ def parse_table_quantize_spec(
         return {
             name: parsed_opts
             for name in columns
-            if name in data and _is_floating_column(data[name])
+            if name in data and name not in integers and _is_floating_column(data[name])
         }
 
     out: dict[str, QuantizeOptions] = {}
@@ -156,6 +200,10 @@ def parse_table_quantize_spec(
         parsed = parse_quantize_options(col_spec)
         if parsed is None:
             continue
+        if key in integers:
+            raise TypeError(
+                f"quantize column {key!r} must be floating-point, got an integer column"
+            )
         if data is not None and not _is_floating_column(data[key]):
             raise TypeError(
                 f"quantize column {key!r} must be floating-point, "

@@ -2048,13 +2048,24 @@ def _prepare_quantized_table_data_for_write(
     table_dict: Dict[str, Any],
     quantize: Any,
     schema: Optional[Dict[str, Dict[str, Any]]] = None,
+    given: Optional[Dict[str, Any]] = None,
 ) -> tuple[Dict[str, Any], Optional[Dict[str, Dict[str, Any]]], bool]:
-    """Pack selected float columns to int16 + TSCAL/TZERO via robust quantize."""
+    """Pack selected float columns to int16 + TSCAL/TZERO via robust quantize.
+
+    *given* holds the columns as the caller gave them: one given as
+    integers (:func:`quantize.is_integer_column`) is not packed, though its
+    nulls made it float64 in *table_dict*.
+    """
     if quantize is None or quantize is False:
         return table_dict, schema, False
 
+    from .quantize import is_integer_column
+
     columns = [str(name) for name in table_dict.keys()]
-    per_col = parse_table_quantize_spec(quantize, columns, data=table_dict)
+    integers = {str(n) for n, v in (given or {}).items() if is_integer_column(v)}
+    per_col = parse_table_quantize_spec(
+        quantize, columns, data=table_dict, integers=integers
+    )
     if not per_col:
         return table_dict, schema, False
 
@@ -5464,7 +5475,7 @@ class _TableHDUWriteProxy:
         )
         unpacked = dict(prepared)
         prepared, schema, quantized = _prepare_quantized_table_data_for_write(
-            prepared, quantize, schema
+            prepared, quantize, schema, given=dict(raw_data)
         )
         if quantized:
             # The schema's scale cards win the merge below in any case; the

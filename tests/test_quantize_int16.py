@@ -275,3 +275,78 @@ def test_minmax_marks_non_finite_as_blank(values):
     assert torch.isnan(out[1])
     assert out[0].item() == pytest.approx(values[0], abs=1e-4)
     assert out[2].item() == pytest.approx(values[2], abs=1e-4)
+
+
+def _nullable_id(form):
+    """[1, 2_000_000_000, <null>, 123_456_789] in input *form*."""
+    import pyarrow as pa
+
+    values, mask = [1, 2_000_000_000, 5, 123_456_789], [False, False, True, False]
+    present = [None if m else v for v, m in zip(values, mask)]
+    if form == "masked":
+        return np.ma.MaskedArray(np.array(values, np.int64), mask=mask)
+    if form == "astropy":
+        from astropy.table import MaskedColumn
+
+        return MaskedColumn(np.array(values, np.int64), mask=mask)
+    if form == "pandas":
+        pd = pytest.importorskip("pandas")
+        return pd.array(present, dtype="Int64")
+    if form == "arrow":
+        return pa.array(present, pa.int64())
+    assert form == "none"
+    return present
+
+
+@pytest.mark.parametrize(
+    "form",
+    ["masked", "astropy", "pandas", "arrow", "none", "dataframe", "arrow-table"],
+)
+@pytest.mark.parametrize("writer", ["table.write", "torchfits.write"])
+def test_quantize_leaves_integer_columns_with_nulls_alone(tmp_path, writer, form):
+    # "Integer columns are left alone": one with nulls, which a write stores
+    # as float64 with NaN, was packed as a float column (2000000000 read back
+    # as 1994370370.37): in a DataFrame or an Arrow table as in 1.4.0, and
+    # as a masked array since the writes mark its nulls.
+    import math
+
+    path = str(tmp_path / "q.fits")
+    flux = np.linspace(0.0, 1.0, 4, dtype=np.float32)
+    write = torchfits.table.write if writer == "table.write" else torchfits.write
+    if form == "dataframe":
+        pd = pytest.importorskip("pandas")
+        data = pd.DataFrame({"ID": _nullable_id("pandas"), "FLUX": flux})
+    elif form == "arrow-table":
+        import pyarrow as pa
+
+        data = pa.table({"ID": _nullable_id("arrow"), "FLUX": pa.array(flux)})
+    else:
+        data = {"ID": _nullable_id(form), "FLUX": flux}
+    write(path, data, quantize="robust", overwrite=True)
+    got = torchfits.table.read(path, hdu=1)["ID"].to_pylist()
+    assert got[:2] == [1, 2_000_000_000] and got[3] == 123_456_789
+    assert got[2] is None or math.isnan(got[2])
+    header = torchfits.read_header(path, 1)
+    assert "TSCAL1" not in header and header["TFORM1"] != "1I"
+    assert header["TFORM2"].rstrip("0123456789").endswith("I")  # FLUX packed
+
+
+def test_a_streams_quantize_leaves_integer_columns_under_a_float_format_alone(tmp_path):
+    # A float format stores the integers' nulls as NaN; the column is still
+    # the caller's integers, which quantize= does not pack.
+    import math
+
+    path = str(tmp_path / "q.fits")
+    with torchfits.table.writer(
+        path, schema={"ID": {"format": "D"}}, quantize="robust", overwrite=True
+    ) as w:
+        w.write(
+            {
+                "ID": _nullable_id("masked"),
+                "FLUX": np.linspace(0.0, 1.0, 4, dtype=np.float32),
+            }
+        )
+    got = torchfits.table.read(path, hdu=1)["ID"].to_pylist()
+    assert got[:2] == [1.0, 2_000_000_000.0] and math.isnan(got[2])
+    header = torchfits.read_header(path, 1)
+    assert header["TFORM1"] == "D" and "TSCAL1" not in header

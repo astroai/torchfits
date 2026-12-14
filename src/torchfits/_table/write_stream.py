@@ -1171,7 +1171,9 @@ class _StreamTableWriter(TableWriter):
                 name: np.empty(0, dtype=v.dtype) if isinstance(v, np.ndarray) else v
                 for name, v in cols.items()
             }
-            per_col = parse_table_quantize_spec(self._quantize, list(cols), data=probes)
+            per_col = parse_table_quantize_spec(
+                self._quantize, list(cols), data=probes, integers=self._float_integers
+            )
             if not per_col:
                 raise QuantizeError(
                     f"quantize={self._quantize!r} requested but no table column "

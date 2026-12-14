@@ -205,6 +205,7 @@ def _write_single_table(
     )
 
     data = _encode_text_vla_cells(data, schema)
+    given = dict(data)
     data, schema, unsigned_converted = _prepare_unsigned_table_data_for_write(
         data,
         schema,
@@ -214,7 +215,7 @@ def _write_single_table(
     )
     unpacked = dict(data)
     data, schema, quantized = _prepare_quantized_table_data_for_write(
-        data, quantize, schema
+        data, quantize, schema, given=given
     )
     if quantized:
         from .._io_engine.quantize import without_quantized_column_cards
