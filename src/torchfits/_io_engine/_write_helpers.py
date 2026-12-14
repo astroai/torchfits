@@ -1581,6 +1581,7 @@ def _normalize_table_input(data: Any) -> Any:
         return {str(col): data[col] for col in data.colnames}
     # PyArrow Table / RecordBatch
     if hasattr(data, "column_names") and hasattr(data, "column"):
+        _refuse_duplicate_names(list(data.column_names))
         fields = getattr(data, "schema", None)
         return {
             name: _arrow_column_values(
@@ -1588,6 +1589,8 @@ def _normalize_table_input(data: Any) -> Any:
             )
             for i, name in enumerate(data.column_names)
         }
+    if hasattr(data, "columns") and hasattr(data, "to_dict"):
+        _refuse_duplicate_names(list(data.columns))
     # Polars DataFrame
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         try:
@@ -1601,6 +1604,16 @@ def _normalize_table_input(data: Any) -> Any:
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         return {col: _frame_column(data[col]) for col in data.columns}
     return data
+
+
+def _refuse_duplicate_names(names: list[Any]) -> None:
+    """Refuse a table (an Arrow table, a pandas DataFrame) with two columns
+    of one name, as ``table.writer`` refuses such a batch: a FITS column is
+    written under its name, and the writers kept the last such Arrow column
+    and joined pandas ones into one vector column."""
+    keys = [str(n) for n in names]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"table has duplicate column names: {keys}")
 
 
 def _dict_column(value: Any, name: Any = None) -> Any:

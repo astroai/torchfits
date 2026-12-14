@@ -128,3 +128,45 @@ def test_a_ttype_renamed_to_a_taken_name_keeps_both_columns(tmp_path):
         "COL2_1": [1, 2, 3],
         "Z": [7, 8, 9],
     }
+
+
+def _stream(path, data):
+    writer = T.writer(path)
+    try:
+        writer.write(data)
+    except BaseException:
+        writer.abort()
+        raise
+    writer.close()
+
+
+def _arrow_pair():
+    import pyarrow as pa
+
+    return pa.table([pa.array([1, 2]), pa.array([3, 4])], names=["a", "a"])
+
+
+def _pandas_pair():
+    pd = pytest.importorskip("pandas")
+    return pd.DataFrame([[1, 3], [2, 4]], columns=["a", "a"])
+
+
+@pytest.mark.parametrize("make", [_arrow_pair, _pandas_pair], ids=["arrow", "pandas"])
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda p, d: T.write(p, d),
+        lambda p, d: torchfits.write(p, d),
+        lambda p, d: torchfits.HDUList(
+            [torchfits.TensorHDU(), torchfits.TableHDU(d)]
+        ).write(p),
+        lambda p, d: _stream(p, d),
+    ],
+    ids=["table.write", "torchfits.write", "HDUList", "table.writer"],
+)
+def test_a_table_with_two_columns_of_one_name_is_refused(tmp_path, make, write):
+    # As table.writer refuses such a batch: the writers kept the last Arrow
+    # column of the name, and joined the pandas ones into one vector column.
+    path = str(tmp_path / "t.fits")
+    with pytest.raises(ValueError, match="duplicate column names"):
+        write(path, make())
