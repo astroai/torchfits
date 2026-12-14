@@ -22,7 +22,11 @@ from .._io_engine._write_helpers import (
 )
 from .._io_engine.paths import edit_path
 from .._int_codes import convention_dtype_of
-from ..fits_schema import parse_tform, unsigned_column_dtype_names_from_header
+from ..fits_schema import (
+    NON_INTEGER_TFORM_CODES,
+    parse_tform,
+    unsigned_column_dtype_names_from_header,
+)
 from .._table.utils import (
     _column_tnull_map,
     _naxis2_row_count,
@@ -360,6 +364,15 @@ def replace_column(
     if not fmt:
         fmt = _infer_column_format_for_insert(name, values, ascii_table=ascii_table)
     _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
+    code = parse_tform(fmt).code or ""
+    if not ascii_table and code in NON_INTEGER_TFORM_CODES:
+        # Only an integer column has a TNULL: the replaced column's goes
+        # with its integer format.
+        existing_meta.pop("tnull", None)
+    if code in ("A", "L", "X"):
+        # Nor do these take a TSCALn / TZEROn (FITS 4.0 sec. 7.2.2, 7.3.2).
+        existing_meta.pop("bscale", None)
+        existing_meta.pop("bzero", None)
     values = text_bytes_for_format(values, fmt)  # (read_torch's strings)
     check_column_kind(name, values, fmt, ascii_table=ascii_table)
     nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)

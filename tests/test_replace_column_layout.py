@@ -103,3 +103,75 @@ def test_replace_column_format_incompatible_raises(tmp_path, fmt):
             str(path), "a", np.array([0, 1, 40000, 65535], dtype=np.uint16), format=fmt
         )
     assert path.read_bytes() == before
+
+
+def _with_null(path):
+    table.write(
+        str(path),
+        {"a": np.int16([1, -99, 3]), "b": np.ones(3)},
+        schema={"a": {"null": -99}},
+        overwrite=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "fmt, values, expected",
+    [
+        ("E", np.float32([1.5, 2.5, 3.5]), [1.5, 2.5, 3.5]),
+        ("D", [1.5, 2.5, 3.5], [1.5, 2.5, 3.5]),
+        ("8A", ["x", "y", "z"], ["x", "y", "z"]),
+        ("L", [True, False, True], [True, False, True]),
+    ],
+)
+def test_replace_column_of_another_kind_drops_the_columns_tnull(
+    tmp_path, fmt, values, expected
+):
+    """An integer column's TNULLn goes with its integer format. Kept, it was
+    refused (only an integer column has a TNULL), and before that an L
+    column read its true values as nulls under it."""
+    path = tmp_path / "t.fits"
+    _with_null(path)
+    table.replace_column(str(path), "a", values, format=fmt)
+    assert torchfits.read_header(str(path), hdu=1).get("TNULL1") is None
+    assert table.read(str(path))["a"].to_pylist() == expected
+
+
+def test_replace_column_of_another_integer_keeps_the_columns_tnull(tmp_path):
+    path = tmp_path / "t.fits"
+    _with_null(path)
+    table.replace_column(str(path), "a", [7, 8, -99], format="J")
+    assert torchfits.read_header(str(path), hdu=1)["TNULL1"] == -99
+    assert table.read(str(path))["a"].to_pylist() == [7, 8, None]
+
+
+def _scaled(path):
+    table.write(
+        str(path),
+        {"s": np.array([12.0, 14.0, 16.0])},
+        schema={"s": {"format": "J", "bscale": 2.0, "bzero": 10.0, "null": -1}},
+        overwrite=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "fmt, values", [("L", [True, False, True]), ("8A", ["x", "y", "z"])]
+)
+def test_replace_column_of_a_scaled_column_as_text_or_logical_drops_its_scale(
+    tmp_path, fmt, values
+):
+    """A, L and X columns take no TSCALn / TZEROn (FITS 4.0 sec. 7.3.2)."""
+    path = tmp_path / "t.fits"
+    _scaled(path)
+    table.replace_column(str(path), "s", values, format=fmt)
+    header = torchfits.read_header(str(path), hdu=1)
+    assert [header.get(k) for k in ("TNULL1", "TSCAL1", "TZERO1")] == [None] * 3
+    assert table.read(str(path))["s"].to_pylist() == values
+
+
+def test_replace_column_of_a_scaled_column_as_floats_keeps_its_scale(tmp_path):
+    path = tmp_path / "t.fits"
+    _scaled(path)
+    table.replace_column(str(path), "s", [1.5, 2.5, 3.5], format="E")
+    header = torchfits.read_header(str(path), hdu=1)
+    assert (header.get("TNULL1"), header["TSCAL1"], header["TZERO1"]) == (None, 2, 10)
+    assert table.read(str(path))["s"].to_pylist() == [1.5, 2.5, 3.5]
