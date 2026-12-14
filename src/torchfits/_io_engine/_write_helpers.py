@@ -1137,17 +1137,26 @@ def _without_float_blank(header: Any) -> Any:
 
 
 def _stale_int8_scale_cards(header: Any) -> Iterator[str]:
-    """BSCALE/BZERO cards of *header* that are not int8's own (1 and -128)."""
+    """The keys of *header*'s BSCALE/BZERO cards, in any spelling, whose
+    value is not int8's own (1 and -128).
+
+    Keys as spelled, not the keyword they write: ``blank_as_stored_code``
+    marks a BLANK it moved with its own ``BZERO = -128``, and dropping every
+    BZERO card for a stale ``HIERARCH BZERO = 0`` dropped that marker too,
+    so the next pass (the compressed writers make two) moved BLANK again
+    and raised.
+    """
     own = {"BSCALE": 1, "BZERO": OFFSET_CONVENTION["int8"][1]}
-    for key, value in header.items():
-        name = written_key_name(key)
-        if name in own:
-            try:
-                if float(value) == own[name] and not isinstance(value, bool):
-                    continue
-            except (TypeError, ValueError):
-                pass
-            yield name
+    for key in written_keys(header, frozenset(own)):
+        value = header[key]
+        try:
+            if float(value) == own[written_key_name(key)] and not isinstance(
+                value, bool
+            ):
+                continue
+        except (TypeError, ValueError):
+            pass
+        yield key
 
 
 def _drop_stale_integer_scale_cards(
@@ -1182,7 +1191,11 @@ def _drop_stale_integer_scale_cards(
     name = dtype_name(tensor)
     floating = is_floating(tensor)
     if name == "int8" and header:
-        header = _without_cards(header, tuple(_stale_int8_scale_cards(header)))
+        stale = list(_stale_int8_scale_cards(header))
+        if stale:
+            header = Header(header)
+            for key in stale:
+                header.remove(key, remove_all=True)
     if floating and header:
         header = _without_float_blank(header)
     # Every card is found and dropped under the name the writer gives it:

@@ -202,3 +202,22 @@ def test_an_overlay_spelled_otherwise_takes_the_read_comment(
     card = back.card(keyword)
     assert (card.value, card.comment) == (value, comment)
 
+
+@pytest.mark.parametrize("key", ["BZERO", "bzero", "BZERO   ", "HIERARCH BZERO"])
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"compress": "RICE_1"}, {"compress": "GZIP_1", "int_to_float": True}],
+    ids=["plain", "compressed", "int-to-float"],
+)
+def test_an_int8_blank_beside_a_stale_bzero_is_moved_once(tmp_path, key, options):
+    # BLANK = 7 names the pixel 7, stored as the code 135 under BZERO = -128,
+    # which marks the header as holding stored codes. Dropping the stale
+    # BZERO = 0 in another spelling dropped that marker too, and the
+    # compressed writers' second pass moved BLANK again: it raised.
+    image = torch.tensor([[-128, -1, 0, 7]], dtype=torch.int8)
+    out = str(tmp_path / "out.fits")
+    torchfits.write(out, image, header={"BLANK": 7, key: 0}, **options)
+    got = torchfits.read(out, hdu=1 if options else 0)
+    assert got[0, :3].tolist() == [-128, -1, 0]
+    assert torch.isnan(got[0, 3])
+
