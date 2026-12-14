@@ -298,7 +298,10 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   which 1.4.0 refused.
 - A table HDU read from a file and written again (`write(dst, open(src))`,
   `HDUList`, `insert_hdu`, `replace_hdu`) keeps its string columns as
-  strings; 1.4.0 wrote them as byte vectors.
+  strings; 1.4.0 wrote them as byte vectors. It keeps the `TNULL` of a
+  variable-length column with 64-bit `Q` descriptors, which it writes with
+  `P` descriptors when its heap allows; 1.4.0 dropped it with the `Q`
+  `TFORM`, so the column's nulls read back as numbers.
 - Row edits store a scaled integer variable-length cell as
   `(value - TZERO) / TSCAL` rounded half away from zero, as `table.write`
   does; 1.4.0 truncated before scaling and refused some valid values.

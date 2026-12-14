@@ -943,6 +943,7 @@ def _preserved_table_tform_cards(
         parsed = _parse_binary_tform(tform)
         derived = _derived_column_layout(value)
         keep = False
+        same_cells = False
         if parsed is not None and derived is not None:
             s_repeat, s_code, s_rest = parsed
             kind, d_repeat, d_code = derived
@@ -975,12 +976,19 @@ def _preserved_table_tform_cards(
                     formats[str(name)] = str(tform).strip()
             elif kind == "vla":
                 rest = s_rest.strip().upper()
-                if s_code == "P" and s_repeat in (0, 1) and rest[:1] == d_code:
+                if s_code in ("P", "Q") and s_repeat in (0, 1) and rest[:1] == d_code:
                     bound = rest[1:].strip()
-                    keep = bound == "" or bound == f"({d_repeat})"
+                    if bound == "" or bound == f"({d_repeat})":
+                        # The same cells. A 'Q' TFORM is the writer's to
+                        # give ('P' unless the heap needs 'Q': a header
+                        # never relabels the descriptors), but its TNULL and
+                        # TDIM stand: the rewrite dropped them, so a 1QJ
+                        # column's nulls read back as numbers.
+                        keep = s_code == "P"
+                        same_cells = True
         if keep:
             cards[f"TFORM{i}"] = tform
-        else:
+        elif not same_cells:
             # Cell type/shape changed: TNULL and TDIM no longer describe it.
             # An ASCII table's TNULLn is the value a null field reads as, no
             # stored layout's (_stale_tnull_keys keeps it on integers).
