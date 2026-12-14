@@ -94,7 +94,9 @@ def test_ascii_table_refuses_uint64_past_int64_as_table_write_does(tmp_path):
     path = str(tmp_path / "a.fits")
     table.write(path, {"X": np.arange(2)}, table_type="ascii")
     before = open(path, "rb").read()
-    with pytest.raises(ValueError, match="ASCII table holds integers up to"):
+    # Checked as the row mutations check an ASCII field: its I20 field holds
+    # the integers up to 2**53, which a float64 holds exactly.
+    with pytest.raises(ValueError, match=r"'I20': 1 value\(s\) fall outside"):
         table.insert_column(path, "U", np.array([0, 2**64 - 1], np.uint64))
     assert open(path, "rb").read() == before
 

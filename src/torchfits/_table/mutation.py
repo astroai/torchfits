@@ -34,6 +34,7 @@ from .._table.write import (
 
 from ._mutation_coerce import (
     _apply_column_nulls,
+    _check_column_codes,
     _check_tnull_column,
     _column_null_cells,
     _column_scaling_map,
@@ -192,6 +193,7 @@ def insert_column(
     if nulls is not None:
         values = _with_null_placeholders(values, nulls, 0.0)
     normalized_values = _normalize_column_values_for_format(name, values, fmt, num_rows)
+    _check_column_codes(name, normalized_values, fmt, ascii_table=ascii_table)
     if nulls is not None:
         normalized_values = _apply_column_nulls(
             name, normalized_values, nulls, fmt, tnull, ascii_table=ascii_table
@@ -341,6 +343,7 @@ def replace_column(
             existing_meta,
             ascii_table=ascii_table,
         )
+    _check_column_codes(name, normalized_values, fmt, ascii_table=ascii_table)
     if nulls is not None:
         # The column's TNULL, in the domain of the values the rewrite gets
         # (the unsigned conventions': a value; any other scaled column's: a

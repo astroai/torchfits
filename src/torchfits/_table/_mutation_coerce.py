@@ -715,6 +715,32 @@ def _widened_for_nulls(values: Any, nulls: Any) -> tuple[Any, Any]:
     return widened, None
 
 
+def _check_column_codes(name: str, values: Any, fmt: str, *, ascii_table: bool) -> None:
+    """Check the payload ``insert_column`` / ``replace_column`` writes into
+    an integer column -- its stored values, after any ``TSCAL`` / ``TZERO``
+    conversion -- as the row mutations check theirs
+    (:func:`_check_numeric_coercion`), before anything is written: a value
+    the column cannot hold raises ``ValueError`` naming the column (CFITSIO
+    failed with "datatype conversion overflow", or, for a float64 past
+    int64, the value wrapped), an infinity too, and a fraction a plain
+    column drops warns. A payload of the offset-convention dtype of its
+    code (``uint16`` for ``I``) is judged as values of that dtype."""
+    import numpy as np
+
+    arr = values.detach().cpu().numpy() if isinstance(values, torch.Tensor) else values
+    if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iuf" or not arr.size:
+        return
+    unsigned = None
+    if not ascii_table:
+        info = parse_tform(fmt)
+        convention = OFFSET_CONVENTION.get(arr.dtype.name)
+        if convention is not None and not info.vla and convention[0] == info.code:
+            unsigned = arr.dtype.name
+    _check_numeric_coercion(
+        name, arr, fmt, unsigned, None, ascii_table=ascii_table, stacklevel=4
+    )
+
+
 def _picked_tnull(values: Any, nulls: Any, fmt: str, *, ascii_table: bool) -> Any:
     """The ``TNULL`` ``table.write`` picks (:func:`pick_integer_tnull`, within
     the column's field in an ASCII table) for an ``insert_column`` integer

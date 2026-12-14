@@ -1216,9 +1216,10 @@ element as its underlying value and `pandas.NA` among strings as the text
 `<NA>`, refused `None` and Arrow nulls, and wrote a NaN into an integer
 column as an arbitrary integer (`-2147483648` for `J`) with a warning.
 
-`update_rows`, `append_rows` and `insert_rows` raise `ValueError`, before
-writing anything, when a value does not fit an integer column (for example
-`70000` into a `uint16` column, or `2.0**40` into an `int32` one). Float values
+`update_rows`, `append_rows`, `insert_rows`, `insert_column` and
+`replace_column` raise `ValueError`, before writing anything, when a value
+does not fit an integer column (for example `70000` into a `uint16` column,
+or `2.0**40` into an `int32` one). Float values
 are judged as they will be stored: a plain integer column truncates them
 toward zero (with a `RuntimeWarning` when a fraction is dropped), while a
 `TSCAL` / `TZERO` column (unsigned conventions included) stores

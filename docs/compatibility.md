@@ -171,6 +171,13 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   warning that it "will become undefined". An infinity for an integer
   column raises `ValueError` (1.4.0 warned, wrote it as the `TNULL` in a
   scaled `replace_column`, or failed with an opaque `RuntimeError`).
+- `insert_column` and `replace_column` check the values they write into an
+  integer column as the row mutations do: a value the column cannot hold
+  raises `ValueError` naming the column, before anything is written, and a
+  fraction a plain integer column drops warns. 1.4.0 passed them to CFITSIO,
+  which failed with `RuntimeError` ("datatype conversion overflow"), stored
+  `[-1, 2**63]` in a `K` column as `[-1, -2**63]`, and dropped fractions
+  without a warning.
 - `TFORM U` and `TFORM V` columns are 2- and 4-byte unsigned integers and
   read as `uint16` and `uint32` on every path; `where=` filters compare them
   unsigned. 1.4.0 read a `U` value of 40000 as -25536. `PU`, `PV` and `PW`
