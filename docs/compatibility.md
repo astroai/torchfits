@@ -223,6 +223,9 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
 - `update_header` checks a `HIERARCH` keyword short enough for a plain card
   as that card, which is how it is written: `"HIERARCH NAXIS1"` raises as
   `NAXIS1` does, and `"HIERARCH HISTORY"` as `HISTORY` does.
+- `update_header` refuses a keyword that is not printable ASCII and names
+  the byte, as the writers do. 1.4.0 stripped a tab or a no-break space
+  from it, so `"OBJECT\t"` set, deleted or renamed `OBJECT`.
 
 **Reads and writes**
 

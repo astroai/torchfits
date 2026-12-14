@@ -43,6 +43,16 @@ _HIERARCH_KEY = re.compile(r"[A-Z0-9_.-]+(?: +[A-Z0-9_.-]+)*")
 _NOT_VALUED = frozenset({"HISTORY", "COMMENT", "CONTINUE"})
 
 
+def _refuse_unprintable_keyword(raw: str) -> None:
+    """Raise as ``detail::require_fits_ascii`` does for a keyword's UTF-8 bytes."""
+    for index, byte in enumerate(raw.encode("utf-8", "surrogatepass")):
+        if not 32 <= byte <= 126:
+            raise ValueError(
+                "FITS keyword must contain only printable ASCII characters "
+                f"(32..126); unexpected byte {byte} at index {index}"
+            )
+
+
 def normalize_keyword(raw: Any) -> str:
     """The card name for *raw*: short keys uppercased, long ones HIERARCH.
 
@@ -50,10 +60,16 @@ def normalize_keyword(raw: Any) -> str:
     upper-cased ``HIERARCH`` card (ESO convention), as the writers spell it;
     a ``HIERARCH`` name that fits a short card is that card, as they write it.
     Characters CFITSIO would silently drop (``=``, ``/``, ...) are refused:
-    they would make it write a different keyword.
+    they would make it write a different keyword. So is a name that is not
+    printable ASCII, naming the byte as the native writers do: ``strip()``
+    took ``"OBJECT\t"`` for OBJECT and ``"bzero\xa0"`` for BZERO, so the
+    card was set under another keyword, and ``"HISTORY\t"`` was refused as a
+    HISTORY card.
     """
     if not isinstance(raw, str):
         raise TypeError(f"a header keyword must be a str, got {type(raw).__name__}")
+    if not (raw.isascii() and raw.isprintable()):
+        _refuse_unprintable_keyword(raw)
     key = raw.strip()
     upper = key.upper()
     if upper.startswith("HIERARCH ") and _SHORT_KEY.fullmatch(

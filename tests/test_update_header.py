@@ -201,6 +201,34 @@ def test_a_hierarch_spelled_short_keyword_sets_that_card(tmp_path):
     assert header["LONG NAME"] == 1
 
 
+_UNPRINTABLE = r"printable ASCII characters \(32\.\.126\); unexpected byte"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"updates": {"OBJECT\t": "x"}},
+        {"updates": {"bzero\xa0": 1.0}},
+        {"updates": {"\x1cOBJECT": "x"}},
+        {"updates": {"HISTORY\t": "x"}},
+        {"updates": {"COMMENT\xa0": "x"}},
+        {"delete": "OBJECT\t"},
+        {"rename": {"OBJECT": "TARGET\t"}},
+        {"rename": {"OBJECT\xa0": "TARGET"}},
+    ],
+)
+def test_a_keyword_that_is_not_printable_ascii_is_refused(tmp_path, edit):
+    # strip() took "OBJECT\t" for OBJECT and "bzero\xa0" for BZERO, so the
+    # card was set, deleted or renamed under another keyword, and "HISTORY\t"
+    # was refused as a HISTORY card. Refused now as the writers refuse it,
+    # naming the byte, before any byte is written.
+    path = _image(tmp_path / "img.fits")
+    blob = open(path, "rb").read()
+    with pytest.raises(ValueError, match=_UNPRINTABLE):
+        torchfits.update_header(path, **edit)
+    assert open(path, "rb").read() == blob
+
+
 def test_checksums_stay_valid(tmp_path):
     path = str(tmp_path / "mef.fits")
     torchfits.write(path, [torch.zeros(2, 2), torch.ones(3, 3)], checksum=True)

@@ -1378,7 +1378,7 @@ leaves the file unchanged:
 | a structural keyword (`SIMPLE`, `XTENSION`, `BITPIX`, `NAXIS`/`NAXISn`, `EXTEND`, `PCOUNT`, `GCOUNT`, `TFIELDS`, `TFORMn`, `TBCOLn`, `THEAP`, `END`), or a tile-compression card (`ZCMPTYPE`, `ZBITPIX`, `ZTILEn`, ...) on a compressed HDU | `ValueError` naming the file, HDU and keyword |
 | deleting or renaming a keyword the HDU does not carry | `KeywordNotFoundError` (attributes `keywords`, `path`, `hdu`) |
 | renaming onto a keyword that exists; deleting or renaming `CHECKSUM`/`DATASUM` | `ValueError` |
-| `HISTORY`/`COMMENT` in `updates` (use `history=` / `comment=`), a keyword CFITSIO would rewrite (`BAD=K`), a non-finite float, non-ASCII text | `ValueError` |
+| `HISTORY`/`COMMENT` in `updates` (use `history=` / `comment=`), a keyword CFITSIO would rewrite (`BAD=K`) or that is not printable ASCII, a non-finite float, non-ASCII text | `ValueError` |
 | a value of another type (a list, bytes, ...) | `TypeError` |
 | an HDU the file does not have | `HDUNotFoundError` |
 | an HDU whose data unit the file ends inside of (an interrupted download or copy) | `TruncatedFITSError` (attribute `hdu`) |
