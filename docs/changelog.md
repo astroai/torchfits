@@ -12,10 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: about 300 fixes, each with a test that failed
-before it. The public API is unchanged but for three additions, listed under
-**Added**. Some reads of valid files now return different values or
-dtypes. Those changes are listed under **Results that change** below.
+reviews of those fixes: 340 fixes, 315 of them with a test shown to fail
+without the fix. The public API is unchanged but for three additions,
+listed under **Added**. Some reads and writes of valid files now give
+different values, dtypes or cards. Those changes are listed under
+**Results that change** below.
 It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
 1.4.0); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
 
@@ -73,16 +74,29 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   with "No file handle available". Drop the `NAXIS` cards to write such a
   header on an empty HDU.
 - Table writes: a `TZEROn` card in `header=` is the offset of an int8 or
-  unsigned column on every table writer, as a schema `bzero` is. The column
-  stores `value - TZERO`, so uint16 under `TZERO1 = 0` is written as `J`
-  and reads back as int32 with the same values. 1.4.0's `table.write` kept
-  the card but stored the values shifted, so 32768 read back as 0, and
-  `table.writer`, `write(dict)`, `HDUList`, `insert_hdu` and `replace_hdu`
-  dropped the card, so the column read back as uint16. A header that names
-  its columns (`TTYPEn`, as one read from a file does) gives each column
-  the card of its name. A `TZEROn` on any other column is dropped, as 1.4.0
-  did in binary tables; ASCII tables drop it too, where 1.4.0 kept it and
-  read the column back offset by it.
+  unsigned column of a binary table on every table writer, as a schema
+  `bzero` is. The column stores `value - TZERO`, so uint16 under
+  `TZERO1 = 0` is written as `J` and reads back as int32 with the same
+  values. 1.4.0's `table.write` kept the card but stored the values
+  shifted, so 32768 read back as 0, and `table.writer`, `write(dict)` (a
+  list of tables with `compress=` too), `HDUList`, `insert_hdu` and
+  `replace_hdu` dropped the card, so the column read back as uint16. A
+  header that also gives the column's `TFORMn`, as one read from a file
+  does, describes the column as it was stored: its `TZEROn` is no offset,
+  and the column is stored with its own dtype's convention, as 1.4.0 did on
+  every writer but `table.write`. A `TZEROn` on any other column is
+  dropped, as 1.4.0 did in binary tables; ASCII tables drop it too, where
+  1.4.0 kept it and read the column back offset by it.
+- Table writes: a header that names its columns (`TTYPEn`, as one read
+  from a file does) annotates the written columns of those names on every
+  table writer: the `TUNITn`, `TNULLn`, `TDISPn`, `TZEROn` and other column
+  cards of a header column go to the written column of its name, and those
+  of a column not written, or that the header does not name, are dropped.
+  1.4.0 gave them by position on every writer but `TableHDU.to_fits`, so a
+  subset or reordered table took another column's cards: under the
+  source's `TNULL1 = 7`, the valid 7s of the column written first read
+  back as null. A renamed column no longer takes the cards of its old
+  name. A header without `TTYPEn` cards still annotates by position.
 - Paths: a name with leading spaces reads, writes and edits the one file
   CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
   created a file whose name began with the spaces. Edits open a plain local
@@ -249,6 +263,8 @@ results that change. The benchmark evidence for this release is published in
 - write: Find header keywords in one pass over the keys
 - table: Skip the written-name fold of a header spelled as written
 - write: Replay a header in one pass unless a keyword has two spellings
+- table: Look up a stream's header TZEROn once, not per batch
+- write: Merge a header's keyword spellings in the replay's one pass
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -286,6 +302,7 @@ results that change. The benchmark evidence for this release is published in
 - hdu: Note that an empty Header given to an HDU is replaced
 - write: Say that compress= leaves a table HDU uncompressed
 - table: Say how a header TZEROn offsets a column
+- tables: Say where a header's column cards and TZEROn go
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -625,6 +642,9 @@ results that change. The benchmark evidence for this release is published in
 - table: Take a header's TZEROn by column name when it names its columns
 - table: Check a header's TZEROn only on a column it offsets
 - write: Keep a respelled BZERO in place when BLANK becomes a stored code
+- table: Leave a read header's TZEROn to the column it was read with
+- table: Give a header's column cards to the written columns of their names
+- write: Store a compressed list's first table under its header= TZEROn
 
 ## [1.4.0] — 2026-12-06
 
