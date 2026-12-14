@@ -336,7 +336,7 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
 
     allocate_fixed_columns(fixed_shapes, use_buffered && num_rows > 0, result);
 
-    // ASCII-table fields that matched their column's TNULLn, by column.
+    // ASCII-table null fields, by column (read_ascii_columns).
     std::unordered_map<int, std::vector<char>> ascii_nulls;
 
     auto read_column_by_column = [&](const std::vector<int>& cols) {
@@ -383,56 +383,10 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
                     "Invalid table geometry for column " + col.name + " element count");
 
                 if (col.type == FITSColumnType::STRING) {
-                     if (is_ascii_) {
-                         // ASCII table: read as strings
-                          const size_t pointer_count =
-                              internal::checked_nonnegative_cast<size_t>(
-                                  nelements,
-                                  "Invalid ASCII table geometry for column " + col.name);
-                          const size_t string_stride =
-                              internal::checked_nonnegative_add<size_t>(
-                                  internal::checked_nonnegative_cast<size_t>(
-                                      col.width,
-                                      "Invalid ASCII table geometry for column " + col.name),
-                                  1,
-                                  "Invalid ASCII table geometry for column " + col.name);
-                          const size_t buffer_size =
-                              internal::checked_nonnegative_multiply<size_t>(
-                                  pointer_count, string_stride,
-                                  "Invalid ASCII table geometry for column " + col.name);
-                          std::vector<char*> pointers(pointer_count);
-                          std::vector<char> buffer(buffer_size);
-
-                         for (long i = 0; i < nelements; i++) {
-                              pointers[static_cast<size_t>(i)] =
-                                  &buffer[static_cast<size_t>(i) * string_stride];
-                         }
-
-                         fits_read_col(fptr_, TSTRING, col_idx + 1, start_row, firstelem, nelements,
-                                      nullptr, pointers.data(), nullptr, &status);
-
-                         // Copy to tensor (row-major)
-                         uint8_t* tensor_data = (uint8_t*)tensor.data_ptr();
-                         for (long i = 0; i < nelements; i++) {
-                             // Copy string to tensor, padding with spaces or nulls?
-                             // TorchFits convention: raw bytes.
-                             // cfitsio returns null-terminated string.
-                             // We copy up to col.width.
-                             const char* src = pointers[i];
-                             size_t len = strlen(src);
-                             for (int j = 0; j < col.width; j++) {
-                                 if (j < len) {
-                                     tensor_data[i * col.width + j] = (uint8_t)src[j];
-                                 } else {
-                                     tensor_data[i * col.width + j] = ' '; // Pad with spaces for ASCII?
-                                 }
-                             }
-                         }
-                     } else {
-                         // Binary table: read as raw bytes
-                         fits_read_col(fptr_, datatype, col_idx + 1, start_row, firstelem, nelements,
-                                      nullptr, tensor.data_ptr(), nullptr, &status);
-                     }
+                    // Binary table: read as raw bytes (an ASCII table's
+                    // fields are read by read_ascii_columns).
+                    fits_read_col(fptr_, datatype, col_idx + 1, start_row, firstelem, nelements,
+                                  nullptr, tensor.data_ptr(), nullptr, &status);
                 } else if (col.type == FITSColumnType::LOGICAL) {
                      fits_read_col(fptr_, TBYTE, col_idx + 1, start_row, firstelem, nelements,
                                   nullptr, tensor.data_ptr(), nullptr, &status);
@@ -466,18 +420,6 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
                             fits_read_col(fptr_, datatype, col_idx + 1, start_row + r, firstelem,
                                           static_cast<long>(col.repeat), nullptr,
                                           dst + r * static_cast<long>(col.repeat), nullptr, &status);
-                        }
-                    } else if (is_ascii_) {
-                        // A field matching the TNULLn string is skipped,
-                        // not converted: flag it and give it a value.
-                        std::vector<char> nulls(static_cast<size_t>(nelements), 0);
-                        int anynul = 0;
-                        fits_read_colnull(fptr_, datatype, col_idx + 1, start_row, firstelem,
-                                          nelements, tensor.data_ptr(), nulls.data(), &anynul,
-                                          &status);
-                        if (status == 0 && anynul) {
-                            fill_ascii_null_fields(col_idx, tensor, nulls);
-                            ascii_nulls[col_idx] = std::move(nulls);
                         }
                     } else {
                         fits_read_col(fptr_, datatype, col_idx + 1, start_row, firstelem, nelements,
@@ -526,14 +468,10 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
             // Fallback for CFITSIO edge cases where tblbytes reads fail.
             read_column_by_column(col_indices);
         }
-    } else if (is_ascii_ && table_buffered_read_enabled()) {
-        // Whole rows at once, converted as fits_read_col converts them
-        // (table_reader_ascii.cpp); the columns it does not take stay here.
-        const std::vector<int> left =
-            read_ascii_columns(col_indices, start_row, num_rows, result);
-        if (!left.empty()) {
-            read_column_by_column(left);
-        }
+    } else if (is_ascii_) {
+        // Every field converted from its text, with the TNULLn rule for
+        // null fields (table_reader_ascii.cpp).
+        read_ascii_columns(col_indices, start_row, num_rows, result, ascii_nulls);
     } else {
         read_column_by_column(col_indices);
     }
@@ -577,8 +515,8 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
             it->second.fixed_data = apply_unsigned_offset(
                 std::move(it->second.fixed_data), col.unsigned_target_type);
         }
-        // (4) ASCII null fields of an integer column TSCAL/TZERO made
-        // float64: NaN, whatever their stored value scaled to.
+        // (4) ASCII null fields of a column TSCAL/TZERO made float64:
+        // NaN, whatever their stored value scaled to.
         if (!ascii_nulls.empty()) {
             auto nulls = ascii_nulls.find(col_idx);
             if (nulls != ascii_nulls.end()) {

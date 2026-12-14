@@ -7,8 +7,10 @@
 //   table_reader_layout.cpp    open/close, TFORM/TTYPE column layout, lazy
 //                              TSCAL/TZERO/TNULL resolution, extent checks
 //   table_reader_read.cpp      read_columns dispatch, the CFITSIO column path
-//                              (ASCII strings, logicals, bits) and the shared
+//                              (logicals, bits, complex) and the shared
 //                              scale / null / unsigned-offset conventions
+//   table_reader_ascii.cpp     ASCII tables: fields converted from their
+//                              text, and the TNULLn rule for null fields
 //   table_reader_buffered.cpp  fixed-width projections from raw rows: tiled
 //                              parallel pread, or fits_read_tblbytes chunks
 //   table_reader_mmap.cpp      whole-window mmap reads and in-place updates
@@ -201,20 +203,16 @@ private:
                              bool allow_parallel = true);
 
     // --- ASCII-table reads (table_reader_ascii.cpp) ---
-    // Fills the numeric and plain string columns of col_indices from whole
-    // rows read at once; returns the columns left for fits_read_col.
-    std::vector<int> read_ascii_columns(
+    // Fills every column of col_indices (an ASCII table's) from whole rows
+    // read at once, and flags each column's null fields in *nulls* (by
+    // column; a column without null fields has no entry). The null fields
+    // already hold their value; nan_ascii_null_fields makes them NaN again
+    // once TSCAL/TZERO made a column float.
+    void read_ascii_columns(
         const std::vector<int>& col_indices,
         long start_row, long num_rows,
-        std::unordered_map<int, ColumnData>& result);
-    // fits_read_col skips an ASCII field that matches its column's TNULLn
-    // string, so the cell keeps what its allocation held. These give the
-    // fields *nulls* flags a value: NaN in a floating-point column, else the
-    // column's TNULLn when it is an integer of the column's dtype, else the
-    // dtype's minimum (fits_schema.decoded_tnull reads both as nulls).
-    // nan_ascii_null_fields does it again once scaling made a column float.
-    void fill_ascii_null_fields(int col_idx, native::Tensor& raw,
-                                const std::vector<char>& nulls);
+        std::unordered_map<int, ColumnData>& result,
+        std::unordered_map<int, std::vector<char>>& nulls);
     static void nan_ascii_null_fields(native::Tensor& values,
                                       const std::vector<char>& nulls);
 

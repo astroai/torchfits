@@ -444,6 +444,8 @@ def _column_arrow_type(
     without scaling keeps its integer type (the sentinel stays a sentinel),
     but a TNULL next to identity TSCAL/TZERO cards (``has_scale_cards``) is
     scaled like any other: it reads as float64 with the TNULL cells as NaN.
+    An ASCII table's field is decimal text: any TSCAL/TZERO other than 1/0
+    reads it as float64 (no unsigned convention), and its TNULLn never does.
     """
     info = col.tform_info
     code, repeat = info.code or "", info.repeat
@@ -456,6 +458,9 @@ def _column_arrow_type(
         return arrow_type
     tscal = col.tscal if col.tscal is not None else 1.0
     tzero = col.tzero if col.tzero is not None else 0.0
+    if ascii_table:
+        # The native reader's test (ensure_column_scale), exact.
+        return pa.float64() if tscal != 1.0 or tzero != 0.0 else arrow_type
     is_list = pa.types.is_fixed_size_list(arrow_type)
     if abs(tscal - 1.0) > 1e-5:
         new_elem = pa.float64()

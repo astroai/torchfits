@@ -561,6 +561,13 @@ void TableReader::ensure_column_scale(int col_idx) {
         scale_status = 0;
         col.tzero = 0.0;
     }
+    col.scaled = (col.tscale != 1.0 || col.tzero != 0.0);
+    if (is_ascii_) {
+        // An ASCII field is decimal text: TSCALn / TZEROn are a plain linear
+        // map (TZERO = 32768 on an I4 field is no uint16), and its TNULLn is
+        // a text read_ascii_columns matches field by field.
+        return;
+    }
     snprintf(scale_key, FLEN_KEYWORD, "TNULL%d", i);
     long long tnull_val = 0;
     int tnull_status = 0;
@@ -571,7 +578,6 @@ void TableReader::ensure_column_scale(int col_idx) {
         col.has_tnull = true;
         col.tnull = tnull_val;
     }
-    col.scaled = (col.tscale != 1.0 || col.tzero != 0.0);
     const int typecode = col.fits_typecode;
     if (col.tscale == 1.0) {
         if ((typecode == TSHORT || typecode == TUSHORT) && detail::is_unsigned_short_offset(col.tzero)) {

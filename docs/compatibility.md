@@ -74,10 +74,16 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   `Ew.d` fields too wide for `float32` are `float64`. `table.schema`, empty
   reads and full reads now agree. `I10` and wider fields, read as `int32` in
   1.4.0, read as `int64`.
-- `TZERO = 32768` on an ASCII `Iw` field of 5 or more digits is a plain
-  scale: `table.read` returns `float64`, as tensor reads already did, where
-  1.4.0 returned `uint16` and wrapped values past 65535. An `I1` to `I4`
-  field with that `TZERO` still reads as `uint16`, as CFITSIO types it.
+- `TSCAL` and `TZERO` on an ASCII field are a plain linear map, never an
+  unsigned convention: the field reads as `float64`. 1.4.0 read an `I1` to
+  `I4` field with `TZERO = 32768` as `uint16` and an `I5` or wider field with
+  `TZERO = 2**31` as `uint32`, and `table.read` wrapped `I5`-and-wider values
+  past 65535 into `uint16`.
+- An ASCII field is null when its text is its column's `TNULLn` (an integer
+  `TNULLn` of an `Iw` field matches the fields holding that integer). 1.4.0
+  read null fields as whatever the cell's memory held, and CFITSIO's own test
+  took a field for null when it began with the `TNULLn`: `TNULLn = '-9'` made
+  `-99` null, and a valid `-99.00` read as null under `TNULLn = '-99'`.
 - Writing an integer larger than 2^53 in magnitude to an ASCII table raises
   `ValueError`. CFITSIO writes ASCII numbers through `float64`, so 1.4.0
   stored a rounded value (2^63 - 1 read back as -2^63).

@@ -197,24 +197,31 @@ raw fd (compressed or borrowed inputs) it reads whole rows with
 
 ### ASCII-table rows
 
-An ASCII table's row window is read once (`pread` on a raw fd, else
-`fits_read_tblbytes`, 8 MiB of rows at a time) and each numeric or string
-field is converted with CFITSIO's own ASCII converters, the ones
-`fits_read_col` applies. Columns with a `TNULLn` go to the column-by-column
-path. Controlled by `TORCHFITS_TABLE_BUFFERED`.
+Every column of an ASCII table is read by `read_ascii_columns`
+(`table_reader_ascii.cpp`). The row window is read once (`pread` on a raw
+fd, else `fits_read_tblbytes`, 8 MiB of rows at a time;
+`TORCHFITS_TABLE_BUFFERED=0` takes `fits_read_tblbytes`) and each field is
+converted from its text with CFITSIO's own ASCII converters, the ones
+`fits_read_col` applies. `TSCAL`/`TZERO` are a plain linear
+map on an ASCII field (no unsigned convention); `ensure_column_scale`
+leaves an ASCII column's `TNULLn` alone.
 
-An ASCII field whose text is its column's `TNULLn` has no number, and
-`fits_read_col` without a null value leaves its cell as allocated. Those
-columns are read with `fits_read_colnull`, which flags the null fields; the
-reader then writes NaN into a flagged cell of a floating-point column (after
-scaling too), and in an integer column the `TNULLn` when it is an integer
-of the column's dtype, else the dtype's minimum. `fits_schema.decoded_tnull`
-gives the Python side the same value, so `table.read` reads them as nulls.
+The same file owns the null rule (FITS 4.0 section 7.2.2). In an integer
+field whose `TNULLn` is an integer of the field's dtype, the fields holding
+that integer are null and keep it. Under any other `TNULLn` a field is null
+when its text, blanks aside, is the `TNULLn`'s: it is blanked before the
+conversion and reads as NaN in a floating-point column and as the dtype's
+minimum in an integer one. The reader returns each column's null flags, and
+`read_columns` writes NaN into them once `TSCAL`/`TZERO` made a column
+float. `fits_schema.decoded_tnull` gives the Python side the same values, so
+`table.read`, `table.scan` and `where=` read the null fields as nulls.
+CFITSIO's own test, a prefix compare with the first 17 characters of the
+`TNULLn`, is not used.
 
 ### Column-by-column path
 
-Uses `fits_read_col` per column. Handles VLA, BIT, complex and ASCII-table
-columns with a `TNULLn` with type-specific dispatch, and every column when
+Uses `fits_read_col` per binary-table column. Handles VLA, BIT and complex
+columns with type-specific dispatch, and every column when
 `TORCHFITS_TABLE_BUFFERED=0`.
 
 ### Variable-length (VLA) columns

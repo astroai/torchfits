@@ -1,9 +1,11 @@
-"""ASCII-table columns read from whole rows match fits_read_col exactly.
+"""ASCII-table columns read the same whichever way their rows are read.
 
 The native reader reads an ASCII table's row span at once and converts each
-field with CFITSIO's own converters; ``TORCHFITS_TABLE_BUFFERED=0`` keeps the
-per-column ``fits_read_col`` path. Both must give the same values, dtypes and
-errors for every TFORM an ASCII table may carry.
+field with CFITSIO's own converters. The rows
+come from one ``pread`` on a local file, and through CFITSIO
+(``fits_read_tblbytes``) with ``TORCHFITS_TABLE_BUFFERED=0`` or for a gzipped
+file. Both must give the same values, dtypes and errors for every TFORM an
+ASCII table may carry, and the values ``fits_read_col`` gives.
 """
 
 from __future__ import annotations
@@ -94,7 +96,7 @@ torch.save(out, sys.argv[2])
 
 
 def _old_path(path: str, tmp_path: Path, **kw) -> dict:
-    """The same read on the per-column fits_read_col path."""
+    """The same read with the rows read through CFITSIO."""
     dest = tmp_path / "old.pt"
     env = dict(os.environ, TORCHFITS_TABLE_BUFFERED="0")
     subprocess.run(
@@ -116,7 +118,7 @@ def _same(path: str, tmp_path: Path, **kw) -> dict:
     return new
 
 
-def test_every_ascii_number_format_matches_fits_read_col(tmp_path):
+def test_every_ascii_number_format_reads_as_fits_read_col_reads_it(tmp_path):
     columns = [
         ("SHORT", "I4", 4),  # TSHORT (width <= 4)
         ("LONG", "I8", 8),  # TLONG
@@ -167,7 +169,7 @@ def test_scaled_and_windowed_ascii_reads_match(tmp_path):
 
 
 def test_columns_with_and_without_tnull_match(tmp_path):
-    """Columns with a TNULLn stay on fits_read_col; the others do not."""
+    """Columns with a TNULLn and without one read alike either way."""
     columns = [("S", "A5", 5), ("T", "A5", 5), ("N", "I3", 3), ("M", "I5", 5)]
     rows = [
         [b"ab\0cd", "NULL", "1", "10"],

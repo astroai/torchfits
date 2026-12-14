@@ -1,6 +1,9 @@
-// TableReader ASCII-table reads: whole rows are read at once (one pread on
-// the raw fd, else fits_read_tblbytes) and each requested field is converted
-// with CFITSIO's own ASCII converters, the ones fits_read_col applies.
+// TableReader ASCII-table reads. Every column of an ASCII table is read here:
+// the rows of the window are read at once (one pread on the raw fd, else
+// fits_read_tblbytes) and each requested field is converted from its text.
+// Each field goes through CFITSIO's own ASCII converters, the ones
+// fits_read_col applies. This file also owns the rule for null fields
+// (AsciiNull below).
 //
 // fits_read_col gathers an ASCII field row by row through CFITSIO's
 // 2880-byte block buffers: one read() per block of the row span, for every
@@ -17,6 +20,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
 
 #include "table_reader.h"
@@ -49,9 +53,9 @@ namespace {
 // Rows of one chunk: at most this many bytes of whole rows.
 constexpr size_t kAsciiChunkBytes = 8 * 1024 * 1024;
 
-// fitsio2.h's ASCII_NULL_UNDEFINED: the TNULL string fits_get_acolparms
-// returns for a column without TNULLn. Given as the converters' null string,
-// it turns their null test off; an empty string would match every field.
+// fitsio2.h's ASCII_NULL_UNDEFINED. Given as the converters' null string, it
+// turns their own null test off (they match a TNULLn as a prefix of the
+// field, cut to 17 characters); an empty string would match every field.
 constexpr char kAsciiNullUndefined = 1;
 
 [[noreturn]] void throw_status(const std::string& what, int status) {
@@ -60,12 +64,181 @@ constexpr char kAsciiNullUndefined = 1;
     throw std::runtime_error(what + ": " + std::string(err_msg));
 }
 
+// The integer an ASCII TNULLn spells: blanks, an optional sign and decimal
+// digits ("-5", " 42 "), as fits_schema.decoded_tnull reads it. 'NULL', '*',
+// '1.5' or a number past int64 spell none.
+bool ascii_integer_text(const char* text, long long* out) {
+    const char* p = text;
+    while (*p == ' ') ++p;
+    const char* start = p;
+    if (*p == '+' || *p == '-') ++p;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') ++p;
+    const char* end = p;
+    while (*p == ' ') ++p;
+    if (*p != '\0') return false;
+    errno = 0;
+    char* stop = nullptr;
+    const long long value = std::strtoll(start, &stop, 10);
+    if (errno == ERANGE || stop != end) return false;
+    *out = value;
+    return true;
+}
+
+// [first, last) of *text* without its leading and trailing blanks.
+void strip_blanks(const char*& first, const char*& last) {
+    while (first < last && *first == ' ') ++first;
+    while (last > first && last[-1] == ' ') --last;
+}
+
+template <typename T>
+void fill_flagged(native::Tensor& tensor, const std::vector<char>& nulls, T value) {
+    T* data = tensor.data_ptr<T>();
+    const size_t n = std::min(nulls.size(), static_cast<size_t>(tensor.numel()));
+    for (size_t i = 0; i < n; ++i) {
+        if (nulls[i]) data[i] = value;
+    }
+}
+
+template <typename T>
+bool fits_in(long long value) {
+    return value >= static_cast<long long>(std::numeric_limits<T>::min()) &&
+           value <= static_cast<long long>(std::numeric_limits<T>::max());
+}
+
+// The null fields of an ASCII column (FITS 4.0 sec. 7.2.2: TNULLn is the
+// string that stands for an undefined field):
+//
+//  - In an integer field (Iw) whose TNULLn is an integer of the column's
+//    dtype (int16 up to I4, int32 up to I9, int64 from I10), a field is null
+//    when it holds that integer, as a binary table's TNULLn works; it keeps
+//    that value.
+//  - Under any other TNULLn ('NULL', '*', '' for a blank field, a number in
+//    an F, E or D field, an integer past the dtype), a field is null when its
+//    text without leading and trailing blanks is the TNULLn's, blanks
+//    removed. It reads as NaN in a floating-point column and as the dtype's
+//    minimum in an integer one.
+//  - A null field of a scaled column (TSCALn / TZEROn) reads as NaN, which
+//    read_columns writes once the column is scaled.
+//
+// CFITSIO instead takes a field for null when it starts with the TNULLn cut
+// to 17 characters: TNULLn = '-9' made '-99' a null, and a 20-digit TNULLn
+// nulled every value sharing its first 17 characters.
+// fits_schema.decoded_tnull gives the Python readers the same values.
+struct AsciiNull {
+    enum class Kind { None, Value, Text } kind = Kind::None;
+    long long value = 0;   // Kind::Value
+    std::string text;      // Kind::Text, blanks stripped
+};
+
+AsciiNull ascii_null_of(fitsfile* fptr, int col_idx, const ColumnInfo& col) {
+    AsciiNull rule;
+    char key[FLEN_KEYWORD];
+    std::snprintf(key, sizeof(key), "TNULL%d", col_idx + 1);
+    char text[FLEN_VALUE] = {0};
+    int status = 0;
+    fits_read_key(fptr, TSTRING, key, text, nullptr, &status);
+    if (status != 0) {
+        return rule;  // no TNULLn, or one without a value: no null fields
+    }
+    long long value = 0;
+    if (ascii_integer_text(text, &value)) {
+        bool in_dtype = false;
+        switch (col.type) {
+            case FITSColumnType::SHORT: in_dtype = fits_in<int16_t>(value); break;
+            case FITSColumnType::INT: in_dtype = fits_in<int32_t>(value); break;
+            case FITSColumnType::LONG: in_dtype = true; break;
+            default: break;
+        }
+        if (in_dtype) {
+            rule.kind = AsciiNull::Kind::Value;
+            rule.value = value;
+            return rule;
+        }
+    }
+    const char* first = text;
+    const char* last = text + std::strlen(text);
+    strip_blanks(first, last);
+    rule.kind = AsciiNull::Kind::Text;
+    rule.text.assign(first, last);
+    return rule;
+}
+
+// The value a Kind::Text null field reads as before scaling.
+template <typename T>
+T text_null_value() {
+    if constexpr (std::is_floating_point_v<T>) {
+        return std::numeric_limits<T>::quiet_NaN();
+    } else {
+        return std::numeric_limits<T>::min();
+    }
+}
+
+// Converts *rows* packed fields of *width* chars (the buffer holds one byte
+// past the last field, which the converters overwrite with a NUL and restore)
+// into *out*. *flags* (rows entries) marks the Kind::Text null fields, whose
+// text has been blanked; they get text_null_value afterwards.
+template <typename T>
+void convert_fields(char* packed, long rows, long width, double power,
+                    const std::vector<char>* flags, T* out, const std::string& name) {
+    char no_null[2] = {kAsciiNullUndefined, 0};
+    int status = 0, anynull = 0;
+    char nullflag = 0;
+    if constexpr (std::is_same_v<T, int16_t>) {
+        fffstri2(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0,
+                 &nullflag, &anynull, out, &status);
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        fffstrint(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0,
+                  &nullflag, &anynull, out, &status);
+    } else if constexpr (std::is_same_v<T, float>) {
+        fffstrr4(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0.0f,
+                 &nullflag, &anynull, out, &status);
+    } else if constexpr (std::is_same_v<T, double>) {
+        fffstrr8(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0.0,
+                 &nullflag, &anynull, out, &status);
+    } else {
+        static_assert(std::is_same_v<T, int64_t>, "unsupported ASCII field dtype");
+        fffstri8(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0,
+                 &nullflag, &anynull, reinterpret_cast<LONGLONG*>(out), &status);
+    }
+    if (status == OVERFLOW_ERR) {
+        // The converters' internal overflow code (-11), which
+        // fits_get_errstatus does not know; fits_read_col reports it as
+        // NUM_OVERFLOW.
+        status = NUM_OVERFLOW;
+    }
+    if (status != 0) {
+        throw_status("Failed to read column " + name, status);
+    }
+    if (flags != nullptr) {
+        const T null_value = text_null_value<T>();
+        for (long r = 0; r < rows; ++r) {
+            if ((*flags)[static_cast<size_t>(r)]) out[r] = null_value;
+        }
+    }
+}
+
+// Flags the *rows* values equal to *value* (an integer of T's range, so the
+// compare is exact); returns whether any is.
+template <typename T>
+bool flag_value(const T* values, long rows, long long value, std::vector<char>& flags) {
+    const T want = static_cast<T>(value);
+    bool any = false;
+    for (long r = 0; r < rows; ++r) {
+        const bool hit = values[r] == want;
+        flags[static_cast<size_t>(r)] = hit ? 1 : 0;
+        any = any || hit;
+    }
+    return any;
+}
+
 }  // namespace
 
-std::vector<int> TableReader::read_ascii_columns(
+void TableReader::read_ascii_columns(
     const std::vector<int>& col_indices,
     long start_row, long num_rows,
-    std::unordered_map<int, ColumnData>& result) {
+    std::unordered_map<int, ColumnData>& result,
+    std::unordered_map<int, std::vector<char>>& nulls) {
 
     struct Field {
         int col_idx;
@@ -73,9 +246,9 @@ std::vector<int> TableReader::read_ascii_columns(
         long width;        // field width in chars
         double power;      // 10**implied decimals (TFORM Fw.d / Ew.d / Dw.d)
         bool raw_string;   // an 'A' field copied as bytes
+        AsciiNull null;
     };
     std::vector<Field> fields;
-    std::vector<int> left;
     fields.reserve(col_indices.size());
     for (int col_idx : col_indices) {
         const auto& col = columns_[col_idx];
@@ -84,8 +257,9 @@ std::vector<int> TableReader::read_ascii_columns(
             col.type == FITSColumnType::LONG || col.type == FITSColumnType::FLOAT ||
             col.type == FITSColumnType::DOUBLE;
         if (!numeric && col.type != FITSColumnType::STRING) {
-            left.push_back(col_idx);
-            continue;
+            // analyze_table types an ASCII field as one of the above.
+            throw std::runtime_error(
+                "Invalid ASCII table column " + col.name + ": no ASCII field type");
         }
         char ttype[FLEN_VALUE] = {0}, tunit[FLEN_VALUE] = {0}, tform[FLEN_VALUE] = {0};
         char tnull[FLEN_VALUE] = {0}, tdisp[FLEN_VALUE] = {0};
@@ -99,27 +273,33 @@ std::vector<int> TableReader::read_ascii_columns(
         if (status == 0) {
             fits_ascii_tform(tform, &code, &width, &decimals, &status);
         }
-        // A column with a TNULLn stays on fits_read_col, which owns the
-        // null-field rules (fields left unwritten, empty strings).
-        if (status != 0 || width <= 0 || tbcol <= 0 ||
-            tbcol - 1 + width > row_width_bytes_ || tnull[0] != kAsciiNullUndefined ||
+        if (status != 0) {
+            throw_status("Failed to read the layout of column " + col.name, status);
+        }
+        // analyze_table checked the same TBCOLn and width against NAXIS1.
+        if (width <= 0 || tbcol <= 0 || tbcol - 1 + width > row_width_bytes_ ||
             (!numeric && width != col.width)) {
-            left.push_back(col_idx);
-            continue;
+            throw std::runtime_error(
+                "Invalid table geometry for column " + col.name + ": TBCOL/TFORM");
         }
         double power = 1.0;
         for (int i = 0; i < decimals; ++i) {
             power *= 10.0;
         }
-        fields.push_back(Field{col_idx, tbcol - 1, width, power, !numeric});
+        Field field{col_idx, tbcol - 1, width, power, !numeric, AsciiNull{}};
+        if (numeric) {
+            field.null = ascii_null_of(fptr_, col_idx, col);
+        }
+        fields.push_back(std::move(field));
     }
     if (fields.empty() || num_rows <= 0) {
-        return col_indices;
+        return;
     }
 
-    // The data offset is cached (see read_columns_buffered).
+    // The data offset is cached (see read_columns_buffered). With
+    // TORCHFITS_TABLE_BUFFERED=0 the rows come through fits_read_tblbytes.
     int data_fd = -1;
-    if (data_fd_ >= 0) {
+    if (data_fd_ >= 0 && table_buffered_read_enabled()) {
         if (data_offset_ < 0) {
             LONGLONG headstart = 0, dataend = 0;
             int addr_status = 0;
@@ -147,11 +327,12 @@ std::vector<int> TableReader::read_ascii_columns(
     for (const auto& f : fields) {
         max_width = std::max(max_width, f.width);
     }
-    // Packed fields of one column for one chunk, plus a NUL for the
-    // converters' last field.
+    // Packed fields of one column for one chunk, plus a byte for the
+    // converters' NUL after the last field.
     std::vector<char> packed(static_cast<size_t>(rows_per_chunk) *
                              static_cast<size_t>(max_width) + 1);
-    char no_null[2] = {kAsciiNullUndefined, 0};
+    // Kind::Text null flags of one column for one chunk.
+    std::vector<char> chunk_flags(static_cast<size_t>(rows_per_chunk));
 
     for (long done = 0; done < num_rows;) {
         const long rows = std::min(rows_per_chunk, num_rows - done);
@@ -203,129 +384,95 @@ std::vector<int> TableReader::read_ascii_columns(
                 continue;
             }
             char* out = packed.data();
+            const size_t width = static_cast<size_t>(f.width);
             for (long r = 0; r < rows; ++r, src += row_bytes) {
-                std::memcpy(out + static_cast<size_t>(r) * static_cast<size_t>(f.width),
-                            src, static_cast<size_t>(f.width));
+                std::memcpy(out + static_cast<size_t>(r) * width, src, width);
             }
-            out[static_cast<size_t>(rows) * static_cast<size_t>(f.width)] = '\0';
-            // Raw storage values: what fits_read_col returns after
-            // fits_set_tscale(1, 0) for a column without TNULLn. TSCAL/TZERO
-            // are applied by the caller.
-            int status = 0, anynull = 0;
-            char nullflag = 0;
+            out[static_cast<size_t>(rows) * width] = '\0';
+
+            // Kind::Text: flag the fields whose text, blanks aside, is the
+            // TNULLn's and blank them, so the converters read them as 0
+            // instead of refusing a word.
+            bool any_null = false;
+            if (f.null.kind == AsciiNull::Kind::Text) {
+                const char* want = f.null.text.data();
+                const size_t n = f.null.text.size();
+                for (long r = 0; r < rows; ++r) {
+                    char* field = out + static_cast<size_t>(r) * width;
+                    const char* p = field;
+                    const char* end = field + width;
+                    while (p < end && *p == ' ') ++p;
+                    // A number's first character already differs from a
+                    // word's: the common case ends at this compare.
+                    bool is_null = static_cast<size_t>(end - p) >= n &&
+                                   std::memcmp(p, want, n) == 0;
+                    if (is_null) {
+                        p += n;
+                        while (p < end && *p == ' ') ++p;
+                        is_null = p == end;
+                    }
+                    chunk_flags[static_cast<size_t>(r)] = is_null ? 1 : 0;
+                    if (is_null) {
+                        std::memset(field, ' ', width);
+                        any_null = true;
+                    }
+                }
+            }
+            const std::vector<char>* flags = any_null ? &chunk_flags : nullptr;
+
+            // Raw storage values; read_columns applies TSCAL/TZERO.
             switch (col.type) {
                 case FITSColumnType::SHORT:
-                    fffstri2(out, rows, 1.0, 0.0, f.width, f.power, 0, no_null, 0,
-                             &nullflag, &anynull, tensor.data_ptr<int16_t>() + done, &status);
+                    convert_fields<int16_t>(out, rows, f.width, f.power, flags,
+                                            tensor.data_ptr<int16_t>() + done, col.name);
                     break;
                 case FITSColumnType::INT:
-                    fffstrint(out, rows, 1.0, 0.0, f.width, f.power, 0, no_null, 0,
-                              &nullflag, &anynull, tensor.data_ptr<int32_t>() + done, &status);
+                    convert_fields<int32_t>(out, rows, f.width, f.power, flags,
+                                            tensor.data_ptr<int32_t>() + done, col.name);
                     break;
                 case FITSColumnType::LONG:
-                    fffstri8(out, rows, 1.0, 0.0, f.width, f.power, 0, no_null, 0,
-                             &nullflag, &anynull,
-                             reinterpret_cast<LONGLONG*>(tensor.data_ptr<int64_t>() + done),
-                             &status);
+                    convert_fields<int64_t>(out, rows, f.width, f.power, flags,
+                                            tensor.data_ptr<int64_t>() + done, col.name);
                     break;
                 case FITSColumnType::FLOAT:
-                    fffstrr4(out, rows, 1.0, 0.0, f.width, f.power, 0, no_null, 0.0f,
-                             &nullflag, &anynull, tensor.data_ptr<float>() + done, &status);
+                    convert_fields<float>(out, rows, f.width, f.power, flags,
+                                          tensor.data_ptr<float>() + done, col.name);
                     break;
                 case FITSColumnType::DOUBLE:
-                    fffstrr8(out, rows, 1.0, 0.0, f.width, f.power, 0, no_null, 0.0,
-                             &nullflag, &anynull, tensor.data_ptr<double>() + done, &status);
+                    convert_fields<double>(out, rows, f.width, f.power, flags,
+                                           tensor.data_ptr<double>() + done, col.name);
                     break;
                 default:
                     break;
             }
-            if (status == OVERFLOW_ERR) {
-                // The converters' internal overflow code (-11), which
-                // fits_get_errstatus does not know; fits_read_col reports
-                // it as NUM_OVERFLOW.
-                status = NUM_OVERFLOW;
+
+            // Kind::Value: the fields holding the TNULLn integer.
+            if (f.null.kind == AsciiNull::Kind::Value) {
+                switch (col.type) {
+                    case FITSColumnType::SHORT:
+                        any_null = flag_value(tensor.data_ptr<int16_t>() + done, rows,
+                                              f.null.value, chunk_flags);
+                        break;
+                    case FITSColumnType::INT:
+                        any_null = flag_value(tensor.data_ptr<int32_t>() + done, rows,
+                                              f.null.value, chunk_flags);
+                        break;
+                    default:
+                        any_null = flag_value(tensor.data_ptr<int64_t>() + done, rows,
+                                              f.null.value, chunk_flags);
+                        break;
+                }
             }
-            if (status != 0) {
-                throw_status("Failed to read column " + col.name, status);
+            if (any_null) {
+                auto& column_flags = nulls[f.col_idx];
+                if (column_flags.empty()) {
+                    column_flags.assign(static_cast<size_t>(num_rows), 0);
+                }
+                std::copy(chunk_flags.begin(), chunk_flags.begin() + rows,
+                          column_flags.begin() + done);
             }
         }
         done += rows;
-    }
-    return left;
-}
-
-namespace {
-
-// The integer an ASCII TNULLn spells: blanks, an optional sign and decimal
-// digits ("-5", " 42 "), as fits_schema.decoded_tnull reads an ASCII
-// table's TNULLn. 'NULL', '*' or '1.5' spell none.
-bool ascii_integer_text(const char* text, long long* out) {
-    const char* p = text;
-    while (*p == ' ') ++p;
-    const char* start = p;
-    if (*p == '+' || *p == '-') ++p;
-    if (*p < '0' || *p > '9') return false;
-    while (*p >= '0' && *p <= '9') ++p;
-    const char* end = p;
-    while (*p == ' ') ++p;
-    if (*p != '\0') return false;
-    errno = 0;
-    char* stop = nullptr;
-    const long long value = std::strtoll(start, &stop, 10);
-    if (errno == ERANGE || stop != end) return false;
-    *out = value;
-    return true;
-}
-
-template <typename T>
-void fill_flagged(native::Tensor& tensor, const std::vector<char>& nulls, T value) {
-    T* data = tensor.data_ptr<T>();
-    const size_t n = std::min(nulls.size(), static_cast<size_t>(tensor.numel()));
-    for (size_t i = 0; i < n; ++i) {
-        if (nulls[i]) data[i] = value;
-    }
-}
-
-template <typename T>
-T integer_null(bool integer, long long value) {
-    if (integer && value >= static_cast<long long>(std::numeric_limits<T>::min()) &&
-        value <= static_cast<long long>(std::numeric_limits<T>::max())) {
-        return static_cast<T>(value);
-    }
-    return std::numeric_limits<T>::min();
-}
-
-}  // namespace
-
-void TableReader::fill_ascii_null_fields(int col_idx, native::Tensor& raw,
-                                         const std::vector<char>& nulls) {
-    // The TNULLn card itself: CFITSIO keeps 17 characters of it for the
-    // field compare, fewer than a 20-digit integer TNULL has.
-    char key[FLEN_KEYWORD];
-    std::snprintf(key, sizeof(key), "TNULL%d", col_idx + 1);
-    char text[FLEN_VALUE] = {0};
-    int status = 0;
-    fits_read_key(fptr_, TSTRING, key, text, nullptr, &status);
-    long long value = 0;
-    const bool integer = status == 0 && ascii_integer_text(text, &value);
-    switch (raw.scalar_type()) {
-        case native::kFloat32:
-            fill_flagged<float>(raw, nulls, std::numeric_limits<float>::quiet_NaN());
-            break;
-        case native::kFloat64:
-            fill_flagged<double>(raw, nulls, std::numeric_limits<double>::quiet_NaN());
-            break;
-        case native::kInt16:
-            fill_flagged<int16_t>(raw, nulls, integer_null<int16_t>(integer, value));
-            break;
-        case native::kInt32:
-            fill_flagged<int32_t>(raw, nulls, integer_null<int32_t>(integer, value));
-            break;
-        case native::kInt64:
-            fill_flagged<int64_t>(raw, nulls, integer_null<int64_t>(integer, value));
-            break;
-        default:
-            break;
     }
 }
 

@@ -154,6 +154,8 @@ print(df.num_rows, df.column_names)
 `TFORM`, `TSCAL` and `TZERO` cards. The offset conventions (`TZERO` of -128,
 2^15, 2^31 or 2^63, with `TSCAL` absent or 1) read as `int8`, `uint16`,
 `uint32` and `uint64`, in fixed-width and variable-length columns alike.
+They belong to binary tables: an ASCII table's field is decimal text, and any
+`TSCAL` or `TZERO` on it is a plain linear map that reads as `float64`.
 Some writers use the codes `S`, `U`, `V` and `W`, which are not in the FITS
 standard: `S` reads as `int8`, `U` and `V` as `uint16` and `uint32`, and
 variable-length `W` cells as `uint64`. A fixed-width `W` column is refused.
@@ -248,13 +250,19 @@ column's `TNULLn` comes back as that stored sentinel, and a scaled
 (`TSCAL`/`TZERO`) column's `TNULL` cells read as NaN. Use `table.read` to get
 nulls.
 
-In an ASCII table a null field holds its column's `TNULLn` string and no
-number. `read_torch` gives it NaN in a floating-point column (`F`, `E`, `D`,
-or a scaled one) and, in an integer column, the `TNULLn` itself when it is an
-integer the column's dtype holds, else the dtype's minimum (`-2**15` for an
-`I1`–`I4` field, `-2**31` for `I5`–`I9`, `-2**63` for a wider one). An empty
-`TNULLn` (`''`) makes a blank field null. `table.read`, `table.scan` and the
-`where=` filters read these fields as nulls.
+In an ASCII table, `TNULLn` is the string that stands for a null field
+(FITS 4.0, section 7.2.2). In an integer (`Iw`) field whose `TNULLn` is an
+integer of the field's dtype, the fields holding that integer are null and
+`read_torch` returns that integer, as in a binary table. Under any other
+`TNULLn` (a word such as `'NULL'`, `''` for a blank field, a number in an `F`,
+`E` or `D` field) a field is null when its text, leading and trailing blanks
+aside, is the `TNULLn`'s; `read_torch` gives it NaN in a floating-point
+column and the dtype's minimum in an integer one (`-2**15` for an `I1`–`I4`
+field, `-2**31` for `I5`–`I9`, `-2**63` for a wider one). A null field of a
+scaled (`TSCAL`/`TZERO`) column is NaN. `table.read`, `table.scan` and the
+`where=` filters read these fields as nulls. CFITSIO matches the `TNULLn` as
+a prefix of the field instead (`TNULLn = '-9'` makes `-99` null); torchfits
+does not.
 
 `where=` on `read_torch` accepts only **simple** predicates: comparisons
 (`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those, on scalar
