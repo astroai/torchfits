@@ -248,3 +248,48 @@ def test_extname_replaces_the_header_extname_in_any_spelling(tmp_path, key, how)
         with torchfits.table.writer(out, header={key: "A"}, extname="B") as writer:
             writer.write(data)
     assert torchfits.read_header(out, hdu=1)["EXTNAME"] == "B"
+
+
+@pytest.mark.parametrize(
+    ("dtype", "key"),
+    [
+        (torch.uint16, "bſcale"),
+        (torch.uint16, "bzero\xa0"),
+        (torch.uint16, "\xa0bzero"),
+        (torch.uint16, "bzero\x1c"),
+        (torch.uint32, "bzero\xa0"),
+        (torch.int8, "bſcale"),
+        (torch.int8, "bzero\xa0"),
+        (torch.int8, "\xa0bzero"),
+        (torch.int8, "bzero\x1c"),
+        (torch.float32, "blank\xa0"),
+    ],
+)
+@pytest.mark.parametrize("how", ["write", "hdulist", "compressed"])
+def test_a_scale_key_that_is_not_printable_ascii_is_refused(tmp_path, dtype, key, how):
+    # str.strip and str.upper read "bſcale" as BSCALE and strip a no-break
+    # space or a control character: an unsigned or int8 image dropped such a
+    # key as a stale scale card, and a float image as BLANK, where every
+    # other write refuses it.
+    from torchfits.hdu import HDUList, TensorHDU
+
+    out = str(tmp_path / "out.fits")
+    image = torch.zeros(2, 3, dtype=dtype)
+    with pytest.raises(ValueError, match="printable ASCII"):
+        if how == "hdulist":
+            torchfits.write(out, HDUList([TensorHDU(image, header={key: 2})]))
+        else:
+            torchfits.write(out, image, header={key: 2}, compress=how == "compressed")
+
+
+@pytest.mark.parametrize("key", ["HISTORY\t", "COMMENT\xa0", "CONTINUE\t"])
+@pytest.mark.parametrize("how", ["image", "table"])
+def test_a_commentary_name_with_a_bad_byte_is_refused_for_that_byte(tmp_path, key, how):
+    # str.strip took "HISTORY\t" for a HISTORY key, and the write refused
+    # it as a card that must not be HISTORY or COMMENT.
+    out = str(tmp_path / "out.fits")
+    with pytest.raises(ValueError, match="printable ASCII"):
+        if how == "image":
+            torchfits.write(out, torch.zeros(2), header={key: "x"})
+        else:
+            torchfits.table.write(out, {"a": np.arange(2)}, header={key: "x"})

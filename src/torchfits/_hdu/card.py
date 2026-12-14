@@ -28,11 +28,17 @@ def written_key_name(key: Any) -> str:
     around a key, upper-case it and drop a leading ``HIERARCH`` token, so
     ``"bzero"``, ``"BZERO   "`` and ``"HIERARCH BZERO"`` all write the
     ``BZERO`` card. A check that picks cards by keyword compares this name.
-    Cached: every write asks for each key of its header.
+    A key that is not printable ASCII names no keyword: the writers refuse
+    it, so it comes back as given (``str.strip`` and ``str.upper`` read
+    ``"bſcale"`` or ``"bzero\\xa0"`` as a scale card, which was then dropped
+    unchecked). Cached: every write asks for each key of its header.
     """
-    name = str(key).strip().upper()
+    name = str(key)
+    if not (name.isascii() and name.isprintable()):
+        return name
+    name = name.strip(" ").upper()
     if name.startswith("HIERARCH "):
-        name = name[len("HIERARCH ") :].lstrip()
+        name = name[len("HIERARCH ") :].lstrip(" ")
     return name
 
 

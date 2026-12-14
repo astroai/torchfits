@@ -393,6 +393,10 @@ def _check_keyword_name(key: str) -> None:
     """
     from ._header_edit import normalize_keyword
 
+    if not (key.isascii() and key.isprintable()):
+        # The native writers refuse it and name the byte; strip() would take
+        # "HISTORY\t" for a HISTORY key and refuse it for the wrong reason.
+        return
     bare = key.strip()
     if key == "" or written_key_name(key) in {"HISTORY", "COMMENT", "CONTINUE"}:
         # Text and CONTINUE cards, however spelled: the replay appends them.
