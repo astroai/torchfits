@@ -33,7 +33,7 @@ else:
 from ..fits_schema import _COLUMN_CARD_RE
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
-from .._hdu.card import written_key_name, written_keys, written_values
+from .._hdu.card import Card, written_key_name, written_keys, written_values
 from ._file_ops import (
     _invalidate_path_caches,
 )
@@ -1094,10 +1094,29 @@ def _merge_fits_write_header(
     and ``int_to_float`` applied a padded ``"BZERO   "`` over it.
     """
     out = Header(header or {})
-    names = frozenset(written_key_name(key) for key in extra)
-    for key in written_keys(out, names):
-        if key not in extra:
-            out.remove(key, remove_all=True)
+    by_name = {written_key_name(key): key for key in extra}
+    spelled = written_keys(out, frozenset(by_name))
+    if any(key not in extra for key in spelled):
+        # The card goes where the first card of its keyword is, whatever its
+        # spelling, as ``out[key] = value`` puts it for the plain one: a
+        # "bzero" card was dropped and BZERO appended after BSCALE.
+        replaced: set[str] = set()
+        cards = []
+        others = frozenset(spelled)
+        for card in out.cards:
+            if card.key not in others:
+                cards.append(card)
+                continue
+            name = written_key_name(card.key)
+            if name not in replaced:
+                replaced.add(name)
+                cards.append(Card(by_name[name], extra[by_name[name]], ""))
+        cards.extend(
+            Card(key, value, "")
+            for key, value in extra.items()
+            if written_key_name(key) not in replaced
+        )
+        return Header(cards)
     for key, value in extra.items():
         out[key] = value
     return out

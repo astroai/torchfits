@@ -528,3 +528,24 @@ def test_random_groups_apply_a_parameter_scale_in_any_spelling(
     assert back.data.reshape(-1).tolist() == list(range(12))
     header = torchfits.read_header(out)
     assert header[key.removeprefix("HIERARCH ").strip().upper()] == value
+
+
+@pytest.mark.parametrize("key", ["BZERO", "bzero", " BZERO", "HIERARCH BZERO"])
+@pytest.mark.parametrize("dtype", [torch.uint16, torch.uint32])
+def test_an_unsigned_image_writes_its_bzero_in_place_of_any_spelling(
+    tmp_path, key, dtype
+):
+    # The unsigned convention's BZERO takes the place of the header's BZERO
+    # card, whatever its spelling: a spelling other than the plain one was
+    # dropped and BZERO appended after BSCALE, so the file depended on how
+    # the key was spelled (1.4.0 put BZERO in place for every spelling).
+    out = str(tmp_path / "u.fits")
+    image = torch.arange(6, dtype=torch.int64).reshape(2, 3).to(dtype)
+    torchfits.write(out, image, header={"OBJECT": "M31", key: 5.0, "DATE-OBS": "x"})
+    keys = [
+        card.key
+        for card in torchfits.read_header(out).cards
+        if card.key in ("OBJECT", "BZERO", "DATE-OBS", "BSCALE")
+    ]
+    assert keys == ["OBJECT", "BZERO", "DATE-OBS", "BSCALE"]
+    assert torch.equal(torchfits.read(out), image)
