@@ -65,6 +65,13 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   first. `DataView.dtype`, the image metadata, the header transforms and
   copies of the image use the same card, and copies and random groups null
   pixels by the last of a repeated `BLANK`, as reads do.
+- Writes: a `header=` that declares axes (`NAXIS` > 0, as a header copied
+  from an image with `read_header` does) given for an HDU with no data,
+  such as the `TensorHDU(header=Header())` primary of a list, raises
+  `ValueError`, as that HDU's own header did in 1.4.0. 1.4.0 wrote the list
+  form as an empty HDU with the other cards, and failed on an `HDUList`
+  with "No file handle available". Drop the `NAXIS` cards to write such a
+  header on an empty HDU.
 - Paths: a name with leading spaces reads, writes and edits the one file
   CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
   created a file whose name began with the spaces. Edits open a plain local
@@ -229,6 +236,7 @@ results that change. The benchmark evidence for this release is published in
   write with one string column took 0.60 ms in 1.4.0, 0.35 ms now)
 - write: Find a header keyword without a scan of every card
 - write: Find header keywords in one pass over the keys
+- table: Skip the written-name fold of a header spelled as written
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -264,6 +272,7 @@ results that change. The benchmark evidence for this release is published in
 - api: Correct five docstrings that misstated behaviour
 - hdu: Say that an HDU reads a dict or list header when it is built
 - hdu: Note that an empty Header given to an HDU is replaced
+- write: Say that compress= leaves a table HDU uncompressed
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -593,6 +602,13 @@ results that change. The benchmark evidence for this release is published in
 - table: Find a table keyword in any spelling the writers write as it
 - write: Read a TableHDU header's TTYPEn and TFORMn in any key spelling
 - table: Write the later spelling of a column card from TableHDU.to_fits
+- write: Keep a compressed image whose header says NAXIS = 0
+- write: Read PLIO_1 BZERO and BSCALE in any key spelling
+- table: Read TFIELDS in any key spelling
+- Write a long HIERARCH column key with the other header cards
+- Write a keyword given in two spellings as its later value alone
+- write: Judge an int8 image's scale cards by the value they write
+- table: Take a header's TZEROn on every table writer path
 
 ## [1.4.0] — 2026-12-06
 
