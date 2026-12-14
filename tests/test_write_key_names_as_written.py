@@ -598,6 +598,33 @@ def test_a_table_hdu_keeps_column_cards_given_by_position(tmp_path, key):
     assert torchfits.read(out, hdu=1)["c"].tolist() == data["c"].tolist()
 
 
+@pytest.mark.parametrize("key", ["TFIELDS", "tfields", "TFIELDS ", "HIERARCH TFIELDS"])
+def test_a_table_hdu_counts_its_columns_from_a_tfields_in_any_spelling(tmp_path, key):
+    # TFIELDS counts the columns whose cards TableHDU.to_fits renumbers; a
+    # TTYPE3 past TFIELDS = 2 names no column, so TUNIT3 is not a column's
+    # card and is dropped. A "tfields", padded or HIERARCH TFIELDS was read
+    # as absent and the TTYPEn cards were counted instead, so those
+    # spellings wrote TUNIT3 where the plain one dropped it (1.4.0 did the
+    # same).
+    from torchfits.hdu import TableHDU
+
+    data = {
+        "a": np.arange(3, dtype=np.int16),
+        "b": np.arange(3.0),
+        "c": np.arange(3, dtype=np.int32),
+    }
+    header = torchfits.Header(
+        [(key, 2, "")]
+        + [(f"TTYPE{i}", name, "") for i, name in enumerate("abc", start=1)]
+        + [("TUNIT3", "m", "")]
+    )
+    out = str(tmp_path / "t.fits")
+    TableHDU(dict(data), header=header).to_fits(out)
+    written = torchfits.read_header(out, hdu=1)
+    assert (written["TFIELDS"], written.get("TUNIT3")) == (3, None)
+    assert torchfits.read(out, hdu=1)["c"].tolist() == data["c"].tolist()
+
+
 @pytest.mark.parametrize("key", ["TTYPE1", "ttype1", " TTYPE1", "HIERARCH TTYPE1"])
 def test_a_table_hdu_names_its_columns_from_a_ttype_in_any_spelling(tmp_path, key):
     # TableHDU.to_fits names the header's columns from its TTYPEn cards to

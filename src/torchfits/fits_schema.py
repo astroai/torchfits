@@ -110,8 +110,11 @@ def tform_is_bit(tform: Any) -> bool:
 
 
 def _tfields_count(header: Mapping[str, Any]) -> int:
+    # In any spelling the writers write as TFIELDS: a "tfields" card read as
+    # absent sent a hand-built header to the card scan, which counted the
+    # TTYPEn cards past TFIELDS that the plain spelling leaves out.
     try:
-        return int(header.get("TFIELDS", 0))
+        return int(_kw_lookup(header)("TFIELDS") or 0)
     except (TypeError, ValueError):
         return 0
 
