@@ -78,6 +78,16 @@ def _column_past_tfields(tmp_path):
     return header
 
 
+def _value_comment_pairs(tmp_path):
+    return {
+        "TTYPE1": ("a", "first"),
+        "TUNIT1": ("m", ""),
+        "TNULL1": (7, ""),
+        "TTYPE2": ("b", "second"),
+        "TUNIT2": ("s", ""),
+    }
+
+
 def _two_spellings(tmp_path):
     return Header(
         [
@@ -210,22 +220,33 @@ _CASES = {
         },
     ),
     # A dict of (value, comment) pairs is a header too: its TTYPE1 named
-    # the column "('a', 'first')", so every column card went.
+    # the column "('a', 'first')", so every column card went, the columns
+    # in the header's order or not.
     "value-comment pairs": (
-        {"b": B, "a": A},
-        lambda tmp_path: {
-            "TTYPE1": ("a", "first"),
-            "TUNIT1": ("m", ""),
-            "TNULL1": (7, ""),
-            "TTYPE2": ("b", "second"),
-            "TUNIT2": ("s", ""),
+        {"a": A, "b": B},
+        _value_comment_pairs,
+        {
+            "a": ("I", None, "m", 7, [1, None, 3]),
+            "b": ("I", None, "s", None, [7, 8, 9]),
         },
+    ),
+    "value-comment pairs, moved": (
+        {"b": B, "a": A},
+        _value_comment_pairs,
         {
             "b": ("I", None, "s", None, [7, 8, 9]),
             "a": ("I", None, "m", 7, [1, None, 3]),
         },
     ),
     "value-comment TZEROn": (
+        {"a": U16, "b": U16},
+        lambda tmp_path: {"TTYPE1": ("a", ""), "TTYPE2": ("b", ""), "TZERO2": (0, "")},
+        {
+            "a": ("I", 32768, None, None, U16.tolist()),
+            "b": ("J", 0, None, None, U16.tolist()),
+        },
+    ),
+    "value-comment TZEROn, moved": (
         {"b": U16, "a": U16},
         lambda tmp_path: {"TTYPE1": ("a", ""), "TTYPE2": ("b", ""), "TZERO2": (0, "")},
         {
