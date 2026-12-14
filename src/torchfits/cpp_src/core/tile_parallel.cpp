@@ -1382,7 +1382,7 @@ int64_t tile_parallel_last_write_pending_peak() {
 }
 
 bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset, int bitpix,
-                              int datatype, LONGLONG nelements, void* out) {
+                              int datatype, LONGLONG nelements, void* out, bool blank) {
     if (fptr == nullptr || fptr->Fptr == nullptr || fd < 0 || data_offset < 0 || nelements <= 0)
         return false;
     const FITSfile* f = fptr->Fptr;
@@ -1405,7 +1405,7 @@ bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset, int 
     const double zero = image->tzero;
     const LONGLONG tnull = image->tnull;
     int nullcheck = 1;
-    if (tnull == 1234554321 /* NULL_UNDEFINED */) {
+    if (!blank || tnull == 1234554321 /* NULL_UNDEFINED */) {
         nullcheck = 0;
     } else if (bitpix == SHORT_IMG && (tnull > SHRT_MAX || tnull < SHRT_MIN)) {
         nullcheck = 0;

@@ -280,6 +280,8 @@ private:
     native::ScalarType dtype_ = native::kFloat32;
     int datatype_ = TFLOAT;
     int bitpix_ = FLOAT_IMG;
+    // ScaleDetectionResult::blank of the HDU: a float read passes a nulval.
+    bool blank_ = true;
     size_t elem_bytes_ = 0;
     // The stored pixels in the file, when the mapped and pread paths may
     // read them (detail::raw_pixel_span).

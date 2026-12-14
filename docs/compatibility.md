@@ -141,9 +141,13 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   1.4.0 read the image with the first. `DataView` dtypes, the image
   metadata, `FITSHeaderScale`, `FITSHeaderNormalize`, the random-groups
   decoder and every rewrite of the image use the same card. A repeated
-  `BLANK` nulls by its last card in copies and random groups, as every
-  image read already did. `read_header` and `read_keys` still show the
-  first card.
+  `BLANK` nulls by its last card, as CFITSIO and astropy do, and only an
+  integer is a code: with `BLANK = 'x'` then `BLANK = 2` the 2s read as
+  NaN, and with `BLANK = 2` then `BLANK = 'x'` the image reads as integers.
+  1.4.0 took the first card to decide whether the image had a code at all.
+  A `BLANK` card with no value marks no pixel (CFITSIO reads it as 0, which
+  turned the stored 0s of a scaled image into NaN). `read_header` and
+  `read_keys` still show the first card.
 - Random groups take a `BSCALE` or `BZERO` that is no number (a quoted
   `'2.0'`) as an image read does: it counts as 1 or 0, with a warning.
 - Remote cutouts and `write_subset` of an image with random-groups

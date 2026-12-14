@@ -70,7 +70,10 @@ struct ScaleDetectionResult {
     bool trusted = true;
     double bscale = 1.0;
     double bzero = 0.0;
-    // The header has a BLANK card: stored codes equal to it are undefined.
+    // The header has a BLANK card that holds an integer (a plain image's
+    // last one): stored codes equal to it are undefined. Without one, an
+    // integer image read as float passes no null value, so a card CFITSIO
+    // reads as 0 (BLANK with no value) marks no pixel either.
     bool blank = false;
 };
 

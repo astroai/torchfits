@@ -121,7 +121,7 @@ def blank_card_value(header: Any) -> Any:
     """The BLANK value (ABSENT: no card) CFITSIO nulls an image's pixels by.
 
     The last card of a repeated BLANK, as for BSCALE and BZERO
-    (repeated_scale_cards).
+    (repeated_scale_cards). Only an integer is a code.
     """
     blank = header.get("BLANK", ABSENT)
     last = repeated_scale_cards(header).get("BLANK") if blank is not ABSENT else None
@@ -161,11 +161,16 @@ def decoded_kind(bitpix: int, header: Any) -> str:
     # != 0" with no tolerance, BSCALE must be exactly 1 for every integer
     # convention, and only the uint16 / uint32 offsets get
     # is_unsigned_*_offset's 1e-5 slack. Only an integer BLANK is a code
-    # (BLANK = T, 3.0 or '3' marks no pixel); it reads every convention as
-    # float, NaN for BLANK. tests/test_dataview_dtype_parity.py checks the
-    # two agree.
-    blank = header.get("BLANK")
-    has_blank = isinstance(blank, int) and not isinstance(blank, bool)
+    # (BLANK = T, 3.0, '3' or no value marks no pixel); it reads every
+    # convention as float, NaN for BLANK. A plain image takes the last card
+    # of a repeated BLANK, a tile-compressed one the first (as for BSCALE).
+    # tests/test_dataview_dtype_parity.py checks the two agree.
+    blank = header.get("BLANK") if compressed else blank_card_value(header)
+    has_blank = (
+        isinstance(blank, int)
+        and not isinstance(blank, bool)
+        and -(2**63) <= blank < 2**63
+    )
     if bscale == 1.0 and not has_blank:
         if bitpix == 8 and bzero == -128.0:
             return "int8"

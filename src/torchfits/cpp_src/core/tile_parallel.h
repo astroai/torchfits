@@ -128,10 +128,11 @@ TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();
 // zero and null value, so the pixels are the same. Only from
 // core::kParallelReadBytes of stored pixels up and with two or more threads;
 // false otherwise, or on a read error (the caller then reads through
-// CFITSIO).
+// CFITSIO). `blank` false (no integer BLANK: ScaleDetectionResult::blank)
+// checks no pixel for the null value, as a read without a nulval.
 TORCHFITS_CORE_API bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset,
                                                  int bitpix, int datatype, LONGLONG nelements,
-                                                 void* out);
+                                                 void* out, bool blank = true);
 
 }  // namespace detail
 }  // namespace torchfits

@@ -153,22 +153,39 @@ void xor_sign_bit_u8(uint8_t* p, size_t nbytes) {
     });
 }
 
+namespace {
+
+// CFITSIO's tnull for an image without a usable BLANK (fitsio2.h).
+constexpr LONGLONG kNullUndefined = 1234554321;
+
+// True when the last `name` card of the current HDU's header has a value:
+// text after "= " that is not blank. Scans from the end, so it stops at the
+// card ffgphd kept.
+bool last_card_has_value(fitsfile* fptr, const char* name) {
+    int status = 0, nkeys = 0, more = 0;
+    if (fits_get_hdrspace(fptr, &nkeys, &more, &status) != 0) return false;
+    const size_t len = std::strlen(name);
+    char card[FLEN_CARD];
+    for (int i = nkeys; i >= 1; --i) {
+        status = 0;
+        if (fits_read_record(fptr, i, card, &status) != 0) return false;
+        if (std::strncmp(card, name, len) != 0) continue;
+        bool same = true;
+        for (size_t k = len; k < 8 && card[k] != '\0'; ++k) same = same && card[k] == ' ';
+        if (!same) continue;
+        char value[FLEN_VALUE] = {0};
+        char comment[FLEN_COMMENT] = {0};
+        fits_parse_value(card, value, comment, &status);
+        return status == 0 && value[0] != '\0';
+    }
+    return false;
+}
+
+}  // namespace
+
 ScaleDetectionResult detect_scale_info_fast(fitsfile* fptr, int bitpix) {
     ScaleDetectionResult out;
     if (!fptr || bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) return out;
-
-    // BLANK means undefined pixels. Identity BSCALE/BZERO is otherwise the
-    // unscaled-int16 fast path, which cannot hold NaN — promote to scaled
-    // float so nulval=NaN applies (quantize + integer images with BLANK).
-    // Only an integer BLANK is a code: CFITSIO also converts a logical T to
-    // a number, but BLANK = T marks no pixel.
-    int blank_status = 0;
-    char blank_text[FLEN_VALUE] = {0};
-    char blank_type = 0;
-    fits_read_keyword(fptr, "BLANK", blank_text, nullptr, &blank_status);
-    if (blank_status == 0) fits_get_keytype(blank_text, &blank_type, &blank_status);
-    const bool has_blank = (blank_status == 0 && blank_type == 'I');
-    out.blank = has_blank;
 
     // Report the scale CFITSIO reads the pixels with, not the cards read
     // again: it parsed BSCALE and BZERO when it opened the HDU (ffgphd), as
@@ -182,6 +199,33 @@ ScaleDetectionResult detect_scale_info_fast(fitsfile* fptr, int bitpix) {
     LONGLONG headstart = 0, datastart = 0, dataend = 0;
     fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &pos_status);
     const FITSfile* f = fptr->Fptr;
+
+    // BLANK means undefined pixels. Identity BSCALE/BZERO is otherwise the
+    // unscaled-int16 fast path, which cannot hold NaN — promote to scaled
+    // float so nulval=NaN applies (quantize + integer images with BLANK).
+    // Only an integer BLANK is a code: BLANK = T, 3.0 or '3' marks no pixel.
+    // A plain image is nulled by its last BLANK card: ffgphd keeps the last
+    // one it reads as the image column's tnull (astropy reads that card
+    // too), where fits_read_keyword finds the first. It reads a card with
+    // no value as 0, which marks no pixel here: an image read then passes
+    // no null value (ScaleDetectionResult::blank). A tile-compressed image
+    // is nulled by the first card (imcomp reads ZBLANK, else BLANK, with
+    // fits_read_key).
+    bool has_blank = false;
+    if (pos_status == 0 && !f->compressimg && f->hdutype == IMAGE_HDU &&
+        f->tableptr != nullptr) {
+        const LONGLONG tnull = f->tableptr[1].tnull;
+        has_blank = tnull != kNullUndefined &&
+                    (tnull != 0 || last_card_has_value(fptr, "BLANK"));
+    } else {
+        int blank_status = 0;
+        char blank_text[FLEN_VALUE] = {0};
+        char blank_type = 0;
+        fits_read_keyword(fptr, "BLANK", blank_text, nullptr, &blank_status);
+        if (blank_status == 0) fits_get_keytype(blank_text, &blank_type, &blank_status);
+        has_blank = (blank_status == 0 && blank_type == 'I');
+    }
+    out.blank = has_blank;
     if (pos_status == 0 && f->compressimg) {
         out.bscale = f->cn_bscale;
         out.bzero = f->cn_bzero;

@@ -345,17 +345,23 @@ inline size_t datatype_elem_size(int datatype) {
 // when a nulval is passed. Without ZBLANK, CFITSIO never null-checks.
 // `compressed` is accepted for call-site symmetry: CFITSIO's own state for
 // the current HDU (`fptr`) decides whether it is a compressed image.
+// `blank` is ScaleDetectionResult::blank: a plain integer image without an
+// integer BLANK passes no nulval, since CFITSIO reads a BLANK card with no
+// value as the code 0.
 inline void* cfitsio_float_nulval_ptr(
     int bitpix, bool /*compressed*/, int datatype, float* fnull, double* dnull,
-    fitsfile* fptr = nullptr
+    fitsfile* fptr = nullptr, bool blank = true
 ) {
     if (datatype != TFLOAT && datatype != TDOUBLE) {
         return nullptr;
     }
+    const bool compressed_hdu = fptr != nullptr && fptr->Fptr != nullptr &&
+        fptr->Fptr->compressimg;
     if (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) {
-        const bool declares_zblank = fptr != nullptr && fptr->Fptr != nullptr &&
-            fptr->Fptr->compressimg && fptr->Fptr->cn_zblank != 0;
+        const bool declares_zblank = compressed_hdu && fptr->Fptr->cn_zblank != 0;
         if (!declares_zblank) return nullptr;
+    } else if (!blank && !compressed_hdu) {
+        return nullptr;
     }
     return (datatype == TFLOAT) ? static_cast<void*>(fnull)
                                 : static_cast<void*>(dnull);
@@ -386,7 +392,7 @@ inline void drop_compressed_tile_cache(fitsfile* fptr) {
 
 // Read `n` image pixels of `datatype` into `dst` through `read(nulval, out,
 // &status)` (one fits_read_img / fits_read_subset call), with the nulval
-// cfitsio_float_nulval_ptr chooses. For a float HDU that mixes quantized
+// cfitsio_float_nulval_ptr chooses (`blank`: see there). For a float HDU that mixes quantized
 // ZBLANK tiles with lossless ones, read twice -- with the NaN nulval and
 // without one -- and keep the exact pixel unless only the null-checked read
 // marks it undefined: a ZBLANK code decodes to a finite number without a
@@ -394,11 +400,12 @@ inline void drop_compressed_tile_cache(fitsfile* fptr) {
 template <typename ReadFn>
 inline void read_float_image_pixels(
     fitsfile* fptr, int bitpix, int datatype, void* dst, LONGLONG n,
-    ReadFn&& read, int* status
+    ReadFn&& read, int* status, bool blank = true
 ) {
     float fnull = NAN;
     double dnull = NAN;
-    void* nulval = cfitsio_float_nulval_ptr(bitpix, false, datatype, &fnull, &dnull, fptr);
+    void* nulval =
+        cfitsio_float_nulval_ptr(bitpix, false, datatype, &fnull, &dnull, fptr, blank);
     const bool two_pass = nulval != nullptr && n > 0 &&
         (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
         compressed_float_mixes_lossless_tiles(fptr);
@@ -659,7 +666,7 @@ inline native::Tensor read_tensor_canonical(
     // up, pieces on the core pool, converted by CFITSIO's own routines.
     if (span && scaled &&
         read_scaled_image_pieces(fptr, raw_fd, span->offset, bitpix, datatype, nelements,
-                                 tensor.data_ptr())) {
+                                 tensor.data_ptr(), meta.scale.blank)) {
         return tensor;
     }
 
@@ -673,7 +680,7 @@ inline native::Tensor read_tensor_canonical(
                 int anynul = 0;
                 read_image_pixels(fptr, datatype, first, count, nulval, out, &anynul, s);
             },
-            st);
+            st, meta.scale.blank);
     };
 
     int status = 0;

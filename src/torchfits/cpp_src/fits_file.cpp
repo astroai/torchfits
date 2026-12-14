@@ -804,7 +804,8 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     long max_x = naxes[0], max_y = naxis >= 2 ? naxes[1] : 1;
     if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
     if (x2 > max_x) x2 = max_x; if (y2 > max_y) y2 = max_y;
-    const auto type = detail::image_read_type(bitpix, get_scale_info(hdu_num, bitpix));
+    const auto scale = get_scale_info(hdu_num, bitpix);
+    const auto type = detail::image_read_type(bitpix, scale);
     const native::ScalarType dtype = type.dtype;
     const int datatype = type.datatype;
     if (naxis == 1 && (x2 <= x1 || y2 <= y1)) {
@@ -846,7 +847,7 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
             detail::read_image_subset(fptr_, datatype, naxis, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
-        &status);
+        &status, scale.blank);
     if (status != 0) {
         throw std::runtime_error("Error reading subset: " + detail::image_read_status(status, fptr_));
     }
@@ -1476,6 +1477,7 @@ void SubsetReader::init_from_hdu() {
     const auto type = detail::image_read_type(bitpix, scale);
     dtype_ = type.dtype;
     datatype_ = type.datatype;
+    blank_ = scale.blank;
     // The raw paths copy stored pixels, unscaled or under the int8 / uint16 /
     // uint32 conventions. CFITSIO's subset read converts the rest: the uint64
     // convention, any other scale, and a float image's BSCALE/BZERO (the
@@ -1818,7 +1820,7 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
             detail::read_image_subset(fptr, datatype_, naxis_, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
-        &status);
+        &status, blank_);
     if (status != 0) {
         throw std::runtime_error("Error reading subset: " + detail::image_read_status(status, file_.get_fptr()));
     }
