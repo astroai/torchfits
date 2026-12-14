@@ -198,6 +198,10 @@ _TABLE_PATHS = {
     "write-compress": lambda p, c, z: torchfits.write(
         p, {"c": c}, header={"TZERO1": z}, compress=True
     ),
+    # A list of HDUs takes header= on its first.
+    "list-compress": lambda p, c, z: torchfits.write(
+        p, [{"c": c}], header={"TZERO1": z}, compress=True
+    ),
     "hdulist": _hdulist,
     "insert-hdu": _inserted,
     "replace-hdu": _replaced,
@@ -221,7 +225,8 @@ def test_every_table_writer_takes_a_header_tzero_as_table_write_does(
     # write(dict), its compress= form, HDUList and the HDU rewrites stored the
     # column through its dtype's convention and dropped the header's TZEROn,
     # where table.write, table.writer and TableHDU.to_fits keep it: uint16
-    # under TZERO = 0 was 1I + 32768 instead of 1J + 0.
+    # under TZERO = 0 was 1I + 32768 instead of 1J + 0. A list written with
+    # compress= laid the header over a table already stored without it.
     from torchfits._io_engine._hdu_splice import hdu_byte_spans
 
     written, other = str(tmp_path / "w.fits"), str(tmp_path / "o.fits")

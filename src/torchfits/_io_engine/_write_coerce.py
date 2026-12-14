@@ -45,10 +45,15 @@ _HDULIST_QUANTIZE = (
 def _with_header_on_first(hdus: List[Any], header: HeaderArg) -> List[Any]:
     """Merge the ``header=`` overlay into the first HDU's header."""
     if header and hdus:
-        hdus[0] = _hdu_with_header(
-            hdus[0],
-            _merged_write_header(getattr(hdus[0], "header", None), header),
+        first = hdus[0]
+        # A write proxy's header is the one it wrote its columns with (their
+        # TZEROn included): the overlay goes on the header it was given.
+        base = (
+            first._given
+            if isinstance(first, _TableHDUWriteProxy)
+            else getattr(first, "header", None)
         )
+        hdus[0] = _hdu_with_header(first, _merged_write_header(base, header))
     return hdus
 
 

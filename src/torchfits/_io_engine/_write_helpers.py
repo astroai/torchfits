@@ -2859,6 +2859,10 @@ class _TableHDUWriteProxy:
     """
 
     def __init__(self, raw_data: Dict[str, Any], header: Any, quantize: Any = None):
+        # What the proxy is built from, for _with_header.
+        self._source = dict(raw_data)
+        self._given = header
+        self._quantize = quantize
         header = _aligned_table_header(header, list(raw_data))
         # The caller's TZEROn decides an unsigned column's storage, as in
         # table.write (see _write_dict_table).
@@ -2890,23 +2894,16 @@ class _TableHDUWriteProxy:
         self._replay = full
         self.header = _cpp_header_mapping(full)
 
-    def _with_header(self, overlay: Any) -> "_TableHDUWriteProxy":
-        """Header-replaced shallow copy (never mutates the caller's data)."""
-        clone = _TableHDUWriteProxy.__new__(_TableHDUWriteProxy)
-        clone._raw_data = self._raw_data
-        clone._logical_nulls = self._logical_nulls
-        clone._schema = self._schema
-        full = _merge_fits_write_header(
-            _without_unfit_column_cards(
-                _write_boundary_header(_merged_write_header(self._replay, overlay)),
-                self._raw_data,
-                self._schema,
-            ),
-            _table_schema_scale_header_cards(self._schema),
-        )
-        clone._replay = full
-        clone.header = _cpp_header_mapping(full)
-        return clone
+    def _with_header(self, header: Any) -> "_TableHDUWriteProxy":
+        """The proxy of the same columns under *header* (never mutates the
+        caller's data).
+
+        Built again from the columns: the header's ``TZEROn`` decide how an
+        unsigned column is stored. Laid over the columns as stored, a list
+        written with ``compress=`` and ``header={"TZERO1": 0}`` kept its
+        uint16 column as 1I + 32768.
+        """
+        return _TableHDUWriteProxy(self._source, header, self._quantize)
 
 
 def _hdu_with_header(hdu: Any, header: Any) -> Any:
