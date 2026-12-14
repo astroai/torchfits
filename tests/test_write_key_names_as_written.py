@@ -334,7 +334,7 @@ def test_a_column_card_key_with_a_line_break_is_refused(tmp_path, key, how):
             torchfits.write(out, HDUList([TableHDU(data, header={key: "1"})]))
 
 
-def _selected_table_header(tmp_path, key):
+def _selected_table_header(tmp_path, key, value="km"):
     from torchfits.hdu import TableHDURef
 
     src = str(tmp_path / "src.fits")
@@ -343,7 +343,7 @@ def _selected_table_header(tmp_path, key):
     with torchfits.open(src) as hdul:
         hdu = hdul[1]
         table = hdu.materialize() if isinstance(hdu, TableHDURef) else hdu
-    table.header[key] = "km"
+    table.header[key] = value
     out = str(tmp_path / "out.fits")
     table.select(["b"]).to_fits(out)
     return torchfits.read_header(out, hdu=1)
@@ -549,3 +549,28 @@ def test_an_unsigned_image_writes_its_bzero_in_place_of_any_spelling(
     ]
     assert keys == ["OBJECT", "BZERO", "DATE-OBS", "BSCALE"]
     assert torch.equal(torchfits.read(out), image)
+
+
+@pytest.mark.parametrize("how", ["image", "table"])
+@pytest.mark.parametrize("key", ["OBJECT", "EXTNAME"])
+def test_the_later_spelling_of_a_repeated_keyword_wins(tmp_path, how, key):
+    # The writer writes the card of each spelling in turn and updates the
+    # keyword in place, so of "OBJECT" then "object" the later value is the
+    # one in the file, as of "OBJECT" then "OBJECT ". The lowercase spelling
+    # lost to the earlier card (one card was kept per upper-cased key);
+    # 1.4.0 wrote the later value.
+    out = str(tmp_path / "o.fits")
+    header = torchfits.Header([(key, "A", ""), (key.lower(), "B", "")])
+    if how == "image":
+        torchfits.write(out, torch.zeros(2, 2), header=header)
+    else:
+        torchfits.table.write(out, {"a": np.arange(3)}, header=header)
+    assert torchfits.read_header(out, hdu=0 if how == "image" else 1)[key] == "B"
+
+
+@pytest.mark.parametrize("key", ["EXTNAME", "extname", " EXTNAME"])
+def test_a_selected_table_writes_an_extname_set_in_any_spelling(tmp_path, key):
+    # The table read back has EXTNAME = 'Table'; an EXTNAME set over it in
+    # any spelling is the one written. "extname" lost to the earlier card.
+    header = _selected_table_header(tmp_path, key, "SCI")
+    assert header["EXTNAME"] == "SCI"

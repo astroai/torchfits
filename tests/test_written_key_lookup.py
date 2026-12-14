@@ -3,8 +3,8 @@ spelling the native writers write as it, in one pass over the keys however
 many keywords are asked for.
 
 The reference below is the plain scan: each card in order, the first card of
-each upper-cased spelling, the last spelling of a keyword winning (the
-replay updates the keyword in place).
+each spelling, the last spelling of a keyword winning (the replay updates the
+keyword in place).
 """
 
 import random
@@ -71,7 +71,7 @@ def _scanned_values(entries, names):
             # Commentary cards hold no keyword; the writers refuse a key
             # that is not printable ASCII ("bſcale" upper-cases to BSCALE).
             continue
-        spelled = key.upper()
+        spelled = key
         if spelled in seen:
             continue
         seen.add(spelled)

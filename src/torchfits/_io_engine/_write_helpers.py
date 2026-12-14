@@ -1089,7 +1089,7 @@ def _merge_fits_write_header(
 
     A convention card replaces the header's cards of its keyword in every
     spelling (:func:`written_key_name`). Left beside the writer's BZERO, a
-    lowercase ``"bzero"`` card was the one the replay kept (it writes the
+    lowercase ``"bzero"`` card was the one the replay kept (it wrote the
     first card of each upper-cased key) and shifted every unsigned value,
     and ``int_to_float`` applied a padded ``"BZERO   "`` over it.
     """
@@ -1506,7 +1506,7 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     append = cards.append
     written: set[str] = set()
     for card in header_obj.cards:
-        key = str(card.key).upper()
+        key = str(card.key)
         bare = written_key_name(key)
         if bare in ("HISTORY", "CONTINUE") or not bare:
             # Cards the writer appends, each once, padded names included: a
@@ -1521,7 +1521,9 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
         elif key not in written:
             # The replay updates a keyword in place, so a repeated one kept its
             # last value; the header shows (and read_header reads back) its
-            # first.
+            # first. Two spellings of one keyword are two keys: the later one
+            # wins, "extname" after "EXTNAME" as " EXTNAME" does (one card per
+            # upper-cased key kept the first).
             written.add(key)
             append(card)
     return cards or None

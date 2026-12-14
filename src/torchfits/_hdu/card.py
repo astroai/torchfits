@@ -140,8 +140,9 @@ def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
 
     Keys compare as :func:`written_key_name`. The replay writes the first
     card of each key spelling, in card order, and updates its keyword in
-    place, so of two spellings of one keyword (``"BSCALE  "`` then
-    ``"BSCALE"``) the later one wins. *header* is a Header or a dict.
+    place, so of two spellings of one keyword (``"BSCALE  "`` or
+    ``"bscale"`` then ``"BSCALE"``) the later one wins. *header* is a
+    Header or a dict.
     """
     spellings: dict[str, list[Any]] = {}
     for key, name in _spelled(header, names):
@@ -163,7 +164,7 @@ def written_values(header: Any, names: frozenset[str]) -> dict[str, Any]:
         key = entry[0]
         if key not in other:
             continue
-        spelled = str(key).upper()
+        spelled = str(key)
         if spelled in seen:
             continue
         seen.add(spelled)
