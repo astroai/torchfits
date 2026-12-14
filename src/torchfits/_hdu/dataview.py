@@ -185,6 +185,28 @@ def decoded_kind(bitpix: int, header: Any) -> str:
     return base
 
 
+def _normalize_index(s: Any, dim: int) -> tuple[int, int]:
+    """The half-open pixel range ``[start, stop)`` an int or a slice selects."""
+    if isinstance(s, int):
+        if s < -dim or s >= dim:
+            raise IndexError(f"index {s} out of range for dimension size {dim}")
+        idx = s + dim if s < 0 else s
+        return idx, idx + 1
+    if isinstance(s, slice):
+        if s.step not in (None, 1):
+            raise ValueError("Only step=1 slices are supported")
+        start = 0 if s.start is None else s.start
+        stop = dim if s.stop is None else s.stop
+        if start < 0:
+            start += dim
+        if stop < 0:
+            stop += dim
+        start = max(0, min(dim, start))
+        stop = max(0, min(dim, stop))
+        return start, stop
+    raise TypeError("Slice spec must be int or slice")
+
+
 class DataView:
     def __init__(
         self,
@@ -208,7 +230,7 @@ class DataView:
         return _dtype(decoded_kind(bitpix, self._header))
 
     def __getitem__(self, slice_spec: Any) -> Tensor:
-        """Read a 2-D rectangular cutout.
+        """Read a rectangular cutout: a range of a 1-D image, or a 2-D window.
 
         Deliberately *not* a numpy-array emulation: the underlying primitive is
         ``read_subset``, which returns a block, so an integer index becomes a
@@ -218,8 +240,21 @@ class DataView:
         ``torchfits.read`` when numpy-style indexing semantics are wanted.
         """
         shape = self.shape
-        if len(shape) < 2:
-            raise ValueError("Subset reading requires at least 2D data")
+        if not shape:
+            raise ValueError("The HDU has no data (NAXIS = 0): nothing to read")
+        if len(shape) == 1:
+            # One index or slice (alone, in a 1-tuple, or ``...``) over the
+            # only axis; the native read takes the image as a single row.
+            if isinstance(slice_spec, tuple):
+                if len(slice_spec) != 1:
+                    raise ValueError(
+                        f"A 1-D image takes one index or slice, got {len(slice_spec)}"
+                    )
+                slice_spec = slice_spec[0]
+            if slice_spec is Ellipsis:
+                slice_spec = slice(None)
+            x1, x2 = _normalize_index(slice_spec, shape[0])
+            return cast("Tensor", self._handle.read_subset(self._index, x1, 0, x2, 1))
 
         if slice_spec is Ellipsis:
             slice_spec = (slice(None), slice(None))
@@ -231,26 +266,6 @@ class DataView:
                 "Subset slicing supports exactly 2 dimensions (y, x); "
                 "N-D cubes should use read_subset / open_subset_reader"
             )
-
-        def _normalize_index(s: Any, dim: int) -> tuple[int, int]:
-            if isinstance(s, int):
-                if s < -dim or s >= dim:
-                    raise IndexError(f"index {s} out of range for dimension size {dim}")
-                idx = s + dim if s < 0 else s
-                return idx, idx + 1
-            if isinstance(s, slice):
-                if s.step not in (None, 1):
-                    raise ValueError("Only step=1 slices are supported")
-                start = 0 if s.start is None else s.start
-                stop = dim if s.stop is None else s.stop
-                if start < 0:
-                    start += dim
-                if stop < 0:
-                    stop += dim
-                start = max(0, min(dim, start))
-                stop = max(0, min(dim, stop))
-                return start, stop
-            raise TypeError("Slice spec must be int or slice")
 
         # (y, x) are the trailing FITS plane. On a cube, shape[0] is NAXIS3;
         # bounding the window with it clips NAXIS2/NAXIS1 and still returns

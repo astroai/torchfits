@@ -793,18 +793,23 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
             naxes[i] = static_cast<long>(naxes_ll[i]);
         }
     }
-    if (naxis < 2) throw std::runtime_error("Subset reading requires at least 2D image");
+    if (naxis < 1) throw std::runtime_error("Subset reading requires an image with data (NAXIS >= 1)");
     {
         std::vector<long> dims(naxes, naxes + naxis);
         detail::ensure_image_data_within_file(
             fptr_, bitpix, detail::checked_nelements_product(dims));
     }
-    long max_x = naxes[0], max_y = naxes[1];
+    // A 1-D image is one row: the y window keeps or drops it, and the result
+    // has only the x axis.
+    long max_x = naxes[0], max_y = naxis >= 2 ? naxes[1] : 1;
     if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
     if (x2 > max_x) x2 = max_x; if (y2 > max_y) y2 = max_y;
     const auto type = detail::image_read_type(bitpix, get_scale_info(hdu_num, bitpix));
     const native::ScalarType dtype = type.dtype;
     const int datatype = type.datatype;
+    if (naxis == 1 && (x2 <= x1 || y2 <= y1)) {
+        return native::empty({0}, native::TensorOptions().dtype(dtype));
+    }
     if (x2 <= x1 || y2 <= y1) {
         // Preserve whichever of width/height is non-degenerate instead of
         // collapsing both to 0: e.g. a zero-width, full-height box should
@@ -820,12 +825,16 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     long width = x2 - x1, height = y2 - y1;
     std::vector<int64_t> shape;
     for (int i = naxis - 1; i >= 2; --i) shape.push_back(naxes[i]);
-    shape.push_back(height);
+    if (naxis >= 2) shape.push_back(height);
     shape.push_back(width);
     auto tensor = native::empty(shape, native::TensorOptions().dtype(dtype));
     std::vector<long> fpixel(naxis, 1), lpixel(naxis, 1);
-    fpixel[0] = x1 + 1; fpixel[1] = y1 + 1;
-    lpixel[0] = x2; lpixel[1] = y2;
+    fpixel[0] = x1 + 1;
+    lpixel[0] = x2;
+    if (naxis >= 2) {
+        fpixel[1] = y1 + 1;
+        lpixel[1] = y2;
+    }
     for (int i = 2; i < naxis; ++i) {
         lpixel[i] = naxes[i];
     }

@@ -551,6 +551,13 @@ with torchfits.open("mef.fits") as hdul:
     header = sci.header  # Header (dict-like)
 ```
 
+Indexing a `DataView` reads only what it selects, with the dtype and scaling
+of `read()`: `data[...]` is the whole image, `data[y1:y2, x1:x2]` a window
+(on a cube, the window of every plane), and on a 1-D image such as a
+spectrum `data[i:j]` a range. An integer index keeps its axis with length 1
+(`data[0]` has shape `(1, n)`), and slices take no step; use `read()` for
+NumPy indexing.
+
 In a notebook or REPL every object describes itself in one line or one
 table: `hdul` shows the `hdul.info()` listing, an HDU shows its kind,
 geometry and dtype, and a header shows its cards in the `torchfits header`
