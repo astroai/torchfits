@@ -382,13 +382,17 @@ def _without_unfit_column_cards(
     So does a ``TNULLn`` that is not the null the column is stored with
     (:func:`_stale_tnull_keys`). *source* is the header as given, before the
     write boundary dropped its ``TFORMn`` and ``TZEROn``; *ascii_table*
-    says the columns go to an ASCII table, whose ``TNULLn`` is a string.
+    says the columns go to an ASCII table, whose ``TNULLn`` is a string. A
+    binary table's ``TNULLn`` is an integer: one the header gives as text
+    is written as an integer or goes (:func:`_binary_tnull_cards`).
     """
     if not header:
         return header
     ncols = len(data)
     tdims: Dict[str, Any] = {}
-    tnulls: set[int] = set()
+    # Column index -> the TNULLn value written: of two spellings of the
+    # keyword, the later one's (written_values).
+    tnulls: Dict[int, Any] = {}
     dropped = set()
     for key, value in header.items():
         card = _column_annotation(key)
@@ -400,12 +404,17 @@ def _without_unfit_column_cards(
         elif key_u == f"TDIM{index}":
             tdims[key_u] = value
         elif key_u == f"TNULL{index}":
-            tnulls.add(index)
+            tnulls[index] = value
+    integers: Dict[str, int] = {}
     if tnulls:
         dropped |= _stale_tnull_keys(
-            tnulls, data, schema, source, ascii_table=ascii_table
+            set(tnulls), data, schema, source, ascii_table=ascii_table
         )
-    if not tdims and not dropped:
+        kept = {n: v for n, v in tnulls.items() if f"TNULL{n}" not in dropped}
+        if kept and not ascii_table:
+            integers, unfit = _binary_tnull_cards(kept, data, source)
+            dropped |= unfit
+    if not tdims and not dropped and not integers:
         return header
     from .._table._cell_shape import parse_tdim
 
@@ -424,9 +433,109 @@ def _without_unfit_column_cards(
             dims = parse_tdim(tdims[key])
             if dims is None or math.prod(dims) != size:
                 dropped.add(key)
-    if not dropped:
+    if not dropped and not integers:
         return header
-    return _filter_header_cards(header, frozenset(dropped))
+    out = _filter_header_cards(header, frozenset(dropped))
+    if not integers:
+        return out
+    return Header._from_cards(
+        [
+            Card(card[0], integers[name], card[2])
+            if (name := written_key_name(card[0])) in integers
+            else card
+            for card in out.cards
+        ]
+    )
+
+
+def _binary_tnull_cards(
+    values: Dict[int, Any], data: Dict[str, Any], source: Any
+) -> tuple[Dict[str, int], set[str]]:
+    """A binary table's ``TNULLn`` cards as integers (FITS 4.0, sec. 7.3.2:
+    the stored value of an integer column's null).
+
+    *values* maps a written column's index to the value of the ``TNULLn``
+    its header keeps for it. An integer stays. An integer's text (``'-5'``)
+    or an integral float (``-5.0``) is written as the integer. The null
+    string of an ASCII table's header (``XTENSION = 'TABLE'``: ``'NULL'``,
+    ``'*'``) over a signed integer column the header does not scale is
+    written as the value ``read_torch`` reads the null fields as (the
+    dtype's minimum, :func:`fits_schema.ascii_null_field_value` of the
+    header's ``TFORMn``; the column's own minimum without one), when the
+    column holds it. Any other card goes: no binary-table reader takes it
+    for a null. A text card was written as text, which torchfits read as its
+    integer and astropy as no null, and an ASCII table's null fields read
+    back as numbers. Returns ``({"TNULLn": integer}, {"TNULLn" to drop})``.
+    """
+    import numpy as np
+
+    names = list(data)
+    integers: Dict[str, int] = {}
+    drop: set[str] = set()
+    given: Optional[Dict[str, Any]] = None
+    for index, value in values.items():
+        key = f"TNULL{index}"
+        if isinstance(value, (bool, np.bool_)):
+            drop.add(key)
+        elif isinstance(value, (int, np.integer)):
+            continue
+        elif isinstance(value, (float, np.floating)):
+            if math.isfinite(value) and float(value).is_integer():
+                integers[key] = int(value)
+            else:
+                drop.add(key)
+        elif not isinstance(value, str):
+            drop.add(key)
+        elif _ASCII_INTEGER_TNULL_RE.fullmatch(value) is not None:
+            integers[key] = int(value)
+        else:
+            if given is None:
+                keys = {
+                    k for n in values for k in (f"TFORM{n}", f"TSCAL{n}", f"TZERO{n}")
+                }
+                given = (
+                    written_values(
+                        _as_card_header(source), frozenset(keys | {"XTENSION"})
+                    )
+                    if source
+                    else {}
+                )
+            null = _ascii_null_as_stored(given, index, data[names[index - 1]], value)
+            if null is None:
+                drop.add(key)
+            else:
+                integers[key] = null
+    return integers, drop
+
+
+def _ascii_null_as_stored(
+    given: Dict[str, Any], index: int, column: Any, text: str
+) -> Optional[int]:
+    """The integer an ASCII table's null string *text* (``TNULLn`` of column
+    *index* of the header whose cards *given* holds) is stored as in a
+    binary table: the value ``read_torch`` reads the null fields as, if the
+    header is an ASCII table's, does not scale the column, and the written
+    *column* is of a signed integer dtype that holds it; else None."""
+    import numpy as np
+
+    from ..fits_schema import ascii_null_field_value
+
+    if str(given.get("XTENSION", "")).strip().upper() != "TABLE":
+        return None
+    try:
+        tscal = float(given.get(f"TSCAL{index}", 1.0))
+        tzero = float(given.get(f"TZERO{index}", 0.0))
+        dtype = np.dtype(dtype_name(column))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if tscal != 1.0 or tzero != 0.0 or dtype.kind != "i" or dtype.itemsize < 2:
+        return None
+    info = np.iinfo(dtype)
+    tform = given.get(f"TFORM{index}")
+    null = ascii_null_field_value(tform, text) if tform is not None else info.min
+    if isinstance(null, int) and info.min <= null <= info.max:
+        return null
+    return None
 
 
 # The binary-table columns a TNULLn may annotate (FITS 4.0, sec. 7.3.2):
@@ -504,9 +613,11 @@ def _stale_tnull_keys(
     the first rule and this one apply there: a header ``TFORMn`` of an
     integer column, on a column written as a floating-point field, whose
     valid ``-1.0`` read back as null under the integer column's
-    ``TNULL1 = -1``. An ASCII table's header (whose ``TFORMn`` is no binary
-    layout) gives a binary table its ``TNULLn`` when it is an integer: the
-    value a null field read as (``TNULL1 = 'NULL'`` is no binary null).
+    ``TNULL1 = -1``. A null string such as ``'NULL'`` is no value of the
+    field, so it stays. An ASCII table's header (whose ``TFORMn`` is no binary
+    layout) gives a binary table's integer column its ``TNULLn``: the value
+    a null field reads as (:func:`_binary_tnull_cards` writes
+    ``TNULL1 = 'NULL'`` as it).
     """
     names = list(data)
     stale: set[str] = set()
@@ -540,6 +651,9 @@ def _stale_tnull_keys(
                 tform is not None
                 and code in _FLOAT_FIELD_CODES
                 and parse_tform(str(tform)).code in _TNULL_TFORM_CODES
+                # A null string ('NULL') is no value of a float field.
+                and _ASCII_INTEGER_TNULL_RE.fullmatch(str(given.get(f"TNULL{index}")))
+                is not None
             ):
                 stale.add(f"TNULL{index}")
             continue
@@ -547,13 +661,8 @@ def _stale_tnull_keys(
             stale.add(f"TNULL{index}")
             continue
         if ascii_source:
-            # A null of the column's values (what a null field reads as),
-            # when it is an integer: a binary table takes no null string.
-            if (
-                _ASCII_INTEGER_TNULL_RE.fullmatch(str(given.get(f"TNULL{index}")))
-                is None
-            ):
-                stale.add(f"TNULL{index}")
+            # The null of the column's values (what a null field reads as):
+            # _binary_tnull_cards writes it as an integer, or drops it.
             continue
         tform = given.get(f"{form}{index}")
         if tform is None:

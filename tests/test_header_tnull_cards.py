@@ -217,13 +217,15 @@ def test_an_ascii_tables_integer_null_goes_to_a_binary_table(tmp_path, how):
 
 
 @pytest.mark.parametrize("how", sorted(_WRITERS))
-def test_an_ascii_tables_null_string_does_not_go_to_a_binary_table(tmp_path, how):
+def test_an_ascii_tables_null_string_goes_to_a_binary_table_as_its_null(tmp_path, how):
+    # TNULL1 = 'NULL' is no binary null (a binary TNULLn is an integer): it
+    # is written as the value read_torch reads the null field as, the I6
+    # field's int32 minimum, so the null stays null.
     src = _ascii_source(tmp_path, "'NULL'")
     out = str(tmp_path / "out.fits")
     raw = table.read_torch(src, hdu=1)["a"].numpy()
     _WRITERS[how](out, {"a": raw}, torchfits.read_header(src, hdu=1))
-    tnull, _ = _written(out)
-    assert tnull is None
+    assert _written(out) == (-(2**31), [1, None, 3])
 
 
 @pytest.mark.parametrize("how", sorted(_WRITERS))

@@ -649,10 +649,21 @@ null of the written column:
   column's type as `ZFORMn`; its `TFORMn` is the compressed tile column.
   A header without `TFORMn` gives an integer column its `TNULLn` as is.
 - An ASCII table's `TNULLn` is the string a null field holds and goes with
-  any field, except that of a header integer column on a column written as
-  a floating-point field (`E`, `F`, `D`). A header read from an ASCII table
-  gives a binary table the `TNULLn` of a column when it is an integer (the
-  value a null field reads as), and not a null string such as `'NULL'`.
+  any field, except that the integer `TNULLn` of a header integer column
+  (`-1`) is dropped on a column written as a floating-point field (`E`, `F`,
+  `D`), where it would make a valid `-1.0` null. A null string such as
+  `'NULL'` is no value of the field and stays.
+- A binary table's `TNULLn` is an integer (FITS 4.0, section 7.3.2), and
+  every writer writes it as one: the header's `'-5'` or `-5.0` as -5, and
+  the null string of a header read from an ASCII table (`'NULL'`, `'*'`),
+  on a signed integer column the header does not scale, as the value
+  `read_torch` reads the null fields as (the dtype's smallest value,
+  `-2147483648` for an `I6` field), when the column holds it. Any other
+  card is dropped. So an ASCII table read with `read_torch` and written to
+  a binary table under its header, or through an `HDUList`, keeps its
+  nulls. torchfits 1.4.0 wrote a text card as text, which CFITSIO and
+  astropy take for no null; torchfits reads such a card holding an integer
+  (`'-5'`) as that integer, and a rewrite gives every reader the null.
 
 A string value longer than the width `schema` gives its column (`"8A"`, or
 `"A8"` in an ASCII table) is clipped to that width with a `RuntimeWarning`,

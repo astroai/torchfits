@@ -159,6 +159,15 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   float column's values equal to its `TNULLn` card as nulls (`read_torch`
   and astropy did not). The writers refuse a `tnull` for such a column, and
   a rewrite (`insert_column`, `replace_column`, ...) drops the card.
+- Every binary-table writer writes a `TNULLn` as an integer card: a
+  header's `'-5'` or `-5.0` as -5, and the null string of a header read
+  from an ASCII table (`'NULL'`) on a signed integer column as the value
+  `read_torch` reads the null fields as (`-2147483648` for an `I6` field);
+  any other card goes. An ASCII table read with `read_torch` and written to
+  a binary table under its header, or through an `HDUList`, so keeps its
+  nulls. 1.4.0 wrote a text card as text, which CFITSIO and astropy take for
+  no null (torchfits reads `'-5'` as -5), and the ASCII table's nulls read
+  back as numbers.
 - String cells with blanks before trailing NULs (`'ab '` and a NUL) read
   trimmed, as `'ab'`, on the ASCII and UTF-8 paths too, so `where=`
   equality matches them.
