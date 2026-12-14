@@ -129,3 +129,33 @@ def test_a_compressed_header_only_primary_with_xtension_in_any_spelling(tmp_path
     hdul = HDUList([TensorHDU(header=Header([(key, "IMAGE", "")])), TensorHDU(_IMAGE)])
     with pytest.raises(ValueError, match="header-only HDU cannot be tile-compr"):
         torchfits.write(path, hdul, compress=True)
+
+
+@pytest.mark.parametrize("key", ["read", "NAXIS", "naxis", " NAXIS", "HIERARCH NAXIS"])
+@pytest.mark.parametrize("how", ["image", "list", "hdulist"])
+def test_a_compressed_image_under_a_header_saying_naxis_0_is_written(
+    tmp_path, how, key
+):
+    # A header copied from an MEF's empty primary (read_header(mef, 0))
+    # says NAXIS = 0. A compressed write took the image written with it for
+    # an empty primary to skip, and wrote a file without the image (1.4.0
+    # did the same for the plain spelling).
+    if key == "read":
+        src = str(tmp_path / "mef.fits")
+        primary = TensorHDU(header=Header([("OBJECT", "M31", "")]))
+        torchfits.write(src, HDUList([primary, TensorHDU(_IMAGE)]))
+        header = torchfits.read_header(src, 0)
+    else:
+        header = Header([(key, 0, "")])
+    out = str(tmp_path / "out.fits")
+    if how == "image":
+        torchfits.write(out, _IMAGE, header=header, compress=True)
+    elif how == "list":
+        torchfits.write(out, [_IMAGE, _IMAGE], header=header, compress=True)
+    else:
+        hdul = HDUList([TensorHDU(_IMAGE, header=header)])
+        torchfits.write(out, hdul, compress=True)
+    n = torchfits.read_num_hdus(out)
+    images = [torchfits.read(out, hdu=i) for i in range(1, n)]
+    assert len(images) == (2 if how == "list" else 1)
+    assert all(torch.equal(image, _IMAGE) for image in images)

@@ -1491,6 +1491,13 @@ def _is_skippable_empty_primary(idx: int, hdu: Any) -> bool:
     """
     if idx != 0:
         return False
+    data = getattr(hdu, "_data", None)
+    has_dtype = data is not None and hasattr(data, "dtype")
+    if has_dtype and numel(data) != 0:
+        # Pixels are an image whatever a header copied onto them says: the
+        # NAXIS = 0 of an MEF's empty primary (read_header(mef, 0)) skipped
+        # the image and wrote an empty file.
+        return False
     # Read as written: an "xtension" or "HIERARCH NAXIS" card is that card.
     given = written_values(getattr(hdu, "header", {}) or {}, _PRIMARY_NAMES)
     if str(given.get("XTENSION", "")).strip().upper():
@@ -1501,8 +1508,7 @@ def _is_skippable_empty_primary(idx: int, hdu: Any) -> bool:
         naxis = -1
     if naxis == 0 or _is_header_only_image_hdu(hdu):
         return True
-    data = getattr(hdu, "_data", None)
-    if data is None or not hasattr(data, "dtype") or numel(data) != 0:
+    if data is None or not has_dtype:
         return False
     # Only a shapeless placeholder (``torch.empty(0)``): an image that
     # declares more axes, such as ``torch.zeros(3, 0, 12)``, is data whose
