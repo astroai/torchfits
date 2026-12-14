@@ -861,9 +861,10 @@ without changing what any reader returns. Refused, naming the column:
 
 - booleans and nulls mixed with other values (`"False"`, `5`, `2.5`):
   `ValueError`;
-- a null inside a variable-length boolean cell (ragged cells, or an Arrow
-  `list` column): `ValueError` -- a whole null cell there is written as an
-  empty cell;
+- a null inside a variable-length boolean cell (ragged cells, an Arrow
+  `list` column, or cells under a `PL` format): `ValueError` on every
+  writer, column write and row mutation -- a whole null cell there is
+  written as an empty cell;
 - boolean nulls written to a bit (`X`) column, which has no null value:
   `ValueError` from `table.write` and `table.writer`, `TypeError` from the
   row mutations;
@@ -912,6 +913,22 @@ column is. Under a TFORM -- a `schema=` format, the `format=` of
 converted to it: a value its cells cannot hold raises `ValueError` before
 anything is written, and a fraction an integer cell drops warns
 (`RuntimeWarning`).
+
+A null element inside a variable-length cell -- `None`, `pandas.NA` or NaN
+in a list cell, a masked element of a masked-array cell (or of a masked
+2-D array's row under a variable-length format), an Arrow null inside a
+`list` cell -- is written as an Arrow `list` column's always was, on every
+writer, column write and row mutation: NaN in a floating-point cell, the
+complex null (NaN in both parts) in a complex one, and an integer cell
+with one is a `float64` cell (`[[1, None, 3], [4]]` is a `1PD` column;
+`ValueError` when `float64` does not hold its integers). An integer
+variable-length format (`1PJ`) has no NaN and refuses it (`ValueError`,
+before anything is written), as a logical one does (see the boolean nulls
+below). A masked cell with nothing masked is its data. torchfits 1.4.0
+refused list cells holding `None` (`std::bad_cast`, or "Dictionary table
+writes currently require CFITSIO-native column types"), raised "iteration
+over a 0-d array" for masked cells, and wrote a masked element's hidden
+value in `insert_column`, `append_rows` and under a variable-length format.
 
 ### Nulls in an ASCII table
 

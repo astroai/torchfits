@@ -1545,7 +1545,11 @@ def _coerce_table_vla_values(
     if code not in _VLA_DTYPE_MAP:
         raise TypeError(f"Column '{name}' VLA code '{code}' is not supported")
     dtype = np.dtype(_VLA_DTYPE_MAP[code] if dtype is None else dtype)
-    items = _vla_items(name, value)
+    from .._io_engine._write_helpers import null_element_cells
+
+    # A null element is NaN (which an integer column refuses below); a
+    # logical cell has none.
+    items = null_element_cells(name, _vla_items(name, value), booleans=code == "L")
 
     if expected_rows is not None and len(items) != expected_rows:
         raise ValueError(
@@ -2130,6 +2134,12 @@ def _infer_binary_column_format(name: str, values: Any) -> str:
         if any(
             isinstance(item, (list, tuple, np.ndarray, torch.Tensor)) for item in items
         ):
+            from .._io_engine._write_helpers import null_element_cells
+
+            # Null elements as table.write types them; a variable-length
+            # logical cell has none (cells of one shape with one were made
+            # a fixed logical column above).
+            items = null_element_cells(name, items, booleans=True)
             sample = None
             for item in items:
                 if item is None:

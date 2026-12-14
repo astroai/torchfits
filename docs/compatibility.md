@@ -206,6 +206,13 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   writes a polars or Arrow boolean column with nulls as a logical column
   (1.4.0: variable-length cells). `insert_hdu` and `replace_hdu` take a
   NumPy image, as `write()` does; 1.4.0 refused it.
+- A null element inside a variable-length cell (`None` in a list cell, a
+  masked element) is written as an Arrow list column's: NaN in a float
+  cell, the complex null in a complex one, a `float64` cell for an integer
+  one; an integer or logical variable-length format refuses it. 1.4.0
+  refused list cells holding `None`, raised "iteration over a 0-d array"
+  for masked cells, and wrote a masked element's hidden value in
+  `insert_column`, `append_rows` and under a variable-length format.
 - An Arrow, polars or pandas list column of no rows (a table read with no
   rows, or sliced to none) is written as the variable-length column of its
   element type, by every writer, `insert_column` and `replace_column`.

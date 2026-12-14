@@ -1300,7 +1300,7 @@ def _element_nulls(pa: Any, column: Any) -> bool:
     return False
 
 
-def _arrow_column_values(column: Any, field: Any = None) -> Any:
+def _arrow_column_values(column: Any, field: Any = None, name: Any = None) -> Any:
     """One Arrow column as the writer's column value.
 
     A fixed-size list of numbers or booleans with no nulls -- how every
@@ -1311,7 +1311,8 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
     column whose ``field`` carries ``fits_tdim`` metadata; the writer stores
     those with ``TDIM``. Anything else goes through ``to_numpy`` (nullable
     integers widen to float with NaN, string nulls are blank) or, failing
-    that, ``to_pylist``.
+    that, ``to_pylist``. *name* names the column in an error when there is
+    no *field*.
     """
     from .._table._cell_shape import (
         _has_nulls,
@@ -1330,7 +1331,7 @@ def _arrow_column_values(column: Any, field: Any = None) -> Any:
             levels.append(getattr(inner, "list_size", None))
             inner = inner.value_type
         if pa.types.is_boolean(inner):
-            name = field.name if field is not None else "?"
+            name = field.name if field is not None else ("?" if name is None else name)
             if isinstance(column, pa.ChunkedArray):
                 column = column.combine_chunks()
             if None in levels:
@@ -1570,7 +1571,7 @@ def _normalize_table_input(data: Any) -> Any:
     become what a DataFrame's or an Arrow table's column does
     (:func:`_dict_column`); a dict with neither comes back as given."""
     if isinstance(data, dict):
-        columns = {name: _dict_column(value) for name, value in data.items()}
+        columns = {name: _dict_column(value, name) for name, value in data.items()}
         if all(columns[name] is value for name, value in data.items()):
             return data
         return columns
@@ -1601,7 +1602,7 @@ def _normalize_table_input(data: Any) -> Any:
     return data
 
 
-def _dict_column(value: Any) -> Any:
+def _dict_column(value: Any, name: Any = None) -> Any:
     """A column given in a dict as the table forms give theirs: an Arrow array
     or chunked array as an Arrow table's column (:func:`_arrow_column_values`),
     a pandas or polars Series as a DataFrame's (:func:`_frame_column`); any
@@ -1615,7 +1616,7 @@ def _dict_column(value: Any) -> Any:
         if isinstance(value, pa.Array):
             value = pa.chunked_array([value], type=value.type)
         if isinstance(value, pa.ChunkedArray):
-            return _arrow_column_values(value)
+            return _arrow_column_values(value, name=name)
         return value
     if package in ("pandas", "polars") and type(value).__name__ == "Series":
         return _frame_column(value)
@@ -2397,6 +2398,142 @@ def _variable_logical_nulls_error(name: str) -> ValueError:
     )
 
 
+def null_element_cells(name: str, cells: Any, *, booleans: bool = False) -> Any:
+    """Variable-length cells *cells* (a list, tuple or 1-D object array) with
+    their null elements written as an Arrow list column's are.
+
+    A null element -- ``None``, ``pandas.NA`` or NaN in a list, tuple or
+    object-array cell, a masked element of a masked-array cell -- is NaN in
+    a floating-point cell and the complex null (NaN in both parts) in a
+    complex one; an integer cell with one is float64 with NaN for it (a
+    ``ValueError`` naming the column when float64 does not hold its
+    integers), and a cell of nulls only is float64 NaN. A cell of booleans
+    with a null is left to the logical-null path (:func:`logical_with_nulls`)
+    when every cell but the null ones has one length, and with *booleans* (a
+    variable-length column) or cells of different lengths raises
+    ``ValueError``: a
+    variable-length logical cell has no null element. A masked cell with
+    nothing masked is its data. *cells* comes back as given when no cell
+    changes.
+    """
+    import numpy as np
+
+    if isinstance(cells, np.ndarray):
+        if cells.dtype != np.object_ or cells.ndim != 1:
+            return cells
+    elif not isinstance(cells, (list, tuple)):
+        return cells
+    out: Optional[List[Any]] = None
+    logical = False
+    for index, cell in enumerate(cells):
+        filled = _null_element_cell(name, cell)
+        if filled is _LOGICAL_CELL:
+            if booleans:
+                raise _variable_logical_nulls_error(name)
+            logical = True
+            continue
+        if filled is not cell:
+            if out is None:
+                out = list(cells)
+            out[index] = filled
+    # A whole null cell nulls every element of a fixed logical cell: only the
+    # other cells' lengths say whether the column is ragged.
+    if logical and len({_cell_length(c) for c in cells if not _is_null(c)}) > 1:
+        raise _variable_logical_nulls_error(name)
+    if out is None:
+        return cells
+    if isinstance(cells, np.ndarray):
+        array = np.empty(len(out), dtype=object)
+        array[:] = out
+        return array
+    return out
+
+
+_LOGICAL_CELL = object()  # a cell of booleans with a null (null_element_cells)
+
+
+def _cell_length(cell: Any) -> Optional[int]:
+    """The length of a list, tuple or 1-D array cell; None for any other."""
+    import numpy as np
+
+    if isinstance(cell, (list, tuple)):
+        return len(cell)
+    if isinstance(cell, np.ndarray) and cell.ndim == 1:
+        return int(cell.shape[0])
+    return None
+
+
+def _null_element_cell(name: str, cell: Any) -> Any:
+    """One cell of :func:`null_element_cells`: *cell* with its null elements
+    as NaN, *cell* itself when it has none (or holds no numbers), or
+    ``_LOGICAL_CELL`` for booleans with a null."""
+    import numpy as np
+
+    if isinstance(cell, np.ma.MaskedArray):
+        mask = np.ma.getmaskarray(cell)
+        data = np.ma.getdata(cell)
+        if not mask.any():
+            return data
+        if data.ndim != 1:
+            return cell  # a cell of more dimensions: refused later
+        if data.dtype.kind == "b":
+            return _LOGICAL_CELL
+        if data.dtype.kind not in "iufc":
+            return cell
+        return _nan_cell(name, data, mask)
+    if isinstance(cell, np.ndarray):
+        if cell.dtype != np.object_ or cell.ndim != 1:
+            return cell
+    elif not isinstance(cell, (list, tuple)):
+        return cell
+    nulls = [_is_null(x) or x is np.ma.masked for x in cell]
+    if not any(nulls):
+        return cell
+    rest = [x for x, null in zip(cell, nulls) if not null]
+    if any(isinstance(x, (bool, np.bool_)) for x in rest):
+        return (
+            _LOGICAL_CELL
+            if all(isinstance(x, (bool, np.bool_)) for x in rest)
+            else cell
+        )
+    if any(isinstance(x, (list, tuple, np.ndarray)) for x in rest):
+        return cell  # a cell of more dimensions: refused later
+    try:
+        values = exact_integers(rest, np.asarray(rest), name) if rest else None
+    except (TypeError, ValueError, OverflowError):
+        return cell
+    if values is not None and values.dtype.kind not in "iufc":
+        return cell
+    data = np.zeros(len(cell), dtype=np.float64 if values is None else values.dtype)
+    mask = np.asarray(nulls, dtype=bool)
+    if values is not None:
+        data[~mask] = values
+    return _nan_cell(name, data, mask)
+
+
+def _nan_cell(name: str, data: Any, mask: Any) -> Any:
+    """1-D numeric *data* with NaN where *mask* is set: in its own dtype when
+    floating-point or complex (the complex null is NaN in both parts), else
+    float64, which must hold its integers exactly."""
+    import numpy as np
+
+    kind = data.dtype.kind
+    if kind in "iu":
+        values = data[~mask]
+        if values.size and (int(values.max()) > 2**53 or int(values.min()) < -(2**53)):
+            wide = next(int(v) for v in values if abs(int(v)) > 2**53)
+            raise ValueError(
+                f"column {name!r}: an integer variable-length cell with a null "
+                f"is written as float64, the null as NaN, and float64 does not "
+                f"hold {wide}; write the cell without its null"
+            )
+        out = data.astype(np.float64)
+    else:
+        out = data.astype(data.dtype, copy=True)
+    out[mask] = complex(np.nan, np.nan) if kind == "c" else np.nan
+    return out
+
+
 def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
     """``(codes, shape, has_null, has_bool)`` of one list / array cell of
     booleans and nulls (any depth, one shape; codes 0 false, 1 true, 2
@@ -2406,6 +2543,11 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
     if is_logical_nulls(item):
         carried = np.where(np.ma.getmaskarray(item), 2, item.filled(False))
         return carried.astype(np.uint8).ravel(), item.shape, bool(item.mask.any()), True
+    if isinstance(item, np.ma.MaskedArray) and item.dtype == np.bool_:
+        # A user's masked array: its masked elements are nulls.
+        mask = np.ma.getmaskarray(item)
+        carried = np.where(mask, 2, np.ma.getdata(item))
+        return carried.astype(np.uint8).ravel(), item.shape, bool(mask.any()), True
     if isinstance(item, np.ndarray) and item.dtype == np.bool_:
         return item.astype(np.uint8).ravel(), item.shape, False, item.size > 0
     codes: list[int] = []
@@ -2413,6 +2555,9 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
 
     def walk(node: Any) -> tuple[int, ...] | None:
         nonlocal has_null, has_bool
+        if isinstance(node, np.ndarray) and node.ndim == 0:
+            # An element of an array cell: a masked one is a null.
+            node = None if node is np.ma.masked else node[()]
         if isinstance(node, (list, tuple, np.ndarray)):
             shapes = {walk(child) for child in node}
             if len(shapes) > 1 or None in shapes:
@@ -2745,6 +2890,9 @@ def _typed_cells(name: str, value: Any) -> Any:
     items = list(value)
     if _uniform_numpy_cells(items) is not None:
         return value  # the common case, kept to one cheap pass
+    filled = null_element_cells(name, items)
+    if filled is not items:
+        value = items = filled
     numbers: List[Any] = []
     dtypes: List[Any] = []
     flat = True  # every cell an array or tensor, 1-D, of one dtype
@@ -3903,6 +4051,10 @@ def vla_value_cells(value: Any, *, rows: bool = True) -> Optional[List[Any]]:
     data = np.asarray(value.data if mask is not None else value)
     if data.ndim == 2 and rows and (mask is None or not mask.any()):
         return [data[i] for i in range(len(data))]
+    if data.ndim == 2 and mask is not None and mask.any():
+        # Rows with masked elements: cells with null elements
+        # (null_element_cells).
+        return [value[i] for i in range(len(data))]
     if data.ndim != 1:
         return None
     if mask is None or not mask.any():
@@ -4038,7 +4190,7 @@ def values_for_format(
     # tensor's rows are made so (it failed with std::bad_cast).
     cells = vla_value_cells(value, rows=is_tensor(value))
     if cells is not None:
-        value = cells
+        value = null_element_cells(name, cells, booleans=code == "L")
     elif (
         isinstance(value, (list, tuple))
         and value
