@@ -2642,7 +2642,11 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
     if not header:
         return header
     columns = [str(column) for column in columns]
-    found = _header_column_positions(header, columns)
+    # Its cards as the writers read them: a dict of (value, comment) pairs
+    # named its column "('flux', 'name')", which no written column has, so
+    # every column card went; a list's tuples gave no key at all, so its
+    # cards went by position while its TZEROn went by name.
+    found = _header_column_positions(_as_card_header(header), columns)
     if found is None:
         return header
     positions, ttypes, carded = found

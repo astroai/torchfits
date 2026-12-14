@@ -157,6 +157,47 @@ _CASES = {
             "b": ("J", 0, None, None, U16.tolist()),
         },
     ),
+    # A dict of (value, comment) pairs is a header too: its TTYPE1 named
+    # the column "('a', 'first')", so every column card went.
+    "value-comment pairs": (
+        {"b": B, "a": A},
+        lambda tmp_path: {
+            "TTYPE1": ("a", "first"),
+            "TUNIT1": ("m", ""),
+            "TNULL1": (7, ""),
+            "TTYPE2": ("b", "second"),
+            "TUNIT2": ("s", ""),
+        },
+        {
+            "b": ("I", None, "s", None, [7, 8, 9]),
+            "a": ("I", None, "m", 7, [1, None, 3]),
+        },
+    ),
+    "value-comment TZEROn": (
+        {"b": U16, "a": U16},
+        lambda tmp_path: {"TTYPE1": ("a", ""), "TTYPE2": ("b", ""), "TZERO2": (0, "")},
+        {
+            "b": ("J", 0, None, None, U16.tolist()),
+            "a": ("I", 32768, None, None, U16.tolist()),
+        },
+    ),
+    # So is a list of cards: its tuples gave no key, so its cards went by
+    # position on table.writer and on table.write with a uint16 column.
+    "a list of cards": (
+        {"b": B, "a": A, "u": np.array([0, 1, 65535], np.uint16)},
+        lambda tmp_path: [
+            ("TTYPE1", "a", ""),
+            ("TUNIT1", "m", ""),
+            ("TNULL1", 7, ""),
+            ("TTYPE2", "b", ""),
+            ("TUNIT2", "s", ""),
+        ],
+        {
+            "b": ("I", None, "s", None, [7, 8, 9]),
+            "a": ("I", None, "m", 7, [1, None, 3]),
+            "u": ("I", 32768, None, None, [0, 1, 65535]),
+        },
+    ),
     # A repeated name: the readers call the second column COL2.
     "a repeated name": (
         {"a": U16, "COL2": U16},
