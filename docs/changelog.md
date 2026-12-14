@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: 343 fixes, 318 of them with a test shown to fail
+reviews of those fixes: 346 fixes, 321 of them with a test shown to fail
 without the fix. The public API is unchanged but for three additions,
 listed under **Added**. Some reads and writes of valid files now give
 different values, dtypes or cards. Those changes are listed under
@@ -101,8 +101,28 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   of a column named past `TFIELDS` or not named at all. A renamed column no
   longer takes the cards of its old name: rename its `TTYPEn` in the header
   too, or use `TableHDU.rename_column`. A card of a column the header does
-  not name (`TUNIT3` with no `TTYPE3`), and every card of a header without
-  `TTYPEn` cards, still annotates the written column in its place.
+  not name (`TUNIT3` with no `TTYPE3`) still annotates the written column
+  in its place, unless that column is another header column's by name, and
+  so does every card of a header without `TTYPEn` cards.
+- Table writes: a header's `TNULLn` is written only where it is still the
+  null the column is stored with. A `schema=` null, and the null
+  `table.writer` picks for a column with nulls, win over it; a binary
+  table's floating-point column takes none; and a header that gives the
+  column's `TFORMn` (one read from a binary table) keeps it only on a
+  column stored with that type and cell, under that `TZEROn`. 1.4.0 wrote
+  the card over whatever column took the name: an `int16` column's
+  `TNULL1 = -1` made a valid -1 null in an `int32` or float column written
+  in its place (`HDUList`, `insert_hdu` and `replace_hdu` dropped it when
+  the `TFORMn` changed), and `table.writer` stored its nulls as -32768
+  under the header's -1. A binary table takes an ASCII table header's
+  `TNULLn` only when it is an integer, and an ASCII table drops the card
+  of a header integer column written as a floating-point field.
+- ASCII tables: a null field (its text is the column's `TNULLn`) reads as
+  a null from `table.read`, `table.scan` and `where=`, and from
+  `read_torch` as NaN in a floating-point column and, in an integer one,
+  as the `TNULLn` when the column's dtype holds it, else the dtype's
+  minimum. 1.4.0 read whatever the cell's memory held, which changed from
+  run to run.
 - Paths: a name with leading spaces reads, writes and edits the one file
   CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
   created a file whose name began with the spaces. Edits open a plain local
@@ -273,6 +293,7 @@ results that change. The benchmark evidence for this release is published in
 - write: Merge a header's keyword spellings in the replay's one pass
 - table: Realign only a header's column cards, in column order
 - write: Build the write boundary's header without parsing cards
+- table: Name a header's columns once a table write
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -312,6 +333,7 @@ results that change. The benchmark evidence for this release is published in
 - table: Say how a header TZEROn offsets a column
 - tables: Say where a header's column cards and TZEROn go
 - tables: Say where a header's unnamed column cards go
+- tables: Say how to give an offset under a header with TFORMn
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -657,6 +679,9 @@ results that change. The benchmark evidence for this release is published in
 - table: Read a header's (value, comment) pairs and cards before naming
 - table: Name a header's columns past TFIELDS; keep cards set by index
 - schema: Count at most 999 columns from a header's TFIELDS
+- table: Read an ASCII field that matches its TNULLn as a null
+- table: Write a header's TNULLn only as its column's stored null
+- table: Rename a column's TTYPEn wherever the writers find it
 
 ## [1.4.0] — 2026-12-06
 
