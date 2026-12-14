@@ -72,6 +72,17 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   form as an empty HDU with the other cards, and failed on an `HDUList`
   with "No file handle available". Drop the `NAXIS` cards to write such a
   header on an empty HDU.
+- Table writes: a `TZEROn` card in `header=` is the offset of an int8 or
+  unsigned column on every table writer, as a schema `bzero` is. The column
+  stores `value - TZERO`, so uint16 under `TZERO1 = 0` is written as `J`
+  and reads back as int32 with the same values. 1.4.0's `table.write` kept
+  the card but stored the values shifted, so 32768 read back as 0, and
+  `table.writer`, `write(dict)`, `HDUList`, `insert_hdu` and `replace_hdu`
+  dropped the card, so the column read back as uint16. A header that names
+  its columns (`TTYPEn`, as one read from a file does) gives each column
+  the card of its name. A `TZEROn` on any other column is dropped, as 1.4.0
+  did in binary tables; ASCII tables drop it too, where 1.4.0 kept it and
+  read the column back offset by it.
 - Paths: a name with leading spaces reads, writes and edits the one file
   CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
   created a file whose name began with the spaces. Edits open a plain local
@@ -237,6 +248,7 @@ results that change. The benchmark evidence for this release is published in
 - write: Find a header keyword without a scan of every card
 - write: Find header keywords in one pass over the keys
 - table: Skip the written-name fold of a header spelled as written
+- write: Replay a header in one pass unless a keyword has two spellings
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -273,6 +285,7 @@ results that change. The benchmark evidence for this release is published in
 - hdu: Say that an HDU reads a dict or list header when it is built
 - hdu: Note that an empty Header given to an HDU is replaced
 - write: Say that compress= leaves a table HDU uncompressed
+- table: Say how a header TZEROn offsets a column
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -609,6 +622,9 @@ results that change. The benchmark evidence for this release is published in
 - Write a keyword given in two spellings as its later value alone
 - write: Judge an int8 image's scale cards by the value they write
 - table: Take a header's TZEROn on every table writer path
+- table: Take a header's TZEROn by column name when it names its columns
+- table: Check a header's TZEROn only on a column it offsets
+- write: Keep a respelled BZERO in place when BLANK becomes a stored code
 
 ## [1.4.0] — 2026-12-06
 
