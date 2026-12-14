@@ -581,6 +581,18 @@ results that change. The benchmark evidence for this release is published in
 - table: Let extname= replace an EXTNAME card in any key spelling
 - write: Refuse a non-ASCII BSCALE/BZERO/BLANK key instead of dropping it
 - write: Keep a KEY_COMMENT card that is not the comment of its KEY card
+- hdu: List the HDUs of the file torchfits.open opened, not a cached count
+- write: Match table and groups card filters on the keyword written
+- header: Refuse an update_header keyword that is not printable ASCII
+- write: Overlay header= on an image HDU built from a header alone
+- write: Apply PSCALn and PZEROn of random groups in any key spelling
+- Write a convention card in place of its keyword in any spelling
+- write: Read a header-only HDU's NAXIS and XTENSION in any key spelling
+- write: Let the later spelling of a repeated keyword win, as 1.4.0 did
+- table: Keep a hand-built TableHDU header's column cards by position
+- table: Find a table keyword in any spelling the writers write as it
+- write: Read a TableHDU header's TTYPEn and TFORMn in any key spelling
+- table: Write the later spelling of a column card from TableHDU.to_fits
 
 ## [1.4.0] — 2026-12-06
 
