@@ -887,7 +887,14 @@ variable-length character column (`schema={"S": {"format": "PA"}}`, or
 `int8`, `uint16`, `uint32` and `uint64` cells are stored in their dtype's
 offset convention, as a fixed-width column is (`1PB` with `TZERO = -128`;
 `1PI`, `1PJ`, `1PK` with `TZERO` = 2^15, 2^31, 2^63), and read back in
-that dtype.
+that dtype. An Arrow, polars or pandas (Arrow-backed) list column of no
+rows -- a table read with no rows, or sliced to none -- is the column of
+cells of its element type, on every writer and column write (a list of
+`uint16` is `1PI` with `TZERO = 32768`); a list of an element type no FITS
+format holds (strings, `float16`) still asks for `schema=` or `format=`.
+torchfits 1.4.0 raised `ValueError` ("cannot infer a FITS format from an
+empty sequence") on the writers and `TypeError` on `insert_column` and
+`replace_column`.
 
 A variable-length cell is 1-D, on every writer (`table.write`,
 `table.writer`, `torchfits.write`, an `HDUList`, `insert_column`,

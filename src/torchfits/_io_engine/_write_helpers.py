@@ -1422,6 +1422,14 @@ def _arrow_flat_column_values(column: Any) -> Any:
         import numpy
 
         return numpy.array([], dtype="<U1")
+    if (
+        typ is not None
+        and (pa.types.is_list(typ) or pa.types.is_large_list(typ))
+        and len(column) == 0
+    ):
+        no_rows = _arrow_empty_list_cells(pa, typ)
+        if no_rows is not None:
+            return no_rows
     empty_cells = _all_null_list_cells(pa, column)
     if empty_cells is not None:
         return empty_cells
@@ -1429,6 +1437,105 @@ def _arrow_flat_column_values(column: Any) -> Any:
         return column.to_numpy(zero_copy_only=False)
     except conversion_errors:
         return column.to_pylist()
+
+
+@functools.lru_cache(maxsize=1)
+def _empty_cells_type() -> Any:
+    import numpy as np
+
+    class EmptyCells(np.ndarray):
+        """A variable-length column of no rows, of a known element dtype."""
+
+    return EmptyCells
+
+
+def empty_cells(dtype: Any) -> Any:
+    """A variable-length column of no rows whose cells are of *dtype*.
+
+    An Arrow or polars list column of no rows has no cell to type it, so
+    every writer failed ("cannot infer a FITS format from an empty
+    sequence"); this zero-length array of the element dtype is laid out as
+    the column its cells would be (:func:`empty_cells_format`).
+    """
+    import numpy as np
+
+    return np.empty(0, dtype=dtype).view(_empty_cells_type())
+
+
+def is_empty_cells(value: Any) -> bool:
+    """Whether *value* is an :func:`empty_cells` column."""
+    return type(value).__name__ == "EmptyCells" and isinstance(
+        value, _empty_cells_type()
+    )
+
+
+def empty_cells_format(value: Any) -> tuple[str, Optional[int]]:
+    """The TFORM and TZERO of an :func:`empty_cells` column: those of a
+    column of cells of its dtype (int8 / uint16 / uint32 / uint64 cells take
+    their offset convention)."""
+    from .._table._mutation_coerce import _infer_fits_scalar_code
+
+    convention = OFFSET_CONVENTION.get(value.dtype.name)
+    if convention is not None:
+        return f"1P{convention[0]}", int(convention[1])
+    return f"1P{_infer_fits_scalar_code(value)}", None
+
+
+def _arrow_empty_list_cells(pa: Any, typ: Any) -> Any:
+    """An :func:`empty_cells` column for a list column type of numbers or
+    booleans, else None."""
+    import numpy as np
+
+    if typ is None or not (pa.types.is_list(typ) or pa.types.is_large_list(typ)):
+        return None
+    value_type = typ.value_type
+    if not (
+        pa.types.is_integer(value_type)
+        or pa.types.is_floating(value_type)
+        or pa.types.is_boolean(value_type)
+    ):
+        return None
+    cells = empty_cells(np.dtype(value_type.to_pandas_dtype()))
+    try:
+        empty_cells_format(cells)
+    except TypeError:  # an element type no FITS format holds (float16)
+        return None
+    return cells
+
+
+def empty_list_column(value: Any) -> Any:
+    """An Arrow array or a polars or pandas Series that is a list column of
+    no rows as an :func:`empty_cells` column, else None."""
+    package = type(value).__module__.split(".")[0]
+    if package == "pyarrow":
+        try:
+            import pyarrow as pa
+        except ImportError:
+            return None
+        if isinstance(value, (pa.Array, pa.ChunkedArray)) and not len(value):
+            return _arrow_empty_list_cells(pa, value.type)
+        return None
+    if package in ("pandas", "polars") and type(value).__name__ == "Series":
+        return _frame_empty_list_cells(value)
+    return None
+
+
+def _frame_empty_list_cells(series: Any) -> Any:
+    """An :func:`empty_cells` column for a polars or pandas (Arrow-backed)
+    list column of no rows, else None."""
+    if len(series):
+        return None
+    try:
+        import pyarrow as pa
+    except ImportError:
+        return None
+    typ = getattr(getattr(series, "dtype", None), "pyarrow_dtype", None)
+    if typ is None and hasattr(series, "to_arrow"):  # polars
+        try:
+            typ = series.to_arrow().type
+        except Exception:  # polars errors derive from Exception only
+            return None
+    return _arrow_empty_list_cells(pa, typ)
 
 
 def _all_null_list_cells(pa: Any, column: Any) -> Optional[List[Any]]:
@@ -1524,6 +1631,9 @@ def _frame_column(series: Any) -> Any:
     masked = _masked_frame_column(series)
     if masked is not None:
         return masked
+    no_rows = _frame_empty_list_cells(series)
+    if no_rows is not None:
+        return no_rows
     dtype = getattr(series, "dtype", None)
     if str(dtype) == "Null":
         # A polars column of nulls only: None cells, as an Arrow null
@@ -4576,6 +4686,19 @@ def _column_storage(
     dtypes; that dtype's offset convention, for the column or for its
     variable-length cells.
     """
+    if is_empty_cells(value):
+        # A list column of no rows: the column its cells' dtype lays out, or
+        # the caller's format.
+        import numpy as np
+
+        plain = np.asarray(value)
+        if tform is not None:
+            return _Storage(plain)
+        fmt, offset = empty_cells_format(value)
+        if offset is None:
+            return _Storage(plain, infer_format=fmt)
+        stored = plain.astype(CODE_DTYPE[fmt[-1]])
+        return _Storage(stored, fmt[-1], offset if zero is None else zero, fmt)
     width = _string_column_width(value)
     if width is not None:
         # The dtype width is the column's TFORM (inferring from the cells

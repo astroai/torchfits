@@ -12,6 +12,8 @@ from ._cell_shape import flatten_cells
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
     check_column_kind,
+    empty_cells_format,
+    empty_list_column,
     text_bytes_for_format,
     null_only_rows,
     nulls_for_format,
@@ -163,6 +165,7 @@ def insert_column(
         else "binary"
     )
     ascii_table = table_type == "ascii"
+    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
     # Nulls only, which have no type of their own, are the nulls of format=,
     # else blank strings, as table.write writes them (nulls_for_format; a
     # list went in as float64 NaN, and Arrow nulls were refused).
@@ -259,6 +262,27 @@ def insert_column(
     _mutation_cache_barrier(path)
 
 
+def _empty_list_layout(
+    values: Any, format: Optional[str], tscal: Any, tzero: Any
+) -> tuple[Any, Optional[str], Any]:
+    """A list column of no rows (an Arrow array, a polars or pandas Series)
+    with no ``format=`` as the format and TZERO a column of cells of its
+    element dtype takes, as table.write lays it out; any other column as
+    given. It has no cell to type it: an Arrow one was refused ("object
+    dtype"), and a polars one lost its offset (uint16 read back int16)."""
+    if format is not None:
+        return values, format, tzero
+    no_rows = empty_list_column(values)
+    if no_rows is None:
+        return values, format, tzero
+    import numpy as np
+
+    fmt, offset = empty_cells_format(no_rows)
+    if tzero is None and tscal is None:
+        tzero = offset
+    return np.asarray(no_rows), fmt, tzero
+
+
 def replace_column(
     path: str,
     name: str,
@@ -292,6 +316,7 @@ def replace_column(
     num_rows = _naxis2_row_count(header_map, path)
     existing_schema = _extract_table_schema_from_header(header_map, columns)
     existing_meta = dict(existing_schema.get(name, {}))
+    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
     fmt = (
         str(format).strip().upper()
         if format is not None

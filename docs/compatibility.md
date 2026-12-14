@@ -206,6 +206,11 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   writes a polars or Arrow boolean column with nulls as a logical column
   (1.4.0: variable-length cells). `insert_hdu` and `replace_hdu` take a
   NumPy image, as `write()` does; 1.4.0 refused it.
+- An Arrow, polars or pandas list column of no rows (a table read with no
+  rows, or sliced to none) is written as the variable-length column of its
+  element type, by every writer, `insert_column` and `replace_column`.
+  1.4.0 raised `ValueError` ("cannot infer a FITS format from an empty
+  sequence") on the writers and `TypeError` on the column writes.
 - A list of integers keeps them exact on every table writer and in
   `insert_column`: an `int64` column when `int64` holds them, else a
   `uint64` one (under `TZERO = 2**63`), else `ValueError` naming the column.
