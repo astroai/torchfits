@@ -39,7 +39,7 @@ _KEYS = {
     "GROUPS": True,
     "BSCALE": 2.0,
     "BZERO": 5.0,
-    "BLANK": -1,
+    "BLANK": 7,
     "CHECKSUM": "abc",
     "DATASUM": "123",
     "EXTNAME": "SCI",
@@ -268,7 +268,7 @@ def _mismatches(tmp_path, write_with):
         valid, invalid = _spellings(plain)
         for key in valid:
             got = _outcome(tmp_path, lambda p: write_with(p, key, plain, value))
-            if got[:2] != reference[:2]:
+            if got != reference:
                 found.append(f"{key!r}: {got[0]} {got[2][:80]} != {reference[0]}")
         for key in invalid:
             got = _outcome(tmp_path, lambda p: write_with(p, key, plain, value))
@@ -318,7 +318,7 @@ _BASES = {
         ("BUNIT", "adu"),
         ("OBJECT", "M31"),
         ("EXTNAME", "SCI"),
-        ("BLANK", -1),
+        ("BLANK", 7),
     ],
     "table": [
         ("TFIELDS", 3),
@@ -359,7 +359,7 @@ _OTHER = {
     "TDIM3": "(1,2)",
     "BSCALE": 2.0,
     "BZERO": 5.0,
-    "BLANK": -2,
+    "BLANK": 9,
 }
 
 
@@ -373,9 +373,20 @@ def _other(key, value):
     return value + "X"
 
 
-def _full_header_mismatches(tmp_path, write):
+# The full headers a path refuses as given: update_header edits no
+# structural keyword of a table.
+_REFUSED_BASES = {"update-header": {"table", "table-foreign"}}
+
+
+def _full_header_mismatches(tmp_path, write, refused=frozenset()):
     """The full headers whose file changes when one card is respelled, or
-    when a keyword is given again in another spelling with another value."""
+    when a keyword is given again in another spelling with another value.
+
+    A base header the path refuses, but for those named in *refused*, is a
+    finding of its own: every comparison with it held whatever the
+    respelled card wrote (a uint16 image refused ``BLANK = -1`` in every
+    spelling, and a misplaced BZERO went unseen).
+    """
 
     def outcome(cards):
         header = Header([(key, value, "") for key, value in cards])
@@ -384,19 +395,21 @@ def _full_header_mismatches(tmp_path, write):
     found = []
     for name, base in _BASES.items():
         reference = outcome(base)
+        if (reference[0] == "file") == (name in refused):
+            found.append(f"{name}: the header as given: {reference[0]} {reference[2]}")
         for i, (plain, value) in enumerate(base):
             valid, _ = _spellings(plain)
             for key in valid:
                 cards = list(base)
                 cards[i] = (key, value)
-                if outcome(cards)[:2] != reference[:2]:
+                if outcome(cards) != reference:
                     found.append(f"{name}: {plain!r} respelled {key!r}")
             other = _other(plain, value)
             given = list(base)
             given[i] = (plain, other)
             expected = outcome(given)
             for key in valid:
-                if outcome([*base, (key, other)])[:2] != expected[:2]:
+                if outcome([*base, (key, other)]) != expected:
                     found.append(f"{name}: {plain!r} then {key!r} = {other!r}")
     table = _BASES["table"]
     for plain, value in _KEYS.items():
@@ -405,14 +418,16 @@ def _full_header_mismatches(tmp_path, write):
         expected = outcome([(plain, other), *rest])
         for key in _spellings(plain)[0]:
             got = outcome([(plain, value), *rest, (key, other)])
-            if got[:2] != expected[:2]:
+            if got != expected:
                 found.append(f"table: {plain!r} then {key!r} = {other!r}")
     return found
 
 
 @pytest.mark.parametrize("how", sorted(_PATHS))
 def test_every_spelling_of_a_card_in_a_full_header_writes_the_same_file(tmp_path, how):
-    found = _full_header_mismatches(tmp_path, _PATHS[how])
+    found = _full_header_mismatches(
+        tmp_path, _PATHS[how], _REFUSED_BASES.get(how, frozenset())
+    )
     assert not found, "\n".join(found)
 
 
