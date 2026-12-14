@@ -117,12 +117,15 @@ def _tfields_count(header: Mapping[str, Any]) -> int:
 
 
 def _kw_lookup(header: Mapping[str, Any]) -> Callable[[str], Any]:
-    """Return a case-insensitive FITS keyword getter for ``header``.
+    """Return a FITS keyword getter for ``header`` that finds a keyword in
+    any spelling the writers write as it.
 
-    Exact-case ``dict.get`` first (the hot path).  A miss folds the mapping to
-    uppercase once so case-variant keyword spellings still resolve: FITS
-    keywords are case-insensitive, and dropping a lowercase ``TZERO``/``TNULL``
-    silently changes dtype / null interpretation.
+    Exact ``dict.get`` first (the hot path).  A miss folds the mapping once to
+    the names the writers write (:func:`written_key_name`), so a lowercase,
+    padded or ``HIERARCH`` spelling still resolves: dropping a lowercase
+    ``TZERO``/``TNULL`` silently changes dtype / null interpretation, and a
+    padded ``TTYPE1`` (folded to upper case only) was not found, so
+    ``TableHDU.to_fits`` dropped the cards of the column it names.
     """
     folded: dict[str, Any] | None = None
 
@@ -132,7 +135,7 @@ def _kw_lookup(header: Mapping[str, Any]) -> Callable[[str], Any]:
             return val
         nonlocal folded
         if folded is None:
-            folded = {str(k).upper(): v for k, v in header.items()}
+            folded = {written_key_name(k): v for k, v in header.items()}
         return folded.get(key)
 
     return get

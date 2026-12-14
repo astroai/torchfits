@@ -596,3 +596,30 @@ def test_a_table_hdu_keeps_column_cards_given_by_position(tmp_path, key):
     written = torchfits.read_header(out, hdu=1)
     assert (written.get("TDIM3"), written.get("TUNIT3")) == ("(2)", "km")
     assert torchfits.read(out, hdu=1)["c"].tolist() == data["c"].tolist()
+
+
+@pytest.mark.parametrize("key", ["TTYPE1", "ttype1", " TTYPE1", "HIERARCH TTYPE1"])
+def test_a_table_hdu_names_its_columns_from_a_ttype_in_any_spelling(tmp_path, key):
+    # TableHDU.to_fits names the header's columns from its TTYPEn cards to
+    # renumber their cards. A padded or HIERARCH TTYPE1 was not found (the
+    # lookup folded the letter case only), so column 1 was "COL1", a column
+    # not written, and its TUNIT1 and TNULL1 were dropped (1.4.0 did the
+    # same).
+    from torchfits.hdu import TableHDU
+
+    data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
+    header = torchfits.Header(
+        [
+            ("TFIELDS", 2, ""),
+            (key, "a", ""),
+            ("TFORM1", "1I", ""),
+            ("TUNIT1", "km", ""),
+            ("TNULL1", -9, ""),
+            ("TTYPE2", "b", ""),
+            ("TFORM2", "1D", ""),
+        ]
+    )
+    out = str(tmp_path / "t.fits")
+    TableHDU(dict(data), header=header).to_fits(out)
+    written = torchfits.read_header(out, hdu=1)
+    assert (written.get("TUNIT1"), written.get("TNULL1")) == ("km", -9)
