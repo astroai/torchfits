@@ -559,7 +559,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `header` | `dict` or `None` | `None` | FITS header key-value pairs (a repeated keyword is written as [`write()`](api-core-io.md#write) writes it) |
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`, overriding an `EXTNAME` there). With neither, the HDU is named `Table` |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
-| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector, N-D or variable-length cells (or a `P`/`Q` `schema=` format), `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
+| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one value per cell, or a null, which it stores as the column's `TNULLn` text (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)): infinite values, vector, N-D or variable-length cells (or a `P`/`Q` `schema=` format), `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. For a batch stream the first batch with rows fixes each column's scale (see [`table.writer()`](#tablewriter)). |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
 | `compress` | `bool`, `str` or `dict` | `False` | Write a [tile-compressed table](#tile-compressed-tables) (`ZTABLE`, what `fpack -table` writes): `True` picks fpack's codec per column, `"GZIP_1"` / `"GZIP_2"` / `"RICE_1"` applies one codec wherever the column type allows it, `{"FLUX": "GZIP_2"}` sets columns one by one. Binary tables only. |
@@ -581,7 +581,8 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 - A `tnull` that is not an integer (or an integer string), and a `bscale` /
   `bzero` that is not a finite number, raise `ValueError` naming the field;
   so do the `tnull=` / `tscal=` / `tzero=` arguments of `insert_column` and
-  `replace_column`.
+  `replace_column`. An ASCII table's `tnull` is the text of its null fields
+  and may be any text, such as `'NULL'`.
 - A `TZEROn` card in `header=` is the offset of an `int8` or unsigned
   column in a binary table, as `bzero` is: the column stores
   `value - TZERO`, so `uint16` under `TZERO1 = 0` is written as `J`. A
@@ -735,6 +736,41 @@ offset convention, as a fixed-width column is (`1PB` with `TZERO = -128`;
 `1PI`, `1PJ`, `1PK` with `TZERO` = 2^15, 2^31, 2^63), and read back in
 that dtype.
 
+### Nulls in an ASCII table
+
+An ASCII table (`table_type="ascii"`) stores a null as its column's
+`TNULLn` text, left-justified in the field and padded with blanks, as
+CFITSIO's `fits_write_col_null` writes it (FITS 4.0, section 7.2.2). Every
+writer of an ASCII table writes the null cells of a numeric column so:
+`table.write`, `table.writer`, `append_rows`, `insert_rows` and
+`update_rows` (and an omitted column of `append_rows` / `insert_rows`),
+`insert_column` and `replace_column`. A cell is null when the input marks
+it (a NaN in a floating-point column, and for `table.write` and
+`table.writer` a masked element or an Arrow null) or holds what the readers
+return for a null field: the column's `TNULLn` when it is an integer, or
+under any other `TNULLn` a signed dtype's minimum, which
+[`read_torch`](#tableread_torch) gives such a field in an integer column. A
+table read with `read_torch` or `table.read` and written back under its
+header keeps its null fields.
+
+The `TNULLn` is the column's `null`/`tnull` in `schema=` (or the `tnull=`
+of `insert_column` / `replace_column`), else the column's `TNULLn` card in
+`header=`, else, for the row mutations, the column's card in the file.
+
+- An integer column with nulls and no `TNULLn` gets one, as
+  [`table.writer`](#tablewriter) picks it: the dtype's most negative value
+  (the largest for an unsigned dtype), else the other extreme, else a value
+  just outside the range of its other cells. It keeps its `Iw` field.
+- A floating-point column with nulls and no `TNULLn` raises `ValueError`:
+  give it one (`schema={"FLUX": {"null": "NULL"}}`), or write a binary
+  table, which stores NaN.
+- A `TNULLn` longer than the column's field (`'NULL'` in an `I3` field)
+  raises `ValueError`.
+- An infinite value raises `ValueError`: no ASCII field reads back as one.
+
+Each refusal comes before anything is written. `astropy.io.fits` reads a
+null field as NaN in a floating-point column and as 0 in an integer one.
+
 ---
 
 ## `table.writer()`
@@ -800,7 +836,9 @@ with torchfits.table.writer(
   if an 8- or 16-bit column uses every value). A later batch holding that
   value raises `ValueError` (it would read back as null), and so does a null
   in a column whose first batch had none (the column was laid out without a
-  `TNULL`; pass `schema=` for it). Vector and N-D cells keep their fixed
+  `TNULL`; pass `schema=` for it). In an ASCII table nulls are the
+  column's `TNULLn` text (see
+  [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Vector and N-D cells keep their fixed
   `TFORM` under the same rules: null elements (and every element of a null
   cell) are stored as NaN in float columns and as the column's `TNULL` in
   integer ones, and boolean nulls (in any batch) as FITS logical nulls,
@@ -1088,7 +1126,10 @@ keyword `row=` (0-based insert index; no default).
 `append_rows` / `insert_rows` accept a subset of the columns. On a binary
 table an omitted column is filled with its undefined value: `TNULL` for an
 integer column that has one (stored as-is, so it reads back as null whatever
-its `TSCAL` / `TZERO`), NaN for a floating-point or complex column. Other
+its `TSCAL` / `TZERO`), NaN for a floating-point or complex column. On an
+ASCII table an omitted numeric column that has a `TNULLn` gets null fields
+(its `TNULLn` text), and a NaN written to an ASCII column is a null field
+too (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Other
 omitted columns get zeros (blank strings, empty variable-length arrays).
 
 `update_rows`, `append_rows` and `insert_rows` raise `ValueError`, before

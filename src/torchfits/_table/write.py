@@ -154,6 +154,13 @@ def _write_single_table(
     # Nulls in vector / N-D Arrow cells: NaN or a TNULL sentinel, so the
     # column keeps its fixed TFORM instead of turning variable-length.
     data, schema = fill_table_cell_nulls(data, schema)
+    table_kind = str(table_type).lower().strip()
+    if table_kind == "ascii":
+        from .._io_engine._write_helpers import arrow_integer_nulls_masked
+
+        # An integer column with nulls keeps its integer field (the binary
+        # writer widens it to float64).
+        data = arrow_integer_nulls_masked(data)
     data = _normalize_table_input(data)
     if not isinstance(data, dict) or not data:
         raise ValueError(
@@ -163,7 +170,6 @@ def _write_single_table(
 
     # Booleans with nulls (any cell shape) before cells are shaped for TDIM.
     data = encode_logical_nulls(data)
-    table_kind = str(table_type).lower().strip()
     if table_kind not in {"binary", "ascii"}:
         raise ValueError("table_type must be 'binary' or 'ascii'")
     if schema is not None and not isinstance(schema, dict):
@@ -689,9 +695,9 @@ def _extract_table_schema_from_header(
             meta["dim"] = str(tdim)
         tnull = header_map.get(f"TNULL{idx}")
         if tnull is not None and _text_tnull(header_map, tnull):
-            # An ASCII null string ('NULL') is not a schema null, which is a
-            # stored integer: _rewrite_table_header carries its card instead.
-            pass
+            # An ASCII null string ('NULL'): the text the writer writes the
+            # column's null fields as (_rewrite_table_header keeps its card).
+            meta["tnull"] = str(tnull)
         elif tnull is not None:
             # Unsigned columns are read back as values (raw + TZERO); the
             # writer moves their TNULL by the same offset, so hand it over in

@@ -164,18 +164,19 @@ def _write_ascii(path, data, *, stream, **kw):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "column",
+    "column, match",
     [
-        np.array([1.0, np.nan]),
-        np.array([1.0, np.inf], dtype=np.float32),
-        torch.tensor([1.0, float("nan")]),
-        [1.0, float("-inf")],
+        # A NaN is a null, the column's TNULLn text: refused without one.
+        (np.array([1.0, np.nan]), "no TNULLn"),
+        (np.array([1.0, np.inf], dtype=np.float32), "infinite"),
+        (torch.tensor([1.0, float("nan")]), "no TNULLn"),
+        ([1.0, float("-inf")], "infinite"),
     ],
     ids=["nan64", "inf32", "tensor", "list"],
 )
-def test_ascii_table_refuses_non_finite(tmp_path, stream, column):
+def test_ascii_table_refuses_non_finite(tmp_path, stream, column, match):
     path = tmp_path / "t.fits"
-    with pytest.raises(ValueError, match="NaN or infinite"):
+    with pytest.raises(ValueError, match=match):
         _write_ascii(str(path), {"a": column}, stream=stream)
     assert not path.exists()
 

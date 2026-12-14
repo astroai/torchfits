@@ -2410,14 +2410,18 @@ _SCHEMA_NUMERIC_FIELDS = {
 }
 
 
-def _validate_schema_numerics(name: str, meta: Dict[str, Any]) -> None:
+def _validate_schema_numerics(
+    name: str, meta: Dict[str, Any], *, ascii_table: bool = False
+) -> None:
     """Reject a non-numeric TNULL/TSCAL/TZERO before the native writer sees it.
 
     ``null``/``tnull`` must be an integer (or an integer string, as header
     cards give it) within int64, or within uint64 when it is a value of an
     unsigned column (:func:`_check_stored_tnull` checks the stored card once
-    the column's layout is known); ``bscale``/``bzero`` must be a number or a
-    numeric string. The native writer only raised an unnamed RuntimeError.
+    the column's layout is known); in an ASCII table (*ascii_table*) it may
+    be any string, the text of a null field. ``bscale``/``bzero`` must be a
+    number or a numeric string. The native writer only raised an unnamed
+    RuntimeError.
     """
     import numbers
 
@@ -2428,6 +2432,8 @@ def _validate_schema_numerics(name: str, meta: Dict[str, Any]) -> None:
         what = f"{field}={value!r} ({card}) for column {name!r}"
         if isinstance(value, bool):
             raise ValueError(f"{what} must be a number, not a bool")
+        if card == "TNULL" and ascii_table and isinstance(value, str):
+            continue
         if card == "TNULL":
             parsed: Any = None
             if isinstance(value, numbers.Integral):
@@ -2454,15 +2460,18 @@ def _validate_schema_numerics(name: str, meta: Dict[str, Any]) -> None:
                 raise ValueError(f"{what} must be a finite number")
 
 
-def _check_stored_tnull(name: str, meta: Dict[str, Any]) -> None:
+def _check_stored_tnull(
+    name: str, meta: Dict[str, Any], *, ascii_table: bool = False
+) -> None:
     """Reject a TNULL card value outside int64 (the native card type).
 
     Runs after unsigned-convention columns moved their TNULL to the stored
     domain, so only a value no column dtype can hold is left to fail here.
+    An ASCII table's string TNULL is text (*ascii_table*): written as given.
     """
     for key in ("null", "tnull"):
         value = meta.get(key)
-        if value is None:
+        if value is None or (ascii_table and isinstance(value, str)):
             continue
         stored = int(str(value).strip()) if isinstance(value, str) else int(value)
         if not INT64_MIN <= stored <= INT64_MAX:
@@ -2554,6 +2563,263 @@ def _warn_clipped_string_columns(
             )
 
 
+def _ascii_integer_tform(dtype: Any) -> str:
+    """The ``Iw`` field an integer column of *dtype* is written in, in an
+    ASCII table (:func:`ascii_integer_storage`)."""
+    import numpy as np
+
+    storage = ascii_integer_storage(np.dtype(dtype).name)
+    return "I20" if storage is None else storage[1]
+
+
+def _ascii_tnull_text(value: Any) -> str:
+    """The text an ASCII table's ``TNULLn`` card holds for *value*: CFITSIO
+    drops a string's trailing blanks (its leading ones are part of it)."""
+    import numbers
+
+    if isinstance(value, str):
+        return value.rstrip(" ")
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    return str(value)
+
+
+def pick_integer_tnull(values: Any, dtype: Any) -> Optional[int]:
+    """A ``TNULL`` for an integer column with nulls, whose other values are
+    *values* (a NumPy array of *dtype*), as ``table.writer`` picks one: the
+    dtype's most negative value (largest for unsigned types), or the other
+    extreme, or a value just outside the values' range -- the first no value
+    uses -- else, for an 8- or 16-bit dtype, the smallest unused one. None
+    when the values use every value of the dtype."""
+    import numpy as np
+
+    info = np.iinfo(dtype)
+    values = np.asarray(values)
+    candidates = [info.max, info.min] if info.min == 0 else [info.min, info.max]
+    if values.size:
+        candidates += [int(values.min()) - 1, int(values.max()) + 1]
+    for value in candidates:
+        if info.min <= value <= info.max and not bool((values == value).any()):
+            return int(value)
+    if info.bits <= 16:
+        free = np.setdiff1d(
+            np.arange(info.min, info.max + 1, dtype=np.int64), np.unique(values)
+        )
+        if free.size:
+            return int(free[0])
+    return None
+
+
+def _integer_tnull(tnull: Any, dtype: Any) -> Optional[int]:
+    """*tnull* as an integer of integer *dtype*: the value whose fields an
+    ASCII table's readers take for null; None for a null string such as
+    ``'NULL'`` (or an integer *dtype* cannot hold)."""
+    import numpy as np
+
+    if tnull is None:
+        return None
+    text = tnull if isinstance(tnull, str) else str(tnull)
+    if _ASCII_INTEGER_TNULL_RE.fullmatch(text) is None:
+        return None
+    info = np.iinfo(dtype)
+    value = int(text)
+    return value if info.min <= value <= info.max else None
+
+
+def _ascii_null_cells(
+    table_dict: Dict[str, Any],
+    schema: Dict[str, Dict[str, Any]],
+    header: Any,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """The null cells of the numeric columns of an ASCII-table write.
+
+    An ASCII table (``XTENSION = 'TABLE'``) stores a null as its column's
+    ``TNULLn`` text. A floating-point column's null cells are its NaN (and
+    masked) elements. An integer column given as a masked array (an Arrow
+    column with nulls is one by now, :func:`arrow_integer_nulls_masked`)
+    has its masked elements; any other holds the values torchfits reads a
+    null field of the column as (``read_torch``): under an integer
+    ``TNULLn`` its dtype holds, that integer, and under any other ``TNULLn``
+    a signed dtype's minimum (:func:`fits_schema.ascii_null_field_value`).
+
+    The ``TNULLn`` is the schema's ``null``/``tnull``, else the header's card
+    for the column (*header* aligned to the columns), unless the header's
+    card would not be written with the column (:func:`_stale_tnull_keys`) or
+    is an integer that a valid value of a column marking its nulls holds
+    (the stored null of the column the header was read with): then the
+    column gets one of its own, as ``table.writer`` picks one
+    (:func:`pick_integer_tnull`). So does an integer column with nulls and
+    no ``TNULLn``; a floating-point one, and a ``TNULLn`` that does not fit
+    the column's field, are refused. Returns *table_dict* with every null
+    cell 0 (the value checks and storage conversions that follow see values
+    only) and the null mask of each column that has nulls, for
+    :func:`_ascii_null_payload`.
+    """
+    import numpy as np
+
+    tnull_keys = frozenset(f"TNULL{n}" for n in range(1, len(table_dict) + 1))
+    cards = _as_card_header(header)
+    header_tnulls = written_values(cards, tnull_keys) if cards else {}
+    if header_tnulls:
+        stale = _stale_tnull_keys(
+            {int(key[5:]) for key in header_tnulls},
+            table_dict,
+            schema,
+            header,
+            ascii_table=True,
+        )
+        header_tnulls = {k: v for k, v in header_tnulls.items() if k not in stale}
+    out = dict(table_dict)
+    masks: Dict[str, Any] = {}
+    for colnum, (name, value) in enumerate(table_dict.items(), 1):
+        col_name = str(name)
+        mask: Any = None
+        if isinstance(value, np.ma.MaskedArray):
+            mask = np.ma.getmaskarray(value)
+            data = np.asarray(value.data)
+        elif is_tensor(value):
+            data = value.detach().cpu().numpy()
+        elif isinstance(value, np.ndarray):
+            data = value
+        elif isinstance(value, (list, tuple)) and not _has_array_cells(value):
+            try:
+                data = np.asarray(value)
+            except (ValueError, TypeError):
+                continue  # the checks that follow name what is wrong
+        else:
+            continue
+        if data.ndim != 1 or data.dtype.kind not in "iuf":
+            continue
+        marked = mask is not None
+        meta = schema.setdefault(col_name, {})
+        given = next(
+            (meta[k] for k in ("null", "tnull") if meta.get(k) is not None), None
+        )
+        tnull = given if given is not None else header_tnulls.get(f"TNULL{colnum}")
+        if data.dtype.kind == "f":
+            nan = np.isnan(data)
+            mask = nan if mask is None else (mask | nan)
+        elif tnull is not None and not marked:
+            sentinel = _integer_tnull(tnull, data.dtype)
+            if sentinel is None and data.dtype.kind == "i":
+                sentinel = int(np.iinfo(data.dtype).min)
+            if sentinel is not None:
+                mask = data == sentinel
+        if mask is None or not bool(mask.any()):
+            if isinstance(value, np.ma.MaskedArray):
+                out[name] = np.array(data)
+            continue
+        stored_null = _integer_tnull(tnull, data.dtype) if marked else None
+        if (
+            given is None
+            and stored_null is not None
+            and bool((data[~mask] == stored_null).any())
+        ):
+            # The header's integer TNULLn is a valid value of this column,
+            # which marks its nulls: the column gets a TNULLn of its own.
+            tnull = None
+        if tnull is None:
+            if data.dtype.kind == "f":
+                raise ValueError(
+                    f"column {col_name!r} has null values, which an ASCII table "
+                    "stores as the column's TNULLn text, and the column has no "
+                    f"TNULLn; give it one (schema={{{col_name!r}: {{'null': "
+                    "'NULL'}}) or write a binary table (table_type='binary')"
+                )
+            tnull = pick_integer_tnull(data[~mask], data.dtype)
+            if tnull is None:
+                raise ValueError(
+                    f"column {col_name!r} has null values and uses every "
+                    f"{data.dtype} value; pass schema={{{col_name!r}: "
+                    "{'null': 'NULL'}} to store them"
+                )
+        if given is None:
+            # The TNULLn the null fields hold is the column's, whatever the
+            # header's card becomes on the way to the file.
+            meta["null"] = tnull
+        text = _ascii_tnull_text(tnull)
+        field = _ascii_field_width(meta, data.dtype)
+        if field is not None and len(text) > field:
+            raise ValueError(
+                f"column {col_name!r}: its TNULLn {text!r} ({len(text)} "
+                f"characters) does not fit its {field}-character field, so a "
+                "null cannot be written; give the column a shorter TNULLn or a "
+                "wider field (schema 'format')"
+            )
+        filled = np.array(data, copy=True)
+        filled[mask] = 0
+        out[name] = filled
+        masks[col_name] = mask
+    return out, masks
+
+
+def arrow_integer_nulls_masked(data: Any) -> Any:
+    """*data* with each integer Arrow column that has nulls as a NumPy masked
+    array (0 under the mask), for an ASCII-table write: the one-shot binary
+    writer widens such a column to float64 (NaN at the nulls), while an ASCII
+    table keeps its integer field and writes the nulls as TNULLn text
+    (:func:`_ascii_null_cells`). Any other input comes back as given."""
+    try:
+        import pyarrow as pa
+    except ImportError:
+        return data
+    if not isinstance(data, (pa.Table, pa.RecordBatch)):
+        return data
+    if not any(
+        pa.types.is_integer(f.type) and data.column(i).null_count
+        for i, f in enumerate(data.schema)
+    ):
+        return data
+    import numpy as np
+
+    out: Dict[str, Any] = {}
+    for i, field in enumerate(data.schema):
+        column = data.column(i)
+        if pa.types.is_integer(field.type) and column.null_count:
+            if isinstance(column, pa.ChunkedArray):
+                column = column.combine_chunks()
+            values = column.fill_null(0).to_numpy(zero_copy_only=False)
+            mask = column.is_null().to_numpy(zero_copy_only=False)
+            out[field.name] = np.ma.MaskedArray(values, mask=np.asarray(mask, bool))
+        else:
+            out[field.name] = _arrow_column_values(column, field)
+    return out
+
+
+def _ascii_field_width(meta: Dict[str, Any], dtype: Any) -> Optional[int]:
+    """The width of the field an ASCII-table column of *dtype* is written in:
+    the schema's ``format`` if it gives one, else the one the writer derives."""
+    import numpy as np
+
+    fmt = meta.get("format", meta.get("tform"))
+    if fmt is None:
+        dtype = np.dtype(dtype)
+        if dtype.kind == "f":
+            fmt = "E15.7" if dtype.itemsize == 4 else "E25.15"
+        else:
+            fmt = _ascii_integer_tform(dtype)
+    match = re.match(r"\s*[A-Za-z](\d+)", str(fmt))
+    return int(match.group(1)) if match else None
+
+
+def _ascii_null_payload(value: Any, mask: Any, meta: Dict[str, Any]) -> Any:
+    """Column *value* (null cells 0) with a NaN at each null cell: what the
+    native writers write as the column's TNULLn text. An integer column
+    keeps its integer field (``Iw``): its values go as float64, exact up to
+    ``ASCII_INT_EXACT``, which CFITSIO formats them through in any case."""
+    import numpy as np
+
+    data = np.asarray(value)
+    if data.dtype.kind in "iu":
+        if meta.get("format", meta.get("tform")) is None:
+            meta["format"] = _ascii_integer_tform(data.dtype)
+        payload = data.astype(np.float64)
+    else:
+        payload = np.array(data, copy=True)
+    payload[mask] = np.nan
+    return payload
+
+
 def _check_ascii_table_columns(
     table_dict: Dict[str, Any], schema: Dict[str, Dict[str, Any]]
 ) -> None:
@@ -2561,9 +2827,11 @@ def _check_ascii_table_columns(
 
     Its cells are single values in fixed-width text: a vector or N-D cell
     (CFITSIO wrote its elements as extra rows) and a ``TDIM`` are not part
-    of the format, a NaN or infinity is written as text that no FITS reader
-    -- torchfits included -- can parse back, and an integer past 2**53 is
-    rounded (``ASCII_INT_EXACT``). A binary table stores all of them.
+    of the format, an infinity is written as text that no FITS reader --
+    torchfits included -- can parse back, and an integer past 2**53 is
+    rounded (``ASCII_INT_EXACT``). A binary table stores all of them. (A
+    NaN is a null, written as the column's ``TNULLn`` text:
+    :func:`_ascii_null_cells` runs first.)
     """
     import numpy as np
 
@@ -2592,20 +2860,19 @@ def _check_ascii_table_columns(
                 f"cells of shape {tuple(shape[1:])}{hint}"
             )
         if is_tensor(value):
-            bad = value.is_floating_point() and not bool(torch.isfinite(value).all())
+            bad = value.is_floating_point() and bool(torch.isinf(value).any())
         elif isinstance(value, np.ndarray):
-            bad = value.dtype.kind == "f" and not bool(np.isfinite(value).all())
+            bad = value.dtype.kind == "f" and bool(np.isinf(value).any())
         elif isinstance(value, (list, tuple)):
             bad = any(
-                isinstance(v, (float, np.floating)) and not math.isfinite(v)
-                for v in value
+                isinstance(v, (float, np.floating)) and math.isinf(v) for v in value
             )
         else:
             continue
         if bad:
             raise ValueError(
-                f"column {name!r}: an ASCII table cannot store NaN or infinite "
-                f"values (they read back as unparseable text){hint}"
+                f"column {name!r}: an ASCII table cannot store infinite values "
+                f"(no field reads back as one){hint}"
             )
         if _past_ascii_int_exact(value):
             raise ValueError(
@@ -2997,8 +3264,10 @@ def _prepare_unsigned_table_data_for_write(
         str(name): dict(meta or {}) for name, meta in (schema or {}).items()
     }
     for col_name, meta in prepared_schema.items():
-        _validate_schema_numerics(col_name, meta)
+        _validate_schema_numerics(col_name, meta, ascii_table=ascii_table)
+    null_masks: Dict[str, Any] = {}
     if ascii_table:
+        table_dict, null_masks = _ascii_null_cells(table_dict, prepared_schema, header)
         _check_ascii_table_columns(table_dict, prepared_schema)
     changed = False
     if zeros is None:
@@ -3038,8 +3307,14 @@ def _prepare_unsigned_table_data_for_write(
             if meta.get(key) is not None:
                 meta[key] = _stored_tnull(col_name, meta[key], storage.code, offset)
 
+    for col_name, mask in null_masks.items():
+        out[col_name] = _ascii_null_payload(
+            out[col_name], mask, prepared_schema[col_name]
+        )
+        changed = True
+
     for col_name, meta in prepared_schema.items():
-        _check_stored_tnull(col_name, meta)
+        _check_stored_tnull(col_name, meta, ascii_table=ascii_table)
 
     if schema is None and not changed:
         return out, None, False

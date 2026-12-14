@@ -220,6 +220,17 @@ float. `fits_schema.decoded_tnull` gives the Python side the same values, so
 CFITSIO's own test, a prefix compare with the first 17 characters of the
 `TNULLn`, is not used.
 
+Writes take the same rule back (`ascii_null_write.h`). The Python side
+(`_write_helpers._ascii_null_cells`) finds a column's null cells (NaN,
+masked or Arrow nulls, and the values a null field reads as), picks a
+`TNULLn` for an integer column that has none, refuses what cannot be
+written, and hands the writer a `float64` payload with NaN at each null.
+`write_table_hdu` and the row writes (`table_ops.cpp`) write the values,
+then overwrite each null cell's field with the `TNULLn` text, left-justified
+and blank-padded (`fits_write_tblbytes`), as `fits_write_col_null` lays it
+out. CFITSIO alone would format the NaN as the text `nan`, which no reader
+parses back.
+
 ### Column-by-column path
 
 Uses `fits_read_col` per binary-table column. Handles VLA, BIT and complex

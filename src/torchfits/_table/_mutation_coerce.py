@@ -530,6 +530,15 @@ def _normalize_mutation_rows(
             # applied TSCAL/TZERO to it, so the row did not read back null.
             normalized[col_name] = None
             continue
+        if (
+            not binary_table
+            and tnull_map.get(col_name) is not None
+            and not tform.strip().upper().startswith("A")
+        ):
+            # An ASCII field's null is its TNULLn text, which the native
+            # writer writes (as text: no TSCAL/TZERO applies to it).
+            normalized[col_name] = None
+            continue
         default_value = _default_table_column_values(
             col_name,
             tform,

@@ -112,10 +112,15 @@ def insert_column(
     path = edit_path(path)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
-    _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
     target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(
         path, hdu, in_place=False
+    )
+    # An ASCII table's TNULL may be any text (the field a null holds).
+    _validate_schema_numerics(
+        name,
+        {"tnull": tnull, "tscal": tscal, "tzero": tzero},
+        ascii_table=not _is_binary_table(header_map),
     )
     if name in columns:
         raise ColumnExistsError.for_names(
@@ -208,10 +213,14 @@ def replace_column(
     path = edit_path(path)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
-    _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
     target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(
         path, hdu, in_place=False
+    )
+    _validate_schema_numerics(
+        name,
+        {"tnull": tnull, "tscal": tscal, "tzero": tzero},
+        ascii_table=not _is_binary_table(header_map),
     )
     if name not in columns:
         raise UnknownColumnError.for_names(

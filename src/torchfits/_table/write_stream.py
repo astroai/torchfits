@@ -541,11 +541,14 @@ class _StreamTableWriter(TableWriter):
                 return meta[key]
         return None
 
-    def _null_sentinel(self, name: str, col: Any) -> int:
+    def _null_sentinel(
+        self, name: str, col: Any, header_tnull: Optional[int] = None
+    ) -> int:
         """TNULL for the nulls of integer Arrow column ``col``.
 
         The schema's ``tnull`` when given; else the one this writer chose for
-        the column; else (first batch only) a new one: the dtype's most
+        the column; else (first batch only) a new one: *header_tnull* (an
+        ASCII stream's header card for the column), or the dtype's most
         negative value (largest for unsigned types), or the other extreme,
         or a value just outside the batch's range -- the first that no
         non-null value of the batch uses.
@@ -561,7 +564,7 @@ class _StreamTableWriter(TableWriter):
         bounds = pc.min_max(col)
         lo, hi = bounds["min"].as_py(), bounds["max"].as_py()
         extremes = (info.max, info.min) if info.min == 0 else (info.min, info.max)
-        candidates = list(extremes)
+        candidates = ([] if header_tnull is None else [header_tnull]) + list(extremes)
         if lo is not None:
             candidates += [lo - 1, hi + 1]
         for value in candidates:
@@ -580,6 +583,20 @@ class _StreamTableWriter(TableWriter):
                 self._auto_tnull[name] = int(free[0])
                 return int(free[0])
         _raise_tnull_exhausted(name, col.type)
+
+    def _ascii_tnull(self, name: str, names: list[str]) -> Any:
+        """The TNULLn of column *name* of an ASCII stream: the schema's
+        ``null``/``tnull``, else the header's card for the column (the
+        header aligned to the batch's columns *names*); None without one."""
+        from .._io_engine._write_helpers import _aligned_table_header, _as_card_header
+        from .._hdu.card import written_values
+
+        tnull = self._user_tnull(name)
+        if tnull is None and self._caller_header and name in names:
+            key = f"TNULL{names.index(name) + 1}"
+            cards = _as_card_header(_aligned_table_header(self._caller_header, names))
+            tnull = written_values(cards, frozenset({key})).get(key)
+        return tnull
 
     def _known_tnull(self, name: str) -> Optional[int]:
         """The TNULL of column *name*: the schema's, else the one this writer
@@ -692,7 +709,11 @@ class _StreamTableWriter(TableWriter):
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        from .._io_engine._write_helpers import _arrow_column_values
+        from .._io_engine._write_helpers import (
+            _arrow_column_values,
+            arrow_integer_nulls_masked,
+        )
+        from ..fits_schema import _ASCII_INTEGER_TNULL_RE
 
         names = [str(n) for n in batch.column_names]
         if len(set(names)) != len(names):
@@ -706,8 +727,24 @@ class _StreamTableWriter(TableWriter):
                 col = self._fill_vector_nulls(name, col)
             elif pa.types.is_integer(typ):
                 self._check_auto_tnull(name, col)
+                header_tnull = None
+                if col.null_count and self._ascii:
+                    tnull = self._ascii_tnull(name, names)
+                    if tnull is not None and (
+                        _ASCII_INTEGER_TNULL_RE.fullmatch(str(tnull)) is None
+                    ):
+                        # A null string such as 'NULL': the null fields are
+                        # written as its text (_ascii_null_cells).
+                        out[name] = arrow_integer_nulls_masked(pa.table({name: col}))[
+                            name
+                        ]
+                        continue
+                    if tnull is not None and self._user_tnull(name) is None:
+                        # The header's card: the column's TNULL unless a
+                        # valid value of the first batch holds it.
+                        header_tnull = int(str(tnull))
                 if col.null_count:
-                    tnull = self._null_sentinel(name, col)
+                    tnull = self._null_sentinel(name, col, header_tnull)
                     col = pc.fill_null(col, pa.scalar(int(tnull), type=typ))
             if len(col) == 0 and (
                 pa.types.is_string(typ)
@@ -892,7 +929,12 @@ class _StreamTableWriter(TableWriter):
             self._header = _write_boundary_header(aligned)
         self._zeros = _caller_zeros(self._caller_header, list(flat))
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(
-            flat, self._schema, ascii_table=self._ascii, zeros=self._zeros
+            flat,
+            self._schema,
+            ascii_table=self._ascii,
+            zeros=self._zeros,
+            # An ASCII column's TNULLn: the text its null fields are written as.
+            header=self._caller_header if self._ascii else None,
         )
         # A schema (the caller's, or the TDIM of N-D cells) may lay out what
         # the native writer would not infer on its own.
@@ -1046,7 +1088,11 @@ class _StreamTableWriter(TableWriter):
         # stores every batch alike. Looked up again per batch, a header of
         # many cards was searched for every batch.
         prepared, _, _ = _prepare_unsigned_table_data_for_write(
-            cols, self._schema, ascii_table=self._ascii, zeros=self._zeros
+            cols,
+            self._schema,
+            ascii_table=self._ascii,
+            zeros=self._zeros,
+            header=self._caller_header if self._ascii else None,
         )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():

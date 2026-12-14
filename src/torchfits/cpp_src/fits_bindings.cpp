@@ -52,6 +52,7 @@
 #include "fits_file.h"
 #include "fits_rw.h"
 #include "table_pack.h"
+#include "ascii_null_write.h"
 
 namespace nb = nanobind;
 
@@ -1306,6 +1307,12 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         long width = 0;
         bool has_tnull = false;
         long long tnull = 0;
+        // An ASCII table's schema null given as text (its TNULLn is a
+        // string), and the rows whose payload NaN are null fields there.
+        bool has_tnull_text = false;
+        std::string tnull_text;
+        std::vector<LONGLONG> null_rows;
+        std::vector<uint8_t> null_payload;
         bool has_bscale = false;
         bool has_bzero = false;
         double bscale = 1.0;
@@ -1444,12 +1451,15 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
                 } else if (meta.contains("tunit")) {
                     col.tunit = nb::cast<std::string>(meta["tunit"]);
                 }
-                if (meta.contains("null")) {
+                const char* null_key = meta.contains("null")    ? "null"
+                                       : meta.contains("tnull") ? "tnull"
+                                                                : nullptr;
+                if (null_key != nullptr && is_ascii && nb::isinstance<nb::str>(meta[null_key])) {
+                    col.has_tnull_text = true;
+                    col.tnull_text = nb::cast<std::string>(meta[null_key]);
+                } else if (null_key != nullptr) {
                     col.has_tnull = true;
-                    col.tnull = table_schema_to_ll(meta["null"]);
-                } else if (meta.contains("tnull")) {
-                    col.has_tnull = true;
-                    col.tnull = table_schema_to_ll(meta["tnull"]);
+                    col.tnull = table_schema_to_ll(meta[null_key]);
                 }
                 if (meta.contains("bscale")) {
                     col.has_bscale = true;
@@ -2082,8 +2092,15 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
             } else {
                 nb::ndarray<> tensor = col.fixed;
                 std::vector<uint8_t> contig_buf;
-                void* data_ptr = ensure_c_contiguous_ndarray(tensor, nelements, contig_buf);
-                fits_write_col(fptr, col.datatype, i + 1, 1, 1, nelements, data_ptr, &status);
+                const void* data_ptr = ensure_c_contiguous_ndarray(tensor, nelements, contig_buf);
+                if (is_ascii) {
+                    // NaN are null fields: 0 here, their TNULLn text once
+                    // the cards are written (below).
+                    data_ptr = ascii_payload_nulls(data_ptr, col.datatype, nelements, 1, col.name,
+                                                   col.null_rows, col.null_payload);
+                }
+                fits_write_col(fptr, col.datatype, i + 1, 1, 1, nelements,
+                               const_cast<void*>(data_ptr), &status);
             }
         }
         if (status != 0) {
@@ -2128,6 +2145,10 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         if (col.has_tnull) {
             long long tnull = col.tnull;
             fits_update_key(fptr, TLONGLONG, ("TNULL" + std::to_string(i + 1)).c_str(), &tnull, nullptr, &status);
+        } else if (col.has_tnull_text) {
+            std::string text = col.tnull_text;
+            fits_update_key(fptr, TSTRING, ("TNULL" + std::to_string(i + 1)).c_str(),
+                            const_cast<char*>(text.c_str()), nullptr, &status);
         }
         if (col.has_bscale) {
             double bscale = col.bscale;
@@ -2155,6 +2176,21 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
 
     if (status != 0) {
         throw std::runtime_error("Failed to write table data");
+    }
+
+    // ASCII null fields, now that the column's TNULLn card is the one the
+    // file keeps (the header's, or the schema's over it).
+    for (int i = 0; i < num_cols; ++i) {
+        const auto& col = columns[i];
+        if (col.null_rows.empty()) continue;
+        const std::string field = ascii_null_field(fptr, i + 1, col.name);
+        write_ascii_null_fields(fptr, i + 1, col.null_rows, field, &status);
+        if (status != 0) {
+            char err_msg[FLEN_STATUS];
+            fits_get_errstatus(status, err_msg);
+            throw std::runtime_error("Failed to write the null fields of table column '" +
+                                     col.name + "': " + err_msg);
+        }
     }
 }
 

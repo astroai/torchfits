@@ -23,6 +23,7 @@
 #include "table_ops.h"
 #include "table_pack.h"
 #include "column_names.h"
+#include "ascii_null_write.h"
 
 namespace nb = nanobind;
 
@@ -491,6 +492,10 @@ struct PlannedColumn {
     bool is_string = false;
     bool is_null = false;  // fill with the column's undefined value
     bool stored = false;   // payload holds stored codes: no TSCAL/TZERO on write
+    // ASCII table: the rows written as null fields (a NaN in the payload, or
+    // every row of an omitted column), and the field they get.
+    std::vector<LONGLONG> ascii_null_rows;
+    std::string ascii_null_field;
 };
 
 std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long start_row,
@@ -532,10 +537,17 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
 
         if (item.second.is_none()) {
             col.is_null = true;
-            col.writes.push_back({typecode, colnum, start_row,
-                                  null_fill_elements(fptr, colnum, typecode, repeat,
-                                                     num_rows, col_name),
-                                  nullptr});
+            if (fptr->Fptr->hdutype == ASCII_TBL && typecode != TSTRING) {
+                // Null fields: the column's TNULLn text in every row.
+                col.ascii_null_field = torchfits::ascii_null_field(fptr, colnum, col_name);
+                for (long r = 0; r < num_rows; ++r) col.ascii_null_rows.push_back(start_row + r);
+                col.writes.push_back({typecode, colnum, start_row, num_rows, nullptr});
+            } else {
+                col.writes.push_back({typecode, colnum, start_row,
+                                      null_fill_elements(fptr, colnum, typecode, repeat,
+                                                         num_rows, col_name),
+                                      nullptr});
+            }
             plan.push_back(std::move(col));
             continue;
         }
@@ -921,6 +933,19 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
             col.owned.push_back(std::move(contig_buf));
             planned_ptr = col.owned.back().data();
         }
+        if (fptr->Fptr->hdutype == ASCII_TBL) {
+            // A NaN is a null field: 0 in the values written, then the
+            // column's TNULLn text (checked here, before anything is written).
+            std::vector<uint8_t> nan_free;
+            const void* values =
+                torchfits::ascii_payload_nulls(planned_ptr, fits_type, nelements, start_row,
+                                               col_name, col.ascii_null_rows, nan_free);
+            if (values != planned_ptr) {
+                col.ascii_null_field = torchfits::ascii_null_field(fptr, colnum, col_name);
+                col.owned.push_back(std::move(nan_free));
+                planned_ptr = col.owned.back().data();
+            }
+        }
         col.sources.push_back(tensor);
         col.writes.push_back({fits_type, colnum, start_row, nelements, planned_ptr});
         plan.push_back(std::move(col));
@@ -1091,8 +1116,13 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
         }
         if (col.is_null) {
             const PlannedWrite& w = col.writes[0];
-            fits_write_col_null(fptr, w.colnum, w.first_row, 1, w.nelements,
-                                &commit_status);
+            if (!col.ascii_null_rows.empty()) {
+                torchfits::write_ascii_null_fields(fptr, w.colnum, col.ascii_null_rows,
+                                                   col.ascii_null_field, &commit_status);
+            } else {
+                fits_write_col_null(fptr, w.colnum, w.first_row, 1, w.nelements,
+                                    &commit_status);
+            }
             continue;
         }
         for (const PlannedWrite& w : col.writes) {
@@ -1111,6 +1141,10 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
             if (commit_status != 0) {
                 break;
             }
+        }
+        if (!col.ascii_null_rows.empty() && !col.writes.empty()) {
+            torchfits::write_ascii_null_fields(fptr, col.writes[0].colnum, col.ascii_null_rows,
+                                               col.ascii_null_field, &commit_status);
         }
     }
 

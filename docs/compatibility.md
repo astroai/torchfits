@@ -87,6 +87,14 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
 - Writing an integer larger than 2^53 in magnitude to an ASCII table raises
   `ValueError`. CFITSIO writes ASCII numbers through `float64`, so 1.4.0
   stored a rounded value (2^63 - 1 read back as -2^63).
+- A null written to an ASCII table is its column's `TNULLn` text, on every
+  writer (see [Nulls in an ASCII table](api-tables.md#nulls-in-an-ascii-table)):
+  `schema=` and `insert_column` take a text `TNULLn` such as `'NULL'`, an
+  integer column with nulls and no `TNULLn` gets one, and a floating-point
+  column with nulls and no `TNULLn` raises `ValueError`, as does an
+  infinite value. 1.4.0 refused a text `TNULLn`, wrote a NaN from
+  `append_rows` or `update_rows` as the text `nan`, after which the table
+  no longer read, and refused NaN in `table.write`.
 - `TFORM U` and `TFORM V` columns are 2- and 4-byte unsigned integers and
   read as `uint16` and `uint32` on every path; `where=` filters compare them
   unsigned. 1.4.0 read a `U` value of 40000 as -25536. `PU`, `PV` and `PW`
@@ -519,7 +527,7 @@ show. Tests marked `performance` (`test_scale_large.py`) run with
 | In-place image section updates | Supported | `write_subset()` on uncompressed images: inverse scaling, checksum refresh, `atomic=True` for a published copy | `test_write_subset.py::test_box_update_matches_rewrite`<br>`test_write_subset.py::test_checksums_stay_valid_without_full_recompute`<br>`test_write_subset.py::test_atomic_copy_on_write` |
 | Random groups (`GROUPS = T`, UVFITS) | Supported | `read(path, hdu=0)` returns `RandomGroups`; `open()`, `read_shape()`, `read_hdu_type()` and `torchfits info` describe it; `write()` writes a `RandomGroups` (or an opened UVFITS `HDUList`) that passes fitsverify. See [Random groups](api-core-io.md#random-groups) | `test_random_groups.py::test_read_returns_random_groups`<br>`test_random_groups.py::test_scaled_integer_groups_and_blank`<br>`test_random_groups.py::test_open_lists_a_groups_hdu`<br>`test_random_groups.py::test_write_round_trips_a_read_uvfits`<br>`test_random_groups.py::test_write_an_opened_uvfits_with_its_extensions` |
 | Binary tables, every `TFORM` type (`L X B I J K A E D C M`) | Supported | Scalar, vector and N-D (`TDIMn`) cells; scaled columns (`TSCAL`/`TZERO`) and `TNULL` | `test_table_bit_read.py::test_bit_column_roundtrip`<br>`test_table_vla_heap_decode.py::test_logical_cells_and_theap_gap`<br>`test_fits_schema.py::test_complex_tform_schema_and_bignum_repeat`<br>`test_table_tdim_cells.py::test_write_nd_cells_emits_tform_and_tdim`<br>`test_identity_scaled_tnull.py::test_schema_matches_read_for_identity_scaled_tnull` |
-| ASCII tables | Supported | Read on every path and written with `table_type="ascii"` (finite scalars only) | `test_cli_convert_fits.py::test_convert_fits_ascii_table`<br>`test_write_header_conformance.py::test_ascii_table_of_finite_scalars_still_writes`<br>`test_cfitsio_backports.py::test_ascii_string_column_ignores_narrower_tdisp` |
+| ASCII tables | Supported | Read on every path and written with `table_type="ascii"` (scalars; a null is its column's `TNULLn` text) | `test_cli_convert_fits.py::test_convert_fits_ascii_table`<br>`test_ascii_table_null_write.py::test_read_then_write_under_the_source_header_keeps_nulls`<br>`test_write_header_conformance.py::test_ascii_table_of_finite_scalars_still_writes`<br>`test_cfitsio_backports.py::test_ascii_string_column_ignores_narrower_tdisp` |
 | `XTENSION = 'A3DTABLE'` / `'3DTABLE'` | Supported | Read as a binary table on every path | `test_a3dtable.py::test_type_and_metadata`<br>`test_a3dtable.py::test_table_reads_match_bintable` |
 | Variable-length arrays (`P` and `Q` descriptors) | Supported | Read on every path; writers switch to 64-bit `Q` when a heap passes 2 GiB (or on request with `1QJ`) | `test_table_vla_q_descriptors.py::test_q_column_reads_on_every_path`<br>`test_table_vla_q_descriptors.py::test_write_keeps_schema_q_descriptor`<br>`test_table_vla_q_descriptors.py::test_append_and_insert_rows_on_q_column`<br>`test_scale_large.py::test_vla_heap_past_2_gib_writes_q_descriptors` |
 | String arrays (`TFORM = 'nA'` with `TDIM`) | Supported | `shape_cells=True` reads nested lists of strings / `uint8` cells; written from `(N, ...)` string arrays; `TDIM` survives an Arrow round trip. See [N-D cells](api-tables.md#n-d-cells-tdim) | `test_table_tdim_cells.py::test_tnull_and_string_tdim_columns`<br>`test_table_tdim_cells.py::test_fits_arrow_fits_round_trip_keeps_tdim` |
