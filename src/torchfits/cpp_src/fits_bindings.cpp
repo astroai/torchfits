@@ -1386,8 +1386,12 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 16) return "I6";
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 32) return "I11";
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 64) return "I20";
-        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 32) return "E15.7";
-        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 64) return "E25.15";
+        // The digits that give every value back: 9 significant ones for
+        // float32, 17 for float64 (E15.7 and E25.15, 8 and 16, lost the last
+        // digit of some values). Both read as float64, as an Ew.d field with
+        // more than 6 decimals does in CFITSIO and astropy.
+        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 32) return "E16.8";
+        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 64) return "E24.16";
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Complex) {
             throw std::runtime_error("ASCII table writing does not support complex columns");
         }

@@ -3211,7 +3211,7 @@ def _ascii_field_width(meta: Dict[str, Any], dtype: Any) -> Optional[int]:
     if fmt is None:
         dtype = np.dtype(dtype)
         if dtype.kind == "f":
-            fmt = "E15.7" if dtype.itemsize == 4 else "E25.15"
+            fmt = "E16.8" if dtype.itemsize == 4 else "E24.16"
         else:
             fmt = _ascii_integer_tform(dtype)
     match = re.match(r"\s*[A-Za-z](\d+)", str(fmt))

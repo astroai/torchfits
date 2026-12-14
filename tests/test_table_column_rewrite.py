@@ -312,7 +312,7 @@ def test_ascii_insert_column_infers_ascii_tform(tmp_path):
     torchfits.table.insert_column(path, "s", np.array(["a", "bcd", "x"]))
     header = torchfits.read_header(path, 1)
     assert [header["TFORM2"], header["TFORM3"], header["TFORM4"]] == [
-        "E25.15",
+        "E24.16",
         "I6",
         "A3",
     ]

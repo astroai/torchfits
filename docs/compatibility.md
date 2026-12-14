@@ -87,6 +87,18 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
 - Writing an integer larger than 2^53 in magnitude to an ASCII table raises
   `ValueError`. CFITSIO writes ASCII numbers through `float64`, so 1.4.0
   stored a rounded value (2^63 - 1 read back as -2^63).
+- An ASCII table's `Fw.d`, `Ew.d` and `Dw.d` fields read as the float
+  nearest the number they spell. 1.4.0 read them through CFITSIO's
+  converters, which sum the digits in a double and multiply by a power of
+  ten, rounding up to three times: `-2.03D+02` read as -202.99999999999997
+  and `0.0D+400` as NaN. Values can change in the last bit; they now match
+  astropy's.
+- A float column written to an ASCII table reads back exactly: `float64`
+  goes to `E24.16` and `float32` to `E16.8`, 17 and 9 significant digits.
+  1.4.0 wrote `E25.15` and `E15.7`, 16 and 8 digits, so -130.90103234796914
+  read back as -130.9010323479691 and 12.33 as 12.330000000000002. Both
+  fields read as `float64`, as `E15.7` did (CFITSIO and astropy read an
+  `Ew.d` field with more than 6 decimals as double precision).
 - A null written to an ASCII table is its column's `TNULLn` text, on every
   writer (see [Nulls in an ASCII table](api-tables.md#nulls-in-an-ascii-table)):
   `schema=` and `insert_column` take a text `TNULLn` such as `'NULL'`, an

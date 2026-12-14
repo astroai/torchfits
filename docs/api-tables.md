@@ -559,7 +559,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | `header` | `dict` or `None` | `None` | FITS header key-value pairs (a repeated keyword is written as [`write()`](api-core-io.md#write) writes it) |
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`, overriding an `EXTNAME` there). With neither, the HDU is named `Table` |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
-| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one value per cell, or a null, which it stores as the column's `TNULLn` text (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)): infinite values, vector, N-D or variable-length cells (or a `P`/`Q` `schema=` format), `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
+| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one value per cell, or a null, which it stores as the column's `TNULLn` text (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)): infinite values, vector, N-D or variable-length cells (or a `P`/`Q` `schema=` format), `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. A float column is written as `E24.16` (`float64`) or `E16.8` (`float32`), whose 17 and 9 significant digits give every value back; both read as `float64`. |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. For a batch stream the first batch with rows fixes each column's scale (see [`table.writer()`](#tablewriter)). |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
 | `compress` | `bool`, `str` or `dict` | `False` | Write a [tile-compressed table](#tile-compressed-tables) (`ZTABLE`, what `fpack -table` writes): `True` picks fpack's codec per column, `"GZIP_1"` / `"GZIP_2"` / `"RICE_1"` applies one codec wherever the column type allows it, `{"FLUX": "GZIP_2"}` sets columns one by one. Binary tables only. |
@@ -1208,7 +1208,7 @@ Without `format=`, `insert_column` / `replace_column` infer the TFORM from
 the values. As in `table.write`, `uint16` / `uint32` / `uint64` values become
 `I` / `J` / `K` with `TZERO` = `2**15` / `2**31` / `2**63`, and `int8` becomes
 `B` with `TZERO = -128`. On an ASCII table (`XTENSION = 'TABLE'`) the inferred format is an
-ASCII one (`I6`, `I11`, `E25.15`, `A8`, ...); values an ASCII table cannot
+ASCII one (`I6`, `I11`, `E24.16`, `A8`, ...); values an ASCII table cannot
 hold (booleans, vectors, complex) raise `ValueError` asking for `format=`.
 An ASCII field has no `TZERO` convention: as in `table.write`, `int8` values
 take `I6`, `uint16` `I11` and `uint32` / `uint64` `I20`, holding the values

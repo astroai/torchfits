@@ -1,11 +1,13 @@
 // TableReader ASCII-table reads. Every column of an ASCII table is read here:
 // the rows of the window are read at once (one pread on the raw fd, else
 // fits_read_tblbytes) and each requested field is converted from its text.
-// 16- and 32-bit integer and floating-point fields go through CFITSIO's own
-// ASCII converters, the ones fits_read_col applies. A 64-bit integer field
-// (Iw, w >= 10) is parsed exactly: CFITSIO's converter sums the digits in a
-// double, which rounds past 2**53 and wraps at the int64 maximum. This file
-// also owns the rule for null fields (AsciiNull below).
+// 16- and 32-bit integer fields go through CFITSIO's own ASCII converters,
+// the ones fits_read_col applies. A 64-bit integer field (Iw, w >= 10) and a
+// floating-point field (Fw.d, Ew.d, Dw.d) are parsed exactly: CFITSIO's
+// converters sum the digits in a double, which rounds past 2**53 and wraps
+// at the int64 maximum, and scale them by a power of ten, which rounds again
+// (parse_ascii_real). This file also owns the rule for null fields
+// (AsciiNull below).
 //
 // fits_read_col gathers an ASCII field row by row through CFITSIO's
 // 2880-byte block buffers: one read() per block of the row span, for every
@@ -41,12 +43,6 @@ int fffstrint(char* input, long ntodo, double scale, double zero, long twidth,
 int fffstri8(char* input, long ntodo, double scale, double zero, long twidth,
              double implipower, int nullcheck, char* snull, LONGLONG nullval,
              char* nullarray, int* anynull, LONGLONG* output, int* status);
-int fffstrr4(char* input, long ntodo, double scale, double zero, long twidth,
-             double implipower, int nullcheck, char* snull, float nullval,
-             char* nullarray, int* anynull, float* output, int* status);
-int fffstrr8(char* input, long ntodo, double scale, double zero, long twidth,
-             double implipower, int nullcheck, char* snull, double nullval,
-             char* nullarray, int* anynull, double* output, int* status);
 }
 
 namespace torchfits {
@@ -132,6 +128,77 @@ int parse_ascii_int64(const char* p, const char* end, long long* out) {
         *out = -static_cast<long long>(value);
     }
     return 1;
+}
+
+// The value of a floating-point field (Fw.d, Ew.d, Dw.d): the number its
+// text spells, rounded once to T. CFITSIO's converters (fffstrr4, fffstrr8)
+// sum the digits in a double and multiply by pow(10, exponent), rounding up
+// to three times: '-2.03D+02' read as -202.99999999999997, and the
+// '1.233000000000000E+01' 1.4.0 wrote for 12.33 as 12.330000000000002.
+// The text is the one they take: blanks anywhere, a sign, digits with a '.'
+// or ',' decimal point (without one, the last *decimals* digits, the TFORM's
+// d, are the decimals), and an exponent after 'E' or 'D'. Returns false for
+// any other text, which they refuse as well (BAD_C2D). *scratch* gets the
+// number as [-]digits'e'power, which strtod and strtof read the same way in
+// every locale.
+template <typename T>
+bool parse_ascii_real(const char* p, const char* end, int decimals,
+                      std::string& scratch, T* out) {
+    auto skip_blanks = [&] {
+        while (p < end && *p == ' ') ++p;
+    };
+    scratch.clear();
+    skip_blanks();
+    if (p < end && (*p == '-' || *p == '+')) {
+        if (*p == '-') scratch.push_back('-');
+        ++p;
+        skip_blanks();
+    }
+    const size_t first_digit = scratch.size();
+    long long power = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        scratch.push_back(*p++);
+        skip_blanks();
+    }
+    if (p < end && (*p == '.' || *p == ',')) {
+        ++p;
+        skip_blanks();
+        while (p < end && *p >= '0' && *p <= '9') {
+            scratch.push_back(*p++);
+            --power;
+            skip_blanks();
+        }
+    } else {
+        power = -decimals;
+    }
+    if (p < end && (*p == 'E' || *p == 'D')) {
+        ++p;
+        skip_blanks();
+        bool negative = false;
+        if (p < end && (*p == '-' || *p == '+')) {
+            negative = *p == '-';
+            ++p;
+            skip_blanks();
+        }
+        long long exponent = 0;
+        while (p < end && *p >= '0' && *p <= '9') {
+            // Past every double's range already: more digits change nothing.
+            if (exponent < 1000000) exponent = exponent * 10 + (*p - '0');
+            ++p;
+            skip_blanks();
+        }
+        power += negative ? -exponent : exponent;
+    }
+    if (p != end) return false;
+    if (scratch.size() == first_digit) scratch.push_back('0');
+    scratch.push_back('e');
+    scratch += std::to_string(power);
+    if constexpr (std::is_same_v<T, float>) {
+        *out = std::strtof(scratch.c_str(), nullptr);
+    } else {
+        *out = std::strtod(scratch.c_str(), nullptr);
+    }
+    return true;
 }
 
 template <typename T>
@@ -222,7 +289,7 @@ T text_null_value() {
 // into *out*. *flags* (rows entries) marks the Kind::Text null fields, whose
 // text has been blanked; they get text_null_value afterwards.
 template <typename T>
-void convert_fields(char* packed, long rows, long width, double power,
+void convert_fields(char* packed, long rows, long width, double power, int decimals,
                     const std::vector<char>* flags, T* out, const std::string& name) {
     char no_null[2] = {kAsciiNullUndefined, 0};
     int status = 0, anynull = 0;
@@ -233,12 +300,18 @@ void convert_fields(char* packed, long rows, long width, double power,
     } else if constexpr (std::is_same_v<T, int32_t>) {
         fffstrint(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0,
                   &nullflag, &anynull, out, &status);
-    } else if constexpr (std::is_same_v<T, float>) {
-        fffstrr4(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0.0f,
-                 &nullflag, &anynull, out, &status);
-    } else if constexpr (std::is_same_v<T, double>) {
-        fffstrr8(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0.0,
-                 &nullflag, &anynull, out, &status);
+    } else if constexpr (std::is_floating_point_v<T>) {
+        std::string scratch;
+        for (long r = 0; r < rows; ++r) {
+            const char* field = packed + static_cast<size_t>(r) * static_cast<size_t>(width);
+            // A NUL ends the field, as it ends CFITSIO's.
+            const void* nul = std::memchr(field, 0, static_cast<size_t>(width));
+            const char* end = nul != nullptr ? static_cast<const char*>(nul) : field + width;
+            if (!parse_ascii_real(field, end, decimals, scratch, out + r)) {
+                status = BAD_C2D;
+                break;
+            }
+        }
     } else {
         static_assert(std::is_same_v<T, int64_t>, "unsupported ASCII field dtype");
         for (long r = 0; r < rows && status == 0; ++r) {
@@ -301,6 +374,7 @@ void TableReader::read_ascii_columns(
         long offset;       // byte offset of the field in a row
         long width;        // field width in chars
         double power;      // 10**implied decimals (TFORM Fw.d / Ew.d / Dw.d)
+        int decimals;      // the TFORM's d
         bool raw_string;   // an 'A' field copied as bytes
         AsciiNull null;
     };
@@ -342,7 +416,7 @@ void TableReader::read_ascii_columns(
         for (int i = 0; i < decimals; ++i) {
             power *= 10.0;
         }
-        Field field{col_idx, tbcol - 1, width, power, !numeric, AsciiNull{}};
+        Field field{col_idx, tbcol - 1, width, power, decimals, !numeric, AsciiNull{}};
         if (numeric) {
             field.null = ascii_null_of(fptr_, col_idx, col);
         }
@@ -479,23 +553,23 @@ void TableReader::read_ascii_columns(
             // Raw storage values; read_columns applies TSCAL/TZERO.
             switch (col.type) {
                 case FITSColumnType::SHORT:
-                    convert_fields<int16_t>(out, rows, f.width, f.power, flags,
+                    convert_fields<int16_t>(out, rows, f.width, f.power, f.decimals, flags,
                                             tensor.data_ptr<int16_t>() + done, col.name);
                     break;
                 case FITSColumnType::INT:
-                    convert_fields<int32_t>(out, rows, f.width, f.power, flags,
+                    convert_fields<int32_t>(out, rows, f.width, f.power, f.decimals, flags,
                                             tensor.data_ptr<int32_t>() + done, col.name);
                     break;
                 case FITSColumnType::LONG:
-                    convert_fields<int64_t>(out, rows, f.width, f.power, flags,
+                    convert_fields<int64_t>(out, rows, f.width, f.power, f.decimals, flags,
                                             tensor.data_ptr<int64_t>() + done, col.name);
                     break;
                 case FITSColumnType::FLOAT:
-                    convert_fields<float>(out, rows, f.width, f.power, flags,
+                    convert_fields<float>(out, rows, f.width, f.power, f.decimals, flags,
                                           tensor.data_ptr<float>() + done, col.name);
                     break;
                 case FITSColumnType::DOUBLE:
-                    convert_fields<double>(out, rows, f.width, f.power, flags,
+                    convert_fields<double>(out, rows, f.width, f.power, f.decimals, flags,
                                            tensor.data_ptr<double>() + done, col.name);
                     break;
                 default:

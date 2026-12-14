@@ -1830,8 +1830,9 @@ def _coerce_table_complex_values(
 
 
 # ASCII-table TFORMs for the float codes inference produces; the same the
-# table writer picks for a new ASCII table.
-_ASCII_FLOAT_TFORM = {"E": "E15.7", "D": "E25.15"}
+# table writer picks for a new ASCII table: 9 and 17 significant digits, the
+# ones that give every float32 and float64 value back.
+_ASCII_FLOAT_TFORM = {"E": "E16.8", "D": "E24.16"}
 
 
 def _infer_column_format_for_insert(
@@ -1859,7 +1860,7 @@ def _infer_column_format_for_insert(
     raise ValueError(
         f"Column '{name}' (inferred binary TFORM '{fmt}') has no ASCII-table "
         "format: ASCII tables hold scalar integer, float and string fields only. "
-        "Pass format= with an ASCII TFORM (e.g. 'I11', 'E15.7', 'A8')."
+        "Pass format= with an ASCII TFORM (e.g. 'I11', 'E16.8', 'A8')."
     )
 
 
