@@ -671,6 +671,20 @@ null of the written column:
   astropy take for no null; torchfits reads such a card holding an integer
   (`'-5'`) as that integer, and a rewrite gives every reader the null.
 
+A value an integer `format` in `schema=` cannot hold -- `70000` for `I`,
+`-1` for `B`, `1000` for an ASCII `I3` field, which holds `-99` to `999` --
+raises `ValueError` naming the column, before anything is written, as in
+the row mutations; so does a value of variable-length cells (`1PJ`). The
+values are the stored integers, under `bscale` / `bzero` too, except `int8`
+and unsigned data stored under its offset convention, and the error says
+so: `uint32` `[5, 7]` under `format="I"` is stored as `value - 2**31`,
+which `I` cannot hold (`bzero=0` stores the values as they are). A fraction
+the format drops warns (`RuntimeWarning`): a binary column truncates it
+toward zero, and an ASCII `Iw` field rounds it (CFITSIO prints the value
+with no decimals, ties to even: `1.5` and `2.5` as `2`). `table.writer`
+checks each batch so. torchfits 1.4.0 failed with CFITSIO's `RuntimeError`
+("datatype conversion overflow") and dropped fractions silently.
+
 A string value longer than the width `schema` gives its column (`"8A"`, or
 `"A8"` in an ASCII table) is clipped to that width with a `RuntimeWarning`,
 as in the row mutations; without a `format`, the width fits the longest value.
@@ -795,6 +809,23 @@ offset convention, as a fixed-width column is (`1PB` with `TZERO = -128`;
 `1PI`, `1PJ`, `1PK` with `TZERO` = 2^15, 2^31, 2^63), and read back in
 that dtype.
 
+A variable-length cell is 1-D, on every writer (`table.write`,
+`table.writer`, `torchfits.write`, an `HDUList`, `insert_column`,
+`replace_column`): a number (a NumPy scalar, a 0-d array or tensor, a
+Python number) is a cell of one value, `None` an empty cell, and a cell of
+more dimensions raises `ValueError` naming the column (flatten the cells,
+or give cells of one shape as one `(rows, ...)` array, a fixed-shape
+column). Cells of different dtypes take NumPy's promotion of them
+(`numpy.result_type`: `[1, 2]` and `[3.5]` make a `1PD` column), except
+that integer cells stay exact: `int64` when it holds them all, else
+`uint64`, else `ValueError` (NumPy makes `int64` and `uint64` cells
+float64). Python-list cells are typed together by their numbers, as a list
+column is. Under a TFORM -- a `schema=` format, the `format=` of
+`insert_column`, the column `replace_column` replaces -- the cells are
+converted to it: a value its cells cannot hold raises `ValueError` before
+anything is written, and a fraction an integer cell drops warns
+(`RuntimeWarning`).
+
 ### Nulls in an ASCII table
 
 An ASCII table (`table_type="ascii"`) stores a null as its column's
@@ -901,7 +932,9 @@ with torchfits.table.writer(
   sets it (values equal to it then read as null too). Otherwise, when the
   first batch with rows has nulls in the column, the writer picks one: the
   type's most negative value (`-2**31` for `int32`; the largest value for
-  unsigned types), else the other extreme, else the smallest value no value
+  unsigned types; the type of the column's integer `format` in `schema=`
+  when that is narrower, `-32768` for `I`, as `table.write()` picks it),
+  else the other extreme, else the smallest value no value
   of that batch holds (`ValueError` if an 8- or 16-bit column holds every
   value); every writer that makes up a `TNULL` picks it so. A later batch
   holding that value raises `ValueError` (it would read back as null), and

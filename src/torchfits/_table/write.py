@@ -139,8 +139,11 @@ def _write_single_table(
     table_type: str,
     quantize: Any,
     checksum: bool,
+    checked: bool = False,
 ) -> None:
-    """:func:`write` of one in-memory table (not a stream, not compressed)."""
+    """:func:`write` of one in-memory table (not a stream, not compressed).
+    *checked*: the caller (a column write) has checked the values of its
+    integer columns, and warned about them (``_check_integer_payload``)."""
     from .._io_engine._write_helpers import _normalize_table_input
 
     if str(path).rstrip().lower().endswith(".bz2"):
@@ -198,7 +201,11 @@ def _write_single_table(
 
     data = _encode_text_vla_cells(data, schema)
     data, schema, unsigned_converted = _prepare_unsigned_table_data_for_write(
-        data, schema, ascii_table=table_kind == "ascii", header=hdr
+        data,
+        schema,
+        ascii_table=table_kind == "ascii",
+        header=hdr,
+        check_payloads=not checked,
     )
     unpacked = dict(data)
     data, schema, quantized = _prepare_quantized_table_data_for_write(
@@ -1012,12 +1019,18 @@ def _rewrite_table_hdu_with_schema(
     tmp_path = tmp.name
     tmp.close()
     try:
-        write(
+        # The column writes checked (and warned about) their values.
+        _write_single_table(
             tmp_path,
-            data=data,
+            data,
             schema=schema,
+            header=None,
             overwrite=True,
+            extname=None,
             table_type=table_type,
+            quantize=None,
+            checksum=False,
+            checked=True,
         )
         # Replayed card by card: the mapping write path re-emits HISTORY and
         # COMMENT as valued cards and collapses repeated lines.

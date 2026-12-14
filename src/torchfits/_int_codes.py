@@ -126,7 +126,14 @@ def exact_integer_dtype(items: Any, arr: Any, name: str | None = None) -> Any:
         return np.dtype(np.int64)
     if 0 <= low and high <= UINT64_MAX:
         return np.dtype(np.uint64)
-    raise ValueError(
+    raise integer_range_error(name, low, high)
+
+
+def integer_range_error(name: str | None, low: int, high: int) -> ValueError:
+    """The error for integers from *low* to *high* that neither int64 nor
+    uint64 holds, naming column *name*."""
+    where = f"column {name!r}: " if name is not None else ""
+    return ValueError(
         f"{where}its integers run from {low} to {high}, which no FITS "
         "integer column holds (int64 holds -2**63 to 2**63 - 1, uint64 0 "
         "to 2**64 - 1); convert them to float64 to store them rounded"

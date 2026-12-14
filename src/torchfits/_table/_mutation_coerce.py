@@ -22,13 +22,18 @@ from .._int_codes import (
     CONVENTION_OFFSET,
     OFFSET_CONVENTION,
     ascii_integer_storage,
-    ascii_iw_bounds,
     exact_integer_dtype,
 )
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
 from .._table.utils import _arrow_column_to_python
 from ..fits_schema import parse_tform
 from ._scaled_int import count_outside_int64, exact_stored_codes
+from ._int_checks import (
+    _ascii_integer_field_bounds,
+    _check_numeric_coercion,
+    _check_vla_integers,
+    _warn_vla_fractions,
+)
 
 # -- module-level dtype maps (populated once on first use) -----------------------
 
@@ -251,141 +256,6 @@ def _column_scaling_map(
 # An ASCII-table integer field, ``Iw``. Only the table type tells it apart:
 # in a binary table ``I8`` is one 16-bit integer (``rTa``, the characters
 # after the code reserved).
-_ASCII_INTEGER_TFORM = re.compile(r"\s*I\s*(\d+)\s*", re.IGNORECASE)
-
-
-def _ascii_integer_field_bounds(tform: Any) -> tuple[int, int] | None:
-    """``(low, high)`` of an ASCII-table ``Iw`` field (see ``ascii_iw_bounds``),
-    or None for any other TFORM."""
-    match = _ASCII_INTEGER_TFORM.fullmatch(str(tform))
-    if match is None or int(match.group(1)) < 1:
-        return None
-    return ascii_iw_bounds(int(match.group(1)))
-
-
-def _check_numeric_coercion(
-    col_name: str,
-    arr: Any,
-    tform: Any,
-    unsigned_dtype: str | None = None,
-    scaling: tuple[float, float] | None = None,
-    *,
-    ascii_table: bool = False,
-    stacklevel: int = 3,
-) -> Any:
-    """Check *arr* against an integer-TFORM column before anything is written.
-
-    A value the column cannot hold is refused with ValueError: CFITSIO writes
-    the rows before it reports the overflow, which left the file modified
-    behind the error (update_rows) or failed with an opaque RuntimeError
-    (append_rows / insert_rows). Float values (and any value for a scaled
-    column) are checked the way CFITSIO converts them: ``(value - TZERO) /
-    TSCAL`` must fall in the stored type's range, then is truncated toward
-    zero (unscaled column, warned about when it drops a fraction) or rounded
-    half away from zero (TSCAL/TZERO, including the unsigned conventions).
-
-    Returns the exact int64 stored codes when an integer payload of a scaled
-    ``K`` column needs them (see ``exact_stored_codes``), else None: the
-    writers must store those codes as given, without TSCAL/TZERO.
-    """
-    if not tform:
-        return None
-    info = parse_tform(tform)
-    code = "" if info.vla else info.code or ""
-    if code not in CODE_RANGE:
-        return None
-    if arr.dtype.kind not in {"f", "i", "u"}:
-        return None
-    import numpy as _np
-
-    # The range the column holds: stored codes (an ASCII field's width, or
-    # the binary code's range) for a scaled column, else the values: the
-    # codes shifted by an unsigned convention's TZERO.
-    field = _ascii_integer_field_bounds(tform) if ascii_table else None
-    low, high = field or CODE_RANGE[code]
-    if scaling is not None:
-        scale, zero = scaling
-        label = (
-            f"the stored range of '{tform}' once scaled as "
-            f"(value - {zero!r}) / {scale!r}"
-        )
-    else:
-        scale, zero = 1.0, 0.0
-        label = f"[{low}, {high}]"
-        if unsigned_dtype is not None:
-            low += CONVENTION_OFFSET[code]
-            high += CONVENTION_OFFSET[code]
-            label = f"[{low}, {high}] ({unsigned_dtype})"
-
-    exact = None
-    if arr.dtype.kind != "f" and scaling is None:
-        if arr.dtype.kind == "u":
-            out_of_range = int(_np.count_nonzero(arr > high))
-        else:
-            out_of_range = int(_np.count_nonzero((arr > high) | (arr < low)))
-    elif code == "K" and (exact := exact_stored_codes(arr, scale, zero)) is not None:
-        # Integers past 2**53: judged on the exact codes, which the writers
-        # then store as given.
-        out_of_range = count_outside_int64(exact)
-    else:
-        # CFITSIO's window: the stored value (scaled or not) is rounded or
-        # truncated, so up to 0.49 past either end still fits. A bound that
-        # float64 rounds outward (2**63 - 1 -> 2**63) is exclusive.
-        values = _np.asarray(arr, dtype=_np.float64)
-        finite = values[_np.isfinite(values)]
-        n_infinite = int(_np.count_nonzero(_np.isinf(values)))
-        if scaling is None:
-            stored = finite
-        elif scale == 0.0:
-            # Every stored code reads back as TZERO, and CFITSIO divides by
-            # the zero scale: no value can be written.
-            stored = _np.full(finite.shape, _np.inf)
-        else:
-            stored = (finite - zero) / scale
-        lo, hi = float(low) - 0.49, float(high) + 0.49
-        too_low = stored <= lo if float(low) < low else stored < lo
-        too_high = stored >= hi if float(high) > high else stored > hi
-        out_of_range = int(_np.count_nonzero(too_low | too_high))
-    if out_of_range:
-        raise ValueError(
-            f"Column '{col_name}' has integer FITS format '{tform}': "
-            f"{out_of_range} value(s) fall outside {label}; nothing was written"
-        )
-    if exact is not None:
-        return _np.array(exact, dtype=_np.int64).reshape(arr.shape)
-    if arr.dtype.kind != "f":
-        return None
-
-    if n_infinite:
-        # The callers have taken a NaN out as a null (_with_null_cells); an
-        # infinity has no stored form.
-        raise ValueError(
-            f"Column '{col_name}' has integer FITS format '{tform}': "
-            f"{n_infinite} infinite value(s) cannot be stored; nothing was written"
-        )
-    parts = []
-    if scaling is None:
-        non_integral = int(_np.count_nonzero(finite != _np.trunc(finite)))
-        if non_integral:
-            # Truncated toward zero (uint64 too: CFITSIO truncates and flips
-            # the sign bit); the other unsigned conventions' TZERO rounds
-            # half away from zero.
-            truncates = unsigned_dtype in (None, "uint64")
-            how = "truncated toward zero" if truncates else "rounded to an integer"
-            parts.append(f"{non_integral} non-integral value(s) will be {how}")
-    if parts:
-        import warnings
-
-        warnings.warn(
-            f"Column '{col_name}' has integer FITS format '{tform}': "
-            + " and ".join(parts)
-            + ". Cast explicitly to silence this warning.",
-            RuntimeWarning,
-            stacklevel=stacklevel,
-        )
-    return None
-
-
 def _split_null_cells(
     name: str, value: Any, logical: int, *, booleans: bool = False
 ) -> tuple[Any, Any]:
@@ -1636,8 +1506,10 @@ def _coerce_table_vla_values(
             f"Column '{name}' has {len(items)} rows, expected {expected_rows}"
         )
 
+    from .._io_engine._write_helpers import cell_shape_error
+
     cells: list[np.ndarray] = []
-    for item in items:
+    for index, item in enumerate(items):
         if item is None:
             arr = np.asarray([], dtype=dtype)
         elif isinstance(item, torch.Tensor):
@@ -1658,41 +1530,23 @@ def _coerce_table_vla_values(
                         "logical cell cannot be written (a whole null cell is "
                         "written as an empty cell); fill the nulls"
                     )
-            arr = np.asarray(item)
-            if arr.dtype == np.object_:
-                arr = np.asarray(item, dtype=dtype)
+            try:
+                arr = np.asarray(item)
+                if arr.dtype == np.object_:
+                    arr = np.asarray(item, dtype=dtype)
+            except ValueError:  # a ragged nested cell
+                raise cell_shape_error(name, index, None) from None
+            if arr.dtype == np.object_ and arr.ndim:
+                raise cell_shape_error(name, index, None)
+        if arr.ndim > 1:
+            # A variable-length cell is 1-D: an N-D one was flattened, its
+            # shape lost (table.write refused it).
+            raise cell_shape_error(name, index, arr.shape)
         cells.append(arr.reshape(-1))
 
     if dtype.kind in "iu" and code in CODE_RANGE:
         _check_vla_integers(name, cells, dtype)
     return [_writable_contiguous(cell, dtype) for cell in cells]
-
-
-def _check_vla_integers(name: str, cells: list[Any], dtype: Any) -> None:
-    """Refuse a cell value that *dtype*, an integer cell dtype, cannot hold."""
-    import numpy as np
-
-    info = np.iinfo(dtype)
-    for cell in cells:
-        if not cell.size or cell.dtype.kind not in "iuf":
-            continue
-        if cell.dtype.kind == "f" and not np.isfinite(cell).all():
-            raise ValueError(
-                f"column {name!r}: a non-finite value cannot be stored in "
-                f"{dtype} variable-length cells; nothing was written"
-            )
-        if cell.dtype.kind == "f":
-            low, high = float(cell.min()), float(cell.max())
-            fits = info.min - 1 < low and high < info.max + 1
-        else:
-            low, high = int(cell.min()), int(cell.max())
-            fits = info.min <= low and high <= info.max
-        if not fits:
-            raise ValueError(
-                f"column {name!r}: variable-length values [{low}, {high}] do "
-                f"not fit its {dtype} cells [{info.min}, {info.max}]; nothing "
-                "was written"
-            )
 
 
 def _coerce_vla_rows(
@@ -1728,6 +1582,14 @@ def _coerce_vla_rows(
     dtype = np.dtype(unsigned_dtype)
     items = _vla_items(name, value)
     if unsigned_dtype != "uint64":  # CFITSIO truncates into 2**63-offset K
+        fractions = 0
+        for item in items:
+            arr = None if item is None else np.asarray(item)
+            if arr is not None and arr.dtype.kind == "f":
+                finite = arr[np.isfinite(arr)]
+                fractions += int(np.count_nonzero(finite != np.trunc(finite)))
+        if fractions:
+            _warn_vla_fractions(name, dtype, fractions, "rounded to an integer")
         items = [_round_half_away(item) for item in items]
     cells = _coerce_table_vla_values(
         name, items, code, expected_rows=expected_rows, dtype=dtype
@@ -1905,7 +1767,6 @@ def _scaled_column_format(fmt: str, values: Any) -> str:
     of those) as their offset convention's code, with the code a scaled
     column of them takes instead (:func:`stored_integer_code`, ``J`` for
     uint16): it holds them as stored integers, not shifted by an offset."""
-    import re
 
     from .._io_engine._caller_offset import convention_cells, stored_integer_code
 

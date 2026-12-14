@@ -178,6 +178,35 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   which failed with `RuntimeError` ("datatype conversion overflow"), stored
   `[-1, 2**63]` in a `K` column as `[-1, -2**63]`, and dropped fractions
   without a warning.
+- `table.write` and `table.writer` check the values they write into an
+  integer `format` of `schema=` the same way (`B`, `I`, `J`, `K`, an ASCII
+  `Iw` field, variable-length cells): a value the format cannot hold raises
+  `ValueError` naming the column, before anything is written, and a
+  fraction it drops warns. `int8` and unsigned data whose offset convention
+  the format cannot hold says so (`uint32` under `format="I"`; `bzero=0`
+  stores the values as they are). 1.4.0 failed with `RuntimeError`
+  ("datatype conversion overflow") and dropped fractions silently.
+  `table.writer` picks the null of a signed integer column with nulls among
+  the values of a narrower `format` (`-32768` for `I`), as `table.write`
+  does; it picked one of the column's dtype (`-2**63` for `int64`), which
+  failed the same way.
+- A fraction written to an ASCII `Iw` field is rounded, not truncated:
+  CFITSIO prints the value with no decimals (`1.5` as `2`). The warning of
+  every writer now says so; the row mutations said "truncated toward zero"
+  (as in 1.4.0), and `insert_column` / `replace_column` said nothing.
+- A variable-length cell is 1-D on every writer, and cells of different
+  dtypes take one: NumPy's promotion of them (`[1, 2]` and `[3.5]` make a
+  `1PD` column), integers kept exact (`int64`, else `uint64`, else
+  `ValueError`). A number is a cell of one value. Under a TFORM a value the
+  cells cannot hold raises `ValueError`, and a dropped fraction warns.
+  1.4.0 refused cells of different dtypes on `table.write`, `table.writer`
+  and `torchfits.write`, while `insert_column` took the first cell's dtype:
+  `[3.5]` after `[1, 2]` was stored as `[3]`, `[2**40]` after `int32` cells
+  as `[0]`, `[2**64 - 1]` after `int64` cells as `[-1]`, `[3]` after a
+  boolean cell as `True`, and list cells `[1, 2**64 - 1]` and `[-1]` as
+  rounded `float64`. It flattened an N-D cell in `insert_column`
+  (refused elsewhere) and took a number as a cell only there and in an
+  `HDUList`.
 - `int8` and unsigned data in a column scaled by `bscale` / `tscal=` (or
   by a `bzero` / `tzero=` that is no integer) is the column's stored
   integers, as any other dtype's (`table.write`, `table.writer`,

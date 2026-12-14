@@ -603,7 +603,7 @@ class _StreamTableWriter(TableWriter):
         tnull = self._known_tnull(name)
         if tnull is not None:
             return tnull
-        dtype = np.dtype(col.type.to_pandas_dtype())
+        dtype = self._stored_null_dtype(name, np.dtype(col.type.to_pandas_dtype()))
         values = np.asarray(col.drop_null().to_numpy(zero_copy_only=False))
         info = np.iinfo(dtype)
         picked: Optional[int] = None
@@ -623,6 +623,31 @@ class _StreamTableWriter(TableWriter):
             _raise_tnull_exhausted(name, col.type, width)
         self._auto_tnull[name] = picked
         return picked
+
+    def _stored_null_dtype(self, name: str, dtype: Any) -> Any:
+        """The dtype whose values a null of signed integer column *name*
+        (of *dtype*) is picked among: the dtype of the binary integer TFORM
+        the schema gives it when that is narrower, as ``table.write`` picks
+        it. A null picked as an int64 value, such as ``-2**63``, did not fit
+        a ``schema={"N": {"format": "I"}}`` column, and the batch failed
+        with CFITSIO's "datatype conversion overflow"."""
+        import numpy as np
+
+        from .._int_codes import CODE_DTYPE
+        from ..fits_schema import parse_tform
+
+        if self._ascii or dtype.kind != "i":
+            return dtype
+        meta = (self._schema or {}).get(name) or {}
+        tform = meta.get("format", meta.get("tform"))
+        if tform is None:
+            return dtype
+        info = parse_tform(str(tform))
+        code = (info.code or "").upper()
+        if info.vla or code not in CODE_DTYPE:
+            return dtype
+        stored = np.dtype(CODE_DTYPE[code])
+        return stored if stored.itemsize < dtype.itemsize else dtype
 
     def _ascii_tnull(self, name: str, names: list[str]) -> Any:
         """The TNULLn of column *name* of an ASCII stream: the schema's

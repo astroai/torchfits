@@ -17,10 +17,12 @@ from .._int_codes import (
     INT64_MAX,
     INT64_MIN,
     OFFSET_CONVENTION,
+    UINT64_MAX,
     ascii_integer_storage,
     dtype_convention,
     exact_integer_dtype,
     exact_integers,
+    integer_range_error,
     leaves,
     shifted_range,
 )
@@ -2427,13 +2429,20 @@ def typed_list_column(name: str, value: Any) -> Any:
     """
     import numpy as np
 
+    if (
+        isinstance(value, np.ndarray)
+        and value.dtype == np.object_
+        and value.ndim == 1
+        and _has_array_cells(value)
+    ):
+        return _typed_cells(name, value)  # a pandas, polars or Arrow list column
     if not isinstance(value, (list, tuple)) or not value:
         return value
     probe = next((x for x in value if x is not None), None)
     if probe is None or isinstance(probe, (str, bytes, np.str_, np.bytes_)):
         return value
     if _has_array_cells(value):
-        return _typed_python_cells(name, value)
+        return _typed_cells(name, value)
     try:
         arr = np.asarray(value)
     except (TypeError, ValueError, OverflowError):
@@ -2444,33 +2453,166 @@ def typed_list_column(name: str, value: Any) -> Any:
     return arr if arr.dtype.kind in "biufc" else value
 
 
-def _typed_python_cells(name: str, value: Any) -> Any:
-    """Variable-length *value* with its cells, when every one is a Python
-    list or tuple of numbers (or None), as arrays of the one dtype NumPy
-    gives all their numbers together (integers exactly); else as given:
-    array and tensor cells keep their own dtypes."""
+def _cell_dtype(cell: Any) -> Any:
+    """The numpy dtype of an array, tensor or NumPy scalar cell; None for
+    any other cell, and for a tensor dtype numpy has not (bfloat16)."""
     import numpy as np
 
-    cells = [cell for cell in value if cell is not None]
-    if not all(isinstance(cell, (list, tuple)) for cell in cells):
-        return value
-    numbers = list(leaves(cells))
+    if not (is_tensor(cell) or isinstance(cell, (np.ndarray, np.generic))):
+        return None
     try:
-        arr = np.asarray(numbers)
+        return np.dtype(dtype_name(cell))
+    except TypeError:
+        return None
+
+
+def _exact_cells_dtype(name: str, cells: List[Any]) -> Any:
+    """int64 when it holds every value of integer *cells* (arrays), else
+    uint64; ValueError naming the column when neither does (NumPy makes
+    int64 and uint64 cells float64, rounding them)."""
+    import numpy as np
+
+    filled = [cell for cell in cells if cell.size]
+    low = min((int(cell.min()) for cell in filled), default=0)
+    high = max((int(cell.max()) for cell in filled), default=0)
+    if INT64_MIN <= low and high <= INT64_MAX:
+        return np.dtype(np.int64)
+    if 0 <= low and high <= UINT64_MAX:
+        return np.dtype(np.uint64)
+    raise integer_range_error(name, low, high)
+
+
+def cell_shape_error(name: str, index: int, shape: Any) -> ValueError:
+    """The error for variable-length cell *index* of column *name* that is
+    not 1-D: of *shape*, or nested lists of different lengths (*shape*
+    None). FITS stores a variable-length cell as a flat run of values, with
+    no shape of its own."""
+    what = (
+        "is nested lists of different lengths"
+        if shape is None
+        else (f"has shape {tuple(shape)}")
+    )
+    return ValueError(
+        f"column {name!r}: cell {index} {what}, and a variable-length cell is "
+        "1-D; flatten the cells, or give cells of one shape as one "
+        "(rows, ...) array"
+    )
+
+
+def _uniform_numpy_cells(cells: Any) -> Any:
+    """The dtype that every cell of *cells* -- a 1-D numpy array, or None
+    -- shares (``object`` when every cell is None); None when a cell is
+    anything else, or the dtypes differ."""
+    import numpy as np
+
+    shared = None
+    for cell in cells:
+        if cell is None:
+            continue
+        if type(cell) is not np.ndarray or cell.ndim != 1:
+            return None
+        if shared is None:
+            shared = cell.dtype
+        elif cell.dtype != shared:
+            return None
+    return np.dtype(object) if shared is None else shared
+
+
+def _typed_cells(name: str, value: Any) -> Any:
+    """The cells of variable-length column *value* (a list, tuple or 1-D
+    object array with an array, tensor, list or tuple cell) as 1-D arrays of
+    one dtype, as every writer stores them; *value* as given when its cells
+    already are, or when one is not numbers (a string), which the writers
+    refuse or take on their own paths.
+
+    Python-list and tuple cells, and Python numbers, are typed together by
+    their numbers, as a list column is (integers exactly). Array, tensor and
+    NumPy-scalar cells keep their dtype when they all share it. Cells of
+    different dtypes take NumPy's promotion of them (``numpy.result_type``),
+    except that integer cells stay integers: int64 when it holds them all,
+    else uint64, else ``ValueError`` (NumPy makes int64 and uint64 cells
+    float64). A number is a cell of one value, None an empty cell. A cell
+    of more than one dimension raises ``ValueError`` naming the column: a
+    variable-length cell is 1-D (insert_column flattened it, and the other
+    writers refused it as a column type they do not take).
+    """
+    import numpy as np
+
+    items = list(value)
+    if _uniform_numpy_cells(items) is not None:
+        return value  # the common case, kept to one cheap pass
+    numbers: List[Any] = []
+    dtypes: List[Any] = []
+    flat = True  # every cell an array or tensor, 1-D, of one dtype
+    for cell in items:
+        if cell is None:
+            continue
+        if isinstance(cell, (list, tuple)):
+            numbers.extend(leaves([cell]))
+            flat = False
+            continue
+        if isinstance(cell, (bool, int, float, complex)):
+            numbers.append(cell)
+            flat = False
+            continue
+        dtype = _cell_dtype(cell)
+        if dtype is None or dtype.kind not in "biufc":
+            return value
+        if (cell.dim() if is_tensor(cell) else np.ndim(cell)) != 1:
+            flat = False
+        if dtypes and dtype != dtypes[0]:
+            flat = False
+        dtypes.append(dtype)
+    if flat:
+        return value
+    number_dtype = None  # the dtype the Python numbers are typed to
+    if numbers:
+        try:
+            arr = np.asarray(numbers)
+        except (TypeError, ValueError, OverflowError):
+            return value
+        if arr.dtype.kind not in "biufcO":
+            return value
+        exact = exact_integer_dtype(numbers, arr, name)
+        number_dtype = arr.dtype if exact is None else exact
+        if number_dtype.kind not in "biufc":
+            return value
+        dtypes.append(number_dtype)
+    if not dtypes:
+        return value  # None and empty cells only
+    common = np.result_type(*dtypes)
+
+    cells: List[Any] = []
+    for index, cell in enumerate(items):
+        if cell is None:
+            cells.append(None)
+            continue
+        if is_tensor(cell):
+            cell = cell.detach().cpu().numpy()
+        # Python numbers as typed together: alone, NumPy makes [1, 2**64 - 1]
+        # float64 (stored as [1, 0]) and [1.5, 2**64] an object array.
+        number = isinstance(cell, (list, tuple, bool, int, float, complex))
+        try:
+            arr = np.asarray(cell, dtype=number_dtype if number else None)
+        except ValueError:  # a ragged nested cell
+            raise cell_shape_error(name, index, None) from None
+        if arr.dtype == np.object_:
+            raise cell_shape_error(name, index, None)
+        if arr.ndim > 1:
+            raise cell_shape_error(name, index, arr.shape)
+        cells.append(arr.reshape(-1))
+    if common.kind in "fc" and all(dtype.kind in "biu" for dtype in dtypes):
+        common = _exact_cells_dtype(name, [c for c in cells if c is not None])
+    try:
+        cells = [None if c is None else c.astype(common, copy=False) for c in cells]
     except (TypeError, ValueError, OverflowError):
         return value
-    if arr.dtype.kind not in "biufcO":
-        return value
-    exact = exact_integer_dtype(numbers, arr, name)
-    dtype = arr.dtype if exact is None else exact
-    if dtype.kind not in "biufc":
-        return value
-    try:
-        return [
-            None if cell is None else np.asarray(cell, dtype=dtype) for cell in value
-        ]
-    except (TypeError, ValueError):  # a ragged cell: refused where it always was
-        return value
+    if isinstance(value, np.ndarray):
+        out = np.empty(len(cells), dtype=object)
+        for index, cell in enumerate(cells):
+            out[index] = cell
+        return out
+    return cells
 
 
 def _normalize_list_sequence(items: list[Any]) -> Any:
@@ -3199,6 +3341,126 @@ def _integer_format_nulls(
     return out, changed
 
 
+def _check_integer_payload(
+    name: str,
+    value: Any,
+    tform: Any,
+    *,
+    ascii_table: bool,
+    mask: Any = None,
+    shifted: Optional[tuple[str, int]] = None,
+) -> Any:
+    """Check column *value*, the payload written to *tform*, against the
+    range of an integer TFORM (``B``/``I``/``J``/``K``, an ASCII ``Iw``
+    field, or variable-length cells of those), as the row mutations and the
+    column writes check theirs: a value it cannot hold raises ``ValueError``
+    naming the column (CFITSIO failed with "datatype conversion overflow"),
+    and a dropped fraction warns (CFITSIO truncated it, or rounded it into
+    an ASCII field, silently). The payload is the stored values: the data
+    as given (under a schema ``bscale``/``bzero`` too), or what
+    :func:`_column_storage` made of it: *shifted* is ``(dtype, offset)`` for
+    int8 or unsigned data stored as ``value - offset``. *mask* marks an
+    ASCII column's null cells, written as its ``TNULLn``. Returns *value*,
+    with variable-length cells cast to the TFORM's dtype, as the column
+    writes store them.
+    """
+    import numpy as np
+
+    if tform is None:
+        return value
+
+    from ..fits_schema import parse_tform
+    from .._table._int_checks import _check_numeric_coercion, _check_vla_integers
+    from .quantize import _caller_stacklevel
+
+    info = parse_tform(str(tform))
+    code = (info.code or "").upper()
+    if code not in CODE_RANGE or (info.vla and ascii_table):
+        return value
+    dtype = np.dtype(CODE_DTYPE[code])
+    try:
+        if info.vla:
+            if not isinstance(value, (list, tuple, np.ndarray)):
+                return value
+            shared = _uniform_numpy_cells(value)
+            if shared is not None and (
+                shared.kind == "O" or np.can_cast(shared, dtype, "safe")
+            ):
+                return value  # None cells, or cells the TFORM's dtype holds
+            cells = [None if cell is None else _numpy_cell(cell) for cell in value]
+            filled = [cell for cell in cells if cell is not None]
+            if any(cell.dtype.kind not in "biuf" for cell in filled):
+                return value
+            if all(np.can_cast(cell.dtype, dtype, "safe") for cell in filled):
+                return value
+            _check_vla_integers(name, filled, dtype)
+            typed = [
+                np.asarray([], dtype=dtype)
+                if cell is None
+                else np.array(cell, dtype=dtype, order="C")
+                for cell in cells
+            ]
+            if isinstance(value, np.ndarray):
+                out = np.empty(len(typed), dtype=object)
+                out[:] = typed
+                return out
+            return typed
+        arr = _numpy_cell(value) if is_tensor(value) else value
+        if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iuf":
+            return value
+        if (
+            not ascii_table
+            and arr.dtype.kind in "iu"
+            and np.can_cast(arr.dtype, dtype, "safe")
+        ):
+            return value
+        if mask is not None:
+            arr = arr[~np.asarray(mask, dtype=bool)]
+        _check_numeric_coercion(
+            name,
+            arr,
+            str(tform),
+            ascii_table=ascii_table,
+            stacklevel=_caller_stacklevel() + 1,
+        )
+    except ValueError as exc:
+        if shifted is None:
+            raise
+        source, offset = shifted
+        sign = "-" if offset > 0 else "+"
+        raise ValueError(
+            f"{exc}. Its {source} values are stored as value {sign} "
+            f"{abs(offset)} (TZERO = {offset}, the {source} offset "
+            "convention): omit the format, or give bzero=0 to store them as "
+            "they are."
+        ) from None
+    return value
+
+
+def _payload_dtype_label(value: Any) -> str:
+    """The dtype name of column *value*, or of its first variable-length
+    cell."""
+    import numpy as np
+
+    for cell in [value] if not isinstance(value, (list, tuple)) else value:
+        dtype = _cell_dtype(cell)
+        if dtype is not None and dtype.kind != "O":
+            return str(dtype)
+        if isinstance(value, np.ndarray) and value.dtype.kind == "O":
+            return _payload_dtype_label(list(value))
+    return "unsigned"
+
+
+def _numpy_cell(cell: Any) -> Any:
+    """*cell* (an array, tensor, list or number) as a 1-D-or-more numpy
+    array, on the host."""
+    import numpy as np
+
+    if is_tensor(cell):
+        return np.asarray(cell.detach().cpu().numpy())
+    return np.asarray(cell)
+
+
 def _integer_tnull(tnull: Any, dtype: Any) -> Optional[int]:
     """*tnull* as an integer of integer *dtype*: the value whose fields an
     ASCII table's readers take for null; None for a null string such as
@@ -3837,6 +4099,7 @@ def _prepare_unsigned_table_data_for_write(
     ascii_table: bool = False,
     header: Any = None,
     zeros: Optional[Dict[str, Any]] = None,
+    check_payloads: bool = True,
 ) -> tuple[Dict[str, Any], Optional[Dict[str, Dict[str, Any]]], bool]:
     """Convert uint16/uint32 table columns to FITS pseudo-unsigned storage.
 
@@ -3846,7 +4109,9 @@ def _prepare_unsigned_table_data_for_write(
     columns (:func:`_aligned_table_header`). *zeros*, the header's
     (:func:`_caller_zeros`), is for a caller that writes the same columns
     again (table.writer's batches). Also types 0-row numpy string columns,
-    which carry no cell to infer from.
+    which carry no cell to infer from, and checks each column written to an
+    integer TFORM (:func:`_check_integer_payload`) unless *check_payloads*
+    is false (a column write, which checked its values).
     """
     out: Dict[str, Any] = {}
     prepared_schema: Dict[str, Dict[str, Any]] = {
@@ -3904,10 +4169,22 @@ def _prepare_unsigned_table_data_for_write(
             zero=zero,
             scaled=_schema_scaled(meta, zero),
         )
+        payload = value if storage is None else storage.value
+        if check_payloads:
+            shifted = None
+            if storage is not None and storage.code is not None and storage.offset:
+                shifted = (_payload_dtype_label(value), int(storage.offset))
+            payload = _check_integer_payload(
+                col_name,
+                payload,
+                tform,
+                ascii_table=ascii_table,
+                mask=null_masks.get(col_name),
+                shifted=shifted,
+            )
+        out[col_name] = payload
         if storage is None:
-            out[col_name] = value
             continue
-        out[col_name] = storage.value
         changed = True
         if tform is None and storage.infer_format is not None:
             meta["format"] = storage.infer_format
