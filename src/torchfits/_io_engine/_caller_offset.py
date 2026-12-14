@@ -25,17 +25,20 @@ from .._native_arrays import is_tensor
 from ..fits_schema import parse_tform
 
 
-def caller_zero(meta: Dict[str, Any], header: Any, index: int) -> Optional[int]:
+def caller_zero(
+    meta: Dict[str, Any], zeros: Dict[str, Any], index: int
+) -> Optional[int]:
     """The integral ``TZERO`` the caller set for column ``index`` (1-based).
 
-    The schema's ``bzero`` wins over a ``TZEROn`` header card, as it does when
-    the native writer stamps the column. A fractional offset is a scaled
-    column, not an integer storage offset: ``None``.
+    *zeros* holds the header's ``TZEROn`` values under the keyword each card
+    is written as (``written_values``). The schema's ``bzero`` wins over a
+    ``TZEROn`` header card, as it does when the native writer stamps the
+    column. A fractional offset is a scaled column, not an integer storage
+    offset: ``None``.
     """
     value = meta.get("bzero")
-    if value is None and header is not None:
-        getter = getattr(header, "get", None)
-        value = getter(f"TZERO{index}") if getter is not None else None
+    if value is None:
+        value = zeros.get(f"TZERO{index}")
     # An integer (numpy's too) or integer text is kept exact, past float64's
     # 2**53 included, so that a TZERO float64 cannot hold can be refused.
     if isinstance(value, numbers.Integral) and not isinstance(value, bool):

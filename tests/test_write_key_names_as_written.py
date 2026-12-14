@@ -221,3 +221,16 @@ def test_an_int8_blank_beside_a_stale_bzero_is_moved_once(tmp_path, key, options
     assert got[0, :3].tolist() == [-128, -1, 0]
     assert torch.isnan(got[0, 3])
 
+
+@pytest.mark.parametrize("key", ["TZERO1", "tzero1", "TZERO1  ", "HIERARCH TZERO1"])
+def test_a_caller_tzero_in_any_key_spelling_is_the_column_offset(tmp_path, key):
+    # Only an exact "TZERO1" key was taken as the caller's offset: in another
+    # spelling the uint16 column kept the convention (TZERO = 32768, 'I')
+    # instead of the int32 storage TZERO = 0 asks for.
+    out = str(tmp_path / "t.fits")
+    column = np.array([0, 1, 40000, 65535], dtype=np.uint16)
+    torchfits.table.write(out, {"a": column}, header={key: 0})
+    header = torchfits.read_header(out, hdu=1)
+    assert (header["TFORM1"], header["TZERO1"]) == ("J", 0)
+    assert np.asarray(torchfits.table.read(out)["a"]).tolist() == column.tolist()
+

@@ -2436,8 +2436,18 @@ def _prepare_unsigned_table_data_for_write(
     if ascii_table:
         _check_ascii_table_columns(table_dict, prepared_schema)
     changed = False
-    # A TZEROn given as a (value, comment) pair, or in a list of cards.
+    # A TZEROn given as a (value, comment) pair, or in a list of cards, and
+    # in any key spelling: the write boundary drops a "tzero1" or
+    # "HIERARCH TZERO1" card as TZERO1, and the column took the convention
+    # offset instead of the caller's.
     header = _as_card_header(header)
+    zeros = (
+        written_values(
+            header, frozenset(f"TZERO{n}" for n in range(1, len(table_dict) + 1))
+        )
+        if header
+        else {}
+    )
 
     for colnum, (name, value) in enumerate(table_dict.items(), 1):
         col_name = str(name)
@@ -2446,7 +2456,7 @@ def _prepare_unsigned_table_data_for_write(
         # schema size == data size when a schema is present.
         meta = prepared_schema.setdefault(col_name, {})
         tform = meta.get("format", meta.get("tform"))
-        zero = caller_zero(meta, header, colnum)
+        zero = caller_zero(meta, zeros, colnum)
         check_zero_is_exact(col_name, zero)
         storage = _column_storage(
             col_name, value, tform, ascii_table=ascii_table, zero=zero
