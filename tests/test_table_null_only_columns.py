@@ -372,7 +372,9 @@ def test_a_first_batch_of_nulls_lays_out_blank_strings(tmp_path):
         stream.write({"x": [None, None]})
         stream.write({"x": ["a"]})
     assert _values(str(path)) == ["", "", "a"]
-    with pytest.raises(TypeError, match="'x': batch holds num values"):
+    with pytest.raises(
+        TypeError, match="'x' holds numbers, which its FITS format '1A'"
+    ):
         with table.writer(str(path), overwrite=True) as stream:
             stream.write({"x": [None, None]})
             stream.write({"x": np.array([1.5])})

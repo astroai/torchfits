@@ -351,6 +351,18 @@ class _CodecRefusedError(ValueError, RuntimeError, TorchFitsError):
     """
 
 
+class _ColumnKindError(TypeError, ValueError, RuntimeError, TorchFitsError):
+    """A table column whose values are of a kind its FITS format cannot store.
+
+    Booleans under a numeric format, text under a numeric one, numbers
+    under a logical or character one, cells of different lengths under a
+    fixed-width one: every writer refuses them before it writes anything,
+    and the message names the column, what it holds and its format. A
+    ``TypeError``; it also subclasses ``ValueError`` and ``RuntimeError``,
+    the types the writers raised for these values before.
+    """
+
+
 class QuantizeError(ValueError, TorchFitsError):
     """An invalid ``quantize=`` specification, or ``quantize=`` misuse."""
 

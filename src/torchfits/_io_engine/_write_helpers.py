@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import numbers
 import re
 import warnings
 from operator import itemgetter
@@ -67,7 +68,7 @@ from ._caller_offset import (
     scaled_storage,
 )
 from ._blank_code import blank_as_stored_code
-from .._errors import TorchFitsError
+from .._errors import TorchFitsError, _ColumnKindError
 from .quantize import (
     parse_image_quantize_spec,
     parse_table_quantize_spec,
@@ -3401,6 +3402,471 @@ def _binary_null_cells(
     return out, changed
 
 
+# -- the kinds of value a column's format stores (one rule, every writer) ------
+
+# The kinds of value each FITS format code stores, binary and ASCII tables
+# alike (an ASCII ``F`` field holds a real number, as ``E`` and ``D`` do).
+# A bit (``X``) column also stores uint8 values, one per bit.
+_CODE_TAKES: Dict[str, frozenset[str]] = {
+    "L": frozenset({"bool"}),
+    "X": frozenset({"bool"}),
+    "C": frozenset({"number", "complex"}),
+    "M": frozenset({"number", "complex"}),
+    "A": frozenset({"text"}),
+    **{code: frozenset({"number"}) for code in "BIJKEDF"},
+}
+# The elements of a variable-length column's cells: as above, except that
+# a ``PA`` cell also holds bytes (uint8 numbers) and a ``PB`` one text,
+# stored as its bytes.
+_CELL_TAKES: Dict[str, frozenset[str]] = {
+    **_CODE_TAKES,
+    "A": frozenset({"text", "number"}),
+    "B": frozenset({"number", "text"}),
+}
+_KIND_WORDS = {
+    "bool": "booleans",
+    "number": "numbers",
+    "complex": "complex values",
+    "text": "text",
+    "cells": "cells",
+    "ragged": "cells of different lengths",
+}
+# A value's kind by its type alone: no NaN to skip, no shape to look at.
+_KIND_OF_TYPE: Dict[type, str] = {
+    bool: "bool",
+    int: "number",
+    complex: "complex",
+    str: "text",
+    bytes: "text",
+    list: "cells",
+    tuple: "cells",
+}
+_DTYPE_KINDS = {
+    "b": "bool",
+    "i": "number",
+    "u": "number",
+    "f": "number",
+    "c": "complex",
+    "U": "text",
+    "S": "text",
+}
+
+
+def _dtype_kind(value: Any) -> Optional[str]:
+    """The kind of an array's or tensor's values, by its dtype; None for an
+    object array, or a dtype of no kind here (datetime)."""
+    if is_tensor(value):
+        if dtype_name(value) == "bool":
+            return "bool"
+        return "complex" if value.is_complex() else "number"
+    return _DTYPE_KINDS.get(value.dtype.kind)
+
+
+def _element_kind(item: Any) -> Optional[str]:
+    """The kind of one value of a column: ``"cells"`` for an array, tensor,
+    list or tuple of values (a cell), None for a value of another type."""
+    import numpy as np
+
+    kind = _KIND_OF_TYPE.get(type(item))
+    if kind is not None:
+        return kind
+    if isinstance(item, (np.ndarray, np.generic)) or is_tensor(item):
+        ndim = item.dim() if is_tensor(item) else np.ndim(item)
+        return _dtype_kind(item) if ndim == 0 else "cells"
+    if isinstance(item, (str, bytes, bytearray)):
+        return "text"
+    if isinstance(item, bool):
+        return "bool"
+    if isinstance(item, numbers.Real):
+        return "number"
+    if isinstance(item, numbers.Complex):
+        return "complex"
+    if isinstance(item, (list, tuple)):
+        return "cells"
+    return None
+
+
+def _container_values(value: Any) -> Any:
+    """A pandas or polars Series, or an Arrow array, as NumPy (its nulls
+    None, pandas.NA or NaN); any other value as given."""
+    module = type(value).__module__
+    if not module.startswith(("pandas", "polars", "pyarrow")) or not hasattr(
+        value, "to_numpy"
+    ):
+        return value
+    try:
+        return value.to_numpy(zero_copy_only=False)
+    except TypeError:
+        return value.to_numpy()
+
+
+def _kind_items(value: Any) -> Optional[List[Any]]:
+    """The values of a list, tuple or object-array column (an N-D object
+    array's in order); None for any other value."""
+    import numpy as np
+
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, np.ndarray) and value.dtype == np.object_:
+        return list(value.ravel())
+    return None
+
+
+def _merged_kind(kinds: Any) -> Optional[str]:
+    """The kind of values of the kinds *kinds*, as NumPy reads a list of
+    them: text with anything else is text (``[1, "a"]`` is ``["1",
+    "a"]``), complex numbers with real ones complex, booleans with numbers
+    numbers; a value among cells is a cell of one value."""
+    for kind in ("cells", "text", "complex", "number", "bool"):
+        if kind in kinds:
+            return kind
+    return None
+
+
+def value_kind(value: Any) -> Optional[str]:
+    """The kind of a column's values: ``"bool"``, ``"number"``,
+    ``"complex"``, ``"text"`` or ``"cells"`` (an array, tensor, list or
+    tuple per row). None for a column of nulls only or of no value, and
+    for values of a type of no kind here, which the writers take or refuse
+    on their own paths. Nulls (None, pandas.NA, a float NaN, a masked
+    element) are of no kind: ``[None, True]`` is booleans."""
+    import numpy as np
+
+    if value is None:
+        return None
+    value = _container_values(value)
+    if is_tensor(value) or (
+        isinstance(value, np.ndarray) and value.dtype != np.object_
+    ):
+        return _dtype_kind(value) if numel(value) else None
+    items = _kind_items(value)
+    if items is None:
+        return None if _is_null(value) else _element_kind(value)
+    kinds = set()
+    for item in items:
+        kind = _KIND_OF_TYPE.get(type(item))
+        if kind is None:
+            if _is_null(item):
+                continue
+            kind = _element_kind(item)
+            if kind is None:
+                return None
+        if kind == "cells":
+            return kind  # a value among cells is a cell: no need to look on
+        kinds.add(kind)
+    return _merged_kind(kinds)
+
+
+def _cells_element_kind(value: Any, *, lengths: bool) -> tuple[Optional[str], bool]:
+    """``(kind, same)`` of a column of cells: the kind of their values (None
+    when it is of no kind, or when a cell is itself cells -- an N-D cell,
+    which the writers shape or refuse) and, with *lengths*, whether every
+    cell that is not null has as many values as the others."""
+    import numpy as np
+
+    items = _kind_items(_container_values(value))
+    if items is None:
+        return None, True
+    if not lengths:
+        shared = _uniform_numpy_cells(items)  # the common case: one pass
+        if shared is not None and shared != np.object_:
+            return _DTYPE_KINDS.get(shared.kind), True
+    kinds = set()
+    sizes = set()
+    for cell in items:
+        if _is_null(cell):
+            continue
+        kind = value_kind(cell)
+        if kind == "cells":
+            return None, True
+        if kind is not None:
+            kinds.add(kind)
+        if lengths:
+            if is_tensor(cell) or isinstance(cell, np.ndarray):
+                sizes.add(numel(cell))
+            else:
+                sizes.add(len(cell) if isinstance(cell, (list, tuple)) else 1)
+    return _merged_kind(kinds), len(sizes) <= 1
+
+
+def _uint8_values(value: Any) -> bool:
+    """*value* is uint8 numbers: a uint8 array or tensor, or cells that all
+    are (a null cell aside)."""
+    import numpy as np
+
+    value = _container_values(value)
+    if is_tensor(value) or (
+        isinstance(value, np.ndarray) and value.dtype != np.object_
+    ):
+        return dtype_name(value) == "uint8"
+    items = _kind_items(value)
+    if not items:
+        return False
+    return all(
+        _is_null(cell)
+        or (
+            (is_tensor(cell) or isinstance(cell, np.ndarray))
+            and dtype_name(cell) == "uint8"
+        )
+        for cell in items
+    )
+
+
+def _column_kind_error(name: str, what: str, tform: Any) -> "_ColumnKindError":
+    """The error for column *name* holding values of kind *what* (or
+    ``"ragged"``: cells of different lengths) that its format *tform*
+    cannot store; its hint says where they go, or what the format takes."""
+    from ..fits_schema import parse_tform
+
+    code = (parse_tform(str(tform)).code or "").upper()
+    if what == "bool":
+        hint = "booleans are written only to a logical (L) or bit (X) column"
+    elif what == "complex":
+        hint = "a complex column is C or M"
+    elif what == "text":
+        hint = "text is written only to a character (A) column"
+    elif what == "ragged":
+        hint = (
+            "cells of different lengths are written only to a "
+            "variable-length (P or Q) column"
+        )
+    elif code == "L":
+        hint = "a logical (L) column takes booleans"
+    elif code == "X":
+        hint = "a bit (X) column takes booleans, or uint8 values one per bit"
+    else:
+        hint = "a character TFORM ('A') takes text"
+    return _ColumnKindError(
+        f"Column '{name}' holds {_KIND_WORDS[what]}, which its FITS format "
+        f"'{str(tform).strip()}' cannot store ({hint}); nothing was written"
+    )
+
+
+def check_column_kind(
+    name: str, value: Any, tform: Any, *, ascii_table: bool = False
+) -> None:
+    """Refuse column *name* when its values are of a kind its FITS format
+    *tform* cannot store, before anything is written (``_ColumnKindError``,
+    which is also a ``ValueError`` and a ``RuntimeError``).
+
+    ``L`` stores booleans; ``X`` booleans, or uint8 values one per bit;
+    ``B``, ``I``, ``J``, ``K``, ``E``, ``D`` (and an ASCII ``F``) numbers;
+    ``C`` and ``M`` numbers and complex values; ``A`` text. A fixed-width
+    format stores a value, or a cell of its repeat, per row: cells of
+    different lengths go only in a variable-length (``P``/``Q``) column,
+    whose cells hold values of the kinds its element code stores (a ``PA``
+    cell bytes too, a ``PB`` one text), a value for a row being a cell of
+    one. An ASCII table stores no cells. Values of no kind (nulls only, no
+    value, another type: :func:`value_kind`) are left to the writers.
+
+    CFITSIO refused booleans, text or numbers in a column of another kind
+    with an opaque error, or wrote them wrong: text in an ASCII number
+    field as a file neither torchfits nor astropy reads, real cells in a
+    ``PC`` one as complex pairs; the row mutations wrote
+    numbers, booleans and cells into a character column as their text,
+    and anything into a variable-length logical one as True; cells of
+    different lengths were written as extra rows."""
+    if tform is None:
+        return
+    from ..fits_schema import parse_tform
+
+    info = parse_tform(str(tform))
+    code = (info.code or "").upper()
+    takes = (_CELL_TAKES if info.vla else _CODE_TAKES).get(code)
+    if takes is None or (info.vla and code == "X"):
+        return  # (bool cells of a bit VLA: _encode_text_vla_cells)
+    kind = value_kind(value)
+    if kind is None:
+        return
+    if kind == "cells":
+        if ascii_table:
+            raise _ColumnKindError(
+                f"column {name!r}: ASCII tables have no variable-length (array) "
+                "cells; write a binary table (table_type='binary') instead"
+            )
+        if code == "A" and not info.vla:
+            raise _column_kind_error(name, "cells", tform)
+        element, same = _cells_element_kind(value, lengths=not info.vla)
+        if not same:
+            raise _column_kind_error(name, "ragged", tform)
+        if element is None:
+            return
+        kind = element
+    if kind in takes or (code == "X" and _uint8_values(value)):
+        return
+    raise _column_kind_error(name, kind, tform)
+
+
+def vla_value_cells(value: Any, *, rows: bool = True) -> Optional[List[Any]]:
+    """The cells of a variable-length column given as a 1-D array or tensor
+    of values -- a cell of one value per row, a masked value an empty cell
+    (None) -- or, with *rows*, a 2-D one (a cell per row); None for any
+    other value (a sequence of cells is taken as it is)."""
+    import numpy as np
+
+    value = _container_values(value)
+    if is_tensor(value):
+        if value.dim() not in (1, 2):
+            return None
+        try:
+            value = value.detach().cpu().numpy()
+        except TypeError:  # a dtype NumPy has not (bfloat16)
+            return None
+    elif not isinstance(value, np.ndarray) or value.dtype == np.object_:
+        return None
+    if value.dtype.kind not in "biufc":  # text: the string paths
+        return None
+    mask = np.ma.getmaskarray(value) if np.ma.isMaskedArray(value) else None
+    data = np.asarray(value.data if mask is not None else value)
+    if data.ndim == 2 and rows and (mask is None or not mask.any()):
+        return [data[i] for i in range(len(data))]
+    if data.ndim != 1:
+        return None
+    if mask is None or not mask.any():
+        return [data[i : i + 1] for i in range(len(data))]
+    return [None if null else data[i : i + 1] for i, null in enumerate(mask)]
+
+
+def _complex_cells(value: Any, code: str) -> Any:
+    """The cells of a complex variable-length column (*code* ``C`` or
+    ``M``) in its complex dtype: a real cell's values with a zero imaginary
+    part, its NaN the complex null (:func:`null_float`). CFITSIO wrote real
+    cells' bytes as complex ones: ``[1.5]`` read as an empty cell."""
+    import numpy as np
+
+    dtype = np.dtype(np.complex64 if code == "C" else np.complex128)
+
+    def one(cell: Any) -> Any:
+        if cell is None:
+            return None
+        if is_tensor(cell):
+            try:
+                cell = cell.detach().cpu().numpy()
+            except TypeError:
+                return cell
+        arr = np.asarray(cell)
+        if arr.dtype.kind not in "iufc" or arr.dtype == dtype:
+            return cell
+        out = arr.astype(dtype)
+        if arr.dtype.kind == "f":
+            out[np.isnan(arr)] = null_float(dtype)
+        return out
+
+    if is_tensor(value) or (
+        isinstance(value, np.ndarray) and value.dtype != np.object_
+    ):
+        return one(value)  # a 2-D array: a cell per row
+    items = _kind_items(value)
+    if items is None:
+        return value
+    cells = [one(cell) for cell in items]
+    if isinstance(value, np.ndarray):
+        out = np.empty(len(cells), dtype=object)
+        out[:] = cells
+        return out
+    return cells
+
+
+def _stacked_cells(value: Any) -> Any:
+    """Cells of one shape, none of them null, as one ``(rows, ...)`` array;
+    None when *value* is not such cells."""
+    import numpy as np
+
+    items = _kind_items(value)
+    if not items:
+        return None
+    cells = []
+    for cell in items:
+        if is_tensor(cell):
+            try:
+                cell = cell.detach().cpu().numpy()
+            except TypeError:
+                return None
+        elif not isinstance(cell, np.ndarray):
+            return None
+        if cell.ndim == 0 or cell.dtype == np.object_:
+            return None
+        cells.append(cell)
+    try:
+        return np.stack(cells)
+    except ValueError:  # (cells of different shapes are refused before)
+        return None
+
+
+def _schema_format(meta: Any) -> Any:
+    """The ``format`` (or ``tform``) of a schema entry; None without one."""
+    if not isinstance(meta, dict):
+        return None
+    return meta.get("format", meta.get("tform"))
+
+
+def check_bit_rows(name: str, value: Any, tform: Any) -> None:
+    """Refuse a flat (1-D) array, tensor or list of values for a bit column
+    of more than one bit per row (``rX``), whose rows are ``(rows, r)``
+    bits: CFITSIO's "element count exceeds array size" said neither. A
+    column of no row or nulls only is left as it is."""
+    from ..fits_schema import parse_tform
+
+    repeat = parse_tform(str(tform)).repeat
+    if is_tensor(value):
+        ndim = value.dim()
+    elif hasattr(value, "ndim"):
+        ndim = int(value.ndim)
+    else:
+        ndim = 1 if isinstance(value, (list, tuple)) else 0
+    # (No row, no kind: a zero-row column declares the column's layout.)
+    if repeat > 1 and ndim == 1 and value_kind(value) not in (None, "cells"):
+        raise ValueError(
+            f"Column '{name}': schema format '{str(tform).strip()}' has {repeat} "
+            f"bits per row but the data has 1; pass a (rows, {repeat}) array"
+        )
+
+
+def values_for_format(
+    name: str, value: Any, tform: Any, *, ascii_table: bool = False
+) -> Any:
+    """*value* checked against its schema format *tform*
+    (:func:`check_column_kind`) and laid out as the native writer takes it:
+    cells of a fixed-width format as one ``(rows, repeat)`` array (the
+    writer wrote their values as rows, so cells of two values under ``E``
+    were two rows each); the values of a variable-length format its cells,
+    a value per row a cell of one (:func:`vla_value_cells`, a list of
+    numbers typed together: ``std::bad_cast`` before), and the real cells
+    of a ``PC`` / ``PM`` one complex (:func:`_complex_cells`)."""
+    if tform is None:
+        return value
+    check_column_kind(name, value, tform, ascii_table=ascii_table)
+    if ascii_table:
+        return value
+    from ..fits_schema import parse_tform
+
+    info = parse_tform(str(tform))
+    code = (info.code or "").upper()
+    if not info.vla:
+        stacked = _stacked_cells(value) if code != "A" else None
+        if stacked is not None:
+            return stacked
+        if code == "X" and info.repeat > 1:
+            check_bit_rows(name, value, tform)
+        return value
+    if code == "X":
+        return value
+    # A 2-D NumPy array is cells to the native writer as it is; a 2-D
+    # tensor's rows are made so (it failed with std::bad_cast).
+    cells = vla_value_cells(value, rows=is_tensor(value))
+    if cells is not None:
+        value = cells
+    elif (
+        isinstance(value, (list, tuple))
+        and value
+        and value_kind(value) in ("bool", "number", "complex")
+    ):
+        value = _typed_cells(name, value)  # a number per row: a cell of one
+    if code in ("C", "M"):
+        value = _complex_cells(value, code)
+    return value
+
+
 def _complex_format_values(
     table_dict: Dict[str, Any], schema: Dict[str, Dict[str, Any]]
 ) -> tuple[Dict[str, Any], bool]:
@@ -3449,11 +3915,7 @@ def _complex_format_values(
         if kind == "c":
             if target_complex:
                 continue
-            raise TypeError(
-                f"Column '{col_name}' holds complex values, which its FITS "
-                f"format '{str(tform).strip()}' cannot store (a complex column "
-                "is C or M); nothing was written"
-            )
+            raise _column_kind_error(col_name, "complex", tform)
         if not target_complex or kind not in "iuf":
             continue
         data = np.asarray(marked.data if np.ma.isMaskedArray(marked) else marked)
@@ -4342,17 +4804,24 @@ def _prepare_unsigned_table_data_for_write(
     # A list column is typed once, here, for every writer: its integers
     # exactly (a list past int64 went to float64, rounding them), and a
     # column of nulls only as the nulls of its format (typed_null_column).
+    # Its values must then be of a kind its schema format stores, laid out
+    # as the native writer takes them (values_for_format).
     table_dict = {
-        name: typed_list_column(
+        name: values_for_format(
             str(name),
-            value
-            if laid_out
-            else typed_null_column(
+            typed_list_column(
                 str(name),
-                value,
-                prepared_schema.get(str(name)),
-                ascii_table=ascii_table,
+                value
+                if laid_out
+                else typed_null_column(
+                    str(name),
+                    value,
+                    prepared_schema.get(str(name)),
+                    ascii_table=ascii_table,
+                ),
             ),
+            _schema_format(prepared_schema.get(str(name))),
+            ascii_table=ascii_table,
         )
         for name, value in table_dict.items()
     }

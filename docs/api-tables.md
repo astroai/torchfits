@@ -172,7 +172,9 @@ naming it, unless `columns=` leaves it out. `table.read_torch` and
 Variable-length complex and bit columns (`PC`, `PM`, `PX` and their `Q`
 forms) are refused by every reader; leave them out with `columns=`.
 `table.write` still writes complex cells as `PC` / `PM` (valid FITS, read
-by astropy and fitsio), so such a table does not read back with torchfits.
+by astropy and fitsio), so such a table does not read back with torchfits;
+real cells given a `PC` / `PM` format are complex cells with a zero
+imaginary part, their NaN the complex null.
 Every writer, column write and row mutation writes real values given a
 complex `format` (`C`, `M`, in `schema=` or `format=`) as complex values
 with a zero imaginary part, their nulls and NaN as the complex null, NaN
@@ -698,6 +700,44 @@ A string value longer than the width `schema` gives its column (`"8A"`, or
 `"A8"` in an ASCII table) is clipped to that width with a `RuntimeWarning`,
 as in the row mutations; without a `format`, the width fits the longest value.
 
+**Values under a format.** A column's format takes values of its kind:
+booleans for a logical (`L`) column; booleans, or `uint8` values one per
+bit, for a bit (`X`) column; numbers for `B`, `I`, `J`, `K`, `E`, `D` and
+an ASCII table's `I`, `F`, `E`, `D` fields; numbers and complex values for
+`C` and `M`; text (`str` or `bytes`) for a character (`A`) column. The
+format is the one `schema=` gives (`table.write`, `table.writer`,
+compressed tables), the type a `table.writer` stream's first batch laid
+out, the `format=` of `insert_column` / `replace_column`, or the column a
+row mutation or `replace_column` writes into. A fixed-width format takes a
+value per row, or a cell of its repeat per row (cells of one length are its
+rows, as one `(rows, r)` array). Cells of different lengths go only in a
+variable-length (`P`/`Q`) column, whose cells take elements of the kind its
+code takes (a `PA` cell `uint8` bytes too, a `PB` cell text too); a value
+per row is a cell of one value, the rows of a 2-D array or tensor are its
+cells, and a masked, `None` or `pandas.NA` value is an empty cell. An ASCII
+table takes no cells. Nulls are of no kind. A list of values of several
+kinds is of the kind NumPy makes of it: text with anything is text
+(`[1, "a"]` under `4A` is `"1"` and `"a"`), complex values with real ones
+complex, booleans with numbers numbers. Values of another kind raise
+`TypeError` naming the column, what it holds and its format, before
+anything is written: `Column 'x' holds booleans, which its FITS format '1E'
+cannot store (booleans are written only to a logical (L) or bit (X)
+column); nothing was written`. The error is also a `ValueError` and a
+`RuntimeError`, which some of these values raised before. torchfits 1.4.0
+wrote cells of different lengths under a fixed-width format as extra rows
+(`NAXIS2` grown, the other columns padded with zeros), cells of one length
+under a format of another repeat as rows too, or as complex pairs, text in
+an ASCII number field as a file neither torchfits nor astropy reads, real
+cells under `PC` / `PM` as complex pairs (`[1.5]` read as an empty cell),
+and booleans into a complex or variable-length numeric column, and a later
+`table.writer` batch of booleans into a numeric column, as 1 and 0. Its
+row mutations wrote numbers, booleans and cells into a character column as
+their text (`True` as `"Tr"`) and anything into a variable-length logical
+column as `True`. It refused the other values with an opaque error
+(`std::bad_cast`, "Failed to write table column"), and failed on a flat
+array of values for a variable-length column, now a cell of one value per
+row.
+
 `quantize` applies to binary tables only (`ValueError` when `table_type="ascii"`).
 If it is set and no floating-point column qualifies, `QuantizeError` is raised
 instead of writing those columns unpacked.
@@ -818,12 +858,11 @@ without changing what any reader returns. Refused, naming the column:
 - boolean nulls written to a bit (`X`) column, which has no null value:
   `ValueError` from `table.write` and `table.writer`, `TypeError` from the
   row mutations;
-- booleans, with nulls or without, written into a column that is neither
-  logical nor bit by the row mutations or a column rewrite, and boolean
-  nulls in a later `table.writer` batch for a numeric column: `TypeError`,
-  before anything is written (torchfits 1.4.0 raised an opaque
-  `RuntimeError` for the plain booleans, and its `table.writer` wrote a
-  later batch's masked booleans as 1).
+- booleans, with nulls or without, written to a format that is neither
+  logical nor bit, by any writer: `TypeError`, before anything is written
+  (see Values under a format, above; torchfits 1.4.0 raised an opaque
+  `RuntimeError` in the row mutations, and its `table.writer` wrote a
+  later batch's booleans, masked or not, as 1 and 0).
 
 A list of 1-D arrays (or an Arrow list column) is written as a
 variable-length column (`TFORM = '1P<code>'`, such as `1PD` for `float64`
@@ -1301,6 +1340,13 @@ the text `<NA>`, refused `None` and Arrow nulls, raised `TypeError` for
 `pandas.NA` among complex numbers and for a real tensor written to a
 complex column, and wrote a NaN into an integer column as an arbitrary
 integer (`-2147483648` for `J`) with a warning.
+
+Values of a kind the column's format does not take (booleans for a
+numeric column, numbers for a character one, cells of different lengths for
+a fixed-width one) raise `TypeError` before anything is written, as in
+`table.write` (see [Values under a format](#tablewrite)); a value per row
+written to a variable-length column is a cell of one value, and the rows
+of a 2-D array its cells.
 
 `update_rows`, `append_rows`, `insert_rows`, `insert_column` and
 `replace_column` raise `ValueError`, before writing anything, when a value

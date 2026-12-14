@@ -587,8 +587,9 @@ def test_insert_column_refuses_booleans_for_a_numeric_format(tmp_path):
 
 
 def test_the_writer_refuses_masked_booleans_in_a_later_batch_for_integers(tmp_path):
+    # Booleans, masked or not, are no integers: 1.4.0 wrote them as 1.
     path = str(tmp_path / "t.fits")
-    with pytest.raises(TypeError, match="booleans with nulls"):
+    with pytest.raises(TypeError, match="'a' holds booleans, which its FITS format"):
         with table.writer(path) as w:
             w.write({"a": np.array([1, 2], np.int32)})
             w.write({"a": np.ma.MaskedArray([True, True], mask=[1, 0])})

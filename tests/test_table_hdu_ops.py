@@ -169,7 +169,7 @@ def test_ref_append_rejects_complex_for_real_column(path):
 def test_ref_append_takes_real_tensor_for_complex_column(path):
     # A real tensor is taken as a real NumPy array is: a zero imaginary part
     # (it raised "must be complex"). A boolean one is no number.
-    with pytest.raises(TypeError, match="must be complex"):
+    with pytest.raises(TypeError, match="'Z' holds booleans, which its FITS"):
         _ref(path).append_rows_file(
             {
                 "ID": np.array([1], dtype=np.int32),

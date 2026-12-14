@@ -168,7 +168,7 @@ def test_schema_mismatches_raise_clearly(tmp_path) -> None:
         table.write(path, [{"A": np.arange(2, dtype=np.int32)}, {"A": np.ones(2)}])
     with pytest.raises(ValueError, match="cell shape"):
         table.write(path, [{"A": np.zeros((2, 3))}, {"A": np.zeros((2, 4))}])
-    with pytest.raises(TypeError, match="str values"):
+    with pytest.raises(TypeError, match="'A' holds text, which its FITS format"):
         table.write(path, [{"A": np.arange(2)}, {"A": ["x", "y"]}])
     assert not os.path.exists(path)
     assert os.listdir(tmp_path) == []

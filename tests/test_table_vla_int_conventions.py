@@ -179,14 +179,20 @@ def test_stream_refuses_vla_cells_of_another_dtype(tmp_path, first, later):
 
 def test_stream_casts_vla_cells_the_column_holds(tmp_path):
     # int8 -1 streamed into an int16 column was stored as its signed-byte
-    # code and read 127.
+    # code and read 127. Boolean cells are no integers (they were stored as
+    # 1 and 0): refused, abandoning the stream as any refused batch does.
     path = str(tmp_path / "s.fits")
     with table.writer(path) as w:
         w.write({"V": [np.array([-300, 5], np.int16)]})
         w.write({"V": [np.array([-1], np.int8)]})
-        w.write({"V": [np.array([True, False])]})
     assert _raw_cards(path, 1)["TFORM1"].startswith("1PI")
-    assert _cells(path) == [[-300, 5], [-1], [1, 0]]
+    assert _cells(path) == [[-300, 5], [-1]]
+    bools = str(tmp_path / "b.fits")
+    with pytest.raises(TypeError, match="'V' holds booleans"):
+        with table.writer(bools) as w:
+            w.write({"V": [np.array([-300, 5], np.int16)]})
+            w.write({"V": [np.array([True, False])]})
+    assert not (tmp_path / "b.fits").exists()
 
 
 @pytest.mark.parametrize(

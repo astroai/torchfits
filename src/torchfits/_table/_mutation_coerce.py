@@ -404,6 +404,20 @@ def _split_null_cells(
     return data, mask
 
 
+def _vla_column_nulls(name: str, value: Any, tform: Any) -> Optional[tuple[Any, None]]:
+    """``(values, None)`` of a column write to a variable-length format
+    *tform*: its nulls stay in the values, as the cells the writes make
+    empty (a None or ``pandas.NA`` cell, a masked or Arrow null value:
+    ``_vla_items``); split off as null cells (:func:`_split_null_cells`),
+    the write refused them ("has no null"). None for any other format."""
+    if not tform:
+        return None
+    info = parse_tform(str(tform))
+    if not info.vla or (info.code or "").upper() == "X":
+        return None
+    return column_write_cells(name, value), None
+
+
 def _integer_target_code(tform: Any, binary_table: bool) -> str:
     """The integer code (``B``/``I``/``J``/``K``) of a fixed-width column's
     TFORM, ``"I"`` for an ASCII ``Iw`` field; ``""`` for any other."""
@@ -841,6 +855,8 @@ def _normalize_mutation_rows(
     columns replaced by exact stored codes, which the writer must store
     without TSCAL/TZERO.
     """
+    from .._io_engine._write_helpers import check_column_kind
+
     rows_by_name = {str(k): v for k, v in rows.items()}
     input_columns = set(rows_by_name)
     expected_columns = set(columns)
@@ -884,6 +900,9 @@ def _normalize_mutation_rows(
             continue
 
         value = rows_by_name[col_name]
+        check_column_kind(
+            col_name, value, tform_map.get(col_name), ascii_table=not binary_table
+        )
         if col_name in vla_codes:
             values, as_stored = _coerce_vla_rows(
                 col_name,
@@ -920,7 +939,6 @@ def _normalize_mutation_rows(
                 col_name, value, tform_map.get(col_name), ascii_table=not binary_table
             )
             value, nulls = _split_null_cells(col_name, value, logical)
-            _refuse_booleans(col_name, value, tform_map.get(col_name))
             arr = _coerce_table_column_array(
                 col_name,
                 value,
@@ -994,58 +1012,6 @@ def _is_object_payload(value: Any) -> bool:
     return isinstance(value, (list, tuple))
 
 
-def _refuse_booleans(col_name: str, value: Any, tform: Any) -> None:
-    """Booleans are written only to a logical (``L``) or bit (``X``)
-    column: TypeError, before anything is written, for a boolean payload
-    *value* (with or without nulls) of a column of any other TFORM. CFITSIO
-    refused plain booleans there ('not a logical (L) column', a
-    RuntimeError), and a masked one was written as the integers 0 and 1."""
-    if not tform:
-        return
-    info = parse_tform(tform)
-    if info.code in ("L", "X") or not _is_boolean_payload(value):
-        return
-    raise TypeError(
-        f"Column '{col_name}' has FITS format '{tform}': booleans are written "
-        "only to a logical (L) or bit (X) column; nothing was written"
-    )
-
-
-def _is_boolean_payload(value: Any) -> bool:
-    """*value* holds booleans: a bool array or tensor (logical nulls
-    included), or a list of booleans with or without nulls among them."""
-    import numpy as np
-
-    from .._io_engine._write_helpers import _is_null, is_logical_nulls
-
-    if is_logical_nulls(value):
-        return True
-    if isinstance(value, torch.Tensor):
-        return value.dtype == torch.bool
-    if isinstance(value, np.ndarray) and value.dtype != np.object_:
-        return bool(value.dtype == np.bool_)
-    if not isinstance(value, (list, tuple, np.ndarray)) or not len(value):
-        return False
-    probe: Any = value
-    while isinstance(probe, (list, tuple, np.ndarray)) and len(probe):
-        # The first value that is not null: numbers need no conversion here.
-        flat = probe.ravel().tolist() if isinstance(probe, np.ndarray) else probe
-        probe = next((x for x in flat if not _is_null(x)), None)
-    if not isinstance(probe, (bool, np.bool_)):
-        return False
-    try:
-        arr = np.asarray(value)
-    except (TypeError, ValueError):
-        return False
-    if arr.dtype == np.bool_:
-        return True
-    if arr.dtype != np.object_:
-        return False
-    items = arr.ravel().tolist()
-    flags = [isinstance(x, (bool, np.bool_)) for x in items]
-    return any(flags) and all(f or _is_null(x) for f, x in zip(flags, items))
-
-
 def _is_logical_tform(tform: Any) -> int:
     """The repeat of a fixed-width logical (``L``) TFORM, else 0."""
     if not tform:
@@ -1097,11 +1063,16 @@ def _normalize_update_rows(
     columns replaced by exact stored codes (see ``_check_numeric_coercion``).
     Every column must have the same row count as the first one.
     """
+    from .._io_engine._write_helpers import check_column_kind
+
     normalized: dict[str, Any] = {}
     expected_rows: Optional[int] = None
     stored: list[str] = []
     for name, value in rows.items():
         col_name = str(name)
+        check_column_kind(
+            col_name, value, tform_map.get(col_name), ascii_table=ascii_table
+        )
         if col_name in codes.vla:
             values, as_stored = _coerce_vla_rows(
                 col_name,
@@ -1147,7 +1118,6 @@ def _normalize_update_rows(
                 col_name, value, tform_map.get(col_name), ascii_table=ascii_table
             )
             value, nulls = _split_null_cells(col_name, value, logical)
-            _refuse_booleans(col_name, value, tform_map.get(col_name))
             arr = _coerce_table_column_array(
                 col_name,
                 value,
@@ -1537,8 +1507,16 @@ def _cell_list(value: Any) -> Optional[list[Any]]:
 
 
 def _vla_items(name: str, value: Any) -> list[Any]:
-    """The cells of a variable-length column payload (``_cell_list``)."""
-    items = _cell_list(value)
+    """The cells of a variable-length column payload: a sequence of cells
+    (``_cell_list``), or a 1-D array or tensor of values -- a cell of one
+    value per row, a masked value an empty cell -- or a 2-D one, a cell
+    per row (``vla_value_cells``), as ``table.write`` takes them (the row
+    mutations and column writes refused both)."""
+    from .._io_engine._write_helpers import vla_value_cells
+
+    items = vla_value_cells(value)
+    if items is None:
+        items = _cell_list(value)
     if items is None:
         raise TypeError(f"Column '{name}' VLA values must be a list/tuple of arrays")
     return items
@@ -1553,9 +1531,11 @@ def _coerce_table_vla_values(
     dtype: Any = None,
 ) -> "list[np.ndarray]":
     """The cells of a variable-length column payload as 1-D numpy arrays of
-    *dtype* (default: the stored dtype of *base_code*). Values of an integer
-    code must fit *dtype*: a cast wrapped them (int8 -1 into a ``PB`` column
-    was stored as 255)."""
+    *dtype* (default: the stored dtype of *base_code*); a null cell (None,
+    ``pandas.NA``) is empty. Values of an integer code must fit *dtype*: a
+    cast wrapped them (int8 -1 into a ``PB`` column was stored as 255). The
+    NaN of a real cell in a complex column is the complex null, NaN in both
+    parts (``nan+0j`` before), as ``table.write`` writes it."""
     import numpy as np
 
     _ensure_dtype_maps()
@@ -1574,7 +1554,7 @@ def _coerce_table_vla_values(
 
     cells: list[np.ndarray] = []
     for index, item in enumerate(items):
-        if item is None:
+        if item is None or type(item).__name__ == "NAType":
             arr = np.asarray([], dtype=dtype)
         elif isinstance(item, torch.Tensor):
             t = item.detach()
@@ -1610,6 +1590,10 @@ def _coerce_table_vla_values(
 
     if dtype.kind in "iu" and code in CODE_RANGE:
         _check_vla_integers(name, cells, dtype)
+    if dtype.kind == "c":
+        from .._io_engine._write_helpers import _complex_cells
+
+        cells = _complex_cells(cells, "C" if dtype.itemsize == 8 else "M")
     return [_writable_contiguous(cell, dtype) for cell in cells]
 
 
@@ -2259,6 +2243,10 @@ def _normalize_column_values_for_format(
             arr = arr.reshape(1, repeat)
         elif expected_rows > 0 and arr.size == expected_rows * repeat:
             arr = arr.reshape(expected_rows, repeat)
+        elif code == "X":
+            from .._io_engine._write_helpers import check_bit_rows
+
+            check_bit_rows(name, arr, fmt)
 
     from .._io_engine._write_helpers import is_logical_nulls
 

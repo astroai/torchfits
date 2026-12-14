@@ -11,6 +11,7 @@ from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
+    check_column_kind,
     null_only_rows,
     nulls_for_format,
     split_logical_nulls,
@@ -45,9 +46,9 @@ from ._mutation_coerce import (
     nulls_of_format,
     _infer_column_format_for_insert,
     _is_logical_tform,
-    _refuse_booleans,
     _scales,
     _split_null_cells,
+    _vla_column_nulls,
     _picked_tnull,
     _widened_for_nulls,
     _with_null_placeholders,
@@ -168,8 +169,9 @@ def insert_column(
     if format is None and null_only_rows(values):
         values = nulls_for_format(name, null_only_rows(values), None)
     # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
-    # integer column): see _apply_column_nulls.
-    values, nulls = _split_null_cells(
+    # integer column): see _apply_column_nulls. A variable-length column's
+    # null is an empty cell (_vla_column_nulls).
+    values, nulls = _vla_column_nulls(name, values, format) or _split_null_cells(
         name,
         values,
         _is_logical_tform(format) if format is not None else 0,
@@ -197,7 +199,7 @@ def insert_column(
         )
     )
     _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
-    _refuse_booleans(name, values, fmt)
+    check_column_kind(name, values, fmt, ascii_table=ascii_table)
     nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
     if nulls is not None and tnull is None and format is None:
         # Integers with nulls that keep their integers (float64 does not
@@ -303,8 +305,9 @@ def replace_column(
     # vector column refused them).
     values = nulls_of_format(name, values, fmt, ascii_table=ascii_table)
     # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
-    # integer column): see _apply_column_nulls.
-    values, nulls = _split_null_cells(
+    # integer column): see _apply_column_nulls. A variable-length column's
+    # null is an empty cell (_vla_column_nulls).
+    values, nulls = _vla_column_nulls(name, values, fmt) or _split_null_cells(
         name, values, _is_logical_tform(fmt), booleans=not fmt
     )
     values, cell_tdim = flatten_cells(name, values, dim)
@@ -330,7 +333,7 @@ def replace_column(
     if not fmt:
         fmt = _infer_column_format_for_insert(name, values, ascii_table=ascii_table)
     _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
-    _refuse_booleans(name, values, fmt)
+    check_column_kind(name, values, fmt, ascii_table=ascii_table)
     nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
     keeps_scaling = tscal is None and tzero is None
     if nulls is not None:

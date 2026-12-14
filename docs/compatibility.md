@@ -160,11 +160,26 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   column as `float32` NaN, refused a pandas `string` column of nulls and
   most later `table.writer` batches of nulls, and its row mutations
   refused `None`.
-- Booleans written by the row mutations or a column rewrite into a column
-  that is neither logical (`L`) nor bit (`X`) raise `TypeError` before
-  anything is written; 1.4.0 raised `RuntimeError` ("not a logical (L)
-  column"). `table.writer` refuses a later batch's masked booleans for an
-  integer column (`TypeError`); 1.4.0 wrote them as 1.
+- Values of a kind their column's format does not take raise `TypeError`
+  (also a `ValueError` and a `RuntimeError`) before anything is written, on
+  every table writer, column write and row mutation and in a later
+  `table.writer` batch (see
+  [Values under a format](api-tables.md#tablewrite)): booleans for a
+  numeric or character column, numbers for a logical or character one, text
+  for a numeric one, complex values for a real one, cells of different
+  lengths for a fixed-width one. 1.4.0 wrote cells of different lengths
+  under a fixed-width format as extra rows, cells of another repeat as rows
+  or complex pairs, text in an ASCII number field as a file neither
+  torchfits nor astropy reads, real cells under `PC` / `PM` as complex
+  pairs, booleans into a complex or variable-length numeric column (and a
+  later `table.writer` batch of booleans, masked or not, into a numeric
+  one) as 1 and 0, and, in the row mutations, numbers, booleans and cells
+  into a character column as their text and anything into a
+  variable-length logical column as `True`; it raised an opaque error
+  (`RuntimeError`, `std::bad_cast`) for the others. A flat array for a
+  variable-length column is a cell of one value per row, the rows of a 2-D
+  tensor are its cells, and a later `table.writer` batch's cells of a
+  fixed-width column's repeat are its rows; 1.4.0 failed on each.
 - The row mutations take what `table.write` takes: `rows=` may be a pandas
   or polars DataFrame or an astropy `Table`, and a column a pandas or polars
   Series or an Arrow array. 1.4.0 refused a DataFrame, and took a Series or

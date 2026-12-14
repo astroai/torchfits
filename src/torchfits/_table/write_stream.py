@@ -105,6 +105,40 @@ def _canonical_column(value: Any, name: str = "") -> Any:
     return np.asarray(value)
 
 
+def _vla_batch_cells(name: str, value: Any) -> Any:
+    """A batch's values of a variable-length column given flat -- an array,
+    tensor or list of values, or a pandas, polars or Arrow column of them --
+    as its cells, as ``table.write`` takes them (``values_for_format``): a
+    value per row a cell of one, a 2-D array's row a cell, a null (None,
+    ``pandas.NA``, an Arrow null, a masked value) an empty cell. None for
+    cells, which the stream takes as they are, and for values of no kind
+    here (``value_kind``)."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import (
+        _frame_column,
+        _typed_cells,
+        value_kind,
+        vla_value_cells,
+    )
+
+    if value_kind(value) not in ("bool", "number", "complex"):
+        return None
+    module = type(value).__module__
+    if module.startswith("pyarrow"):
+        value = value.to_pylist()
+    elif module.startswith(("pandas", "polars")):
+        value = _frame_column(value)
+    if isinstance(value, (list, tuple)) or (
+        isinstance(value, np.ndarray) and value.dtype == np.object_
+    ):
+        items = [
+            None if x is None or type(x).__name__ == "NAType" else x for x in value
+        ]
+        return list(_typed_cells(name, items))
+    return vla_value_cells(value)
+
+
 def _arrow_of_frame_column(value: Any) -> Any:
     """Batch column *value* as Arrow when it is an Arrow array or chunked
     array, or a pandas or polars Series Arrow holds; None for any other
@@ -457,6 +491,9 @@ class _StreamTableWriter(TableWriter):
         self._columns: Optional[list[str]] = None
         self._kinds: dict[str, tuple[Any, ...]] = {}
         self._widths: dict[str, int] = {}
+        # Each column's TFORM as the first batch laid it out: a later batch
+        # holds values of a kind it stores (check_column_kind).
+        self._tforms: dict[str, str] = {}
         self._pending_empty: Optional[dict[str, Any]] = None
         self._append_hdu = append
         self._hdu = 1
@@ -829,6 +866,21 @@ class _StreamTableWriter(TableWriter):
                 "with a value the column never holds"
             )
 
+    def _is_vla_column(self, name: str) -> bool:
+        """Column *name* holds variable-length cells of numbers or booleans:
+        laid out so by the first batch, or by its ``schema=`` format."""
+        kind = self._kinds.get(name)
+        if kind is not None:
+            return bool(kind[0] == "vla")
+        meta = (self._schema or {}).get(name)
+        fmt = meta.get("format", meta.get("tform")) if isinstance(meta, dict) else None
+        if not isinstance(fmt, str):
+            return False
+        from ..fits_schema import parse_tform
+
+        info = parse_tform(fmt)
+        return bool(info.vla) and (info.code or "").upper() not in ("A", "X")
+
     def _batch_columns(self, batch: Any) -> dict[str, Any]:
         from .._io_engine._write_helpers import encode_logical_nulls
 
@@ -861,6 +913,11 @@ class _StreamTableWriter(TableWriter):
         )
 
         for name, value in cols.items():
+            if self._is_vla_column(name):
+                cells = _vla_batch_cells(name, value)
+                if cells is not None:
+                    out[name] = cells
+                    continue
             rows = null_only_rows(value)
             if rows:
                 nulls = self._column_nulls(name, rows)
@@ -926,6 +983,16 @@ class _StreamTableWriter(TableWriter):
         for i, name in enumerate(names):
             col = batch.column(i)
             typ = col.type
+            if (
+                self._is_vla_column(name)
+                and not pa.types.is_list(typ)
+                and not pa.types.is_large_list(typ)
+                and not pa.types.is_fixed_size_list(typ)
+            ):
+                cells = _vla_batch_cells(name, col)
+                if cells is not None:
+                    out[name] = cells
+                    continue
             if col.null_count == len(col) and (
                 name in self._kinds
                 or (len(col) and (pa.types.is_null(typ) or _is_text_type(pa, typ)))
@@ -1214,6 +1281,7 @@ class _StreamTableWriter(TableWriter):
 
         _, header_map, _, tforms = _resolve_table_hdu_index_and_columns(self._temp, 1)
         self._columns = list(cols)
+        self._tforms = {name: tforms[name] for name in cols if name in tforms}
         for name, value in cols.items():
             kind = _column_kind(value)
             if kind[0] == "vla" and kind[1] is None:
@@ -1234,6 +1302,8 @@ class _StreamTableWriter(TableWriter):
         from .._io_engine._write_helpers import (
             _normalize_cpp_table_data,
             _prepare_unsigned_table_data_for_write,
+            _stacked_cells,
+            check_column_kind,
             is_logical_nulls,
             split_logical_nulls,
         )
@@ -1242,12 +1312,27 @@ class _StreamTableWriter(TableWriter):
         cols = _encode_text_vla_cells(cols, self._schema)
 
         for name, value in cols.items():
+            # Values of a kind the column's format stores, as the first
+            # batch's are: booleans after numbers were written as 1 and 0.
+            check_column_kind(
+                name, value, self._tforms.get(name), ascii_table=self._ascii
+            )
             want = self._kinds[name]
             if want[0] == "num" and want[1] == np.bool_:
                 # A logical column: a batch with no value but nulls is all
                 # logical nulls (Arrow batches arrive typed and encoded).
                 value = cols[name] = _all_null_logical(name, value, want[2])
             got = _column_kind(value)
+            if want[0] == "num" and got[0] == "vla":
+                # Cells of a fixed-width column are its rows, as table.write
+                # stacks them under a schema format (cells of different
+                # lengths were refused above).
+                stacked = _stacked_cells(value)
+                if stacked is not None:
+                    if not want[2] and stacked.shape[1:] == (1,):
+                        stacked = stacked.reshape(len(stacked))
+                    value = cols[name] = stacked
+                    got = _column_kind(value)
             if want[0] == "num":
                 if got[0] != "num":
                     raise TypeError(

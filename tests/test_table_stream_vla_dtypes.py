@@ -74,7 +74,8 @@ def test_stream_after_none_cells_refuses_lossy_cells(tmp_path, later):
     # complex cells lost their imaginary part in the 1PE column, int64 and
     # float64 ones their precision.
     path = tmp_path / "s.fits"
-    with pytest.raises(TypeError, match="'V'.*float32"):
+    what = "'V' holds complex values" if later.dtype.kind == "c" else "'V'.*float32"
+    with pytest.raises(TypeError, match=what):
         _stream(str(path), [None], [later], schema={"V": {"format": "PE"}})
     assert not path.exists()
 
