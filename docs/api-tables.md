@@ -574,32 +574,47 @@ torchfits.table.write(path, data, *, schema=None, header=None,
   offset: the column is stored with its own dtype's convention, and a
   `uint64` column written in place of a `uint32` one under the source's
   header is `K` under `TZERO = 2**63`, not under the `2**31` of the
-  `uint32`. The `TZEROn` card of any other column, and of an ASCII
-  table's, is dropped, and its values are written as given. Every table
-  writer takes the card so.
+  `uint32`. To set the offset of a column under such a header, give
+  `bzero` in `schema=`: a `TZEROn` changed in the header is still the
+  card of the stored column. The `TZEROn` card of any other column, and
+  of an ASCII table's, is dropped, and its values are written as given.
+  Every table writer takes the card so.
 - An integer `bzero`, or a `TZEROn` card on a column it offsets, that a
   float64 cannot hold, such as `2**63 + 1`, raises `ValueError` naming the
   column: FITS readers read `TZERO` as a float64, so every value would read
   back shifted.
 - A `K` column under a `TZERO` other than 0 or `2**63` (a `bzero`, or a
-  `TZEROn` card on a `uint64` column) reads back as float64, in torchfits
-  as in astropy and fitsio: the file holds its values exactly, but those
-  beyond 2^53 in magnitude lose their low bits when read.
+  `TZEROn` card on a `uint64` column) reads back as float64 in torchfits:
+  the file holds its values exactly, but those beyond 2^53 in magnitude
+  lose their low bits when read. Other readers may not read such a column
+  at all (astropy 8.0.3 raises an error).
 
 **Column cards in `header=`.** A header that names its columns (`TTYPEn`,
 as a header read from a file does) annotates the written columns of those
 names: the `TUNITn`, `TNULLn`, `TDISPn`, `TZEROn` and other column cards of
 a header column go to the written column of its name, wherever it is
-written, and those of a column that is not written, or that the header
-does not name, are dropped. A subset or a reordering of the columns keeps
-each column's cards with it; a renamed column loses those of its old name
-(give them with `schema=`). A header without `TTYPEn` cards (a hand-built
-`{"TUNIT1": "m"}`) annotates the written columns by position. Names compare
-as the readers give them (`COLn` for a column without a name, or with the
-name of an earlier column), and without case or outer blanks when that
-singles out one column. Every table writer applies `header=` so:
+written, in column order, and those of a named column that is not written
+are dropped. Every `TTYPEn` names a column, past the header's `TFIELDS`
+too, as for a column added to a header read from a file. A subset or a
+reordering of the columns keeps each column's cards with it. A renamed
+column loses the cards of its old name: rename it in the header too (its
+`TTYPEn`), or with `TableHDU.rename_column`, which renames both. A column
+card of a column the header does not name (`TUNIT3` with no `TTYPE3`, or
+any card of a hand-built `{"TUNIT1": "m"}`) annotates the written column in
+its place, unless that column is another header column's by name. Names
+compare as the readers give them (`COLn` for a column without a name, or
+with the name of an earlier column), and without case or outer blanks when
+that singles out one column. Every table writer applies `header=` so:
 `table.write`, `table.writer`, `torchfits.write`, `TableHDU.to_fits`,
 `HDUList.write`, `insert_hdu` and `replace_hdu`.
+
+A header column's `TNULLn` is a stored value of the column as the header's
+file stored it. Written with another dtype, the column keeps the card, and
+it may then mark a valid value as null: an `int16` column's `TNULL1 = -1`
+on a `uint16` column written in its place (stored with `TZERO = 32768`)
+makes 32767 null. Delete the card from the header, or set it there to the
+new column's stored null: a column card in `header=` is written over the
+same card from `schema=` (`null`, `unit`).
 
 A string value longer than the width `schema` gives its column (`"8A"`, or
 `"A8"` in an ASCII table) is clipped to that width with a `RuntimeWarning`,
