@@ -31,7 +31,13 @@ else:
     # (``_native_arrays``); torch loads only for tensor payloads.
     torch = LazyModule("torch")
 
-from ..fits_schema import _COLUMN_CARD_RE, _free_column_name, _tfields_count
+from ..fits_schema import (
+    _ASCII_INTEGER_TNULL_RE,
+    _COLUMN_CARD_RE,
+    _free_column_name,
+    _tfields_count,
+    parse_tform,
+)
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from .._hdu.card import (
@@ -349,7 +355,12 @@ def _header_with_extname(header: Any, extname: Any) -> Header:
 
 
 def _without_unfit_column_cards(
-    header: Any, data: Dict[str, Any], schema: Optional[Dict[str, Any]]
+    header: Any,
+    data: Dict[str, Any],
+    schema: Optional[Dict[str, Any]],
+    *,
+    source: Any = None,
+    ascii_table: bool = False,
 ) -> Any:
     """*header* without the column cards the written columns cannot take.
 
@@ -366,11 +377,17 @@ def _without_unfit_column_cards(
     (``TDIMn``, ``TNULLn``, ``TUNITn``, ``TCNAMn``, ``TCTYPnA``, ...):
     copied from a wider table it described no column, and a column added
     later took it over (a stale ``TNULL3`` read its values as null).
+
+    So does a ``TNULLn`` that is not the null the column is stored with
+    (:func:`_stale_tnull_keys`). *source* is the header as given, before the
+    write boundary dropped its ``TFORMn`` and ``TZEROn``; *ascii_table*
+    says the columns go to an ASCII table, whose ``TNULLn`` is a string.
     """
     if not header:
         return header
     ncols = len(data)
     tdims: Dict[str, Any] = {}
+    tnulls: set[int] = set()
     dropped = set()
     for key, value in header.items():
         card = _column_annotation(key)
@@ -381,6 +398,12 @@ def _without_unfit_column_cards(
             dropped.add(key_u)
         elif key_u == f"TDIM{index}":
             tdims[key_u] = value
+        elif key_u == f"TNULL{index}":
+            tnulls.add(index)
+    if tnulls:
+        dropped |= _stale_tnull_keys(
+            tnulls, data, schema, source, ascii_table=ascii_table
+        )
     if not tdims and not dropped:
         return header
     from .._table._cell_shape import parse_tdim
@@ -403,6 +426,131 @@ def _without_unfit_column_cards(
     if not dropped:
         return header
     return _filter_header_cards(header, frozenset(dropped))
+
+
+# The binary-table columns a TNULLn may annotate (FITS 4.0, sec. 7.3.2):
+# integers, in fixed or variable-length cells.
+_TNULL_TFORM_CODES = frozenset("BIJK")
+_FLOAT_FIELD_CODES = frozenset("EDF")
+
+
+def _written_cell_layout(value: Any, meta: Any) -> Optional[tuple[int, str]]:
+    """``(repeat, element code)`` of a prepared column as the writer lays it
+    down: the schema's ``format`` if it gives one, else the one the writer
+    derives from the column. A variable-length column's code is its element
+    type's, with a repeat of 1. None when unknown."""
+    fmt = None
+    if isinstance(meta, dict):
+        fmt = meta.get("format", meta.get("tform"))
+    if fmt is not None:
+        parsed = _parse_binary_tform(fmt)
+        if parsed is None:
+            return None
+        repeat, code, rest = parsed
+        if code in ("P", "Q"):
+            element = rest.strip()[:1].upper()
+            return (1, element) if element else None
+        return repeat, code
+    derived = _derived_column_layout(value)
+    if derived is None:
+        return None
+    kind, repeat, code = derived
+    return (1, code) if kind == "vla" else (repeat, code)
+
+
+def _stale_tnull_keys(
+    indices: set[int],
+    data: Dict[str, Any],
+    schema: Optional[Dict[str, Any]],
+    source: Any,
+    *,
+    ascii_table: bool = False,
+) -> set[str]:
+    """The ``TNULLn`` (n in *indices*) a header gives the written columns
+    that do not name how a column stores its nulls.
+
+    * The schema gives the column a null (``null``/``tnull``, or the
+      sentinel ``table.writer`` chose for a column with nulls): the writer
+      stores the nulls under it and writes it as ``TNULLn``. The header's
+      card, written over it, named another value: under a read header's
+      ``TNULL1 = -1``, table.writer stored its nulls as -32768, which read
+      back as numbers, and a valid -1 read back as null.
+    * In a binary table, the column is not stored as integers (FITS takes
+      ``TNULLn`` on B, I, J and K columns only): a float column, as the
+      one-shot writers store a nullable integer column, read a valid value
+      equal to the card as null.
+    * The header gives the column a ``TFORMn`` (a header read from a binary
+      table): the card is the stored null of the column the header was read
+      with, and goes when the column is stored with another type, cell or
+      ``TZERO``. An ``int16`` column's ``TNULL1 = -1`` on an ``int32``
+      column, or on a ``uint16`` one stored under ``TZERO = 32768``, made a
+      valid value null. The HDU rewrites dropped it already when the type
+      changed (_preserved_table_tform_cards).
+
+    An ASCII table takes a ``TNULLn`` (a null string) on any field, so only
+    the first rule and this one apply there: a header ``TFORMn`` of an
+    integer column, on a column written as a floating-point field, whose
+    valid ``-1.0`` read back as null under the integer column's
+    ``TNULL1 = -1``. An ASCII table's header (whose ``TFORMn`` is no binary
+    layout) gives a binary table its ``TNULLn`` when it is an integer: the
+    value a null field read as (``TNULL1 = 'NULL'`` is no binary null).
+    """
+    names = list(data)
+    stale: set[str] = set()
+    given: Dict[str, Any] = {}
+    if source:
+        keys = {k for n in indices for k in (f"TFORM{n}", f"TZERO{n}", f"TNULL{n}")}
+        given = written_values(_as_card_header(source), frozenset(keys | {"XTENSION"}))
+    # An ASCII table's TFORMn ('I6', 'F8.2') is no binary layout to compare.
+    ascii_source = str(given.get("XTENSION", "")).strip().upper() == "TABLE"
+    for index in sorted(indices):
+        name = names[index - 1]
+        meta = schema.get(name) if schema else None
+        meta = meta if isinstance(meta, dict) else {}
+        if meta.get("null") is not None or meta.get("tnull") is not None:
+            stale.add(f"TNULL{index}")
+            continue
+        layout = _written_cell_layout(data[name], meta)
+        if layout is None:
+            continue
+        repeat, code = layout
+        if ascii_table:
+            tform = given.get(f"TFORM{index}")
+            if (
+                tform is not None
+                and code in _FLOAT_FIELD_CODES
+                and parse_tform(str(tform)).code in _TNULL_TFORM_CODES
+            ):
+                stale.add(f"TNULL{index}")
+            continue
+        if code not in _TNULL_TFORM_CODES:
+            stale.add(f"TNULL{index}")
+            continue
+        if ascii_source:
+            # A null of the column's values (what a null field reads as),
+            # when it is an integer: a binary table takes no null string.
+            if (
+                _ASCII_INTEGER_TNULL_RE.fullmatch(str(given.get(f"TNULL{index}")))
+                is None
+            ):
+                stale.add(f"TNULL{index}")
+            continue
+        tform = given.get(f"TFORM{index}")
+        if tform is None:
+            # A hand-built header: its TNULLn is the caller's null for the
+            # column written in its place.
+            continue
+        if _written_cell_layout(None, {"format": tform}) != (repeat, code):
+            stale.add(f"TNULL{index}")
+            continue
+        try:
+            offset = float(given.get(f"TZERO{index}", 0) or 0)
+            stored = float(meta.get("bzero", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if offset != stored:
+            stale.add(f"TNULL{index}")
+    return stale
 
 
 _FIXED_NUMERIC_TFORM_CODES = frozenset("LBIJKEDCM")
@@ -692,7 +840,11 @@ def _preserved_table_tform_cards(
             cards[f"TFORM{i}"] = tform
         else:
             # Cell type/shape changed: TNULL and TDIM no longer describe it.
-            stale.update((f"TNULL{i}", f"TDIM{i}"))
+            # An ASCII table's TNULLn is the value a null field reads as, no
+            # stored layout's (_stale_tnull_keys keeps it on integers).
+            stale.add(f"TDIM{i}")
+            if not ascii_source:
+                stale.add(f"TNULL{i}")
             if (
                 parsed is not None
                 and derived is not None
@@ -2971,7 +3123,10 @@ class _TableHDUWriteProxy:
         self._schema = schema
         full = _merge_fits_write_header(
             _without_unfit_column_cards(
-                _write_boundary_header(header), self._raw_data, schema
+                _write_boundary_header(header),
+                self._raw_data,
+                schema,
+                source=header,
             ),
             _table_schema_scale_header_cards(schema),
         )

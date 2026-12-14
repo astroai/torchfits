@@ -169,8 +169,10 @@ def test_a_table_card_the_writer_drops_takes_its_comment_entry(tmp_path, writer,
     torchfits.table.write(
         src,
         {"v": np.zeros((3, 2, 2), np.float32), "f": np.arange(3, dtype=np.float32)},
-        header={"TNULL2": (7, "null code"), "OBJECT": OBJECT},
+        header={"OBJECT": OBJECT},
     )
+    # The writers give a float column no TNULLn; a file may carry one.
+    torchfits.update_header(src, {"TNULL2": (7, "null code")}, hdu=1)
     cols, header = torchfits.table.read_torch(src, return_header=True)
     assert header["TNULL2_COMMENT"] == "null code"
     # The entry read() gives for a TDIM1 card with a comment.

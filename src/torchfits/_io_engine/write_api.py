@@ -226,7 +226,7 @@ def _write_dict_table(
         _normalize_cpp_table_data(data, fixed_strings=True)
     )
     header_obj = _without_unfit_column_cards(
-        _write_boundary_header(header), data, table_schema
+        _write_boundary_header(header), data, table_schema, source=header
     )
     # The full card list and the checksums go in through the creating handle.
     cpp.write_fits_table(

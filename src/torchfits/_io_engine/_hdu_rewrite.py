@@ -332,7 +332,7 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
             scale_cards,
         )
         raw_data = _normalize_cpp_table_data(raw_data, fixed_strings=True)
-        header = _without_unfit_column_cards(header, raw_data, schema)
+        header = _without_unfit_column_cards(header, raw_data, schema, source=source)
         return _TableWriteProxy(raw_data, header, schema)
 
     return None

@@ -920,8 +920,22 @@ class _StreamTableWriter(TableWriter):
             )
         # The TDIM of an N-D cell column is the writer's, not the header's,
         # and one that does not fit a flat column is dropped.
-        header = _without_unfit_column_cards(header, data, schema)
-        replay_header = _without_unfit_column_cards(replay_header, data, schema)
+        # So is a TNULLn that is not the null the column is stored with: the
+        # sentinel this writer stores the nulls under is in the schema.
+        header = _without_unfit_column_cards(
+            header,
+            data,
+            schema,
+            source=self._caller_header,
+            ascii_table=self._ascii,
+        )
+        replay_header = _without_unfit_column_cards(
+            replay_header,
+            data,
+            schema,
+            source=self._caller_header,
+            ascii_table=self._ascii,
+        )
         cpp.write_fits_table(
             self._temp,
             data,

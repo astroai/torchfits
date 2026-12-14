@@ -617,12 +617,28 @@ that singles out one column. Every table writer applies `header=` so:
 `HDUList.write`, `insert_hdu` and `replace_hdu`.
 
 A header column's `TNULLn` is a stored value of the column as the header's
-file stored it. Written with another dtype, the column keeps the card, and
-it may then mark a valid value as null: an `int16` column's `TNULL1 = -1`
-on a `uint16` column written in its place (stored with `TZERO = 32768`)
-makes 32767 null. Delete the card from the header, or set it there to the
-new column's stored null: a column card in `header=` is written over the
-same card from `schema=` (`null`, `unit`).
+file stored it, so every table writer writes it only where it is still the
+null of the written column:
+
+- A null in `schema=` (`null`/`tnull`), and the null `table.writer` picks
+  for a column with nulls, is the column's `TNULLn`: the header's card does
+  not replace it. For the other column cards, the header's card is written
+  over the same card from `schema=` (a `TUNITn` over `unit`).
+- In a binary table, a column stored as floating point takes none (FITS
+  gives `TNULLn` to integer columns only): a float column, or an integer
+  column with nulls that `table.write` or `torchfits.write` stores as
+  `float64`, is written without the header's card.
+- A header that gives the column's `TFORMn` (a header read from a binary
+  table) keeps its `TNULLn` on a column stored with that type and cell and
+  under that `TZEROn`, and drops it on any other: an `int16` column's
+  `TNULL1 = -1` made a valid -1 null in an `int32` column written in its
+  place, and 32767 null in a `uint16` one (stored under `TZERO = 32768`).
+  A header without `TFORMn` gives an integer column its `TNULLn` as is.
+- An ASCII table's `TNULLn` is the string a null field holds and goes with
+  any field, except that of a header integer column on a column written as
+  a floating-point field (`E`, `F`, `D`). A header read from an ASCII table
+  gives a binary table the `TNULLn` of a column when it is an integer (the
+  value a null field reads as), and not a null string such as `'NULL'`.
 
 A string value longer than the width `schema` gives its column (`"8A"`, or
 `"A8"` in an ASCII table) is clipped to that width with a `RuntimeWarning`,

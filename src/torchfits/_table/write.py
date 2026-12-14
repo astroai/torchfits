@@ -255,7 +255,11 @@ def _write_single_table(
         # new table lacks, and HISTORY/COMMENT go in by replay only (the card
         # loop wrote them as value cards as well).
         header_obj = _without_unfit_column_cards(
-            _write_boundary_header(hdr), data, schema
+            _write_boundary_header(hdr),
+            data,
+            schema,
+            source=hdr,
+            ascii_table=table_kind == "ascii",
         )
         with atomic_write_target(path, overwrite) as write_path:
             cpp.write_fits_table(
