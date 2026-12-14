@@ -210,3 +210,27 @@ def test_an_arrow_fixed_size_list_in_a_dict_is_a_vector_column(tmp_path, writer)
 def test_a_pandas_column_of_mixed_objects_is_refused_alike(tmp_path, writer):
     with pytest.raises(ValueError, match="CFITSIO-native column types"):
         writer(str(tmp_path / "t.fits"), {"x": pd.Series(["a", 1])})
+
+
+@pytest.mark.parametrize("writer", WRITERS, ids=lambda w: w.__name__.lstrip("_"))
+def test_a_dict_of_pandas_arrays_is_written_as_their_series(tmp_path, writer):
+    # Every writer but table.writer refused pd.array(...) in a dict
+    # ("Dictionary table writes currently require CFITSIO-native column
+    # types", std::bad_cast), as 1.4.0 did.
+    path = str(tmp_path / "t.fits")
+    writer(
+        path,
+        {
+            "i": pd.array([1, None, 3], dtype="Int64"),
+            "f": pd.array([1.5, None, 2.5], dtype="Float64"),
+            "b": pd.array([True, None, False], dtype="boolean"),
+        },
+    )
+    got = table.read(path, hdu=1)
+    # Integers with nulls that float64 holds are stored as float64 with NaN.
+    for name, values in (("i", [1.0, 3.0]), ("f", [1.5, 2.5])):
+        cells = got[name].to_pylist()
+        assert [cells[0], cells[2]] == values and math.isnan(cells[1])
+    # A logical null is the null byte, which reads as False.
+    assert got["b"].to_pylist() == [True, False, False]
+    assert torchfits.read_header(path, hdu=1)["TFORM3"].strip() == "1L"

@@ -1634,6 +1634,13 @@ def _dict_column(value: Any, name: Any = None) -> Any:
         return value
     if package in ("pandas", "polars") and type(value).__name__ == "Series":
         return _frame_column(value)
+    if package == "pandas":
+        import pandas as pd
+
+        if isinstance(value, pd.api.extensions.ExtensionArray):
+            # pd.array(..., dtype="Int64") and the like: as a Series of it
+            # (every writer but table.writer refused one).
+            return _frame_column(pd.Series(value, copy=False))
     return value
 
 
