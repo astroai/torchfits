@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: 340 fixes, 315 of them with a test shown to fail
+reviews of those fixes: 343 fixes, 318 of them with a test shown to fail
 without the fix. The public API is unchanged but for three additions,
 listed under **Added**. Some reads and writes of valid files now give
 different values, dtypes or cards. Those changes are listed under
@@ -90,13 +90,19 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
 - Table writes: a header that names its columns (`TTYPEn`, as one read
   from a file does) annotates the written columns of those names on every
   table writer: the `TUNITn`, `TNULLn`, `TDISPn`, `TZEROn` and other column
-  cards of a header column go to the written column of its name, and those
-  of a column not written, or that the header does not name, are dropped.
-  1.4.0 gave them by position on every writer but `TableHDU.to_fits`, so a
-  subset or reordered table took another column's cards: under the
-  source's `TNULL1 = 7`, the valid 7s of the column written first read
-  back as null. A renamed column no longer takes the cards of its old
-  name. A header without `TTYPEn` cards still annotates by position.
+  cards of a header column go to the written column of its name, in column
+  order, and those of a named column not written are dropped. Every
+  `TTYPEn` names a column, past the header's `TFIELDS` too. 1.4.0's
+  `table.write`, `table.writer` and `torchfits.write` gave the cards by
+  position, so a subset or reordered table took another column's cards:
+  under the source's `TNULL1 = 7`, the valid 7s of the column written first
+  read back as null. `HDUList`, `insert_hdu` and `replace_hdu` dropped the
+  cards of a column not written in its place, and `TableHDU.to_fits` those
+  of a column named past `TFIELDS` or not named at all. A renamed column no
+  longer takes the cards of its old name: rename its `TTYPEn` in the header
+  too, or use `TableHDU.rename_column`. A card of a column the header does
+  not name (`TUNIT3` with no `TTYPE3`), and every card of a header without
+  `TTYPEn` cards, still annotates the written column in its place.
 - Paths: a name with leading spaces reads, writes and edits the one file
   CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
   created a file whose name began with the spaces. Edits open a plain local
@@ -265,6 +271,8 @@ results that change. The benchmark evidence for this release is published in
 - write: Replay a header in one pass unless a keyword has two spellings
 - table: Look up a stream's header TZEROn once, not per batch
 - write: Merge a header's keyword spellings in the replay's one pass
+- table: Realign only a header's column cards, in column order
+- write: Build the write boundary's header without parsing cards
 
 ### Docs
 - architecture: Describe the ASCII-table row read
@@ -303,6 +311,7 @@ results that change. The benchmark evidence for this release is published in
 - write: Say that compress= leaves a table HDU uncompressed
 - table: Say how a header TZEROn offsets a column
 - tables: Say where a header's column cards and TZEROn go
+- tables: Say where a header's unnamed column cards go
 
 ### Fixed
 - io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
@@ -645,6 +654,9 @@ results that change. The benchmark evidence for this release is published in
 - table: Leave a read header's TZEROn to the column it was read with
 - table: Give a header's column cards to the written columns of their names
 - write: Store a compressed list's first table under its header= TZEROn
+- table: Read a header's (value, comment) pairs and cards before naming
+- table: Name a header's columns past TFIELDS; keep cards set by index
+- schema: Count at most 999 columns from a header's TFIELDS
 
 ## [1.4.0] — 2026-12-06
 
