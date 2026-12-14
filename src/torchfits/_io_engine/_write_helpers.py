@@ -2618,7 +2618,12 @@ def _prepare_unsigned_table_data_for_write(
         meta = prepared_schema.setdefault(col_name, {})
         tform = meta.get("format", meta.get("tform"))
         zero = caller_zero(meta, zeros, colnum)
-        check_zero_is_exact(col_name, zero)
+        if meta.get("bzero") is not None:
+            # The writer writes a schema bzero as the TZERO of any column. A
+            # header TZEROn offsets only an int8 or unsigned column, which
+            # caller_offset_storage checks; the card of any other column is
+            # dropped, and 1.4.0 wrote those tables.
+            check_zero_is_exact(col_name, zero)
         storage = _column_storage(
             col_name, value, tform, ascii_table=ascii_table, zero=zero
         )

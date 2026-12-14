@@ -52,7 +52,9 @@ def caller_zero(
 
 
 def check_zero_is_exact(name: str, zero: Optional[int]) -> None:
-    """Refuse an integral TZERO that float64 cannot hold.
+    """Refuse an integral TZERO that float64 cannot hold, for a column it
+    offsets: a schema ``bzero`` (the writer writes it on any column) or a
+    caller's TZERO ``caller_offset_storage`` stores a column with.
 
     CFITSIO (and torchfits) read ``TZEROn`` as a float64: a card of
     ``2**63 + 1`` reads as ``2**63``, so every value of the column read back
@@ -176,7 +178,8 @@ def caller_offset_storage(
     tensor, or of each variable-length cell of those (``convention_cells``;
     a list back), whose convention offset is not the caller's *zero*, in the
     code of the caller's TFORM (*tform*, or None); None for any other
-    column."""
+    column. A *zero* float64 cannot hold is refused (``check_zero_is_exact``)
+    before the values are checked against the code."""
     import numpy as np
 
     found = convention_cells(value)
@@ -190,6 +193,7 @@ def caller_offset_storage(
         return None
     if convention is None or convention[1] == zero:
         return None
+    check_zero_is_exact(name, zero)
     code = parse_tform(tform).code if tform is not None else None
     if cells is None:
         return offset_storage(name, value, zero, code)

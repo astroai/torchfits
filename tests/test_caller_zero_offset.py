@@ -326,3 +326,43 @@ def test_a_header_tzero_follows_its_column_by_name(tmp_path, how, source):
     got = torchfits.read(other, hdu=1)["b"]
     assert got.dtype == torchfits.read(reference, hdu=1)["b"].dtype
     assert [int(v) for v in got.tolist()] == [int(v) for v in b]
+
+
+def _written_by(how, path, column, zero):
+    if how == "table.write":
+        table.write(path, {"c": column}, header={"TZERO1": zero})
+    else:
+        _TABLE_PATHS[how](path, column, zero)
+
+
+@pytest.mark.parametrize("how", ["table.write", *sorted(_TABLE_PATHS)])
+@pytest.mark.parametrize(
+    "column",
+    [
+        np.array([0.5, 1.5, -2.0], np.float32),
+        np.array([0, 1, -2], np.int16),
+        np.array([0, 1, -(2**40)], np.int64),
+    ],
+    ids=["float32", "int16", "int64"],
+)
+def test_a_header_tzero_is_checked_only_where_it_offsets_the_column(
+    tmp_path, how, column
+):
+    # A header TZEROn offsets an int8 or unsigned column only: every writer
+    # drops the card of any other column and stores its values as given. A
+    # TZERO float64 cannot hold was refused there all the same (table.write,
+    # then every writer once the header reached them), where 1.4.0 wrote the
+    # table.
+    path = str(tmp_path / "t.fits")
+    _written_by(how, path, column, 2**53 + 1)
+    assert torchfits.read_header(path, hdu=1).get("TZERO1") is None
+    got = torchfits.read(path, hdu=1)["c"]
+    assert str(got.dtype) == f"torch.{column.dtype}"
+    assert got.tolist() == column.tolist()
+
+
+@pytest.mark.parametrize("how", ["table.write", *sorted(_TABLE_PATHS)])
+def test_a_header_tzero_float64_cannot_hold_is_refused_on_every_writer(tmp_path, how):
+    path = str(tmp_path / "t.fits")
+    with pytest.raises(ValueError, match="'c': TZERO = 9007199254740993 cannot"):
+        _written_by(how, path, np.array(U16, np.uint16), 2**53 + 1)
