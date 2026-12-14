@@ -114,9 +114,12 @@ def _tfields_count(header: Mapping[str, Any]) -> int:
     # absent sent a hand-built header to the card scan, which counted the
     # TTYPEn cards past TFIELDS that the plain spelling leaves out.
     try:
-        return int(_kw_lookup(header)("TFIELDS") or 0)
+        count = int(_kw_lookup(header)("TFIELDS") or 0)
     except (TypeError, ValueError):
         return 0
+    # FITS allows at most 999 columns: a larger TFIELDS, in a hand-built or
+    # damaged header, was looped over to its value (10**6 took seconds).
+    return min(count, 999)
 
 
 def _kw_lookup(header: Mapping[str, Any]) -> Callable[[str], Any]:

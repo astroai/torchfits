@@ -476,3 +476,12 @@ def test_parse_tform_is_shared_across_calls():
     first = fits_schema.parse_tform(" 16a ")
     assert first == fits_schema.TformInfo(tform="16A", repeat=16, vla=False, code="A")
     assert fits_schema.parse_tform(" 16a ") is first
+
+
+def test_a_tfields_past_999_counts_999_columns():
+    # FITS allows at most 999 columns. A larger TFIELDS, in a hand-built or
+    # damaged header, was looped over to its value: the column names of
+    # TFIELDS = 10**6 took seconds and named a million columns.
+    names = fits_schema.table_column_names({"TFIELDS": 10**6, "TTYPE1": "a"})
+    assert len(names) == 999
+    assert names[:2] == ["a", "COL2"]
