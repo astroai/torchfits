@@ -285,12 +285,18 @@ def _fold_key_comments(header: Any) -> Any:
 
 
 def _header_with_extname(header: Any, extname: Any) -> Header:
-    """*header* with ``EXTNAME`` set, copied card by card.
+    """*header* with ``EXTNAME`` set, copied card by card, and without
+    another card the writer writes as ``EXTNAME``.
 
     A ``dict(header)`` copy kept one value per keyword: every HISTORY and
     COMMENT card but the last was lost whenever ``extname=`` was given.
     """
     out = Header(header) if header else Header()
+    # Every spelling the writer writes as EXTNAME goes (written_key_name):
+    # a lowercase "extname" card stayed and its value won on disk.
+    for key in written_keys(out, frozenset({"EXTNAME"})):
+        if key != "EXTNAME":
+            out.remove(key, remove_all=True)
     out["EXTNAME"] = str(extname)
     return out
 

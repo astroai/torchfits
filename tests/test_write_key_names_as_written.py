@@ -234,3 +234,17 @@ def test_a_caller_tzero_in_any_key_spelling_is_the_column_offset(tmp_path, key):
     assert (header["TFORM1"], header["TZERO1"]) == ("J", 0)
     assert np.asarray(torchfits.table.read(out)["a"]).tolist() == column.tolist()
 
+
+@pytest.mark.parametrize("key", ["EXTNAME", "extname", "EXTNAME  ", "HIERARCH EXTNAME"])
+@pytest.mark.parametrize("how", ["write", "writer"])
+def test_extname_replaces_the_header_extname_in_any_spelling(tmp_path, key, how):
+    # extname= set the exact EXTNAME key: a lowercase "extname" card stayed
+    # beside it and its value was the one written.
+    out = str(tmp_path / "t.fits")
+    data = {"a": np.arange(3)}
+    if how == "write":
+        torchfits.table.write(out, data, header={key: "A"}, extname="B")
+    else:
+        with torchfits.table.writer(out, header={key: "A"}, extname="B") as writer:
+            writer.write(data)
+    assert torchfits.read_header(out, hdu=1)["EXTNAME"] == "B"
