@@ -152,3 +152,53 @@ def test_a_header_overlay_continue_card_keeps_the_base_ones(tmp_path):
     )
     assert back["OBJECT"] == "x" * 100
     assert [c.value for c in back.cards if c.key == "CONTINUE"] == ["base", "overlay"]
+
+
+def _read_with_comments(tmp_path):
+    from torchfits import Header
+
+    src = str(tmp_path / "src.fits")
+    cards = [("OBJECT", "M31", "target"), ("ESO DET DIT", 1.5, "integration time")]
+    torchfits.write(src, torch.zeros(2, 2), header=Header(cards))
+    return torchfits.read(src, return_header=True)
+
+
+def _write_with_overlay(how, out, data, header, overlay):
+    from torchfits.hdu import HDUList, TensorHDU
+
+    if how == "dict":
+        torchfits.write(out, {"data": data, "header": header}, header=overlay)
+    elif how == "list":
+        torchfits.write(out, [{"data": data, "header": header}], header=overlay)
+    elif how == "hdulist":
+        torchfits.write(out, HDUList([TensorHDU(data, header=header)]), header=overlay)
+    else:
+        hdus = HDUList([TensorHDU(data, header=header)])
+        torchfits.write(out, hdus, header=overlay, compress="RICE_1")
+
+
+@pytest.mark.parametrize("how", ["dict", "list", "hdulist", "hdulist-compressed"])
+@pytest.mark.parametrize(
+    ("key", "keyword", "value", "comment"),
+    [
+        ("HIERARCH ESO DET DIT", "ESO DET DIT", 7.0, "integration time"),
+        ("OBJECT  ", "OBJECT", "M33", "target"),
+        ("HIERARCH OBJECT", "OBJECT", "M33", "target"),
+        ("object", "OBJECT", "M33", "target"),
+    ],
+)
+def test_an_overlay_spelled_otherwise_takes_the_read_comment(
+    tmp_path, how, key, keyword, value, comment
+):
+    # A header from read(..., return_header=True) holds each card comment as
+    # a KEY_COMMENT entry. Where an overlay card in another spelling took
+    # the place of KEY, the entry was written as a "HIERARCH KEY_COMMENT"
+    # card of its own and the overlay card went without the comment.
+    data, header = _read_with_comments(tmp_path)
+    out = str(tmp_path / "out.fits")
+    _write_with_overlay(how, out, data, header, {key: value})
+    back = torchfits.read_header(out, hdu=1 if how == "hdulist-compressed" else 0)
+    assert [card.key for card in back.cards if card.key.endswith("_COMMENT")] == []
+    card = back.card(keyword)
+    assert (card.value, card.comment) == (value, comment)
+

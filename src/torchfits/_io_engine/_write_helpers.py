@@ -234,6 +234,13 @@ def _fold_key_comments(header: Any) -> Any:
     entry next to a ``KEY`` card is read as that convention; the card's own
     comment, if it has one, comes first.
 
+    Entries and cards match by the keyword the writers write
+    (``written_key_name``): a ``header=`` overlay card spelled
+    ``"HIERARCH ESO DET DIT"`` or ``"OBJECT  "`` takes the place of the read
+    header's card, and the entry of that card stayed behind as a
+    ``HIERARCH ESO DET DIT_COMMENT`` card of its own while the new card
+    went without its comment.
+
     Every helper that reads or drops cards of a caller's header before the
     write boundary folds first, so an entry leaves with its card, and reads
     the header as ``_as_card_header`` gives it. A header with no entry
@@ -248,33 +255,31 @@ def _fold_key_comments(header: Any) -> Any:
         return header
     source = header if isinstance(header, Header) else Header(header)
     cards = source.cards
+    names = [written_key_name(card.key) for card in cards]
     candidates = [
-        card
-        for card in cards
-        if len(card.key) > 8
-        and card.key.upper().endswith("_COMMENT")
+        (name, card.value)
+        for name, card in zip(names, cards)
+        if len(name) > len("_COMMENT")
+        and name.endswith("_COMMENT")
         and isinstance(card.value, str)
     ]
     if not candidates:
         return source
-    keys = {
-        card.key.upper() for card in cards if card.key not in _COMMENTARY_HEADER_KEYS
-    }
+    keys = {name for name in names if name not in _COMMENTARY_HEADER_KEYS}
     comments: Dict[str, str] = {}
-    for card in candidates:
-        base = card.key.upper()[: -len("_COMMENT")]
+    for name, text in candidates:
+        base = name[: -len("_COMMENT")]
         if base in keys:
-            comments.setdefault(base, card.value)
+            comments.setdefault(base, text)
     if not comments:
         return source
     entries = {f"{base}_COMMENT" for base in comments}
     folded = []
-    for card in cards:
-        key = card.key.upper()
-        if key in entries:
+    for name, card in zip(names, cards):
+        if name in entries:
             continue
-        if not card.comment and key in comments:
-            card = card._replace(comment=comments[key])
+        if not card.comment and name in comments:
+            card = card._replace(comment=comments[name])
         folded.append(card)
     return Header(folded)
 
