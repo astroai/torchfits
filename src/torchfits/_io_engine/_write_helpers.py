@@ -4994,6 +4994,16 @@ def _header_column_positions(
     return found, ttypes, carded
 
 
+# The cards _aligned_table_header moves: the column cards, and a
+# tile-compressed table's ZFORMn and ZCTYPn, the layout _stale_tnull_keys
+# compares each written column with (the write drops them afterwards).
+# Left in place, a reordered or subset table's TNULLn was checked against
+# another column's ZFORMn.
+_ALIGNED_CARD_RE = re.compile(
+    _COLUMN_CARD_RE.pattern.replace("(TTYPE|", "(ZFORM|ZCTYP|TTYPE|", 1)
+)
+
+
 def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
     """*header* with each column card on the written column it annotates.
 
@@ -5041,7 +5051,7 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
     column_keys = {
         key
         for key in source
-        if isinstance(key, str) and _COLUMN_CARD_RE.match(written_key_name(key))
+        if isinstance(key, str) and _ALIGNED_CARD_RE.match(written_key_name(key))
     }
     slots = [at for at, card in enumerate(cards) if card[0] in column_keys]
     # Of two spellings of TUNIT1, the later gives its value to the first
@@ -5051,7 +5061,7 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
         first.setdefault(written_key_name(cards[at][0]), at)
     moved = []
     for name, card in named_written_cards([cards[at] for at in slots]):
-        match = _COLUMN_CARD_RE.match(name)
+        match = _ALIGNED_CARD_RE.match(name)
         if match is None:
             continue
         stem, index, alt = match.groups()

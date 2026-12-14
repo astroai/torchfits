@@ -309,3 +309,44 @@ def test_a_compressed_tables_header_tnull_goes_from_another_layout(tmp_path, how
     out = str(tmp_path / "out.fits")
     _WRITERS[how](out, {"a": np.array([0, -1, 70000], np.int32)}, header)
     assert _written(out) == (None, [0, -1, 70000])
+
+
+def _written_column(path, name):
+    hdu = 1 if torchfits.read_header(path, hdu=1).get("TFIELDS") else 2
+    return table.read(path, hdu=hdu)[name].to_pylist()
+
+
+@pytest.mark.parametrize("order", [("g", "a"), ("g",)], ids=["reordered", "subset"])
+@pytest.mark.parametrize("how", sorted(_WRITERS))
+def test_a_compressed_tables_moved_columns_keep_their_headers_tnull(
+    tmp_path, how, order
+):
+    """A column's ZFORMn moves with its other cards: g's TNULLn was checked
+    against the ZFORMn of the column in its place and dropped, so g's null
+    read back as 255."""
+    src = str(tmp_path / "zsrc.fits")
+    values = {"a": np.int32([1, 2, 3]), "g": np.uint8([1, 255, 3])}
+    table.write(src, values, schema={"g": {"null": 255}}, compress=True)
+    header = torchfits.read_header(src, hdu=1)
+    out = str(tmp_path / "out.fits")
+    _WRITERS[how](out, {name: values[name].copy() for name in order}, header)
+    assert _written_column(out, "g") == [1, None, 3]
+
+
+@pytest.mark.parametrize("how", sorted(_WRITERS))
+def test_a_compressed_tables_moved_column_of_another_layout_drops_its_tnull(
+    tmp_path, how
+):
+    """Checked against the ZFORMn of the column in its place (int32, as it
+    is written), an int16 column's TNULLn made the valid -1 null."""
+    src = str(tmp_path / "zsrc.fits")
+    table.write(
+        src,
+        {"x": np.int16([1, -1, 3]), "y": np.int32([4, 5, 6])},
+        schema={"x": {"null": -1}},
+        compress=True,
+    )
+    header = torchfits.read_header(src, hdu=1)
+    out = str(tmp_path / "out.fits")
+    _WRITERS[how](out, {"y": np.int32([4, 5, 6]), "x": np.int32([-1, 7, 8])}, header)
+    assert _written_column(out, "x") == [-1, 7, 8]
