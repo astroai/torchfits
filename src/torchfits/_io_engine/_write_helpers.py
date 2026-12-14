@@ -608,7 +608,20 @@ def _preserved_table_tform_cards(
     formats: Dict[str, str] = {}
     stale: set[str] = set()
     ncols = len(prepared_data)
-    ascii_source = str(src.get("XTENSION", "")).strip().upper() == "TABLE"
+    # TTYPEn, TFORMn and XTENSION as written: a "ttype1" or "HIERARCH TTYPE1"
+    # card names column 1 as "TTYPE1" does, yet only the plain spelling was
+    # read, so the cards of a column the header names otherwise were kept.
+    given = written_values(
+        src,
+        frozenset(
+            {
+                "XTENSION",
+                *(f"TTYPE{i}" for i in range(1, ncols + 1)),
+                *(f"TFORM{i}" for i in range(1, ncols + 1)),
+            }
+        ),
+    )
+    ascii_source = str(given.get("XTENSION", "")).strip().upper() == "TABLE"
     by_index: Dict[int, list[str]] = {}
     for key in src.keys():
         card = _column_annotation(key)
@@ -620,7 +633,7 @@ def _preserved_table_tform_cards(
             by_index.setdefault(card[2], []).append(card[0])
 
     for i, (name, value) in enumerate(prepared_data.items(), start=1):
-        source_name = src.get(f"TTYPE{i}")
+        source_name = given.get(f"TTYPE{i}")
         # No TTYPEn: a hand-built header annotating the new columns.
         same_column = (
             source_name is None or str(source_name).strip() == str(name).strip()
@@ -628,7 +641,7 @@ def _preserved_table_tform_cards(
         if not same_column:
             stale.update(by_index.get(i, ()))
             continue
-        tform = src.get(f"TFORM{i}")
+        tform = given.get(f"TFORM{i}")
         if tform is None:
             continue  # nothing describes the old cells; annotations stand
         parsed = _parse_binary_tform(tform)

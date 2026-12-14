@@ -623,3 +623,37 @@ def test_a_table_hdu_names_its_columns_from_a_ttype_in_any_spelling(tmp_path, ke
     TableHDU(dict(data), header=header).to_fits(out)
     written = torchfits.read_header(out, hdu=1)
     assert (written.get("TUNIT1"), written.get("TNULL1")) == ("km", -9)
+
+
+@pytest.mark.parametrize("key", ["TTYPE1", "ttype1", " TTYPE1", "HIERARCH TTYPE1"])
+@pytest.mark.parametrize("how", ["hdulist", "replace"])
+def test_a_table_hdu_drops_the_cards_of_a_column_its_header_names_otherwise(
+    tmp_path, how, key
+):
+    # A TableHDU whose header names column 1 "FOO" holds another column
+    # there: the header's TUNIT1 and TNULL1 describe FOO and are dropped.
+    # The rewrite read TTYPE1 in its plain spelling only, so any other
+    # spelling kept them on column "a" (1.4.0 also renamed column "a" to
+    # FOO on disk for a padded or HIERARCH spelling).
+    from torchfits.hdu import HDUList, TableHDU, TensorHDU
+
+    data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
+    header = torchfits.Header(
+        [
+            (key, "FOO", ""),
+            ("TFORM1", "1J", ""),
+            ("TUNIT1", "km", ""),
+            ("TNULL1", -9, ""),
+            ("TUNIT2", "s", ""),
+        ]
+    )
+    out = str(tmp_path / "t.fits")
+    if how == "hdulist":
+        HDUList([TensorHDU(), TableHDU(dict(data), header=header)]).write(out)
+    else:
+        torchfits.table.write(out, dict(data))
+        torchfits.replace_hdu(out, 1, TableHDU(dict(data), header=header))
+    written = torchfits.read_header(out, hdu=1)
+    assert written["TTYPE1"] == "a"
+    assert "TUNIT1" not in written and "TNULL1" not in written
+    assert written.get("TUNIT2") == "s"
