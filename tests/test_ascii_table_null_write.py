@@ -442,3 +442,22 @@ def test_astropy_reads_the_null_fields(tmp_path):
         assert f[0] == 1.5 and math.isnan(f[1]) and f[2] == 2.5
         # astropy fills an integer null field with 0 (it parses, unlike 'nan').
         assert list(hdul[1].data["i"]) == [1, 0, 3]
+
+
+@pytest.mark.parametrize("fmt", [None, "F8.2"])
+@pytest.mark.parametrize("tnull", [-99, "-99"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_float_nulls_take_an_integer_tnull_text(tmp_path, stream, tnull, fmt):
+    # An ASCII TNULLn is text, valid on any field: an integer one on a float
+    # column with masked elements failed with "Invalid integer data type 'f'"
+    # (np.iinfo).
+    out = str(tmp_path / "out.fits")
+    schema = {"a": {"tnull": tnull, **({"format": fmt} if fmt else {})}}
+    data = {"a": np.ma.MaskedArray([1.5, 2.0, 3.0], mask=[0, 1, 0])}
+    if stream:
+        with table.writer(out, table_type="ascii", schema=schema) as w:
+            w.write(data)
+    else:
+        table.write(out, data, table_type="ascii", schema=schema)
+    assert str(torchfits.read_header(out, 1)["TNULL1"]) == "-99"
+    assert _values(out) == [1.5, None, 3.0]

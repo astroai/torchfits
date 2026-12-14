@@ -4561,11 +4561,12 @@ def _numpy_cell(cell: Any) -> Any:
 def _integer_tnull(tnull: Any, dtype: Any) -> Optional[int]:
     """*tnull* as an integer of integer *dtype*: the value whose fields an
     ASCII table's readers take for null; None for a null string such as
-    ``'NULL'`` (or an integer *dtype* cannot hold)."""
+    ``'NULL'``, an integer *dtype* cannot hold, and a *dtype* that is not an
+    integer one (``np.iinfo`` refused a masked float column's ``-99``)."""
     import numpy as np
 
-    if tnull is None:
-        return None
+    if tnull is None or np.dtype(dtype).kind not in "iu":
+        return None  # a float column's null fields hold its text only
     text = tnull if isinstance(tnull, str) else str(tnull)
     if _ASCII_INTEGER_TNULL_RE.fullmatch(text) is None:
         return None
