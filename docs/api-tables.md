@@ -554,7 +554,7 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `path` | `str` | *(required)* | Output path |
-| `data` | `dict`, `Table`, DataFrame, or batch stream | *(required)* | Column dictionary, Astropy Table, PyArrow Table/RecordBatch, or DataFrame; or a stream of batches -- a `pyarrow.RecordBatchReader`, or an iterable / generator of `RecordBatch`, `pyarrow.Table` or column dicts -- written incrementally (see [`table.writer()`](#tablewriter)) |
+| `data` | `dict`, `Table`, DataFrame, or batch stream | *(required)* | Column dictionary (NumPy arrays, tensors, lists, pandas or polars Series, Arrow arrays), Astropy Table, PyArrow Table/RecordBatch, or DataFrame; or a stream of batches -- a `pyarrow.RecordBatchReader`, or an iterable / generator of `RecordBatch`, `pyarrow.Table` or column dicts -- written incrementally (see [`table.writer()`](#tablewriter)) |
 | `schema` | `dict[str, dict[str, Any]]` or `None` | `None` | Per-column FITS layout overrides: `format`/`tform` (e.g. `{"bits": {"format": "4X"}}`), `unit`/`tunit`, `null`/`tnull`, `bscale`, `bzero`, `dim`/`tdim` |
 | `header` | `dict` or `None` | `None` | FITS header key-value pairs (a repeated keyword is written as [`write()`](api-core-io.md#write) writes it) |
 | `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`, overriding an `EXTNAME` there). With neither, the HDU is named `Table` |

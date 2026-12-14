@@ -1377,9 +1377,15 @@ def _all_null_list_cells(pa: Any, column: Any) -> Optional[List[Any]]:
 
 
 def _normalize_table_input(data: Any) -> Any:
-    """Normalize Table/DataFrame inputs (Astropy, Arrow, Polars, Pandas) into a columnar dict."""
+    """Normalize Table/DataFrame inputs (Astropy, Arrow, Polars, Pandas) into a
+    columnar dict. In a dict, a pandas or polars Series and an Arrow array
+    become what a DataFrame's or an Arrow table's column does
+    (:func:`_dict_column`); a dict with neither comes back as given."""
     if isinstance(data, dict):
-        return data
+        columns = {name: _dict_column(value) for name, value in data.items()}
+        if all(columns[name] is value for name, value in data.items()):
+            return data
+        return columns
     # Astropy Table / QTable
     if hasattr(data, "colnames") and hasattr(data, "columns"):
         return {str(col): data[col] for col in data.colnames}
@@ -1405,6 +1411,27 @@ def _normalize_table_input(data: Any) -> Any:
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         return {col: _frame_column(data[col]) for col in data.columns}
     return data
+
+
+def _dict_column(value: Any) -> Any:
+    """A column given in a dict as the table forms give theirs: an Arrow array
+    or chunked array as an Arrow table's column (:func:`_arrow_column_values`),
+    a pandas or polars Series as a DataFrame's (:func:`_frame_column`); any
+    other value as given. Only ``table.writer`` converted them: the other
+    writers refused a dict of Series or Arrow arrays, or failed in the
+    native writer ("Unsupported table dtype")."""
+    package = type(value).__module__.split(".")[0]
+    if package == "pyarrow" and not hasattr(value, "column_names"):
+        import pyarrow as pa
+
+        if isinstance(value, pa.Array):
+            value = pa.chunked_array([value], type=value.type)
+        if isinstance(value, pa.ChunkedArray):
+            return _arrow_column_values(value)
+        return value
+    if package in ("pandas", "polars") and type(value).__name__ == "Series":
+        return _frame_column(value)
+    return value
 
 
 def _frame_column(series: Any) -> Any:

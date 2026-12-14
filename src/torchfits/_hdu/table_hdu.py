@@ -147,6 +147,14 @@ class TableHDU:
     ):
         import numpy as np
 
+        from .._io_engine._write_helpers import _normalize_table_input
+
+        # The table forms table.write takes: a pandas, polars or Arrow table,
+        # and pandas or polars Series or Arrow arrays in a dict, as the
+        # columns those writers write (a Series counted as one row, and a
+        # polars boolean column with nulls was written as variable-length
+        # cells).
+        tensor_dict = _normalize_table_input(tensor_dict)
         if not isinstance(tensor_dict, dict):
             raise TypeError("tensor_dict must be a dictionary of table columns")
         row_counts: dict[str, int] = {}

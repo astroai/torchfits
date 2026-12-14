@@ -8,7 +8,17 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
 from .._int_codes import CONVENTION_OFFSET
@@ -75,6 +85,7 @@ from ._write_helpers import (
     _native_byte_order,
     _merge_fits_write_header,
     _normalize_cpp_table_data,
+    _normalize_table_input,
     _payload_replay_header,
     _prepare_unsigned_table_data_for_write,
     _preserved_table_tform_cards,
@@ -631,10 +642,23 @@ def _new_hdu_from_args(data: Any, header: Optional[Dict[str, Any]]) -> Any:
                 "header=), or TableHDU({'data': ...}) for a table with a "
                 "column named 'data'"
             )
-        # A column dict, "data" column included among others.
+        # A column dict, "data" column included among others (TableHDU
+        # makes its Series and Arrow arrays the columns write() makes).
         return TableHDU(data, header=Header(header or {}))
     if is_tensor(data):
         return TensorHDU(data=data, header=Header(header or {}))
+    import numpy as np
+
+    if isinstance(data, np.ndarray) and data.dtype.names is None:
+        # A NumPy image, as write() writes one (refused here before):
+        # TensorHDU keeps the array, and an HDU is written from it as
+        # write() writes the array.
+        return TensorHDU(data=cast(Any, data), header=Header(header or {}))
+    columns = _normalize_table_input(data)
+    if columns is not data and isinstance(columns, dict):
+        # An Arrow table or batch, a pandas or polars DataFrame or an astropy
+        # Table: the table write() writes from it.
+        return TableHDU(columns, header=Header(header or {}))
     raise ValueError(f"Unsupported HDU data type: {type(data)}")
 
 

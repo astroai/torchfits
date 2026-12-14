@@ -311,6 +311,12 @@ against the live annotations, so it cannot drift.
 | `Header` | Dict-like FITS header preserving card order and semantics |
 | `Card` | Single FITS header card: `Card(key, value, comment)` |
 
+- `TableHDU(data)` takes the tables `table.write` takes: a dict of columns
+  (NumPy arrays, tensors, lists, pandas or polars Series, Arrow arrays), an
+  Arrow table or record batch, a pandas or polars DataFrame, or an astropy
+  `Table`, each column as `table.write` writes it. torchfits 1.4.0 took a
+  dict only, counted a Series in it as one row, and an `HDUList` wrote a
+  polars or Arrow boolean column with nulls as variable-length cells.
 - `TableHDU.head(n)` requires `n >= 0` and raises `ValueError` otherwise;
   `TableHDURef.head(n)` treats a negative `n` as a count from the end of the
   current row window.

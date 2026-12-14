@@ -107,6 +107,28 @@ def _canonical_column(value: Any) -> Any:
     return np.asarray(value)
 
 
+def _arrow_of_frame_column(value: Any) -> Any:
+    """Batch column *value* as Arrow when it is an Arrow array or chunked
+    array, or a pandas or polars Series Arrow holds; None for any other
+    column (a pandas object column of mixed types goes the NumPy way, and
+    is refused there)."""
+    package = type(value).__module__.split(".")[0]
+    if package not in ("pyarrow", "pandas", "polars"):
+        return None
+    import pyarrow as pa
+
+    if isinstance(value, (pa.Array, pa.ChunkedArray)):
+        return value
+    if type(value).__name__ != "Series":
+        return None
+    try:
+        if package == "polars":
+            return value.to_arrow()
+        return pa.Array.from_pandas(value)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+        return None
+
+
 def _null_marked_arrow(value: Any) -> Any:
     """Batch column *value* as an Arrow array with nulls when it marks null
     cells (a masked array, a list of numbers with ``None``:
@@ -753,6 +775,16 @@ class _StreamTableWriter(TableWriter):
         names = list(cols)
         out: dict[str, Any] = {}
         for name, value in cols.items():
+            arrow = _arrow_of_frame_column(value)
+            if arrow is not None:
+                # An Arrow array or a pandas / polars Series goes the way an
+                # Arrow batch's column goes. Converted to numpy, an integer
+                # column with nulls became float64 (rounding values past
+                # 2**53) and a boolean one of nulls a string column.
+                import pyarrow as pa
+
+                out[name] = self._arrow_columns(pa.table({name: arrow}), names)[name]
+                continue
             nulls = _null_marked_arrow(value)
             if nulls is not None:
                 # Null cells go the way an Arrow batch's go: one TNULL for

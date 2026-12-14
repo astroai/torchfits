@@ -134,6 +134,17 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   or polars DataFrame or an astropy `Table`, and a column a pandas or polars
   Series or an Arrow array. 1.4.0 refused a DataFrame, and took a Series or
   Arrow array given for a string column as a single row.
+- Every table writer takes the tables `table.write` takes. 1.4.0 refused a
+  dict holding pandas or polars Series or Arrow arrays on `table.write`,
+  `torchfits.write`, `insert_hdu`, `replace_hdu` and `TableHDU`, and a
+  DataFrame or an Arrow table on `insert_hdu`, `replace_hdu` and `TableHDU`.
+  In such a dict, `table.writer` writes a Series or an Arrow array as an
+  Arrow batch's column: 1.4.0 wrote an integer one with nulls as float64,
+  rounding its values past 2^53, an Arrow boolean one of nulls as strings
+  and an Arrow fixed-size list as variable-length cells. An `HDUList`
+  writes a polars or Arrow boolean column with nulls as a logical column
+  (1.4.0: variable-length cells). `insert_hdu` and `replace_hdu` take a
+  NumPy image, as `write()` does; 1.4.0 refused it.
 - A NaN written to an integer column is a null: its `TNULL`.
   `table.write` with an integer `format` in `schema=`, the row mutations
   and `replace_column` stored it in 1.4.0 as an arbitrary integer

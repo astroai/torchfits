@@ -1281,6 +1281,13 @@ torchfits.replace_hdu(path, hdu, data, header=None, compress=False, *,
 torchfits.delete_hdu(path, hdu, compress=False)
 ```
 
+`data` is one HDU of what [`write()`](#write) writes: a tensor or NumPy
+image, a `TensorHDU` or `TableHDU`, or a table -- a dict of columns (NumPy
+arrays, tensors, lists, pandas or polars Series, Arrow arrays), an Arrow
+table or record batch, a pandas or polars DataFrame, or an astropy `Table`.
+torchfits 1.4.0 refused a NumPy image, a DataFrame, an Arrow table and a
+dict holding Series or Arrow arrays here.
+
 `hdu` is an index or an EXTNAME (matched case-insensitively, as in `read()`).
 Every other HDU keeps its index. An `hdu` (or insert `index`) that is not in
 the file raises `HDUNotFoundError` and leaves the file unchanged; `insert_hdu`
