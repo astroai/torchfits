@@ -167,6 +167,47 @@ def test_header_cards_and_checksums_are_written_in_one_handle(tmp_path, monkeypa
     assert "calibrated" in str(torchfits.read_header(str(hdul_path), hdu=1))
 
 
+def test_header_replay_merges_only_a_keyword_given_in_two_spellings(monkeypatch):
+    """The replay merges the spellings of a keyword (named_written_cards)
+    only for a header that gives one in two: merging every header doubled
+    the replay of 100k HISTORY cards. Both are written_cards, less
+    CFITSIO's standard COMMENT block."""
+    from torchfits import Header
+    from torchfits._hdu.card import named_written_cards, written_cards
+    from torchfits._io_engine import _write_helpers
+
+    standard = sorted(_write_helpers._CFITSIO_STANDARD_COMMENTS)[0]
+    plain = Header(
+        [
+            ("OBJECT", "a", "first"),
+            ("HISTORY", "h1", ""),
+            ("COMMENT", standard, ""),
+            ("OBJECT", "b", ""),
+            ("history", "h2", ""),
+            ("", "blank", ""),
+            *[("HISTORY", f"s{i}", "") for i in range(3)],
+        ]
+    )
+    respelled = Header(
+        [("OBJECT", "a", "first"), ("HISTORY", "h", ""), ("object", "b", "")]
+    )
+    calls = []
+
+    def counted(cards):
+        calls.append(len(cards))
+        return named_written_cards(cards)
+
+    monkeypatch.setattr(_write_helpers, "named_written_cards", counted)
+    want = [c for c in written_cards(plain.cards) if c[1] != standard]
+    assert _write_helpers._replay_cards(plain) == want
+    assert calls == []
+    assert _write_helpers._replay_cards(respelled) == [
+        ("OBJECT", "b", "first"),
+        ("HISTORY", "h", ""),
+    ]
+    assert calls == [3]
+
+
 def test_large_header_does_not_move_written_data(tmp_path):
     """Cards go in before the pixels: a header that needs several blocks is
     laid out like one written up front, and the data reads back intact."""

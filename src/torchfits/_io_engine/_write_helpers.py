@@ -1550,8 +1550,6 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     if not header:
         return None
     header_obj = header if isinstance(header, Header) else Header(header)
-    cards: List[Any] = []
-    append = cards.append
     # One card per keyword, as the writer leaves it (written_cards): a repeat
     # keeps the first card, read_header's value, where the in-place replay
     # kept the last; a later spelling gives the first card its value (and
@@ -1559,14 +1557,36 @@ def _replay_cards(header: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
     # value overwritten by a short one a LONGSTRN card.
     # HISTORY, CONTINUE and blank cards are appended, each once, padded
     # names included (see _NOT_UPDATED_KEYS for CONTINUE).
-    for name, card in named_written_cards(header_obj.cards):
-        if name == "COMMENT" and (
-            str(card.value).strip() in _CFITSIO_STANDARD_COMMENTS
-        ):
-            # CFITSIO writes its standard COMMENT block into every primary it
-            # creates; replaying the source copy appended one more per rewrite.
-            continue
-        append(card)
+    cards: List[Any] = []
+    append = cards.append
+    first: Dict[str, str] = {}  # keyword -> the key of its first card
+    for card in header_obj.cards:
+        key = card[0]
+        name = written_key_name(key)
+        if name in _COMMENTARY_HEADER_KEYS or name == "CONTINUE":
+            if name == "COMMENT" and (
+                str(card[1]).strip() in _CFITSIO_STANDARD_COMMENTS
+            ):
+                # CFITSIO writes its standard COMMENT block into every
+                # primary it creates; replaying the source copy appended one
+                # more per rewrite.
+                continue
+            append(card)
+        elif name not in first:
+            first[name] = key
+            append(card)
+        elif first[name] != key:
+            # A keyword in a second spelling (rare): merge as written_cards
+            # does. Merging every header cost a header of 100k HISTORY cards
+            # twice the time.
+            return [
+                card
+                for name, card in named_written_cards(header_obj.cards)
+                if not (
+                    name == "COMMENT"
+                    and str(card[1]).strip() in _CFITSIO_STANDARD_COMMENTS
+                )
+            ] or None
     return cards or None
 
 
