@@ -202,7 +202,12 @@ def _write_dict_table(
     header = _aligned_table_header(header, list(data))
     # The caller's TZEROn decides an unsigned column's storage, as in
     # table.write: a TZERO1 = 0 was overridden by the convention offset.
-    data, table_schema, _ = _prepare_unsigned_table_data_for_write(data, header=header)
+    from .._table._cell_shape import shape_string_cells_for_write
+
+    data, cell_schema = shape_string_cells_for_write(data)
+    data, table_schema, _ = _prepare_unsigned_table_data_for_write(
+        data, cell_schema, header=header
+    )
     unpacked = dict(data)
     data, q_schema, q_changed = _prepare_quantized_table_data_for_write(
         data, quantize, table_schema

@@ -5430,8 +5430,11 @@ class _TableHDUWriteProxy:
         header = _aligned_table_header(header, list(raw_data))
         # The caller's TZEROn decides an unsigned column's storage, as in
         # table.write (see _write_dict_table).
+        from .._table._cell_shape import shape_string_cells_for_write
+
+        shaped, cell_schema = shape_string_cells_for_write(dict(raw_data))
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(
-            dict(raw_data), header=header
+            shaped, cell_schema, header=header
         )
         unpacked = dict(prepared)
         prepared, schema, quantized = _prepare_quantized_table_data_for_write(

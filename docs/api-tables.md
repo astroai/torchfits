@@ -412,7 +412,10 @@ An `(N, d1, d2, ...)` array of strings (numpy `U`/`S`, or an Arrow
 `TFORM = '<w*d1*d2*...>A'` with `TDIM = '(w, ..., d2, d1)'`, `w` being the
 array's declared width (numpy) or the longest element (Arrow; at least the
 `fits_tdim` width when the field carries one). A `dim=` must describe the
-same cell, and its width must fit every element. A string column read back
+same cell, and its width must fit every element. A `format` in `schema=`
+of fewer characters gives each element its share (`'4A'` for an `(N, 2)`
+array: `TDIM = '(2,2)'`) when every element fits it, and raises
+`ValueError` otherwise. A string column read back
 flat with `fits_tdim` metadata keeps its `TFORM` and `TDIM` when written.
 Row updates (`append_rows`, ...) of a string-array column take the joined
 row strings.

@@ -371,3 +371,74 @@ def test_string_array_dim_is_checked(tmp_path):
             schema={"s": {"dim": "(2,2)"}},
             overwrite=True,
         )
+
+
+def _write_with(writer, path, data, schema=None):
+    """*data* written to HDU 1 of *path* by *writer*."""
+    if writer == "table.write":
+        T.write(path, data, schema=schema, overwrite=True)
+    elif writer == "table.writer":
+        with T.writer(path, schema=schema, overwrite=True) as w:
+            w.write(data)
+    elif writer == "torchfits.write":
+        torchfits.write(path, data, overwrite=True)
+    elif writer == "TableHDU.to_fits":
+        torchfits.TableHDU(data).to_fits(path, overwrite=True)
+    elif writer == "HDUList":
+        hdus = [torchfits.TensorHDU(torch.zeros(1)), torchfits.TableHDU(data)]
+        torchfits.HDUList(hdus).write(path, overwrite=True)
+    else:
+        torchfits.write(path, {"z": np.arange(3)}, overwrite=True)
+        if writer == "insert_hdu":
+            torchfits.insert_hdu(path, torchfits.TableHDU(data), 1)
+        else:
+            torchfits.replace_hdu(path, 1, torchfits.TableHDU(data))
+
+
+EVERY_WRITER = [
+    "table.write",
+    "table.writer",
+    "torchfits.write",
+    "TableHDU.to_fits",
+    "HDUList",
+    "insert_hdu",
+    "replace_hdu",
+]
+
+
+@pytest.mark.parametrize("writer", EVERY_WRITER)
+def test_every_writer_stores_string_cells_under_a_tdim(tmp_path, writer):
+    # torchfits.write and the HDU writers handed the array to the native
+    # writer, which failed with std::bad_cast.
+    path = str(tmp_path / "s.fits")
+    pairs = np.array([["ABCD", "EFGH"], ["IJ", "K"], ["", "LMNO"]])
+    cube = np.array([[["ab", "c"], ["d", "efg"]]] * 3, dtype="S3")
+    _write_with(writer, path, {"pair": pairs, "cube": cube})
+    hdr = torchfits.read_header(path, 1)
+    assert (hdr["TFORM1"], hdr["TDIM1"]) == ("8A", "(4,2)")
+    assert (hdr["TFORM2"], hdr["TDIM2"]) == ("12A", "(3,2,2)")
+    got = T.read(path, hdu=1, shape_cells=True)
+    assert got["pair"].to_pylist() == pairs.tolist()
+    assert got["cube"].to_pylist() == [[["ab", "c"], ["d", "efg"]]] * 3
+
+
+@pytest.mark.parametrize("writer", ["table.write", "table.writer"])
+def test_string_cells_take_the_width_a_narrower_format_gives_each(tmp_path, writer):
+    # A format holding fewer characters than the cells' declared width: each
+    # element gets its share when every string fits it, and the TDIM says so
+    # (the cells were written under TDIM (4,2) and a 4-character field, and
+    # every element past the first was lost).
+    path = str(tmp_path / "s.fits")
+    pairs = np.array([["AB", "C"], ["D", "EF"]], dtype="U4")
+    _write_with(writer, path, {"s": pairs}, schema={"s": {"format": "4A"}})
+    hdr = torchfits.read_header(path, 1)
+    assert (hdr["TFORM1"], hdr["TDIM1"]) == ("4A", "(2,2)")
+    assert T.read(path, shape_cells=True)["s"].to_pylist() == pairs.tolist()
+
+
+@pytest.mark.parametrize("writer", ["table.write", "table.writer"])
+def test_string_cells_a_format_cannot_hold_are_refused(tmp_path, writer):
+    path = str(tmp_path / "s.fits")
+    pairs = np.array([["ABCD", "EFGH"], ["IJKL", "MNOP"]])
+    with pytest.raises(ValueError, match=r"2 strings per row.*pass format '8A'"):
+        _write_with(writer, path, {"s": pairs}, schema={"s": {"format": "4A"}})

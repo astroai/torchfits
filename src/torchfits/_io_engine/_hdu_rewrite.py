@@ -314,9 +314,13 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         # its column cards go to the columns of their names.
         source = _aligned_table_header(hdu.header, list(raw_data))
         # The header's TZEROn decides an unsigned column's storage, as
-        # TableHDU.to_fits (table.write) decides it.
+        # TableHDU.to_fits (table.write) decides it. String cells are one
+        # string per row under a TDIM, as table.write stores them.
+        from .._table._cell_shape import shape_string_cells_for_write
+
+        raw_data, cell_schema = shape_string_cells_for_write(raw_data)
         raw_data, schema, _ = _prepare_unsigned_table_data_for_write(
-            raw_data, header=source
+            raw_data, cell_schema, header=source
         )
         scale_cards = _table_schema_scale_header_cards(schema)
         # Source TFORMn spellings (astropy bare 'J'/'I', exotic '8X'/'PJ') are
