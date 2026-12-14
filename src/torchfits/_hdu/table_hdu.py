@@ -657,13 +657,21 @@ class TableHDU:
         for key, value in raw.items():
             renamed[new_name if key == old_name else key] = value
         header = self._derived_header()
-        from ..fits_schema import iter_table_columns
+        from .._io_engine._write_helpers import _header_column_positions
 
         # Keep the header's column naming in step with the data, so the
         # column's own cards (TUNITn, TDISPn, ...) still follow it on write.
-        for col in iter_table_columns(header):
-            if col.name == old_name:
-                header[f"TTYPE{col.index}"] = new_name
+        # The TTYPEn renamed is the one the writers give the column: past
+        # TFIELDS too, and matched without case or outer blanks. Only the
+        # TTYPEn of columns 1 to TFIELDS that spelled the name exactly was,
+        # and the renamed column lost its cards.
+        found = _header_column_positions(header, [str(name) for name in raw])
+        if found is not None:
+            positions, ttypes, _ = found
+            place = list(raw).index(old_name) + 1
+            for index, target in positions.items():
+                if target == place and index in ttypes:
+                    header[f"TTYPE{index}"] = new_name
         return TableHDU(
             renamed,
             header=header,
