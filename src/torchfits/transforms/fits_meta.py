@@ -437,13 +437,16 @@ class TNullToNan(FITSTransform):
     ) -> TNullToNan:
         """Construct from a FITS table header dict-like object.
 
-        The sentinels are the header's ``TNULLn`` cards as written: stored
-        codes, compared before ``TSCALn`` / ``TZEROn``, like the tensors
-        this transform expects.
+        The sentinels are the stored values of the columns' nulls, compared
+        before ``TSCALn`` / ``TZEROn``, like the tensors this transform
+        expects: the header's ``TNULLn`` cards as written, and in an ASCII
+        table what ``read_torch`` gives an integer field's null -- its
+        ``TNULLn`` is the null fields' text, such as 'NULL', which raised
+        ``ValueError`` here (a floating-point field's null is NaN already).
         """
-        from ..fits_schema import column_tnull_map  # noqa: PLC0415
+        from ..fits_schema import stored_null_map  # noqa: PLC0415
 
-        return cls(column_tnull_map(header), state=state)
+        return cls(stored_null_map(header), state=state)
 
     def forward(
         self, x: dict[str, torch.Tensor], mask: torch.Tensor | None = None

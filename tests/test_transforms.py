@@ -2625,3 +2625,45 @@ def test_storage_transform_inverse_refuses_a_payload_it_did_not_produce() -> Non
     physical = {"flux": torch.ones(2, 4, 4), "state": DataState.PHYSICAL}
     with pytest.raises(DataStateError):
         FITSHeaderNormalize({"BITPIX": 8}).inverse(physical)
+
+
+class TestTNullToNanAsciiHeader:
+    """An ASCII table's TNULLn is the text of its null fields: from_header
+    takes the values read_torch stores for them (it raised ValueError on
+    'NULL')."""
+
+    def _ascii(self, tmp_path, data, schema=None):
+        import numpy as np  # noqa: F401
+
+        from torchfits import table
+
+        path = tmp_path / "a.fits"
+        table.write(str(path), data, schema=schema, table_type="ascii")
+        return path
+
+    def test_an_integer_fields_null_text_is_read_torchs_null(self, tmp_path) -> None:
+        import numpy as np
+
+        from torchfits import read_header, table
+
+        path = self._ascii(
+            tmp_path,
+            {"N": np.ma.array([1, 2, 3], mask=[0, 1, 0]), "M": np.int32([4, -99, 6])},
+            schema={"N": {"null": "NULL"}, "M": {"null": "-99"}},
+        )
+        header = read_header(str(path), 1)
+        t = TNullToNan.from_header(header)
+        out = t.forward(table.read_torch(str(path)))
+        assert out["N"].isnan().tolist() == [False, True, False]
+        assert out["M"].isnan().tolist() == [False, True, False]
+
+    def test_a_float_fields_null_text_is_nan_already(self, tmp_path) -> None:
+        import numpy as np
+
+        from torchfits import read_header, table
+
+        path = self._ascii(tmp_path, {"X": np.ma.array([1.5, 2.5], mask=[0, 1])})
+        header = read_header(str(path), 1)
+        assert str(header["TNULL1"]).strip() == "NULL"
+        out = TNullToNan.from_header(header).forward(table.read_torch(str(path)))
+        assert out["X"].isnan().tolist() == [False, True]

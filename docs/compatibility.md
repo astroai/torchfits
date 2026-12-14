@@ -514,6 +514,9 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   on `int16` matches nothing), `apply_mask` keeps a complex dtype,
   `TNullToNan.from_header` compares stored codes, and a transform of a dict
   payload sets `ivar` to 0 where it blanks the flux.
+- `TNullToNan.from_header` takes an ASCII table's nulls as `read_torch`
+  stores them: its `TNULLn` is the text of the null fields, and 1.4.0
+  raised `ValueError` on one such as `'NULL'`.
 
 **CLI**
 

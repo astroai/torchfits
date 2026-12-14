@@ -450,6 +450,37 @@ def column_tnull_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def stored_null_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
+    """Map column name -> the value a null of the column is stored as in
+    ``read_torch``'s tensors.
+
+    In a binary table that is the ``TNULLn`` card as written (a stored code,
+    compared before ``TSCALn`` / ``TZEROn``): :func:`column_tnull_map`. In an
+    ASCII table ``TNULLn`` is the text of the null fields ('NULL'), and the
+    stored value is what a null field of an unscaled ``Iw`` column reads as
+    (:func:`ascii_null_field_value`); a floating-point or scaled field's null
+    is NaN already, and a character field has no stored null.
+    """
+    get = _kw_lookup(header_map)
+    if str(get("XTENSION") or "").strip().upper() != "TABLE":
+        return column_tnull_map(header_map)
+    out: dict[str, Any] = {}
+    for idx, name, tform, _ in _iter_tfields_indexed(header_map):
+        tnull = get(f"TNULL{idx}")
+        if tnull is None:
+            continue
+        if get(f"TSCAL{idx}") not in (None, 1, 1.0) or get(f"TZERO{idx}") not in (
+            None,
+            0,
+            0.0,
+        ):
+            continue  # a scaled field's null reads as NaN
+        value = ascii_null_field_value(tform, tnull)
+        if isinstance(value, int) and not isinstance(value, bool):
+            out[name] = value
+    return out
+
+
 # Keywords indexed by table column (FITS 4.0 sec. 7.2-7.3, WCS paper III),
 # optionally followed by a WCS alternate-version letter. Such a keyword has
 # at most 8 characters and a column index of 1 to 3 ASCII digits (TFIELDS
