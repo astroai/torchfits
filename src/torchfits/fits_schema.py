@@ -135,10 +135,40 @@ def _kw_lookup(header: Mapping[str, Any]) -> Callable[[str], Any]:
             return val
         nonlocal folded
         if folded is None:
-            folded = {written_key_name(k): v for k, v in header.items()}
+            if _spelled_as_written(header):
+                folded = {}  # the exact lookup has every key already
+            else:
+                folded = {written_key_name(k): v for k, v in header.items()}
         return folded.get(key)
 
     return get
+
+
+def _spelled_as_written(keys: Any) -> bool:
+    """True when every key is already the keyword the writers write it as:
+    no lowercase letter, no blank around it and no leading ``HIERARCH``.
+
+    One pass over the joined keys. A call of :func:`written_key_name` per key
+    (its cache holds 4096 names) recomputed every name of a wider header on
+    each pass, as a table read's lookups of the TDIMn or TNULLn it lacks.
+    """
+    try:
+        text = "\n".join(keys)
+    except TypeError:  # a key that is not a string
+        return False
+    return not (
+        text != text.upper()
+        or text[:1] == " "
+        or text[-1:] == " "
+        or "\n " in text
+        or " \n" in text
+        or text.startswith("HIERARCH ")
+        or "\nHIERARCH " in text
+    )
+
+
+def _same_name(key: Any) -> str:
+    return str(key)
 
 
 def _default_column_name(index: int) -> str:
@@ -229,12 +259,14 @@ def _iter_tfields_indexed(
     tform_by_idx: dict[int, str] = {}
     tdim_by_idx: dict[int, str] = {}
     by_stem = {"TTYPE": name_by_idx, "TFORM": tform_by_idx, "TDIM": tdim_by_idx}
+    keys = [key for key in header if isinstance(key, str)]
+    name_of = _same_name if _spelled_as_written(keys) else written_key_name
     for key, value in header.items():
         if not isinstance(key, str):
             continue
         # As written: " TDIM2" and "HIERARCH TTYPE2" are those cards, and
         # "TDIM\u0662" (a non-ASCII digit) none, as the writers have it.
-        match = _CARD_SCAN_RE.match(written_key_name(key))
+        match = _CARD_SCAN_RE.match(name_of(key))
         if match is not None:
             by_stem[match.group(1)][int(match.group(2))] = str(value)
 
@@ -444,12 +476,14 @@ def remap_table_column_cards(
     """
     new_index = {name: idx for idx, name in enumerate(new_names, start=1)}
     out: list[Any] = []
+    keys = [str(card[0]) for card in cards]
+    name_of = _same_name if _spelled_as_written(keys) else written_key_name
     for card in cards:
         key, value, comment = card[0], card[1], card[2]
         # Matched by the keyword the writers write: a padded or HIERARCH
         # spelling is that column's card too, and a key that is not printable
         # ASCII is none ("tunıt1".upper() is "TUNIT1"); the writers refuse it.
-        match = _COLUMN_CARD_RE.match(written_key_name(key))
+        match = _COLUMN_CARD_RE.match(name_of(key))
         if match is None:
             out.append(card)
             continue

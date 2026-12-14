@@ -204,3 +204,66 @@ def test_a_lookup_of_many_keywords_reads_the_keys_once(lookup):
     )
     ratio = _best(lambda: lookup(header, many)) / _best(lambda: lookup(header, one))
     assert ratio < 30, ratio
+
+
+_TABLE_HEADER = {
+    "XTENSION": "BINTABLE",
+    "TTYPE1": "a",
+    "TFORM1": "E",
+    "TUNIT1": "m",
+    "TTYPE2": "b",
+    "TFORM2": "J",
+    "ESO DET DIT": 1.5,
+}
+
+
+def test_a_header_spelled_as_written_is_read_without_a_name_per_key(monkeypatch):
+    # The table lookups that fold a header to the names the writers write
+    # called written_key_name once per key, and its cache holds 4096 names:
+    # a wider header recomputed every name on each pass (a table read looks
+    # up the TDIMn and TNULLn it lacks). A header spelled as written, as
+    # every header read from a file is, needs no name.
+    import torchfits.fits_schema as schema
+
+    calls = []
+    real = schema.written_key_name
+
+    def counting(key):
+        calls.append(key)
+        return real(key)
+
+    monkeypatch.setattr(schema, "written_key_name", counting)
+    get = schema._kw_lookup(_TABLE_HEADER)
+    assert (get("TDIM1"), get("TTYPE2")) == (None, "b")
+    columns = list(schema._iter_tfields_indexed(_TABLE_HEADER))
+    assert [c[1:3] for c in columns] == [("a", "E"), ("b", "J")]
+    cards = Header([(k, v, "") for k, v in _TABLE_HEADER.items()]).cards
+    remapped = schema.remap_table_column_cards(cards, {1: "a", 2: "b"}, ["b"])
+    assert [c[0] for c in remapped] == ["XTENSION", "TTYPE1", "TFORM1", "ESO DET DIT"]
+    assert calls == []
+
+
+@pytest.mark.parametrize("key", ["tdim1", " TDIM1", "TDIM1 ", "HIERARCH TDIM1"])
+def test_a_key_spelled_otherwise_is_still_found_by_the_table_lookups(key):
+    import torchfits.fits_schema as schema
+
+    header = {**_TABLE_HEADER, key: "(1)"}
+    assert schema._kw_lookup(header)("TDIM1") == "(1)"
+    columns = list(schema._iter_tfields_indexed(header))
+    assert columns[0][3] == "(1)"
+
+
+def test_spelled_as_written_never_holds_for_a_key_written_otherwise():
+    from torchfits.fits_schema import _spelled_as_written
+
+    rng = random.Random(7)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcxyz0123456789 -_\t\nſ\xb5ı\xa0"
+    for _ in range(20000):
+        keys = []
+        for _ in range(rng.randint(1, 3)):
+            key = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 10)))
+            if rng.random() < 0.2:
+                key = "HIERARCH " + key
+            keys.append(key.upper() if rng.random() < 0.5 else key)
+        if _spelled_as_written(keys):
+            assert all(written_key_name(key) == key for key in keys), keys
