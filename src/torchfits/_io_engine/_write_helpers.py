@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import re
 import warnings
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, TYPE_CHECKING
 
@@ -173,10 +174,17 @@ def _filter_header_cards(
 
 
 def _is_indexed_header_key(key: str, prefixes: tuple[str, ...]) -> bool:
-    """Match indexed FITS names like NAXIS2 without matching NAXISERR."""
-    return bool(
-        prefixes and key[-1:].isdigit() and key.rstrip("0123456789") in prefixes
-    )
+    """Match indexed FITS names like NAXIS2 without matching NAXISERR.
+
+    An indexed keyword has at most 8 characters and an index of 1 to 3
+    ASCII digits: a longer name (``"HIERARCH TTYPE1000"``) is written as a
+    HIERARCH card of its own, which no writer derives, so it is kept, as
+    1.4.0 kept it.
+    """
+    if not prefixes or len(key) > 8:
+        return False
+    stem = key.rstrip("0123456789")
+    return 1 <= len(key) - len(stem) <= 3 and stem in prefixes
 
 
 def _write_boundary_header(header: Any) -> Header:
@@ -518,8 +526,6 @@ def _column_annotation(key: Any) -> Optional[tuple[str, str, int]]:
 
 def _parse_binary_tform(tform: Any) -> Optional[tuple[int, str, str]]:
     """(repeat, code, rest) of a binary-table TFORM, or None if malformed."""
-    import re
-
     m = re.fullmatch(r"\s*(\d*)\s*([A-Za-z])(.*?)\s*", str(tform))
     if m is None:
         return None
@@ -2373,17 +2379,19 @@ def _past_ascii_int_exact(value: Any) -> bool:
     return int(value.max()) > ASCII_INT_EXACT or int(value.min()) < -ASCII_INT_EXACT
 
 
+_ASCII_TDIM_RE = re.compile(r"TDIM[0-9]{1,3}\Z")
+
+
 def _ascii_table_header(header: Any) -> Any:
     """*header* without ``TDIMn`` cards, which an ASCII table may not carry
     (a header copied from a binary table has them); warns when it drops one."""
     if not header:
         return header
     header = _fold_key_comments(header)
-    stale = [
-        k
-        for k in header.keys()
-        if written_key_name(k).startswith("TDIM") and written_key_name(k)[4:].isdigit()
-    ]
+    # TDIMn as written: "HIERARCH TDIM1000" (no column has that index) is a
+    # card of its own, and "TDIM\u0661" is refused by the writers (str.isdigit
+    # took both for a TDIM card).
+    stale = [k for k in header.keys() if _ASCII_TDIM_RE.match(written_key_name(k))]
     if not stale:
         return header
     warnings.warn(

@@ -8,6 +8,7 @@ import functools
 import re
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from ._hdu.card import written_key_name
 from ._int_codes import CODE_RANGE, CONVENTION_OFFSET, convention_dtype_of
 
 if TYPE_CHECKING:
@@ -413,11 +414,17 @@ def column_tnull_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # Keywords indexed by table column (FITS 4.0 sec. 7.2-7.3, WCS paper III),
-# optionally followed by a WCS alternate-version letter.
+# optionally followed by a WCS alternate-version letter. Such a keyword has
+# at most 8 characters and a column index of 1 to 3 ASCII digits (TFIELDS
+# <= 999): a longer name is written as a HIERARCH card of its own, and \d
+# also matches a non-ASCII digit, which the writers refuse ("TNULL\u0663").
+# \Z, not $: "$" also matches before a trailing newline, so "TUNIT9\n" was
+# taken for column 9's card and dropped, where the writers refuse the key.
 _COLUMN_CARD_RE = re.compile(
-    r"^(TTYPE|TFORM|TUNIT|TNULL|TSCAL|TZERO|TDISP|TDIM|TBCOL|TLMIN|TLMAX|TDMIN"
+    r"^(?=.{1,8}\Z)"
+    r"(TTYPE|TFORM|TUNIT|TNULL|TSCAL|TZERO|TDISP|TDIM|TBCOL|TLMIN|TLMAX|TDMIN"
     r"|TDMAX|TCTYP|TCUNI|TCRPX|TCRVL|TCDLT|TCROT|TCRDE|TCSYE|TCNAM|TRPOS)"
-    r"(\d+)([A-Z]?)$"
+    r"([0-9]{1,3})([A-Z]?)\Z"
 )
 
 
@@ -440,7 +447,10 @@ def remap_table_column_cards(
     out: list[Any] = []
     for card in cards:
         key, value, comment = card[0], card[1], card[2]
-        match = _COLUMN_CARD_RE.match(str(key).upper())
+        # Matched by the keyword the writers write: a padded or HIERARCH
+        # spelling is that column's card too, and a key that is not printable
+        # ASCII is none ("tunıt1".upper() is "TUNIT1"); the writers refuse it.
+        match = _COLUMN_CARD_RE.match(written_key_name(key))
         if match is None:
             out.append(card)
             continue

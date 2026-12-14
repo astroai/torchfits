@@ -9,6 +9,8 @@ rescaled a column, and a stale BZERO or BSCALE so spelled shifted or scaled
 every pixel.
 """
 
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -310,3 +312,183 @@ def test_a_commentary_name_with_a_bad_byte_is_refused_for_that_byte(tmp_path, ke
             torchfits.write(out, torch.zeros(2), header={key: "x"})
         else:
             torchfits.table.write(out, {"a": np.arange(2)}, header={key: "x"})
+
+
+@pytest.mark.parametrize("key", ["TUNIT9\n", "TDIM9\n", "TNULL9\n"])
+@pytest.mark.parametrize("how", ["write", "writer", "hdulist"])
+def test_a_column_card_key_with_a_line_break_is_refused(tmp_path, key, how):
+    # "$" also matches before a trailing newline: "TUNIT9\n" was taken for
+    # the card of column 9, which a 1-column table does not have, and
+    # dropped, where the writers refuse the key.
+    from torchfits.hdu import HDUList, TableHDU
+
+    out = str(tmp_path / "t.fits")
+    data = {"a": np.arange(3, dtype=np.int16)}
+    with pytest.raises(ValueError, match="printable ASCII"):
+        if how == "write":
+            torchfits.table.write(out, data, header={key: "1"})
+        elif how == "writer":
+            with torchfits.table.writer(out, header={key: "1"}) as writer:
+                writer.write(data)
+        else:
+            torchfits.write(out, HDUList([TableHDU(data, header={key: "1"})]))
+
+
+def _selected_table_header(tmp_path, key):
+    from torchfits.hdu import TableHDURef
+
+    src = str(tmp_path / "src.fits")
+    data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
+    torchfits.table.write(src, data)
+    with torchfits.open(src) as hdul:
+        hdu = hdul[1]
+        table = hdu.materialize() if isinstance(hdu, TableHDURef) else hdu
+    table.header[key] = "km"
+    out = str(tmp_path / "out.fits")
+    table.select(["b"]).to_fits(out)
+    return torchfits.read_header(out, hdu=1)
+
+
+@pytest.mark.parametrize("key", [" TUNIT2", "TUNIT2 ", "HIERARCH TUNIT2", "tunit2"])
+def test_a_selected_table_moves_a_column_card_in_any_spelling(tmp_path, key):
+    # Column 2 is column 1 once selected: its unit moves with it. Only the
+    # upper-cased spelling did; a padded or HIERARCH one was dropped as a card
+    # of a column no longer there (1.4.0 left it on column 2).
+    header = _selected_table_header(tmp_path, key)
+    assert header["TTYPE1"] == "b"
+    assert header.get("TUNIT1") == "km"
+    assert "TUNIT2" not in header
+
+
+def test_a_selected_table_refuses_a_column_card_key_that_is_not_ascii(tmp_path):
+    # "tunıt2".upper() is "TUNIT2": the dotless i made it column 2's unit,
+    # renamed TUNIT1, where every write refuses the key.
+    with pytest.raises(ValueError, match="printable ASCII"):
+        _selected_table_header(tmp_path, "tunıt2")
+
+
+def _write_groups(path, key, value):
+    from torchfits import Header
+    from torchfits._hdu.groups import RandomGroups
+
+    groups = RandomGroups(
+        data=torch.arange(12, dtype=torch.float32).reshape(3, 2, 2),
+        par_array=torch.zeros(3, 1),
+        parnames=("U",),
+        header=Header([(key, value, "")]),
+    )
+    torchfits.write(path, groups)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [(" BSCALE", 2.0), ("BSCALE ", 2.0), ("HIERARCH BZERO", 5.0), (" PTYPE1", "V")],
+)
+def test_random_groups_drop_a_derived_card_in_any_spelling(tmp_path, key, value):
+    # The groups writer derives these cards; it dropped a user card of the
+    # same keyword under the upper-cased spelling only, so " BSCALE" was
+    # written next to unscaled values (they read back doubled) and " PTYPE1"
+    # as a second PTYPE1 card.
+    out = str(tmp_path / "g.fits")
+    _write_groups(out, key, value)
+    back = torchfits.read(out)
+    assert back.data.reshape(-1).tolist() == list(range(12))
+    header = torchfits.read_header(out)
+    assert "BSCALE" not in header and "BZERO" not in header
+    assert [card.value for card in header.cards if card.key == "PTYPE1"] == ["U"]
+
+
+@pytest.mark.parametrize("key", ["bſcale", "BZERO\n"])
+def test_random_groups_refuse_a_scale_key_that_is_not_printable_ascii(tmp_path, key):
+    # "bſcale".upper() is "BSCALE", and "$" matches before a trailing
+    # newline: both were dropped as derived cards instead of refused.
+    with pytest.raises(ValueError, match="printable ASCII"):
+        _write_groups(str(tmp_path / "g.fits"), key, 2.0)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["HIERARCH TTYPE1000", "HIERARCH TFORM12345", "HIERARCH ZTILE1000"],
+)
+@pytest.mark.parametrize("how", ["image", "table"])
+def test_a_long_hierarch_key_ending_in_digits_is_kept(tmp_path, key, how):
+    # A card the writers derive is an 8-character keyword with an index of
+    # 1 to 3 digits; a longer name is written as a HIERARCH card of its own.
+    # The write boundary took "HIERARCH TTYPE1000" for a TTYPE card and
+    # dropped it, where 1.4.0 wrote it.
+    out = str(tmp_path / "out.fits")
+    if how == "image":
+        torchfits.write(out, torch.zeros(2, 2), header={key: 7})
+    else:
+        data = {"a": np.arange(3, dtype=np.int16)}
+        torchfits.table.write(out, data, header={key: 7})
+    header = torchfits.read_header(out, hdu=0 if how == "image" else 1)
+    assert header[key.removeprefix("HIERARCH ")] == 7
+
+
+@pytest.mark.parametrize(
+    "key", ["HIERARCH TUNIT1000", "HIERARCH TUNIT123456", "HIERARCH TCTYP999A"]
+)
+@pytest.mark.parametrize("how", ["write", "select"])
+def test_a_long_hierarch_column_key_is_not_a_column_card(tmp_path, key, how):
+    # No column has the index 1000 (TFIELDS <= 999), and "TCTYP999A" has 9
+    # characters: each is a HIERARCH card of its own. table.write dropped it
+    # as an annotation past the last column, and a select as the card of a
+    # column not kept.
+    if how == "write":
+        out = str(tmp_path / "out.fits")
+        data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
+        torchfits.table.write(out, data, header={key: "km"})
+        header = torchfits.read_header(out, hdu=1)
+    else:
+        header = _selected_table_header(tmp_path, key)
+    assert header[key.removeprefix("HIERARCH ")] == "km"
+
+
+@pytest.mark.parametrize(
+    "key", ["HIERARCH PTYPE12345678", "HIERARCH PSCAL1000", "HIERARCH PZERO1000"]
+)
+def test_random_groups_keep_a_long_hierarch_key_ending_in_digits(tmp_path, key):
+    # The groups writer derives PTYPEn, PSCALn and PZEROn for an n of 1 to 3
+    # digits. It dropped these longer names too, where the other writers
+    # and 1.4.0 write them as HIERARCH cards.
+    out = str(tmp_path / "g.fits")
+    _write_groups(out, key, 7)
+    assert torchfits.read(out).data.reshape(-1).tolist() == list(range(12))
+    assert torchfits.read_header(out)[key.removeprefix("HIERARCH ")] == 7
+
+
+def test_an_ascii_table_keeps_a_tdim_key_no_column_has(tmp_path):
+    # "HIERARCH TDIM1000" writes TDIM1000, the TDIM of no column: it was
+    # dropped with a warning, as a cell shape an ASCII table cannot carry.
+    out = str(tmp_path / "out.fits")
+    data = {"a": np.arange(3, dtype=np.int32)}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        torchfits.table.write(
+            out, data, header={"HIERARCH TDIM1000": "(1)"}, table_type="ascii"
+        )
+    assert not [w for w in caught if "TDIM" in str(w.message)]
+    assert torchfits.read_header(out, hdu=1)["TDIM1000"] == "(1)"
+
+
+@pytest.mark.parametrize("how", ["table", "select", "groups", "ascii"])
+def test_an_indexed_key_with_a_digit_that_is_not_ascii_is_refused(tmp_path, how):
+    # \d and str.isdigit take any decimal digit: "TNULL٣" was dropped
+    # as the null of a third column, a select renamed "TUNIT٢" TUNIT1,
+    # and "PTYPE١" and an ASCII table's "TDIM١" were dropped, where
+    # the writers refuse the key.
+    out = str(tmp_path / "out.fits")
+    with pytest.raises(ValueError, match="printable ASCII"):
+        if how == "table":
+            data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
+            torchfits.table.write(out, data, header={"TNULL٣": 5})
+        elif how == "select":
+            _selected_table_header(tmp_path, "TUNIT٢")
+        elif how == "groups":
+            _write_groups(out, "PTYPE١", "V")
+        else:
+            data = {"a": np.arange(3, dtype=np.int32)}
+            torchfits.table.write(
+                out, data, header={"TDIM١": "(1)"}, table_type="ascii"
+            )

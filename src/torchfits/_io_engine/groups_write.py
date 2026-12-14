@@ -18,6 +18,7 @@ import re
 from typing import Any
 
 from .._fits_structure import iter_fits_hdus
+from .._hdu.card import written_key_name
 from .._int_codes import CODE_BITPIX
 
 _DTYPE_BITPIX = {
@@ -31,9 +32,15 @@ _DTYPE_BITPIX = {
 _BITPIX_CODE = {8: "u1", 16: "i2", 32: "i4", 64: "i8", -32: "f4", -64: "f8"}
 # Cards this writer derives from the payload (or that describe a scaling the
 # decoded data no longer carries); they are dropped from the user header.
+# Matched against the keyword the writers write (card.written_key_name), to
+# the end of it (\Z: "$" also matches before a trailing newline). An index
+# is 1 to 3 ASCII digits, as an 8-character keyword holds: "PTYPE1000" is
+# written as a HIERARCH card of its own, and \d also matches a non-ASCII
+# digit, which the writers refuse.
 _DERIVED = re.compile(
-    r"^(SIMPLE|XTENSION|BITPIX|NAXIS\d*|EXTEND|GROUPS|PCOUNT|GCOUNT|PTYPE\d+"
-    r"|PSCAL\d+|PZERO\d+|BSCALE|BZERO|BLANK|CHECKSUM|DATASUM|END)$"
+    r"^(SIMPLE|XTENSION|BITPIX|NAXIS(?:[0-9]{1,3})?|EXTEND|GROUPS|PCOUNT|GCOUNT"
+    r"|PTYPE[0-9]{1,3}|PSCAL[0-9]{1,3}|PZERO[0-9]{1,3}|BSCALE|BZERO|BLANK"
+    r"|CHECKSUM|DATASUM|END)\Z"
 )
 _MANDATORY = re.compile(r"^(SIMPLE|BITPIX|NAXIS\d*|EXTEND|END)$")
 _BLOCK = 2880
@@ -222,7 +229,7 @@ def write_random_groups(
         [
             c
             for c in _fold_key_comments(merged).cards
-            if not _DERIVED.match(str(c.key).upper())
+            if not _DERIVED.match(written_key_name(c.key))
         ]
     )
     scratch = f"{path}.groups-scratch.fits"

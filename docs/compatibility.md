@@ -219,7 +219,7 @@ and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
   `bzero`, `BZERO   ` and `HIERARCH BZERO` all write `BZERO`, and each is
   dropped, replaced or applied as `BZERO` is. 1.4.0 kept such a card past
   the cards it owns, so it could shift an unsigned image, rescale a column
-  or leave a compressed image unreadable.
+  or random groups, or leave a compressed image unreadable.
 - `update_header` checks a `HIERARCH` keyword short enough for a plain card
   as that card, which is how it is written: `"HIERARCH NAXIS1"` raises as
   `NAXIS1` does, and `"HIERARCH HISTORY"` as `HISTORY` does.
