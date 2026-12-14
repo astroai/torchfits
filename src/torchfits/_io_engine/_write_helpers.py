@@ -7,6 +7,7 @@ import logging
 import math
 import numbers
 import re
+import sys
 import warnings
 from operator import itemgetter
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, TYPE_CHECKING
@@ -2262,6 +2263,16 @@ def _vla_item_signature(item: Any) -> tuple[Any, ...] | None:
     return None
 
 
+def _only_text_types(items: Any) -> bool:
+    """Whether every item of *items* is a string (``str``, ``bytes`` or
+    their numpy scalars) or None, judged by the set of their types: a
+    pass at C speed over a million-row string column, where per-item
+    ``isinstance`` checks took a second."""
+    return all(
+        issubclass(t, (str, bytes)) or t is type(None) for t in set(map(type, items))
+    )
+
+
 def _vla_column_items_ok(items: Any) -> bool:
     """Validate ragged/VLA column items: supported types, 1-D, uniform dtype.
 
@@ -2269,6 +2280,8 @@ def _vla_column_items_ok(items: Any) -> bool:
     (CFITSIO has no string VLA); array items must all share one dtype so the
     C++ writer never reinterprets a row buffer under a foreign type.
     """
+    if _only_text_types(items):
+        return True  # strings and nulls: one pass by type, not per item
     saw_str = False
     saw_data = False
     sig: tuple[Any, ...] | None = None
@@ -2603,6 +2616,11 @@ def logical_with_nulls(value: Any, name: str = "?") -> Any:
         return None
     if not isinstance(value, (list, tuple, np.ndarray)) or len(value) == 0:
         return None
+    if not any(
+        issubclass(t, (bool, np.bool_, list, tuple, np.ndarray))
+        for t in set(map(type, value))
+    ):
+        return None  # no boolean and no cell: what the pass below finds
     scalars: list[int] = []
     cells: list[Any] = []  # (codes, shape) per vector cell, None per null cell
     any_bool = element_null = cell_null = other = False
@@ -3054,9 +3072,9 @@ def _normalize_ndarray_column(value: np.ndarray, *, fixed_strings: bool = False)
     import numpy as np
 
     if value.dtype == np.object_:
-        if value.ndim == 1 and all(
-            isinstance(x, (str, bytes, np.str_, np.bytes_)) or x is None for x in value
-        ):
+        if value.ndim == 1 and _only_text_types(value):
+            if all(t is str for t in set(map(type, value))):
+                return value.tolist()  # what _decode_col_string gives each
             return [_decode_col_string(x) for x in value]
         return [_normalize_vla_item(item) for item in value]
     if value.dtype.kind in {"U", "S"}:
@@ -3588,7 +3606,7 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
         items = list(value)
     else:
         return value
-    if not items or _has_array_cells(items):
+    if not _may_mark_nulls(items) or _has_array_cells(items):
         return value
     text = _null_marked_text(items)
     if text is not None:
@@ -3617,6 +3635,19 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     if data.dtype.kind not in "iufc":
         return value
     return np.ma.MaskedArray(data, mask=np.asarray(nulls, dtype=bool))
+
+
+def _may_mark_nulls(items: list[Any]) -> bool:
+    """Whether *items* can mark a null cell for :func:`null_marked_column`:
+    it holds None or ``pandas.NA``, or a float (NaN) among strings. One
+    pass over the items' types, in C: a long list of numbers or of strings
+    went through three Python loops per write."""
+    types = set(map(type, items))
+    if type(None) in types or any(t.__name__ == "NAType" for t in types):
+        return True
+    return any(issubclass(t, float) for t in types) and any(
+        issubclass(t, (str, bytes)) for t in types
+    )
 
 
 def _null_marked_text(items: list[Any]) -> Any:
@@ -3873,6 +3904,14 @@ def value_kind(value: Any) -> Optional[str]:
     items = _kind_items(value)
     if items is None:
         return None if _is_null(value) else _element_kind(value)
+    # The kinds of the items' types, in one pass in C when the table names
+    # them all; floats alone are numbers unless every one is a NaN (a null).
+    types = set(map(type, items))
+    if types == {float}:
+        return None if np.isnan(np.asarray(items, dtype=np.float64)).all() else "number"
+    known = {_KIND_OF_TYPE.get(t) for t in types}
+    if None not in known:
+        return "cells" if "cells" in known else _merged_kind(known)
     kinds = set()
     for item in items:
         kind = _KIND_OF_TYPE.get(type(item))
@@ -4734,9 +4773,13 @@ def _has_array_cells(value: Any) -> bool:
             return False
     elif not isinstance(value, (list, tuple)):
         return False
-    return any(
-        isinstance(cell, (list, tuple, np.ndarray)) or is_tensor(cell) for cell in value
-    )
+    cell_types: tuple[type, ...] = (list, tuple, np.ndarray)
+    torch_module = sys.modules.get("torch")
+    if torch_module is not None:
+        cell_types += (torch_module.Tensor,)
+    # By the set of the cells' types: a pass at C speed, not one isinstance
+    # call per cell.
+    return any(issubclass(t, cell_types) for t in set(map(type, value)))
 
 
 def _past_ascii_int_exact(value: Any) -> bool:

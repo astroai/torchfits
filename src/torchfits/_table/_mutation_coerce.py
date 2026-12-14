@@ -1979,9 +1979,13 @@ def _exact_int_list(values: Any) -> Any:
     """A list or tuple of integers as the int64 or uint64 array that holds
     them exactly (:func:`exact_integer_dtype`), for a column whose type is
     set: ``np.asarray`` turns ``[2**63 + 1, 2]`` into float64 and loses the
-    low bits a uint64 column needs. Integers neither type holds, and
-    anything else, come back unchanged: the column's own checks decide
-    (a float column stores them rounded, an integer one refuses them).
+    low bits a uint64 column needs. Any other list of numbers or booleans,
+    one per row, is the array NumPy makes of it, so the checks after this
+    one take one array (each converted the list again: six times in
+    replace_column); a list of cells stays a list of cells.
+    Integers neither type holds, and anything else, come back unchanged:
+    the column's own checks decide (a float column stores them rounded, an
+    integer one refuses them).
     """
     import numpy as np
 
@@ -1992,7 +1996,9 @@ def _exact_int_list(values: Any) -> Any:
         dtype = exact_integer_dtype(values, arr)
     except (TypeError, ValueError, OverflowError):
         return values
-    return values if dtype is None else np.array(values, dtype=dtype)
+    if dtype is not None:
+        return np.array(values, dtype=dtype)
+    return arr if arr.ndim == 1 and arr.dtype.kind in "biufc" else values
 
 
 def _physical_to_stored_column(
