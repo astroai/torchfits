@@ -30,7 +30,7 @@ else:
     # (``_native_arrays``); torch loads only for tensor payloads.
     torch = LazyModule("torch")
 
-from ..fits_schema import _COLUMN_CARD_RE, _iter_tfields_indexed
+from ..fits_schema import _COLUMN_CARD_RE, _free_column_name, _tfields_count
 from ..hdu import Header
 from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from .._hdu.card import (
@@ -2561,7 +2561,7 @@ def _column_storage(
 
 
 _NAMING_KEY_PARTS = ("TTYPE", "TFORM", "TDIM", "TFIELDS")
-_TTYPE_KEY_RE = re.compile(r"TTYPE[0-9]{1,3}\Z")
+_NAMING_CARD_RE = re.compile(r"(TTYPE|TFORM|TDIM)([0-9]{1,3})\Z")
 
 
 def _header_column_positions(
@@ -2571,18 +2571,26 @@ def _header_column_positions(
     {column with a card})`` for a header that names its columns; None for
     one that annotates the written columns by position.
 
-    The header's columns are named as the readers name them (``TFIELDS``
-    and the ``TTYPEn``/``TFORMn``/``TDIMn`` cards), from the cards the
-    writers write: of two spellings of ``TTYPE1``, the later; ``COL<n>``
-    for a column with no, an empty or a repeated name. A name is matched
-    exactly, else without case or outer blanks when that singles out one
-    column on each side (FITS 4.0 compares TTYPE values without case).
+    *header* is a Header or a dict of plain values (``_as_card_header``).
+    Its columns are named from the cards the writers write (of two
+    spellings of ``TTYPE1``, the later) as the readers name them: ``TTYPEn``,
+    or ``COL<n>`` for a column with no, an empty or a repeated name. Every
+    ``TTYPEn`` names column n, past the header's ``TFIELDS`` too: that counts
+    the columns of the file the header was read from, and the writer counts
+    the written ones. Read as the readers read a file, a header given the
+    ``TTYPE3 = 'c'``, ``TUNIT3`` and ``TNULL3`` of a column added since kept
+    ``TFIELDS = 2``, and its cards for ``c`` were dropped.
 
-    A header with ``TTYPEn`` cards names its columns, even none of the
-    written ones (then its column cards describe no written column). One
-    without names them only through the readers' ``COL<n>`` names of a
-    written column (a table read from a file without TTYPE cards): a
-    hand-built ``{"TFIELDS": 1, "TZERO1": 0}`` annotates by position.
+    A header column goes to the written column of its name: matched
+    exactly, else without case or outer blanks when that singles out one
+    column on each side (FITS 4.0 compares TTYPE values without case). A
+    column the header does not name (no usable ``TTYPEn``, or a card such as
+    ``TUNIT3`` set by index on a header of two columns) goes, failing a
+    written column of its ``COL<n>`` name, to the written column in its
+    place, unless that one is another header column's by name: a header
+    column's cards then go with the written column they were set for, as
+    they did before the columns were matched by name. A header column that
+    the header names and no written column has (dropped, or renamed) goes.
     """
     # The distinct keys (a Header maps each to its first card's value): a
     # header of thousands of HISTORY cards has one HISTORY key.
@@ -2598,7 +2606,34 @@ def _header_column_positions(
         if any(part in key.upper() for part in _NAMING_KEY_PARTS):
             named.append(Card(key, header[key], ""))
     naming = Header(written_cards(named))
-    names = {idx: name for idx, name, _tform, _tdim in _iter_tfields_indexed(naming)}
+    ttypes: Dict[int, Any] = {}
+    indexed: set[int] = set()
+    for card in naming.cards:
+        match = _NAMING_CARD_RE.match(written_key_name(card[0]))
+        if match is not None:
+            indexed.add(int(match.group(2)))
+            if match.group(1) == "TTYPE":
+                ttypes[int(match.group(2))] = card[1]
+    # The readers name columns 1 to TFIELDS in order (COL<n> for one without
+    # a usable TTYPEn, so a later TTYPEn that repeats a COL<n> is renamed
+    # too). Past TFIELDS a column has a name only from its TTYPE, TFORM or
+    # TDIM card. Indices have at most three digits: a TFIELDS of 10**6 is
+    # no loop of a million.
+    tfields = _tfields_count(naming)
+    names: Dict[int, str] = {}
+    unnamed: set[int] = set()
+    seen: set[str] = set()
+    for idx in range(1, max(carded | indexed, default=0) + 1):
+        if idx > tfields and idx not in indexed:
+            continue
+        raw = ttypes.get(idx)
+        label = "" if raw is None else str(raw)
+        if not label or label in seen:
+            label = _free_column_name(idx, seen)
+            unnamed.add(idx)
+        seen.add(label)
+        if idx in carded or idx in indexed:
+            names[idx] = label
     position: Dict[str, int] = {}
     for n, column in enumerate(columns, 1):
         position.setdefault(column, n)
@@ -2615,11 +2650,15 @@ def _header_column_positions(
     for key, idxs in wanted.items():
         if len(idxs) == 1 and len(free.get(key, ())) == 1:
             found[idxs[0]] = free[key][0]
-    ttypes = {
-        int(name[5:]): card[1]
-        for card in naming.cards
-        if _TTYPE_KEY_RE.match(name := written_key_name(card[0]))
-    }
+    taken = set(found.values())
+    for idx in sorted(carded - set(found)):
+        if (
+            (idx in unnamed or idx not in names)
+            and 0 < idx <= len(columns)
+            and idx not in taken
+        ):
+            found[idx] = idx
+            taken.add(idx)
     if not found and not ttypes:
         return None
     return found, ttypes, carded
@@ -2632,12 +2671,13 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
     does) annotates the written columns it names: the cards of a header
     column (``TUNITn``, ``TNULLn``, ``TDISPn``, ``TZEROn``, ...) go to the
     written column of its name, renumbered to its place, and those of a
-    column not written, or one the header does not name (``TUNIT3`` past
-    ``TFIELDS = 2``), go. Taken by position, a subset or reordered table
-    took another column's cards: under the source's ``TNULL1 = 7`` the
-    valid 7s of the column written first read back as null. A header
-    without names (a hand-built ``{"TUNIT1": "m"}``) annotates the written
-    columns by position, as given. See :func:`_header_column_positions`.
+    named column not written go. Taken by position, a subset or reordered
+    table took another column's cards: under the source's ``TNULL1 = 7``
+    the valid 7s of the column written first read back as null. A column
+    the header does not name (``TUNIT3`` set by index past ``TFIELDS = 2``)
+    annotates the written column in its place, as every column of a header
+    without names (a hand-built ``{"TUNIT1": "m"}``) does. See
+    :func:`_header_column_positions`.
     """
     if not header:
         return header
@@ -2658,11 +2698,9 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
             str(ttypes[idx]) == columns[idx - 1] for idx in positions if idx in ttypes
         )
     ):
-        # The header names the written columns it has cards for, in their
-        # places (a table written back as read). Cards past the last column
-        # the writers drop (_without_unfit_column_cards). A card of a column
-        # the header does not name (TUNIT3 past TFIELDS = 2) is no written
-        # column's: kept here, it annotated column 3 until the columns moved.
+        # Each column card is on the written column it annotates (a table
+        # written back as read). Cards past the last column the writers drop
+        # (_without_unfit_column_cards).
         return header
     folded = _fold_key_comments(header)
     if not isinstance(folded, Header):

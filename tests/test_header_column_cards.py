@@ -3,8 +3,10 @@
 A header that names its columns (``TTYPEn``, as one read from a file does)
 annotates those columns: ``TUNITn``, ``TNULLn``, ``TZEROn`` and the other
 column cards of a header column go to the written column of its name, on
-every table writer, and those of a column not written go. A header without
-names (a hand-built ``{"TUNIT1": "m"}``) annotates the columns by position.
+every table writer, and those of a named column not written go. A column
+the header does not name (``TUNIT3`` set by index) annotates the written
+column in its place, as does every column of a header without names (a
+hand-built ``{"TUNIT1": "m"}``).
 """
 
 import numpy as np
@@ -18,6 +20,7 @@ from torchfits.hdu import HDUList, TableHDU, TensorHDU
 U16 = np.array([0, 1, 32768, 65535], np.uint16)
 A = np.array([1, 7, 3], np.int16)
 B = np.array([7, 8, 9], np.int16)
+C = np.array([9, 5, 6], np.int16)
 
 
 def _inserted(out, columns, header):
@@ -63,6 +66,15 @@ def _source_header(tmp_path):
 def _card_past_tfields(tmp_path):
     header = _source_header(tmp_path)
     header["TUNIT3"] = "kg"
+    return header
+
+
+def _column_past_tfields(tmp_path):
+    # The cards of a column added to a read header, whose TFIELDS stays 2.
+    header = _source_header(tmp_path)
+    header["TTYPE3"] = "c"
+    header["TUNIT3"] = "kg"
+    header["TNULL3"] = 9
     return header
 
 
@@ -113,15 +125,55 @@ _CASES = {
             "y": ("I", None, None, None, [7, 8, 9]),
         },
     ),
-    # TUNIT3 past TFIELDS = 2 is the card of no column the header names:
-    # with a and b in their places it went to c, written third.
+    # TUNIT3 past TFIELDS = 2, set by index for a column the header does
+    # not name, annotates c, written third (it was dropped).
     "a card past TFIELDS": (
         {"a": A, "b": B, "c": B},
         _card_past_tfields,
         {
             "a": ("I", None, "m", 7, [1, None, 3]),
             "b": ("I", None, "s", None, [7, 8, 9]),
-            "c": ("I", None, None, None, [7, 8, 9]),
+            "c": ("I", None, "kg", None, [7, 8, 9]),
+        },
+    ),
+    # TTYPE3 names a column past TFIELDS = 2 too: c's cards were dropped,
+    # in its place or not.
+    "a column past TFIELDS": (
+        {"a": A, "b": B, "c": C},
+        _column_past_tfields,
+        {
+            "a": ("I", None, "m", 7, [1, None, 3]),
+            "b": ("I", None, "s", None, [7, 8, 9]),
+            "c": ("I", None, "kg", 9, [None, 5, 6]),
+        },
+    ),
+    "a column past TFIELDS, moved": (
+        {"c": C, "a": A, "b": B},
+        _column_past_tfields,
+        {
+            "c": ("I", None, "kg", 9, [None, 5, 6]),
+            "a": ("I", None, "m", 7, [1, None, 3]),
+            "b": ("I", None, "s", None, [7, 8, 9]),
+        },
+    ),
+    # TUNIT2, set by index, annotates the second column: it was dropped
+    # when the header named column 1 only.
+    "a lone name": (
+        {"a": A, "b": B},
+        lambda tmp_path: {"TTYPE1": "a", "TUNIT1": "m", "TNULL1": 7, "TUNIT2": "s"},
+        {
+            "a": ("I", None, "m", 7, [1, None, 3]),
+            "b": ("I", None, "s", None, [7, 8, 9]),
+        },
+    ),
+    # Unless the second column is the header's a: TUNIT2 then annotates no
+    # written column, and goes (by position, b took a's TNULL1 = 7).
+    "a lone name, moved": (
+        {"b": B, "a": A},
+        lambda tmp_path: {"TTYPE1": "a", "TUNIT1": "m", "TNULL1": 7, "TUNIT2": "s"},
+        {
+            "b": ("I", None, None, None, [7, 8, 9]),
+            "a": ("I", None, "m", 7, [1, None, 3]),
         },
     ),
     # A header without names annotates the columns by position.

@@ -624,12 +624,13 @@ def test_a_table_hdu_keeps_column_cards_given_by_position(tmp_path, key):
 
 @pytest.mark.parametrize("key", ["TFIELDS", "tfields", "TFIELDS ", "HIERARCH TFIELDS"])
 def test_a_table_hdu_counts_its_columns_from_a_tfields_in_any_spelling(tmp_path, key):
-    # TFIELDS counts the columns whose cards TableHDU.to_fits renumbers; a
-    # TTYPE3 past TFIELDS = 2 names no column, so TUNIT3 is not a column's
-    # card and is dropped. A "tfields", padded or HIERARCH TFIELDS was read
-    # as absent and the TTYPEn cards were counted instead, so those
-    # spellings wrote TUNIT3 where the plain one dropped it (1.4.0 did the
-    # same).
+    # TableHDU.to_fits renumbers a header's column cards by the names of its
+    # columns, and TTYPE3 names column 3 past TFIELDS = 2 too (a header
+    # keeps the TFIELDS of the file it was read from when a column is
+    # added): TUNIT3 is c's, in any spelling of TFIELDS. The plain one was
+    # taken to count the columns, so TTYPE3 named none and TUNIT3 was
+    # dropped (1.4.0 did the same); a "tfields", padded or HIERARCH one was
+    # read as absent and the TTYPEn cards were counted instead.
     from torchfits.hdu import TableHDU
 
     data = {
@@ -645,7 +646,7 @@ def test_a_table_hdu_counts_its_columns_from_a_tfields_in_any_spelling(tmp_path,
     out = str(tmp_path / "t.fits")
     TableHDU(dict(data), header=header).to_fits(out)
     written = torchfits.read_header(out, hdu=1)
-    assert (written["TFIELDS"], written.get("TUNIT3")) == (3, None)
+    assert (written["TFIELDS"], written.get("TUNIT3")) == (3, "m")
     assert torchfits.read(out, hdu=1)["c"].tolist() == data["c"].tolist()
 
 
@@ -682,11 +683,12 @@ def test_a_table_hdu_drops_the_cards_of_a_column_its_header_names_otherwise(
     tmp_path, how, key
 ):
     # A TableHDU whose header names column 1 "FOO" holds another column
-    # there: the header's TUNIT1 and TNULL1 describe FOO and are dropped,
-    # as is TUNIT2, the card of a column the header does not name. The
-    # rewrite read TTYPE1 in its plain spelling only, so any other spelling
-    # kept them on column "a" (1.4.0 also renamed column "a" to FOO on disk
-    # for a padded or HIERARCH spelling).
+    # there: the header's TUNIT1 and TNULL1 describe FOO and are dropped.
+    # TUNIT2, set by index for a column the header does not name, stays on
+    # the second column, b. The rewrite read TTYPE1 in its plain spelling
+    # only, so any other spelling kept TUNIT1 and TNULL1 on column "a"
+    # (1.4.0 also renamed column "a" to FOO on disk for a padded or
+    # HIERARCH spelling).
     from torchfits.hdu import HDUList, TableHDU, TensorHDU
 
     data = {"a": np.arange(3, dtype=np.int16), "b": np.arange(3.0)}
@@ -707,7 +709,8 @@ def test_a_table_hdu_drops_the_cards_of_a_column_its_header_names_otherwise(
         torchfits.replace_hdu(out, 1, TableHDU(dict(data), header=header))
     written = torchfits.read_header(out, hdu=1)
     assert written["TTYPE1"] == "a"
-    assert not {"TUNIT1", "TNULL1", "TUNIT2"} & set(written)
+    assert not {"TUNIT1", "TNULL1"} & set(written)
+    assert written.get("TUNIT2") == "s"
 
 
 @pytest.mark.parametrize("key", ["tunit1", " TUNIT1", "TUNIT1 ", "HIERARCH TUNIT1"])
