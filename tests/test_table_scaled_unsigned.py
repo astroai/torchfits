@@ -16,9 +16,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-from astropy.io import fits
 
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
 
 VALUES = [100, 1]
 

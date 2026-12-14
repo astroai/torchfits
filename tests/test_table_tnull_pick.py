@@ -24,10 +24,11 @@ from __future__ import annotations
 import numpy as np
 import pyarrow as pa
 import pytest
-from astropy.io import fits
 
 import torchfits.table as table
 from torchfits._io_engine._write_helpers import pick_integer_tnull
+
+fits = pytest.importorskip("astropy.io.fits")
 
 I64 = np.iinfo(np.int64)
 U64_MAX = 2**64 - 1

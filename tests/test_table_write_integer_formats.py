@@ -20,9 +20,10 @@ import warnings
 
 import numpy as np
 import pytest
-from astropy.io import fits
 
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
 
 
 def _write(path, values, meta, table_type="binary"):

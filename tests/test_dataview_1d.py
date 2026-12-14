@@ -9,9 +9,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-from astropy.io import fits
 
 import torchfits
+
+fits = pytest.importorskip("astropy.io.fits")
 
 
 def _spectrum(path, data, **cards):

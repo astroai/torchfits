@@ -29,11 +29,12 @@ import math
 import numpy as np
 import pytest
 import torch
-from astropy.io import fits
-from astropy.table import Table
 
 import torchfits
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
+Table = pytest.importorskip("astropy.table").Table
 
 
 def _card(key, value):

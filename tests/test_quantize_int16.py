@@ -286,9 +286,8 @@ def _nullable_id(form):
     if form == "masked":
         return np.ma.MaskedArray(np.array(values, np.int64), mask=mask)
     if form == "astropy":
-        from astropy.table import MaskedColumn
-
-        return MaskedColumn(np.array(values, np.int64), mask=mask)
+        table = pytest.importorskip("astropy.table")
+        return table.MaskedColumn(np.array(values, np.int64), mask=mask)
     if form == "pandas":
         pd = pytest.importorskip("pandas")
         return pd.array(present, dtype="Int64")

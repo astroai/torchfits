@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from astropy.io import fits
 
 import torchfits
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
 
 U64_MAX = 2**64 - 1
 

@@ -23,10 +23,11 @@ import warnings
 import numpy as np
 import pytest
 import torch
-from astropy.io import fits
 
 import torchfits
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
 
 A = np.array
 

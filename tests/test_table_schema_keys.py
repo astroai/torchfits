@@ -17,9 +17,10 @@ import warnings
 
 import numpy as np
 import pytest
-from astropy.io import fits
 
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
 
 KNOWN = (
     "a column takes format/tform, unit/tunit, null/tnull, bscale/tscal, "

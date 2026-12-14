@@ -23,10 +23,11 @@ import math
 
 import numpy as np
 import pytest
-from astropy.io import fits
 
 import torchfits
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
 
 
 def _card(key, value):

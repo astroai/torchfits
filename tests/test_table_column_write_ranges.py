@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from astropy.io import fits
 
 import torchfits.table as table
+
+fits = pytest.importorskip("astropy.io.fits")
 
 CASES = [
     ("K", np.int64, [-1, 2**63]),
