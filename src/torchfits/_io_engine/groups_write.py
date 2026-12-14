@@ -18,7 +18,7 @@ import re
 from typing import Any
 
 from .._fits_structure import iter_fits_hdus
-from .._hdu.card import written_key_name
+from .._hdu.card import written_key_name, written_values
 from .._int_codes import CODE_BITPIX
 
 _DTYPE_BITPIX = {
@@ -43,6 +43,7 @@ _DERIVED = re.compile(
     r"|CHECKSUM|DATASUM|END)\Z"
 )
 _MANDATORY = re.compile(r"^(SIMPLE|BITPIX|NAXIS\d*|EXTEND|END)$")
+_PSCALES = ("PSCAL", "PZERO")
 _BLOCK = 2880
 
 
@@ -177,13 +178,19 @@ def write_random_groups(
 
     # Parameters are stored in the data's type; PSCALn / PZEROn from the
     # header are inverted, so a RandomGroups read from a file (whose
-    # par_array has them applied) writes back its stored values.
+    # par_array has them applied) writes back its stored values. They are
+    # read by the keyword written, as _DERIVED drops them: "pscal1" or
+    # "HIERARCH PSCAL1" was dropped there without being applied.
     storage = np.dtype(_BITPIX_CODE[bitpix])
     stored = np.empty((gcount, pcount), dtype=storage)
     scales: list[tuple[float, float]] = []
+    given = written_values(
+        merged,
+        frozenset(f"{stem}{i}" for i in range(1, pcount + 1) for stem in _PSCALES),
+    )
     for i in range(pcount):
-        scale = float(merged.get(f"PSCAL{i + 1}", 1.0) or 1.0)
-        zero = float(merged.get(f"PZERO{i + 1}", 0.0) or 0.0)
+        scale = float(given.get(f"PSCAL{i + 1}", 1.0) or 1.0)
+        zero = float(given.get(f"PZERO{i + 1}", 0.0) or 0.0)
         scales.append((scale, zero))
         column = params[:, i].astype(np.float64)
         if (scale, zero) != (1.0, 0.0):

@@ -492,3 +492,39 @@ def test_an_indexed_key_with_a_digit_that_is_not_ascii_is_refused(tmp_path, how)
             torchfits.table.write(
                 out, data, header={"TDIM١": "(1)"}, table_type="ascii"
             )
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "params"),
+    [
+        ("PSCAL1", 0.5, [0.5, 1.5, 2.5]),
+        ("pscal1", 0.5, [0.5, 1.5, 2.5]),
+        ("PSCAL1 ", 0.5, [0.5, 1.5, 2.5]),
+        ("HIERARCH PSCAL1", 0.5, [0.5, 1.5, 2.5]),
+        ("pzero1", 32768.0, [40000.0, 40001.0, 40002.0]),
+        (" PZERO1", 32768.0, [40000.0, 40001.0, 40002.0]),
+    ],
+)
+def test_random_groups_apply_a_parameter_scale_in_any_spelling(
+    tmp_path, key, value, params
+):
+    # Integer groups store a parameter as (value - PZEROn) / PSCALn. The
+    # writer read PSCALn and PZEROn under that spelling alone and dropped any
+    # other as a derived card, unapplied: [0.5, 1.5, 2.5] read back
+    # [0, 2, 2], and 40000 did not fit int16. 1.4.0 wrote the card unapplied.
+    from torchfits import Header
+    from torchfits._hdu.groups import RandomGroups
+
+    out = str(tmp_path / "g.fits")
+    groups = RandomGroups(
+        data=torch.arange(12, dtype=torch.int16).reshape(3, 2, 2),
+        par_array=torch.tensor(params, dtype=torch.float64).reshape(3, 1),
+        parnames=("U",),
+        header=Header([(key, value, "")]),
+    )
+    torchfits.write(out, groups)
+    back = torchfits.read(out)
+    assert back.par_array.reshape(-1).tolist() == params
+    assert back.data.reshape(-1).tolist() == list(range(12))
+    header = torchfits.read_header(out)
+    assert header[key.removeprefix("HIERARCH ").strip().upper()] == value
