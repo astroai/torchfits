@@ -262,7 +262,7 @@ field, `-2**31` for `I5`–`I9`, `-2**63` for a wider one). A null field of a
 scaled (`TSCAL`/`TZERO`) column is NaN. `table.read`, `table.scan` and the
 `where=` filters read these fields as nulls. CFITSIO matches the `TNULLn` as
 a prefix of the field instead (`TNULLn = '-9'` makes `-99` null); torchfits
-does not.
+does not. An `Iw` field of 10 or more digits reads as `int64`, exactly.
 
 `where=` on `read_torch` accepts only **simple** predicates: comparisons
 (`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those, on scalar

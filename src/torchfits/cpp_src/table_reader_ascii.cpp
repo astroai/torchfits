@@ -1,9 +1,11 @@
 // TableReader ASCII-table reads. Every column of an ASCII table is read here:
 // the rows of the window are read at once (one pread on the raw fd, else
 // fits_read_tblbytes) and each requested field is converted from its text.
-// Each field goes through CFITSIO's own ASCII converters, the ones
-// fits_read_col applies. This file also owns the rule for null fields
-// (AsciiNull below).
+// 16- and 32-bit integer and floating-point fields go through CFITSIO's own
+// ASCII converters, the ones fits_read_col applies. A 64-bit integer field
+// (Iw, w >= 10) is parsed exactly: CFITSIO's converter sums the digits in a
+// double, which rounds past 2**53 and wraps at the int64 maximum. This file
+// also owns the rule for null fields (AsciiNull below).
 //
 // fits_read_col gathers an ASCII field row by row through CFITSIO's
 // 2880-byte block buffers: one read() per block of the row span, for every
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -89,6 +92,46 @@ bool ascii_integer_text(const char* text, long long* out) {
 void strip_blanks(const char*& first, const char*& last) {
     while (first < last && *first == ' ') ++first;
     while (last > first && last[-1] == ' ') --last;
+}
+
+// The exact value of a 64-bit integer field: what CFITSIO's converter accepts
+// as an integer (blanks anywhere, one leading sign, decimal digits), without
+// its double. Returns 1 with *out set; 0 for any other text (a decimal point,
+// an exponent, a NUL), which CFITSIO's converter then reads or refuses; -1
+// when the integer is past int64.
+int parse_ascii_int64(const char* p, const char* end, long long* out) {
+    while (p < end && *p == ' ') ++p;
+    bool negative = false;
+    if (p < end && (*p == '-' || *p == '+')) {
+        negative = *p == '-';
+        ++p;
+        while (p < end && *p == ' ') ++p;
+    }
+    const unsigned long long limit =
+        negative ? static_cast<unsigned long long>(LLONG_MAX) + 1ULL
+                 : static_cast<unsigned long long>(LLONG_MAX);
+    unsigned long long value = 0;
+    bool overflow = false;
+    while (p < end && *p >= '0' && *p <= '9') {
+        const unsigned long long digit = static_cast<unsigned long long>(*p - '0');
+        if (value > (limit - digit) / 10ULL) {
+            overflow = true;
+        } else {
+            value = value * 10ULL + digit;
+        }
+        ++p;
+        while (p < end && *p == ' ') ++p;
+    }
+    if (p != end) return 0;
+    if (overflow) return -1;
+    if (!negative) {
+        *out = static_cast<long long>(value);
+    } else if (value == limit) {
+        *out = LLONG_MIN;
+    } else {
+        *out = -static_cast<long long>(value);
+    }
+    return 1;
 }
 
 template <typename T>
@@ -198,8 +241,21 @@ void convert_fields(char* packed, long rows, long width, double power,
                  &nullflag, &anynull, out, &status);
     } else {
         static_assert(std::is_same_v<T, int64_t>, "unsupported ASCII field dtype");
-        fffstri8(packed, rows, 1.0, 0.0, width, power, 0, no_null, 0,
-                 &nullflag, &anynull, reinterpret_cast<LONGLONG*>(out), &status);
+        for (long r = 0; r < rows && status == 0; ++r) {
+            char* field = packed + static_cast<size_t>(r) * static_cast<size_t>(width);
+            long long value = 0;
+            const int parsed = parse_ascii_int64(field, field + width, &value);
+            if (parsed > 0) {
+                out[r] = static_cast<int64_t>(value);
+            } else if (parsed < 0) {
+                status = NUM_OVERFLOW;
+            } else {
+                LONGLONG one = 0;
+                fffstri8(field, 1, 1.0, 0.0, width, power, 0, no_null, 0,
+                         &nullflag, &anynull, &one, &status);
+                out[r] = static_cast<int64_t>(one);
+            }
+        }
     }
     if (status == OVERFLOW_ERR) {
         // The converters' internal overflow code (-11), which

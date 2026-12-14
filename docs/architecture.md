@@ -201,8 +201,10 @@ Every column of an ASCII table is read by `read_ascii_columns`
 (`table_reader_ascii.cpp`). The row window is read once (`pread` on a raw
 fd, else `fits_read_tblbytes`, 8 MiB of rows at a time;
 `TORCHFITS_TABLE_BUFFERED=0` takes `fits_read_tblbytes`) and each field is
-converted from its text with CFITSIO's own ASCII converters, the ones
-`fits_read_col` applies. `TSCAL`/`TZERO` are a plain linear
+converted from its text: 16- and 32-bit integer and floating-point fields
+with CFITSIO's own ASCII converters, the ones `fits_read_col` applies, and
+64-bit integer fields (`I10` and wider) by an exact parse, because CFITSIO's
+converter sums the digits in a double. `TSCAL`/`TZERO` are a plain linear
 map on an ASCII field (no unsigned convention); `ensure_column_scale`
 leaves an ASCII column's `TNULLn` alone.
 
