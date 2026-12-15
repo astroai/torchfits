@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes from 1.4.0
 
 1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
-reviews of those fixes: 381 fixes, 356 of them with a test shown to fail
+reviews of those fixes: 383 fixes, 358 of them with a test shown to fail
 without the fix. The public API is unchanged but for three additions,
 listed under **Added**. Some reads and writes of valid files now give
 different values, dtypes or cards. Those changes are listed under
@@ -174,7 +174,11 @@ It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
   than its cells gives each element its share of the format, under a
   `TDIM` that says so, and raises when a string does not fit that share;
   1.4.0 wrote the cells under a larger `TDIM` and lost every element past
-  the first.
+  the first. `replace_column` types a list of NumPy scalars for the column
+  it goes into, as a list of the numbers they hold: 1.4.0 took
+  `[np.uint16(1), ...]` as uint16 values, which put `TZERO = 32768` on an
+  `E`, `D` or `J` column (read back as float64) and failed on a `B`
+  column, and made a `B` column signed under int8 scalars.
 - Table writes: `quantize=` leaves an integer column with nulls alone, as
   it does one without (`Integer columns are left alone`); naming one in
   `quantize=` raises `TypeError`. 1.4.0 packed one given in a pandas
@@ -780,6 +784,8 @@ results that change. The benchmark evidence for this release is published in
 - write: Take big-endian masked columns in table.writer
 - write: Take an integer TNULL text for an ASCII float column
 - write: Leave integer columns with nulls out of quantize
+- write: Keep string cells' TDIM when compress= is given
+- table: Type a list of NumPy scalars as its numbers in replace_column
 
 ## [1.4.0] — 2026-12-06
 
