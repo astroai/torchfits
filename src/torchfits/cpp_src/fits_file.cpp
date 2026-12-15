@@ -1200,8 +1200,15 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
             nb::dict header_dict;
             if (nb::hasattr(hdu_obj, "header"))
                 header_dict = nb::cast<nb::dict>(hdu_obj.attr("header"));
+            // compress= leaves tables as they are: the same schema as the
+            // plain writer, or string cells lost their TDIM.
+            nb::object schema_obj = nb::none();
+            if (nb::hasattr(hdu_obj, "_schema")) {
+                schema_obj = hdu_obj.attr("_schema");
+                if (schema_obj.is_none()) schema_obj = nb::none();
+            }
             (void)require_open_for_write();
-            write_table_hdu(fptr, data_dict, header_dict, nb::none(), false, true);
+            write_table_hdu(fptr, data_dict, header_dict, schema_obj, false, true);
             continue;
         }
         nb::object data_obj;

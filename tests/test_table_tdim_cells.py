@@ -387,6 +387,12 @@ def _write_with(writer, path, data, schema=None):
     elif writer == "HDUList":
         hdus = [torchfits.TensorHDU(torch.zeros(1)), torchfits.TableHDU(data)]
         torchfits.HDUList(hdus).write(path, overwrite=True)
+    elif writer == "torchfits.write(compress=True)":
+        # compress= compresses image HDUs only; a table is written as without.
+        torchfits.write(path, data, compress=True, overwrite=True)
+    elif writer == "HDUList(compress=True)":
+        hdus = torchfits.HDUList([torchfits.TableHDU(data)])
+        torchfits.write(path, hdus, compress=True, overwrite=True)
     else:
         torchfits.write(path, {"z": np.arange(3)}, overwrite=True)
         if writer == "insert_hdu":
@@ -401,6 +407,8 @@ EVERY_WRITER = [
     "torchfits.write",
     "TableHDU.to_fits",
     "HDUList",
+    "torchfits.write(compress=True)",
+    "HDUList(compress=True)",
     "insert_hdu",
     "replace_hdu",
 ]
@@ -409,7 +417,8 @@ EVERY_WRITER = [
 @pytest.mark.parametrize("writer", EVERY_WRITER)
 def test_every_writer_stores_string_cells_under_a_tdim(tmp_path, writer):
     # torchfits.write and the HDU writers handed the array to the native
-    # writer, which failed with std::bad_cast.
+    # writer, which failed with std::bad_cast; with compress=, the writer
+    # then lost the TDIM, and each row read back as one string.
     path = str(tmp_path / "s.fits")
     pairs = np.array([["ABCD", "EFGH"], ["IJ", "K"], ["", "LMNO"]])
     cube = np.array([[["ab", "c"], ["d", "efg"]]] * 3, dtype="S3")
