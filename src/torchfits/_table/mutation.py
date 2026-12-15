@@ -345,6 +345,14 @@ def replace_column(
     if dim is None:
         dim = cell_tdim
     reset_scaling = False
+    # A list goes into the column as the Python numbers it holds: a list of
+    # np.uint16 was taken as a uint16 array, which put TZERO = 32768 on an
+    # E or J column it went into, or replaced a C column with a 1I one.
+    if isinstance(values, (list, tuple)):
+        import numpy as np
+
+        number = (np.integer, np.floating, np.complexfloating, np.bool_)
+        values = [v.item() if isinstance(v, number) else v for v in values]
     # A Python int list is the array it makes, its integers exact (numpy
     # makes [1, 2**64 - 1] float64): a uint64 one lays the column out as a
     # uint64 array does.

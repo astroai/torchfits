@@ -27,6 +27,32 @@ def test_a_list_of_numbers_is_converted_once():
     assert _exact_int_list([1, None]) == [1, None]
 
 
+@pytest.mark.parametrize("scalar", [np.uint16, np.int8, np.float32])
+@pytest.mark.parametrize("fmt", ["C", "E", "D", "J"])
+def test_replace_column_types_numpy_scalars_as_their_numbers(tmp_path, scalar, fmt):
+    # A list goes into the column it replaces as a list of its Python
+    # numbers does: a list of np.uint16 was taken as a uint16 array, stored
+    # as 1I under TZERO = 32768 in place of a C column, and it put that
+    # TZERO on an E, D or J column (which then read back as floats).
+    import shutil
+
+    src = str(tmp_path / "src.fits")
+    dtype = {"C": np.complex64, "E": np.float32, "D": np.float64, "J": np.int32}[fmt]
+    torchfits.table.write(src, {"x": np.array([7, 8, 9], dtype=dtype)})
+    scalars = [scalar(v) for v in (1, 2, 3)]
+    results = []
+    for k, values in enumerate((scalars, [v.item() for v in scalars])):
+        path = str(tmp_path / f"r{k}.fits")
+        shutil.copy(src, path)
+        torchfits.table.replace_column(path, "x", values)
+        hdr = torchfits.read_header(path, 1)
+        cards = {key: hdr[key] for key in ("TFORM1", "TSCAL1", "TZERO1") if key in hdr}
+        column = torchfits.table.read_torch(path, hdu=1)["x"]
+        results.append((cards, column.dtype, column.tolist()))
+    assert results[0] == results[1]
+    assert results[0][0]["TFORM1"].endswith(fmt)
+
+
 @pytest.mark.parametrize(
     "value, kind",
     [

@@ -781,7 +781,8 @@ of a variable-length column are typed together, as one list of all their
 numbers would be (`[[1.5, 2], [3]]` is two `float64` cells); array and
 tensor cells keep their own dtypes. Every table writer types a list so, and
 so does `insert_column`; the row mutations and `replace_column` type it for
-the column it goes into, whose checks then apply. torchfits 1.4.0 wrote
+the column it goes into (a NumPy scalar in it as the number it holds), whose
+checks then apply. torchfits 1.4.0 wrote
 `[1, 2**64 - 1]` and `[-1, 2**63 + 1]` as float64, rounding them.
 
 **Null cells** are the same on every writer: a masked element (a NumPy
