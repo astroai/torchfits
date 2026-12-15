@@ -15,12 +15,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 import _range_http_server as range_server
 import torchfits
 from torchfits import http_util
 from torchfits._errors import HDUNotFoundError
-from torchfits._io_engine import range_fetch
+from torchfits._io_engine import range_cache, range_fetch
 
 
 def _card(key: str, value: object = None) -> str:
@@ -298,18 +299,26 @@ def test_lists_of_urls_are_read_partially(server, images):
     # read([urls], mmap=True) and read_batch([urls]) took CFITSIO's batch
     # reader, which downloads every file whole; they now read each URL
     # partially, like a single read.
+    # The bytes are counted where they are received. The server logs a
+    # streamed body (``bytes=0-``) the reader closes early only when the
+    # kernel took all of it: never on a host with small loopback socket
+    # buffers, and as the whole file on one with large ones.
     base, log = server
-    urls = [f"{base}/images.fits?k=list{i}" for i in range(2)]
     local = torchfits.read(str(images), hdu=1)
-    for call in (
-        lambda: torchfits.read(urls, hdu=1, mmap=True),
-        lambda: torchfits.read_batch(urls, hdu=1),
+    for tag, call in (
+        ("list", lambda urls: torchfits.read(urls, hdu=1, mmap=True)),
+        ("batch", lambda urls: torchfits.read_batch(urls, hdu=1)),
     ):
+        # URLs of their own: the range cache holds what the other call read.
+        urls = [f"{base}/images.fits?k={tag}{i}" for i in range(2)]
         since = _mark(log)
-        for got in call():
+        before = range_cache.range_cache_stats()["bytes_fetched"]
+        for got in call(urls):
             _same(got, local)
-        fetched = sum(h[2] for h in range_server.read_log(log)[since:])
-        assert fetched < 2 * images.stat().st_size // 3
+        fetched = range_cache.range_cache_stats()["bytes_fetched"] - before
+        hits = range_server.settled_log(log)[since:]
+        assert all(h[4] != "-" for h in hits)  # no whole-file GET
+        assert 0 < fetched < 2 * images.stat().st_size // 3
 
 
 def test_range_read_when_tcp_nodelay_is_refused(server, images, monkeypatch):
@@ -355,6 +364,33 @@ def test_cutout_of_a_large_image_fetches_only_its_rows(server, www):
         sum(h[2] for h in _hits(log, "/wide.fits", since))
         < 64 * 1024 + 20 * 400_000 / 4
     )
+
+
+def test_cutout_of_an_image_after_pcount_parameters(server, www):
+    # CFITSIO reads an image from after its PCOUNT parameter values; the
+    # range plan started at the data unit, so a cutout fetched rows short
+    # of its own and read zeros where nothing was fetched.
+    base, _log = server
+    array = (np.arange(300 * 400) % 30011).astype(np.int16).reshape(300, 400)
+    params = np.arange(50_000, dtype=">i2").tobytes()
+
+    def hdu(primary: bool) -> bytes:
+        cards = [_card("SIMPLE", True)] if primary else [_card("XTENSION", "IMAGE")]
+        cards += [_card("BITPIX", 16), _card("NAXIS", 2)]
+        cards += [_card("NAXIS1", 400), _card("NAXIS2", 300)]
+        cards += [_card("PCOUNT", 50_000), _card("GCOUNT", 1)]
+        return _hdu_bytes(cards, params + array.astype(">i2").tobytes())
+
+    path = www / "pcount.fits"
+    path.write_bytes(hdu(True) + hdu(False))
+    url = f"{base}/pcount.fits"
+    for index in (0, 1):
+        for x1, y1, x2, y2 in [(3, 200, 40, 230), (390, 290, 400, 300)]:
+            want = torch.from_numpy(array[y1:y2, x1:x2].copy())
+            _same(torchfits.read_subset(str(path), index, x1, y1, x2, y2), want)
+            _same(torchfits.read_subset(url, index, x1, y1, x2, y2), want)
+            with torchfits.open_subset_reader(url, hdu=index) as remote:
+                _same(remote(x1, y1, x2, y2), want)
 
 
 def test_cutout_of_a_wide_image_coalesces_its_rows(server, www):

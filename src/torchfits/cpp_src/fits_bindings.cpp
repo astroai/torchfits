@@ -52,6 +52,7 @@
 #include "fits_file.h"
 #include "fits_rw.h"
 #include "table_pack.h"
+#include "ascii_null_write.h"
 
 namespace nb = nanobind;
 
@@ -66,6 +67,15 @@ namespace {
 thread_local uint64_t tl_last_read_generation = 0;
 }  // namespace
 
+
+// Moves to HDU `hdu_num` counted from the HDU the open landed on: the
+// primary for "f.fits", the selected HDU for "f.fits[1]" -- the numbering
+// read_full_nocache and FITSFile use, so hdu 0 of "f.fits[1]" is that HDU.
+static void move_to_hdu_from_opened(fitsfile* fptr, int hdu_num, int* status) {
+    int opened = 1;
+    fits_get_hdu_num(fptr, &opened);
+    fits_movabs_hdu(fptr, hdu_num + opened, nullptr, status);
+}
 
 // ffvcks, with the data unit summed in chunks so a verification of a huge
 // HDU reports progress (ffcsum accumulates: chunked sums are identical).
@@ -207,10 +217,7 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
         bool has_compressed = false;
         bool compressed = false;
         bool has_scale = false;
-        bool scaled = false;
-        bool trusted = true;
-        double bscale = 1.0;
-        double bzero = 0.0;
+        d::ScaleDetectionResult scale;
     };
     static thread_local std::unordered_map<LocalKey, LocalHduMeta, LocalKeyHash> tl_cache;
     static thread_local std::list<LocalKey> tl_lru;
@@ -299,10 +306,8 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
         get_image_info();
         if (local->bitpix == FLOAT_IMG || local->bitpix == DOUBLE_IMG) {
             // Scaled floats are read by CFITSIO below (keeping their width).
-            local->scaled = d::float_image_has_scale(fptr);
-            local->trusted = true;
-            local->bscale = 1.0;
-            local->bzero = 0.0;
+            local->scale = d::ScaleDetectionResult{};
+            local->scale.scaled = d::float_image_has_scale(fptr);
             local->has_scale = true;
             return;
         }
@@ -310,26 +315,16 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
             std::shared_lock<std::shared_mutex> lock(meta->mutex);
             auto it = meta->scale_cache.find(hdu_num);
             if (meta_is_current() && it != meta->scale_cache.end()) {
-                local->scaled = std::get<0>(it->second);
-                local->trusted = std::get<1>(it->second);
-                local->bscale = std::get<2>(it->second);
-                local->bzero = std::get<3>(it->second);
+                local->scale = it->second;
                 local->has_scale = true;
                 return;
             }
         }
-        const auto detected = d::detect_scale_info_fast(fptr, local->bitpix);
-        local->scaled = detected.scaled;
-        local->trusted = detected.trusted;
-        local->bscale = detected.bscale;
-        local->bzero = detected.bzero;
-
+        local->scale = d::detect_scale_info_fast(fptr, local->bitpix);
         {
             std::unique_lock<std::shared_mutex> lock(meta->mutex);
             if (meta_is_current()) {
-                meta->scale_cache[hdu_num] = std::make_tuple(
-                    local->scaled, local->trusted, local->bscale, local->bzero
-                );
+                meta->scale_cache[hdu_num] = local->scale;
             }
         }
         local->has_scale = true;
@@ -355,14 +350,11 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
     }
 
     get_scale();
-    if (local->scaled && (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG)) {
+    if (local->scale.scaled && (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG)) {
         auto tensor = d::read_float_image_via_cfitsio(fptr, bitpix, naxis, naxes_ll);
         tl_last_read_generation = meta_is_current() ? generation : 0;
         return tensor;
     }
-    const bool scaled = local->scaled;
-    const double bscale = local->bscale;
-    const double bzero = local->bzero;
     const bool compressed = get_compressed();
 
     // Build resolved metadata and delegate to canonical read path
@@ -370,22 +362,11 @@ native::Tensor read_full_cached(const std::string& path, int hdu_num, bool use_m
     resolved.bitpix = bitpix;
     resolved.naxis = naxis;
     resolved.naxes_ll = naxes_ll;
-    resolved.scaled = scaled;
-    resolved.bscale = bscale;
-    resolved.bzero = bzero;
+    resolved.scale = local->scale;
     resolved.compressed = compressed;
 
-    // Raw pread/mmap through this handle's own descriptor; without one, the
-    // shared fd while it is the version this handle opened. The holder keeps
-    // a shared fd open for the duration of the canonical read so an
-    // invalidation cannot close it underneath pread/mmap.
     std::shared_ptr<d::RawFdHolder> fd_holder;
-    int fd = d::handle_file_descriptor(fptr);
-    if (fd < 0) {
-        fd_holder = d::get_shared_raw_fd(meta, path);
-        if (!meta_is_current()) fd_holder.reset();
-        fd = fd_holder ? fd_holder->fd : -1;
-    }
+    const int fd = d::raw_read_fd(fptr, meta, path, fd_holder, meta_is_current);
     auto tensor =
         d::read_tensor_canonical(fptr, path, resolved, use_mmap, fd, /*use_chunking=*/true);
     tl_last_read_generation = meta_is_current() ? generation : 0;
@@ -431,9 +412,11 @@ int resolve_hdu_name_cached(const std::string& path, const std::string& hdu_name
                 "Could not resolve HDU name '" + hdu_name + "': " + std::string(err_text)
             );
         }
+        // Counted from the HDU the filter selected, as reads of this name
+        // count (read_full_nocache, FITSFile::ensure_hdu).
         int current_hdu = 0;
         fits_get_hdu_num(fptr, &current_hdu);
-        return std::max(0, current_hdu - 1);
+        return current_hdu - file.get_start_hdu();
     }
 
     auto meta = d::get_shared_meta_for_path(path);
@@ -497,7 +480,7 @@ namespace {
 // truncated mid-header — or with a hostile HDU header tail — under-reports its
 // HDU count and every caller exits 0 with the wrong inventory (astropy warns;
 // we used to be silent). Detect it honestly: bytes past the last parsed HDU
-// that begin an HDU header (SIMPLE / XTENSION, possibly a partial card) mean
+// that begin an HDU header (a whole "SIMPLE  =" / "XTENSION=") mean
 // the walk stopped early. Contract boundaries: trailing bytes that do not
 // begin an HDU are tolerated (same as the read paths — garbage after the last
 // HDU is ignored), and a file truncated after a complete header set
@@ -508,9 +491,7 @@ int checked_num_hdus(FITSFile& file) {
     // metadata module and the tensor extension apply the same rule.
     // Under the handle lock: the walk moves CFITSIO's current HDU, which a
     // concurrent read on the same handle would otherwise race with.
-    return file.with_open_fptr([&](fitsfile* fptr) {
-        return core::checked_num_hdus(fptr, file.get_start_hdu());
-    });
+    return file.with_open_fptr([&](fitsfile* fptr) { return core::checked_num_hdus(fptr); });
 }
 }  // namespace
 
@@ -808,33 +789,22 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
             return tensor;
         }
 
-        bool scaled = false;
-        bool scale_trusted = true;
-        double bscale = 1.0;
-        double bzero = 0.0;
+        d::ScaleDetectionResult scale;
         bool scale_cached = false;
         if (shared_meta) {
             std::shared_lock<std::shared_mutex> lock(shared_meta->mutex);
             auto it = shared_meta->scale_cache.find(hdu_num);
             if (meta_is_current() && it != shared_meta->scale_cache.end()) {
-                scaled = std::get<0>(it->second);
-                scale_trusted = std::get<1>(it->second);
-                bscale = std::get<2>(it->second);
-                bzero = std::get<3>(it->second);
+                scale = it->second;
                 scale_cached = true;
             }
         }
         if (!scale_cached) {
-            const auto detected = d::detect_scale_info_fast(fptr, bitpix);
-            scaled = detected.scaled;
-            scale_trusted = detected.trusted;
-            bscale = detected.bscale;
-            bzero = detected.bzero;
+            scale = d::detect_scale_info_fast(fptr, bitpix);
             if (shared_meta) {
                 std::unique_lock<std::shared_mutex> lock(shared_meta->mutex);
                 if (meta_is_current()) {
-                    shared_meta->scale_cache[hdu_num] = std::make_tuple(
-                        scaled, scale_trusted, bscale, bzero);
+                    shared_meta->scale_cache[hdu_num] = scale;
                 }
             }
         }
@@ -843,26 +813,11 @@ native::Tensor read_full_nocache(const std::string& path, int hdu_num, bool use_
         resolved.bitpix = bitpix;
         resolved.naxis = naxis;
         resolved.naxes_ll = naxes_ll;
-        resolved.scaled = scaled;
-        resolved.bscale = bscale;
-        resolved.bzero = bzero;
+        resolved.scale = scale;
         resolved.compressed = compressed;
 
-        // Raw pread/mmap through this handle's own descriptor (the file the
-        // metadata above describes); without one, the shared fd while it is
-        // that same version. The holder keeps a shared fd open for the
-        // duration of the canonical read so an invalidation cannot close it
-        // underneath pread/mmap.
         std::shared_ptr<d::RawFdHolder> fd_holder;
-        int fd = -1;
-        if (!resolved.compressed && !has_cfitsio_extended_filename_syntax(path)) {
-            fd = d::handle_file_descriptor(fptr);
-        }
-        if (fd < 0 && !resolved.compressed && shared_meta) {
-            fd_holder = d::get_shared_raw_fd(shared_meta, path);
-            if (!meta_is_current()) fd_holder.reset();
-            fd = fd_holder ? fd_holder->fd : -1;
-        }
+        const int fd = d::raw_read_fd(fptr, shared_meta, path, fd_holder, meta_is_current);
         auto tensor = d::read_tensor_canonical(
             fptr, path, resolved, resolved.compressed ? false : use_mmap, fd,
             /*use_chunking=*/false);
@@ -907,14 +862,17 @@ bool is_structural_header_key(const std::string& key_upper) {
 }
 
 // 1-based column index of an indexed table keyword such as TFORM12, or 0.
+// A keyword has at most 8 characters: "TTYPE1000" is a HIERARCH card of its
+// own, not column 1000's (TFIELDS <= 999), and is written with the others.
 long table_key_index(const std::string& key_upper, const char* prefix) {
     const size_t n = std::strlen(prefix);
-    if (key_upper.size() <= n || key_upper.compare(0, n, prefix) != 0) {
+    if (key_upper.size() <= n || key_upper.size() > 8 ||
+        key_upper.compare(0, n, prefix) != 0) {
         return 0;
     }
     long idx = 0;
     for (size_t i = n; i < key_upper.size(); ++i) {
-        if (!std::isdigit(static_cast<unsigned char>(key_upper[i])) || idx > 9999) {
+        if (!std::isdigit(static_cast<unsigned char>(key_upper[i]))) {
             return 0;
         }
         idx = idx * 10 + (key_upper[i] - '0');
@@ -942,6 +900,38 @@ bool same_tform_layout(std::string a, std::string b, bool is_ascii) {
            table_pack::vla_descriptor(a) == table_pack::vla_descriptor(b);
 }
 
+// The repeat a fixed-width column is written with when a schema TFORM
+// (code, schema_repeat) declares it, checked against the payload's elements
+// per row (payload_repeat; ndim and rows are the payload's) before the table
+// exists. The table gets the schema's repeat while the write packs the
+// payload's, so a mismatch would misplace every row.
+long check_schema_repeat(const std::string& column, const std::string& tform, char code,
+                         long schema_repeat, int ndim, long payload_repeat, long rows,
+                         bool is_ascii) {
+    if (code == 'X') {
+        // A 2-D payload carries its own bits-per-row; a different
+        // schema repeat would pack rows at the wrong stride (and
+        // used to overrun the copy buffer for strided input).
+        if (ndim == 2 && schema_repeat != payload_repeat) {
+            throw std::runtime_error(
+                "Column '" + column + "': schema format '" + tform + "' has " +
+                std::to_string(schema_repeat) + " bits per row but the data has " +
+                std::to_string(payload_repeat));
+        }
+        return schema_repeat;
+    }
+    if (!is_ascii && rows > 0 && schema_repeat != payload_repeat) {
+        // A 1-D [1..6] under '3J' made six rows of three, the last four
+        // zero. (A zero-row payload writes no element, so any shape of it
+        // declares the column.)
+        throw std::invalid_argument(
+            "Column '" + column + "': schema format '" + tform + "' has " +
+            std::to_string(schema_repeat) + " elements per row but the data has " +
+            std::to_string(payload_repeat) + "; pass a (rows, repeat) array");
+    }
+    return payload_repeat;
+}
+
 }  // namespace
 
 // Schema metadata values may arrive as ints/floats (user-supplied) or as
@@ -952,7 +942,16 @@ long long table_schema_to_ll(const nb::object& obj) {
         return nb::cast<long long>(obj);
     }
     if (PyFloat_Check(obj.ptr())) {
-        return static_cast<long long>(nb::cast<double>(obj));
+        // An integral float names that integer; any other (1.9, NaN, out
+        // of range) has none, and truncating it stored TNULL = 1 for 1.9.
+        const double v = nb::cast<double>(obj);
+        if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0) ||
+            v != std::trunc(v)) {
+            throw std::invalid_argument(
+                "schema integer value must be a whole number, got " +
+                nb::cast<std::string>(nb::repr(obj)));
+        }
+        return static_cast<long long>(v);
     }
     if (PyUnicode_Check(obj.ptr())) {
         try {
@@ -1131,6 +1130,11 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
             std::string text = commentary_text(value, comment, "COMMENT");
             text = d::require_fits_ascii(text, "COMMENT text");
             fits_write_comment(fptr, text.c_str(), &key_status);
+        } else if (key_upper == "CONTINUE") {
+            // A CONTINUE value card (read_header keeps a detached one so) is
+            // appended: an update in place rewrote the first CONTINUE card,
+            // the continuation of another key's long string.
+            update_header_value(fptr, key, value, comment_ptr, &key_status, true);
         } else {
             update_header_value(fptr, key, value, comment_ptr, &key_status);
         }
@@ -1146,14 +1150,22 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
 }
 
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
-                         const char* comment, int* status) {
+                         const char* comment, int* status, bool append) {
     switch (fits_header_value_type(value)) {
         case kNullCard:
-            fits_update_key_null(fptr, key.c_str(), comment, status);
+            if (append) {
+                fits_write_key_null(fptr, key.c_str(), comment, status);
+            } else {
+                fits_update_key_null(fptr, key.c_str(), comment, status);
+            }
             return;
         case TLOGICAL: {
             int val = nb::cast<bool>(value) ? 1 : 0;
-            fits_update_key(fptr, TLOGICAL, key.c_str(), &val, comment, status);
+            if (append) {
+                fits_write_key(fptr, TLOGICAL, key.c_str(), &val, comment, status);
+            } else {
+                fits_update_key(fptr, TLOGICAL, key.c_str(), &val, comment, status);
+            }
             return;
         }
         case TSTRING: {
@@ -1161,7 +1173,11 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
             if (val.size() > 68) {
                 // fits_update_key truncates at 68 chars silently;
                 // fits_update_key_longstr splits into CONTINUE cards.
-                fits_update_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                if (append) {
+                    fits_write_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                } else {
+                    fits_update_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                }
                 // Declare the convention (fitsverify warns without it), once.
                 if (*status == 0) {
                     char existing[FLEN_VALUE];
@@ -1176,6 +1192,8 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
                                         status);
                     }
                 }
+            } else if (append) {
+                fits_write_key(fptr, TSTRING, key.c_str(), (void*)val.c_str(), comment, status);
             } else {
                 fits_update_key(fptr, TSTRING, key.c_str(), (void*)val.c_str(), comment, status);
             }
@@ -1183,18 +1201,27 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
         }
         case TLONGLONG: {
             long long val = PyLong_AsLongLong(value.ptr());
-            fits_update_key(fptr, TLONGLONG, key.c_str(), &val, comment, status);
+            if (append) {
+                fits_write_key(fptr, TLONGLONG, key.c_str(), &val, comment, status);
+            } else {
+                fits_update_key(fptr, TLONGLONG, key.c_str(), &val, comment, status);
+            }
             return;
         }
         case kBigIntCard: {
             std::string literal = big_int_literal(value, key);
             char card[FLEN_CARD];
             fits_make_key(key.c_str(), literal.data(), comment, card, status);
-            fits_update_card(fptr, key.c_str(), card, status);
+            if (append) {
+                fits_write_record(fptr, card, status);
+            } else {
+                fits_update_card(fptr, key.c_str(), card, status);
+            }
             return;
         }
         case TDOUBLE:
-            d::update_key_double(fptr, key.c_str(), nb::cast<double>(value), comment, status);
+            d::update_key_double(fptr, key.c_str(), nb::cast<double>(value), comment, status,
+                                 append);
             return;
         case TDBLCOMPLEX: {
             double parts[2] = {PyComplex_RealAsDouble(value.ptr()),
@@ -1205,7 +1232,11 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
                 std::snprintf(buf, sizeof(buf), "%.15G", part);
                 if (std::strtod(buf, nullptr) != part) decimals = -17;
             }
-            fits_update_key_dblcmp(fptr, key.c_str(), parts, decimals, comment, status);
+            if (append) {
+                fits_write_key_dblcmp(fptr, key.c_str(), parts, decimals, comment, status);
+            } else {
+                fits_update_key_dblcmp(fptr, key.c_str(), parts, decimals, comment, status);
+            }
             return;
         }
         default:
@@ -1276,6 +1307,12 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         long width = 0;
         bool has_tnull = false;
         long long tnull = 0;
+        // An ASCII table's schema null given as text (its TNULLn is a
+        // string), and the rows whose payload NaN are null fields there.
+        bool has_tnull_text = false;
+        std::string tnull_text;
+        std::vector<LONGLONG> null_rows;
+        std::vector<uint8_t> null_payload;
         bool has_bscale = false;
         bool has_bzero = false;
         double bscale = 1.0;
@@ -1349,8 +1386,12 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 16) return "I6";
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 32) return "I11";
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 64) return "I20";
-        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 32) return "E15.7";
-        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 64) return "E25.15";
+        // The digits that give every value back: 9 significant ones for
+        // float32, 17 for float64 (E15.7 and E25.15, 8 and 16, lost the last
+        // digit of some values). Both read as float64, as an Ew.d field with
+        // more than 6 decimals does in CFITSIO and astropy.
+        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 32) return "E16.8";
+        if (dt.code == (uint8_t)nb::dlpack::dtype_code::Float && dt.bits == 64) return "E24.16";
         if (dt.code == (uint8_t)nb::dlpack::dtype_code::Complex) {
             throw std::runtime_error("ASCII table writing does not support complex columns");
         }
@@ -1414,12 +1455,15 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
                 } else if (meta.contains("tunit")) {
                     col.tunit = nb::cast<std::string>(meta["tunit"]);
                 }
-                if (meta.contains("null")) {
+                const char* null_key = meta.contains("null")    ? "null"
+                                       : meta.contains("tnull") ? "tnull"
+                                                                : nullptr;
+                if (null_key != nullptr && is_ascii && nb::isinstance<nb::str>(meta[null_key])) {
+                    col.has_tnull_text = true;
+                    col.tnull_text = nb::cast<std::string>(meta[null_key]);
+                } else if (null_key != nullptr) {
                     col.has_tnull = true;
-                    col.tnull = table_schema_to_ll(meta["null"]);
-                } else if (meta.contains("tnull")) {
-                    col.has_tnull = true;
-                    col.tnull = table_schema_to_ll(meta["tnull"]);
+                    col.tnull = table_schema_to_ll(meta[null_key]);
                 }
                 if (meta.contains("bscale")) {
                     col.has_bscale = true;
@@ -1760,20 +1804,10 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
             col.tform = schema_tform;
             if (schema_info.code == 'X') {
                 col.datatype = TBIT;
-                if (schema_info.repeat > 0) {
-                    // A 2-D payload carries its own bits-per-row; a different
-                    // schema repeat would pack rows at the wrong stride (and
-                    // used to overrun the copy buffer for strided input).
-                    if (ndim == 2 && schema_info.repeat != static_cast<long>(tensor.shape(1))) {
-                        throw std::runtime_error(
-                            "Column '" + col.name + "': schema format '" + schema_tform +
-                            "' has " + std::to_string(schema_info.repeat) +
-                            " bits per row but the data has " +
-                            std::to_string(static_cast<long>(tensor.shape(1))));
-                    }
-                    col.repeat = schema_info.repeat;
-                }
             }
+            col.repeat = check_schema_repeat(col.name, schema_tform, schema_info.code,
+                                             schema_info.repeat, ndim, col.repeat, rows,
+                                             is_ascii);
         } else if (is_ascii) {
             col.tform = ascii_tform(tensor.dtype(), col.repeat);
         } else {
@@ -2062,8 +2096,15 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
             } else {
                 nb::ndarray<> tensor = col.fixed;
                 std::vector<uint8_t> contig_buf;
-                void* data_ptr = ensure_c_contiguous_ndarray(tensor, nelements, contig_buf);
-                fits_write_col(fptr, col.datatype, i + 1, 1, 1, nelements, data_ptr, &status);
+                const void* data_ptr = ensure_c_contiguous_ndarray(tensor, nelements, contig_buf);
+                if (is_ascii) {
+                    // NaN are null fields: 0 here, their TNULLn text once
+                    // the cards are written (below).
+                    data_ptr = ascii_payload_nulls(data_ptr, col.datatype, nelements, 1, col.name,
+                                                   col.null_rows, col.null_payload);
+                }
+                fits_write_col(fptr, col.datatype, i + 1, 1, 1, nelements,
+                               const_cast<void*>(data_ptr), &status);
             }
         }
         if (status != 0) {
@@ -2108,6 +2149,10 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
         if (col.has_tnull) {
             long long tnull = col.tnull;
             fits_update_key(fptr, TLONGLONG, ("TNULL" + std::to_string(i + 1)).c_str(), &tnull, nullptr, &status);
+        } else if (col.has_tnull_text) {
+            std::string text = col.tnull_text;
+            fits_update_key(fptr, TSTRING, ("TNULL" + std::to_string(i + 1)).c_str(),
+                            const_cast<char*>(text.c_str()), nullptr, &status);
         }
         if (col.has_bscale) {
             double bscale = col.bscale;
@@ -2135,6 +2180,21 @@ void write_table_hdu(fitsfile* fptr, nb::dict tensor_dict, nb::dict header, nb::
 
     if (status != 0) {
         throw std::runtime_error("Failed to write table data");
+    }
+
+    // ASCII null fields, now that the column's TNULLn card is the one the
+    // file keeps (the header's, or the schema's over it).
+    for (int i = 0; i < num_cols; ++i) {
+        const auto& col = columns[i];
+        if (col.null_rows.empty()) continue;
+        const std::string field = ascii_null_field(fptr, i + 1, col.name);
+        write_ascii_null_fields(fptr, i + 1, col.null_rows, field, &status);
+        if (status != 0) {
+            char err_msg[FLEN_STATUS];
+            fits_get_errstatus(status, err_msg);
+            throw std::runtime_error("Failed to write the null fields of table column '" +
+                                     col.name + "': " + err_msg);
+        }
     }
 }
 
@@ -2372,10 +2432,8 @@ void bind_fits(nb::module_& m) {
 
     m.def("write_fits_file", [](const std::string& path, nb::list hdus, bool overwrite,
                                 bool checksum) {
-        std::string final_path = path;
-        if (overwrite) {
-            final_path = "!" + path;
-        }
+        check_fits_filename_security(path);
+        const std::string final_path = clobber_write_name(path, overwrite);
         validate_hdu_list_headers(hdus);
         invalidate_shared_meta(path);
         // Creating the file (deleting the old one for "!path") and the final
@@ -2393,10 +2451,8 @@ void bind_fits(nb::module_& m) {
 
     m.def("write_fits_file_compressed_images",
           [](const std::string& path, nb::list hdus, bool overwrite, const std::string& algorithm) {
-              std::string final_path = path;
-              if (overwrite) {
-                  final_path = "!" + path;
-              }
+              check_fits_filename_security(path);
+              const std::string final_path = clobber_write_name(path, overwrite);
 
               int comptype = RICE_1;
               if (!algorithm.empty()) {
@@ -2453,7 +2509,8 @@ void bind_fits(nb::module_& m) {
         }
         FitsHandleGuard guard;
         guard.fptr = fptr;
-        fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+        move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
         if (status != 0) {
             throw std::runtime_error("Could not move to HDU");
         }
@@ -2482,7 +2539,8 @@ void bind_fits(nb::module_& m) {
         }
         FitsHandleGuard guard;
         guard.fptr = fptr;
-        fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+        move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
         if (status != 0) {
             throw std::runtime_error("Could not move to HDU");
         }
@@ -2517,7 +2575,7 @@ void bind_fits(nb::module_& m) {
             FitsHandleGuard guard;
             guard.fptr = fptr;
             guard.remember_path = path;
-            fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+            move_to_hdu_from_opened(fptr, hdu_num, &status);
             if (status != 0) {
                 throw std::runtime_error("Could not move to HDU");
             }
@@ -2563,14 +2621,11 @@ void bind_fits(nb::module_& m) {
         }
         FitsHandleGuard guard;
         guard.fptr = fptr;
-        auto move_to_hdu = [](fitsfile* fptr, int hdu_num) {
-            int status = 0;
-            fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
-            if (status != 0) {
-                throw std::runtime_error("Could not move to HDU");
-            }
-        };
-        move_to_hdu(fptr, hdu_num);
+        move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
+        if (status != 0) {
+            throw std::runtime_error("Could not move to HDU");
+        }
 
         write_header_card_list(fptr, cards);
         guard.close_checked("writing FITS header cards");
@@ -2588,7 +2643,8 @@ void bind_fits(nb::module_& m) {
         }
         FitsHandleGuard guard;
         guard.fptr = fptr;
-        fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+        move_to_hdu_from_opened(fptr, hdu_num, &status);
+        refuse_cut_data_unit(guard.fptr, path);
         if (status != 0) {
             throw std::runtime_error("Could not move to HDU for header-key deletion");
         }
@@ -2645,9 +2701,9 @@ void bind_fits(nb::module_& m) {
         }
         // The Python fast parser consumes this text. A stray high-bit byte would
         // make nanobind's str conversion raise, silently rerouting the caller to
-        // the raw-string fallback where every value loses its type. Drop only the
-        // bytes that cannot be UTF-8 so the typed fast path stays available.
-        return d::drop_non_ascii_bytes(text);
+        // the raw-string fallback where every value loses its type. Blank only
+        // the bytes that cannot be UTF-8 so the typed fast path stays available.
+        return d::blank_non_ascii_bytes(text);
     });
 
     m.def("get_num_hdus", [](FITSFile& file) {
@@ -2751,6 +2807,10 @@ void bind_fits(nb::module_& m) {
                     case core::KeyValue::Kind::Str:   out[key] = kv.str_value; break;
                     case core::KeyValue::Kind::BigInt:
                         out[key] = nb::steal(PyLong_FromString(kv.str_value.c_str(), nullptr, 10));
+                        break;
+                    case core::KeyValue::Kind::Complex:
+                        out[key] = nb::steal(
+                            PyComplex_FromDoubles(kv.double_value, kv.imag_value));
                         break;
                 }
             }
@@ -2865,6 +2925,8 @@ void bind_fits(nb::module_& m) {
     // the file change, so Python-side read plans keyed on it never outlive the
     // file state they were built from. A URL gets a fresh value every call.
     m.def("shared_meta_generation", [](const std::string& filename) {
+        // The same filename policy as the reads the generation stands for.
+        check_fits_filename_security(filename);
         uint64_t generation = 0;
         {
             nb::gil_scoped_release release;

@@ -57,16 +57,70 @@ inline bool is_unsigned_longlong_offset(double offset) {
     return offset == 9223372036854775808.0;
 }
 
+// The integer conventions an image is read as in its own dtype: int8
+// (BZERO = -128) and uint16/32/64 (BZERO = 2^15/2^31/2^63), all with
+// BSCALE = 1. BLANK is a stored code, so an image that declares one is read
+// as float with NaN for it, like every other scaled integer image: on the
+// convention path a stored 5 under BZERO = 32768 and BLANK = 5 read 32773.
+inline IntConvention integer_convention(int bitpix, const ScaleDetectionResult& s) {
+    if (!s.scaled || s.blank || s.bscale != 1.0) return IntConvention::None;
+    if (bitpix == BYTE_IMG && s.bzero == -128.0) return IntConvention::SignedByte;
+    if (bitpix == SHORT_IMG && is_unsigned_short_offset(s.bzero)) return IntConvention::UInt16;
+    if (bitpix == LONG_IMG && is_unsigned_long_offset(s.bzero)) return IntConvention::UInt32;
+    if (bitpix == LONGLONG_IMG && is_unsigned_longlong_offset(s.bzero)) return IntConvention::UInt64;
+    return IntConvention::None;
+}
+
+struct ImageReadType {
+    native::ScalarType dtype;
+    int datatype;  // the CFITSIO datatype that reads the pixels as dtype
+    IntConvention convention;
+};
+
+// The dtype every image read (whole, cutout, SubsetReader) returns: the
+// storage type unscaled, its own dtype under an integer convention, else
+// float (float32 holds every int8/int16 code exactly, int32/int64 need
+// float64). decoded_kind() in _hdu/dataview.py mirrors this rule, and the
+// scale detection that feeds it, from the header cards for metadata (it has
+// no file handle); tests/test_dataview_dtype_parity.py keeps the two equal.
+inline ImageReadType image_read_type(int bitpix, const ScaleDetectionResult& s) {
+    const IntConvention convention = integer_convention(bitpix, s);
+    switch (convention) {
+        case IntConvention::SignedByte: return {native::kInt8, TSBYTE, convention};
+        case IntConvention::UInt16: return {native::kUInt16, TUSHORT, convention};
+        case IntConvention::UInt32: return {native::kUInt32, TUINT, convention};
+        case IntConvention::UInt64: return {native::kUInt64, TULONGLONG, convention};
+        case IntConvention::None: break;
+    }
+    if (s.scaled) {
+        if (bitpix == BYTE_IMG || bitpix == SHORT_IMG) return {native::kFloat32, TFLOAT, convention};
+        return {native::kFloat64, TDOUBLE, convention};
+    }
+    switch (bitpix) {
+        case BYTE_IMG: return {native::kUInt8, TBYTE, convention};
+        case SHORT_IMG: return {native::kInt16, TSHORT, convention};
+        case LONG_IMG: return {native::kInt32, TINT, convention};
+        case LONGLONG_IMG: return {native::kInt64, TLONGLONG, convention};
+        case FLOAT_IMG: return {native::kFloat32, TFLOAT, convention};
+        case DOUBLE_IMG: return {native::kFloat64, TDOUBLE, convention};
+        default: throw std::runtime_error("Unsupported BITPIX");
+    }
+}
+
 // fits_update_key(TDOUBLE) prints 15 significant digits, which does not
 // round-trip every double: BZERO = 2^63 became 9.22337203685478E+18, so the
 // uint64 convention was lost on disk. Keep the familiar 15-digit spelling
 // when it reads back exactly, otherwise write 17 digits (always exact).
 inline void update_key_double(fitsfile* fptr, const char* key, double value,
-                              const char* comment, int* status) {
+                              const char* comment, int* status, bool append = false) {
     char buf[40];
     std::snprintf(buf, sizeof(buf), "%.15G", value);
     const int decimals = (std::strtod(buf, nullptr) == value) ? -15 : -17;
-    fits_update_key_dbl(fptr, key, value, decimals, comment, status);
+    if (append) {
+        fits_write_key_dbl(fptr, key, value, decimals, comment, status);
+    } else {
+        fits_update_key_dbl(fptr, key, value, decimals, comment, status);
+    }
 }
 
 // BZERO/TZERO for the uint64 convention: the exact integer 2^63 (FITS 4.0
@@ -129,21 +183,66 @@ inline LONGLONG checked_nelements_product(const std::vector<DimT>& naxes) {
 }
 
 
-// Refuse an uncompressed image whose header declares more data than the file
-// holds before a buffer of that size is allocated: a corrupt or truncated
-// header claiming a huge NAXIS product on a small file raised a bare
-// MemoryError (std::bad_alloc) instead of saying the file is truncated, and a
-// cutout of it failed with CFITSIO's "tried to move past end of file". Like
-// the table readers, the whole declared data unit (without the final block
-// padding) must be present. `fptr` must be positioned on the image HDU.
-// Tile-compressed images are not checked here: their pixel count does not
-// bound the stored bytes.
+// A tile-compressed image's pixel count does not bound its stored bytes, but
+// its binary table's extent does: NAXIS1 x NAXIS2 bytes of rows and PCOUNT
+// bytes of heap, the extent TableReader::validate_physical_table_extent and
+// the HDU walkers check. Without this, a cutout that needs only intact tiles
+// read a cut file without an error, where an uncompressed cutout refuses it.
+// CFITSIO keeps PCOUNT as heapsize when it opens the HDU (ffbinit) and
+// changes it only when it writes the heap; reading the keyword on every call
+// cost a cutout about 25 us.
+inline void ensure_compressed_tiles_within_file(fitsfile* fptr, LONGLONG datastart) {
+    const FITSfile* file = fptr->Fptr;
+    if (file->hdutype != BINARY_TBL || file->rowlength < 0 || file->numrows < 0 ||
+        file->heapsize < 0) {
+        return;
+    }
+    const LONGLONG pcount = file->heapsize;
+    const LONGLONG filesize = file->logfilesize;
+    const unsigned long long room =
+        static_cast<unsigned long long>(std::numeric_limits<LONGLONG>::max()) -
+        static_cast<unsigned long long>(datastart);
+    const unsigned long long width = static_cast<unsigned long long>(file->rowlength);
+    const unsigned long long rows = static_cast<unsigned long long>(file->numrows);
+    const unsigned long long heap = static_cast<unsigned long long>(pcount);
+    const bool overflow = heap > room || (width != 0 && rows > (room - heap) / width);
+    if (!overflow && static_cast<LONGLONG>(width * rows + heap) + datastart <= filesize) {
+        return;
+    }
+    throw std::runtime_error(
+        "FITS image is truncated: its compressed tiles declare " +
+        (overflow ? std::string("more data than can be addressed")
+                  : std::to_string(width * rows + heap) + " data bytes through offset " +
+                        std::to_string(static_cast<long long>(width * rows + heap) + datastart)) +
+        " but the file holds only " + std::to_string(static_cast<long long>(filesize)) +
+        " bytes; the copy is incomplete or the header is corrupt");
+}
+
+// Refuse an image whose header declares more data than the file holds before
+// a buffer of that size is allocated: a corrupt or truncated header claiming
+// a huge NAXIS product on a small file raised a bare MemoryError
+// (std::bad_alloc) instead of saying the file is truncated, and a cutout of
+// it failed with CFITSIO's "tried to move past end of file". Like the table
+// readers, the whole declared data unit (without the final block padding)
+// must be present. `fptr` must be positioned on the image HDU. A
+// tile-compressed image is checked by its table's extent (above).
 inline void ensure_image_data_within_file(fitsfile* fptr, int bitpix, LONGLONG nelements) {
     if (fptr == nullptr || fptr->Fptr == nullptr || nelements <= 0) {
         return;
     }
     int status = 0;
-    if (fits_is_compressed_image(fptr, &status) != 0 || status != 0) {
+    const int compressed = fits_is_compressed_image(fptr, &status);
+    if (status != 0) {
+        return;
+    }
+    if (compressed != 0) {
+        LONGLONG headstart = 0;
+        LONGLONG datastart = 0;
+        LONGLONG dataend = 0;
+        fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &status);
+        if (status == 0 && datastart >= 0) {
+            ensure_compressed_tiles_within_file(fptr, datastart);
+        }
         return;
     }
     LONGLONG headstart = 0;
@@ -152,6 +251,14 @@ inline void ensure_image_data_within_file(fitsfile* fptr, int bitpix, LONGLONG n
     fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &status);
     if (status != 0 || datastart < 0) {
         return;
+    }
+    // The pixels start after any PCOUNT parameter values, whose size CFITSIO
+    // keeps as the image column's tbcol.
+    const FITSfile* file = fptr->Fptr;
+    LONGLONG params = 0;
+    if (file->hdutype == IMAGE_HDU && file->tableptr != nullptr && file->tableptr[1].tbcol > 0) {
+        params = file->tableptr[1].tbcol;
+        datastart += params;
     }
     const unsigned long long elem = static_cast<unsigned long long>(bitpix < 0 ? -bitpix : bitpix) / 8ULL;
     const unsigned long long n = static_cast<unsigned long long>(nelements);
@@ -166,7 +273,8 @@ inline void ensure_image_data_within_file(fitsfile* fptr, int bitpix, LONGLONG n
     throw std::runtime_error(
         "FITS image is truncated: header declares " +
         (overflow ? std::string("more data than can be addressed")
-                  : std::to_string(n * elem) + " data bytes through offset " +
+                  : std::to_string(n * elem + static_cast<unsigned long long>(params)) +
+                        " data bytes through offset " +
                         std::to_string(static_cast<long long>(n * elem) + datastart)) +
         " but the file holds only " + std::to_string(static_cast<long long>(filesize)) +
         " bytes; the copy is incomplete or the header is corrupt");
@@ -202,9 +310,7 @@ struct ResolvedFITSMeta {
     int bitpix = 0;
     int naxis = 0;
     std::array<LONGLONG, 9> naxes_ll{};
-    bool scaled = false;
-    double bscale = 1.0;
-    double bzero = 0.0;
+    ScaleDetectionResult scale;
     bool compressed = false;
 };
 
@@ -239,17 +345,23 @@ inline size_t datatype_elem_size(int datatype) {
 // when a nulval is passed. Without ZBLANK, CFITSIO never null-checks.
 // `compressed` is accepted for call-site symmetry: CFITSIO's own state for
 // the current HDU (`fptr`) decides whether it is a compressed image.
+// `blank` is ScaleDetectionResult::blank: a plain integer image without an
+// integer BLANK passes no nulval, since CFITSIO reads a BLANK card with no
+// value as the code 0.
 inline void* cfitsio_float_nulval_ptr(
     int bitpix, bool /*compressed*/, int datatype, float* fnull, double* dnull,
-    fitsfile* fptr = nullptr
+    fitsfile* fptr = nullptr, bool blank = true
 ) {
     if (datatype != TFLOAT && datatype != TDOUBLE) {
         return nullptr;
     }
+    const bool compressed_hdu = fptr != nullptr && fptr->Fptr != nullptr &&
+        fptr->Fptr->compressimg;
     if (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) {
-        const bool declares_zblank = fptr != nullptr && fptr->Fptr != nullptr &&
-            fptr->Fptr->compressimg && fptr->Fptr->cn_zblank != 0;
+        const bool declares_zblank = compressed_hdu && fptr->Fptr->cn_zblank != 0;
         if (!declares_zblank) return nullptr;
+    } else if (!blank && !compressed_hdu) {
+        return nullptr;
     }
     return (datatype == TFLOAT) ? static_cast<void*>(fnull)
                                 : static_cast<void*>(dnull);
@@ -280,7 +392,7 @@ inline void drop_compressed_tile_cache(fitsfile* fptr) {
 
 // Read `n` image pixels of `datatype` into `dst` through `read(nulval, out,
 // &status)` (one fits_read_img / fits_read_subset call), with the nulval
-// cfitsio_float_nulval_ptr chooses. For a float HDU that mixes quantized
+// cfitsio_float_nulval_ptr chooses (`blank`: see there). For a float HDU that mixes quantized
 // ZBLANK tiles with lossless ones, read twice -- with the NaN nulval and
 // without one -- and keep the exact pixel unless only the null-checked read
 // marks it undefined: a ZBLANK code decodes to a finite number without a
@@ -288,11 +400,12 @@ inline void drop_compressed_tile_cache(fitsfile* fptr) {
 template <typename ReadFn>
 inline void read_float_image_pixels(
     fitsfile* fptr, int bitpix, int datatype, void* dst, LONGLONG n,
-    ReadFn&& read, int* status
+    ReadFn&& read, int* status, bool blank = true
 ) {
     float fnull = NAN;
     double dnull = NAN;
-    void* nulval = cfitsio_float_nulval_ptr(bitpix, false, datatype, &fnull, &dnull, fptr);
+    void* nulval =
+        cfitsio_float_nulval_ptr(bitpix, false, datatype, &fnull, &dnull, fptr, blank);
     const bool two_pass = nulval != nullptr && n > 0 &&
         (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
         compressed_float_mixes_lossless_tiles(fptr);
@@ -432,10 +545,7 @@ inline native::Tensor read_tensor_canonical(
     const int bitpix = meta.bitpix;
     const int naxis = meta.naxis;
     const std::array<LONGLONG, 9>& naxes_ll = meta.naxes_ll;
-    const bool scaled = meta.scaled;
-    const double bscale = meta.bscale;
-    const double bzero = meta.bzero;
-    const bool compressed = meta.compressed;
+    const bool scaled = meta.scale.scaled;
 
     validate_image_naxis(naxis);
     if (naxis == 0) {
@@ -459,58 +569,27 @@ inline native::Tensor read_tensor_canonical(
     for (int i = 0; i < naxis; ++i)
         torch_shape[i] = static_cast<int64_t>(naxes_ll[naxis - 1 - i]);
 
-    // Unsigned conventions
-    const bool unsigned_short = scaled && bitpix == SHORT_IMG && bscale == 1.0 && is_unsigned_short_offset(bzero);
-    const bool unsigned_long  = scaled && bitpix == LONG_IMG  && bscale == 1.0 && is_unsigned_long_offset(bzero);
-    const bool unsigned_longlong =
-        scaled && bitpix == LONGLONG_IMG && bscale == 1.0 && is_unsigned_longlong_offset(bzero);
+    const ImageReadType type = image_read_type(bitpix, meta.scale);
+    const int datatype = type.datatype;
+    const bool signed_byte_scaled = type.convention == IntConvention::SignedByte;
+    const bool unsigned_short = type.convention == IntConvention::UInt16;
+    const bool unsigned_long  = type.convention == IntConvention::UInt32;
+    const bool unsigned_longlong = type.convention == IntConvention::UInt64;
 
-    native::ScalarType dtype;
-    int datatype;
-    if (scaled) {
-        if (bitpix == BYTE_IMG && bscale == 1.0 && bzero == -128.0) {
-            dtype = native::kChar; datatype = TSBYTE;
-        } else if (unsigned_short) {
-            dtype = native::kUInt16; datatype = TUSHORT;
-        } else if (unsigned_long) {
-            dtype = native::kUInt32; datatype = TUINT;
-        } else if (unsigned_longlong) {
-            dtype = native::kUInt64; datatype = TULONGLONG;
-        } else if (bitpix == BYTE_IMG || bitpix == SHORT_IMG) {
-            // int8/int16 codes are exact in float32. int32/int64 are not.
-            dtype = native::kFloat32; datatype = TFLOAT;
-        } else {
-            dtype = native::kFloat64; datatype = TDOUBLE;
-        }
-    } else {
-        switch (bitpix) {
-            case BYTE_IMG: dtype = native::kUInt8; datatype = TBYTE; break;
-            case SHORT_IMG: dtype = native::kInt16; datatype = TSHORT; break;
-            case LONG_IMG: dtype = native::kInt32; datatype = TINT; break;
-            case LONGLONG_IMG: dtype = native::kInt64; datatype = TLONGLONG; break;
-            case FLOAT_IMG: dtype = native::kFloat32; datatype = TFLOAT; break;
-            case DOUBLE_IMG: dtype = native::kFloat64; datatype = TDOUBLE; break;
-            default: throw std::runtime_error("Unsupported BITPIX");
-        }
-    }
+    auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(type.dtype));
 
-    auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
+    const size_t stored_bytes =
+        static_cast<size_t>(nelements) * static_cast<size_t>((bitpix < 0 ? -bitpix : bitpix) / 8);
+    const auto span = raw_fd >= 0 ? raw_pixel_span(fptr, path, stored_bytes) : std::nullopt;
 
     // BYTE_IMG direct pread — works for mmap on/off (pread is buffered I/O,
     // not a secret mmap). Beats CFITSIO fits_read_img on large int8 payloads.
-    const bool signed_byte_scaled = scaled && bitpix == BYTE_IMG && bscale == 1.0 && bzero == -128.0;
-    if (!compressed && bitpix == BYTE_IMG && (!scaled || signed_byte_scaled)) {
-        int status = 0;
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0 && raw_fd != -1 &&
-            pread_converted(raw_fd, static_cast<off_t>(data_offset),
-                            static_cast<uint8_t*>(tensor.data_ptr()), static_cast<size_t>(nelements),
-                            [&](uint8_t* piece, size_t bytes) {
-                                if (signed_byte_scaled) xor_sign_bit_u8(piece, bytes);
-                            })) {
-            return tensor;
-        }
+    if (span && bitpix == BYTE_IMG && (!scaled || signed_byte_scaled) &&
+        pread_converted(raw_fd, span->offset, static_cast<uint8_t*>(tensor.data_ptr()),
+                        span->nbytes, [&](uint8_t* piece, size_t bytes) {
+                            if (signed_byte_scaled) xor_sign_bit_u8(piece, bytes);
+                        })) {
+        return tensor;
     }
 
     // Multi-byte uncompressed pixels, raw or under an unsigned BZERO
@@ -528,13 +607,8 @@ inline native::Tensor read_tensor_canonical(
         case DOUBLE_IMG: elem_size = sizeof(uint64_t); break;
         default: break;
     }
-    const bool multi_byte_raw_ok =
-        elem_size > 0 && raw_fd != -1 && !compressed &&
-        (!scaled || unsigned_short || unsigned_long || unsigned_longlong) &&
-        !has_cfitsio_extended_filename_syntax(path);
-    if (multi_byte_raw_ok) {
+    if (span && elem_size > 0 && (!scaled || unsigned_short || unsigned_long || unsigned_longlong)) {
         const size_t n = static_cast<size_t>(nelements);
-        const size_t nbytes = n * elem_size;
         // count pixels from src to dst (the same buffer, or not).
         auto convert = [&](const void* src, void* dst, size_t count) {
             if (host_is_little_endian()) {
@@ -560,55 +634,40 @@ inline native::Tensor read_tensor_canonical(
                 flip_sign_bit_u64(static_cast<uint64_t*>(dst), count);
             }
         };
-        int status = 0;
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0 && nbytes > 0) {
-            if (!use_mmap) {
-                if (pread_converted(raw_fd, static_cast<off_t>(data_offset),
-                                    static_cast<uint8_t*>(tensor.data_ptr()), nbytes,
-                                    [&](uint8_t* piece, size_t bytes) {
-                                        convert(piece, piece, bytes / elem_size);
-                                    })) {
-                    return tensor;
-                }
-            } else {
-                struct stat sb {};
-                if (fstat(raw_fd, &sb) == 0 &&
-                    static_cast<size_t>(sb.st_size) >= static_cast<size_t>(data_offset) + nbytes) {
-                    static const long kPageSize = sysconf(_SC_PAGESIZE);
-                    const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
-                    const off_t page_offset = data_offset & ~page_mask;
-                    const size_t map_len = static_cast<size_t>(nbytes + (data_offset - page_offset));
-                    void* map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, raw_fd, page_offset);
-                    if (map_ptr != MAP_FAILED) {
+        if (!use_mmap) {
+            if (pread_converted(raw_fd, span->offset, static_cast<uint8_t*>(tensor.data_ptr()),
+                                span->nbytes, [&](uint8_t* piece, size_t bytes) {
+                                    convert(piece, piece, bytes / elem_size);
+                                })) {
+                return tensor;
+            }
+        } else if (span->in_file(raw_fd)) {
+            static const long kPageSize = sysconf(_SC_PAGESIZE);
+            const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
+            const off_t page_offset = span->offset & ~page_mask;
+            const size_t map_len = span->nbytes + static_cast<size_t>(span->offset - page_offset);
+            void* map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, raw_fd, page_offset);
+            if (map_ptr != MAP_FAILED) {
 #if defined(MADV_SEQUENTIAL)
-                        madvise(map_ptr, map_len, MADV_SEQUENTIAL);
+                madvise(map_ptr, map_len, MADV_SEQUENTIAL);
 #endif
 #if defined(MADV_WILLNEED)
-                        madvise(map_ptr, map_len, MADV_WILLNEED);
+                madvise(map_ptr, map_len, MADV_WILLNEED);
 #endif
-                        convert(static_cast<const uint8_t*>(map_ptr) + (data_offset - page_offset),
-                                tensor.data_ptr(), n);
-                        munmap(map_ptr, map_len);
-                        return tensor;
-                    }
-                }
+                convert(static_cast<const uint8_t*>(map_ptr) + (span->offset - page_offset),
+                        tensor.data_ptr(), n);
+                munmap(map_ptr, map_len);
+                return tensor;
             }
         }
     }
 
     // Scaled integer pixels (BSCALE/BZERO, or BLANK read as NaN): from 2 MiB
     // up, pieces on the core pool, converted by CFITSIO's own routines.
-    if (scaled && !compressed && raw_fd != -1 && !has_cfitsio_extended_filename_syntax(path)) {
-        int status = 0;
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        fits_get_hduaddrll(fptr, &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0 &&
-            read_scaled_image_pieces(fptr, raw_fd, data_offset, bitpix, datatype, nelements,
-                                     tensor.data_ptr())) {
-            return tensor;
-        }
+    if (span && scaled &&
+        read_scaled_image_pieces(fptr, raw_fd, span->offset, bitpix, datatype, nelements,
+                                 tensor.data_ptr(), meta.scale.blank)) {
+        return tensor;
     }
 
     // CFITSIO fallback. nulval=NaN only for ZBLANK compressed tiles or
@@ -621,7 +680,7 @@ inline native::Tensor read_tensor_canonical(
                 int anynul = 0;
                 read_image_pixels(fptr, datatype, first, count, nulval, out, &anynul, s);
             },
-            st);
+            st, meta.scale.blank);
     };
 
     int status = 0;

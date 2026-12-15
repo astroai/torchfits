@@ -1,5 +1,6 @@
 """
-Example: FITS table recipes with Arrow scanner, Polars LazyFrame, and DuckDB SQL.
+Example: FITS table recipes: where=/column pushdown in table.read, a PyArrow
+Dataset scanner, a Polars LazyFrame aggregation, and a DuckDB SQL join.
 """
 
 import os
@@ -43,10 +44,11 @@ def main() -> None:
     labels_file = tempfile.NamedTemporaryFile(suffix=".fits", delete=False)
     catalog_file.close()
     labels_file.close()
-    _write_catalog(catalog_file.name)
-    _write_labels(labels_file.name)
 
     try:
+        _write_catalog(catalog_file.name)
+        _write_labels(labels_file.name)
+
         # 1) Predicate + projection pushdown via table.read
         north = torchfits.table.read(
             catalog_file.name,
@@ -84,11 +86,11 @@ def main() -> None:
             except ImportError:
                 print("Polars not installed; skipping LazyFrame recipe")
             else:
+                # read_polars loads the table; for one that does not fit in
+                # memory, scan_polars yields it in batches (example_polars.py).
                 summary = (
-                    pl.concat(
-                        torchfits.table.scan_polars(
-                            catalog_file.name, hdu=1, decode_bytes=True
-                        )
+                    torchfits.table.read_polars(
+                        catalog_file.name, hdu=1, decode_bytes=True
                     )
                     .lazy()
                     .filter(pl.col("MAG_G").is_not_null())
@@ -112,24 +114,29 @@ def main() -> None:
             except ImportError:
                 print("DuckDB not installed; skipping SQL recipe")
             else:
-                con = duckdb.connect()
-                torchfits.table.to_duckdb(
-                    catalog_file.name, hdu=1, relation_name="catalog", connection=con
-                )
-                torchfits.table.to_duckdb(
-                    labels_file.name, hdu=1, relation_name="labels", connection=con
-                )
-                joined = con.sql(
-                    """
-                    SELECT c.OBJID, c.RA, l.CLASS
-                    FROM catalog c
-                    JOIN labels l USING (OBJID)
-                    WHERE c.DEC > 0
-                    """
-                ).arrow()
-                # DuckDB ≥1.5 + PyArrow ≥24 may return a RecordBatchReader instead of Table.
-                if hasattr(joined, "read_all"):
-                    joined = joined.read_all()
+                with duckdb.connect() as con:
+                    torchfits.table.to_duckdb(
+                        catalog_file.name,
+                        hdu=1,
+                        relation_name="catalog",
+                        connection=con,
+                    )
+                    torchfits.table.to_duckdb(
+                        labels_file.name, hdu=1, relation_name="labels", connection=con
+                    )
+                    joined = con.sql(
+                        """
+                        SELECT c.OBJID, c.RA, l.CLASS
+                        FROM catalog c
+                        JOIN labels l USING (OBJID)
+                        WHERE c.DEC > 0
+                        """
+                    ).arrow()
+                    # DuckDB >= 1.5 with PyArrow >= 24 may return a
+                    # RecordBatchReader instead of a Table: drain it while the
+                    # connection is open.
+                    if hasattr(joined, "read_all"):
+                        joined = joined.read_all()
                 print(f"DuckDB join (DEC > 0): {joined.num_rows} rows")
     finally:
         os.unlink(catalog_file.name)

@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 from typing import Any, Optional
 
 from .. import fits_schema
+from .._int_codes import convention_dtype_of
 from .._errors import UnknownColumnError
 from .._table.utils import _require_pyarrow
 from .._table.write import _resolve_table_hdu_index_and_columns
@@ -132,10 +133,12 @@ def _column_fits_metadata(header: Any, col: Any) -> dict[str, str]:
         "tscal": col.tscal,
         "tzero": col.tzero,
     }
+    # An ASCII table's empty TNULLn makes a blank field null (CFITSIO).
+    blank_null = _is_ascii_table(header) and col.tnull == ""
     out: dict[str, str] = {}
     for key in _COLUMN_FITS_META_FIELDS:
         value = values[key]
-        if value is None or value == "":
+        if value is None or (value == "" and not (key == "tnull" and blank_null)):
             continue
         out["fits_" + key] = str(value)
     return out
@@ -236,6 +239,14 @@ def _column_tforms_for_decode(
     for col in fits_schema.iter_table_columns(header, selected=selected_columns):
         out[col.name] = col.tform
     return out
+
+
+def _is_ascii_table(header: Any) -> bool:
+    """Whether *header* (None when it could not be read) is an ASCII table's."""
+    return (
+        header is not None
+        and str(header.get("XTENSION", "")).strip().upper() == "TABLE"
+    )
 
 
 def _unsigned_column_dtypes(
@@ -363,7 +374,9 @@ def _arrow_type_from_tform(
         "X": pa.bool_(),
         "B": pa.uint8(),
         "I": pa.int16(),
+        "U": pa.uint16(),  # CFITSIO's unsigned 16-bit code
         "J": pa.int32(),
+        "V": pa.uint32(),  # CFITSIO's unsigned 32-bit code
         "K": pa.int64(),
         "E": pa.float32(),
         "D": pa.float64(),
@@ -387,8 +400,41 @@ def _arrow_type_from_tform(
     return pa.list_(base, repeat)
 
 
+def _ascii_field_code(tform: str) -> str | None:
+    """The binary TFORM code whose dtype the readers give an ASCII-table field.
+
+    CFITSIO types an ASCII field by its width (``ffasfm``): ``Iw`` is 16-bit
+    up to ``I4`` and 32-bit up to ``I9`` (the reader takes ``I10`` and wider as
+    int64), ``Fw.d`` is double past 7 characters, ``Ew.d`` past 6 decimals.
+    """
+    import re
+
+    match = re.fullmatch(r"\s*([AIFED])\s*(\d+)(?:\.(\d+))?\s*", str(tform).upper())
+    if match is None:
+        return None
+    letter, width, decimals = (
+        match.group(1),
+        int(match.group(2)),
+        int(match.group(3) or 0),
+    )
+    if letter == "A":
+        return "A"
+    if letter == "I":
+        return "I" if width <= 4 else "J" if width < 10 else "K"
+    if letter == "F":
+        return "D" if width > 7 else "E"
+    if letter == "E":
+        return "D" if decimals > 6 else "E"
+    return "D"
+
+
 def _column_arrow_type(
-    col: Any, *, decode_bytes: bool, pa: Any, has_scale_cards: bool = False
+    col: Any,
+    *,
+    decode_bytes: bool,
+    pa: Any,
+    has_scale_cards: bool = False,
+    ascii_table: bool = False,
 ) -> Any | None:
     """Arrow type for one table column: TFORM shape plus TSCAL/TZERO conventions.
 
@@ -398,26 +444,30 @@ def _column_arrow_type(
     without scaling keeps its integer type (the sentinel stays a sentinel),
     but a TNULL next to identity TSCAL/TZERO cards (``has_scale_cards``) is
     scaled like any other: it reads as float64 with the TNULL cells as NaN.
+    An ASCII table's field is decimal text: any TSCAL/TZERO other than 1/0
+    reads it as float64 (no unsigned convention), and its TNULLn never does.
     """
     info = col.tform_info
-    arrow_type = _arrow_type_from_tform(
-        info.code or "", info.repeat, decode_bytes=decode_bytes, pa=pa
-    )
-    if arrow_type is None or info.code not in {"B", "I", "J", "K", "E", "D"}:
+    code, repeat = info.code or "", info.repeat
+    if ascii_table:
+        field_code = _ascii_field_code(col.tform)
+        if field_code is not None and field_code != "A":
+            code, repeat = field_code, 1
+    arrow_type = _arrow_type_from_tform(code, repeat, decode_bytes=decode_bytes, pa=pa)
+    if arrow_type is None or code not in {"B", "I", "J", "K", "E", "D"}:
         return arrow_type
     tscal = col.tscal if col.tscal is not None else 1.0
     tzero = col.tzero if col.tzero is not None else 0.0
+    if ascii_table:
+        # The native reader's test (ensure_column_scale), exact.
+        return pa.float64() if tscal != 1.0 or tzero != 0.0 else arrow_type
     is_list = pa.types.is_fixed_size_list(arrow_type)
-    if abs(tscal - 1.0) > 1e-5:
+    if tscal != 1.0:
+        # The native reader's test, exact as CFITSIO's: a TSCAL near 1 scales
+        # (uint16 under TSCAL = 1.000001 cast its float64 values).
         new_elem = pa.float64()
-    elif info.code == "B" and tzero == -128.0:
-        new_elem = pa.int8()
-    elif info.code == "I" and abs(tzero - 32768.0) < 1e-5:
-        new_elem = pa.uint16()
-    elif info.code == "J" and abs(tzero - 2147483648.0) < 1e-5:
-        new_elem = pa.uint32()
-    elif info.code == "K" and tzero == 9223372036854775808.0:
-        new_elem = pa.uint64()
+    elif (convention := convention_dtype_of(code, tzero)) is not None:
+        new_elem = getattr(pa, convention)()  # int8 / uint16 / uint32 / uint64
     elif tzero != 0.0 or (has_scale_cards and col.tnull is not None):
         new_elem = pa.float64()
     else:
@@ -497,10 +547,12 @@ def _validate_projection_columns(
 
 
 def _validate_where_columns(header: Any, where: Any, *, path: Any, hdu: Any) -> None:
-    """Raise :class:`UnknownColumnError` for a ``where=`` column the table lacks.
+    """Raise :class:`UnknownColumnError` for a ``where=`` column the table lacks,
+    and ``ValueError`` for a variable-length one, which no predicate tests.
 
-    An unparseable expression raises its ``ValueError`` here too, so both
-    mistakes surface before any row is read.
+    An unparseable expression raises its ``ValueError`` here too, so these
+    mistakes surface before any row is read, with the same error on every
+    read path.
     """
     if not isinstance(where, str) or not where.strip():
         return
@@ -508,12 +560,18 @@ def _validate_where_columns(header: Any, where: Any, *, path: Any, hdu: Any) -> 
 
     referenced = where_columns_from_ast(parse_where_expression(where))
     ordered = _reader_column_list(header)
-    known = set(ordered)
-    missing = [name for name in referenced if name not in known]
+    position = {name: index for index, name in enumerate(ordered, 1)}
+    missing = [name for name in referenced if name not in position]
     if missing:
         raise UnknownColumnError.for_names(
             missing, ordered, path=path, hdu=hdu, prefix=f"where={where!r}: "
         )
+    # Only the referenced columns' TFORMs: a full column walk costs every read
+    # several times the rest of this check.
+    for name in referenced:
+        tform = header.get(f"TFORM{position[name]}")
+        if tform and fits_schema.parse_tform(tform).vla:
+            raise ValueError(f"where does not support list/VLA column '{name}'")
 
 
 def _schema_from_header(
@@ -560,6 +618,7 @@ def _schema_from_header(
             pa=pa,
             has_scale_cards=header.get(f"TSCAL{col.index}") is not None
             or header.get(f"TZERO{col.index}") is not None,
+            ascii_table=str(header.get("XTENSION", "")).strip().upper() == "TABLE",
         )
         if arrow_type is None:
             any_vla = True
@@ -589,6 +648,22 @@ def _schema_from_header(
     return pa.schema(fields, metadata=table_meta if include_fits_metadata else None)
 
 
+def _time_header(path: Any, hdu: Any) -> Any:
+    """The table header whose time keywords ``time_columns=`` interprets.
+
+    A name resolves as the table read resolves it, to the first *table* HDU
+    of that name: an image HDU of the same name must not lend its MJDREF or
+    TIMEUNIT to the rows.
+    """
+    import torchfits
+
+    from .._io_engine.paths import is_remote_read_url
+
+    if isinstance(hdu, str) and not is_remote_read_url(path):
+        hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
+    return torchfits.read_header(path, hdu)
+
+
 def schema(
     path: str,
     hdu: int | str = 1,
@@ -610,8 +685,6 @@ def schema(
     if check_spec(time_columns):
         # The schema table.read(..., time_columns=) returns: convert an
         # empty table of the stored schema with the HDU's time keywords.
-        import torchfits
-
         from .time_columns import convert_time_columns
 
         stored = schema(
@@ -628,7 +701,7 @@ def schema(
             decode_errors=decode_errors,
             shape_cells=shape_cells,
         )
-        header = torchfits.read_header(path, hdu)
+        header = _time_header(path, hdu)
         return convert_time_columns(stored.empty_table(), header, time_columns).schema
     result = _schema_unshaped(
         path,

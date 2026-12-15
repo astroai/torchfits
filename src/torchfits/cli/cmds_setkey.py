@@ -219,7 +219,9 @@ def _read_template(path: str) -> list[tuple[str, tuple[Any, ...]]]:
         elif (head := text[:8].strip().upper()) in ("HISTORY", "COMMENT") and text[
             :8
         ].upper().startswith(head):
-            op = ("history" if head == "HISTORY" else "comment", text[8:].strip())
+            # The text starts at column 9, as in CFITSIO ffgthd: a second
+            # space after the keyword is part of it.
+            op = ("history" if head == "HISTORY" else "comment", text[8:])
         else:
             equals, quote = text.find("="), text.find("'")
             if equals >= 0 and (quote < 0 or equals < quote):
@@ -335,11 +337,9 @@ def _edit_one(job: tuple[str, str, str, HeaderEdit]) -> None:
         # Validate against the source first: a rejected edit must not leave
         # an unedited copy behind at the destination.
         plan = _plan_edits(src, hdu_spec=hdu_spec, edit=edit)
-        in_place = os.path.realpath(src) == os.path.realpath(dest)
-        if in_place or _same_file(src, dest):
+        if os.path.realpath(src) == os.path.realpath(dest):
             # dest resolves to src (e.g. --out-dir reaching the input's
-            # directory through a symlink, or a hard link): edit in place, as
-            # with dest == src.
+            # directory through a symlink): edit in place, as with dest == src.
             require_editable_file(src)
             apply_plan(src, plan)
             return
@@ -418,6 +418,9 @@ def run(args: argparse.Namespace) -> int:
             dest = str(args.out)
         else:
             dest = src
+        if os.path.realpath(src) != os.path.realpath(dest) and _same_file(src, dest):
+            # A hard link to the input: refused, as copy and arith refuse it.
+            raise UsageError(f"refusing same-path rewrite in place: {src}")
         jobs.append((src, dest, args.hdu, edits))
 
     file_jobs = resolve_file_jobs(int(args.file_jobs), len(jobs))

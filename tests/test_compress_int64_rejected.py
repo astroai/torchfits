@@ -43,6 +43,14 @@ def test_write_tensor_rejects_64bit_integer_compression(tmp_path, dtype):
     assert path.read_bytes() == before
 
 
+def test_the_refusal_names_no_dtype_the_caller_did_not_pass(tmp_path):
+    # A uint64 image is checked as its int64 storage: the message said
+    # "(HDU 0 is int64)".
+    with pytest.raises(ValueError, match=MSG) as info:
+        torchfits.write(str(tmp_path / "x.fits"), _img(torch.uint64), compress=True)
+    assert "(HDU 0 holds int64 or uint64 pixels)" in str(info.value)
+
+
 def test_hdulist_write_rejects_64bit_integer_compression(tmp_path):
     path = tmp_path / "x.fits"
     hdul = HDUList([TensorHDU(torch.zeros(2, 2)), TensorHDU(_img(torch.int64))])

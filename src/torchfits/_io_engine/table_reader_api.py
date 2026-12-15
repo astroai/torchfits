@@ -39,7 +39,7 @@ class TableReaderHandle:
         self._path = path
         self._hdu = int(hdu)
         self._reader: cpp.TableReader | None = call_with_lookup(
-            path, self._hdu, cpp.TableReader, path, self._hdu
+            path, self._hdu, cpp.TableReader, path, self._hdu, expect="table"
         )
         self._closed = False
 

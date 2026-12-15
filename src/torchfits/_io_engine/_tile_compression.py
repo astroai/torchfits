@@ -13,6 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Tuple
 
+from .._int_codes import CONVENTION_OFFSET
+
+SIGNED_BYTE_ZERO = CONVENTION_OFFSET["B"]  # -128
+
 # Torch-free at import: the CLI (`torchfits compress`) imports this module.
 if TYPE_CHECKING:
     from torch import Tensor
@@ -37,6 +41,8 @@ _ALGORITHM_ALIASES = {
     "BZIP2_1": "BZIP2_1",
     "NONE": "NONE",
 }
+# The canonical names, in the order error messages list them.
+_CODECS = ("RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "PLIO_1", "BZIP2_1", "NONE")
 
 # HCOMPRESS works on 2-D tiles of at least this many pixels per side.
 _HCOMPRESS_MIN_TILE = 4
@@ -299,8 +305,16 @@ def compression_options(
     """Validate the tile-compression keywords of ``write()``.
 
     Returns ``None`` when none is set. Raises ``ValueError``/``TypeError``
-    for a bad value or one that ``compress`` cannot use.
+    for a bad value or one that ``compress`` cannot use, and for an unknown
+    ``compress`` codec name (which CFITSIO would refuse mid-write).
     """
+    if isinstance(compress, str) and compress.strip():
+        if canonical_algorithm(compress) not in _CODECS:
+            from .._errors import _CodecRefusedError
+
+            raise _CodecRefusedError(
+                f"unsupported compress={compress!r}; choose from {', '.join(_CODECS)}"
+            )
     if isinstance(compress, str) and canonical_algorithm(compress) == "BZIP2_1":
         from .paths import has_bz2_support
 
@@ -371,11 +385,22 @@ def require_quantizable_image(
 
 def integer_values_as_float(data: Any, cards: Any) -> Any:
     """Integer storage values *data* (a tensor) as float32 physical values:
-    ``raw * BSCALE + BZERO`` from *cards*, NaN where ``raw == BLANK``."""
+    ``raw * BSCALE + BZERO`` from *cards*, NaN where ``raw == BLANK``.
+
+    The scale cards are the ones a plain write leaves in the file
+    (:func:`written_values`): the float image drops a padded ``"BSCALE  "``
+    or a lowercase ``"bzero"`` with the scale cards, so each applies as on
+    disk, and of two spellings of one keyword the later one, which the
+    replay writes last.
+    """
     import torch
 
+    from .._hdu.card import written_values
+
+    scale = written_values(cards, _INTEGER_SCALE_CARDS)
+
     def _number(key: str, default: float) -> float:
-        value = cards.get(key)
+        value = scale.get(key)
         return default if value is None else float(value)
 
     bscale = _number("BSCALE", 1.0)
@@ -384,11 +409,11 @@ def integer_values_as_float(data: Any, cards: Any) -> Any:
     if data.dtype == torch.int8:
         # Signed-byte convention: CFITSIO stores the int8 tensor's values as
         # unsigned bytes (value + 128) under BZERO = -128.
-        raw = data.to(torch.int16) + 128
-        if "BZERO" not in cards:
-            bzero = -128.0
+        raw = data.to(torch.int16) - SIGNED_BYTE_ZERO
+        if "BZERO" not in scale:
+            bzero = float(SIGNED_BYTE_ZERO)
     values = raw.to(torch.float64) * bscale + bzero
-    blank = cards.get("BLANK")
+    blank = scale.get("BLANK")
     if blank is not None:
         values = values.masked_fill(raw == int(blank), float("nan"))
     return values.to(torch.float32)

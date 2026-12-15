@@ -7,6 +7,10 @@ catalog. Skips cleanly if absent — fetch via
 Gallery stamps use ``MAG_AUTO ∈ [17, 22]`` (pretty galaxies). Timing uses a
 separate random box list, one subprocess per backend so an earlier reader
 cannot silently warm the OS page cache for the next.
+
+Data: CFHTLS Deep field D1 g/r/i stacks and SExtractor catalogue from MegaPipe
+(Gwyn 2008, PASP 120, 212), based on CFHT MegaCam observations and served by
+the Canadian Astronomy Data Centre (CADC).
 """
 
 from __future__ import annotations
@@ -82,6 +86,15 @@ def _parse_cat(path: Path) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return x, y, mag
 
 
+def _center_pixel(coord: float) -> int:
+    """The 0-based pixel that contains a 0-based coordinate.
+
+    Pixel ``k`` spans ``[k - 0.5, k + 0.5)``, so ``50.6`` (SExtractor
+    ``X_IMAGE`` 51.6) is pixel 51; ``int`` would truncate it to 50.
+    """
+    return math.floor(coord + 0.5)
+
+
 def _select_boxes(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -124,7 +137,10 @@ def _select_boxes(
     half = size // 2
     return [
         (cx - half, cy - half, cx - half + size, cy - half + size)
-        for cx, cy in ((int(x[i]), int(y[i])) for i in chosen.tolist())
+        for cx, cy in (
+            (_center_pixel(float(x[i])), _center_pixel(float(y[i])))
+            for i in chosen.tolist()
+        )
     ]
 
 

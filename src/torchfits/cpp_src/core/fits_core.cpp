@@ -37,6 +37,10 @@
 #include "internal_utils.h"
 #include "security.h"
 
+// CFITSIO's parser for a numeric keyword value (fitsio2.h, not included
+// here): the one ffgphd reads an image's BSCALE and BZERO with.
+extern "C" int ffc2dd(const char* cval, double* dval, int* status);
+
 namespace torchfits {
 namespace detail {
 
@@ -149,53 +153,111 @@ void xor_sign_bit_u8(uint8_t* p, size_t nbytes) {
     });
 }
 
+namespace {
+
+// CFITSIO's tnull for an image without a usable BLANK (fitsio2.h).
+constexpr LONGLONG kNullUndefined = 1234554321;
+
+// True when the last `name` card of the current HDU's header has a value:
+// text after "= " that is not blank. Scans from the end, so it stops at the
+// card ffgphd kept.
+bool last_card_has_value(fitsfile* fptr, const char* name) {
+    int status = 0, nkeys = 0, more = 0;
+    if (fits_get_hdrspace(fptr, &nkeys, &more, &status) != 0) return false;
+    const size_t len = std::strlen(name);
+    char card[FLEN_CARD];
+    for (int i = nkeys; i >= 1; --i) {
+        status = 0;
+        if (fits_read_record(fptr, i, card, &status) != 0) return false;
+        if (std::strncmp(card, name, len) != 0) continue;
+        bool same = true;
+        for (size_t k = len; k < 8 && card[k] != '\0'; ++k) same = same && card[k] == ' ';
+        if (!same) continue;
+        char value[FLEN_VALUE] = {0};
+        char comment[FLEN_COMMENT] = {0};
+        fits_parse_value(card, value, comment, &status);
+        return status == 0 && value[0] != '\0';
+    }
+    return false;
+}
+
+}  // namespace
+
 ScaleDetectionResult detect_scale_info_fast(fitsfile* fptr, int bitpix) {
     ScaleDetectionResult out;
     if (!fptr || bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) return out;
 
+    // Report the scale CFITSIO reads the pixels with, not the cards read
+    // again: it parsed BSCALE and BZERO when it opened the HDU (ffgphd), as
+    // bare numbers, so a card that is no number (BSCALE = F, '2.0') counts
+    // as 1 or 0 while the other card still applies, and an empty BSCALE is
+    // 0. fits_read_key and fits_get_img_equivtype read F as 0 and '2.0' as
+    // 2 instead. A tile-compressed image keeps its own pair, which CFITSIO
+    // did read with fits_read_key. fits_get_hduaddrll makes Fptr describe
+    // this handle's HDU.
+    int pos_status = 0;
+    LONGLONG headstart = 0, datastart = 0, dataend = 0;
+    fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &pos_status);
+    const FITSfile* f = fptr->Fptr;
+
     // BLANK means undefined pixels. Identity BSCALE/BZERO is otherwise the
     // unscaled-int16 fast path, which cannot hold NaN — promote to scaled
     // float so nulval=NaN applies (quantize + integer images with BLANK).
-    int blank_status = 0;
-    long blank_val = 0;
-    fits_read_key(fptr, TLONG, "BLANK", &blank_val, nullptr, &blank_status);
-    const bool has_blank = (blank_status == 0);
-
-    int equiv_status = 0;
-    int equiv_type = bitpix;
-    fits_get_img_equivtype(fptr, &equiv_type, &equiv_status);
-    if (equiv_status == 0) {
-        // CFITSIO has no unsigned 64-bit convention: fits_get_img_equivtype
-        // reports TLONGLONG for BITPIX=64 regardless of BZERO, so the shortcut
-        // would hide a uint64 convention (BZERO=2^63). Always read BSCALE/BZERO
-        // for LONGLONG_IMG. BLANK also skips the shortcut so we still load
-        // BSCALE/BZERO before marking scaled.
-        if (equiv_type == bitpix && bitpix != LONGLONG_IMG && !has_blank) return out;
-        if (bitpix == BYTE_IMG && equiv_type == SBYTE_IMG) {
-            out.scaled = true; out.bscale = 1.0; out.bzero = -128.0;
-            return out;
+    // Only an integer BLANK is a code: BLANK = T, 3.0 or '3' marks no pixel.
+    // A plain image is nulled by its last BLANK card: ffgphd keeps the last
+    // one it reads as the image column's tnull (astropy reads that card
+    // too), where fits_read_keyword finds the first. It reads a card with
+    // no value as 0, which marks no pixel here: an image read then passes
+    // no null value (ScaleDetectionResult::blank). A tile-compressed image
+    // is nulled by the first card (imcomp reads ZBLANK, else BLANK, with
+    // fits_read_key).
+    bool has_blank = false;
+    if (pos_status == 0 && !f->compressimg && f->hdutype == IMAGE_HDU &&
+        f->tableptr != nullptr) {
+        const LONGLONG tnull = f->tableptr[1].tnull;
+        has_blank = tnull != kNullUndefined &&
+                    (tnull != 0 || last_card_has_value(fptr, "BLANK"));
+    } else {
+        int blank_status = 0;
+        char blank_text[FLEN_VALUE] = {0};
+        char blank_type = 0;
+        fits_read_keyword(fptr, "BLANK", blank_text, nullptr, &blank_status);
+        if (blank_status == 0) fits_get_keytype(blank_text, &blank_type, &blank_status);
+        has_blank = (blank_status == 0 && blank_type == 'I');
+    }
+    out.blank = has_blank;
+    if (pos_status == 0 && f->compressimg) {
+        out.bscale = f->cn_bscale;
+        out.bzero = f->cn_bzero;
+    } else if (pos_status == 0 && f->tableptr != nullptr) {
+        out.bscale = f->tableptr[1].tscale;
+        out.bzero = f->tableptr[1].tzero;
+    }
+    out.scaled = has_blank || out.bscale != 1.0 || out.bzero != 0.0;
+    // Untrusted: a card CFITSIO could not read as a number, so the pixels
+    // are read with that card's default. Only a parse can push an error
+    // message; the marks keep it off CFITSIO's stack.
+    const auto unreadable = [fptr, f](const char* name) {
+        int key_status = 0;
+        double number = 0.0;
+        if (f->compressimg) {
+            fits_write_errmark();
+            fits_read_key(fptr, TDOUBLE, name, &number, nullptr, &key_status);
+            fits_clear_errmark();
+        } else {
+            char text[FLEN_VALUE] = {0};
+            if (fits_read_keyword(fptr, name, text, nullptr, &key_status) == 0) {
+                fits_write_errmark();
+                ffc2dd(text, &number, &key_status);
+                fits_clear_errmark();
+            }
         }
+        return key_status != 0 && key_status != KEY_NO_EXIST;
+    };
+    if (pos_status == 0 && ((out.bscale == 1.0 && unreadable("BSCALE")) ||
+                            (out.bzero == 0.0 && unreadable("BZERO")))) {
+        out.trusted = false;
     }
-    double bscale = 1.0;
-    double bzero = 0.0;
-    int s1 = 0;
-    fits_read_key(fptr, TDOUBLE, "BSCALE", &bscale, nullptr, &s1);
-    if (s1 == 0) {
-        out.bscale = bscale;
-        if (bscale != 1.0) out.scaled = true;
-    } else if (s1 != KEY_NO_EXIST) {
-        out.scaled = true; out.trusted = false;
-    }
-    int s2 = 0;
-    fits_read_key(fptr, TDOUBLE, "BZERO", &bzero, nullptr, &s2);
-    if (s2 == 0) {
-        out.bzero = bzero;
-        if (bzero != 0.0) out.scaled = true;
-    } else if (s2 != KEY_NO_EXIST) {
-        out.scaled = true; out.trusted = false;
-    }
-    if (equiv_status == 0 && equiv_type != bitpix) out.scaled = true;
-    if (has_blank) out.scaled = true;
     return out;
 }
 
@@ -434,10 +496,11 @@ std::shared_ptr<SharedReadMeta> get_shared_meta_for_path(const std::string& file
     }
     const int64_t now_ns = torchfits::internal::monotonic_now_ns();
     // Registry key: the canonical base file followed by any extended-syntax
-    // suffix, so "f.fits[1]" keys as "/abs/f.fits[1]" and an invalidation of
-    // the base can find it.
+    // suffix, so "f.fits[1]" and " f.fits[1]" key as "/abs/f.fits[1]" and an
+    // invalidation of the base can find it.
     const std::string base = resolve_name(stat_path, now_ns).base;
-    const std::string key = base + filename.substr(stat_path.size());
+    const std::string key =
+        base + filename.substr(open_prefix_length(filename) + stat_path.size());
     std::shared_ptr<SharedReadMeta> meta;
     {
         std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
@@ -706,7 +769,7 @@ namespace {
 // against, and an extended-syntax name may open a filtered or virtual file.
 bool hdu_offsets_cacheable(const std::string& path) {
     return kHduOffsetCacheMaxBytes != 0 && !has_cfitsio_extended_filename_syntax(path) &&
-           path.find("://") == std::string::npos;
+           !has_url_scheme(path);
 }
 
 // What a handle saw when it was opened; see the protocol above. With the
@@ -851,6 +914,35 @@ int handle_file_descriptor(fitsfile* fptr) {
     (void)fptr;
     return -1;
 #endif
+}
+
+bool handle_reads_disk_file(fitsfile* fptr) {
+    if (fptr == nullptr || fptr->Fptr == nullptr) return false;
+    char urltype[FLEN_FILENAME] = {0};
+    int status = 0;
+    fits_url_type(fptr, urltype, &status);
+    return status == 0 && std::strcmp(urltype, "file://") == 0;
+}
+
+std::optional<RawPixelSpan> raw_pixel_span(fitsfile* fptr, const std::string& path,
+                                           size_t nbytes) {
+    if (nbytes == 0 || has_cfitsio_extended_filename_syntax(path) || has_url_scheme(path) ||
+        !handle_reads_disk_file(fptr)) {
+        return std::nullopt;
+    }
+    int status = 0;
+    LONGLONG headstart = 0, datastart = 0, dataend = 0;
+    // Also makes Fptr describe the handle's current HDU.
+    if (fits_get_hduaddrll(fptr, &headstart, &datastart, &dataend, &status) != 0 ||
+        datastart <= 0) {
+        return std::nullopt;
+    }
+    const FITSfile* f = fptr->Fptr;
+    if (f->writemode != READONLY || f->hdutype != IMAGE_HDU || f->compressimg) return std::nullopt;
+    // PCOUNT > 0 puts parameter values in front of the pixels: CFITSIO's
+    // image column (its second) then starts tbcol bytes into the data.
+    if (f->tableptr == nullptr || f->tableptr[1].tbcol != 0) return std::nullopt;
+    return RawPixelSpan{static_cast<off_t>(datastart), nbytes};
 }
 
 bool handle_file_version(fitsfile* fptr, const std::string& path, FileVersion* out) {
@@ -1014,7 +1106,7 @@ int open_fits_readonly(fitsfile** fptr, const std::string& path) {
     int status = 0;
     // Drop stale messages so open_failure_message() reports this open only.
     fits_clear_errmsg();
-    if (has_cfitsio_extended_filename_syntax(path) || path.find("://") != std::string::npos) {
+    if (has_cfitsio_extended_filename_syntax(path) || has_url_scheme(path)) {
         fits_open_file(fptr, path.c_str(), 0 /* READONLY */, &status);
         return status;
     }
@@ -1260,7 +1352,7 @@ std::shared_ptr<RawFdHolder> get_shared_raw_fd(
             // fixed permission -- or a descriptor limit that eased -- left the
             // path on the slow CFITSIO path for the rest of the process.
             meta->raw_fd.reset();
-            const int fd = open_readonly_fd(filename);
+            const int fd = open_readonly_fd(cfitsio_stat_path(filename));
             if (fd == -1) return nullptr;  // callers fall back to their own handle
             meta->raw_fd = std::make_shared<RawFdHolder>(fd);
         }
@@ -1284,21 +1376,30 @@ std::shared_ptr<RawFdHolder> get_shared_raw_fd(
 // Drops every entry that reads the same local file as `filename`, under any
 // spelling: the canonical base and its extended-syntax names ("f.fits[1]",
 // "f.fits(out.fits)[2]"), since a write to f.fits changes what they all read.
+// "!f.fits" names the file an edit opens and the file a create replaces
+// (cfitsio_stat_path); both are dropped.
 void invalidate_shared_meta_for_path(const std::string& filename) {
-    const std::string stat_path = cfitsio_stat_path(filename);
-    if (stat_path.empty()) return;  // URLs are never registered
-    const std::string spelled = absolute_spelling(stat_path);
-    const std::string base = resolve_local_path(spelled.empty() ? stat_path : spelled);
+    std::string bases[2];
+    for (const bool created : {false, true}) {
+        const std::string stat_path = cfitsio_stat_path(filename, created);
+        // A URL is never registered; "!" opens a file but creates none.
+        if (stat_path.empty()) continue;
+        const std::string spelled = absolute_spelling(stat_path);
+        bases[created] = resolve_local_path(spelled.empty() ? stat_path : spelled);
+    }
+    if (bases[0].empty() && bases[1].empty()) return;
     std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
     forget_resolved_names();
     g_shared_meta_epoch.fetch_add(1, std::memory_order_acq_rel);
     auto& order = shared_meta_lru();
     for (auto it = g_shared_meta.begin(); it != g_shared_meta.end();) {
         const std::string& key = it->first;
-        const bool same_file =
-            key.compare(0, base.size(), base) == 0 &&
-            (key.size() == base.size() || key[base.size()] == '[' || key[base.size()] == '(');
-        if (same_file) {
+        const auto reads = [&key](const std::string& base) {
+            return !base.empty() && key.compare(0, base.size(), base) == 0 &&
+                   (key.size() == base.size() || key[base.size()] == '[' ||
+                    key[base.size()] == '(');
+        };
+        if (reads(bases[0]) || reads(bases[1])) {
             order.erase(it->second->lru_pos);
             it = g_shared_meta.erase(it);
         } else {
@@ -1323,27 +1424,62 @@ std::string sanitize_fits_string(const std::string& input) {
     return output;
 }
 
-// Drop only the bytes that cannot appear in UTF-8 (>= 0x80), leaving every
-// card's structure intact. nanobind converts a std::string to Python `str` by
-// UTF-8 decoding, so one stray high-bit byte in a header made
-// read_header_string() raise; the caller then quietly fell back to the raw
-// string dict, where every value loses its type (17 -> '17', T -> 'T'). Card
-// text is written in printable ASCII, so a byte >= 0x80 is always corruption,
-// and the read side already drops exactly such bytes from header values via
-// sanitize_fits_string().
-std::string drop_non_ascii_bytes(const std::string& input) {
-    if (std::none_of(input.begin(), input.end(), [](unsigned char c) {
-            return c >= 0x80;
-        })) {
-        return input;
-    }
-    std::string output;
-    output.reserve(input.size());
-    for (unsigned char c : input) {
-        if (c < 0x80) output.push_back(static_cast<char>(c));
+// Blank the bytes that cannot appear in UTF-8 (>= 0x80), in place. nanobind
+// converts a std::string to Python `str` by UTF-8 decoding, so one stray
+// high-bit byte in a header made read_header_string() raise; the caller then
+// quietly fell back to the raw string dict, where every value loses its type
+// (17 -> '17', T -> 'T'). Card text is written in printable ASCII, so a byte
+// >= 0x80 is always corruption. Each becomes a space rather than being
+// removed: the parser reads the text as 80-column cards, and deleting one
+// byte slid every later card left (OBJECT = 'Jose' with an accented e
+// followed by EXPTIME = 12.5 read back as a keyword XPTIME).
+std::string blank_non_ascii_bytes(const std::string& input) {
+    std::string output(input);
+    for (char& c : output) {
+        if (static_cast<unsigned char>(c) >= 0x80) c = ' ';
     }
     return output;
 }
 
 }  // namespace detail
+
+// Declared, and documented, in fits_rw.h.
+int create_fits_file(fitsfile** fptr, const std::string& path) {
+    int status = 0;
+    *fptr = nullptr;
+    const size_t name_at = clobber_prefix_length(path);
+    const bool clobber = path.find('!') < name_at;
+    const std::string name = path.substr(name_at);
+    if (needs_literal_disk_name(path)) {
+        std::string aside;
+        struct stat st {};
+        if (clobber && ::lstat(name.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
+            for (unsigned n = 0; aside.empty() && n < 100; ++n) {
+                const std::string candidate =
+                    name + ".clobber-" + std::to_string(::getpid()) + "-" + std::to_string(n);
+                struct stat taken {};
+                if (::lstat(candidate.c_str(), &taken) != 0 &&
+                    ::rename(name.c_str(), candidate.c_str()) == 0) {
+                    aside = candidate;
+                }
+            }
+            if (aside.empty()) {
+                ffpmsg("could not move the existing file aside (create_fits_file)");
+                return FILE_NOT_CREATED;
+            }
+        }
+        fits_create_diskfile(fptr, name.c_str(), &status);
+        if (!aside.empty()) {
+            if (status == 0) {
+                ::unlink(aside.c_str());
+            } else {
+                ::rename(aside.c_str(), name.c_str());
+            }
+        }
+    } else {
+        fits_create_file(fptr, path.c_str(), &status);
+    }
+    return status;
+}
+
 }  // namespace torchfits

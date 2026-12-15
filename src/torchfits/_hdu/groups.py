@@ -12,14 +12,15 @@ PyTorch is imported when the tensors are built.
 
 from __future__ import annotations
 
-import bz2
-import gzip
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
+from .._compression import open_wrapped, sniff
 from .._fits_structure import FitsStructureError, iter_fits_hdus
+from .._int_codes import CODE_BITPIX, CONVENTION_DTYPE, CONVENTION_OFFSET
 from ._repr import render_html_table
+from .dataview import blank_card_value, scale_card_values
 from .header import Header
 
 if TYPE_CHECKING:
@@ -27,6 +28,17 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 _BITPIX_DTYPE = {8: "u1", 16: "i2", 32: "i4", 64: "i8", -32: "f4", -64: "f8"}
+# BZERO of the integer conventions an image read decodes to an integer
+# dtype (with BSCALE = 1), the unsigned view of the stored code, and that
+# dtype ("i1", "u2", ...): flipping the sign bit of the code gives the value.
+_CONVENTION_BZERO = {
+    CODE_BITPIX[code]: (
+        float(offset),
+        f"u{CODE_BITPIX[code] // 8}",
+        f"{CONVENTION_DTYPE[code][0]}{CODE_BITPIX[code] // 8}",
+    )
+    for code, offset in CONVENTION_OFFSET.items()
+}
 _BITPIX_KIND = {
     8: "uint8",
     16: "int16",
@@ -186,12 +198,9 @@ class RandomGroups:
 
 
 def _open_stream(path: str) -> Any:
-    with open(path, "rb") as probe:
-        magic = probe.read(3)
-    if magic[:2] == b"\x1f\x8b":
-        return gzip.open(path, "rb"), None
-    if magic == b"BZh":
-        return bz2.open(path, "rb"), None
+    stream = open_wrapped(path, sniff(path))
+    if stream is not None:
+        return stream, None
     handle = open(path, "rb")
     return handle, os.fstat(handle.fileno()).st_size
 
@@ -200,9 +209,9 @@ def _read_raw(path: str, geometry: GroupsGeometry) -> "np.ndarray":
     """The data unit as a native-endian ``(GCOUNT, PCOUNT + N)`` array."""
     import numpy as np
 
-    from .._io_engine.paths import cfitsio_base_path
+    from .._io_engine.paths import local_read_path
 
-    handle, size = _open_stream(cfitsio_base_path(path))
+    handle, size = _open_stream(local_read_path(path))
     with handle:
         walk: Iterator[Any] = iter_fits_hdus(handle, size, check_data=False)
         try:
@@ -258,12 +267,34 @@ def read_random_groups(
         par = np.ascontiguousarray(params)
 
     data = raw[:, geo.pcount :]
-    bscale = _float(header, "BSCALE", 1.0)
-    bzero = _float(header, "BZERO", 0.0)
-    blank = header.get("BLANK") if geo.bitpix > 0 else None
-    if blank is not None and not isinstance(blank, int):
+    # The cards CFITSIO reads the array with (ffgphd): the last of a
+    # repeated BSCALE, BZERO or BLANK, where the header mapping shows the
+    # first, and a BSCALE or BZERO that is no number to it (a quoted
+    # '2.0') counts as 1 or 0, with a warning, as for an image.
+    from .._io_engine.image_meta import _scale_pair
+
+    bscale, bzero = _scale_pair(*scale_card_values(header))
+    integer = geo.bitpix > 0
+    blank = blank_card_value(header) if integer else None
+    # A logical BLANK (T/F) is not a pixel code: bool is an int subclass,
+    # so BLANK = T used to turn every stored 1 into NaN.
+    if isinstance(blank, bool) or not isinstance(blank, int):
         blank = None
-    if (bscale, bzero) != (1.0, 0.0) or blank is not None:
+    # Same dtype rules as an image read (DataView.dtype): the integer
+    # conventions give int8/uint16/uint32/uint64, any other scale or an
+    # integer BLANK card gives float32 (8/16-bit) or float64 (32/64-bit).
+    convention = _CONVENTION_BZERO.get(geo.bitpix)
+    if (
+        bscale == 1.0
+        and blank is None
+        and convention is not None
+        and abs(bzero - convention[0]) < 1e-5
+    ):
+        storage = np.dtype(convention[1])
+        sign = storage.type(1 << (8 * storage.itemsize - 1))
+        flipped = np.ascontiguousarray(data).view(storage) ^ sign
+        data = flipped.view(convention[2])
+    elif (bscale, bzero) != (1.0, 0.0) or blank is not None:
         out_dtype = np.float32 if geo.bitpix in (8, 16, -32) else np.float64
         values: Any = data.astype(out_dtype)
         if (bscale, bzero) != (1.0, 0.0):

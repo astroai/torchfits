@@ -44,11 +44,11 @@ def write_checksums(path: str, hdu: Union[int, str] = 0) -> None:
 
     ``hdu`` is an index or an EXTNAME (case-insensitive, as in ``read()``).
     """
-    from .paths import coerce_fits_path, guard_fits_path
+    from .paths import edit_path, guard_fits_path
 
     from .caches import invalidate_path_caches
 
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     guard_fits_path(path)
     cpp = _cpp()
     index = _validate_hdu(hdu, str(path))

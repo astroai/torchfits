@@ -24,7 +24,7 @@ torchfits diff file_a.fits file_b.fits
 torchfits copy science.fits science_copy.fits
 
 # Transformations & arithmetic
-torchfits cutout 'science.fits[100:256,100:256]' cutout.fits
+torchfits cutout 'science.fits[101:256,101:256]' cutout.fits
 torchfits arith science.fits --op mul --value 2.0 -o doubled.fits
 torchfits arith science.fits flat.fits --op div -o calibrated.fits
 torchfits transform science.fits --name ArcsinhStretch -o stretched.fits
@@ -54,14 +54,24 @@ Shared flags (availability varies by subcommand):
 
 | Flag | Name | Purpose | Default | Available on |
 |---|---|---|---|---|
-| `-e` | `--hdu` | Target HDU index (e.g. `-e 0`, `-e 1,2`, or `-e all` for `setkey`); a repeated index (`-e 0,0`) is a usage error | All HDUs or 0/1 depending on command | every subcommand except `diff`; table-only on `convert`, local-only on `probe` and `copy`, and requires `--split hdu` on compression commands |
+| `-e` | `--hdu` | Target HDU: an index or a comma list (`-e 0`, `-e 1,2`; `-e all` on `setkey`); a repeated index (`-e 0,0`) is a usage error | All HDUs or 0/1 depending on command | a comma list on `info`, `header`, `verify`, `stats`, `table`, `arith`, `setkey`, `probe` and `copy` (local files only), and `compress`/`decompress` (with `--split hdu`); one integer only on `convert` (table HDU), `cutout` and `transform`, where `-e 0,1` is a usage error; not on `diff` or `cache` |
 | `-f` | `--format` | Output format: `text`, `json`, or `jsonl` (aliases `--json`, `--jsonl`) | `text` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `compress` (with `-T`) |
-| `-o` | `--out` | Output path (alias of the positional `OUTPUT`) | positional `OUTPUT` | `convert`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
-| `--out-dir` | `--out-dir` | Output directory for batch file processing | unset (required for multi-input batches) | `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
+| `-o` | `--out` | Output path (alias of the positional `OUTPUT`); on `setkey`, where an edited copy of the single INPUT is written | positional `OUTPUT`; on `setkey`, unset (edit in place) | `convert`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
+| `--out-dir` | `--out-dir` | Output directory for batch file processing; on `setkey`, where edited copies are written | unset (required for multi-input batches; `setkey` without it edits every INPUT in place) | `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
 | `--stdin` | `--stdin` | Read input file paths from standard input (stdin is also read implicitly when no paths are given and stdin is not a terminal) | `False` | `info`, `header`, `verify`, `stats`, `table`, `probe`, `setkey` |
 | `-j` | `--jobs` | CPU threads for PyTorch ops (`torch.set_num_threads`) and for torchfits' tile compression/decompression | `0` (all CPU cores) | `stats`, `arith`, `compress`, `decompress`, `transform` |
 | `-J` | `--file-jobs` | Parallel worker thread pool across multiple files | `0` (all CPU cores if $\ge 2$ files, else 1) | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey` |
-| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable); `compress` and `verify` also print `  INPUT: P% (DONE/TOTAL tiles\|bytes)` every second while an input runs: `compress` per image, whatever the codec and `-j` (`(part k)` from the second image on), `verify` per HDU (`INPUT:HDU`); with `-J` workers, one such line per input in flight. The output files are the same with and without it | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey`, `cache stage` |
+| `--progress` | `--progress` | Print `[k/N] INPUT` to stderr as each input finishes (stdout stays machine-readable); `compress` and `verify` also report progress while an input runs (see below). The output files are the same with and without it | off | `verify`, `stats`, `copy`, `arith`, `cutout`, `compress`, `decompress`, `transform`, `setkey`, `cache stage` |
+
+With `--progress`, `compress` and `verify` also print a line to stderr every
+second while an input runs:
+
+- `compress`, per image, whatever the codec and `-j`:
+  `  INPUT: P% (DONE/TOTAL tiles)`, labelled `INPUT (part k)` from the second
+  image on;
+- `verify`, per HDU: `  INPUT:HDU: P% (DONE/TOTAL bytes)`.
+
+With `-J` workers there is one such line per input in flight.
 
 ### Parallelism & Multi-Core Execution
 
@@ -101,9 +111,11 @@ loops such as dataset iterators.
 | `130` | Interrupted | `KeyboardInterrupt` / Ctrl-C |
 
 An interrupted command (Ctrl-C, exit `130`) leaves only complete outputs:
-every output is written to a temp file next to it and renamed into place when
-finished, so the files already done are whole and the one in progress is
-discarded.
+every output file is written to a temp file next to it and renamed into place
+when finished, so the files already done are whole and the one in progress is
+discarded. The exception is an in-place [`setkey`](#setkey) edit that fits in
+the header's blank padding, which rewrites those header bytes in the file
+itself.
 
 A downstream consumer that closes the pipe early (`torchfits info many.fits | head -1`) is **not** an error: the output is truncated and the command exits `0`.
 
@@ -120,10 +132,10 @@ A downstream consumer that closes the pipe early (`torchfits info many.fits | he
 | [`stats`](#stats) | Compute image statistics (min, max, mean, standard deviation, median) |
 | [`table`](#table) | Inspect binary/ASCII table schemas and preview rows |
 | [`cutout`](#cutout) | Extract sub-regions using pixel coordinates or CFITSIO sections |
-| [`convert`](#convert) | Export tables to Parquet, CSV, TSV, Arrow, or render 1–7 band RGB PNGs |
+| [`convert`](#convert) | Export tables to Parquet, CSV, TSV, Arrow, VOTable or FITS, or render 1–7 band RGB PNGs |
 | [`copy`](#copy) | Byte-identical copy of a FITS file or of selected HDUs (CompImage tiles stay compressed) |
 | [`arith`](#arith) | Perform scalar or image-to-image arithmetic (+, -, *, /) |
-| [`compress`](#compress) | Tile-compress images using Rice, Gzip, or Hcompress algorithms (and binary tables with `--table`) |
+| [`compress`](#compress) | Tile-compress images with `GZIP_1` (default), `GZIP_2`, `RICE_1`, `HCOMPRESS_1`, `PLIO_1` or (when built with bzip2) `BZIP2_1`, and binary tables with `--table` |
 | [`decompress`](#decompress) | Uncompress tile-compressed FITS files (images and tables) to standard FITS |
 | [`transform`](#transform) | Apply astronomical stretch and normalization transforms |
 | [`setkey`](#setkey) | Insert, update, rename, or delete header keywords |
@@ -151,7 +163,7 @@ find . -name "*.fits" | torchfits info --stdin -f jsonl
 
 ### `header`
 
-Dumps header cards from one or more HDUs in standard FITS card format, with support for keyword filtering and multi-file summary catalogs.
+Prints the header cards of one or more HDUs, one `KEYWORD = value / comment` line per card, with support for keyword filtering and multi-file summary catalogs.
 `-k` / `--keyword` (repeatable, wildcards allowed) keeps only the matching
 cards and is required by `--keyword-table`.
 
@@ -218,7 +230,8 @@ apply) so the walk and the checksums read the same bytes. A truncated file, or
 a compressed stream that ends early or is corrupt, is an I/O error (exit code
 3) naming the HDU that is cut short, even when it carries no checksum keywords
 or `--hdu` selects a different HDU. Other remote schemes (`ftp://`, VOSpace)
-and other compressions (`.Z`, zip) are read by CFITSIO without this walk.
+and Unix compress (`.Z`) files are read by CFITSIO without this walk; a zip,
+pack or LZH file cannot be read (exit code 3).
 
 **`--strict`** reports, per HDU, what `fitsverify` reports as errors and
 warnings about headers and file structure:
@@ -306,7 +319,10 @@ torchfits stats science.fits -e 0 -f json
 torchfits stats *.fits -e 0 -J 0 -f jsonl
 ```
 
-Non-finite values in JSON output: `stats` and `table` serialize `NaN`/`±Infinity` floats as `null` in `-f json` / `-f jsonl` (`--json` / `--jsonl`) — JSON has no NaN or Infinity literals. An empty image region, or one with no finite pixel, therefore reports `null` for `min`, `max`, `mean`, `std`, and `median`.
+HDUs without image data (an empty primary, a table) are skipped: they print
+nothing.
+
+Non-finite values in JSON output: `stats` and `table` serialize `NaN`/`±Infinity` floats as `null` in `-f json` / `-f jsonl` (`--json` / `--jsonl`) — JSON has no NaN or Infinity literals. An image with no pixels (a zero-length axis), or with no finite pixel, therefore reports `null` for `min`, `max`, `mean`, `std`, and `median`.
 
 ---
 
@@ -350,7 +366,7 @@ The preview (in every output format) is strict JSON:
 
 ### `cutout`
 
-Extracts a sub-region from an image HDU and writes it to a new FITS file. The output header is a copy of the source header with the reference pixel moved to the cutout origin: `CRPIX1` / `CRPIX2` (and alternate-WCS `CRPIX1a` / `CRPIX2a`) are shifted by the cutout's offset in both coordinate formats, so the stamp stays on the sky. Other WCS cards are copied unchanged. `DATAMIN` / `DATAMAX` describe the full source image and are dropped.
+Extracts a sub-region from an image HDU and writes it to a new FITS file. The output header is a copy of the source header with the reference pixel moved to the cutout origin: `CRPIX1` / `CRPIX2` (and alternate-WCS `CRPIX1a` / `CRPIX2a`) are shifted by the cutout's offset in both coordinate formats, so the stamp stays on the sky. Other WCS cards are copied unchanged, except that a section with a step or a reversed axis (`[1:200:2,-*]`) has CFITSIO rescale or flip `CDELTn` / `CDi_j` and the reference pixel to match, as `imcopy` does. `DATAMIN` / `DATAMAX` describe the full source image and are dropped.
 
 Supports two coordinate formats:
 
@@ -377,7 +393,7 @@ torchfits cutout *.fits --box 100,100,256,256 --out-dir /tmp/cutouts -J 0
 
 ### `convert`
 
-Converts FITS binary/ASCII tables to modern data science formats (Parquet, CSV, TSV, Arrow IPC) or VOTable with optional in-engine row filtering, or renders 1–7 band RGB PNG images.
+Converts FITS binary/ASCII tables to modern data science formats (Parquet, CSV, TSV, Arrow IPC), VOTable or FITS with optional in-engine row filtering, or renders 1–7 band RGB PNG images.
 
 #### Table Conversion & Filtering
 ```bash
@@ -471,8 +487,11 @@ torchfits convert u.fits g.fits i.fits z.fits -o preview.png --zeropoints 30,30,
 # Astropy-parity Lupton (reddest file first)
 torchfits convert r.fits g.fits b.fits -o preview.png --to png --recipe lupton --q 8.0 --stretch 0.5
 
-# Cube or MEF: HDU list is shortest → longest
+# One file with a band per HDU: list the HDUs blue → red (default 0,1,2)
 torchfits convert multi_band.fits -o preview.png --bands 0,1,2 --to png
+
+# A (C, H, W) cube in a single HDU, planes blue → red: no --bands
+torchfits convert cube.fits -o preview.png --to png
 
 # Keep array row 0 at the top of the PNG instead of the bottom
 torchfits convert g.fits r.fits i.fits -o preview.png --origin upper
@@ -482,12 +501,15 @@ torchfits convert g.fits r.fits i.fits -o preview.png --origin upper
 pixel (1,1) at the bottom-left, so standard WCS images display north up as in
 ds9; `upper` puts array row 0 on top.
 
-With several input files, `--bands` is one HDU index **per input file** and its length must match the number of inputs. A band read that fails names the file and HDU it was reading (for example `g.fits: HDU 1: Could not move to HDU`), so a bad index is attributable.
+With several input files, `--bands` is one HDU index **per input file** and its length must match the number of inputs. An index a file does not have is a usage error (exit `2`) naming it (`HDU index 1 out of range for g.fits (1 HDU)`); any other band read that fails names the file and HDU it was reading (for example `catalog.fits: HDU 1: Could not read image parameters` for a table HDU) and exits `3`.
 
-Table-only flags (`--hdu`, `--where`, `--columns`) are rejected for PNG
-output. PNG-only flags (`--bands`, `--recipe`, `--brightness`, `--saturation`,
-`--calibrated`, `--zeropoints`, `--q`, `--stretch`) are rejected for table
-output instead of being silently ignored.
+Table-only flags (`--hdu`, `--where`, `--columns`, `--row-slice`) are rejected
+for PNG output. PNG-only flags (`--bands`, `--recipe`, `--brightness`,
+`--saturation`, `--calibrated`, `--zeropoints`, `--q`, `--stretch`) are rejected
+for table output instead of being silently ignored. Within PNG output, `--q`
+and `--stretch` apply only to `--recipe lupton`, and `--zeropoints`,
+`--calibrated`, `--brightness` and `--saturation` only to the default `auto`
+recipe; the others are usage errors (exit `2`).
 
 ---
 
@@ -518,9 +540,10 @@ as a primary header (`XTENSION` -> `SIMPLE = T`, `PCOUNT`/`GCOUNT` dropped,
 `EXTEND = T` added), like `imcopy 'mef.fits[3]'`; a table (or a tile-compressed
 image, which stays compressed) gets an empty primary HDU in front of it; and a
 primary image listed after another HDU becomes an `IMAGE` extension. A rewritten
-header's `CHECKSUM`/`DATASUM` are recomputed. A `.gz` OUTPUT is gzip-compressed.
-An index the file does not have, or a remote INPUT with `-e`, is a usage error
-(exit `2`).
+header's `CHECKSUM`/`DATASUM` are recomputed. With `-e`, a `.gz` OUTPUT is
+gzip-compressed; a whole-file copy (no `-e`) writes the input's bytes
+unchanged, whatever the OUTPUT is named. An index the file does not have, or a
+remote INPUT with `-e`, is a usage error (exit `2`).
 
 `copy` never applies CFITSIO extended-filename syntax: an INPUT ending in a
 `[...]` filter (`'mef.fits[1]'`) is a usage error (exit `2`) instead of a
@@ -578,6 +601,10 @@ operand, or `0 * inf`) has no integer value and is refused as a usage error
 integer A with a `BLANK` keyword already reads as floating point, with NaN at
 its blank pixels, so its results are floating point.)
 
+`div` by `--value 0`, or by an image B with any zero pixel, is a usage error
+(`division by zero`, exit `2`, nothing written), floating-point images
+included.
+
 ---
 
 ### `compress`
@@ -609,7 +636,7 @@ without writing the output.
 | `--dither-seed N` | picked from the clock | Dither seed `1..10000`; fixes the quantization so repeated runs write identical files. |
 | `--int-to-float` | off | Compress integer images as quantized floats, like `fpack -i2f` (lossy; default level `4` even with `GZIP_1`). Physical values (`BSCALE`/`BZERO` applied, `BLANK` pixels as NaN) are stored, so `decompress` writes them as `BITPIX = -32`. Not with `PLIO_1` or `-q 0`. |
 | `--table` | off | Also tile-compress every binary table with rows (lossless; fpack's per-column codecs: `RICE_1` for 32-bit integers, `GZIP_2` for other numbers, `GZIP_1` for the rest). Not with `--split hdu`. |
-| `--table-only` | off | Tile-compress binary tables only; every other HDU is copied byte for byte (images stay as they are). Does not load PyTorch. |
+| `--table-only` | off | Tile-compress binary tables only; every other HDU is copied byte for byte (images stay as they are). |
 | `--table-rows N` | about 10 MB of rows | Rows per table tile; requires `--table` or `--table-only` (alone it is a usage error, exit `2`) |
 | `-F`, `--in-place` | off | Rewrite each INPUT under its own name, like `fpack -F`: the compressed file replaces it atomically once complete. Takes one or more INPUTs and no output (`-o`/`--out-dir` are a usage error, exit `2`); a gzip- or bzip2-wrapped INPUT is a usage error too (rewritten under its own `.gz` / `.bz2` name, the file would no longer be what the name says): use `-D` or `-o` |
 | `-D`, `--delete-input` | off | Delete each INPUT once its output is complete, like `fpack -D`; an INPUT whose output failed, or that was still running when the command was interrupted, is kept. Every path is an INPUT: without `-o`/`--out-dir` each is written beside itself as `NAME.fz`. Not with `-F` |
@@ -687,8 +714,7 @@ Expands tile-compressed `.fits.fz` files back into standard uncompressed FITS fi
 Tile-compressed tables (`ZTABLE`, from `fpack -table` or `compress --table`)
 are restored byte for byte as `funpack` restores them (header and data; a
 `.gz` input too) and every other HDU is copied unchanged; compressed images
-are then expanded as below. A file whose only compressed HDUs are tables is
-processed without loading PyTorch.
+are then expanded as below.
 
 A FITS primary HDU cannot hold a compressed image, so `compress` moves a
 primary image into HDU 1 behind an empty primary and marks it with `ZSIMPLE = T`
@@ -843,7 +869,7 @@ torchfits setkey science.fits -k EXPTIME --value 300.0
 torchfits setkey science.fits -k OBSID --value 007
 
 # Set HIERARCH / long keyword (--delete and --rename accept the same spelling)
-torchfits setkey science.fits -k "ESO DET CHIP1 ID" --value "42"
+torchfits setkey science.fits -k "ESO DET CHIP1 ID" --value 42
 torchfits setkey science.fits --delete "ESO DET CHIP1 ID"
 
 # Apply across all HDUs
@@ -870,7 +896,12 @@ printf '%s\n' a.fits b.fits | torchfits setkey --stdin -k PROCESSED --value true
 ### `probe`
 
 Inspects local files or peeks at remote FITS headers over HTTP(S) and VOSpace using HTTP Range requests without downloading the full file.
-`--hdu` is local-only. `--header-bytes` and `--timeout` are remote-only;
+A local probe is the same as [`info`](#info). A remote probe reads the primary
+header only and reports one record per URL: `SIMPLE`, `BITPIX`, `NAXIS`,
+`NAXIS1` / `NAXIS2` and the source (`http` or `vos`). Local paths and URLs
+cannot be mixed in one command (exit `2`).
+`--hdu` is local-only. `--header-bytes` (default `5760`, two header blocks)
+and `--timeout` (default 30 seconds) are remote-only;
 `--header-bytes` must be between 2880 and 16777216. A remote response that does
 not contain a complete FITS header ending in an `END` card within that limit is
 an I/O error rather than a partial result.
@@ -894,16 +925,18 @@ Manages the disk cache that remote sources (HTTP(S), VOSpace, `s3://`,
 `gs://`, `az://`) and staged files land in; see
 [Remote sources and caching](api-remote.md) for the layout, the node-local
 tier and the budget. `PATTERN` is a glob matched against the source URI or the
-entry file name. Without `--dir`, `ls`, `verify`, `prune`, `pin` and `unpin`
-act on every managed tier (`--tier local` or `--tier shared` picks one).
+entry file name. `--dir DIR` points `ls`, `du`, `derive`, `verify`, `prune`,
+`pin` and `unpin` at one cache directory (such as a `stage --to` target).
+Without it they act on every managed tier, and all of them but `du` take
+`--tier local` or `--tier shared` to pick one.
 
 | Action | Purpose |
 |---|---|
 | `ls [PATTERN...] [--layout L] [--json]` | List entries: tier, layout (`raw`, `fits`, `blocks`), size, last use, pin flag, source URI |
 | `du [--json]` | Bytes, entries, pinned bytes, decoded-entry bytes and budget per tier, and which node-local tier was detected |
-| `stage SOURCE... [--to DIR] [-j/--workers N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT] [--progress]` | Fetch URLs and copy filesystem paths in parallel (`-j`: transfers at a time, default 32; `--progress`: one `[k/N] fetched SIZE SOURCE` line, `cached` for a hit or `failed`, on stderr per source); prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
+| `stage SOURCE... [--to DIR] [-j/--workers N] [--pin] [--refresh] [--manifest PATH] [--decode LAYOUT] [--progress]` | Fetch URLs and copy filesystem paths in parallel (`-j`: transfers at a time, default 32; `--progress`: one `[k/N] fetched SIZE SOURCE` line, `cached` for a hit or `failed`, on stderr per source, where SIZE is the bytes transferred so far by the whole run); prints `SOURCE<TAB>LOCAL-PATH` per source (the decoded entry with `--decode fits` or `--decode blocks`). `@FILE` reads sources from a file |
 | `derive LAYOUT [PATTERN...] [--pin]` | Derive the [decoded layout](api-remote.md#decoded-cache-layouts) `fits` or `blocks` from each cached raw entry; prints `SOURCE<TAB>DECODED-PATH`; current entries are reused; exit code 4 when any fails |
-| `verify [PATTERN...] [--layout L] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM` (`blocks` entries: every block's CRC-32); exit code 4 when any fails |
+| `verify [PATTERN...] [--layout L] [--remove]` | Re-check entries are complete FITS with a matching `DATASUM` (`blocks` entries: every block's CRC-32); exit code 4 when any fails. An entry that is not FITS fails only when its source is (an HTTP download, or a name such as `.fits`, `.fits.gz` or `.fz`), so a staged README or catalog passes |
 | `prune [PATTERN...] [--layout L] [--max-bytes SIZE] [--older-than AGE] [--all] [-n/--dry-run]` | Remove unpinned entries, least recently used first; with no criterion, apply `TORCHFITS_CACHE_MAX_BYTES`. `--layout` alone removes every unpinned entry of that layout (`raw` drops downloads whose decoded entries stay usable). Stale partial transfers, orphan sidecars and sidecar temp files left by a cut-short write are always cleaned |
 | `pin PATTERN...` / `unpin PATTERN...` | Protect entries from eviction (or release them) |
 
@@ -939,10 +972,8 @@ Gnuastro to the `torchfits` command that does the same job.
 ## Scripting notes
 
 - No prompts; stable exit codes.
-- Every output file (FITS, Parquet, CSV/TSV, Arrow, PNG, `copy`, `setkey -o`) is
-  written to a hidden temp file beside it and renamed into place only when
-  complete, so a failed command leaves an existing OUTPUT unchanged and no
-  partial file behind.
+- Every output file (FITS, Parquet, CSV/TSV, Arrow, VOTable, PNG, `copy`,
+  `setkey -o`) is written to a hidden temp file beside it and renamed into
+  place only when complete, so a failed command leaves an existing OUTPUT
+  unchanged and no partial file behind.
 - Prefer `-f json` / `jsonl` (or `--json` / `--jsonl`) for automation.
-- GPU tensors are staged through host memory before any FITS write (same as the
-  Python API — not GPUDirect).

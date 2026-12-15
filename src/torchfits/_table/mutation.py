@@ -6,11 +6,27 @@ import os
 import shutil
 from typing import Any, Callable, Optional
 
+from .._compression import sniff
 from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
-from .._io_engine._write_helpers import _validate_schema_numerics, split_logical_nulls
-from .._io_engine.paths import coerce_fits_path
-from ..fits_schema import unsigned_column_dtype_names_from_header
+from .._io_engine._write_helpers import (
+    _validate_schema_numerics,
+    check_column_kind,
+    empty_cells_format,
+    empty_list_column,
+    text_bytes_for_format,
+    null_only_rows,
+    nulls_for_format,
+    split_logical_nulls,
+    typed_list_column,
+)
+from .._io_engine.paths import edit_path
+from .._int_codes import convention_dtype_of
+from ..fits_schema import (
+    NON_INTEGER_TFORM_CODES,
+    parse_tform,
+    unsigned_column_dtype_names_from_header,
+)
 from .._table.utils import (
     _column_tnull_map,
     _naxis2_row_count,
@@ -27,10 +43,22 @@ from .._table.write import (
 )
 
 from ._mutation_coerce import (
+    _apply_column_nulls,
+    _check_column_codes,
+    _check_tnull_column,
+    _column_null_cells,
     _column_scaling_map,
     _coerce_rows_from_arrow,
     _exact_int_list,
+    nulls_of_format,
     _infer_column_format_for_insert,
+    _is_logical_tform,
+    _scales,
+    _split_null_cells,
+    _vla_column_nulls,
+    _picked_tnull,
+    _widened_for_nulls,
+    _with_null_placeholders,
     _mutation_cache_barrier,
     _normalize_column_values_for_format,
     _normalize_mutation_rows,
@@ -43,15 +71,39 @@ from ._mutation_coerce import (
 
 
 def _resolve_mutable_table(
-    path: str, hdu: int | str
+    path: str, hdu: int | str, *, in_place: bool = True
 ) -> tuple[int, dict[str, Any], list[str], dict[str, str]]:
-    """:func:`_resolve_table_hdu_index_and_columns` for an in-place edit,
-    which a tile-compressed table (``ZTABLE``) refuses."""
+    """:func:`_resolve_table_hdu_index_and_columns` for an edit, which a
+    tile-compressed table (``ZTABLE``) refuses. An *in_place* edit also
+    refuses a file compressed as a whole (:func:`_refuse_wrapped_file`);
+    ``insert_column`` / ``replace_column`` rewrite such a file and compress
+    it again."""
     from .ztable import reject_mutation
 
+    if in_place:
+        _refuse_wrapped_file(path)
     found = _resolve_table_hdu_index_and_columns(path, hdu)
     reject_mutation(found[1], path, hdu, "table edit")
     return found
+
+
+def _refuse_wrapped_file(path: str) -> None:
+    """Refuse a file compressed as a whole (gzip, bzip2, zip, ...), as
+    ``update_header`` and ``write_subset`` do: an offset into it is not a
+    FITS offset, so the native row and column editors cannot change it in
+    place. They failed with CFITSIO's ``RuntimeError`` ("cannot write to
+    readonly file"), or a read error for the wrappers CFITSIO cannot open.
+    A file that cannot be opened is left to the edit to report."""
+    try:
+        wrapper = sniff(path)
+    except OSError:
+        return
+    if wrapper is not None:
+        raise ValueError(
+            f"{path} is {wrapper}-compressed as a whole, so its table cannot be "
+            "edited in place: decompress it, edit the .fits file, and "
+            "recompress it"
+        )
 
 
 def _reject_unknown_columns(
@@ -83,12 +135,19 @@ def insert_column(
     tscal: Optional[float] = None,
     tzero: Optional[float] = None,
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
-    _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
-    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
+    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(
+        path, hdu, in_place=False
+    )
+    # An ASCII table's TNULL may be any text (the field a null holds).
+    _validate_schema_numerics(
+        name,
+        {"tnull": tnull, "tscal": tscal, "tzero": tzero},
+        ascii_table=not _is_binary_table(header_map),
+    )
     if name in columns:
         raise ColumnExistsError.for_names(
             [name],
@@ -109,19 +168,62 @@ def insert_column(
         if str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
         else "binary"
     )
+    ascii_table = table_type == "ascii"
+    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
+    # Nulls only, which have no type of their own, are the nulls of format=,
+    # else blank strings, as table.write writes them (nulls_for_format; a
+    # list went in as float64 NaN, and Arrow nulls were refused).
+    values = nulls_of_format(name, values, format, ascii_table=ascii_table)
+    if format is None and null_only_rows(values):
+        values = nulls_for_format(name, null_only_rows(values), None)
+    # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
+    # integer column): see _apply_column_nulls. A variable-length column's
+    # null is an empty cell (_vla_column_nulls).
+    values, nulls = _vla_column_nulls(name, values, format) or _split_null_cells(
+        name,
+        values,
+        _is_logical_tform(format) if format is not None else 0,
+        booleans=format is None,
+    )
+    if nulls is not None and format is None and tnull is None and not ascii_table:
+        values, nulls = _widened_for_nulls(values, nulls)
+    if format is None:
+        # The values set the column's type: a list of numbers as table.write
+        # types it, its integers exactly ([1, 2**64 - 1] went to float64 and
+        # was stored under the uint64 TZERO, so 1 read back as 0.0), and
+        # Python-list cells together ([[1, 2**64 - 1], [3]] went to float64).
+        values = typed_list_column(name, values)
     # (nrows, *cell) values are stored flat with TDIM.
     values, cell_tdim = flatten_cells(name, values, dim)
     if dim is None:
         dim = cell_tdim
 
+    scaled = _scales(tscal, tzero)
     fmt = (
         str(format).strip().upper()
         if format is not None
         else _infer_column_format_for_insert(
-            name, values, ascii_table=table_type == "ascii"
+            name, values, ascii_table=ascii_table, scaled=scaled
         )
     )
+    _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
+    values = text_bytes_for_format(values, fmt)  # (read_torch's strings)
+    check_column_kind(name, values, fmt, ascii_table=ascii_table)
+    nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
+    if nulls is not None and tnull is None and format is None:
+        # Integers with nulls that keep their integers (float64 does not
+        # hold them, or an ASCII table): under the TNULL table.write picks.
+        tnull = _picked_tnull(values, nulls, fmt, ascii_table=ascii_table)
+    if nulls is not None:
+        values = _with_null_placeholders(values, nulls, 0.0)
     normalized_values = _normalize_column_values_for_format(name, values, fmt, num_rows)
+    _check_column_codes(
+        name, normalized_values, fmt, ascii_table=ascii_table, scaled=scaled
+    )
+    if nulls is not None:
+        normalized_values = _apply_column_nulls(
+            name, normalized_values, nulls, fmt, tnull, ascii_table=ascii_table
+        )
 
     existing_data = _read_table_for_rewrite(path, target_hdu, columns)
     existing_data.update(_scaled_columns_as_stored(path, target_hdu, header_map))
@@ -164,6 +266,27 @@ def insert_column(
     _mutation_cache_barrier(path)
 
 
+def _empty_list_layout(
+    values: Any, format: Optional[str], tscal: Any, tzero: Any
+) -> tuple[Any, Optional[str], Any]:
+    """A list column of no rows (an Arrow array, a polars or pandas Series)
+    with no ``format=`` as the format and TZERO a column of cells of its
+    element dtype takes, as table.write lays it out; any other column as
+    given. It has no cell to type it: an Arrow one was refused ("object
+    dtype"), and a polars one lost its offset (uint16 read back int16)."""
+    if format is not None:
+        return values, format, tzero
+    no_rows = empty_list_column(values)
+    if no_rows is None:
+        return values, format, tzero
+    import numpy as np
+
+    fmt, offset = empty_cells_format(no_rows)
+    if tzero is None and tscal is None:
+        tzero = offset
+    return np.asarray(no_rows), fmt, tzero
+
+
 def replace_column(
     path: str,
     name: str,
@@ -177,24 +300,27 @@ def replace_column(
     tscal: Optional[float] = None,
     tzero: Optional[float] = None,
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
-    _validate_schema_numerics(name, {"tnull": tnull, "tscal": tscal, "tzero": tzero})
 
-    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(path, hdu)
+    target_hdu, header_map, columns, _tform_map = _resolve_mutable_table(
+        path, hdu, in_place=False
+    )
+    _validate_schema_numerics(
+        name,
+        {"tnull": tnull, "tscal": tscal, "tzero": tzero},
+        ascii_table=not _is_binary_table(header_map),
+    )
     if name not in columns:
         raise UnknownColumnError.for_names(
             [name], columns, path=path, hdu=target_hdu, prefix="replace_column: "
         )
 
     num_rows = _naxis2_row_count(header_map, path)
-    values, cell_tdim = flatten_cells(name, values, dim)
-    if dim is None:
-        dim = cell_tdim
-
     existing_schema = _extract_table_schema_from_header(header_map, columns)
     existing_meta = dict(existing_schema.get(name, {}))
+    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
     fmt = (
         str(format).strip().upper()
         if format is not None
@@ -205,10 +331,32 @@ def replace_column(
         if str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
         else "binary"
     )
+    ascii_table = table_type == "ascii"
+    # Nulls only take the column's format (a character, variable-length or
+    # vector column refused them).
+    values = nulls_of_format(name, values, fmt, ascii_table=ascii_table)
+    # Null cells (masked, None, Arrow / pandas / polars nulls; NaN of an
+    # integer column): see _apply_column_nulls. A variable-length column's
+    # null is an empty cell (_vla_column_nulls).
+    values, nulls = _vla_column_nulls(name, values, fmt) or _split_null_cells(
+        name, values, _is_logical_tform(fmt), booleans=not fmt
+    )
+    values, cell_tdim = flatten_cells(name, values, dim)
+    if dim is None:
+        dim = cell_tdim
     reset_scaling = False
-    if format is None and float(existing_meta.get("bzero") or 0.0) == 2.0**63:
-        # A uint64 column: keep a Python int list exact (numpy makes it float).
-        values = _exact_int_list(values)
+    # A list goes into the column as the Python numbers it holds: a list of
+    # np.uint16 was taken as a uint16 array, which put TZERO = 32768 on an
+    # E or J column it went into, or replaced a C column with a 1I one.
+    if isinstance(values, (list, tuple)):
+        import numpy as np
+
+        number = (np.integer, np.floating, np.complexfloating, np.bool_)
+        values = [v.item() if isinstance(v, number) else v for v in values]
+    # A Python int list is the array it makes, its integers exact (numpy
+    # makes [1, 2**64 - 1] float64): a uint64 one lays the column out as a
+    # uint64 array does.
+    values = _exact_int_list(values)
     if table_type == "binary" and tscal is None and tzero is None:
         layout_fmt, values, reset_scaling = _replacement_column_layout(
             name,
@@ -222,23 +370,67 @@ def replace_column(
         for key in ("bzero", "bscale", "tnull"):
             existing_meta.pop(key, None)
     if not fmt:
-        fmt = _infer_column_format_for_insert(
-            name, values, ascii_table=table_type == "ascii"
-        )
+        fmt = _infer_column_format_for_insert(name, values, ascii_table=ascii_table)
+    _check_tnull_column(name, fmt, tnull, ascii_table=ascii_table)
+    code = parse_tform(fmt).code or ""
+    if not ascii_table and code in NON_INTEGER_TFORM_CODES:
+        # Only an integer column has a TNULL: the replaced column's goes
+        # with its integer format.
+        existing_meta.pop("tnull", None)
+    if code in ("A", "L", "X"):
+        # Nor do these take a TSCALn / TZEROn (FITS 4.0 sec. 7.2.2, 7.3.2).
+        existing_meta.pop("bscale", None)
+        existing_meta.pop("bzero", None)
+    values = text_bytes_for_format(values, fmt)  # (read_torch's strings)
+    check_column_kind(name, values, fmt, ascii_table=ascii_table)
+    nulls = _column_null_cells(name, values, nulls, fmt, ascii_table=ascii_table)
+    keeps_scaling = tscal is None and tzero is None
+    if nulls is not None:
+        # A null cell's placeholder value: one of the others, else the one
+        # stored as 0 (TZERO, when the values are physical).
+        fill = float(existing_meta.get("bzero") or 0.0) if keeps_scaling else 0.0
+        values = _with_null_placeholders(values, nulls, fill)
 
-    normalized_values = _normalize_column_values_for_format(name, values, fmt, num_rows)
-    if tscal is None and tzero is None:
+    vla_dtype = None
+    info = parse_tform(fmt)
+    if info.vla and format is None and tscal is None and tzero is None:
+        # An int8 / unsigned variable-length column keeps its convention:
+        # the cells are its values (a read's dtype), stored with its TZERO.
+        if float(existing_meta.get("bscale") or 1.0) == 1.0:
+            vla_dtype = convention_dtype_of(
+                info.code, float(existing_meta.get("bzero") or 0.0)
+            )
+    normalized_values = _normalize_column_values_for_format(
+        name, values, fmt, num_rows, vla_dtype=vla_dtype
+    )
+    if keeps_scaling:
         # The column keeps its TSCAL/TZERO: values are physical, as a read
         # returns them and update_rows takes them.
-        scaling = dict(existing_meta)
-        if tnull is not None:
-            scaling["tnull"] = tnull
         normalized_values = _physical_to_stored_column(
             name,
             normalized_values,
             fmt,
-            scaling,
-            ascii_table=table_type == "ascii",
+            existing_meta,
+            ascii_table=ascii_table,
+        )
+    _check_column_codes(
+        name,
+        normalized_values,
+        fmt,
+        ascii_table=ascii_table,
+        scaled=_scales(tscal, tzero),
+    )
+    if nulls is not None:
+        # The column's TNULL, in the domain of the values the rewrite gets
+        # (the unsigned conventions': a value; any other scaled column's: a
+        # stored code).
+        normalized_values = _apply_column_nulls(
+            name,
+            normalized_values,
+            nulls,
+            fmt,
+            tnull if tnull is not None else existing_meta.get("tnull"),
+            ascii_table=ascii_table,
         )
 
     table_header = _rewrite_table_header(path, target_hdu, header_map, columns)
@@ -309,18 +501,12 @@ def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
         _atomic_replace_target,
         _invalidate_written_target,
     )
-    from .._io_engine._hdu_splice import open_fits_bytes
 
+    # A file compressed as a whole never gets here: _resolve_mutable_table
+    # refused it before the first call.
     target = os.path.realpath(path)
     with _atomic_replace_target(path, target=target) as temp_path:
-        with open(target, "rb") as probe:
-            gzipped = probe.read(2) == b"\x1f\x8b"
-        if gzipped:
-            # Edited as plain FITS; the publish gzips it again.
-            with open_fits_bytes(target) as src, open(temp_path, "xb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-        else:
-            shutil.copyfile(target, temp_path)
+        shutil.copyfile(target, temp_path)
         if not write(temp_path, True):  # pragma: no cover - widen_in_place=True
             raise RuntimeError("table row write refused on its temp copy")
     _invalidate_written_target(path, target)
@@ -331,7 +517,7 @@ def append_rows(
     rows: dict[str, Any],
     hdu: int | str = 1,
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -341,25 +527,25 @@ def append_rows(
     _reject_unknown_columns(rows, columns, path, target_hdu, "append_rows")
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
-    normalized, expected_rows = _normalize_mutation_rows(
+    scaling = _column_scaling_map(header_map, unsigned)
+    normalized, expected_rows, stored = _normalize_mutation_rows(
         rows,
         columns,
         tform_map,
         tnull_map,
         allow_partial=True,
         unsigned_dtypes=unsigned,
-        scaling=_column_scaling_map(header_map, unsigned),
+        scaling=scaling,
         binary_table=_is_binary_table(header_map),
     )
     if expected_rows <= 0:
         return
-
     data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
     _commit_rows(
         path,
         lambda target, widen: cpp.append_fits_table_rows(
-            target, target_hdu, data, widen, nulls
+            target, target_hdu, data, widen, nulls, stored
         ),
     )
     _mutation_cache_barrier(path)
@@ -373,7 +559,7 @@ def insert_rows(
     row: int,
     hdu: int | str = 1,
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -392,26 +578,26 @@ def insert_rows(
     _reject_unknown_columns(rows, columns, path, target_hdu, "insert_rows")
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
-    normalized, expected_rows = _normalize_mutation_rows(
+    scaling = _column_scaling_map(header_map, unsigned)
+    normalized, expected_rows, stored = _normalize_mutation_rows(
         rows,
         columns,
         tform_map,
         tnull_map,
         allow_partial=True,
         unsigned_dtypes=unsigned,
-        scaling=_column_scaling_map(header_map, unsigned),
+        scaling=scaling,
         binary_table=_is_binary_table(header_map),
     )
     if expected_rows <= 0:
         return
-
     start_row = row + 1
     data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
     _commit_rows(
         path,
         lambda target, widen: cpp.insert_fits_table_rows(
-            target, target_hdu, data, start_row, widen, nulls
+            target, target_hdu, data, start_row, widen, nulls, stored
         ),
     )
     _mutation_cache_barrier(path)
@@ -424,7 +610,7 @@ def delete_rows(
     *,
     hdu: int | str = 1,
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     if row_slice is None:
         # None used to mean "every row"; deleting a whole table must be asked
         # for explicitly, e.g. slice(0, None).
@@ -469,7 +655,7 @@ def update_rows(
     *,
     mmap: bool | str = "auto",
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -489,8 +675,14 @@ def update_rows(
     if num_rows == 0:
         return
 
-    normalized, expected_rows = _normalize_update_rows(
-        rows, codes, tform_map, unsigned_names, scaling
+    normalized, expected_rows, stored = _normalize_update_rows(
+        rows,
+        codes,
+        tform_map,
+        unsigned_names,
+        scaling,
+        ascii_table=not _is_binary_table(header_map),
+        tnull_map=_column_tnull_map(header_map),
     )
     if expected_rows is None:
         return
@@ -541,6 +733,7 @@ def update_rows(
         num_rows,
         mmap=mmap,
         vla_names=set(codes.vla),
+        stored=stored,
     )
 
 
@@ -554,8 +747,13 @@ def _write_row_update(
     *,
     mmap: bool | str,
     vla_names: set[str],
+    stored: list[str] | None = None,
 ) -> None:
-    """Write a validated, normalized update window (mmap writer, then CFITSIO)."""
+    """Write a validated, normalized update window (mmap writer, then CFITSIO).
+
+    ``stored`` names columns that already hold stored codes (see
+    ``_check_numeric_coercion``).
+    """
     import torchfits._C as cpp
 
     _mutation_cache_barrier(path)
@@ -599,7 +797,14 @@ def _write_row_update(
     _commit_rows(
         path,
         lambda target, widen: cpp.update_fits_table_rows(
-            target, target_hdu, normalized, start_row, num_rows, widen, nulls
+            target,
+            target_hdu,
+            normalized,
+            start_row,
+            num_rows,
+            widen,
+            nulls,
+            stored or [],
         ),
     )
     _mutation_cache_barrier(path)
@@ -611,7 +816,7 @@ def rename_columns(
     mapping: dict[str, str],
     hdu: int | str = 1,
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError("mapping must be a non-empty dictionary")
 
@@ -657,7 +862,7 @@ def drop_columns(
     columns: list[str] | tuple[str, ...],
     hdu: int | str = 1,
 ) -> None:
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     if not isinstance(columns, (list, tuple)) or not columns:
         raise ValueError("columns must be a non-empty list of column names")
 

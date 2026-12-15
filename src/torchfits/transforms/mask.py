@@ -25,7 +25,17 @@ __all__ = [
     "mask_from_nan",
     "combine_masks",
     "apply_mask",
+    "ivar_from",
+    "sigma_from",
 ]
+
+#: How a FITS uncertainty plane is stored.
+_UNCERTAINTY_KINDS = ("ivar", "variance", "sigma")
+
+
+def _check_kind(kind: str) -> None:
+    if kind not in _UNCERTAINTY_KINDS:
+        raise ValueError(f"kind must be one of {_UNCERTAINTY_KINDS}, got {kind!r}")
 
 
 def _bit_mask(bits: int | Iterable[int]) -> int:
@@ -104,6 +114,10 @@ def mask_from_dq(
             "Read the extension with its native dtype."
         )
     wide = dq.to(torch.int64)
+    if dq.dtype.is_signed and dq.element_size() < 8:
+        # Test the bits of the stored width: sign extension would set every
+        # bit above it for a negative code (int16 -1 has no bit 16).
+        wide = wide & ((1 << (8 * dq.element_size())) - 1)
     if bad_bits is None:
         # No defect list: the default is "zero is good", except when the
         # caller opts into an explicit science-good flag instead.
@@ -142,6 +156,44 @@ def mask_from_ivar(
     return ivar > float(min_ivar)
 
 
+def ivar_from(x: torch.Tensor, kind: str) -> torch.Tensor:
+    """Inverse variance from an uncertainty plane stored as *kind*.
+
+    *kind* is ``"ivar"`` (returned unchanged), ``"variance"`` or ``"sigma"``.
+    A variance (a sigma squared) that is not finite and positive gives ``0``,
+    "no data", as :func:`mask_from_ivar` reads it. This is the rule
+    ``FitsMultiBandDataset`` applies to a band's ``variance`` / ``sigma``
+    plane. Differentiable: invalid pixels get no gradient.
+    """
+    _check_kind(kind)
+    if kind == "ivar":
+        return x
+    var = x * x if kind == "sigma" else x
+    good = torch.isfinite(var) & (var > 0)
+    safe = torch.where(good, var, torch.ones_like(var))
+    return torch.where(good, 1.0 / safe, torch.zeros_like(var))
+
+
+def sigma_from(x: torch.Tensor, kind: str) -> torch.Tensor:
+    """Standard deviation from an uncertainty plane stored as *kind*.
+
+    *kind* is ``"sigma"`` (returned unchanged), ``"variance"`` (its square
+    root) or ``"ivar"`` (one over its square root). A variance or inverse
+    variance that is not finite and positive gives ``+inf``, "no
+    information" (the sigma of ``ivar = 0``), so ``torch.isfinite`` of the
+    result is its validity mask. Computed in the input dtype (a float64
+    variance cast to float32 afterwards gives the correctly rounded float32
+    square root). Differentiable: invalid pixels get no gradient.
+    """
+    _check_kind(kind)
+    if kind == "sigma":
+        return x
+    good = torch.isfinite(x) & (x > 0)
+    root = torch.sqrt(torch.where(good, x, torch.ones_like(x)))
+    out = root if kind == "variance" else 1.0 / root
+    return torch.where(good, out, torch.full_like(out, float("inf")))
+
+
 def mask_from_nan(x: torch.Tensor) -> torch.Tensor:
     """Validity mask for a flux tensor: finite values are valid."""
     return _finite(x)
@@ -177,7 +229,7 @@ def apply_mask(
     """
     if mask is None:
         return x
-    if not x.dtype.is_floating_point:
+    if not (x.dtype.is_floating_point or x.dtype.is_complex):
         x = x.to(
             torch.float32
             if x.dtype.itemsize <= 2 or x.device.type == "mps"

@@ -84,13 +84,14 @@ void validate_hdu_list_headers(nb::list hdus);
 // Write one keyword value card (not HISTORY/COMMENT): bool, str (long values
 // as LONGSTRN CONTINUE chains), int of any size, float, complex, or None for
 // an undefined value -- every value read_header produces. Throws for any
-// other type; CFITSIO failures land in *status.
+// other type; CFITSIO failures land in *status. The card replaces the first
+// card of that name, or with append=true is added after the last card.
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
-                         const char* comment, int* status);
+                         const char* comment, int* status, bool append = false);
 // Write a header card list (objects with key/value[/comment] attributes, or
 // (key, value[, comment]) tuples) to the current HDU, as write_hdu_header_cards
-// does: HISTORY/COMMENT are appended, other keys updated, structural keys
-// skipped. Needs the GIL; throws on any failure.
+// does: HISTORY/COMMENT and CONTINUE value cards are appended, other keys
+// updated, structural keys skipped. Needs the GIL; throws on any failure.
 void write_header_card_list(fitsfile* fptr, nb::handle cards);
 // Write an image HDU's header mapping (structural keys skipped), as the
 // uncompressed HDU-list writer does. Needs the GIL; throws on failure.
@@ -151,50 +152,24 @@ void evict_cached_reader(const std::string& filename);
 // Drop every thread's cached TableReaders (clear_shared_read_meta_cache).
 void evict_all_cached_readers();
 
-// Open `path` for writing, retrying if a cached READONLY handle for it was
-// registered in-process. The retry drops that handle and re-opens, so
-// read-then-mutate sequences work without the caller knowing about the cache.
-// A read in flight on another thread holds its handle until the read ends, so
-// for a writable regular file the evict-and-retry repeats with a short backoff
-// for up to kWriteOpenRetryBudget (see open_fits_for_write below).
-//
-// Known limitation, measured: CFITSIO reuses FILE_NOT_OPENED for the
-// READONLY-blocks-READWRITE refusal, so this retry also fires on any *ordinary*
-// failure to open -- a missing directory, a path that is a directory, a
-// permissions error. When the retry cannot fix the conflict, the two are
-// indistinguishable by status alone, so the failure is reported with both
-// explanations rather than CFITSIO's bare "could not open the named file",
-// which names neither. Measured: the most common cause is a *live* reader from
-// torchfits.open_table_reader(), which owns its own CFITSIO handle; eviction
-// only drops the cache, so the retry cannot release it and the write must wait
-// for the caller to close the reader.
-//
-// Throws std::runtime_error in that one case, so every caller's message improves
-// at once. Callers' `if (status != 0)` branches still handle every other status;
-// this is the only path that throws from here, and it is documented as such.
-// fits_create_file, except that a name needs_literal_disk_name() flags is
-// created with fits_create_diskfile. CFITSIO's leading '!' (replace an existing
-// file) is honoured for those names too, by removing the file first.
-inline int create_fits_file(fitsfile** fptr, const std::string& path) {
-    int status = 0;
-    *fptr = nullptr;
-    size_t i = path.find_first_not_of(' ');
-    const bool clobber = i != std::string::npos && path[i] == '!';
-    const std::string name = clobber ? path.substr(i + 1) : path;
-    if (needs_literal_disk_name(name)) {
-        if (clobber) ::unlink(name.c_str());  // ENOENT is fine, as in CFITSIO
-        fits_create_diskfile(fptr, name.c_str(), &status);
-    } else {
-        fits_create_file(fptr, path.c_str(), &status);
-    }
-    return status;
-}
+// Create `path` like fits_create_file, except that a name
+// needs_literal_disk_name() flags is created with fits_create_diskfile. CFITSIO's leading '!' (replace an existing
+// file) is honoured for those names too: the existing file is moved aside,
+// and removed only once the create has succeeded (put back otherwise), so a
+// name CFITSIO refuses (longer than FLEN_FILENAME - 1) deletes nothing. The
+// literal name follows the clobber prefix (clobber_prefix_length).
+TORCHFITS_CORE_API int create_fits_file(fitsfile** fptr, const std::string& path);
 
+// Open the file a read of `path` opens (core::open_fits_readonly): a local
+// name without a trailing [...] section is the file's literal name. Through
+// fits_open_file's extended-syntax parse, "x.fits " (trailing blanks
+// dropped), "x.fits+1" (HDU 1 of x.fits) and "file:x.fits" (x.fits) edited
+// another file than the one every read and create of the same name uses.
 inline void open_fits_readwrite_raw(fitsfile** fptr, const std::string& path, int* status) {
-    if (needs_literal_disk_name(path)) {
-        fits_open_diskfile(fptr, path.c_str(), 1 /* READWRITE */, status);
-    } else {
+    if (has_url_scheme(path) || has_cfitsio_extended_filename_syntax(path)) {
         fits_open_file(fptr, path.c_str(), 1 /* READWRITE */, status);
+    } else {
+        fits_open_diskfile(fptr, path.c_str(), 1 /* READWRITE */, status);
     }
 }
 
@@ -223,6 +198,28 @@ inline bool is_writable_regular_file(const std::string& path) {
 // costs at most this long before the conflict is reported.
 constexpr std::chrono::milliseconds kWriteOpenRetryBudget{detail::kWriteOpenRetryMs};
 
+// Open `path` for writing, retrying if a cached READONLY handle for it was
+// registered in-process. The retry drops that handle and re-opens, so
+// read-then-mutate sequences work without the caller knowing about the cache.
+// A read in flight on another thread holds its handle until the read ends, so
+// for a writable regular file the evict-and-retry repeats with a short backoff
+// for up to kWriteOpenRetryBudget.
+//
+// Known limitation, measured: CFITSIO reuses FILE_NOT_OPENED for the
+// READONLY-blocks-READWRITE refusal, so this retry also fires on any *ordinary*
+// failure to open -- a missing directory, a path that is a directory, a
+// permissions error. When the retry cannot fix the conflict, the two are
+// indistinguishable by status alone, so the failure is reported with both
+// explanations rather than CFITSIO's bare "could not open the named file",
+// which names neither. Measured: the most common cause is a *live* reader from
+// torchfits.open_table_reader(), which owns its own CFITSIO handle; eviction
+// only drops the cache, so the retry cannot release it and the write must wait
+// for the caller to close the reader.
+//
+// Throws std::runtime_error in that one case, so every caller's message improves
+// at once. Callers' `if (status != 0)` branches still handle every other status;
+// this is the only path that throws from here, and it is documented as such.
+//
 // ``wait_for_readers`` lets the retry sleep, so only a caller that runs
 // without the GIL may pass true: a reader thread needs the GIL to finish its
 // read and hand its handle back, so waiting while holding it only delays the

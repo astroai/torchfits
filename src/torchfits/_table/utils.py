@@ -39,11 +39,6 @@ def _write_header_cards_if_supported(path: str, hdu: int, hdr: Any) -> None:
     write_hdr(path, hdu, hdr)
 
 
-def _parse_tform(tform: str) -> tuple[bool, str, int]:
-    info = fits_schema.parse_tform(tform)
-    return info.vla, info.code or "", info.repeat
-
-
 def _column_tnull_map(header_map: dict[str, Any]) -> dict[str, Any]:
     return fits_schema.column_tnull_map(header_map)
 
@@ -74,21 +69,73 @@ def _require_pyarrow() -> Any:
     return pa
 
 
+def _masked_arrow_cells(pa: Any, column: Any) -> Any:
+    """An Arrow column of numbers or booleans with nulls -- flat, or of
+    fixed-size list cells (a null cell nulls each of its elements) -- as a
+    NumPy masked array of its element dtype (0 / False under the mask); None
+    for any other column."""
+    import numpy as np
+
+    typ = column.type
+    size = 0
+    if pa.types.is_fixed_size_list(typ):
+        size = typ.list_size
+        typ = typ.value_type
+    if not (
+        pa.types.is_integer(typ)
+        or pa.types.is_floating(typ)
+        or pa.types.is_boolean(typ)
+    ):
+        return None
+    fill: Any = False if pa.types.is_boolean(typ) else 0
+    dtype = np.dtype(typ.to_pandas_dtype())
+    if not size:
+        values = column.fill_null(fill).to_numpy(zero_copy_only=False)
+        mask = column.is_null().to_numpy(zero_copy_only=False)
+        return np.ma.MaskedArray(
+            np.asarray(values, dtype=dtype), mask=np.asarray(mask, dtype=bool)
+        )
+    flat = [
+        item
+        for cell in column.to_pylist()
+        for item in ([None] * size if cell is None else cell)
+    ]
+    shape = (len(column), size)
+    mask = np.array([item is None for item in flat], dtype=bool).reshape(shape)
+    data = np.array([fill if item is None else item for item in flat], dtype=dtype)
+    return np.ma.MaskedArray(data.reshape(shape), mask=mask)
+
+
 def _arrow_column_to_python(pa: Any, column: Any, name: str) -> Any:
     import numpy as np
 
     if isinstance(column, pa.ChunkedArray):
         column = column.combine_chunks()
 
-    if column.null_count:
-        raise ValueError(
-            f"Arrow column '{name}' contains nulls (not supported for FITS updates)"
-        )
+    typ = column.type
+    if pa.types.is_string(typ) or pa.types.is_large_string(typ):
+        return column.to_pylist()  # a null is a blank string
+    if pa.types.is_binary(typ) or pa.types.is_large_binary(typ):
+        return column.to_pylist()
 
-    if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
-        return column.to_pylist()
-    if pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type):
-        return column.to_pylist()
+    # A null cell element counts too: a fixed-size int32 cell [1, None] went
+    # through float64 NaN and was stored as -2147483648 with no TNULL. Nulls
+    # of numbers and booleans come back as a masked array, the null cells
+    # the row writers store as the column's null.
+    nested = (
+        pa.types.is_fixed_size_list(typ)
+        or pa.types.is_list(typ)
+        or pa.types.is_large_list(typ)
+    )
+    if column.null_count or (nested and column.flatten().null_count):
+        masked = _masked_arrow_cells(pa, column)
+        if masked is None:
+            raise ValueError(
+                f"Arrow column '{name}' contains nulls, which a FITS column of "
+                f"type {typ} cannot store"
+            )
+        return masked
+
     if pa.types.is_fixed_size_list(column.type):
         values = column.values.to_numpy(zero_copy_only=False)
         size = column.type.list_size

@@ -167,6 +167,240 @@ def test_header_cards_and_checksums_are_written_in_one_handle(tmp_path, monkeypa
     assert "calibrated" in str(torchfits.read_header(str(hdul_path), hdu=1))
 
 
+def test_header_replay_names_each_card_once(monkeypatch):
+    """The replay merges the spellings of a keyword as written_cards does,
+    less CFITSIO's standard COMMENT block, naming each card once. Merging
+    every header with named_written_cards doubled the replay of 100k
+    HISTORY cards; starting over with it at a keyword's second spelling
+    read such a header twice."""
+    import random
+
+    from torchfits import Header
+    from torchfits._hdu import card as card_module
+    from torchfits._hdu.card import named_written_cards
+    from torchfits._io_engine import _write_helpers
+
+    standard = sorted(_write_helpers._CFITSIO_STANDARD_COMMENTS)
+
+    def want(header):
+        return [
+            card
+            for name, card in named_written_cards(header.cards)
+            if not (name == "COMMENT" and str(card[1]).strip() in standard)
+        ]
+
+    plain = Header(
+        [
+            ("OBJECT", "a", "first"),
+            ("HISTORY", "h1", ""),
+            ("COMMENT", standard[0], ""),
+            ("OBJECT", "b", ""),
+            ("history", "h2", ""),
+            ("", "blank", ""),
+            *[("HISTORY", f"s{i}", "") for i in range(3)],
+        ]
+    )
+    respelled = Header(
+        [("OBJECT", "a", "first"), ("HISTORY", "h", ""), ("object", "b", "")]
+    )
+    wanted = want(plain)
+    named = []
+    written_key_name = card_module.written_key_name
+
+    def counted(key):
+        named.append(key)
+        return written_key_name(key)
+
+    monkeypatch.setattr(card_module, "written_key_name", counted)
+    monkeypatch.setattr(_write_helpers, "written_key_name", counted)
+    assert _write_helpers._replay_cards(plain) == wanted
+    assert _write_helpers._replay_cards(respelled) == [
+        ("OBJECT", "b", "first"),
+        ("HISTORY", "h", ""),
+    ]
+    assert len(named) == len(plain.cards) + len(respelled.cards)
+    monkeypatch.undo()
+
+    keys = ["OBJECT", "object", "HIERARCH OBJECT", "EXPTIME", "exptime"]
+    keys += ["HISTORY", "history", "COMMENT", "comment", "", "CONTINUE"]
+    rng = random.Random(7)
+    for _ in range(2000):
+        cards = []
+        for _ in range(rng.randint(0, 10)):
+            key = rng.choice(keys)
+            value = rng.choice(["a", "b", 1, *standard[:2]])
+            cards.append((key, value, rng.choice(["", "c1", "c2"])))
+        header = Header(cards)
+        assert _write_helpers._replay_cards(header) == (want(header) or None), cards
+
+
+def test_a_header_realigns_its_column_cards_only(monkeypatch):
+    """A header that names its columns, written reordered, has its column
+    cards renumbered in column order, and every other card as given: the
+    realign named and parsed every card of the header again, about 80 ms
+    for 100k HISTORY cards, and left TUNIT2 ahead of TUNIT1."""
+    from torchfits import Header
+    from torchfits._hdu import card as card_module
+    from torchfits._io_engine import _write_helpers
+
+    history = [("HISTORY", f"step {i}", "") for i in range(2000)]
+    header = Header(
+        [
+            ("TTYPE1", "a", ""),
+            ("TUNIT1", "m", ""),
+            ("TTYPE2", "b", ""),
+            ("TUNIT2", "s", "time"),
+            *history,
+        ]
+    )
+    named, parsed = [], []
+    written_key_name = card_module.written_key_name
+    coerce = Header._coerce_card
+
+    def counted(key):
+        named.append(key)
+        return written_key_name(key)
+
+    def counted_coerce(card):
+        parsed.append(card)
+        return coerce(card)
+
+    monkeypatch.setattr(card_module, "written_key_name", counted)
+    monkeypatch.setattr(_write_helpers, "written_key_name", counted)
+    monkeypatch.setattr(Header, "_coerce_card", staticmethod(counted_coerce))
+    aligned = _write_helpers._aligned_table_header(header, ["b", "a"])
+    monkeypatch.undo()
+    assert [tuple(card) for card in aligned.cards[:4]] == [
+        ("TTYPE1", "b", ""),
+        ("TUNIT1", "s", "time"),
+        ("TTYPE2", "a", ""),
+        ("TUNIT2", "m", ""),
+    ]
+    assert aligned.cards[4:] == header.cards[4:]
+    assert list(aligned.items()) == list(Header(list(aligned.cards)).items())
+    # A few names and parses per distinct key and column card (the naming
+    # cards are read as a header of their own), none per HISTORY card.
+    assert len(named) < 50 and len(parsed) < 10
+
+
+@pytest.mark.parametrize("how", ["table.write", "write", "to_fits", "image"])
+def test_a_written_header_is_not_parsed_again(tmp_path, monkeypatch, how):
+    """The write boundary copies a header less the cards the writer derives:
+    rebuilt card by card, each card was parsed again, about 30 ms for 100k
+    HISTORY cards (twice for TableHDU.to_fits, which merges the spellings
+    of its keys first)."""
+    from torchfits import Header
+    from torchfits.hdu import TableHDU
+
+    header = Header(
+        [("TTYPE1", "a", ""), *[("HISTORY", f"step {i}", "") for i in range(2000)]]
+    )
+    column = {"a": np.arange(3, dtype=np.int16)}
+    out = str(tmp_path / "h.fits")
+    write = {
+        "table.write": lambda: torchfits.table.write(out, column, header=header),
+        "write": lambda: torchfits.write(out, column, header=header),
+        "to_fits": lambda: TableHDU(column, header=header).to_fits(out),
+        "image": lambda: torchfits.write(
+            out, np.zeros((2, 2), np.float32), header=header
+        ),
+    }[how]
+    parsed = []
+    coerce = Header._coerce_card
+
+    def counted(card):
+        parsed.append(card)
+        return coerce(card)
+
+    monkeypatch.setattr(Header, "_coerce_card", staticmethod(counted))
+    write()
+    monkeypatch.undo()
+    assert len(parsed) < 10
+    assert (
+        torchfits.read_header(out, hdu=1 if how != "image" else 0).get_history()[-1]
+        == "step 1999"
+    )
+
+
+def _hdu_inserted(out, columns, header):
+    from torchfits.hdu import TableHDU
+
+    torchfits.write(out, np.zeros((2, 2), np.float32))
+    torchfits.insert_hdu(out, TableHDU(columns, header=header), index=1)
+
+
+def _hdu_replaced(out, columns, header):
+    from torchfits.hdu import TableHDU
+
+    torchfits.table.write(out, {"x": np.arange(3, dtype=np.int32)})
+    torchfits.replace_hdu(out, 1, TableHDU(columns, header=header))
+
+
+def _two_batches(out, columns, header):
+    with torchfits.table.writer(out, header=header) as writer:
+        writer.write(columns)
+        writer.write(columns)
+
+
+def _hdu_to_fits(out, columns, header):
+    from torchfits.hdu import TableHDU
+
+    TableHDU(columns, header=header).to_fits(out)
+
+
+def _hdu_list(out, columns, header):
+    from torchfits import Header
+    from torchfits.hdu import HDUList, TableHDU, TensorHDU
+
+    HDUList([TensorHDU(header=Header()), TableHDU(columns, header=header)]).write(out)
+
+
+_TABLE_WRITERS = {
+    "table.write": lambda o, c, h: torchfits.table.write(o, c, header=h),
+    "table.write-compress": lambda o, c, h: torchfits.table.write(
+        o, c, header=h, compress=True
+    ),
+    "write": lambda o, c, h: torchfits.write(o, c, header=h),
+    "write-compress": lambda o, c, h: torchfits.write(o, c, header=h, compress=True),
+    "table.writer": _two_batches,
+    "to_fits": _hdu_to_fits,
+    "hdulist": _hdu_list,
+    "insert-hdu": _hdu_inserted,
+    "replace-hdu": _hdu_replaced,
+}
+
+
+@pytest.mark.parametrize("how", sorted(_TABLE_WRITERS))
+def test_a_table_write_names_its_headers_columns_once(tmp_path, monkeypatch, how):
+    """A table write names its header's columns once: each writer puts the
+    header's column cards on the columns of their names, then read the
+    columns' TZEROn from the header so aligned after aligning it again,
+    which named its columns a second time (2 ms of a 30 ms write of 300
+    columns under their read header)."""
+    from torchfits._io_engine import _write_helpers
+
+    src = str(tmp_path / "src.fits")
+    unsigned = np.array([0, 1, 65535], np.uint16)
+    torchfits.table.write(src, {"a": np.arange(3, dtype=np.int16), "u": unsigned})
+    header = torchfits.read_header(src, hdu=1)
+    columns = {"u": unsigned, "a": np.arange(3, dtype=np.int16)}
+    out = str(tmp_path / "out.fits")
+    named = []
+    positions = _write_helpers._header_column_positions
+
+    def counted(header, columns):
+        named.append(list(columns))
+        return positions(header, columns)
+
+    monkeypatch.setattr(_write_helpers, "_header_column_positions", counted)
+    _TABLE_WRITERS[how](out, columns, header)
+    monkeypatch.undo()
+    assert named == [["u", "a"]]
+    back = torchfits.table.read(out, hdu=1)
+    assert back["u"].to_pylist()[:3] == [0, 1, 65535]
+    assert back["a"].to_pylist()[:3] == [0, 1, 2]
+
+
 def test_large_header_does_not_move_written_data(tmp_path):
     """Cards go in before the pixels: a header that needs several blocks is
     laid out like one written up front, and the data reads back intact."""
@@ -265,6 +499,50 @@ def test_numpy_string_columns_skip_python_str(tmp_path, monkeypatch):
     assert _strings(torchfits.table.read_torch(str(path))["s"]) == ["alpha", "be", ""]
 
 
+_UNICODE_COLUMNS = {
+    "native": np.array(["alpha", "be", ""], dtype="U5"),
+    "big-endian": np.array(["alpha", "be", ""], dtype=">U5"),
+    "little-endian": np.array(["alpha", "be", ""], dtype="<U5"),
+    "inner-nul": np.array(["a\x00b", "x", "abcd"], dtype="U4"),
+    "strided": np.array(["s00000", "s00001", "s00002", "s00003"])[::2],
+    "edges": np.array(["~" * 7, " lead", "trail ", "!"], dtype="U7"),
+    "control": np.array(["\x7f", "\x01"], dtype="U1"),  # the writer refuses
+    "empty": np.array([], dtype="U3"),
+}
+
+
+@pytest.mark.parametrize("name", list(_UNICODE_COLUMNS))
+def test_an_ascii_unicode_column_reaches_the_writer_as_its_ascii_bytes(name):
+    """The bytes the native writer gets for a numpy 'U' column are numpy's own
+    U -> S cast of it, whatever its byte order, stride or padding."""
+    from torchfits._io_engine._write_helpers import _fixed_width_strings
+
+    column = _UNICODE_COLUMNS[name]
+    fixed = _fixed_width_strings(column)
+    expected = column.astype(f"S{column.dtype.itemsize // 4}")
+    assert fixed is not None
+    assert fixed._array.dtype == expected.dtype
+    assert fixed._array.tobytes() == expected.tobytes()
+    assert fixed._fits_fixed_bytes.shape == (len(column), expected.dtype.itemsize)
+
+
+@pytest.mark.parametrize("text", ["é", "\x80", "日本", "\U0001f600"])
+def test_a_non_ascii_unicode_column_takes_the_generic_path(text):
+    from torchfits._io_engine._write_helpers import _fixed_width_strings
+
+    assert _fixed_width_strings(np.array(["ok", text])) is None
+
+
+@pytest.mark.parametrize("name", ["big-endian", "strided", "edges"])
+def test_an_ascii_unicode_column_round_trips(tmp_path, name):
+    column = _UNICODE_COLUMNS[name]
+    path = tmp_path / "u.fits"
+    torchfits.table.write(str(path), {"u": column})
+    assert _strings(torchfits.table.read_torch(str(path))["u"]) == [
+        str(v).rstrip(" ") for v in column
+    ]
+
+
 @pytest.mark.parametrize("schema", [None, {"x": {"unit": "m"}}])
 def test_table_cards_and_checksums_in_one_handle(tmp_path, monkeypatch, schema):
     def reopened(*args, **kwargs):
@@ -325,22 +603,44 @@ def test_stream_batches_and_appends_round_trip(tmp_path):
     assert back["k"].tolist() == [0, 1, 2, 3, 9, 8]
 
 
+def test_stream_looks_up_the_header_tzero_once(tmp_path, monkeypatch):
+    """table.writer works out the header's TZEROn of its columns from the
+    first batch and stores every batch under them: looked up per batch, a
+    header of many cards was searched again for every batch."""
+    from torchfits._io_engine import _write_helpers
+
+    looked_up = []
+    header_zeros = _write_helpers._header_zeros
+
+    def counted(header, columns):
+        looked_up.append(list(columns))
+        return header_zeros(header, columns)
+
+    monkeypatch.setattr(_write_helpers, "_header_zeros", counted)
+    path = str(tmp_path / "s.fits")
+    batch = {"c": np.array([0, 1, 65535], np.uint16), "x": np.arange(3.0)}
+    with torchfits.table.writer(path, header={"TZERO1": 0}) as writer:
+        for _ in range(4):
+            writer.write(batch)
+    assert looked_up == [["c", "x"]]
+    assert int(torchfits.read_header(path, hdu=1)["TZERO1"]) == 0
+    assert torchfits.table.read(path)["c"].to_pylist() == [0, 1, 65535] * 4
+
+
 @pytest.mark.parametrize("dtype", [np.uint16, np.uint32])
 def test_unsigned_column_storage_has_no_widened_temporary(dtype):
     """Uint16/uint32 columns become signed storage by a sign-bit flip
     into one output buffer (the old path built an int32/int64 copy first)."""
     import tracemalloc
 
-    from torchfits._io_engine._write_helpers import (
-        _unsigned_table_storage_for_fits_write,
-    )
+    from torchfits._io_engine._write_helpers import _convention_storage
 
     info = np.iinfo(dtype)
     values = np.linspace(0, info.max, 1_000_000).astype(dtype)
     values[-1] = info.max
     tracemalloc.start()
     try:
-        raw, _, tzero = _unsigned_table_storage_for_fits_write(values)
+        raw, _, tzero = _convention_storage(values)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()

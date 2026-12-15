@@ -40,6 +40,10 @@ restored = pipeline.inverse(processed)
 
 ![Compound Pipeline: Background Subtraction → Arcsinh Stretch → ZScale Normalization](assets/gallery/image_compose_pipeline.png)
 
+Image: the Horsehead nebula from the Digitized Sky Survey (STScI/AURA), as in
+the astropy tutorials. The figure is made by
+[`gallery_images.py`](published-examples/gallery_images.py).
+
 Corresponding script: [`example_transforms.py`](published-examples/example_transforms.py).
 
 ---
@@ -68,6 +72,10 @@ print(f"Generated RGB tensor with shape: {rgb_tensor.shape}")  # [H, W, 3]
 ![Auto RGB on IC 3418, NGC 4438, JWST SMACS 0723, and HST OPAL Jupiter](assets/gallery/rgb_sky_collage.png)
 
 Same stretch, four skies: [`example_rgb_sky.py`](published-examples/example_rgb_sky.py).
+Images: IC 3418 and NGC 4438 from the DESI Legacy Imaging Surveys DR10
+(legacysurvey.org); JWST NIRCam, SMACS 0723 (NASA, ESA, CSA, STScI; Early
+Release Observations) through the CDS hips2fits service; HST WFC3/UVIS
+Jupiter from the OPAL programme (GO 16266, PI A. Simon) through MAST.
 Why auto instead of library-default Lupton on a faint tail:
 
 ![Auto rgb versus lupton_rgb defaults on IC 3418](assets/gallery/rgb_vs_lupton_dwarf.png)
@@ -102,6 +110,9 @@ print(f"Generated RGB tensor with shape: {rgb_tensor.shape}")  # [H, W, 3]
 
 ![Lupton RGB synthesis from SDSS g/r/i filters](assets/gallery/lupton_rgb_sdss.png)
 
+Images: Sloan Digital Sky Survey g, r and i frames, reprojected onto one grid
+for the astropy visualization tutorial.
+
 Corresponding script: [`example_lupton_rgb_sdss.py`](published-examples/example_lupton_rgb_sdss.py).
 
 ---
@@ -118,19 +129,26 @@ from torchfits.transforms import AsymmetricSigmaClip, SigmaClip
 flux = torch.randn(100, dtype=torch.float32)
 
 # Symmetric rejection for 1D series (dim=(-1,))
-clipped_symmetric = SigmaClip(n_sigma=3.0, dim=(-1,))(flux)
+clipped_symmetric = SigmaClip(n_sigma=4.0, dim=(-1,))(flux)
 
-# Asymmetric rejection (e.g. strict lower clipping for dips, relaxed upper clipping for flares)
-clipped_asymmetric = AsymmetricSigmaClip(n_low=2.5, n_high=5.0, dim=(-1,))(flux)
+# Asymmetric rejection: a wide lower limit keeps transit dips, a tight upper
+# limit clips upward spikes (cosmic rays, glitches)
+clipped_asymmetric = AsymmetricSigmaClip(n_low=5.0, n_high=3.0, dim=(-1,))(flux)
 ```
+
+The figures below apply these two calls to a synthetic transit light curve
+with upward spikes.
 
 ### Symmetric Sigma Clipping
 ![Light-curve symmetric sigma clipping](assets/gallery/lightcurve_sigma_clip.png)
 
-### Asymmetric Sigma Clipping (Flare / Transit isolation)
+### Asymmetric Sigma Clipping (keep transits, clip spikes)
 ![Light-curve asymmetric sigma clipping](assets/gallery/lightcurve_asymmetric_sigma_clip.png)
 
-Corresponding script: [`example_time_series.py`](published-examples/example_time_series.py).
+Corresponding scripts: [`example_time_series.py`](published-examples/example_time_series.py)
+(a transit light curve written to and read back from a FITS table, then
+clipped) and [`gallery_tables_lc.py`](published-examples/gallery_tables_lc.py)
+(the figures).
 
 ---
 
@@ -206,7 +224,10 @@ augment = Compose([IvarNoise(0.5), ZScaleNormalize()])  # noise, then normalize
 model_input = augment(batch)
 ```
 
-To write your own transform, see
-[Writing a custom transform](api-transforms.md#writing-a-custom-transform).
+`IvarNoise` runs in the augmentation pipelines of
+[`example_ml_survey_recipes.py`](published-examples/example_ml_survey_recipes.py).
 
-Corresponding script: [`example_custom_transform.py`](published-examples/example_custom_transform.py).
+To write your own transform, see
+[Writing a custom transform](api-transforms.md#writing-a-custom-transform);
+its runnable version is
+[`example_custom_transform.py`](published-examples/example_custom_transform.py).

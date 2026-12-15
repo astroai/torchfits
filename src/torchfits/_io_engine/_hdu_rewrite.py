@@ -8,9 +8,22 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 from .._errors import HDUNotFoundError, _CodecRefusedError
+from .._int_codes import CONVENTION_OFFSET
+from .._hdu.card import named_written_cards, written_values
+from .._hdu.dataview import repeated_scale_cards
 from .._hdu.tensor_hdu import _image_geometry_keys
 from .._native_arrays import (
     LazyModule,
@@ -35,7 +48,7 @@ from ._hdu_edit import (
     _nonempty,
     _resolve_target,
 )
-from .paths import guard_fits_path
+from .paths import edit_path, guard_fits_path
 from ._hdu_splice import (
     hdu_byte_spans,
     header_has_card,
@@ -43,21 +56,24 @@ from ._hdu_splice import (
     publish_spliced,
 )
 from ._file_ops import (
-    _atomic_replace_target,
     _invalidate_path_caches,
-    _invalidate_written_target,
     _resolve_compression_algorithm,
 )
+
+# Re-exported: torchfits-harness wraps _write_hdus_uncompressed in it from here.
+from ._file_ops import _atomic_replace_target as _atomic_replace_target
 from ._tile_compression import (
     CompressionOptions,
     compression_options,
     integer_image_as_float,
     require_quantizable_image,
 )
-from .._hdu.card import _COMMENTARY_KEYS as _COMMENTARY_HEADER_KEYS
 from ._write_helpers import (
     _COMPRESSION_CARD_KEYS,
     _COMPRESSION_CARD_PREFIXES,
+    _NOT_UPDATED_KEYS,
+    _aligned_table_header,
+    _char_matrices_as_strings,
     _cpp_header_mapping,
     _filter_header_cards,
     _is_indexed_header_key,
@@ -69,14 +85,18 @@ from ._write_helpers import (
     _native_byte_order,
     _merge_fits_write_header,
     _normalize_cpp_table_data,
+    _normalize_table_input,
     _payload_replay_header,
     _prepare_unsigned_table_data_for_write,
     _preserved_table_tform_cards,
     _replay_cards,
     _table_schema_scale_header_cards,
     _write_boundary_header,
+    _without_unfit_column_cards,
     _write_header_cards_if_supported,
 )
+
+_SCALE_NAMES = frozenset({"BZERO", "BSCALE"})
 
 
 def _sanitize_header_for_compressed_write(
@@ -139,23 +159,24 @@ def _sanitize_header_for_compressed_write(
 
     source = header if isinstance(header, Header) else Header(header)
     out: Dict[str, Any] = {}
-    for card in source.cards:
-        key_str = str(card.key)
-        key_upper = key_str.upper()
+    # One card per keyword, the later spelling's value under the first key:
+    # given both, the native loop updated the keyword in place and a long
+    # value overwritten by a short one kept its LONGSTRN card.
+    # As the writer names the card: "HIERARCH ZNAXIS1" set ZNAXIS1 and
+    # reshaped the image.
+    for name, card in named_written_cards(source.cards):
         if (
-            key_upper in skip_exact
-            or key_upper in _COMMENTARY_HEADER_KEYS
-            or _is_indexed_header_key(key_upper, skip_prefix)
+            name in skip_exact
+            or name in _NOT_UPDATED_KEYS
+            or _is_indexed_header_key(name, skip_prefix)
         ):
-            continue
-        if key_str in out:
             continue
         value = card.value
         if isinstance(value, np.generic):
             value = value.item()
         if isinstance(value, bytes):
             value = value.decode("ascii")
-        out[key_str] = value
+        out[str(card.key)] = value
     return out
 
 
@@ -217,13 +238,28 @@ def _is_table_hdu_instance(hdu: Any) -> bool:
 
 
 def _image_write_header(header: Header) -> Header:
-    """Use the image's BITPIX when the source HDU stores a table of tiles."""
+    """The header to write a source HDU's stored pixels under.
+
+    A tile-compressed source gives its image's BITPIX. Of a repeated BSCALE,
+    BZERO or BLANK the writer keeps the first card: the one a tile-compressed
+    image is read with, but an image is read with the last, so only that
+    one stays.
+    """
     _, bitpix_key = _image_geometry_keys(header)
     if bitpix_key == "BITPIX":
-        return header
+        return _last_scale_cards(header)
     image_header = Header(header)
     image_header["BITPIX"] = header[bitpix_key]
     return image_header
+
+
+def _last_scale_cards(header: Header) -> Header:
+    """*header* without the cards of a repeated BSCALE / BZERO / BLANK but
+    its last."""
+    last = repeated_scale_cards(header)
+    if not last:
+        return header
+    return Header([card for card in header.cards if last.get(card.key, card) is card])
 
 
 def _image_write_payload(
@@ -274,13 +310,25 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         hasattr(hdu, "_raw_data") and hasattr(hdu, "header")
     ):
         raw_data = dict(getattr(hdu, "_raw_data", {}))
-        raw_data, schema, _ = _prepare_unsigned_table_data_for_write(raw_data)
+        # select(), drop_columns() and add_column() keep the source header:
+        # its column cards go to the columns of their names.
+        source = _aligned_table_header(hdu.header, list(raw_data))
+        # The header's TZEROn decides an unsigned column's storage, as
+        # TableHDU.to_fits (table.write) decides it. String cells are one
+        # string per row under a TDIM, as table.write stores them.
+        from .._table._cell_shape import shape_string_cells_for_write
+
+        raw_data, cell_schema = shape_string_cells_for_write(raw_data)
+        raw_data, schema, _ = _prepare_unsigned_table_data_for_write(
+            raw_data, cell_schema, header=source
+        )
         scale_cards = _table_schema_scale_header_cards(schema)
         # Source TFORMn spellings (astropy bare 'J'/'I', exotic '8X'/'PJ') are
         # re-added verbatim only for the same column with the same cell
         # layout; decoded scaled columns re-derive instead. Bit and
         # wide string spellings are laid down by the writer via the schema.
-        preserved, formats, stale = _preserved_table_tform_cards(hdu.header, raw_data)
+        preserved, formats, stale = _preserved_table_tform_cards(source, raw_data)
+        raw_data, formats = _char_matrices_as_strings(raw_data, formats)
         if formats:
             schema = {
                 name: {
@@ -292,13 +340,14 @@ def _prepare_table_hdu_for_payload(hdu: Any) -> Optional[_TableWriteProxy]:
         header = _merge_fits_write_header(
             _merge_fits_write_header(
                 _filter_header_cards(
-                    _sanitize_table_header_for_write(hdu.header), frozenset(stale)
+                    _sanitize_table_header_for_write(source), frozenset(stale)
                 ),
                 preserved,
             ),
             scale_cards,
         )
         raw_data = _normalize_cpp_table_data(raw_data, fixed_strings=True)
+        header = _without_unfit_column_cards(header, raw_data, schema, source=source)
         return _TableWriteProxy(raw_data, header, schema)
 
     return None
@@ -330,15 +379,6 @@ def _write_hdus_uncompressed(
         # "At least one writable HDU is required"; this is the same contract
         # for the branches that had drifted past it.
         raise ValueError("At least one writable HDU is required")
-    if overwrite and os.path.isfile(path):
-        with _atomic_replace_target(path) as temp_path:
-            _write_hdus_uncompressed(
-                temp_path, hdus, overwrite=False, checksum=checksum
-            )
-        # After the block: that is when the new bytes become visible.
-        _invalidate_written_target(path)
-        return
-
     payload: List[Any] = []
     for idx, hdu in enumerate(hdus):  # noqa: B007
         table_proxy = _prepare_table_hdu_for_payload(hdu)
@@ -371,15 +411,41 @@ _COMPRESSION_HEADER_PREFIXES = _COMPRESSION_CARD_PREFIXES
 
 
 def _strip_compression_cards(header: Header) -> Header:
-    """Drop CompImage Z* cards so an uncompressed rewrite cannot lie."""
+    """Drop CompImage Z* cards so an uncompressed rewrite cannot lie.
+
+    The prefixed cards are indexed (ZVAL1, ZFORM2), and only those match: a
+    keyword that just starts like one, such as ZVALUE or ZFORMAT, is the
+    user's own and stays.
+    """
+    return _filter_header_cards(
+        header, _COMPRESSION_HEADER_KEYS, _COMPRESSION_HEADER_PREFIXES
+    )
+
+
+# Cards that describe how the original pixels were stored (scaling, null
+# code, value range, checksums), stale once the data is replaced.
+_STORAGE_CARDS = (
+    "BSCALE",
+    "BZERO",
+    "BLANK",
+    "DATAMIN",
+    "DATAMAX",
+    "DATASUM",
+    "CHECKSUM",
+)
+
+
+def without_storage_cards(header: Any) -> Header:
+    """Copy of *header* without its storage and CompImage cards.
+
+    For a header kept over new data: e.g. an unsigned-convention BZERO=32768
+    replayed over different pixels makes every reader misinterpret them.
+    """
     preserved = Header(header)
-    for key in list(preserved.keys()):
-        ku = str(key).upper()
-        if ku in _COMPRESSION_HEADER_KEYS or any(
-            ku.startswith(prefix) for prefix in _COMPRESSION_HEADER_PREFIXES
-        ):
+    for key in _STORAGE_CARDS:
+        if key in preserved:
             del preserved[key]
-    return preserved
+    return _strip_compression_cards(preserved)
 
 
 def _reject_64bit_integer_tile_compression(data: Any, algorithm: str, idx: int) -> None:
@@ -389,9 +455,11 @@ def _reject_64bit_integer_tile_compression(data: Any, algorithm: str, idx: int) 
         return
     name = dtype_name(data) if hasattr(data, "dtype") else ""
     if name in ("int64", "uint64"):
+        # A uint64 image arrives as its int64 storage (BZERO = 2**63): the
+        # message names both rather than a dtype the caller did not pass.
         raise ValueError(
             "tile compression does not support 64-bit integer images "
-            f"(HDU {idx} is {name}); "
+            f"(HDU {idx} holds int64 or uint64 pixels); "
             "write uncompressed or convert to int32/float64"
         )
 
@@ -465,8 +533,11 @@ def _write_hdus_with_optional_compression(
         # A compressed FITS file uses an empty primary HDU followed by compressed
         # image extensions; skip this placeholder to avoid duplicating it.
         if _is_skippable_empty_primary(idx, hdu):
-            # Its user cards still belong on the primary the writer emits.
-            primary_header = getattr(hdu, "header", None)
+            # Its user cards still belong on the primary the writer emits,
+            # through the boundary every other header takes (the KEY_COMMENT
+            # entries of a read header went out as cards of their own).
+            given = getattr(hdu, "header", None)
+            primary_header = _write_boundary_header(given) if given else None
             continue
 
         if _is_header_only_image_hdu(hdu):
@@ -491,21 +562,26 @@ def _write_hdus_with_optional_compression(
             d: Any = hdu_dict.get("data")
             if hasattr(d, "dtype") and is_floating(d):
                 _reject_plio_float(idx)
-            scale = replay_header if replay_header is not None else {}
+            # The scale cards as written: a "bzero" or "BSCALE " card is the
+            # BZERO or BSCALE card the file gets.
+            scale = written_values(
+                replay_header if replay_header is not None else {}, _SCALE_NAMES
+            )
             if (
                 hasattr(d, "dtype")
                 and dtype_name(d) == "int16"
-                and scale.get("BZERO") == 32768
+                and scale.get("BZERO") == CONVENTION_OFFSET["I"]
                 and scale.get("BSCALE", 1) == 1
             ):
                 # PLIO only stores values in [0, 2**24): hand CFITSIO the
                 # physical uint16 pixels instead of the signed -32768 codes.
+                flip = -CONVENTION_OFFSET["I"]  # the int16 sign bit
                 if is_tensor(d):
-                    hdu_dict["data"] = (d ^ -32768).view(torch.uint16)
+                    hdu_dict["data"] = (d ^ flip).view(torch.uint16)
                 else:
                     import numpy as np
 
-                    hdu_dict["data"] = (d ^ np.int16(-32768)).view(np.uint16)
+                    hdu_dict["data"] = (d ^ np.int16(flip)).view(np.uint16)
             stored: Any = hdu_dict.get("data")
             # int8 and uint8/uint16 pixels always land in range (CFITSIO
             # offsets signed bytes itself); int16/int32 storage may not.
@@ -518,11 +594,20 @@ def _write_hdus_with_optional_compression(
                 if lo < 0 or hi >= 2**24:
                     # CFITSIO fails mid-write with a bare "error compressing
                     # image" (status 413); say why before anything is written.
+                    unsigned32 = (
+                        dtype_name(stored) == "int32"
+                        and scale.get("BZERO") == CONVENTION_OFFSET["J"]
+                        and scale.get("BSCALE", 1) == 1
+                    )
+                    note = (
+                        " (uint32 images are stored offset by -2**31)"
+                        if unsigned32
+                        else ""
+                    )
                     raise ValueError(
                         "PLIO_1 can only store pixel values 0..2**24-1, but "
-                        f"HDU {idx} holds stored values {lo}..{hi} (uint32 "
-                        "images are stored offset by -2**31); use RICE_1 or "
-                        "GZIP_1"
+                        f"HDU {idx} holds stored values {lo}..{hi}{note}; use "
+                        "RICE_1 or GZIP_1"
                     )
         if options is not None:
             data = hdu_dict["data"]
@@ -550,10 +635,34 @@ def _new_hdu_from_args(data: Any, header: Optional[Dict[str, Any]]) -> Any:
     if isinstance(data, (TableHDU, TensorHDU)):
         # Never mutate the caller's HDU: build a header-replaced copy.
         return _hdu_with_header(data, Header(header)) if header is not None else data
-    if isinstance(data, dict) and "data" not in data:
+    if isinstance(data, dict):
+        if "data" in data and set(data) <= {"data", "header"}:
+            # write() reads this dict as an image; taken as a table here it
+            # turned an image extension into a BINTABLE without a word. A
+            # dict without "data" ({"header": column} too) is a table to both.
+            raise ValueError(
+                "a dict with only a 'data' key (and 'header') is ambiguous: "
+                "write() reads it as an image. Pass the image itself (with "
+                "header=), or TableHDU({'data': ...}) for a table with a "
+                "column named 'data'"
+            )
+        # A column dict, "data" column included among others (TableHDU
+        # makes its Series and Arrow arrays the columns write() makes).
         return TableHDU(data, header=Header(header or {}))
     if is_tensor(data):
         return TensorHDU(data=data, header=Header(header or {}))
+    import numpy as np
+
+    if isinstance(data, np.ndarray) and data.dtype.names is None:
+        # A NumPy image, as write() writes one (refused here before):
+        # TensorHDU keeps the array, and an HDU is written from it as
+        # write() writes the array.
+        return TensorHDU(data=cast(Any, data), header=Header(header or {}))
+    columns = _normalize_table_input(data)
+    if columns is not data and isinstance(columns, dict):
+        # An Arrow table or batch, a pandas or polars DataFrame or an astropy
+        # Table: the table write() writes from it.
+        return TableHDU(columns, header=Header(header or {}))
     raise ValueError(f"Unsupported HDU data type: {type(data)}")
 
 
@@ -643,6 +752,7 @@ def insert_hdu(
         int_to_float=int_to_float,
     )
     new_hdu = _new_hdu_from_args(data, header)
+    path = edit_path(path)
     hdus = _file_hdus(path, len(_file_headers(path)))
     if index < 0 or index > len(hdus):
         error = HDUNotFoundError.for_request(path, index, len(hdus))
@@ -708,6 +818,7 @@ def replace_hdu(
         isinstance(data, TensorHDU) or _is_table_hdu_instance(data)
     )
     new_hdu = _new_hdu_from_args(data, header)
+    path = edit_path(path)
     headers = _file_headers(path)
     target = _resolve_target(path, headers, hdu)
 
@@ -717,19 +828,7 @@ def replace_hdu(
         # payload's storage: replaying e.g. an unsigned-convention BZERO=32768
         # over different data makes every reader misinterpret the new bytes,
         # so they are dropped and the writer emits canonical keywords.
-        preserved = Header(headers[target])
-        for stale_key in (
-            "BSCALE",
-            "BZERO",
-            "BLANK",
-            "DATAMIN",
-            "DATAMAX",
-            "DATASUM",
-            "CHECKSUM",
-        ):
-            if stale_key in preserved:
-                del preserved[stale_key]
-        preserved = _strip_compression_cards(preserved)
+        preserved = without_storage_cards(headers[target])
         if isinstance(new_hdu, TensorHDU):
             new_hdu._header = preserved
         else:

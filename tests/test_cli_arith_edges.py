@@ -323,6 +323,21 @@ def test_arith_float_image_operand_on_int64_is_exact(tmp_path):
     assert saturated == 1
 
 
+def test_arith_int64_minus_float_image_is_exact_past_2_53(tmp_path):
+    # 2**53 + 1 converts to the float64 2**53, which passed the "exact in
+    # float64" check, so 2**53 + 1 - 2**53 wrote 0 (and the negative pair 0).
+    got, saturated, frac = _frac_warned(
+        tmp_path,
+        [2**53 - 1, 2**53, 2**53 + 1, 2**53 + 2, -(2**53) - 1],
+        torch.int64,
+        "--op",
+        "sub",
+        operand=([2.0**53] * 4 + [-(2.0**53)], torch.float64),
+    )
+    assert got == [-1, 0, 1, 2, -1]
+    assert saturated == 0 and frac == 0
+
+
 def test_arith_infinite_operand_saturates(tmp_path):
     got, saturated, _ = _frac_warned(
         tmp_path, [1, -1], torch.int16, "--op", "add", "--value", "inf"
@@ -357,4 +372,24 @@ def test_arith_nan_into_integer_output_is_refused(tmp_path, capsys, argv, operan
     out = tmp_path / "out.fits"
     assert main([*args, "-o", str(out)]) == 2
     assert "NaN" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("index", ["5", "-1"])
+@pytest.mark.parametrize("flag", ["--hdu", "--hdu2"])
+def test_arith_out_of_range_hdu_is_a_usage_error(tmp_path, capsys, flag, index):
+    """An HDU past either operand's end is the same usage error (exit 2),
+    naming the operand it is missing from."""
+    from torchfits.cli.main import main
+
+    a = tmp_path / "a.fits"
+    b = tmp_path / "b.fits"
+    torchfits.write(str(a), torch.ones(2, 2))
+    torchfits.write(str(b), torch.ones(2, 2))
+    out = tmp_path / "out.fits"
+    argv = ["arith", str(a), str(b), "--op", "add", flag, index, "-o", str(out)]
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert f"HDU index {index} out of range" in err
+    assert str(b if flag == "--hdu2" else a) in err
     assert not out.exists()

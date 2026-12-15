@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from operator import itemgetter
 from typing import Any
 
 from ._repr import render_html_table
@@ -33,23 +34,48 @@ def _normalize_header_value(value: Any) -> Any:
     return value
 
 
-def _commentary_lines(value: Any) -> list[Any]:
+def _commentary_lines(value: Any, key: str = "HISTORY/COMMENT") -> list[Any]:
     """Expand a HISTORY/COMMENT payload into one text card per line.
 
-    A list/tuple unfolds into consecutive cards (the FITS way to write a
-    multi-line comment); anything else becomes a single line.  Lines are
-    ``str()``-coerced because the card is text: an int used to reach the C++
-    writer as an unchecked ``nb::cast<std::string>`` and fail with an opaque
-    ``std::bad_cast``.  ``None`` is kept, since the writer substitutes the card
-    comment for it (``Header["HISTORY"] = (None, "comment")``).
+    A list/tuple or a numpy array unfolds into consecutive cards (the FITS
+    way to write a multi-line comment); anything else becomes a single line.
+    Lines are ``str()``-coerced because the card is text: an int used to
+    reach the C++ writer as an unchecked ``nb::cast<std::string>`` and fail
+    with an opaque ``std::bad_cast``.  ``None`` is kept, since the writer
+    substitutes the card comment for it (``Header["HISTORY"] = (None,
+    "comment")``).  Bytes are refused, as for any other key: ``str()`` wrote
+    their repr (``"b'...'"``) as the text.
     """
+    if type(value) is str:
+        return [value]
     if isinstance(value, (list, tuple)):
         lines: list[Any] = []
         for item in value:
-            lines.extend(_commentary_lines(item))
+            lines.extend(_commentary_lines(item, key))
         return lines
     norm = _normalize_header_value(value)
+    if isinstance(norm, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"{key} text must be a str, got {type(value).__name__}: decode it first"
+        )
+    if type(norm).__module__ == "numpy" and hasattr(norm, "tolist"):
+        # An array of lines (0-d arrays are scalars by now): str() wrote
+        # its repr, "['step 1' 'step 2']", as one line.
+        return _commentary_lines(norm.tolist(), key)
     return [norm if norm is None else str(norm)]
+
+
+def _value_and_comment(value: Any) -> tuple[Any, str]:
+    """The value and comment a mapping entry gives its card.
+
+    A 2-tuple is ``(value, comment)``, under HISTORY/COMMENT too (only a
+    list or a longer tuple is several lines). A ``None`` comment is no
+    comment: ``str(None)`` wrote the text "None".
+    """
+    if isinstance(value, tuple) and len(value) == 2:
+        card_value, comment = value
+        return card_value, "" if comment is None else str(comment)
+    return value, ""
 
 
 class Header(dict[str, Any]):
@@ -63,16 +89,9 @@ class Header(dict[str, Any]):
                     self._append_card(card, update_mapping=True, bump=False)
             elif isinstance(cards, dict):
                 for k, v in cards.items():
-                    if (
-                        not isinstance(v, (str, bytes))
-                        and isinstance(v, tuple)
-                        and len(v) == 2
-                    ):
-                        value, comment = v
-                    else:
-                        value = v
-                        comment = ""
-                    self._set_card(str(k), value, str(comment), bump=False)
+                    key = str(k)
+                    value, comment = _value_and_comment(v)
+                    self._set_card(key, value, comment, bump=False)
             elif isinstance(cards, (list, tuple)):
                 # One path for tuples and Card-likes alike: the mapping update
                 # goes through _set_mapping_for_card, so a header built here and
@@ -99,6 +118,16 @@ class Header(dict[str, Any]):
                         )
                     else:
                         parsed = self._coerce_card(card)
+                    if parsed.key in _COMMENTARY_KEYS and type(parsed.value) is not str:
+                        # A list of lines or a number: one text card per
+                        # line, as append() and the dict form write them (the
+                        # writers refused such a card's value).
+                        lines = _commentary_lines(parsed.value, parsed.key)
+                        for line in lines:
+                            card_list.append(Card(parsed.key, line, parsed.comment))
+                        if lines:
+                            set_mapping(parsed.key, lines[-1])
+                        continue
                     card_list.append(parsed)
                     # Commentary keys map to their latest line, value keys to
                     # their first occurrence (see _set_mapping_for_card).
@@ -133,6 +162,31 @@ class Header(dict[str, Any]):
         dict.update(new, self)
         new._version = 0
         new._cards = list(self._cards)
+        return new
+
+    @classmethod
+    def _from_cards(cls, cards: list[Card]) -> "Header":
+        """``Header(cards)`` for *cards* taken from Headers, whose keys, values
+        and comments are normalized already: the same cards and mapping,
+        built without parsing each card again (100k HISTORY cards: about 8 ms
+        instead of 35). *cards* becomes the header's card list.
+        """
+        new = cls.__new__(cls)
+        new._version = 0
+        new._cards = cards
+        pairs = itemgetter(0, 1)
+        # As __init__ maps them, in the order of their first cards: a value
+        # keyword to its first card's value, HISTORY and COMMENT to their
+        # latest line.
+        latest = dict(map(pairs, cards))
+        first = dict(map(pairs, reversed(cards)))
+        dict.update(
+            new,
+            {
+                key: value if key in _COMMENTARY_KEYS else first[key]
+                for key, value in latest.items()
+            },
+        )
         return new
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "Header":
@@ -171,16 +225,9 @@ class Header(dict[str, Any]):
         raise KeywordNotFoundError.for_keys([key], self.keys())
 
     def __setitem__(self, key: str, value: Any) -> None:
-        if (
-            not isinstance(value, (str, bytes))
-            and isinstance(value, tuple)
-            and len(value) == 2
-        ):
-            card_value, comment = value
-        else:
-            card_value = value
-            comment = ""
-        self._set_card(str(key), card_value, str(comment), bump=False)
+        key_s = str(key)
+        card_value, comment = _value_and_comment(value)
+        self._set_card(key_s, card_value, comment, bump=False)
         self._version += 1
 
     def __delitem__(self, key: str) -> None:
@@ -208,16 +255,9 @@ class Header(dict[str, Any]):
         plain.update(kwargs)
         self._update_from_cards(cardwise)
         for key, value in plain.items():
-            if (
-                not isinstance(value, (str, bytes))
-                and isinstance(value, tuple)
-                and len(value) == 2
-            ):
-                card_value, comment = value
-            else:
-                card_value = value
-                comment = ""
-            self._set_card(str(key), card_value, str(comment), bump=False)
+            key_s = str(key)
+            card_value, comment = _value_and_comment(value)
+            self._set_card(key_s, card_value, comment, bump=False)
         if cardwise or plain:
             self._version += 1
 
@@ -304,8 +344,13 @@ class Header(dict[str, Any]):
         parsed = self._coerce_card(card)
         if parsed.key in _COMMENTARY_KEYS:
             at = int(index)
-            for offset, line in enumerate(_commentary_lines(parsed.value)):
-                self._cards.insert(at + offset, Card(parsed.key, line, parsed.comment))
+            # One slice insert keeps the lines in order at a negative index
+            # too: inserting at ``at + offset`` one by one put the second
+            # line of ``insert(-1, ...)`` at index 0.
+            self._cards[at:at] = [
+                Card(parsed.key, line, parsed.comment)
+                for line in _commentary_lines(parsed.value, parsed.key)
+            ]
             self._rebuild_mapping_for_key(parsed.key)
             self._version += 1
             return
@@ -350,10 +395,22 @@ class Header(dict[str, Any]):
     @staticmethod
     def _coerce_card(card: Card | tuple[str, Any] | tuple[str, Any, str]) -> Card:
         if isinstance(card, Card):
-            # Normalize Card values that may hold numpy scalars.
-            norm = _normalize_header_value(card.value)
-            if norm is not card.value:
-                return Card(card.key, norm, card.comment)
+            # As a (key, value, comment) tuple is read: a numpy scalar value
+            # becomes a Python scalar, and a None or non-str comment or key
+            # text (the native writers cast each to a C++ string, so
+            # Card("OBJECT", "M31", None) failed with std::bad_cast).
+            key, value, comment = card
+            norm = _normalize_header_value(value)
+            key_s = key if type(key) is str else str(key)
+            comment_s = (
+                ""
+                if comment is None
+                else comment
+                if type(comment) is str
+                else str(comment)
+            )
+            if norm is not value or key_s is not key or comment_s is not comment:
+                return Card(key_s, norm, comment_s)
             return card
         if not isinstance(card, (list, tuple)):
             raise TypeError("card must be a Card or tuple")
@@ -381,7 +438,7 @@ class Header(dict[str, Any]):
 
     def _set_card(self, key: str, value: Any, comment: str, *, bump: bool) -> None:
         if key in _COMMENTARY_KEYS:
-            for line in _commentary_lines(value):
+            for line in _commentary_lines(value, key):
                 self._append_card(
                     Card(key, line, comment), update_mapping=True, bump=bump
                 )
@@ -527,6 +584,61 @@ def _header_flag(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().upper() in {"T", "TRUE"}
     return False
+
+
+def decompressed_image_header(header: Header) -> Header:
+    """The image header of a tile-compressed HDU, as funpack restores it.
+
+    A tile-compressed image is stored as a ``BINTABLE`` of tiles: its
+    ``BITPIX``/``NAXISn`` describe the tile table and the image's own live in
+    ``ZBITPIX``/``ZNAXISn`` (FITS 4.0 section 10.1). The result has
+    ``XTENSION = 'IMAGE'``, ``BITPIX = ZBITPIX``, ``NAXISn = ZNAXISn``,
+    ``PCOUNT = 0`` and ``GCOUNT = 1``, then every other card in order except
+    the table and compression cards (CFITSIO ``imcomp_copy_comp2img``, the
+    rule the decoded cache uses) and the default ``EXTNAME =
+    'COMPRESSED_IMAGE'``; ``ZHECKSUM``/``ZDATASUM`` come back as
+    ``CHECKSUM``/``DATASUM``. A header without ``ZIMAGE = T`` is returned as
+    a copy. Raises ``ValueError`` when ``ZBITPIX`` or a ``ZNAXISn`` is
+    missing or not an integer.
+    """
+    if not _header_flag(header.get("ZIMAGE")):
+        return Header(header)
+    from .._decoded import _dropped
+
+    try:
+        bitpix = int(header["ZBITPIX"])
+        naxis = int(header["ZNAXIS"])
+        axes = [int(header[f"ZNAXIS{axis}"]) for axis in range(1, naxis + 1)]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"tile-compressed HDU without valid ZBITPIX/ZNAXISn cards ({exc})"
+        ) from None
+    cards = [
+        Card("XTENSION", "IMAGE", "IMAGE extension"),
+        Card("BITPIX", bitpix, "number of bits per data pixel"),
+        Card("NAXIS", naxis, "number of data axes"),
+    ]
+    cards += [
+        Card(f"NAXIS{axis}", length, f"length of data axis {axis}")
+        for axis, length in enumerate(axes, start=1)
+    ]
+    cards += [
+        Card("PCOUNT", 0, "required keyword; must = 0"),
+        Card("GCOUNT", 1, "required keyword; must = 1"),
+    ]
+    restored = {"ZHECKSUM": "CHECKSUM", "ZDATASUM": "DATASUM"}
+    sums = []
+    for card in header.cards:
+        key = str(card.key)
+        if key in restored:
+            sums.append(Card(restored[key], card.value, card.comment))
+            continue
+        if _dropped(key):
+            continue
+        if key == "EXTNAME" and str(card.value).strip() == "COMPRESSED_IMAGE":
+            continue
+        cards.append(card)
+    return Header(cards + sums)
 
 
 def merge_inherited(primary: Any, extension: Header) -> Header:

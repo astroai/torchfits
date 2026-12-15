@@ -21,6 +21,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import threading
 import urllib.parse
 from datetime import timedelta
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from torchfits import _posix
+from torchfits._io_engine.paths import cfitsio_open_name
 from .base import (
     O_CLOEXEC,
     O_NOFOLLOW,
@@ -41,7 +43,9 @@ from .base import (
     SourceVersion,
     TransientFetchError,
     durable,
+    write_resume_state,
     env_snapshot,
+    redact_uri,
     scrub_secrets,
 )
 
@@ -76,7 +80,7 @@ _stores_lock = threading.Lock()
 def is_object_store_url(path: str) -> bool:
     if not isinstance(path, str):
         return False
-    scheme, sep, rest = path.partition("://")
+    scheme, sep, rest = cfitsio_open_name(path).partition("://")
     return bool(sep) and bool(rest) and scheme.lower() in OBJECT_STORE_SCHEMES
 
 
@@ -142,11 +146,24 @@ def _credential_fingerprint() -> str:
 def _split_url(uri: str) -> tuple[str, str, str]:
     parts = urllib.parse.urlsplit(uri)
     scheme = parts.scheme.lower()
-    bucket = parts.netloc
+    # "user:secret@bucket": the bucket is after the userinfo, which names
+    # no part of the object (credentials come from the store's chain) and
+    # must not reach a store name, a cache key or a message.
+    bucket = parts.netloc.rpartition("@")[2]
     key = urllib.parse.unquote(parts.path.lstrip("/"))
     if not bucket or not key:
-        raise ValueError(f"{uri}: expected {scheme}://<bucket>/<key>")
+        raise ValueError(f"{redact_uri(uri)}: expected {scheme}://<bucket>/<key>")
     return scheme, bucket, key
+
+
+def _version_param(uri: str) -> str | None:
+    """The object version a URL selects (S3 ``versionId``, Azure
+    ``versionid``), or ``None`` for the latest."""
+    query = urllib.parse.urlsplit(uri).query
+    for name, value in urllib.parse.parse_qsl(query, keep_blank_values=True):
+        if name.lower() == "versionid" and value:
+            return value
+    return None
 
 
 _ALLOW_HTTP_ENV = {
@@ -201,6 +218,18 @@ def _store_for(scheme: str, bucket: str) -> Any:
     return store
 
 
+_AUTH_STATUSES = ("401", "403")
+_TRANSIENT_STATUSES = ("429", "500", "502", "503", "504")
+
+
+def _has_status(text: str, codes: tuple[str, ...]) -> bool:
+    """*text* names one of the HTTP status *codes* as a number of its own:
+    "offset 4012" or "got 1500 bytes" name none."""
+    return any(
+        re.search(rf"(?<![0-9]){code}(?![0-9])", text) is not None for code in codes
+    )
+
+
 def _map_error(exc: BaseException, shown: str) -> OSError:
     """Typed, secret-free error for an obstore failure."""
     obx: Any
@@ -239,10 +268,8 @@ def _map_error(exc: BaseException, shown: str) -> OSError:
             "accessdenied",
             "access denied",
             "forbidden",
-            "403",
-            "401",
         )
-    ):
+    ) or _has_status(text, _AUTH_STATUSES):
         return SourceAuthError(message)
     if any(
         marker in text
@@ -256,17 +283,12 @@ def _map_error(exc: BaseException, shown: str) -> OSError:
             "slow down",
             "throttl",
             "too many requests",
-            "429",
-            "500",
-            "502",
-            "503",
-            "504",
             "server error",
             "incomplete",
             "unexpected eof",
             "error decoding response body",
         )
-    ):
+    ) or _has_status(text, _TRANSIENT_STATUSES):
         return TransientFetchError(message)
     return OSError(message)
 
@@ -287,11 +309,15 @@ class ObjectStoreSource(Source):
     def __init__(self, uri: str) -> None:
         super().__init__(uri)
         self.scheme, self.bucket, self.key = _split_url(uri)
+        self.version = _version_param(uri)
 
     @property
     def cache_key(self) -> str:
         scheme = "s3" if self.scheme == "s3a" else self.scheme
-        return f"{scheme}://{self.bucket}/{self.key}"
+        key = f"{scheme}://{self.bucket}/{self.key}"
+        if self.version is not None:
+            key += "?versionId=" + urllib.parse.quote(self.version, safe="")
+        return key
 
     @property
     def display(self) -> str:
@@ -337,22 +363,37 @@ class ObjectStoreSource(Source):
     def stat(self) -> SourceVersion:
         obs = obstore_module()
         try:
-            return _version_from_meta(obs.head(self._store(), self.key))
+            return _version_from_meta(self._head_meta(obs))
         except Exception as exc:
             raise _map_error(exc, self.display) from None
+
+    def _head_meta(self, obs: Any) -> Any:
+        """The object's metadata (of the version the URL selects)."""
+        if self.version is None:
+            return obs.head(self._store(), self.key)
+        options = {"head": True, "version": self.version}
+        return obs.get(self._store(), self.key, options=options).meta
 
     def read_range(self, offset: int, length: int) -> bytes:
         if length <= 0:
             return b""
         obs = obstore_module()
+        options = self._options(None, (offset, offset + length))
         try:
-            return bytes(
-                obs.get_range(self._store(), self.key, start=offset, length=length)
-            )
+            return bytes(obs.get(self._store(), self.key, options=options).bytes())
         except Exception as exc:
-            if "range" in str(exc).lower() and offset > 0:
+            if "range" in str(exc).lower() and offset > 0 and self._at_end(offset):
                 return b""  # start at/after EOF
             raise _map_error(exc, self.display) from None
+
+    def _at_end(self, offset: int) -> bool:
+        """*offset* is at or past the end of the object (a range error
+        there means "nothing left", anywhere else a failed read)."""
+        try:
+            size = self.stat().size
+        except OSError:
+            return False
+        return size is not None and offset >= size
 
     def download(
         self,
@@ -407,7 +448,7 @@ class ObjectStoreSource(Source):
         if size > PARALLEL_MIN_BYTES:
             # Resume state only where a retry would otherwise refetch parts;
             # a one-request object simply restarts.
-            meta_path.write_text(json.dumps({"etag": etag}))
+            write_resume_state(meta_path, json.dumps({"etag": etag}))
         if start == 0:
             # A new file, never one cut to length 0: ext4 writes a file
             # truncated to 0 back to disk at close() (auto_da_alloc).
@@ -441,6 +482,8 @@ class ObjectStoreSource(Source):
         options: dict[str, Any] = {"range": rng}
         if etag:
             options["if_match"] = etag
+        if self.version is not None:
+            options["version"] = self.version
         return options
 
     def _write(

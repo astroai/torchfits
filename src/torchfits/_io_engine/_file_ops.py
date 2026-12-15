@@ -17,8 +17,10 @@ from collections.abc import Iterator
 from typing import Optional, Union
 
 from torchfits import _posix
+from torchfits._compression import STREAMED, open_wrapped, sniff
 from torchfits._env import durable
 from .caches import invalidate_path_caches as _invalidate_io_path_caches
+from .paths import refuse_clobber_prefix
 
 
 def _invalidate_path_caches(path: str) -> None:
@@ -31,7 +33,11 @@ def _invalidate_path_caches(path: str) -> None:
 
 @contextlib.contextmanager
 def _atomic_replace_target(
-    path: str, *, gzip_gz: bool = True, target: Optional[str] = None
+    path: str,
+    *,
+    gzip_gz: bool = True,
+    target: Optional[str] = None,
+    keep_gzip_body: bool = True,
 ) -> Iterator[str]:
     """Yield a temp path that is ``os.replace``d over ``path`` on clean exit.
 
@@ -49,11 +55,15 @@ def _atomic_replace_target(
     realpath, so a symlinked target keeps its symlink and only the file it
     points to is replaced; the target's mode is carried over. A '.gz' target
     gets the temp gzip-compressed (FITS writers); ``gzip_gz=False`` publishes
-    the bytes as written, for writers of other formats.
+    the bytes as written, for writers of other formats. An edit of a gzip- or
+    bzip2-compressed file under any name (``x.fits``, a ``.gz`` symlink to
+    such a file) keeps that compression; ``keep_gzip_body=False`` is for a
+    whole-file overwrite, whose new contents do not inherit the old file's
+    wrapping.
 
-    This is the single copy of the recipe:
-    ``atomic_write_target`` (below), ``_hdu_rewrite._write_hdus_uncompressed``
-    and ``_hdu_splice.publish_spliced`` all route through it, so a fix to
+    This is the single copy of the recipe: ``atomic_write_target`` (below)
+    and the edits that rewrite a file (``_hdu_splice.publish_spliced``, the
+    header, pixel and table-row rewrites) all route through it, so a fix to
     the window cannot reach one site and miss the others.
 
     Callers must invalidate the path caches *after* the block -- see
@@ -65,11 +75,14 @@ def _atomic_replace_target(
     target_stat = os.stat(target)
     _require_regular_target(target_stat.st_mode, path)
     original_mode = stat.S_IMODE(target_stat.st_mode)
+    wrapper = _body_wrapper(target) if gzip_gz and keep_gzip_body else None
     temp_path = _sibling_temp_path(target)
     publish = temp_path
     try:
         yield temp_path
-        publish = _publishable_temp(temp_path, target) if gzip_gz else temp_path
+        publish = (
+            _publishable_temp(temp_path, target, wrapper) if gzip_gz else temp_path
+        )
         os.chmod(publish, original_mode)
         durable = _sync_before_publish(publish)
         _publish_over(publish, target)
@@ -169,8 +182,9 @@ def _after_publish(target: str, durable: bool) -> None:
 
 
 # ``_sibling_temp_path`` names; the 16 hex digits make a user file unlikely
-# to match. ``.gz`` is the gzip-wrapped variant from ``_publishable_temp``.
-_TEMP_NAME = re.compile(r"\..+\.[0-9a-f]{16}\.tmp\.fits(?:\.gz)?\Z")
+# to match. ``.gz`` and ``.bz2`` are the wrapped variants from
+# ``_publishable_temp``.
+_TEMP_NAME = re.compile(r"\..+\.[0-9a-f]{16}\.tmp\.fits(?:\.gz|\.bz2)?\Z")
 STALE_TEMP_AGE_S = 24 * 3600.0
 _reclaimed_dirs: set[str] = set()
 
@@ -217,7 +231,8 @@ def _sibling_temp_path(target: str) -> str:
 
     The temp file is always plain FITS (no '.gz' anywhere in its name, which
     CFITSIO would act on) so header-card replay and checksums can reopen it
-    for writing; ``_publishable_temp`` gzips it for a '.gz' target.
+    for writing; ``_publishable_temp`` compresses it for a '.gz' target or a
+    compressed file's edit.
     """
     target_dir = os.path.dirname(target) or "."
     stem = os.path.basename(target).replace(".gz", "-gz")
@@ -231,20 +246,37 @@ def _sibling_temp_path(target: str) -> str:
             return temp_path
 
 
-def _publishable_temp(temp_path: str, target: str) -> str:
-    """The finished temp file to publish at ``target``: gzip-compressed when
-    the target is named '.gz', so an overwritten or edited x.fits.gz stays
-    gzip instead of becoming plain FITS under a '.gz' name."""
-    if not target.lower().endswith(".gz"):
-        return temp_path
-    import gzip
+def _body_wrapper(path: str) -> Optional[str]:
+    """``"gzip"`` or ``"bzip2"`` when the file at *path* is compressed whole
+    with it, else None (also when it cannot be read)."""
+    try:
+        wrapper = sniff(path)
+    except OSError:
+        return None
+    return wrapper if wrapper in STREAMED else None
+
+
+def _publishable_temp(
+    temp_path: str, target: str, wrapper: Optional[str] = None
+) -> str:
+    """The finished temp file to publish at ``target``: compressed with
+    *wrapper* (``"gzip"`` or ``"bzip2"``, the compression of the file it
+    replaces), or gzip-compressed when the target is named '.gz', so an
+    edited x.fits.bz2 or an overwritten x.fits.gz keeps its compression
+    instead of becoming plain FITS under a compressed name."""
+    if wrapper is None:
+        if not target.lower().endswith(".gz"):
+            return temp_path
+        wrapper = "gzip"
     import shutil
 
-    gz_path = temp_path + ".gz"
-    with open(temp_path, "rb") as src, gzip.open(gz_path, "wb") as dst:
+    packed_path = temp_path + (".gz" if wrapper == "gzip" else ".bz2")
+    packed = open_wrapped(packed_path, wrapper, "wb")
+    assert packed is not None
+    with open(temp_path, "rb") as src, packed as dst:
         shutil.copyfileobj(src, dst)
     os.unlink(temp_path)
-    return gz_path
+    return packed_path
 
 
 @contextlib.contextmanager
@@ -318,10 +350,18 @@ def atomic_write_target(
     A missing or read-only parent directory is reported up front, naming the
     directory (CFITSIO's "failed to create new file (already exists?)" named
     the temp file instead).
+
+    A leading ``!`` is refused for every writer, library or CLI: to CFITSIO
+    it means "replace the file named after it", which torchfits spells
+    ``overwrite=True``. An edit of an existing file publishes through
+    ``_atomic_replace_target`` instead, since it opens such a name literally.
     """
+    refuse_clobber_prefix(path, "" if overwrite else "; pass overwrite=True instead.")
     _require_writable_parent(path, target)
     if overwrite and os.path.exists(path):
-        with _atomic_replace_target(path, gzip_gz=gzip_gz, target=target) as temp_path:
+        with _atomic_replace_target(
+            path, gzip_gz=gzip_gz, target=target, keep_gzip_body=False
+        ) as temp_path:
             yield temp_path
         return
 

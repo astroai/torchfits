@@ -158,7 +158,7 @@ def _transform_one(
 ) -> None:
     import torch
 
-    from torchfits._io_engine._hdu_rewrite import _strip_compression_cards
+    from torchfits._io_engine._hdu_rewrite import without_storage_cards
 
     input_path, output_path = pair
     try:
@@ -166,7 +166,9 @@ def _transform_one(
         if not isinstance(tensor, torch.Tensor):
             raise IoError(f"{input_path}:{hdu} read_tensor did not return a tensor")
         if not tensor.is_floating_point():
-            tensor = tensor.float()
+            # float32 holds every 8- and 16-bit integer, not int32 16777217.
+            wide = tensor.element_size() > 2
+            tensor = tensor.to(torch.float64 if wide else torch.float32)
         header = torchfits.read_header(input_path, hdu)
         result = transform(tensor)
         if not isinstance(result, torch.Tensor):
@@ -176,20 +178,7 @@ def _transform_one(
             # drop storage-convention keys that describe the ORIGINAL payload
             # and would make readers misinterpret the transformed bytes
             # (same rule as _hdu_rewrite.replace_hdu's preserve path).
-            preserved = Header(header)
-            for stale_key in (
-                "BSCALE",
-                "BZERO",
-                "BLANK",
-                "DATAMIN",
-                "DATAMAX",
-                "DATASUM",
-                "CHECKSUM",
-            ):
-                if stale_key in preserved:
-                    del preserved[stale_key]
-            preserved = _strip_compression_cards(preserved)
-            header = preserved
+            header = without_storage_cards(header)
         if not _keeps_bunit(name, transform) and "BUNIT" in header:
             # Normalized or stretched values are no longer in BUNIT.
             header = Header(header)

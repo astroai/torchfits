@@ -66,9 +66,74 @@ def test_open_source_dispatch(uri, kind):
     assert isinstance(open_source(uri), kind)
 
 
+@pytest.mark.parametrize(
+    ("uri", "kind"),
+    [
+        (" https://example.com/a.fits", HttpSource),
+        ("\thttp://example.com/a.fits\n", HttpSource),
+        (" s3://bucket/a.fits", ObjectStoreSource),
+        (" vos:alice/a.fits", VosSource),
+    ],
+)
+def test_open_source_strips_whitespace_around_a_url(uri, kind):
+    """``" https://example.com/a.fits"`` raised UnsupportedURLSchemeError for
+    scheme 'https': the whitespace is not part of the URL."""
+    source = open_source(uri)
+    assert isinstance(source, kind)
+    assert source.uri == uri.strip()
+
+
 def test_s3a_and_s3_share_one_cache_key():
     assert open_source("s3a://b/k.fits").cache_key == "s3://b/k.fits"
     assert open_source("s3://b/k.fits").cache_key == "s3://b/k.fits"
+
+
+def test_object_store_version_id_selects_the_version(tmp_path, monkeypatch):
+    """``s3://bucket/data.fits?versionId=7`` downloaded the latest object
+    (b'LATE'): get was called on data.fits with ``{'range': (0, 33554432)}``
+    and no version id, under the cache key of the unversioned URL."""
+    import sys
+    import types
+
+    calls: list[tuple[str, dict]] = []
+
+    class Result:
+        def __init__(self, options):
+            body = b"SEVN" if options.get("version") == "7" else b"LATE"
+            self.meta = {"size": 4, "e_tag": "etag-" + body.decode()}
+            self.body = b"" if options.get("head") else body
+
+        def bytes(self):
+            return self.body
+
+        def stream(self, min_chunk_size=1):
+            yield self.body
+
+    def get(store, key, options=None):
+        calls.append((key, dict(options or {})))
+        return Result(options or {})
+
+    def latest_only(*args, **kwargs):
+        raise AssertionError("head/get_range cannot select a version")
+
+    fake = types.ModuleType("obstore")
+    fake.get = get  # type: ignore[attr-defined]
+    fake.head = latest_only  # type: ignore[attr-defined]
+    fake.get_range = latest_only  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "obstore", fake)
+    monkeypatch.setattr(ObjectStoreSource, "_store", lambda self: object())
+    source = ObjectStoreSource("s3://bucket/data.fits?versionId=7")
+    assert source.key == "data.fits"
+    assert source.cache_key == "s3://bucket/data.fits?versionId=7"
+    assert source.cache_key != ObjectStoreSource("s3://bucket/data.fits").cache_key
+    tmp = tmp_path / "ver.partial"
+    source.download(tmp)
+    assert tmp.read_bytes() == b"SEVN"
+    assert calls[-1] == ("data.fits", {"range": (0, 33554432), "version": "7"})
+    assert source.stat().tag == "etag-SEVN"
+    assert calls[-1][1] == {"head": True, "version": "7"}
+    assert source.read_range(1, 2) == b"SEVN"  # the fake ignores the range
+    assert calls[-1][1] == {"range": (1, 3), "version": "7"}
 
 
 def test_plain_urls_keep_their_cache_key():
@@ -118,6 +183,59 @@ def test_content_selecting_query_parameters_stay_in_the_cache_key(monkeypatch):
     assert canonical_cache_key(a) == "https://svc.example/download"
 
 
+def test_dropping_a_signature_keeps_the_query_as_spelled(tmp_path, monkeypatch):
+    """``file=a%20b`` and ``file=a+b`` are two spellings a server may tell
+    apart: dropping the signature re-encoded both to ``file=a+b``, and
+    ensure() of the second URL returned AAAAAAAA from the first body with
+    fetched False."""
+    import http.server
+    import threading
+
+    from torchfits import http_util
+
+    header = _fits_bytes(8)[:2880]
+    bodies = {
+        True: header + b"A" * 8 + b"\0" * 2872,
+        False: header + b"B" * 8 + b"\0" * 2872,
+    }
+    hits: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server API
+            hits.append(self.path)
+            body = bodies["a%20b" in self.path]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", '"v"')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(http_util, "_is_blocked_ip", lambda ip: False)
+    base = f"http://127.0.0.1:{server.server_port}/a.fits"
+    u1 = f"{base}?file=a%20b&X-Amz-Signature=sig1&X-Amz-Credential=AKIA"
+    u2 = f"{base}?file=a+b&X-Amz-Signature=sig2&X-Amz-Credential=AKIA"
+    assert canonical_cache_key(u1) == f"{base}?file=a%20b"
+    assert canonical_cache_key(u2) == f"{base}?file=a+b"
+    try:
+        p1, f1 = _cache_store.ensure(HttpSource(u1), cache_dir=tmp_path)
+        p2, f2 = _cache_store.ensure(HttpSource(u2), cache_dir=tmp_path)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert (f1, f2) == (True, True)
+    assert len(hits) == 2
+    assert p1.read_bytes()[2880:2888] == b"AAAAAAAA"
+    assert p2.read_bytes()[2880:2888] == b"BBBBBBBB"
+    # A re-signed URL is still the same object.
+    resigned = u1.replace("sig1", "sig9")
+    assert canonical_cache_key(resigned) == canonical_cache_key(u1)
+
+
 def test_scrub_secrets_removes_env_credentials(monkeypatch):
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake-secret-value-123")
     monkeypatch.setenv("TORCHFITS_HTTP_TOKEN", "tok-abcdef")
@@ -143,6 +261,23 @@ def test_transient_classification():
     assert parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT") == 0.0
 
 
+def test_object_store_errors_match_status_codes_as_numbers():
+    """ "read failed at offset 4012" mapped to SourceAuthError (it contains
+    401) and "short body, got 1500 bytes" to TransientFetchError (500)."""
+    from torchfits._sources.base import SourceAuthError
+    from torchfits._sources.objstore import _map_error
+
+    def kind(text):
+        return type(_map_error(RuntimeError(text), "s3://b/k"))
+
+    assert kind("read failed at offset 4012") is OSError
+    assert kind("short body, got 1500 bytes") is OSError
+    assert kind("HTTP status 401 Unauthorized") is SourceAuthError
+    assert kind("Client error with status 403: nope") is SourceAuthError
+    assert kind("Server error with status 503") is TransientFetchError
+    assert kind("status: 429") is TransientFetchError
+
+
 def test_file_source_stat_and_read_range(tmp_path):
     payload = _fits_bytes(5000)
     src_path = tmp_path / "src.fits"
@@ -155,6 +290,27 @@ def test_file_source_stat_and_read_range(tmp_path):
     assert src.read_range(2880, 10) == payload[2880:2890]
     assert src.read_range(len(payload) - 3, 10) == payload[-3:]
     assert FileSource("file://" + str(src_path)).path == str(src_path)
+
+
+def test_file_source_decodes_a_file_url(tmp_path, monkeypatch):
+    """``Path.as_uri()`` keeps ``%20``: the path was looked up with it
+    (FileNotFoundError while the file exists); ``file://localhost/abs`` and
+    ``file:/abs`` resolved under the working directory, as did a URL naming
+    another host."""
+    monkeypatch.chdir(tmp_path)
+    spaced = tmp_path / "my file.fits"
+    spaced.write_bytes(b"SIMPLE  =")
+    assert spaced.as_uri().endswith("my%20file.fits")
+    source = FileSource(spaced.as_uri())
+    assert source.path == str(spaced)
+    assert source.read_range(0, 8) == b"SIMPLE  "
+    plain = tmp_path / "plain.fits"
+    plain.write_bytes(b"HELLOFIT")
+    for uri in ("file://localhost" + str(plain), "file:" + str(plain)):
+        assert FileSource(uri).path == str(plain), uri
+        assert FileSource(uri).read_range(0, 8) == b"HELLOFIT"
+    with pytest.raises(ValueError, match="not-a-host"):
+        FileSource("file://not-a-host" + str(plain))
 
 
 @pytest.mark.parametrize("parallel", [False, True])
@@ -202,6 +358,85 @@ def test_file_source_resumes_a_matching_partial(tmp_path, monkeypatch):
     assert tmp.read_bytes() == payload
     # Resumed at the last whole chunk (the torn tail was rewritten).
     assert seen[0] == 2880 * 3
+
+
+def _plant_meta_symlink(tmp_path, name):
+    victim = tmp_path / f"{name}-victim.txt"
+    victim.write_text(f"{name}-ORIGINAL")
+    tmp = tmp_path / f"{name}.partial"
+    Path(str(tmp) + ".meta").symlink_to(victim)
+    return tmp, victim
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
+def test_resume_records_never_write_through_a_symlink(tmp_path, monkeypatch):
+    """A symlink planted at ``<tmp>.meta`` had its target replaced by the
+    resume record (FS-ORIGINAL, the HTTP victim and OBJ-ORIGINAL were lost)."""
+    import http.server
+    import sys
+    import threading
+    import types
+
+    from torchfits import http_util
+    from torchfits._sources import objstore
+
+    # Filesystem: a streamed copy large enough to record resume state.
+    monkeypatch.setattr(fs_source, "CHUNK_BYTES", 2880)
+    monkeypatch.setattr(fs_source, "SMALL_BYTES", 0)
+    src_path = tmp_path / "src.fits"
+    src_path.write_bytes(_fits_bytes(50_000))
+    tmp, victim = _plant_meta_symlink(tmp_path, "FS")
+    FileSource(str(src_path)).download(tmp)
+    assert victim.read_text() == "FS-ORIGINAL"
+    assert tmp.read_bytes() == src_path.read_bytes()
+
+    # HTTP: a body of RESUME_MIN_BYTES or more with an ETag.
+    body = b"B" * (1024 * 1024 + 10)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server API
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", '"bigetag"')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(http_util, "_is_blocked_ip", lambda ip: False)
+    tmp, victim = _plant_meta_symlink(tmp_path, "HTTP")
+    try:
+        HttpSource(f"http://127.0.0.1:{server.server_port}/big").download(tmp)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert victim.read_text() == "HTTP-ORIGINAL"
+    assert tmp.read_bytes() == body
+
+    # Object store: an object larger than one request.
+    monkeypatch.setattr(objstore, "PARALLEL_MIN_BYTES", 4)
+    monkeypatch.setattr(objstore, "PART_BYTES", 4)
+    blob = b"0123456789"
+
+    class Result:
+        def __init__(self, lo, hi):
+            self.meta = {"size": len(blob), "e_tag": "eee"}
+            self.chunk = blob[lo:hi]
+
+        def stream(self, min_chunk_size=1):
+            yield self.chunk
+
+    fake = types.ModuleType("obstore")
+    fake.get = lambda store, key, options=None: Result(*options["range"])  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "obstore", fake)
+    monkeypatch.setattr(ObjectStoreSource, "_store", lambda self: object())
+    tmp, victim = _plant_meta_symlink(tmp_path, "OBJ")
+    ObjectStoreSource("s3://bucket/big.fits").download(tmp)
+    assert victim.read_text() == "OBJ-ORIGINAL"
+    assert tmp.read_bytes() == blob
 
 
 def test_file_source_copies_into_a_new_file_never_one_cut_to_zero(
@@ -309,6 +544,62 @@ def test_object_store_without_obstore_names_the_extra(monkeypatch):
     )
     with pytest.raises(ImportError, match=r"torchfits\[cloud\]"):
         ObjectStoreSource("s3://bucket/a.fits").stat()
+
+
+def test_object_store_url_userinfo_is_not_the_bucket(monkeypatch):
+    """``s3://AKIAKEY:wJalrXUtnFEMI@mybucket/data.fits`` used the whole
+    ``AKIAKEY:wJalrXUtnFEMI@mybucket`` as its bucket, in the cache key and in
+    the OSError stat() raised."""
+    import sys
+    import types
+
+    from torchfits._sources import objstore
+
+    def head(store, key):
+        raise RuntimeError("boom")
+
+    fake = types.ModuleType("obstore")
+    fake.head = head  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "obstore", fake)
+    buckets: list[str] = []
+    monkeypatch.setattr(
+        objstore, "_store_for", lambda scheme, bucket: buckets.append(bucket)
+    )
+    source = ObjectStoreSource("s3://AKIAKEY:wJalrXUtnFEMI@mybucket/data.fits")
+    assert (source.bucket, source.key) == ("mybucket", "data.fits")
+    assert source.cache_key == source.display == "s3://mybucket/data.fits"
+    with pytest.raises(OSError) as info:
+        source.stat()
+    assert "wJalrXUtnFEMI" not in str(info.value)
+    assert buckets == ["mybucket"]
+    with pytest.raises(ValueError) as bad:
+        ObjectStoreSource("s3://AKIAKEY:wJalrXUtnFEMI@/")
+    assert "wJalrXUtnFEMI" not in str(bad.value)
+
+
+def test_object_store_range_error_inside_the_object_raises(monkeypatch):
+    """read_range(50, 10) returned b'' when the ranged get raised "Requested
+    range 50-60 is not valid" on an object of 100 bytes: only a start at or
+    past the end reads as empty."""
+    import sys
+    import types
+
+    size = {"n": 100}
+
+    def get(store, key, options=None):
+        start, end = options["range"]
+        raise RuntimeError(f"Requested range {start}-{end} is not valid")
+
+    fake = types.ModuleType("obstore")
+    fake.get = get  # type: ignore[attr-defined]
+    fake.head = lambda store, key: {"size": size["n"], "e_tag": "e"}  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "obstore", fake)
+    monkeypatch.setattr(ObjectStoreSource, "_store", lambda self: object())
+    source = ObjectStoreSource("s3://bucket/data.fits")
+    with pytest.raises(OSError, match="Requested range 50-60"):
+        source.read_range(50, 10)
+    size["n"] = 50
+    assert source.read_range(50, 10) == b""
 
 
 def test_object_store_url_needs_bucket_and_key():

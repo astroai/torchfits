@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 import torch
 
-from .helpers import _finite
+from .helpers import _finite, _ThreadedAttr
 from .state import (
     DataState,
     check_state,
@@ -186,6 +186,10 @@ class PayloadView:
                     out.pop("ivar", None)
                 else:
                     out["ivar"] = new_ivar
+            elif new_ivar is not None:
+                # The caller's ivar, blanked where the flux is: a NaN pixel
+                # carries no information here as it does in a Payload.
+                out["ivar"] = new_ivar
             if state is not _UNSET:
                 if state is None:
                     out.pop("state", None)
@@ -226,16 +230,19 @@ def _threaded_attr_names(cls: type) -> tuple[str, ...]:
 def _scan_threaded_attrs(cls: type) -> tuple[str, ...]:
     from .helpers import _ThreadedAttr
 
-    return tuple(
-        sorted(
-            {
-                name
-                for klass in cls.__mro__
-                for name, value in vars(klass).items()
-                if isinstance(value, _ThreadedAttr)
-            }
-        )
+    caches = sorted(
+        {
+            name
+            for klass in cls.__mro__
+            for name, value in vars(klass).items()
+            if isinstance(value, _ThreadedAttr) and name != "_last_input_state"
+        }
     )
+    # The state forward() started from is not a statistic: it travels with
+    # the statistics of a class that keeps some (every normalizer accepting
+    # several states does), and a class with none stays off the Payload
+    # push/pop path.
+    return (*caches, "_last_input_state") if caches else ()
 
 
 def _stats_owner(transform: Any) -> tuple[str, int]:
@@ -285,7 +292,16 @@ def _pop_inverse_stats(x: Any, transform: Any) -> tuple[dict[str, Any] | None, A
 def _wrap_forward(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def forward(self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+        declared = get_state(x)
+        if declared is not None and self.produces is not None:
+            # The numbers returned are in the produced domain: say so (here,
+            # so a direct forward() and __call__ agree), and keep the state an
+            # inverse() goes back to when the class accepts more than one.
+            if self.inverse_state() is None:
+                self._last_input_state = declared
         out = fn(self, x, *args, **kwargs)
+        if declared is not None and self.produces is not None:
+            out = stamp_state(out, self.produces)
         names = _threaded_attr_names(type(self))
         return _push_inverse_stats(out, self, names) if names else out
 
@@ -293,15 +309,33 @@ def _wrap_forward(fn: Callable[..., Any]) -> Callable[..., Any]:
     return forward
 
 
+def _restore_state(self: Any, out: Any, declared: DataState | None) -> Any:
+    """``inverse()`` output labelled with the state ``forward()`` started from."""
+    if declared is None or self.produces is None:
+        return out
+    state = self.inverse_state() or self._last_input_state
+    return out if state is None else stamp_state(out, state)
+
+
 def _wrap_inverse(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def inverse(self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+        declared = get_state(x)
+        if declared is not None and self.produces is not None:
+            if declared != self.produces:
+                # Not in the domain forward() produces. This is the one place
+                # an inverse() of a state-producing transform checks its input
+                # state; subclasses do not check it again. A storage transform
+                # (strict_inverse_state) refuses it, since undoing a scale that
+                # was never applied corrupts the data; any other transform has
+                # nothing to undo (e.g. still physical after a normalizer).
+                if self.strict_inverse_state:
+                    check_state(x, self.inverse_expects(), type(self).__name__)
+                return x
         names = _threaded_attr_names(type(self))
-        if not names:
-            return fn(self, x, *args, **kwargs)
-        snapshot, x = _pop_inverse_stats(x, self)
+        snapshot, x = _pop_inverse_stats(x, self) if names else (None, x)
         if snapshot is None:
-            return fn(self, x, *args, **kwargs)
+            return _restore_state(self, fn(self, x, *args, **kwargs), declared)
         # The caches are per-(instance, thread), so swapping the payload's
         # statistics in for the duration of this call is invisible to other
         # threads; the previous values (the instance's last forward) return
@@ -310,7 +344,7 @@ def _wrap_inverse(fn: Callable[..., Any]) -> Callable[..., Any]:
         try:
             for name in names:
                 setattr(self, name, snapshot.get(name))
-            return fn(self, x, *args, **kwargs)
+            return _restore_state(self, fn(self, x, *args, **kwargs), declared)
         finally:
             for name, value in previous.items():
                 setattr(self, name, value)
@@ -327,12 +361,12 @@ class FITSTransform:
 
     All transforms accept an optional ``mask`` parameter
     (``torch.Tensor | None``) on both :meth:`forward` and
-    :meth:`inverse``.  The mask is a boolean tensor where ``True``
-    indicates a valid pixel, and it means **no data there**, not merely
-    "leave this out of the statistics".  Every transform therefore does two
-    things with it: the statistics that need it exclude those pixels, and the
-    result marks them NaN (:attr:`PayloadView.replace` does this in one place,
-    so no transform can forget).  Masking an outlier is the point -- otherwise
+    :meth:`inverse`.  The mask is a boolean tensor where ``True`` marks a
+    valid pixel; ``False`` means **no data there**, not merely "leave this
+    out of the statistics".  Every transform therefore does two things with a
+    masked-out pixel: the statistics that need it exclude it, and the result
+    marks it NaN (:attr:`PayloadView.replace` does this in one place, so no
+    transform can forget).  Masking an outlier is the point -- otherwise
     the pixel is divided by limits computed without it and comes back
     amplified.  A payload's own ``mask`` field counts the same way, and
     non-finite input is always treated as no data.
@@ -364,8 +398,14 @@ class FITSTransform:
 
     expects: frozenset[DataState] | None = None
     produces: DataState | None = None
+    # inverse() of a payload declaring a state other than ``produces``:
+    # raise DataStateError when True, else return the payload unchanged.
+    strict_inverse_state: bool = False
     propagates_ivar: bool = False
     _inverse_cache_names: tuple[str, ...] = ()
+    # The declared state forward() started from, for an inverse() of a
+    # transform that accepts several (travels with a Payload like the stats).
+    _last_input_state = _ThreadedAttr()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         # Data-dependent transforms keep their inverse statistics in
@@ -388,12 +428,8 @@ class FITSTransform:
         raise NotImplementedError
 
     def __call__(self, x: Any, mask: torch.Tensor | None = None) -> Any:
-        out = self.forward(x, mask=mask)
-        # Keep a declared processing state accurate: without this, a payload
-        # that says "stored" still says "stored" after being calibrated, and the
-        # guard against applying a header-scaling transform twice never fires
-        # inside a pipeline.
-        return stamp_state(out, self.produces)
+        # The wrapped forward() stamps the produced state (_wrap_forward).
+        return self.forward(x, mask=mask)
 
     def inverse_state(self) -> DataState | None:
         """State an ``inverse()`` pass restores: the one state it accepts."""
@@ -406,7 +442,10 @@ class FITSTransform:
 
         Undoing a transform must accept the state that transform produced, not
         the state it consumed, or ``t.inverse(t(payload))`` would reject its own
-        output for every state-carrying payload.
+        output for every state-carrying payload. When ``produces`` is set, any
+        other declared state makes ``inverse()`` return its input unchanged,
+        or raise :class:`DataStateError` when ``strict_inverse_state`` is set
+        (the FITS storage transforms).
         """
         if self.produces is None:
             return self.expects
@@ -424,9 +463,9 @@ class FITSTransform:
     ) -> PayloadView:
         """Validate the declared state and return a :class:`PayloadView`.
 
-        ``expects`` overrides the class-level whitelist — ``inverse()`` passes
-        :meth:`inverse_expects` so undoing a transform accepts what the forward
-        pass produced.
+        ``expects`` overrides the class-level whitelist — the ``inverse()`` of
+        a state-producing transform passes ``None``: its wrapper has already
+        handled a state outside :meth:`inverse_expects`.
 
         ``mask`` is the caller's validity mask.  It is recorded on the view so
         :meth:`PayloadView.replace` can honour it on the way out; a payload's
@@ -457,13 +496,40 @@ class FITSTransform:
         )
 
     @staticmethod
-    def _as_factor(ivar: torch.Tensor, factor: Any) -> torch.Tensor:
+    def _as_factor(
+        ivar: torch.Tensor, factor: Any, *, dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        dtype = ivar.dtype if dtype is None else dtype
         f = (
             factor
             if torch.is_tensor(factor)
-            else torch.full((), float(factor), dtype=ivar.dtype, device=ivar.device)
+            else torch.full((), float(factor), dtype=dtype, device=ivar.device)
         )
-        return f.to(device=ivar.device, dtype=ivar.dtype)
+        return f.to(device=ivar.device, dtype=dtype)
+
+    @staticmethod
+    def _wide_dtype(ivar: torch.Tensor) -> torch.dtype | None:
+        """float64 (float32 on MPS) for a narrower floating ivar, else None."""
+        if not ivar.dtype.is_floating_point or ivar.dtype == torch.float64:
+            return None
+        if ivar.device.type == "mps":
+            return None if ivar.dtype == torch.float32 else torch.float32
+        return torch.float64
+
+    @classmethod
+    def _ivar_by_square(
+        cls,
+        ivar: torch.Tensor,
+        factor: Any,
+        op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """``op(ivar, factor**2)`` squared and applied in float64 (float32 on
+        MPS), then narrowed back: float16 256 * 256 overflows to inf."""
+        wide = cls._wide_dtype(ivar)
+        f = cls._as_factor(ivar, factor, dtype=wide)
+        if wide is None:
+            return op(ivar, f * f)
+        return op(ivar.to(wide), f * f).to(ivar.dtype)
 
     @classmethod
     def scale_ivar(cls, ivar: torch.Tensor | None, factor: Any) -> torch.Tensor | None:
@@ -475,8 +541,7 @@ class FITSTransform:
         """
         if ivar is None:
             return None
-        f = cls._as_factor(ivar, factor)
-        return ivar / (f * f)
+        return cls._ivar_by_square(ivar, factor, torch.div)
 
     @classmethod
     def divide_ivar(
@@ -488,8 +553,7 @@ class FITSTransform:
         """
         if ivar is None:
             return None
-        d = cls._as_factor(ivar, divisor)
-        return ivar * (d * d)
+        return cls._ivar_by_square(ivar, divisor, torch.mul)
 
     @classmethod
     def delta_ivar(cls, ivar: torch.Tensor | None, slope: Any) -> torch.Tensor | None:
@@ -507,10 +571,10 @@ class FITSTransform:
         """
         if ivar is None:
             return None
-        s = cls._as_factor(ivar, slope)
+        s = cls._as_factor(ivar, slope, dtype=cls._wide_dtype(ivar))
         good = torch.isfinite(s) & (s > 0)
         safe = torch.where(good, s, torch.ones_like(s))
-        out = ivar / (safe * safe)
+        out = cls._ivar_by_square(ivar, safe, torch.div)
         return torch.where(good, out, torch.zeros_like(out))
 
     def _warn_ivar_not_propagated(self) -> None:

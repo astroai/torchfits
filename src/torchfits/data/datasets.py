@@ -10,13 +10,14 @@ import shutil
 import tempfile
 import threading
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence, TypeVar
 
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
+from .._errors import TruncatedFITSError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from .._worker_threads import share_cpus_in_worker
 from .remote import (
@@ -224,7 +225,7 @@ class _EpochStream:
     Each ``__iter__`` is one epoch boundary: it draws the epoch seed (see
     :class:`_EpochSeed`) that every stochastic stream in ``_generate`` reads
     from ``self._epoch``, so one pass is internally consistent, then applies
-    the optional reservoir shuffle buffer to the stream.
+    the optional reservoir shuffle buffer to the stream (``_items`` of it).
     """
 
     shuffle_buffer_size: int | None
@@ -234,14 +235,21 @@ class _EpochStream:
     def _generate(self) -> Iterator[Any]:
         raise NotImplementedError
 
+    def _items(self, stream: Iterator[Any]) -> Iterator[Any]:
+        """The items the shuffle buffer takes from *stream* (``_generate``'s
+        output): that stream itself, unless a dataset finishes its items here."""
+        return stream
+
+    def _buffered(self) -> bool:
+        return self.shuffle_buffer_size is not None and self.shuffle_buffer_size > 1
+
     def __iter__(self) -> Iterator[Any]:
         share_cpus_in_worker()
         self._epoch = self._epoch_seed.next()
-        stream = self._generate()
-        if self.shuffle_buffer_size is not None and self.shuffle_buffer_size > 1:
-            stream = _buffered_shuffle(
-                stream, buffer_size=self.shuffle_buffer_size, seed=self._epoch
-            )
+        stream = self._items(self._generate())
+        size = self.shuffle_buffer_size
+        if size is not None and size > 1:
+            stream = _buffered_shuffle(stream, buffer_size=size, seed=self._epoch)
         return stream
 
 
@@ -382,12 +390,17 @@ _R = TypeVar("_R")
 def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
     """``load(local path of item idx)``, resolving a remote item once more if
     its cached copy vanished in between (evicted or removed by another
-    process): warm epochs trust entries this process verified without a
-    ``stat`` per item (see ``_cache_store.quietly_verified``)."""
+    process) or was cut short in place.
+
+    Warm epochs trust entries this process verified without a ``stat`` per
+    item (see ``_cache_store.quietly_verified``), and a copy cut in place
+    keeps its directory's signature. The resolve that follows checks the
+    copy again, so a cut one is fetched again instead of failing every
+    later read (GitHub #298)."""
     path = _item_read_path(dataset, idx, quiet=True)
     try:
         return load(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, TruncatedFITSError):
         source = dataset.files[idx]
         if path == source or not is_remote_url(source):
             raise
@@ -559,6 +572,26 @@ def _decoded_item(
     return None if entry is None else (entry, layout)
 
 
+def _promote_dtypes(dtypes: Sequence[torch.dtype]) -> torch.dtype:
+    """``torch.promote_types`` over *dtypes*, also for the uint16, uint32 and
+    uint64 torch refuses to promote with another integer type (a
+    ``BZERO = 32768`` image reads as uint16): numpy's rule then, which keeps
+    every value (uint16 with int16 is int32)."""
+    result = dtypes[0]
+    for dtype in dtypes[1:]:
+        try:
+            result = torch.promote_types(result, dtype)
+        except RuntimeError:
+            import numpy as np
+
+            both = np.promote_types(
+                torch.empty(0, dtype=result).numpy().dtype,
+                torch.empty(0, dtype=dtype).numpy().dtype,
+            )
+            result = torch.from_numpy(np.empty(0, dtype=both)).dtype
+    return result
+
+
 def _stack_flux(
     tensors: list[torch.Tensor],
     hdus: Sequence[Any] | None = None,
@@ -578,7 +611,8 @@ def _stack_flux(
             f"multi-HDU flux channels require identical shapes; got "
             f"{sorted(shapes)}{where}"
         )
-    return torch.stack(tensors, dim=0)
+    dtype = _promote_dtypes([t.dtype for t in tensors])
+    return torch.stack([t.to(dtype) for t in tensors], dim=0)
 
 
 def _pack_payload(
@@ -596,7 +630,7 @@ def _pack_payload(
     return out
 
 
-def _label_hdu(hdus: list[HduRef]) -> int:
+def _label_hdu(hdus: list[HduRef]) -> HduRef:
     """The HDU a ``label_key`` should be read from: the dataset's own first HDU.
 
     ``FitsTensorDataset`` has always passed its ``hdu`` here; the spectrum
@@ -604,10 +638,10 @@ def _label_hdu(hdus: list[HduRef]) -> int:
     matter which extension held the spectrum. On a table spectrum at
     ``hdu=1`` whose label lives in the table's own header that produced a bare
     ``KeyError``, and when the primary happened to carry the key it produced
-    the primary's value with no complaint. Falls back to 0 for a named HDU,
-    where there is no index to hand ``read_keys``.
+    the primary's value with no complaint. A named HDU is read by its name,
+    as the spectrum itself is.
     """
-    return hdus[0] if hdus and isinstance(hdus[0], int) else 0
+    return hdus[0] if hdus else 0
 
 
 def _check_return_label(
@@ -636,7 +670,7 @@ def _resolve_file_labels(
     hdu: HduRef = 0,
     cache_dir: Path | None = None,
 ) -> list[int] | None:
-    """Per-file integer labels from an explicit list or a primary-header key.
+    """Per-file integer labels from an explicit list or a key of header ``hdu``.
 
     Remote paths are resolved through the download cache first, exactly like
     the data reads: CFITSIO cannot open vos paths at all, and an HTTP URL
@@ -708,6 +742,19 @@ class BandInfo:
     photflam: float | None = None
     photplam: float | None = None
     exptime: float | None = None
+    extname: str | None = None
+    extver: int = 1
+    # Another image extension of the file has the same EXTNAME.
+    extname_shared: bool = False
+
+    @property
+    def selector(self) -> HduRef:
+        """The HDU to read this band from: its ``EXTNAME`` when that names it
+        alone, else its index (no ``EXTNAME``, or several ``EXTVER`` share it).
+        """
+        if self.extname and not self.extname_shared:
+            return self.extname
+        return self.index
 
     def flux_scale(self, *, exptime_normalized: bool = True) -> float | None:
         """Factor turning counts into flux: ``10**(-0.4 * ZP)``.
@@ -844,9 +891,17 @@ def discover_bands(
                 photflam=_float("PHOTFLAM"),
                 photplam=_float("PHOTPLAM"),
                 exptime=_float("EXPTIME"),
+                extname=(str(extname).strip() or None) if extname else None,
+                extver=header.get("EXTVER", 1),
             )
         )
-    return bands
+    shared = Counter(b.extname.upper() for b in bands if b.extname)
+    return [
+        replace(b, extname_shared=True)
+        if b.extname and shared[b.extname.upper()] > 1
+        else b
+        for b in bands
+    ]
 
 
 def _slice_leading(
@@ -855,7 +910,10 @@ def _slice_leading(
     """Index and/or window the spectral axis of a cube payload.
 
     ``axis`` locates the spectral axis of each tensor: 0 for a single cube
-    HDU, 1 when several cube HDUs were stacked on a leading channel axis.
+    HDU, 1 when several cube HDUs were stacked on a leading channel axis. A
+    companion with one axis fewer than the flux (an ivar or mask image every
+    plane shares) has no spectral axis and is returned whole: cut, it gave
+    the weights of one row of the image, without an error.
     """
     if index is None and window is None:
         return payload
@@ -868,8 +926,14 @@ def _slice_leading(
         return tensor
 
     if isinstance(payload, dict):
+        flux = payload.get("flux")
+        ndim = flux.ndim if torch.is_tensor(flux) else None
         return {
-            key: _apply(value) if torch.is_tensor(value) else value
+            key: (
+                _apply(value)
+                if torch.is_tensor(value) and (ndim is None or value.ndim == ndim)
+                else value
+            )
             for key, value in payload.items()
         }
     return _apply(payload)
@@ -906,9 +970,11 @@ def _check_companion_shape(
     ``(3, 4)`` flux with a ``(1, 4)`` mask silently applies the mask to all
     three rows. Name both shapes and both HDUs instead.
     """
-    if (
-        companion.shape == flux.shape
-        or companion.shape == flux.shape[-companion.ndim :]
+    # The same shape, or the flux's without its leading channel axis -- not
+    # any trailing slice of it: a (4,) mask on a (3, 4) image broadcast
+    # over its rows.
+    if companion.shape == flux.shape or (
+        companion.ndim == flux.ndim - 1 and companion.shape == flux.shape[1:]
     ):
         return
     where = "" if path is None else f" of {path}"
@@ -928,12 +994,13 @@ def _load_image_payload(
     device: str,
     mmap: bool | str,
     add_channel_dim: bool,
-    transform: Callable[..., Any] | None,
     mask_is_dq: bool = False,
     bad_bits: Any = None,
     layout: str | None = None,
     fallback: Callable[[], str] | None = None,
 ) -> torch.Tensor | dict[str, torch.Tensor]:
+    """An image item as read, before the dataset's ``transform``: the flux
+    tensor, or a payload dict with its ivar / mask companions."""
     if (
         ivar_hdus is None
         and mask_hdus is None
@@ -945,7 +1012,7 @@ def _load_image_payload(
         flux = _read_image(path, hdus[0], device=device, mmap=mmap)
         if add_channel_dim and flux.ndim == 2:
             flux = flux.unsqueeze(0)
-        return flux if transform is None else transform(flux)
+        return flux
     wanted = [*hdus, *(ivar_hdus or ()), *(mask_hdus or ())]
     if layout is not None and fallback is not None:
         tensors = _read_decoded_images(
@@ -987,10 +1054,7 @@ def _load_image_payload(
         # frame handed to the stats as an integer "mask" would mark *every*
         # pixel invalid and turn each reduction into NaN.
         mask = _as_validity_mask(mask, is_dq=mask_is_dq, bad_bits=bad_bits)
-    payload = _pack_payload(flux, ivar, mask)
-    if transform is not None:
-        payload = transform(payload)
-    return payload
+    return _pack_payload(flux, ivar, mask)
 
 
 class FitsTensorDataset(Dataset[Any]):
@@ -1078,8 +1142,8 @@ class FitsTensorDataset(Dataset[Any]):
         *,
         layout: str | None = None,
         fallback: Callable[[], str] | None = None,
-    ) -> torch.Tensor | dict[str, torch.Tensor]:
-        return _load_image_payload(
+    ) -> Any:
+        payload = _load_image_payload(
             path,
             hdus=self.hdus,
             ivar_hdus=self.ivar_hdus,
@@ -1087,12 +1151,16 @@ class FitsTensorDataset(Dataset[Any]):
             device=self.device,
             mmap=self.mmap,
             add_channel_dim=self.add_channel_dim,
-            transform=self.transform,
             mask_is_dq=self.mask_is_dq,
             bad_bits=self.bad_bits,
             layout=layout,
             fallback=fallback,
         )
+        return self._finish(payload)
+
+    def _finish(self, payload: Any) -> Any:
+        """The item from its read payload: ``transform`` applied, if any."""
+        return payload if self.transform is None else self.transform(payload)
 
     def __getitem__(self, idx: int) -> Any:
         share_cpus_in_worker()
@@ -1129,6 +1197,7 @@ class FitsTensorDataset(Dataset[Any]):
             or len(self.hdus) != 1
             or type(self).__getitem__ is not FitsTensorDataset.__getitem__
             or type(self)._load is not FitsTensorDataset._load
+            or type(self)._finish is not FitsTensorDataset._finish
         ):
             return [self[i] for i in indices]
         from torchfits import read
@@ -1209,7 +1278,9 @@ class FitsImageDataset(FitsTensorDataset):
         IVAR / mask extensions are attached only when *every* selected band has
         one, matched by suffix (``"G"`` → ``"G_IVAR"``, ``"G_MASK"/"G_DQ"``).
         Band names come from ``EXTNAME``, falling back to
-        ``FILTER``/``BAND``/``HDU<n>``.
+        ``FILTER``/``BAND``/``HDU<n>``. A band is read by its ``EXTNAME``
+        when that names it alone, else by its HDU index (no ``EXTNAME``, or
+        several ``EXTVER`` sharing it).
 
         A ``*_DQ`` companion is decoded as a FITS bitfield through
         :func:`~torchfits.transforms.mask_from_dq` (suffix-derived, so it needs
@@ -1229,34 +1300,37 @@ class FitsImageDataset(FitsTensorDataset):
         infos = discover_bands(files[0])
         available = [info.name for info in infos]
         if bands is None:
-            selected = [info.name for info in infos if info.role == "flux"]
-            if not selected:
-                selected = available
+            chosen = [info for info in infos if info.role == "flux"]
+            if not chosen:
+                chosen = list(infos)
         else:
-            selected = list(bands)
-            missing = [b for b in selected if b not in set(available)]
+            missing = [b for b in bands if b not in set(available)]
             if missing:
                 raise ValueError(
                     f"bands not found in {files[0]!r}: {missing}; "
                     f"available: {available}"
                 )
-        if not selected:
+            chosen = [next(i for i in infos if i.name == b) for b in bands]
+        if not chosen:
             raise ValueError(f"no image bands found in {files[0]!r}")
 
-        known = set(available)
-
-        def _companion(band: str, suffixes: Sequence[str]) -> tuple[str, str] | None:
+        def _companion(
+            band: BandInfo, suffixes: Sequence[str]
+        ) -> tuple[HduRef, str] | None:
             for suffix in suffixes:
-                if f"{band}{suffix}" in known:
-                    return f"{band}{suffix}", suffix
+                hits = [i for i in infos if i.name == f"{band.name}{suffix}"]
+                if hits:
+                    same = [i for i in hits if i.extver == band.extver]
+                    return (same or hits)[0].selector, suffix
             return None
 
         ivar_hits = [
-            hit for hit in (_companion(b, ivar_suffixes) for b in selected) if hit
+            hit for hit in (_companion(b, ivar_suffixes) for b in chosen) if hit
         ]
         mask_hits = [
-            hit for hit in (_companion(b, mask_suffixes) for b in selected) if hit
+            hit for hit in (_companion(b, mask_suffixes) for b in chosen) if hit
         ]
+        selected = [b.selector for b in chosen]
         attach_ivar = len(ivar_hits) == len(selected)
         attach_mask = len(mask_hits) == len(selected)
 
@@ -1307,6 +1381,36 @@ class FitsImageDataset(FitsTensorDataset):
         )
 
 
+def _own_storage(payload: Any) -> Any:
+    """*payload* with each tensor that views a larger storage copied out of
+    it, so an item held for a while does not keep the rest alive."""
+
+    def _own(tensor: torch.Tensor) -> torch.Tensor:
+        held = tensor.untyped_storage().nbytes()
+        return (
+            tensor.clone() if held > tensor.numel() * tensor.element_size() else tensor
+        )
+
+    if isinstance(payload, dict):
+        return {
+            key: _own(value) if torch.is_tensor(value) else value
+            for key, value in payload.items()
+        }
+    return _own(payload) if torch.is_tensor(payload) else payload
+
+
+def _finish_cube_item(dataset: Any, payload: Any) -> Any:
+    """A cube dataset's item: the channel or window selected from the whole
+    cube first, so ``transform`` sees the item the dataset returns."""
+    sliced = _slice_leading(
+        payload,
+        index=dataset.slice_index,
+        window=dataset.spectral_slice,
+        axis=1 if len(dataset.hdus) > 1 else 0,
+    )
+    return sliced if dataset.transform is None else dataset.transform(sliced)
+
+
 class FitsCubeDataset(FitsTensorDataset):
     """3D+ datacube peer (IFU / velocity / radio cubes).
 
@@ -1332,16 +1436,16 @@ class FitsCubeDataset(FitsTensorDataset):
         )
         super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
 
+    def _finish(self, payload: Any) -> Any:
+        # ``_load`` (or a subclass's override of it) hands over the whole
+        # cube; __getitem__ selects from it, then applies ``transform``.
+        return payload
+
     def __getitem__(self, idx: int) -> Any:
         item = super().__getitem__(idx)
         payload, label = item if self._return_label else (item, None)
-        sliced = _slice_leading(
-            payload,
-            index=self.slice_index,
-            window=self.spectral_slice,
-            axis=1 if len(self.hdus) > 1 else 0,
-        )
-        return (sliced, label) if self._return_label else sliced
+        finished = _finish_cube_item(self, payload)
+        return (finished, label) if self._return_label else finished
 
     def __repr__(self) -> str:
         return (
@@ -1412,6 +1516,10 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
         self.add_channel_dim = add_channel_dim
         self.hdu = self.hdus[0] if len(self.hdus) == 1 else self.hdus
 
+    def _finish(self, payload: Any) -> Any:
+        """The item from its read payload: ``transform`` applied, if any."""
+        return payload if self.transform is None else self.transform(payload)
+
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
             self.files, self.rank, self.world_size, self._epoch, self.shuffle
@@ -1447,10 +1555,10 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
                 device=self.device,
                 mmap=self.mmap,
                 add_channel_dim=self.add_channel_dim,
-                transform=self.transform,
                 mask_is_dq=self.mask_is_dq,
                 bad_bits=self.bad_bits,
             )
+            payload = self._finish(payload)
             if sharded_labels is None:
                 yield payload
             else:
@@ -1506,16 +1614,22 @@ class FitsCubeIterableDataset(FitsTensorIterableDataset):
         )
         super().__init__(paths, hdu=hdu, add_channel_dim=add_channel_dim, **kwargs)
 
-    def __iter__(self) -> Iterator[Any]:
-        for item in super().__iter__():
+    def _finish(self, payload: Any) -> Any:
+        # ``_generate`` (or a subclass's override of it) yields whole cubes;
+        # _items selects from each, then applies ``transform``.
+        return payload
+
+    def _items(self, stream: Iterator[Any]) -> Iterator[Any]:
+        # Before the shuffle buffer, which held whole cubes when this ran
+        # after it. A buffered item is copied out of its cube too: a selected
+        # channel is a view, and kept the whole cube alive in the buffer.
+        buffered = self._buffered()
+        for item in stream:
             payload, label = item if self.labels is not None else (item, None)
-            sliced = _slice_leading(
-                payload,
-                index=self.slice_index,
-                window=self.spectral_slice,
-                axis=1 if len(self.hdus) > 1 else 0,
-            )
-            yield sliced if self.labels is None else (sliced, label)
+            finished = _finish_cube_item(self, payload)
+            if buffered:
+                finished = _own_storage(finished)
+            yield finished if self.labels is None else (finished, label)
 
     def __repr__(self) -> str:
         return (

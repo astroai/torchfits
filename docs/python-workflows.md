@@ -10,12 +10,12 @@ side by side, and [Coming from astropy](migrate-astropy.md) /
 
 ## Workflow Selector
 
-| Goal | Primary API | Key Benefit | Full Reference |
+| Goal | Primary API | Key Benefit | Section |
 |---|---|---|---|
 | **Read image to Tensor** | `read_tensor(path, device="cuda")` | Host decode, then the tensor is placed on CPU/CUDA/MPS | [Images & HDUs](#images-and-hdus) |
 | **Read image + Header** | `read(path, return_header=True)` | Unified access to pixel tensor and card dictionary | [Headers](#headers) |
 | **Write Tensor to FITS** | `write(path, tensor, compress="RICE_1")` | Lossless / lossy tile compression & header preservation | [Writing Images](#writing-images) |
-| **Filter & load catalogs** | `table.read(path, where="MAG < 20")` | PyArrow table with C++ pushdown filtering | [Tables & Catalogs](#tables-as-dataframes) |
+| **Filter & load catalogs** | `table.read(path, where="MAG < 20")` | PyArrow table of the matching rows and chosen columns | [Tables & Catalogs](#tables-as-dataframes) |
 | **Catalog columns as Tensors** | `table.read_torch(path, columns=[...])` | Dictionary of PyTorch tensors ready for model inputs | [Tables as Tensors](#tables-as-tensors) |
 | **Stream huge catalogs** | `table.scan(path, batch_size=50_000)` | Out-of-core chunked reader for datasets larger than RAM | [Streaming Large Catalogs](#streaming-large-catalogs) |
 | **Write huge catalogs** | `table.writer(path)` / `table.write(path, batches)` | Out-of-core, atomic table writes (e.g. Parquet → FITS) | [Writing Large Catalogs](#writing-large-catalogs) |
@@ -40,7 +40,7 @@ import torchfits
 image = torchfits.read_tensor("science.fits", hdu=0)
 print(f"Shape: {image.shape}, Dtype: {image.dtype}, Device: {image.device}")
 
-# Transfer to GPU after read (CUDA on Linux, MPS on macOS)
+# Copied to the GPU after the read (device="mps" on Apple Silicon)
 gpu_image = torchfits.read_tensor("science.fits", hdu=0, device="cuda")
 
 # Select HDU by extension name (EXTNAME)
@@ -63,7 +63,7 @@ torchfits.write("output.fits", tensor, overwrite=True)
 # Write tile-compressed FITS using RICE_1 (creates smaller, fast-reading files)
 torchfits.write("compressed.fits", tensor, compress="RICE_1", overwrite=True)
 
-# fpack-style controls: tile size, quantization step, reproducible dither
+# fpack-style controls: tile size, quantization level, reproducible dither
 torchfits.write(
     "tuned.fits",
     tensor,
@@ -75,8 +75,10 @@ torchfits.write(
 )
 ```
 
-`RICE_1` and the other non-`GZIP_1` codecs quantize float images (lossy);
-`GZIP_1` keeps them exact. The tile-compression keywords are described under
+`RICE_1`, `GZIP_2`, `HCOMPRESS_1` and `BZIP2_1` quantize float images
+(lossy), `GZIP_1` keeps them exact, and `PLIO_1` takes only non-negative
+integer images below 2²⁴. Integers are lossless with every codec. The
+tile-compression keywords are described under
 [`write()`](api-core-io.md#write); [`example_fpack_compression.py`](published-examples/example_fpack_compression.py)
 runs them next to the matching `torchfits compress` flags.
 
@@ -143,7 +145,7 @@ for key, value in header.items():
 header_only = torchfits.read_header("science.fits", hdu=0)
 ```
 
-To update or set keywords when saving:
+To set keywords when writing a file, pass `header=`:
 
 ```python
 import torch
@@ -158,19 +160,25 @@ header = {
 torchfits.write("calibrated.fits", image_data, header=header, overwrite=True)
 ```
 
+To edit the keywords of a file that already exists, call
+`torchfits.update_header(path, {"KEY": value}, hdu=...)`; see
+[Edit a header keyword](cookbook.md#edit-a-header-keyword).
+
 ---
 
 ## 3. Catalogs and Tables {#tables-as-dataframes}
 
 ### Tables as DataFrames & Astropy Tables
 
-`torchfits.table.read` decodes binary and ASCII tables into a `pyarrow.Table`. You can apply column projections and SQL-like predicate filters directly at the C++ reader level:
+`torchfits.table.read` decodes binary and ASCII tables into a `pyarrow.Table`.
+`columns=` decodes only the named columns and `where=` keeps only the rows that
+match an SQL-like expression ([Row filters](api-tables.md#row-filters-where)):
 
 ```python
 import polars as pl
 import torchfits
 
-# Read table with column selection and SQL pushdown filtering
+# Four columns, only the rows that pass the filter
 table = torchfits.table.read(
     "catalog.fits",
     hdu=1,
@@ -212,6 +220,9 @@ ra_tensor = tensors["RA"]  # torch.Tensor
 flux_tensor = tensors["FLUX"]  # torch.Tensor
 ```
 
+`read_torch`'s `where=` takes comparisons, `BETWEEN` and `AND` only; for `OR`,
+`IN`, `NOT` or `IS NULL`, use `table.read` or `table.scan_torch`.
+
 ### Streaming Large Catalogs {#streaming-large-catalogs}
 
 For catalogs that exceed available RAM, `torchfits.table.scan` iterates over batches of rows without loading the entire catalog:
@@ -247,7 +258,6 @@ with torchfits.table.writer("bright.fits", extname="BRIGHT", overwrite=True) as 
         w.write(batch)
 
 # Parquet -> FITS without loading the Parquet file
-torchfits.table.write_parquet("huge_catalog.parquet", "huge_catalog.fits")
 batches = pq.ParquetFile("huge_catalog.parquet").iter_batches(batch_size=100_000)
 torchfits.table.write("from_parquet.fits", batches, overwrite=True)
 ```
@@ -286,7 +296,7 @@ When extracting hundreds or thousands of stamps from the same mosaic (e.g. galax
 import torchfits
 
 with torchfits.open_subset_reader("survey_mosaic.fits", hdu=0) as reader:
-    # Extremely fast repeated extractions
+    # The file stays open between cutouts
     stamp1 = reader.read_subset(100, 100, 228, 228)
     stamp2 = reader.read_subset(200, 200, 328, 328)
 ```
@@ -304,6 +314,8 @@ reading the downloaded file. Fetched bytes stay in a byte-range cache, so
 repeated cutouts from the same file reuse its headers and tiles. See
 [Remote files](api-core-io.md#remote-files) for the details, the cache
 settings, and `TORCHFITS_HTTP_PARTIAL=0` to download whole files instead.
+With the `cloud` extra the same calls read `s3://`, `gs://` and `az://`
+objects ([Object stores](api-remote.md#object-stores)).
 
 ---
 
@@ -407,7 +419,7 @@ transform_pipeline = Compose(
 )
 processed = transform_pipeline(image)
 
-# Combine filter images into color RGB (shortest wavelength first)
+# Combine filter images into colour RGB (shortest wavelength first)
 g = r = i = image
 rgb_img = rgb(g, r, i)
 # Astropy-parity Lupton (reddest first)

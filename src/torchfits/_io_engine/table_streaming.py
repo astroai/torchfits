@@ -40,15 +40,19 @@ def stream_table(
     something needs it: ``NAXIS2``, or the ``mmap`` route checks.
     """
     import torchfits._C as cpp
-    from .paths import cfitsio_base_path, guard_fits_path, is_cfitsio_network_url
+    from .paths import (
+        guard_fits_path,
+        is_cfitsio_network_url,
+        local_read_path,
+    )
     from .table_api import _squeeze_scalar_columns
 
     if chunk_rows <= 0:
         raise ValueError("batch_size must be > 0")
-    guard_fits_path(file_path)
+    file_path = guard_fits_path(file_path)
     # Network URLs are opened by CFITSIO; local paths may use ``file.fits[HDU]``.
     if not is_cfitsio_network_url(file_path):
-        check_path = cfitsio_base_path(file_path)
+        check_path = local_read_path(file_path)
         if not os.path.exists(check_path):
             raise FITSFileNotFoundError(file_path)
 
@@ -95,6 +99,7 @@ def stream_table(
     vla_columns = False
     if mmap and not ascii_table and not probe_failed and header is not None:
         try:
+            from .._int_codes import CONVENTION_OFFSET
             from ..fits_schema import iter_table_columns
 
             selected = set(col_list) if col_list else None
@@ -104,12 +109,12 @@ def stream_table(
                     break
                 tscal = col.tscal if col.tscal is not None else 1.0
                 tzero = col.tzero if col.tzero is not None else 0.0
-                is_unsigned = (tscal == 1.0) and (
-                    abs(tzero - 32768.0) < 1e-5
-                    or abs(tzero + 32768.0) < 1e-5
-                    or abs(tzero - 2147483648.0) < 1e-5
-                    or tzero == 9223372036854775808.0
-                    or (tzero == -128.0 and col.tform_info.code == "B")
+                # Only the TZERO of the column's own TFORM is an unsigned
+                # convention: J with TZERO 32768, or I with TZERO -32768, is
+                # an ordinary scaled column.
+                offset = CONVENTION_OFFSET.get(col.tform_info.code or "")
+                is_unsigned = (
+                    tscal == 1.0 and offset is not None and tzero == float(offset)
                 )
                 if (tscal != 1.0 or tzero != 0.0) and not is_unsigned:
                     scaled_columns = True

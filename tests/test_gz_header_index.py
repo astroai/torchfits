@@ -11,6 +11,8 @@ from __future__ import annotations
 import gzip
 import os
 import shutil
+import struct
+import zlib
 
 import numpy as np
 import pytest
@@ -96,6 +98,53 @@ def test_changed_file_is_never_served_stale(gz_mef, tmp_path):
     assert len(torchfits.open(gz_mef)) == 2
 
 
+def _gz_member(data: bytes, comment: bytes = b"") -> bytes:
+    """One gzip member; *comment* (FCOMMENT) only pads its size."""
+    head = b"\x1f\x8b\x08" + (b"\x10" if comment else b"\0") + b"\0" * 4 + b"\0\xff"
+    if comment:
+        head += comment + b"\0"
+    deflate = zlib.compressobj(1, zlib.DEFLATED, -15)
+    body = deflate.compress(data) + deflate.flush()
+    return head + body + struct.pack("<II", zlib.crc32(data), len(data))
+
+
+def test_same_size_rewrite_with_mtime_restored_is_not_served_stale(
+    tmp_path, next_timestamp_tick
+):
+    """A cached 3-HDU ``.fits.gz`` rewritten in place by a same-size 1-HDU
+    gzip with its mtime restored still answered 3 HDUs."""
+    three, one = tmp_path / "three.fits", tmp_path / "one.fits"
+    hdus = [
+        TensorHDU(torch.zeros(1)),
+        TensorHDU(torch.ones(3)),
+        TensorHDU(torch.ones(2)),
+    ]
+    torchfits.write(str(three), HDUList(hdus))
+    torchfits.write(str(one), torch.zeros(1))
+    old = _gz_member(three.read_bytes())
+    new = _gz_member(one.read_bytes())
+    new = _gz_member(one.read_bytes(), b"x" * (len(old) - len(new) - 1))
+    assert len(new) == len(old)
+    gz = tmp_path / "swap.fits.gz"
+    gz.write_bytes(old)
+    path = str(gz)
+    gz_index.invalidate(None)
+    assert torchfits.read_num_hdus(path) == 3
+    st = os.stat(path)
+    next_timestamp_tick(path)
+    with open(path, "r+b") as handle:  # in place: same inode
+        handle.write(new)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    now = os.stat(path)
+    assert (now.st_size, now.st_mtime_ns, now.st_ino) == (
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ino,
+    )
+    assert torchfits.read_num_hdus(path) == 1
+    gz_index.invalidate(None)
+
+
 def test_insert_hdu_on_gz_sees_new_layout(gz_mef):
     assert len(torchfits.open(gz_mef)) == 5
     torchfits.insert_hdu(gz_mef, torch.zeros(4, 4), index=1, header={"EXTNAME": "NEW"})
@@ -145,6 +194,28 @@ def test_errors_still_come_from_cfitsio(gz_mef, tmp_path):
             assert torchfits.read_num_hdus(truncated) == expected
 
 
+def test_a_name_cfitsio_reads_elsewhere_is_not_indexed(tmp_path, monkeypatch):
+    # CFITSIO skips the leading space and reads x.fits.gz, but the index
+    # stat'ed the literal " x.fits.gz", so a rewrite of x.fits.gz was never
+    # seen through that spelling.
+    monkeypatch.chdir(tmp_path)
+    torchfits.write("x.fits.gz", torch.ones(2))
+    shutil.copyfile("x.fits.gz", " x.fits.gz")
+    assert torchfits.read_num_hdus(" x.fits.gz") == 1
+    torchfits.insert_hdu("x.fits.gz", torch.zeros(3), 1)
+    assert torchfits.read_num_hdus(" x.fits.gz") == 2
+
+
+def test_a_scheme_inside_a_local_path_is_indexed(tmp_path, monkeypatch):
+    # Only a leading scheme is a URL: "d/http://x.fits.gz" is the local file
+    # d/http:/x.fits.gz, which any "://" kept out of the index.
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("d/http:")
+    torchfits.write("d/http:/x.fits.gz", torch.ones(2))
+    assert gz_index.num_hdus("d/http://x.fits.gz") == 1
+    assert torchfits.read_num_hdus("d/http://x.fits.gz") == 1
+
+
 def test_plain_fits_is_not_indexed(tmp_path):
     p = tmp_path / "plain.fits"
     torchfits.write(str(p), torch.ones(2))
@@ -152,3 +223,42 @@ def test_plain_fits_is_not_indexed(tmp_path):
     assert gz_index.header_string(str(p), 0) is None
     os.rename(p, tmp_path / "fake.fits.gz")  # not gzip data despite the name
     assert gz_index.num_hdus(str(tmp_path / "fake.fits.gz")) is None
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int16, torch.float32])
+@pytest.mark.parametrize("mmap", [True, False])
+def test_gzip_image_pixels_are_decompressed_not_raw_file_bytes(tmp_path, dtype, mmap):
+    # A stored (level 0) .fits.gz is as long as the plain file, so a raw
+    # pread/mmap at the decompressed data offset (2880) found bytes in the
+    # .gz file: read returned 32 as the first uint8 pixel, and read_subset at
+    # (3, 2)-(9, 6) returned [[116, ...]] where the window is [[131, ...]].
+    image = (torch.arange(48 * 64) % 256).reshape(48, 64).to(dtype)
+    plain = tmp_path / "store.fits"
+    torchfits.write(str(plain), image)
+    store = tmp_path / "store.fits.gz"
+    with open(plain, "rb") as s, gzip.open(store, "wb", compresslevel=0) as o:
+        shutil.copyfileobj(s, o)
+    assert os.path.getsize(store) >= 2880 + image.numel() * image.element_size()
+    torchfits.clear_file_cache()
+    assert torch.equal(torchfits.read(str(store), mmap=mmap), image)
+    assert torch.equal(torchfits.read(str(store), use_cache=False), image)
+    cut = torchfits.read_subset(str(store), 0, 3, 2, 9, 6)
+    assert cut.tolist() == image[2:6, 3:9].tolist()
+    if dtype == torch.uint8:
+        assert cut[0].tolist() == [131, 132, 133, 134, 135, 136]
+
+
+def test_gzip_raw_scale_read_is_decompressed_not_raw_file_bytes(tmp_path):
+    # read(raw_scale=True, mmap=True) of a uint8 image took the stored bytes
+    # with a pread at the decompressed data offset (2880) of the .gz file
+    # itself: a stored (level 0) .fits.gz returned 32 as the first pixel.
+    image = (torch.arange(48 * 64) % 256).reshape(48, 64).to(torch.uint8)
+    plain = tmp_path / "store.fits"
+    torchfits.write(str(plain), image)
+    store = tmp_path / "store.fits.gz"
+    with open(plain, "rb") as s, gzip.open(store, "wb", compresslevel=0) as o:
+        shutil.copyfileobj(s, o)
+    assert os.path.getsize(store) >= 2880 + image.numel()
+    for mmap in (True, False):
+        got = torchfits.read(str(store), mmap=mmap, raw_scale=True)
+        assert torch.equal(got, image), mmap

@@ -74,6 +74,28 @@ def test_mef_bands_by_extname_and_extver(tmp_path: Path) -> None:
     assert item["mask"].sum() == 2 * (H * W - 1)
 
 
+def test_extver_directory_follows_a_rewritten_file(tmp_path: Path) -> None:
+    """SCI EXTVER 2 moved from HDU 2 (pixel 9) onto HDU 1 and EXTVER 1 onto
+    HDU 2 (pixel 8): the same dataset's sci=("SCI", 2) returned 8 from the
+    directory it scanned before the rewrite; a new dataset returned 9."""
+    path = tmp_path / "swap.fits"
+
+    def write(order: tuple[int, int]) -> None:
+        hdus = [TensorHDU(torch.empty(0))]
+        for ver in order:
+            pixels = torch.full((2, 2), 7.0 + ver)
+            hdus.append(TensorHDU(pixels, {"EXTNAME": "SCI", "EXTVER": ver}))
+        HDUList(hdus).write(str(path), overwrite=True)
+
+    write((1, 2))
+    ds = FitsMultiBandDataset([str(path)], [Band("a", sci=("SCI", 2))])
+    assert float(ds[0]["flux"][0, 0, 0]) == 9.0
+    write((2, 1))
+    assert float(ds[0]["flux"][0, 0, 0]) == 9.0
+    new = FitsMultiBandDataset([str(path)], [Band("a", sci=("SCI", 2))])
+    assert float(new[0]["flux"][0, 0, 0]) == 9.0
+
+
 def test_multi_file_samples(tmp_path: Path) -> None:
     import torchfits
 
@@ -213,6 +235,19 @@ def test_existing_dataset_shape_errors_name_the_file(tmp_path: Path) -> None:
         FitsImageDataset(str(path), hdu=0, ivar_hdu="B", return_label=False)[0]
 
 
+def test_a_mask_must_have_the_image_shape(tmp_path: Path) -> None:
+    # A (4,) mask on a (3, 4) image was accepted and broadcast over the rows.
+    path = tmp_path / "mask.fits"
+    HDUList(
+        [
+            TensorHDU(torch.zeros(3, 4)),
+            TensorHDU(torch.tensor([1, 0, 0, 1], dtype=torch.int16)),
+        ]
+    ).write(str(path), overwrite=True)
+    with pytest.raises(ValueError, match=r"mask companion \[1\] .* shape \(4,\)"):
+        FitsImageDataset(str(path), hdu=0, mask_hdu=1, return_label=False)[0]
+
+
 @pytest.mark.parametrize("layout", ["blocks", "fits"])
 def test_cache_layout_items_match_plain_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
@@ -308,3 +343,101 @@ def test_blocks_entry_without_extver_falls_back_to_the_source(
     monkeypatch.setattr(_decoded, "blocks_directory", lambda path: None)
     got = FitsMultiBandDataset([mef], _chips(), cache_layout="blocks")[0]
     assert torch.equal(want["flux"], got["flux"])
+
+
+def test_int32_band_beside_a_float32_band_is_not_truncated(tmp_path: Path) -> None:
+    # A float32 band must not force an int32 band through float32: 16777217
+    # became 16777216.0. Any integer wider than 2 bytes promotes to float64.
+    ints = torch.tensor([[16777217, 16777219], [3001, -16777217]], dtype=torch.int32)
+    path = tmp_path / "mixed.fits"
+    HDUList(
+        [
+            TensorHDU(torch.empty(0)),
+            TensorHDU(ints, {"EXTNAME": "I"}),
+            TensorHDU(torch.ones((2, 2), dtype=torch.float32), {"EXTNAME": "F"}),
+        ]
+    ).write(str(path), overwrite=True)
+    item = FitsMultiBandDataset(str(path), [Band("i", sci="I"), Band("f", sci="F")])[0]
+    assert item["flux"].dtype == torch.float64
+    assert item["flux"][0].tolist() == [[16777217.0, 16777219.0], [3001.0, -16777217.0]]
+
+
+def test_string_sample_among_mapping_samples_reads_its_path(tmp_path: Path) -> None:
+    # files is empty when one sample is a mapping; a string sample used to
+    # index it and raise IndexError.
+    import torchfits
+
+    path = str(tmp_path / "one.fits")
+    torchfits.write(path, torch.full((2, 2), 4.0), overwrite=True)
+    ds = FitsMultiBandDataset([path, {"only": path}], [Band("a", sci=0)])
+    assert ds[0]["flux"][0, 0, 0] == 4.0
+    assert ds[1]["flux"][0, 0, 0] == 4.0
+
+
+def test_from_bands_keeps_extver_apart(tmp_path: Path) -> None:
+    # Both SCI bands read EXTVER 1: channels [1, 1] instead of [1, 2].
+    path = tmp_path / "extver.fits"
+    HDUList(
+        [
+            TensorHDU(torch.empty(0)),
+            TensorHDU(torch.full((2, 2), 1.0), {"EXTNAME": "SCI", "EXTVER": 1}),
+            TensorHDU(torch.full((2, 2), 2.0), {"EXTNAME": "SCI", "EXTVER": 2}),
+        ]
+    ).write(str(path), overwrite=True)
+    flux, _label = FitsImageDataset.from_bands(str(path))[0]
+    assert flux[:, 0, 0].tolist() == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("header", [{}, {"FILTER": "g"}])
+def test_from_bands_reads_an_hdu_without_extname_by_index(
+    tmp_path: Path, header: dict
+) -> None:
+    # The band was stored as HDU 'HDU0' (or 'g') and __getitem__ raised
+    # HDUNotFoundError.
+    path = tmp_path / "unnamed.fits"
+    image = torch.arange(12.0).reshape(3, 4)
+    if header:
+        HDUList([TensorHDU(torch.empty(0)), TensorHDU(image, header)]).write(
+            str(path), overwrite=True
+        )
+    else:
+        HDUList([TensorHDU(image)]).write(str(path), overwrite=True)
+    flux, _label = FitsImageDataset.from_bands(str(path))[0]
+    assert torch.equal(flux, image.unsqueeze(0))
+
+
+def _unsigned_bands(path: Path) -> Path:
+    """A raw-CCD uint16 band (BZERO = 32768) beside int16 and uint8 bands."""
+    g = torch.arange(H * W, dtype=torch.int32).reshape(H, W) + 60000
+    HDUList(
+        [
+            TensorHDU(torch.empty(0)),
+            TensorHDU(g.to(torch.uint16), {"EXTNAME": "G"}),
+            TensorHDU(torch.full((H, W), -3, dtype=torch.int16), {"EXTNAME": "R"}),
+            TensorHDU(torch.full((H, W), 7, dtype=torch.uint8), {"EXTNAME": "I"}),
+            TensorHDU(g.to(torch.uint16), {"EXTNAME": "G_DQ"}),
+            TensorHDU(torch.full((H, W), -1, dtype=torch.int16), {"EXTNAME": "R_DQ"}),
+        ]
+    ).write(str(path), overwrite=True)
+    return path
+
+
+def test_a_uint16_band_stacks_beside_signed_and_byte_bands(tmp_path):
+    # torch promotes no uint16 with another integer type: a BZERO = 32768
+    # band next to an int16 or uint8 one raised RuntimeError on every item.
+    path = _unsigned_bands(tmp_path / "unsigned.fits")
+    bands = [
+        Band("g", "G", dq="G_DQ"),
+        Band("r", "R", dq="R_DQ"),
+        Band("i", "I"),
+    ]
+    item = FitsMultiBandDataset([str(path)], bands, keep_dq=True)[0]
+    assert item["flux"].dtype == torch.float32
+    assert item["flux"][:, 0, 0].tolist() == [60000.0, -3.0, 7.0]
+    assert item["flux"][0, -1, -1].item() == 60000 + H * W - 1
+    assert item["dq"].dtype == torch.int32
+    assert item["dq"][:, 0, 0].tolist() == [60000, -1, 0]
+
+    flux, _label = FitsImageDataset.from_bands([str(path)], bands=["G", "R", "I"])[0]
+    assert flux.dtype == torch.int32
+    assert flux[:, 0, 0].tolist() == [60000, -3, 7]

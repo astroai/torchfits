@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -73,37 +74,66 @@ def _require_columns(x: Any, who: str) -> Any:
     return x
 
 
-def _read_header_floats(
-    path: str,
-    hdu: int | str,
-    defaults: tuple[tuple[str, float], ...],
-) -> dict[str, float]:
-    """Skinny per-key header reads with standard defaults for absent keys.
+def _read_image_header(path: str, hdu: int | str) -> Mapping[str, object]:
+    """``read_header(path, hdu)``, whose cards show a repeated BSCALE/BZERO.
 
-    ``read_keys`` raises ``RuntimeError`` both for an absent keyword (legal —
-    BSCALE/BZERO default to 1.0/0.0 per the FITS standard) and for IO/HDU
-    failures, which must never be papered over with identity scaling. A
-    mandatory keyword (BITPIX) distinguishes the two without matching error
-    strings: if it reads back, the HDU is fine and only the requested key is
-    absent. Non-numeric keyword values raise :class:`ValueError`.
+    An unreadable file or a missing HDU raises (a ``RuntimeError``), never an
+    identity scaling.
     """
     import torchfits
 
-    out: dict[str, float] = {}
-    for name, default in defaults:
-        try:
-            raw = torchfits.read_keys(path, [name], hdu=hdu)[name]
-        except RuntimeError:
-            torchfits.read_keys(path, ["BITPIX"], hdu=hdu)  # raises on IO errors
-            out[name] = default
-            continue
-        try:
-            out[name] = float(raw)
-        except (TypeError, ValueError) as exc:
+    try:
+        return torchfits.read_header(path, hdu)
+    except OSError as exc:
+        if isinstance(exc, RuntimeError):
+            raise
+        raise RuntimeError(str(exc)) from exc
+
+
+def _is_compressed_image(header: Mapping[str, object]) -> bool:
+    """The header of a tile-compressed image HDU (``ZIMAGE = T``)."""
+    zimage = header.get("ZIMAGE")
+    return zimage is True or (
+        isinstance(zimage, str) and zimage.strip().upper() in {"T", "TRUE"}
+    )
+
+
+def _image_bitpix(header: Mapping[str, object]) -> int:
+    """BITPIX of the image the read returns: a tile-compressed HDU's own
+    BITPIX (8) is its table's, the image's is ``ZBITPIX``."""
+    compressed = _is_compressed_image(header) and "ZBITPIX" in header
+    value: Any = header.get("ZBITPIX" if compressed else "BITPIX", -32)
+    return int(value)
+
+
+def _image_scale(header: Mapping[str, object], where: str = "") -> tuple[float, float]:
+    """BSCALE and BZERO as the image read applies them to stored values.
+
+    The read takes a card as CFITSIO does (``scale_card_number``): an empty
+    BSCALE is 0, and a tile-compressed HDU (``ZIMAGE = T``) also reads a
+    logical and a number in quotes. Any other card that is no number to it
+    (``BSCALE = F``, a quoted ``'2.0'``) counts as the card's default there,
+    which a transform built from the card would not apply: that raises
+    ``ValueError`` (*where* names the file in the message). Of a repeated
+    name it takes the card the read does (``scale_card_values``).
+    """
+    from .._hdu.dataview import ABSENT, scale_card_number, scale_card_values
+
+    compressed = _is_compressed_image(header)
+    cards = scale_card_values(header, compressed=compressed)
+    pair = []
+    for (name, default), raw in zip((("BSCALE", 1.0), ("BZERO", 0.0)), cards):
+        number = (
+            default if raw is ABSENT else scale_card_number(raw, compressed=compressed)
+        )
+        if number is None:
+            shown = ("T" if raw else "F") if isinstance(raw, bool) else repr(raw)
             raise ValueError(
-                f"header keyword {name}={raw!r} in {path} is not numeric"
-            ) from exc
-    return out
+                f"header keyword {name}={shown}{where} is not numeric (the image "
+                f"read applies {name} = {default:g} for it)"
+            )
+        pair.append(number)
+    return pair[0], pair[1]
 
 
 class FITSHeaderScale(FITSTransform):
@@ -142,6 +172,7 @@ class FITSHeaderScale(FITSTransform):
 
     expects = frozenset({DataState.STORED})
     produces = DataState.PHYSICAL
+    strict_inverse_state = True
     propagates_ivar = True
 
     def __init__(
@@ -165,9 +196,13 @@ class FITSHeaderScale(FITSTransform):
     def from_header(
         cls, header: dict[str, object], *, state: DataState | str | None = None
     ) -> FITSHeaderScale:
-        """Construct from a FITS header dict-like object."""
-        bscale = float(header.get("BSCALE", 1.0))  # type: ignore[arg-type]
-        bzero = float(header.get("BZERO", 0.0))  # type: ignore[arg-type]
+        """Construct from a FITS header dict-like object.
+
+        BSCALE/BZERO are read as the image read takes them; a card that is
+        no number to it (``BSCALE = F``, a quoted ``'2.0'``) raises
+        :class:`ValueError`.
+        """
+        bscale, bzero = _image_scale(header)
         return cls(bscale=bscale, bzero=bzero, state=state)
 
     @classmethod
@@ -178,26 +213,24 @@ class FITSHeaderScale(FITSTransform):
         *,
         state: DataState | str | None = None,
     ) -> FITSHeaderScale:
-        """Construct from skinny ``read_keys`` (no full header dump).
+        """Construct from the HDU's header (``read_header``, cached).
 
         Absent BSCALE/BZERO cards default to 1.0 / 0.0 (the FITS standard);
-        IO failures and non-numeric keyword values raise instead of silently
-        producing an identity scaler.
+        IO failures and non-numeric keyword values (see :meth:`from_header`)
+        raise instead of silently producing an identity scaler.
         """
-        vals = _read_header_floats(path, hdu, (("BSCALE", 1.0), ("BZERO", 0.0)))
-        return cls(bscale=vals["BSCALE"], bzero=vals["BZERO"], state=state)
+        header = _read_image_header(path, hdu)
+        bscale, bzero = _image_scale(header, f" in {path}")
+        return cls(bscale=bscale, bzero=bzero, state=state)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         identity = self.bscale == 1.0 and self.bzero == 0.0
         if identity:
             # The view() path below validates the state once itself.
             check_state(x, self.expects, type(self).__name__, state=self.state)
-        # Stamp here, not only in FITSTransform.__call__: this class exists to
-        # catch a payload that was scaled twice, and forward() is a public
-        # entry point (every transform test calls it directly). Stamping only
-        # on the __call__ path meant `scaler.forward(p)` returned a PHYSICAL
-        # payload still labelled STORED, so a second forward() scaled it again
-        # with no error -- the exact silent double-scaling this class guards.
+        # The FITSTransform wrapper also stamps the produced state; stamping
+        # here as well keeps a scaled payload from passing as STORED to a
+        # second forward(), the silent double-scaling this class guards.
         if identity:
             return stamp_state(x, self.produces)
         # Bare tensors take the same path: a mask (or a non-finite value)
@@ -217,9 +250,8 @@ class FITSHeaderScale(FITSTransform):
         # forward prior would reject the transform's own output.
         identity = self.bscale == 1.0 and self.bzero == 0.0
         if identity:
-            check_state(x, self.inverse_expects(), type(self).__name__)
             return stamp_state(x, DataState.STORED)
-        view = self.view(x, mask=mask, expects=self.inverse_expects())
+        view = self.view(x, mask=mask, expects=None)
         return stamp_state(
             view.replace(
                 _linear_remove(view.flux, self.bscale, self.bzero),
@@ -267,6 +299,7 @@ class FITSScaleColumns(FITSTransform):
 
     expects = frozenset({DataState.STORED})
     produces = DataState.PHYSICAL
+    strict_inverse_state = True
     propagates_ivar = True
 
     def __init__(
@@ -322,10 +355,9 @@ class FITSScaleColumns(FITSTransform):
     def inverse(
         self, x: dict[str, torch.Tensor], mask: torch.Tensor | None = None
     ) -> dict[str, torch.Tensor]:
-        # No state= prior here: it describes forward() inputs, while an
-        # inverse() input carries whatever forward() produced.
+        # The inverse wrapper has already returned a payload declaring any
+        # state but the produced one (FITSTransform._wrap_inverse).
         x = _require_columns(x, type(self).__name__)
-        check_state(x, self.inverse_expects(), type(self).__name__)
         if not self.scales:
             return cast("dict[str, torch.Tensor]", stamp_state(x, DataState.STORED))
         out = dict(x)
@@ -340,6 +372,28 @@ class FITSScaleColumns(FITSTransform):
             f"{n!r}: ({ts}, {tz})" for n, (ts, tz) in sorted(self.scales.items())
         )
         return f"FITSScaleColumns({{{items}}})"
+
+
+def _integer_sentinel_mask(val: torch.Tensor, tnull: Any) -> torch.Tensor:
+    """Cells of integer *val* equal to *tnull*, compared exactly.
+
+    A sentinel that is not an integer, or lies outside the dtype's range,
+    matches no cell: comparing it in the column's dtype would wrap it onto a
+    valid code (32768 onto int16 -32768, 256 onto uint8 0).
+    """
+    if isinstance(tnull, int):
+        code = tnull
+    else:
+        number = float(tnull)
+        if not math.isfinite(number) or number != int(number):
+            return torch.zeros_like(val, dtype=torch.bool)
+        code = int(number)
+    if val.dtype == torch.bool:
+        return val.eq(code)
+    info = torch.iinfo(val.dtype)
+    if not info.min <= code <= info.max:
+        return torch.zeros_like(val, dtype=torch.bool)
+    return val.eq(code)
 
 
 class TNullToNan(FITSTransform):
@@ -381,13 +435,18 @@ class TNullToNan(FITSTransform):
     def from_header(
         cls, header: dict[str, object], *, state: DataState | str | None = None
     ) -> TNullToNan:
-        """Construct from a FITS table header dict-like object."""
-        from ..fits_schema import column_null_sentinel_map  # noqa: PLC0415
+        """Construct from a FITS table header dict-like object.
 
-        # Decoded-domain sentinels: TNULL is the raw stored value, and the
-        # tensors this transform sees are decoded (TZERO applied).
-        nulls = column_null_sentinel_map(header)
-        return cls(nulls, state=state)
+        The sentinels are the stored values of the columns' nulls, compared
+        before ``TSCALn`` / ``TZEROn``, like the tensors this transform
+        expects: the header's ``TNULLn`` cards as written, and in an ASCII
+        table what ``read_torch`` gives an integer field's null -- its
+        ``TNULLn`` is the null fields' text, such as 'NULL', which raised
+        ``ValueError`` here (a floating-point field's null is NaN already).
+        """
+        from ..fits_schema import stored_null_map  # noqa: PLC0415
+
+        return cls(stored_null_map(header), state=state)
 
     def forward(
         self, x: dict[str, torch.Tensor], mask: torch.Tensor | None = None
@@ -408,7 +467,7 @@ class TNullToNan(FITSTransform):
             if val.dtype.is_floating_point or val.dtype.is_complex:
                 null_mask = val.eq(float(tnull))
             else:
-                null_mask = val.eq(int(tnull))
+                null_mask = _integer_sentinel_mask(val, tnull)
                 # Reader convention: NaN-carrying table columns are float64,
                 # keeping integer codes exact up to 2**53.
                 val = val.double()
@@ -434,8 +493,8 @@ class TNullToNan(FITSTransform):
 class FITSHeaderNormalize(FITSTransform):
     """Auto-detect and apply normalization from FITS header keywords.
 
-    Inspects BITPIX, BSCALE, and BZERO to determine the best
-    normalization strategy:
+    Inspects BITPIX (``ZBITPIX`` of a tile-compressed HDU), BSCALE, and
+    BZERO to determine the best normalization strategy:
 
     - **Integer types** (BITPIX 8/16/32): scales to [0, 1] using the
       integer range, optionally compensating for BZERO offset.
@@ -465,6 +524,7 @@ class FITSHeaderNormalize(FITSTransform):
 
     expects = SCALABLE
     produces: DataState | None = DataState.NORMALIZED
+    strict_inverse_state = True
 
     # BITPIX → (dtype, signed, bits)
     _BITPIX_MAP: dict[int, tuple[torch.dtype, bool, int]] = {
@@ -486,9 +546,8 @@ class FITSHeaderNormalize(FITSTransform):
     def __init__(
         self, header: Mapping[str, object], scale_floats: bool = False
     ) -> None:
-        self.bitpix = int(header.get("BITPIX", -32))  # type: ignore[call-overload]
-        self.bscale = float(header.get("BSCALE", 1.0))  # type: ignore[arg-type]
-        self.bzero = float(header.get("BZERO", 0.0))  # type: ignore[arg-type]
+        self.bitpix = _image_bitpix(header)
+        self.bscale, self.bzero = _image_scale(header)
         self.scale_floats = bool(scale_floats)
 
         info = self._BITPIX_MAP.get(self.bitpix)
@@ -522,16 +581,16 @@ class FITSHeaderNormalize(FITSTransform):
     def from_path(
         cls, path: str, hdu: int | str = 0, *, scale_floats: bool = False
     ) -> FITSHeaderNormalize:
-        """Construct from skinny ``read_keys`` (no full header dump).
+        """Construct from the HDU's header (``read_header``, cached).
 
         Absent BSCALE/BZERO cards default to 1.0 / 0.0 (the FITS standard);
-        IO failures and non-numeric keyword values raise instead of silently
+        IO failures and non-numeric keyword values (see
+        :meth:`FITSHeaderScale.from_header`) raise instead of silently
         producing an identity normalization.
         """
-        keys = _read_header_floats(
-            path, hdu, (("BITPIX", -32.0), ("BSCALE", 1.0), ("BZERO", 0.0))
-        )
-        return cls(keys, scale_floats=scale_floats)
+        header = _read_image_header(path, hdu)
+        _image_scale(header, f" in {path}")  # names the file in the error
+        return cls(header, scale_floats=scale_floats)
 
     def forward(self, x: Any, mask: torch.Tensor | None = None) -> Any:
         view = self.view(x, mask=mask)
@@ -586,14 +645,23 @@ class FITSHeaderNormalize(FITSTransform):
                 "FITSHeaderNormalize.inverse() requires a prior forward() pass "
                 "on this thread when scale_floats=True."
             )
-        view = self.view(x, mask=mask, expects=self.inverse_expects())
+        view = self.view(x, mask=mask, expects=None)
         vmin, vmax = limits
         span = vmax - vmin
         out = view.flux * span + vmin
+        # A zero span (BSCALE 0, or a constant frame) sent every pixel to one
+        # value and left ivar as it was: give back the zero point, and the
+        # ivar unscaled, as forward() did (no division by zero).
+        ivar_span: Any
+        if torch.is_tensor(span):
+            usable = torch.isfinite(span) & (span != 0)
+            ivar_span = torch.where(usable, span, torch.ones_like(span))
+        else:
+            ivar_span = span if span != 0 else 1.0
         # Undoing a normalization cannot claim any particular state; drop the
         # declared one rather than leaving a stale "normalized" label behind.
         return set_state(
-            view.replace(out, ivar=self.divide_ivar(view.ivar, 1.0 / span)), None
+            view.replace(out, ivar=self.scale_ivar(view.ivar, ivar_span)), None
         )
 
     def __repr__(self) -> str:

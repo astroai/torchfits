@@ -221,6 +221,21 @@ def test_writer_invalidation_while_another_thread_holds_a_reader(aged):
     _assert_b_layout(path)
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _stdio_reads():
+    """These tests read rchar as a proxy for the header walk: it counts what
+    CFITSIO asked for only when it reads through stdio. Read-ahead windows
+    (big-block file systems, or TORCHFITS_READ_BLOCK) read ahead by design."""
+    from torchfits import _core
+
+    previous = _core.set_read_block_bytes(-1)
+    torchfits.clear_file_cache()
+    try:
+        yield
+    finally:
+        _core.set_read_block_bytes(previous)
+
+
 def _rchar() -> int:
     with open("/proc/self/io") as fh:
         for line in fh:
@@ -290,7 +305,11 @@ _CAP_SCRIPT = textwrap.dedent(
 
 @needs_proc_io
 def test_offset_tables_share_a_bounded_budget(aged):
-    env = dict(os.environ, TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES="600")
+    env = dict(
+        os.environ,
+        TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES="600",
+        TORCHFITS_READ_BLOCK="off",
+    )
     proc = subprocess.run(
         [
             sys.executable,
@@ -387,6 +406,7 @@ def test_backwards_wall_clock_step_turns_the_offset_cache_off(tmp_path):
         LD_PRELOAD=str(shim),
         TF_TEST_CLOCK_STEP_MARKER=marker,
         KMP_DUPLICATE_LIB_OK="TRUE",
+        TORCHFITS_READ_BLOCK="off",
     )
     proc = subprocess.run(
         [sys.executable, "-c", _STEP_SCRIPT, path, marker],

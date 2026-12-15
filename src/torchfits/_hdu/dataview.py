@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, Tuple, cast
+
+from ..header_parser import _parse_fits_number
+from .header import Header
 
 if TYPE_CHECKING:
     import torch
@@ -45,6 +49,169 @@ def bitpix_to_dtype(bitpix: int) -> torch.dtype | None:
     return None if kind is None else _dtype(kind)
 
 
+# A header lookup's default that no card value can be: tells a missing
+# BSCALE / BZERO card from one with an empty value.
+ABSENT: Any = object()
+
+
+def scale_card_number(value: Any, *, compressed: bool = False) -> float | None:
+    """The number CFITSIO scales an image with for a BSCALE / BZERO value.
+
+    ``value`` is the typed value of a card that is present; None means
+    CFITSIO reads no number from it and uses the card's default (BSCALE 1,
+    BZERO 0) while the other card still applies. For an image HDU it parses
+    both as bare numbers when it opens the HDU (ffgphd): a logical, a quoted
+    string, a complex pair or an overflow is no number, and an empty value
+    is 0. A tile-compressed image reads them with fits_read_key, which also
+    takes a logical (F is 0, T is 1) and a number in a quoted string, and
+    reads no number from an empty value.
+    """
+    if isinstance(value, bool):
+        return float(value) if compressed else None
+    if value is None:
+        return None if compressed else 0.0
+    if isinstance(value, str) and compressed:
+        value = _parse_fits_number(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def repeated_scale_cards(header: Any) -> dict[str, Any]:
+    """The last card of each BSCALE / BZERO / BLANK a Header repeats, by name.
+
+    CFITSIO opens an image HDU with that card (ffgphd keeps each one it
+    reads), where the Header maps the name to its first card. Another
+    mapping has one value per name: no repeats.
+    """
+    if not isinstance(header, Header):
+        return {}
+    cards = header.cards
+    keys = [card.key for card in cards]
+    return {
+        name: cards[len(keys) - 1 - keys[::-1].index(name)]
+        for name in ("BSCALE", "BZERO", "BLANK")
+        if keys.count(name) > 1
+    }
+
+
+def scale_card_values(header: Any, *, compressed: bool = False) -> tuple[Any, Any]:
+    """The BSCALE and BZERO values (ABSENT: no card) an image read scales by.
+
+    The last card of a repeated name (``repeated_scale_cards``), but for a
+    tile-compressed HDU, which CFITSIO reads with fits_read_key: the first.
+    """
+    bscale = header.get("BSCALE", ABSENT)
+    bzero = header.get("BZERO", ABSENT)
+    if compressed or (bscale is ABSENT and bzero is ABSENT):
+        return bscale, bzero
+    last = repeated_scale_cards(header)
+    if "BSCALE" in last:
+        bscale = last["BSCALE"].value
+    if "BZERO" in last:
+        bzero = last["BZERO"].value
+    return bscale, bzero
+
+
+def blank_card_value(header: Any) -> Any:
+    """The BLANK value (ABSENT: no card) CFITSIO nulls an image's pixels by.
+
+    The last card of a repeated BLANK, as for BSCALE and BZERO
+    (repeated_scale_cards). Only an integer is a code.
+    """
+    blank = header.get("BLANK", ABSENT)
+    last = repeated_scale_cards(header).get("BLANK") if blank is not ABSENT else None
+    return blank if last is None else last.value
+
+
+def _scale(value: Any, default: float, compressed: bool) -> float:
+    if value is ABSENT:
+        return default
+    number = scale_card_number(value, compressed=compressed)
+    return default if number is None else number
+
+
+def decoded_kind(bitpix: int, header: Any) -> str:
+    """Name of the dtype an image read decodes storage ``bitpix`` to.
+
+    ``bitpix`` is one of the six FITS values; ``header`` (``None``: the
+    storage dtype) supplies BSCALE / BZERO / BLANK.
+    """
+    base = _BITPIX_TO_KIND[bitpix]
+    # Respect the FITS integer conventions so metadata matches the
+    # tensors the readers actually produce (uint16/uint32/int8), not the
+    # raw storage BITPIX (L1).
+    if header is None or bitpix not in (8, 16, 32, 64):
+        return base
+    zimage = header.get("ZIMAGE")
+    compressed = zimage is True or (
+        isinstance(zimage, str) and zimage.strip().upper() in {"T", "TRUE"}
+    )
+    bscale_card, bzero_card = scale_card_values(header, compressed=compressed)
+    bscale = _scale(bscale_card, 1.0, compressed)
+    bzero = _scale(bzero_card, 0.0, compressed)
+    # Mirror image_read_type (fits_detail.h), which decides the dtype of
+    # every image read, and the scale detection that feeds it
+    # (detect_scale_info_fast): the scale is the pair CFITSIO reads the
+    # pixels with (scale_card_number), scaled when "BSCALE != 1 or BZERO
+    # != 0" with no tolerance, BSCALE must be exactly 1 for every integer
+    # convention, and only the uint16 / uint32 offsets get
+    # is_unsigned_*_offset's 1e-5 slack. Only an integer BLANK is a code
+    # (BLANK = T, 3.0, '3' or no value marks no pixel); it reads every
+    # convention as float, NaN for BLANK. A plain image takes the last card
+    # of a repeated BLANK, a tile-compressed one the first (as for BSCALE).
+    # tests/test_dataview_dtype_parity.py checks the two agree.
+    blank = header.get("BLANK") if compressed else blank_card_value(header)
+    has_blank = (
+        isinstance(blank, int)
+        and not isinstance(blank, bool)
+        and -(2**63) <= blank < 2**63
+    )
+    if bscale == 1.0 and not has_blank:
+        if bitpix == 8 and bzero == -128.0:
+            return "int8"
+        if bitpix == 16 and abs(bzero - 32768.0) < 1e-5:
+            return "uint16"
+        if bitpix == 32 and abs(bzero - 2147483648.0) < 1e-5:
+            return "uint32"
+        # FITS 4.0 unsigned 64-bit convention; 2**63 is exact in float64.
+        if bitpix == 64 and bzero == 9223372036854775808.0:
+            return "uint64"
+    # Anything else with a scale or BLANK is the scaled-float read.
+    # BITPIX=8/16 stay float32 (those codes are exact). BITPIX=32/64
+    # are float64 so values above 2^24 do not round.
+    scaled = bscale != 1.0 or bzero != 0.0
+    if scaled or has_blank:
+        return "float32" if bitpix in (8, 16) else "float64"
+    return base
+
+
+def _normalize_index(s: Any, dim: int) -> tuple[int, int]:
+    """The half-open pixel range ``[start, stop)`` an int or a slice selects."""
+    if isinstance(s, int):
+        if s < -dim or s >= dim:
+            raise IndexError(f"index {s} out of range for dimension size {dim}")
+        idx = s + dim if s < 0 else s
+        return idx, idx + 1
+    if isinstance(s, slice):
+        if s.step not in (None, 1):
+            raise ValueError("Only step=1 slices are supported")
+        start = 0 if s.start is None else s.start
+        stop = dim if s.stop is None else s.stop
+        if start < 0:
+            start += dim
+        if stop < 0:
+            stop += dim
+        start = max(0, min(dim, start))
+        stop = max(0, min(dim, stop))
+        return start, stop
+    raise TypeError("Slice spec must be int or slice")
+
+
 class DataView:
     def __init__(
         self,
@@ -63,42 +230,12 @@ class DataView:
     @property
     def dtype(self) -> torch.dtype:
         bitpix = self._handle.get_dtype(self._index)
-        base = bitpix_to_dtype(bitpix)
-        if base is None:
+        if bitpix_to_dtype(bitpix) is None:
             return _dtype("float32")
-        # Respect the FITS integer conventions so metadata matches the
-        # tensors the readers actually produce (uint16/uint32/int8), not the
-        # raw storage BITPIX (L1).
-        if self._header is not None and bitpix in (8, 16, 32, 64):
-            try:
-                bscale = float(self._header.get("BSCALE", 1.0))
-                bzero = float(self._header.get("BZERO", 0.0))
-            except (TypeError, ValueError):
-                return base
-            # Mirror read_tensor_canonical (fits_detail.h) exactly: scale is
-            # "BSCALE != 1 or BZERO != 0" with no tolerance, BSCALE must be
-            # exactly 1 for every integer convention, and only the uint16 /
-            # uint32 offsets get is_unsigned_*_offset's 1e-5 slack.
-            if bscale == 1.0:
-                if bitpix == 8 and bzero == -128.0:
-                    return _dtype("int8")
-                if bitpix == 16 and abs(bzero - 32768.0) < 1e-5:
-                    return _dtype("uint16")
-                if bitpix == 32 and abs(bzero - 2147483648.0) < 1e-5:
-                    return _dtype("uint32")
-                # FITS 4.0 unsigned 64-bit convention; 2**63 is exact in float64.
-                if bitpix == 64 and bzero == 9223372036854775808.0:
-                    return _dtype("uint64")
-            # Anything else with a scale or BLANK is the scaled-float read.
-            # BITPIX=8/16 stay float32 (those codes are exact). BITPIX=32/64
-            # are float64 so values above 2^24 do not round.
-            scaled = bscale != 1.0 or bzero != 0.0
-            if scaled or "BLANK" in self._header:
-                return _dtype("float32" if bitpix in (8, 16) else "float64")
-        return base
+        return _dtype(decoded_kind(bitpix, self._header))
 
     def __getitem__(self, slice_spec: Any) -> Tensor:
-        """Read a 2-D rectangular cutout.
+        """Read a rectangular cutout: a range of a 1-D image, or a 2-D window.
 
         Deliberately *not* a numpy-array emulation: the underlying primitive is
         ``read_subset``, which returns a block, so an integer index becomes a
@@ -108,8 +245,21 @@ class DataView:
         ``torchfits.read`` when numpy-style indexing semantics are wanted.
         """
         shape = self.shape
-        if len(shape) < 2:
-            raise ValueError("Subset reading requires at least 2D data")
+        if not shape:
+            raise ValueError("The HDU has no data (NAXIS = 0): nothing to read")
+        if len(shape) == 1:
+            # One index or slice (alone, in a 1-tuple, or ``...``) over the
+            # only axis; the native read takes the image as a single row.
+            if isinstance(slice_spec, tuple):
+                if len(slice_spec) != 1:
+                    raise ValueError(
+                        f"A 1-D image takes one index or slice, got {len(slice_spec)}"
+                    )
+                slice_spec = slice_spec[0]
+            if slice_spec is Ellipsis:
+                slice_spec = slice(None)
+            x1, x2 = _normalize_index(slice_spec, shape[0])
+            return cast("Tensor", self._handle.read_subset(self._index, x1, 0, x2, 1))
 
         if slice_spec is Ellipsis:
             slice_spec = (slice(None), slice(None))
@@ -121,26 +271,6 @@ class DataView:
                 "Subset slicing supports exactly 2 dimensions (y, x); "
                 "N-D cubes should use read_subset / open_subset_reader"
             )
-
-        def _normalize_index(s: Any, dim: int) -> tuple[int, int]:
-            if isinstance(s, int):
-                if s < -dim or s >= dim:
-                    raise IndexError(f"index {s} out of range for dimension size {dim}")
-                idx = s + dim if s < 0 else s
-                return idx, idx + 1
-            if isinstance(s, slice):
-                if s.step not in (None, 1):
-                    raise ValueError("Only step=1 slices are supported")
-                start = 0 if s.start is None else s.start
-                stop = dim if s.stop is None else s.stop
-                if start < 0:
-                    start += dim
-                if stop < 0:
-                    stop += dim
-                start = max(0, min(dim, start))
-                stop = max(0, min(dim, stop))
-                return start, stop
-            raise TypeError("Slice spec must be int or slice")
 
         # (y, x) are the trailing FITS plane. On a cube, shape[0] is NAXIS3;
         # bounding the window with it clips NAXIS2/NAXIS1 and still returns

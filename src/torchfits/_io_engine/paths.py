@@ -10,13 +10,20 @@ from torchfits._errors import UnsupportedURLSchemeError
 
 __all__ = [
     "cfitsio_base_path",
+    "cfitsio_open_name",
     "coerce_fits_path",
+    "edit_path",
+    "file_url_local_path",
+    "guard_edit_path",
     "guard_fits_path",
     "guard_write_path",
     "has_bz2_support",
     "has_curl_support",
     "has_cfitsio_filter",
     "is_cfitsio_network_url",
+    "local_read_path",
+    "refuse_clobber_prefix",
+    "split_clobber_prefix",
 ]
 
 # Every CFITSIO driver that dials a remote host (cfileio.c fits_init_cfitsio):
@@ -32,19 +39,32 @@ _CFITSIO_NETWORK_SCHEMES = tuple(
 ) + ("root://", "gsiftp://")
 
 
-def _strip_leading_cfitsio_bang(path: str) -> str:
-    """Strip CFITSIO forced-overwrite ``!`` prefixes (and interstitial whitespace)."""
-    s = path.lstrip()
-    while s.startswith("!"):
-        s = s[1:].lstrip()
-    return s
+def cfitsio_open_name(path: str) -> str:
+    """The name CFITSIO opens for *path*: ``cfileio.c`` ``ffopen`` skips
+    leading spaces (``' '`` only: a tab is part of the name). Only a create
+    reads a ``!`` (:func:`split_clobber_prefix`): ``"!f.fits"`` opens a file
+    of that name."""
+    return path.lstrip(" ")
+
+
+def split_clobber_prefix(path: str) -> tuple[bool, str]:
+    """CFITSIO's prefix of a name it creates, as ``(clobber, name)``.
+
+    ``cfileio.c`` ``ffinit`` skips leading spaces like ``ffopen``
+    (:func:`cfitsio_open_name`), reads at most one ``!`` (replace an existing
+    file), and ``ffourl`` skips the spaces after it: ``" ! f.fits"`` is
+    ``(True, "f.fits")``, ``"!!f.fits"`` is ``(True, "!f.fits")`` and
+    ``"\\t!f.fits"`` is ``(False, "\\t!f.fits")``.
+    """
+    name = cfitsio_open_name(path)
+    if not name.startswith("!"):
+        return False, name
+    return True, cfitsio_open_name(name[1:])
 
 
 def is_cfitsio_network_url(path: str) -> bool:
     """True when *path* names a CFITSIO network driver (``http``, ``httpmem``, ...)."""
-    return (
-        _strip_leading_cfitsio_bang(path).lower().startswith(_CFITSIO_NETWORK_SCHEMES)
-    )
+    return split_clobber_prefix(path)[1].lower().startswith(_CFITSIO_NETWORK_SCHEMES)
 
 
 # URLs torchfits reads through its own remote machinery: partial reads for
@@ -120,6 +140,16 @@ _KNOWN_URL_SCHEMES = frozenset(
 )
 
 
+def has_url_scheme(path: str) -> bool:
+    """True when *path* starts with ``scheme://`` after CFITSIO's prefix
+    (:func:`split_clobber_prefix`). A ``://`` elsewhere, as in
+    ``/data/http://x.fits`` (a directory named ``http:``), is part of a local
+    path."""
+    return (
+        "://" in path and _URL_SCHEME.match(split_clobber_prefix(path)[1]) is not None
+    )
+
+
 def reject_unknown_url_scheme(
     path: Any,
     known: frozenset[str] = _KNOWN_URL_SCHEMES,
@@ -128,7 +158,7 @@ def reject_unknown_url_scheme(
     """Refuse a ``scheme://`` no torchfits route or CFITSIO driver handles."""
     if not isinstance(path, str):
         return
-    match = _URL_SCHEME.match(path.lstrip().lstrip("!").lstrip())
+    match = _URL_SCHEME.match(split_clobber_prefix(path)[1])
     if match is None or match.group(1).lower() in known:
         return
     raise UnsupportedURLSchemeError(
@@ -140,8 +170,11 @@ def reject_unknown_url_scheme(
 
 def is_remote_read_url(path: Any) -> bool:
     """Cheap prefix test: is *path* a URL the remote read path handles
-    (http(s), s3/gs/az object stores, VOSpace)? Local paths answer at once."""
-    return isinstance(path, str) and path[:8].lower().startswith(_REMOTE_READ_PREFIXES)
+    (http(s), s3/gs/az object stores, VOSpace), after CFITSIO's open prefix
+    (:func:`cfitsio_open_name`)? Local paths answer at once."""
+    return isinstance(path, str) and path.lstrip(" ")[:8].lower().startswith(
+        _REMOTE_READ_PREFIXES
+    )
 
 
 def has_bz2_support() -> bool:
@@ -189,15 +222,47 @@ _TLS_URL_PREFIXES = ("https", "ftps")
 
 def require_curl_support(path: str) -> None:
     """Raise the actionable error for TLS URLs on builds without libcurl."""
-    lowered = str(path).lstrip().lstrip("!").lstrip().lower()
-    scheme, sep, _ = lowered.partition("://")
-    if sep and scheme.startswith(_TLS_URL_PREFIXES) and not has_curl_support():
+    match = _URL_SCHEME.match(split_clobber_prefix(str(path))[1])
+    if (
+        match is not None
+        and match.group(1).lower().startswith(_TLS_URL_PREFIXES)
+        and not has_curl_support()
+    ):
         raise ValueError(
             f"{path}: this torchfits build's CFITSIO was compiled without "
             "libcurl, so https:// and ftps:// URLs cannot be opened. Download "
             "the file first, use an http:// URL, or install a build with "
             "libcurl."
         )
+
+
+def file_url_local_path(url: str) -> str:
+    """The local path a ``file:`` URL names (RFC 8089), percent-decoded.
+
+    ``file:///abs``, ``file://localhost/abs`` and ``file:/abs`` all name
+    ``/abs``, in any letter case of the scheme, and ``%20`` decodes to a
+    space (``Path.as_uri()`` spelling). A URL that names another host is not
+    a local file and raises ``ValueError``; anything that is not a ``file:``
+    URL is returned unchanged.
+    """
+    if not isinstance(url, str) or url[:5].lower() != "file:" or url[5:6] != "/":
+        return url
+    rest = url[5:]
+    if rest.startswith("//"):
+        host, slash, tail = rest[2:].partition("/")
+        if host and host.lower() != "localhost":
+            raise ValueError(
+                f"{url}: a file URL for host {host!r} does not name a local "
+                "file; use file:///path or file://localhost/path"
+            )
+        rest = slash + tail
+    if os.name == "nt":  # /C:/x -> C:\x
+        from urllib.request import url2pathname
+
+        return url2pathname(rest)
+    from urllib.parse import unquote
+
+    return unquote(rest)
 
 
 def coerce_fits_path(path: Any) -> Any:
@@ -209,9 +274,16 @@ def coerce_fits_path(path: Any) -> Any:
     sharp edge for the common ``for p in root.glob("*.fits")`` loop.
 
     Strings (including CFITSIO network URLs and ``file.fits[1]`` filters) pass
-    through untouched, and non-path values are returned as-is so the existing
-    argument validation still produces its own error.
+    through untouched, except a URL the remote read path handles
+    (:func:`is_remote_read_url`), which loses CFITSIO's open prefix: the remote
+    readers take ``" s3://b/k.fits"`` as ``"s3://b/k.fits"``, the name CFITSIO
+    reads. Non-path values are returned as-is so the existing argument
+    validation still produces its own error.
     """
+    if isinstance(path, str):
+        if path[:1] == " " and is_remote_read_url(path):
+            return cfitsio_open_name(path)
+        return path
     if isinstance(path, os.PathLike):
         return os.fspath(path)
     if isinstance(path, (list, tuple)):
@@ -220,7 +292,11 @@ def coerce_fits_path(path: Any) -> Any:
 
 
 def guard_fits_path(path: str, *, cfitsio_opens: bool = True) -> str:
-    """SSRF-check CFITSIO network URLs; return *path* unchanged for CFITSIO.
+    """SSRF-check CFITSIO network URLs; return the path to open.
+
+    That is *path* itself, or the local path a ``file:`` URL names (see
+    :func:`file_url_local_path`), so Python-side readers and CFITSIO open the
+    same file.
 
     ``cfitsio_opens=False`` is for callers that fetch ``http(s)`` URLs in
     Python (range cutouts, cached downloads): they need the SSRF check but not
@@ -237,23 +313,26 @@ def guard_fits_path(path: str, *, cfitsio_opens: bool = True) -> str:
         guard_cfitsio_remote_path(path)
     if cfitsio_opens:
         require_curl_support(path)
-    return path
+    return file_url_local_path(path)
 
 
-def guard_write_path(path: str) -> str:
-    """``guard_fits_path`` plus a refusal of CFITSIO write-path syntax.
+def refuse_clobber_prefix(path: str, hint: str = "") -> None:
+    """Raise ``ValueError`` for a write path with a leading CFITSIO ``!``.
 
-    CFITSIO deletes an existing file named after a leading ``!``, which would
-    bypass ``overwrite=False``; the prefix is not part of the torchfits API.
-    A trailing ``[compress]`` / ``(template)`` section is refused too: the
-    atomic writer takes the name literally, so ``c.fits[compress]`` became a
-    file of that name rather than a compressed ``c.fits``.
+    CFITSIO deletes an existing file named after a leading ``!``. Called by
+    ``atomic_write_target``, which every writer publishes through, and by
+    ``guard_write_path``, which refuses it before any work is done (and for
+    ``write_subset`` and table appends, which never publish through it);
+    ``hint`` is appended to the message.
     """
-    if str(path).lstrip(" ").startswith("!"):
+    if split_clobber_prefix(str(path))[0]:
         raise ValueError(
             f"Write path {path!r} starts with '!': CFITSIO clobber syntax is not "
-            "supported; pass overwrite=True instead."
+            f"supported{hint}"
         )
+
+
+def _refuse_write_sections(path: str) -> None:
     name = os.path.basename(str(path).rstrip(" "))
     for open_, close in (("[", "]"), ("(", ")")):
         if name.endswith(close) and open_ in name:
@@ -263,7 +342,80 @@ def guard_write_path(path: str) -> str:
                 "pass compress= (e.g. compress='RICE') for tile compression "
                 "and name the file plainly. A '[' in a directory name is fine."
             )
-    return guard_fits_path(path)
+
+
+def guard_write_path(path: str) -> str:
+    """``guard_fits_path`` plus a refusal of CFITSIO write-path syntax; return
+    the name the write creates (:func:`split_clobber_prefix`: ``" x.fits"``
+    creates ``x.fits``, as CFITSIO creates it and every read opens it).
+
+    CFITSIO deletes an existing file named after a leading ``!``, which would
+    bypass ``overwrite=False``; the prefix is not part of the torchfits API.
+    A trailing ``[compress]`` / ``(template)`` section is refused too: the
+    atomic writer takes the name literally, so ``c.fits[compress]`` became a
+    file of that name rather than a compressed ``c.fits``.
+    """
+    refuse_clobber_prefix(path, "; pass overwrite=True instead.")
+    _refuse_write_sections(path)
+    guard_fits_path(path)
+    return split_clobber_prefix(os.fspath(path))[1]
+
+
+def edit_path(path: Any) -> Any:
+    """The file an edit of the existing *path* changes: CFITSIO opens it as it
+    opens a file to read (:func:`cfitsio_open_name`), so ``" x.fits"`` edits
+    ``x.fits`` and ``"!x.fits"`` a file of that name (only a create reads the
+    ``!``). ``os.PathLike`` becomes ``str``; other values pass through to the
+    caller's own validation."""
+    path = coerce_fits_path(path)
+    return cfitsio_open_name(path) if isinstance(path, str) else path
+
+
+def guard_edit_path(path: str) -> str:
+    """:func:`edit_path` after the checks a write takes, without the refusal
+    of a leading ``!`` that only a create needs."""
+    _refuse_write_sections(path)
+    guard_fits_path(path)
+    return cfitsio_open_name(path)
+
+
+def local_read_path(path: str) -> str:
+    """The local file a read of *path* opens: CFITSIO's open prefix skipped
+    (:func:`cfitsio_open_name`) and a trailing ``[...]`` section dropped
+    (:func:`cfitsio_base_path`). Existence checks and Python-side opens use
+    it, so they look at the file CFITSIO reads."""
+    return cfitsio_base_path(cfitsio_open_name(path))
+
+
+def _final_component_start(path: str) -> int:
+    """Where the final path component of *path* starts, *path* ending in
+    ``]`` (spaces after it ignored): after its last ``/`` before the trailing
+    ``[...]`` sections, when a file name precedes them, since a ``/`` inside
+    a section belongs to a filter (``f.fits[1][X/2 > 3]``); else after its
+    last ``/``. The native readers' ``final_component_start`` (security.h)."""
+    end = len(path.rstrip(" ")) - 1
+    limit = end
+    close, sections = end, -1
+    while True:
+        depth, i, opened = 0, close + 1, False
+        while i > 0:
+            i -= 1
+            if path[i] == "]":
+                depth += 1
+            elif path[i] == "[":
+                depth -= 1
+                if depth == 0:
+                    opened = True
+                    break
+        if not opened:
+            break
+        sections = i
+        if i == 0 or path[i - 1] != "]":
+            break
+        close = i - 1
+    if sections > 0 and path[sections - 1] != "/":
+        limit = sections
+    return path.rfind("/", 0, limit) + 1
 
 
 def cfitsio_base_path(path: str) -> str:
@@ -272,22 +424,22 @@ def cfitsio_base_path(path: str) -> str:
     CFITSIO extended filenames look like ``image.fits[10:100,20:200]`` or
     ``file.fits[1]``. Existence checks must use the base file, not the filter.
     Brackets in a directory component (``/tmp/[data]/file.fits``) are not
-    filters: only ``[`` after the last ``/`` that closes with a trailing ``]``.
+    filters: only ``[`` after the last ``/`` that closes with a trailing ``]``
+    (spaces after it are ignored, as CFITSIO ignores them; any other
+    whitespace is part of the name). A ``/`` inside the trailing sections is
+    part of a filter (``f.fits[1][X/2 > 3]`` reads ``f.fits``).
     """
-    if not path.endswith("]"):
+    if not path.rstrip(" ").endswith("]"):
         return path
-    last_slash = path.rfind("/")
-    search_start = last_slash + 1 if last_slash >= 0 else 0
-    bracket = path.find("[", search_start)
+    bracket = path.find("[", _final_component_start(path))
     if bracket < 0:
         return path
     return path[:bracket]
 
 
 def has_cfitsio_filter(path: str) -> bool:
-    """True when the final path component has a CFITSIO ``[...]`` section."""
-    if not path.endswith("]"):
+    """True when the final path component has a CFITSIO ``[...]`` section
+    (spaces after it are ignored, as CFITSIO ignores them)."""
+    if not path.rstrip(" ").endswith("]"):
         return False
-    last_slash = path.rfind("/")
-    search_start = last_slash + 1 if last_slash >= 0 else 0
-    return "[" in path[search_start:]
+    return "[" in path[_final_component_start(path) :]

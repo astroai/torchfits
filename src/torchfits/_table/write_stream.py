@@ -28,6 +28,8 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NoReturn, Optional, Self
 
+from .._native_arrays import dtype_name, is_tensor
+
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
 _EMPTY_STREAM = (
@@ -36,9 +38,12 @@ _EMPTY_STREAM = (
 )
 
 
-def _raise_tnull_exhausted(name: str, typ: Any) -> NoReturn:
+def _raise_tnull_exhausted(
+    name: str, typ: Any, width: Optional[int] = None
+) -> NoReturn:
+    held = "" if width is None else f" its {width}-character field holds"
     raise ValueError(
-        f"column {name!r} has null values and uses every {typ} value; "
+        f"column {name!r} has null values and uses every {typ} value{held}; "
         f"pass schema={{{name!r}: {{'tnull': <sentinel>}}}} or a wider type"
     )
 
@@ -70,12 +75,16 @@ def _is_string_list(values: Any) -> bool:
     )
 
 
-def _canonical_column(value: Any) -> Any:
-    """One batch column as a numpy array, or a list for string / VLA cells."""
-    import numpy as np
-    import torch
+def _canonical_column(value: Any, name: str = "") -> Any:
+    """One batch column as a numpy array, or a list for string / VLA cells.
 
-    if isinstance(value, torch.Tensor):
+    Torch-free for numpy and list columns: a tensor exists only once its
+    caller has imported torch (``torchfits compress -T`` writes its warm-up
+    table through here without it).
+    """
+    import numpy as np
+
+    if is_tensor(value):
         value = value.detach()
         if value.device.type != "cpu":
             value = value.cpu()
@@ -83,35 +92,226 @@ def _canonical_column(value: Any) -> Any:
     if isinstance(value, np.ndarray):
         return value
     if isinstance(value, (list, tuple)):
-        items = list(value)
-        if any(isinstance(v, (list, tuple, np.ndarray, torch.Tensor)) for v in items):
-            # A sequence of arrays is a VLA column for table.write even when
-            # every cell has the same length; lay it out the same way.
-            return items
-        if items and not _is_string_list(items):
-            try:
-                arr = np.asarray(items)
-            except ValueError:
-                return items
-            if arr.dtype != np.object_:
-                return arr
-        return items
+        from .._io_engine._write_helpers import typed_list_column
+
+        # Typed as table.write types a list: numbers as a NumPy array, its
+        # integers exactly ([1, 2**64 - 1] went to float64), and a sequence
+        # of arrays as a VLA column even when every cell has the same length,
+        # its Python-list cells typed together.
+        typed = typed_list_column(name, value)
+        return typed if isinstance(typed, np.ndarray) else list(typed)
     if isinstance(value, (str, bytes)):
         return [value]
     return np.asarray(value)
 
 
+def _vla_batch_cells(name: str, value: Any) -> Any:
+    """A batch's values of a variable-length column given flat -- an array,
+    tensor or list of values, or a pandas, polars or Arrow column of them --
+    as its cells, as ``table.write`` takes them (``values_for_format``): a
+    value per row a cell of one, a 2-D array's row a cell, a null (None,
+    ``pandas.NA``, an Arrow null, a masked value) an empty cell. None for
+    cells, which the stream takes as they are, and for values of no kind
+    here (``value_kind``)."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import (
+        _frame_column,
+        _typed_cells,
+        value_kind,
+        vla_value_cells,
+    )
+
+    if value_kind(value) not in ("bool", "number", "complex"):
+        return None
+    module = type(value).__module__
+    if module.startswith("pyarrow"):
+        value = value.to_pylist()
+    elif module.startswith(("pandas", "polars")):
+        value = _frame_column(value)
+    if isinstance(value, (list, tuple)) or (
+        isinstance(value, np.ndarray) and value.dtype == np.object_
+    ):
+        items = [
+            None if x is None or type(x).__name__ == "NAType" else x for x in value
+        ]
+        return list(_typed_cells(name, items))
+    return vla_value_cells(value)
+
+
+def _arrow_of_frame_column(value: Any) -> Any:
+    """Batch column *value* as Arrow when it is an Arrow array or chunked
+    array, or a pandas or polars Series Arrow holds; None for any other
+    column (a pandas object column of mixed types goes the NumPy way, and
+    is refused there)."""
+    package = type(value).__module__.split(".")[0]
+    if package not in ("pyarrow", "pandas", "polars"):
+        return None
+    import pyarrow as pa
+
+    if isinstance(value, (pa.Array, pa.ChunkedArray)):
+        return value
+    if type(value).__name__ != "Series":
+        return None
+    try:
+        if package == "polars":
+            return value.to_arrow()
+        return pa.Array.from_pandas(value)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+        return None
+
+
+def _null_marked_arrow(value: Any, name: str = "") -> Any:
+    """Batch column *value* as an Arrow array with nulls when it marks null
+    cells (a masked array, a list of numbers with ``None``:
+    :func:`null_marked_column`), vector and N-D cells as nested fixed-size
+    lists; None for any other column."""
+    from .._io_engine._write_helpers import null_marked_column
+
+    return _masked_arrow(null_marked_column(value, name))
+
+
+def _masked_arrow(marked: Any) -> Any:
+    """Masked array *marked* (:func:`null_marked_column`'s) as an Arrow
+    array with nulls, vector and N-D cells as nested fixed-size lists; None
+    for any other column, and for a complex one, which Arrow has no type
+    for (``_raw_batch_columns`` fills its nulls)."""
+    import numpy as np
+
+    from .._io_engine._write_helpers import is_logical_nulls
+
+    if not isinstance(marked, np.ma.MaskedArray) or is_logical_nulls(marked):
+        return None
+    if marked.dtype.kind == "c":
+        return None
+    mask = np.ma.getmaskarray(marked)
+    if not mask.any():
+        return None
+    import pyarrow as pa
+
+    data = np.asarray(marked.data)
+    if not data.dtype.isnative:
+        # Arrow takes native byte order only: a column read from a FITS file
+        # (astropy's are big-endian) failed with ArrowNotImplementedError.
+        data = data.astype(data.dtype.newbyteorder("="))
+    arr = pa.array(data.reshape(-1), mask=mask.reshape(-1))
+    for size in reversed(data.shape[1:]):
+        arr = pa.FixedSizeListArray.from_arrays(arr, int(size))
+    return arr
+
+
+def _is_text_type(pa: Any, typ: Any) -> bool:
+    return bool(
+        pa.types.is_string(typ)
+        or pa.types.is_large_string(typ)
+        or pa.types.is_binary(typ)
+        or pa.types.is_large_binary(typ)
+    )
+
+
 def _column_kind(value: Any) -> tuple[Any, ...]:
-    """``("num", dtype, cell_shape)``, ``("str",)`` or ``("vla",)``."""
+    """``("num", dtype, cell_shape)``, ``("str",)`` or ``("vla", dtype)``."""
     import numpy as np
 
     if isinstance(value, np.ndarray):
         if value.dtype.kind in "US":
             return ("str",)
         if value.dtype == np.object_:
-            return ("str",) if _is_string_list(value.tolist()) else ("vla",)
+            if _is_string_list(value.tolist()):
+                return ("str",)
+            return ("vla", _vla_dtype(value))
         return ("num", value.dtype, tuple(value.shape[1:]))
-    return ("str",) if _is_string_list(value) else ("vla",)
+    return ("str",) if _is_string_list(value) else ("vla", _vla_dtype(value))
+
+
+def _vla_dtype(cells: Any) -> Any:
+    """The numpy dtype of a VLA column's cells: that of its first non-empty
+    cell (the native writer types the column from it), else of its first
+    cell; None for a column of None cells."""
+    import numpy as np
+
+    first = None
+    for cell in cells:
+        if cell is None:
+            continue
+        if is_tensor(cell):
+            dtype, size = _tensor_numpy_dtype(cell), cell.numel()
+        else:
+            arr = np.asarray(cell)
+            dtype, size = arr.dtype, arr.size
+        if first is None:
+            first = dtype
+        if size:
+            return dtype
+    return first
+
+
+def _tensor_numpy_dtype(cell: Any) -> Any:
+    """The numpy dtype of tensor *cell*'s elements (torch is loaded: *cell*
+    is a tensor)."""
+    import torch
+
+    return torch.empty(0, dtype=cell.dtype).numpy().dtype
+
+
+# The cell dtype of each variable-length TFORM element code.
+_VLA_CODE_DTYPE = {
+    "L": "bool",
+    "B": "uint8",
+    "I": "int16",
+    "J": "int32",
+    "K": "int64",
+    "E": "float32",
+    "D": "float64",
+    "C": "complex64",
+    "M": "complex128",
+}
+
+
+def _laid_out_vla_dtype(header: Any, name: str, tforms: dict[str, str]) -> Any:
+    """The numpy dtype of variable-length column *name*'s cells as the
+    written header lays it out: its offset convention's (int8, uint16, ...),
+    else its TFORM code's; None for a character or bit column."""
+    import numpy as np
+
+    from ..fits_schema import parse_tform, unsigned_column_dtype_names_from_header
+
+    convention = unsigned_column_dtype_names_from_header(header).get(name)
+    if convention is not None:
+        return np.dtype(convention)
+    dtype = _VLA_CODE_DTYPE.get((parse_tform(tforms.get(name, "")).code or "").upper())
+    return None if dtype is None else np.dtype(dtype)
+
+
+def _vla_element_dtypes(cells: Any) -> set[Any]:
+    """The numpy dtypes of a VLA column's non-empty cells (a cell with no
+    element has nothing to lose, whatever its dtype)."""
+    import numpy as np
+
+    found = set()
+    for cell in cells:
+        if cell is None:
+            continue
+        if is_tensor(cell):
+            dtype, size = _tensor_numpy_dtype(cell), cell.numel()
+        else:
+            arr = np.asarray(cell)
+            dtype, size = arr.dtype, arr.size
+        if size:
+            found.add(dtype)
+    return found
+
+
+def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
+    """Every cell of a VLA column as a numpy array of *dtype* (None kept)."""
+    import numpy as np
+
+    out: list[Any] = []
+    for cell in cells:
+        if is_tensor(cell):
+            cell = cell.detach().cpu().numpy()
+        out.append(None if cell is None else np.asarray(cell).astype(dtype))
+    return out
 
 
 def _all_null_logical(name: str, value: Any, cell: tuple[int, ...]) -> Any:
@@ -219,12 +419,17 @@ class _StreamTableWriter(TableWriter):
     ) -> None:
         from .._io_engine._file_ops import _sibling_temp_path, atomic_write_target
         from .._io_engine._write_helpers import _write_boundary_header
-        from .._io_engine.paths import guard_write_path
+        from .._io_engine.paths import edit_path, guard_edit_path, guard_write_path
 
         self._closed = True  # until the temp target is set up
         path = os.fspath(path)
-        guard_write_path(path)
-        if str(path).lower().endswith(".bz2"):
+        # Appending to an existing file edits it, and an edit opens "!x.fits"
+        # as a file of that name; anything else creates the file.
+        if append and not overwrite and os.path.exists(edit_path(path)):
+            path = guard_edit_path(path)
+        else:
+            path = guard_write_path(path)
+        if str(path).rstrip().lower().endswith(".bz2"):
             raise ValueError(
                 "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
                 "use compress='BZIP2_1' for tile compression inside the file."
@@ -232,8 +437,9 @@ class _StreamTableWriter(TableWriter):
         kind = str(table_type).lower().strip()
         if kind not in {"binary", "ascii"}:
             raise ValueError("table_type must be 'binary' or 'ascii'")
-        if schema is not None and not isinstance(schema, dict):
-            raise TypeError("schema must be a dictionary when provided")
+        from ._schema_keys import checked_schema
+
+        schema = checked_schema(schema)
         if os.path.isdir(path):
             raise IsADirectoryError(path)
         if append and overwrite:
@@ -258,19 +464,24 @@ class _StreamTableWriter(TableWriter):
             )
         hdr: Any = header
         if extname is not None:
-            hdr = dict(header or {})
-            hdr["EXTNAME"] = str(extname)
+            from .._io_engine._write_helpers import _header_with_extname
+
+            hdr = _header_with_extname(header, extname)
         self._path = path
         self._ascii = kind == "ascii"
         self._table_type = kind
-        self._schema = (
-            {str(k): dict(v or {}) for k, v in schema.items()} if schema else None
-        )
+        self._schema = schema or None
         if kind == "ascii":
             from .._io_engine._write_helpers import _ascii_table_header
 
             hdr = _ascii_table_header(hdr)
         self._header = _write_boundary_header(hdr) if hdr else None
+        # Its TZEROn cards, which the boundary drops, still set the offset a
+        # column is stored with, as in table.write.
+        self._caller_header = hdr
+        # The header's TZEROn of the columns, by place: the first batch
+        # names the columns, which every batch repeats in order.
+        self._zeros: dict[str, Any] = {}
         self._checksum = bool(checksum)
         self._user_schema = schema is not None
         self._quantize = None if quantize is False else quantize
@@ -280,10 +491,19 @@ class _StreamTableWriter(TableWriter):
         )
         # Integer columns whose nulls are stored as a TNULL this writer chose.
         self._auto_tnull: dict[str, int] = {}
+        # Integer columns stored as floats under a floating-point schema
+        # format (their nulls are NaN): integers to quantize=, which skips them.
+        self._float_integers: set[str] = set()
         self._native: Any = None
         self._columns: Optional[list[str]] = None
         self._kinds: dict[str, tuple[Any, ...]] = {}
         self._widths: dict[str, int] = {}
+        # Each column's TFORM as the first batch laid it out: a later batch
+        # holds values of a kind it stores (check_column_kind).
+        self._tforms: dict[str, str] = {}
+        # Byte-matrix columns of a character format, written as text
+        # (text_byte_formats): fixed by the first batch.
+        self._text_formats: Optional[dict[str, str]] = None
         self._pending_empty: Optional[dict[str, Any]] = None
         self._append_hdu = append
         self._hdu = 1
@@ -431,45 +651,83 @@ class _StreamTableWriter(TableWriter):
                 return meta[key]
         return None
 
-    def _null_sentinel(self, name: str, col: Any) -> int:
+    def _null_sentinel(
+        self, name: str, col: Any, header_tnull: Optional[int] = None
+    ) -> int:
         """TNULL for the nulls of integer Arrow column ``col``.
 
         The schema's ``tnull`` when given; else the one this writer chose for
-        the column; else (first batch only) a new one: the dtype's most
-        negative value (largest for unsigned types), or the other extreme,
-        or a value just outside the batch's range -- the first that no
-        non-null value of the batch uses.
+        the column; else (first batch only) a new one: *header_tnull* (an
+        ASCII stream's header card for the column) when no non-null value of
+        the batch holds it, else the one ``table.write`` would pick
+        (:func:`pick_integer_tnull`; in an ASCII table, one its field holds).
         """
         import numpy as np
-        import pyarrow as pa
-        import pyarrow.compute as pc
+
+        from .._io_engine._write_helpers import _ascii_field_width, pick_integer_tnull
 
         tnull = self._known_tnull(name)
         if tnull is not None:
             return tnull
-        info = np.iinfo(col.type.to_pandas_dtype())
-        bounds = pc.min_max(col)
-        lo, hi = bounds["min"].as_py(), bounds["max"].as_py()
-        extremes = (info.max, info.min) if info.min == 0 else (info.min, info.max)
-        candidates = list(extremes)
-        if lo is not None:
-            candidates += [lo - 1, hi + 1]
-        for value in candidates:
-            if not info.min <= value <= info.max:
-                continue
-            # A typed scalar: pyarrow cannot infer one for ints past int64
-            # (a uint64 column's extremes).
-            probe = pa.scalar(int(value), type=col.type)
-            if lo is None or not pc.any(pc.equal(col, probe)).as_py():
-                self._auto_tnull[name] = int(value)
-                return int(value)
-        if info.bits <= 16:
-            used = np.unique(col.drop_null().to_numpy())
-            free = np.setdiff1d(np.arange(info.min, info.max + 1, dtype=np.int64), used)
-            if free.size:
-                self._auto_tnull[name] = int(free[0])
-                return int(free[0])
-        _raise_tnull_exhausted(name, col.type)
+        dtype = self._stored_null_dtype(name, np.dtype(col.type.to_pandas_dtype()))
+        values = np.asarray(col.drop_null().to_numpy(zero_copy_only=False))
+        info = np.iinfo(dtype)
+        picked: Optional[int] = None
+        if (
+            header_tnull is not None
+            and info.min <= header_tnull <= info.max
+            and not bool((values == dtype.type(header_tnull)).any())
+        ):
+            picked = int(header_tnull)
+        width = None
+        if picked is None:
+            if self._ascii:
+                meta = (self._schema or {}).get(name) or {}
+                width = _ascii_field_width(meta, dtype)
+            picked = pick_integer_tnull(values, dtype, width=width)
+        if picked is None:
+            _raise_tnull_exhausted(name, col.type, width)
+        self._auto_tnull[name] = picked
+        return picked
+
+    def _stored_null_dtype(self, name: str, dtype: Any) -> Any:
+        """The dtype whose values a null of signed integer column *name*
+        (of *dtype*) is picked among: the dtype of the binary integer TFORM
+        the schema gives it when that is narrower, as ``table.write`` picks
+        it. A null picked as an int64 value, such as ``-2**63``, did not fit
+        a ``schema={"N": {"format": "I"}}`` column, and the batch failed
+        with CFITSIO's "datatype conversion overflow"."""
+        import numpy as np
+
+        from .._int_codes import CODE_DTYPE
+        from ..fits_schema import parse_tform
+
+        if self._ascii or dtype.kind != "i":
+            return dtype
+        meta = (self._schema or {}).get(name) or {}
+        tform = meta.get("format", meta.get("tform"))
+        if tform is None:
+            return dtype
+        info = parse_tform(str(tform))
+        code = (info.code or "").upper()
+        if info.vla or code not in CODE_DTYPE:
+            return dtype
+        stored = np.dtype(CODE_DTYPE[code])
+        return stored if stored.itemsize < dtype.itemsize else dtype
+
+    def _ascii_tnull(self, name: str, names: list[str]) -> Any:
+        """The TNULLn of column *name* of an ASCII stream: the schema's
+        ``null``/``tnull``, else the header's card for the column (the
+        header aligned to the batch's columns *names*); None without one."""
+        from .._io_engine._write_helpers import _aligned_table_header, _as_card_header
+        from .._hdu.card import written_values
+
+        tnull = self._user_tnull(name)
+        if tnull is None and self._caller_header and name in names:
+            key = f"TNULL{names.index(name) + 1}"
+            cards = _as_card_header(_aligned_table_header(self._caller_header, names))
+            tnull = written_values(cards, frozenset({key})).get(key)
+        return tnull
 
     def _known_tnull(self, name: str) -> Optional[int]:
         """The TNULL of column *name*: the schema's, else the one this writer
@@ -486,6 +744,45 @@ class _StreamTableWriter(TableWriter):
                 f"schema={{{name!r}: {{'tnull': <sentinel>}}}} to store them"
             )
         return None
+
+    def _column_nulls(self, name: str, rows: int) -> Any:
+        """*rows* nulls of column *name*, for a batch whose column holds
+        nulls only: of the type the first batch laid the column out with,
+        or, for the first batch, of the column's schema format (blank
+        strings without one; :func:`nulls_for_format`). None when that
+        format cannot be read. A later batch of nulls was refused (``batch
+        holds vla values``) by a string or numeric column, and failed with
+        ``std::bad_cast`` in a variable-length one."""
+        import numpy as np
+
+        from .._io_engine._write_helpers import (
+            logical_nulls,
+            null_float,
+            nulls_for_format,
+        )
+
+        kind = self._kinds.get(name)
+        if kind is None:
+            meta = (self._schema or {}).get(name) or {}
+            return nulls_for_format(
+                name,
+                rows,
+                meta.get("format", meta.get("tform")),
+                ascii_table=self._ascii,
+            )
+        if kind[0] == "str":
+            return np.full(rows, "", dtype="U1")
+        if kind[0] == "vla":
+            return [None] * rows
+        shape = (rows, *kind[2])
+        dtype = np.dtype(kind[1])
+        if dtype == np.bool_:
+            return logical_nulls(np.zeros(shape, bool), np.ones(shape, bool))
+        if dtype.kind in "fc":
+            return np.full(shape, null_float(dtype), dtype=dtype)
+        return np.ma.MaskedArray(
+            np.zeros(shape, dtype), mask=np.ones(shape, dtype=bool)
+        )
 
     def _fill_vector_nulls(self, name: str, col: Any) -> Any:
         """A vector / N-D numeric column's nulls, stored as ``table.write`` does:
@@ -512,6 +809,50 @@ class _StreamTableWriter(TableWriter):
             self._auto_tnull[name] = int(sentinel)
         return filled
 
+    def _keep_picked_tnulls(
+        self, flat: dict[str, Any], schema: Optional[dict[str, Any]]
+    ) -> None:
+        """Keep the TNULL the first batch's write picked for a floating-point
+        column with NaN stored in an integer TFORM (``_integer_format_nulls``):
+        later batches store their NaN under it, and one holding it as a value
+        is refused (``_check_auto_tnull``). So is the null text an ASCII
+        table's floating-point column with nulls got (``'NULL'``,
+        ``_ascii_null_cells``): a later batch's nulls are written as it."""
+        from .._io_engine._write_helpers import _column_dtype_kind
+
+        given = self._schema or {}
+        picked = {}
+        texts = {}
+        for name, meta in (schema or {}).items():
+            before = given.get(name) or {}
+            if (
+                self._ascii
+                and (meta or {}).get("null") is not None
+                and before.get("null") is None
+                and before.get("tnull") is None
+                and _column_dtype_kind(flat.get(name)) == "f"
+            ):
+                texts[name] = meta["null"]
+                continue
+            tnull = (meta or {}).get("tnull")
+            if (
+                tnull is None
+                or before.get("tnull") is not None
+                or before.get("null") is not None
+                or name in self._auto_tnull
+                or _column_dtype_kind(flat.get(name)) != "f"
+            ):
+                continue
+            picked[name] = int(tnull)
+        if picked or texts:
+            merged = {str(k): dict(v or {}) for k, v in given.items()}
+            for name, tnull in picked.items():
+                merged.setdefault(name, {})["tnull"] = tnull
+                self._auto_tnull[name] = tnull
+            for name, text in texts.items():
+                merged.setdefault(name, {})["null"] = text
+            self._schema = merged
+
     def _check_auto_tnull(self, name: str, values: Any) -> None:
         """A value equal to an automatic TNULL would read back as null."""
         import numpy as np
@@ -535,8 +876,12 @@ class _StreamTableWriter(TableWriter):
                 return  # the column's type cannot hold the sentinel at all
             hit = bool(pc.any(pc.equal(values, probe)).as_py())
         else:
-            arr = np.asarray(values)
-            hit = arr.dtype.kind in "iu" and bool((arr == tnull).any())
+            arr = values.numpy() if hasattr(values, "numpy") else np.asarray(values)
+            if arr.dtype.kind == "f":
+                # Stored in an integer TFORM: truncated, as CFITSIO does.
+                hit = bool((np.trunc(arr[~np.isnan(arr)]) == tnull).any())
+            else:
+                hit = arr.dtype.kind in "iu" and bool((arr == tnull).any())
         if hit:
             raise ValueError(
                 f"column {name!r} holds the value {tnull}, which this stream "
@@ -544,6 +889,21 @@ class _StreamTableWriter(TableWriter):
                 f"back as null); pass schema={{{name!r}: {{'tnull': <sentinel>}}}} "
                 "with a value the column never holds"
             )
+
+    def _is_vla_column(self, name: str) -> bool:
+        """Column *name* holds variable-length cells of numbers or booleans:
+        laid out so by the first batch, or by its ``schema=`` format."""
+        kind = self._kinds.get(name)
+        if kind is not None:
+            return bool(kind[0] == "vla")
+        meta = (self._schema or {}).get(name)
+        fmt = meta.get("format", meta.get("tform")) if isinstance(meta, dict) else None
+        if not isinstance(fmt, str):
+            return False
+        from ..fits_schema import parse_tform
+
+        info = parse_tform(fmt)
+        return bool(info.vla) and (info.code or "").upper() not in ("A", "X")
 
     def _batch_columns(self, batch: Any) -> dict[str, Any]:
         from .._io_engine._write_helpers import encode_logical_nulls
@@ -554,22 +914,74 @@ class _StreamTableWriter(TableWriter):
         if hasattr(batch, "column_names") and hasattr(batch, "column"):
             return self._arrow_columns(batch)
         if isinstance(batch, Mapping):
-            out = {str(k): _canonical_column(v) for k, v in batch.items()}
+            cols = {str(k): v for k, v in batch.items()}
         else:
             from .._io_engine._write_helpers import _normalize_table_input
 
-            cols = _normalize_table_input(batch)
-            if not isinstance(cols, dict):
+            given = _normalize_table_input(batch)
+            if not isinstance(given, dict):
                 raise TypeError(
                     "each batch must be a pyarrow RecordBatch/Table, a column "
                     f"dictionary, or a dataframe; got {type(batch).__name__}"
                 )
-            out = {str(k): _canonical_column(v) for k, v in cols.items()}
-        for name, value in out.items():
-            self._check_auto_tnull(name, value)
+            cols = {str(k): v for k, v in given.items()}
+        names = list(cols)
+        out: dict[str, Any] = {}
+        import numpy as np
+
+        from .._io_engine._write_helpers import (
+            _frame_column,
+            filled_float_nulls,
+            null_marked_column,
+            null_only_rows,
+        )
+
+        for name, value in cols.items():
+            if self._is_vla_column(name):
+                cells = _vla_batch_cells(name, value)
+                if cells is not None:
+                    out[name] = cells
+                    continue
+            rows = null_only_rows(value)
+            if rows:
+                nulls = self._column_nulls(name, rows)
+                value = value if nulls is None else nulls
+            arrow = _arrow_of_frame_column(value)
+            if arrow is not None:
+                # An Arrow array or a pandas / polars Series goes the way an
+                # Arrow batch's column goes. Converted to numpy, an integer
+                # column with nulls became float64 (rounding values past
+                # 2**53) and a boolean one of nulls a string column.
+                import pyarrow as pa
+
+                out[name] = self._arrow_columns(pa.table({name: arrow}), names)[name]
+                continue
+            if type(value).__name__ == "Series":
+                # A Series Arrow cannot hold (a complex one): as table.write
+                # takes a dict's Series, its nulls masked.
+                value = _frame_column(value)
+            marked = null_marked_column(value, name)
+            if isinstance(marked, np.ma.MaskedArray) and marked.dtype.kind == "c":
+                # Arrow has no complex type: the nulls are filled here, NaN
+                # in both parts, as table.write fills them (a masked complex
+                # column failed with ArrowNotImplementedError).
+                out[name] = filled_float_nulls(marked)
+                continue
+            nulls = _masked_arrow(marked)
+            if nulls is not None:
+                # Null cells go the way an Arrow batch's go: one TNULL for
+                # the stream, chosen by its first batch.
+                import pyarrow as pa
+
+                out[name] = self._arrow_columns(pa.table({name: nulls}), names)[name]
+                continue
+            out[name] = _canonical_column(value, name)
+            self._check_auto_tnull(name, out[name])
         return out
 
-    def _arrow_columns(self, batch: Any) -> dict[str, Any]:
+    def _arrow_columns(
+        self, batch: Any, all_names: Optional[list[str]] = None
+    ) -> dict[str, Any]:
         """Arrow batch -> columns, with the one-shot writer's null handling.
 
         Float nulls become NaN and string nulls blank, as ``table.write``
@@ -582,22 +994,91 @@ class _StreamTableWriter(TableWriter):
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        from .._io_engine._write_helpers import _arrow_column_values
+        from .._io_engine._write_helpers import (
+            _arrow_column_values,
+            float_format_code,
+            null_float,
+        )
+        from ..fits_schema import _ASCII_INTEGER_TNULL_RE
 
         names = [str(n) for n in batch.column_names]
         if len(set(names)) != len(names):
             raise ValueError(f"batch has duplicate column names: {names}")
+        # The batch's columns, which the header's column cards align to (a
+        # dict batch hands its null-marked columns here one at a time).
+        header_names = all_names if all_names is not None else names
         out: dict[str, Any] = {}
         for i, name in enumerate(names):
             col = batch.column(i)
             typ = col.type
+            if (
+                self._is_vla_column(name)
+                and not pa.types.is_list(typ)
+                and not pa.types.is_large_list(typ)
+                and not pa.types.is_fixed_size_list(typ)
+            ):
+                cells = _vla_batch_cells(name, col)
+                if cells is not None:
+                    out[name] = cells
+                    continue
+            if col.null_count == len(col) and (
+                name in self._kinds
+                or (len(col) and (pa.types.is_null(typ) or _is_text_type(pa, typ)))
+            ):
+                # Nulls only: of the column's type (_column_nulls). A typed
+                # column of a later batch takes it too, as it has no value
+                # to lose: an int64 batch of nulls into an int16 column.
+                nulls = self._column_nulls(name, len(col))
+                arrow = None if nulls is None else _null_marked_arrow(nulls, name)
+                if arrow is None:
+                    if nulls is not None:
+                        out[name] = _canonical_column(nulls, name)
+                        continue
+                else:
+                    col, typ = arrow, arrow.type
             if pa.types.is_fixed_size_list(typ):
                 self._check_auto_tnull(name, col)
                 col = self._fill_vector_nulls(name, col)
+            elif (
+                pa.types.is_integer(typ)
+                and col.null_count
+                and not self._ascii
+                and (code := float_format_code((self._schema or {}).get(name)))
+                is not None
+            ):
+                # Under a floating-point or complex format the nulls are NaN
+                # (NaN in both parts), as table.write stores them: a picked
+                # TNULL, an integer column's only, failed the batch.
+                self._float_integers.add(name)
+                widened = np.asarray(
+                    pc.cast(col, pa.float64(), safe=False).to_numpy(
+                        zero_copy_only=False
+                    )
+                )
+                if code in ("C", "M"):
+                    nulls = np.isnan(widened)
+                    widened = widened.astype(np.complex128)
+                    widened[nulls] = null_float(widened.dtype)
+                out[name] = _canonical_column(widened, name)
+                continue
             elif pa.types.is_integer(typ):
                 self._check_auto_tnull(name, col)
+                header_tnull = None
+                if col.null_count and self._ascii:
+                    tnull = self._ascii_tnull(name, header_names)
+                    if tnull is not None and (
+                        _ASCII_INTEGER_TNULL_RE.fullmatch(str(tnull)) is None
+                    ):
+                        # A null string such as 'NULL': the null fields are
+                        # written as its text (_ascii_null_cells).
+                        out[name] = _arrow_column_values(col, batch.schema.field(i))
+                        continue
+                    if tnull is not None and self._user_tnull(name) is None:
+                        # The header's card: the column's TNULL unless a
+                        # valid value of the first batch holds it.
+                        header_tnull = int(str(tnull))
                 if col.null_count:
-                    tnull = self._null_sentinel(name, col)
+                    tnull = self._null_sentinel(name, col, header_tnull)
                     col = pc.fill_null(col, pa.scalar(int(tnull), type=typ))
             if len(col) == 0 and (
                 pa.types.is_string(typ)
@@ -608,7 +1089,7 @@ class _StreamTableWriter(TableWriter):
                 out[name] = np.array([], dtype="S1")
                 continue
             out[name] = _canonical_column(
-                _arrow_column_values(col, batch.schema.field(i))
+                _arrow_column_values(col, batch.schema.field(i)), name
             )
         return out
 
@@ -617,6 +1098,27 @@ class _StreamTableWriter(TableWriter):
         names = list(cols)
         if not names:
             raise ValueError("a batch must have at least one column")
+        if self._text_formats is None:
+            self._text_formats = {}
+            if any(
+                getattr(value, "ndim", 0) == 2 and dtype_name(value) == "uint8"
+                for value in cols.values()
+            ):
+                # (Only then: _begin names the header's columns once.)
+                from .._io_engine._write_helpers import (
+                    _aligned_table_header,
+                    text_byte_formats,
+                )
+
+                self._text_formats = text_byte_formats(
+                    cols,
+                    self._schema,
+                    _aligned_table_header(self._caller_header, names),
+                )
+        if self._text_formats:
+            from .._io_engine._write_helpers import _char_matrices_as_strings
+
+            cols = _char_matrices_as_strings(cols, self._text_formats)[0]
         expected = self._columns or (
             list(self._pending_empty) if self._pending_empty is not None else None
         )
@@ -669,7 +1171,9 @@ class _StreamTableWriter(TableWriter):
                 name: np.empty(0, dtype=v.dtype) if isinstance(v, np.ndarray) else v
                 for name, v in cols.items()
             }
-            per_col = parse_table_quantize_spec(self._quantize, list(cols), data=probes)
+            per_col = parse_table_quantize_spec(
+                self._quantize, list(cols), data=probes, integers=self._float_integers
+            )
             if not per_col:
                 raise QuantizeError(
                     f"quantize={self._quantize!r} requested but no table column "
@@ -746,14 +1250,21 @@ class _StreamTableWriter(TableWriter):
 
     def _begin(self, cols: dict[str, Any], *, replay_header: Any = None) -> None:
         """Create the table HDU from the first batch and open the stream."""
+        from ._schema_keys import warn_unknown_schema_columns
+
+        warn_unknown_schema_columns(self._schema, cols)
         import torchfits._C as cpp
 
         from .._io_engine._write_helpers import (
+            _aligned_table_header,
+            _caller_zeros,
             _can_use_cpp_table_writer,
             _cpp_header_mapping,
             _normalize_cpp_table_data,
             _prepare_unsigned_table_data_for_write,
             _warn_clipped_string_columns,
+            _without_unfit_column_cards,
+            _write_boundary_header,
             _write_header_cards_if_supported,
             split_logical_nulls,
         )
@@ -770,9 +1281,22 @@ class _StreamTableWriter(TableWriter):
             self._schema = merged
         given = dict(cols)
         flat, self._schema = shape_cells_for_write(given, self._schema)
+        # A header that names its columns annotates the columns of those
+        # names; the first batch names the columns.
+        aligned = _aligned_table_header(self._caller_header, list(cols))
+        if aligned is not self._caller_header:
+            self._caller_header = aligned
+            self._header = _write_boundary_header(aligned)
+        self._zeros = _caller_zeros(self._caller_header, list(flat))
         prepared, schema, _ = _prepare_unsigned_table_data_for_write(
-            flat, self._schema, ascii_table=self._ascii
+            flat,
+            self._schema,
+            ascii_table=self._ascii,
+            zeros=self._zeros,
+            # An ASCII column's TNULLn: the text its null fields are written as.
+            header=self._caller_header if self._ascii else None,
         )
+        self._keep_picked_tnulls(flat, schema)
         # A schema (the caller's, or the TDIM of N-D cells) may lay out what
         # the native writer would not infer on its own.
         if (
@@ -788,6 +1312,33 @@ class _StreamTableWriter(TableWriter):
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         _warn_clipped_string_columns(data, schema, stacklevel=5)
         header = self._header
+        if self._qparams:
+            from .._io_engine.quantize import without_quantized_column_cards
+
+            header = without_quantized_column_cards(
+                header, list(cols), set(self._qparams)
+            )
+            replay_header = without_quantized_column_cards(
+                replay_header, list(cols), set(self._qparams)
+            )
+        # The TDIM of an N-D cell column is the writer's, not the header's,
+        # and one that does not fit a flat column is dropped.
+        # So is a TNULLn that is not the null the column is stored with: the
+        # sentinel this writer stores the nulls under is in the schema.
+        header = _without_unfit_column_cards(
+            header,
+            data,
+            schema,
+            source=self._caller_header,
+            ascii_table=self._ascii,
+        )
+        replay_header = _without_unfit_column_cards(
+            replay_header,
+            data,
+            schema,
+            source=self._caller_header,
+            ascii_table=self._ascii,
+        )
         cpp.write_fits_table(
             self._temp,
             data,
@@ -803,8 +1354,15 @@ class _StreamTableWriter(TableWriter):
 
         _, header_map, _, tforms = _resolve_table_hdu_index_and_columns(self._temp, 1)
         self._columns = list(cols)
+        self._tforms = {name: tforms[name] for name in cols if name in tforms}
         for name, value in cols.items():
             kind = _column_kind(value)
+            if kind[0] == "vla" and kind[1] is None:
+                # Only None cells: no cell typed the column, which holds what
+                # the writer laid out (1PE, or the schema's format). Unchecked,
+                # later int8 cells went in as their convention codes (-1 read
+                # 127) and complex ones lost their imaginary part.
+                kind = ("vla", _laid_out_vla_dtype(header_map, name, tforms))
             self._kinds[name] = kind
             if kind[0] == "str":
                 self._widths[name] = _string_width(tforms.get(name, ""), self._ascii)
@@ -817,6 +1375,8 @@ class _StreamTableWriter(TableWriter):
         from .._io_engine._write_helpers import (
             _normalize_cpp_table_data,
             _prepare_unsigned_table_data_for_write,
+            _stacked_cells,
+            check_column_kind,
             is_logical_nulls,
             split_logical_nulls,
         )
@@ -825,12 +1385,27 @@ class _StreamTableWriter(TableWriter):
         cols = _encode_text_vla_cells(cols, self._schema)
 
         for name, value in cols.items():
+            # Values of a kind the column's format stores, as the first
+            # batch's are: booleans after numbers were written as 1 and 0.
+            check_column_kind(
+                name, value, self._tforms.get(name), ascii_table=self._ascii
+            )
             want = self._kinds[name]
             if want[0] == "num" and want[1] == np.bool_:
                 # A logical column: a batch with no value but nulls is all
                 # logical nulls (Arrow batches arrive typed and encoded).
                 value = cols[name] = _all_null_logical(name, value, want[2])
             got = _column_kind(value)
+            if want[0] == "num" and got[0] == "vla":
+                # Cells of a fixed-width column are its rows, as table.write
+                # stacks them under a schema format (cells of different
+                # lengths were refused above).
+                stacked = _stacked_cells(value)
+                if stacked is not None:
+                    if not want[2] and stacked.shape[1:] == (1,):
+                        stacked = stacked.reshape(len(stacked))
+                    value = cols[name] = stacked
+                    got = _column_kind(value)
             if want[0] == "num":
                 if got[0] != "num":
                     raise TypeError(
@@ -865,12 +1440,39 @@ class _StreamTableWriter(TableWriter):
                     f"column {name!r}: batch holds {got[0]} values, but the "
                     f"column was laid out for {want[0]} values by the first batch"
                 )
+            elif got[0] == want[0] == "vla" and want[1] is not None:
+                # The column's storage (int8 cells in the signed-byte
+                # convention, uint8 ones plain) was fixed by the first
+                # batch: cells of another dtype were stored as their raw
+                # codes in it, int8 -1 into a uint8 column read 255. Every
+                # cell with elements is judged: judging the first one only
+                # let a float64 2.5 after an int16 cell be stored as 2, and
+                # refused a batch of empty float64 cells.
+                found = _vla_element_dtypes(value)
+                if found - {want[1]}:
+                    for dtype in sorted(found, key=str):
+                        if not np.can_cast(dtype, want[1], "safe"):
+                            raise TypeError(
+                                f"column {name!r}: variable-length cells of "
+                                f"dtype {dtype} cannot be stored in the "
+                                f"column's {want[1]} cells (fixed by the first "
+                                "batch) without loss"
+                            )
+                    cols[name] = _cast_vla_cells(value, want[1])
 
         from ._cell_shape import flatten_cells
 
         cols = {name: flatten_cells(name, value)[0] for name, value in cols.items()}
+        # The first batch's schema and the header's TZEROn: a caller's TZERO
+        # stores every batch alike. Looked up again per batch, a header of
+        # many cards was searched for every batch.
         prepared, _, _ = _prepare_unsigned_table_data_for_write(
-            cols, ascii_table=self._ascii
+            cols,
+            self._schema,
+            ascii_table=self._ascii,
+            zeros=self._zeros,
+            header=self._caller_header if self._ascii else None,
+            laid_out=True,
         )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():

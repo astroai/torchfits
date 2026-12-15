@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 # -- helpers shared with table.py ------------------------------------------------
 
+from .._io_engine.paths import has_url_scheme  # noqa: E402
 from .._table.utils import _require_pyarrow, _TABLE_IO_KEYS  # noqa: E402
 from .._table.read import read, scan, reader  # noqa: E402
 
@@ -60,7 +61,7 @@ def _atomic_output(dest: Any) -> Iterator[Any]:
     Arrow streams and filesystem URIs are passed through unchanged.
     """
     path = _as_input_path(dest)
-    if path is None or "://" in path:
+    if path is None or has_url_scheme(path):
         yield dest
         return
     from .._io_engine._file_ops import atomic_write_target
@@ -160,7 +161,7 @@ def write_parquet(
     except ImportError as exc:
         raise ImportError("pyarrow.parquet is required for parquet export") from exc
 
-    pa = _require_pyarrow()
+    _require_pyarrow()
 
     path = _as_input_path(data)
     if path is not None:
@@ -172,18 +173,9 @@ def write_parquet(
         _reject_detached_kwargs("write_parquet", kwargs)
         data = _column_dict_to_arrow(data)
 
-    # Normalize to a concrete iterable after the str → reader/read path.
-    data_iter: Any = data
-
     if not stream:
-        if hasattr(data_iter, "read_next_batch"):
-            table = pa.Table.from_batches(
-                list(data_iter), schema=getattr(data_iter, "schema", None)
-            )
-        elif hasattr(data_iter, "to_batches"):
-            table = data_iter
-        else:
-            table = pa.Table.from_batches(list(data_iter))
+        # A RecordBatch iterates as columns; this wraps it as one batch.
+        table = _materialize_arrow_table(data)
         with _atomic_output(dest) as out:
             pq.write_table(
                 table, out, compression=compression, row_group_size=row_group_size
@@ -377,7 +369,7 @@ def write_votable(
     if out_target is None:  # a text file object
         votable.write_batches(dest, schema, batches, name=name)  # type: ignore[arg-type]
         return
-    if "://" in out_target:
+    if has_url_scheme(out_target):
         raise ValueError("write_votable writes a local path or a text file object")
     with _atomic_output(dest) as temp_path:
         with open(temp_path, "w", encoding="utf-8", newline="\n") as out:
@@ -434,7 +426,8 @@ def write_ipc(
                 writer.write_table(table, max_chunksize=_FEATHER_CHUNK_ROWS)
         return
 
-    write_options = ipc.IpcWriteOptions(compression=compression)
+    # The same codec map as the file path: None is LZ4, "uncompressed" none.
+    write_options = ipc.IpcWriteOptions(compression=_feather_compression(compression))
     with _atomic_output(dest) as out:
         _stream_ipc(out, data, ipc, write_options)
 
@@ -522,24 +515,33 @@ def to_pandas(
     # stream=True is checked first: a Table/RecordBatch has `.to_pandas` too, and
     # taking that shortcut would return one DataFrame instead of the documented
     # iterator of per-batch DataFrames.
+    # Converted time columns keep their scales in DataFrame.attrs, as for a
+    # path (read(..., time_columns=) returns such a table).
     if stream:
         return (
-            pa.Table.from_batches([batch]).to_pandas(**pandas_kwargs)
+            _pandas_with_time_scales(pa.Table.from_batches([batch]), pandas_kwargs)
             for batch in _as_batch_iter(data)
         )
+
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        return _pandas_with_time_scales(data, pandas_kwargs)
 
     if hasattr(data, "to_pandas"):
         return data.to_pandas(**pandas_kwargs)
 
     frames = [
-        pa.Table.from_batches([batch]).to_pandas(**pandas_kwargs) for batch in data
+        _pandas_with_time_scales(pa.Table.from_batches([batch]), pandas_kwargs)
+        for batch in data
     ]
     if not frames:
         schema = getattr(data, "schema", None)
         if schema is not None:
             return pa.Table.from_batches([], schema=schema).to_pandas(**pandas_kwargs)
         return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
+    out = pd.concat(frames, ignore_index=True)
+    if frames[0].attrs:
+        out.attrs = dict(frames[0].attrs)
+    return out
 
 
 def to_polars(

@@ -11,9 +11,9 @@ newer bundled CFITSIO. There is no 1.5.
 
 ## 2.0
 
-2.0 reads FITS data from storage straight into GPU memory, without a host
-copy, and decodes compressed tiles on the GPU. The 1.x read and write calls
-stay as they are.
+2.0 is planned to read FITS data from storage straight into GPU memory,
+without a host copy, and to decode compressed tiles on the GPU. The 1.x read
+and write calls will stay as they are.
 
 ## Out of scope
 

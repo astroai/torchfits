@@ -98,8 +98,9 @@ call fetched or derived.
 
 **Raises:** after every transfer has finished, the first failure (an
 `OSError` such as `FileNotFoundError`, `PermissionError`, or one of the cache
-errors below) with a note counting the others; its `failures` attribute maps
-each failed source to its exception and `stage_result` holds what did stage.
+errors below), with a note counting the failures when there are several; its
+`failures` attribute maps each failed source (redacted) to its exception and
+`stage_result` holds what did stage.
 
 The event is a `torchfits.staging.StageProgress`, a `torchfits.Progress`
 with `unit="sources"`: `done`, `total`, `path` (the local copy, `""` when
@@ -155,7 +156,7 @@ loader = make_loader(ds, batch_size=256, num_workers=8, device="cuda")
 
 | Layout | What it holds | Read by | Use it for |
 |---|---|---|---|
-| `"fits"` | An uncompressed FITS copy: each tile-compressed image HDU becomes a plain IMAGE extension at the same HDU index, with the original `BITPIX`, `BSCALE`/`BZERO`, `BLANK` and big-endian stored values (header translated as `funpack` does, a fresh `DATASUM`); each tile-compressed table (`ZTABLE`) becomes the table it stores, as `funpack` restores it (in a gzip-wrapped file it stays compressed); every other HDU is copied byte for byte, and a gzip-wrapped file is unwrapped | any FITS tool; torchfits reads it with `mmap` | portability: the decoded copy is still a FITS file. Scaling and the byte swap still happen on each read |
+| `"fits"` | An uncompressed FITS copy: each tile-compressed image HDU becomes a plain IMAGE extension at the same HDU index, with the original `BITPIX`, `BSCALE`/`BZERO`, `BLANK` and big-endian stored values (header translated as `funpack` does, a fresh `DATASUM`); each tile-compressed table (`ZTABLE`) becomes the table it stores, as `funpack` restores it (in a gzip- or bzip2-wrapped file it stays compressed); every other HDU is copied byte for byte, and a gzip- or bzip2-wrapped file is unwrapped | any FITS tool; torchfits reads it with `mmap` | portability: the decoded copy is still a FITS file. Scaling and the byte swap still happen on each read |
 | `"blocks"` | Native-endian, C-contiguous arrays, one per image HDU, holding exactly what `torchfits.read(path, hdu)` returns (scaled `int16` → `float32`, `BLANK` → NaN, `BZERO = 32768` → `uint16`), and one per fixed-width table column, page-aligned, with a small index and a CRC-32 per block | torchfits datasets with `cache_layout="blocks"` | the fastest warm epoch, with no decode, scaling or byte swap: an image read maps the file's pages (zero copy), a table read copies out only the rows it serves |
 
 Both are cache entries like the raw downloads: named
@@ -187,12 +188,7 @@ the source; a source that cannot be decoded into the layout (a
 `make_loader(..., device="cuda", num_workers=0)` each batch is stacked from
 the mapped pages straight into pinned memory and copied to the GPU with
 `non_blocking=True` (one host copy); a dataset with `device="cuda"` reads each
-array into pinned memory directly. Measured on CPU (4 shared cores, page
-cache warm, `make_loader(batch_size=32)`): 48 RICE-compressed 1024 × 1024
-`float32` images per epoch took 303 ms decoding each time, 155 ms from
-`"fits"` and 55 ms from `"blocks"` (3.4 GiB/s, the same as an in-memory
-list of tensors); 512 RICE `int16` 128 × 128 cutouts scaled to `float32`
-took 91 ms, 34 ms and 25 ms.
+array into pinned memory directly.
 
 **The `blocks` format** (version 1), for tools that read it directly:
 
@@ -209,9 +205,11 @@ took 91 ms, 34 ms and 25 ms.
 The arrays start at byte 4096; each starts on a 4096-byte boundary (2 MiB
 for arrays of 64 MiB or more) and is split into row bands (slices along the
 first axis) of about 4 MiB. The index (UTF-8 JSON, after the last array) has
-`format`, `version`, `byteorder`, `values` (`"physical"`), `checksum`
-(`"crc32"`), the source's `uri`, `key_sha256` and `origin` version, and one
-entry per HDU with its `index`, `names` (`EXTNAME`, `HDUNAME`) and `kind`:
+`format` (`"torchfits-blocks"`), `version`, `byteorder`, `values`
+(`"physical"`), `checksum` (`"crc32"`), `page` (4096), `created`, the
+source's `uri` (redacted), `key_sha256` and `origin` version, and `hdus`,
+one entry per HDU with its `index`, `names` (`EXTNAME`, `HDUNAME`),
+`extname`, `extver` and `kind`:
 
 | `kind` | Further fields |
 |---|---|
@@ -256,12 +254,25 @@ single directory with neither tiers nor budget.
 
 Each tier holds flat entries named `<sha256(uri)[:32]><suffix>`, keyed by the
 source URI without credentials or URL signatures (a re-signed presigned URL
-hits the same entry). Beside each entry, a hidden `.<entry>.json` records the
-source URI, the version fetched (size plus ETag, `Last-Modified`, VOSpace MD5,
-or the file's device, inode, size and mtime), the fetch time, the `DATASUM`
-result and the pin flag; its modification time is the entry's last use.
-Filesystem sources are revalidated on every use (one `stat`);
-remote entries are trusted until `stage(..., refresh=True)`.
+hits the same entry; see [Security](#security) for what is dropped). Beside
+a remote entry, a hidden `.<entry>.json` records the source URI (redacted),
+the version fetched (size plus ETag, `Last-Modified` or
+VOSpace MD5), the fetch time, the `DATASUM` result and the pin flag; its
+modification time is the entry's last use. Remote entries are trusted until
+`stage(..., refresh=True)`.
+
+A copy of a filesystem file is stamped with its source's mtime. A FITS copy
+under 4 MiB has no sidecar unless it is pinned, and its access time is its
+last use. Filesystem sources are revalidated on every use (a `stat` of the
+source and of the copy): the copy is current while its size and mtime are the
+source's and the source's inode change time is earlier than the copy's. A
+different file put in the source's place, as `cp -p`, `rsync -t` or `tar x`
+do with the old size and mtime, has a later change time and is copied again,
+as is a source whose permissions changed. Inode times advance in steps of a
+few milliseconds, so a copy made within the step in which its source last
+changed is stamped again once the step has passed (a wait of at most 50 ms):
+a source rewritten right after it was staged is still seen as changed. A
+vanished source keeps serving its copy.
 
 ## Budget, pinning, offline
 
@@ -281,10 +292,17 @@ left unchanged and `None` restores the default (`local_dir=False` disables the
 local tier).
 
 - **Budget.** After each fetch, the least recently used unpinned entries of
-  that tier are evicted until it fits `TORCHFITS_CACHE_MAX_BYTES`. Entries
+  that tier are evicted until it fits `TORCHFITS_CACHE_MAX_BYTES` (unset by
+  default: no limit). Entries
   being fetched are never evicted. A reader that already opened an evicted
   file keeps reading it; pin a working set (`stage(pin=True)`,
   `torchfits cache pin`) so eviction never removes it from under a job.
+- **Damaged entries.** Each resolve checks an entry's size and modification
+  time, and walks its headers again when they changed. A torchfits dataset
+  skips that check on warm epochs while the entry's directory is unchanged.
+  Instead, when its read finds the entry gone (`FileNotFoundError`) or cut
+  short in place (`TruncatedFITSError`), it resolves the entry again, which
+  fetches it again, and retries the read once.
 - **Full disk.** `ENOSPC`/`EDQUOT` during a fetch removes the partial file,
   evicts least recently used entries and retries once; then it raises
   `torchfits.CacheFullError`.
@@ -305,11 +323,11 @@ counters it returns this process's remote-cache counters (cleared by
 | `remote_hits` | Lookups served from a complete cache entry |
 | `remote_misses` | Lookups that had to start a transfer |
 | `remote_fetches`, `remote_bytes_fetched`, `remote_fetch_seconds` | Completed whole-object transfers, their bytes and wall time (retries included) |
-| `remote_ttfb_seconds` | Summed time to first byte of those transfers (divide by `remote_fetches` for the mean) |
+| `remote_ttfb_seconds` | Summed time to first byte of those transfers (divide by `remote_fetches` for the mean; filesystem copies under 4 MiB add a fetch but no time) |
 | `remote_retries`, `remote_errors`, `remote_evictions` | Retried transient failures, failed transfers, entries evicted for the budget |
 | `decoded_hits`, `decoded_derivations` | [Decoded cache entries](#decoded-cache-layouts) served and derived |
 | `range_requests`, `range_bytes_fetched`, `range_lookups`, `range_hits`, `range_retries` | [Partial remote reads](api-core-io.md#remote-files): ranged requests, their bytes, byte-range lookups, lookups already cached, retries |
-| `remote_sources` | Per source (`scheme://host`; `"file"` for filesystem sources): `transfers`, `bytes`, `seconds`, `bytes_per_second` and `mean_ttfb_seconds` (`None` for ranged reads), over whole-object and ranged transfers |
+| `remote_sources` | Per source (`scheme://host`; `"file"` for filesystem sources): `transfers`, `bytes`, `seconds`, `bytes_per_second` and `mean_ttfb_seconds` (`None` when no transfer of that source measured one: ranged reads, filesystem copies under 4 MiB), over whole-object and ranged transfers |
 
 ```python
 import torchfits
@@ -352,36 +370,50 @@ Like torchfits' writes, a promoted file is atomic but not synced to disk
 unless `TORCHFITS_FSYNC=1`; after a power loss, `torchfits cache verify
 --remove` drops anything the crash cut short.
 
-Dropped connections, timeouts, HTTP 408/429/5xx and object-store throttling
-are retried `TORCHFITS_FETCH_RETRIES` times (default 3) with exponential
-backoff and full jitter, honouring `Retry-After`; HTTP and object-store
-transfers resume from the partial file (`If-Range` / `If-Match` on the ETag,
+Dropped connections, timeouts, the HTTP statuses `408`, `425`, `429`, `500`,
+`502`, `503`, `504`, `507` and `509`, and object-store throttling and server
+errors are retried `TORCHFITS_FETCH_RETRIES` times (default 3) with
+exponential backoff and full jitter, honouring `Retry-After`; HTTP and
+object-store transfers resume from the partial file (`If-Range` / `If-Match` on the ETag,
 so a changed source restarts instead of mixing versions). Missing objects,
 `401`/`403` (including expired credentials) and other client errors fail at
-once with `FileNotFoundError` or `PermissionError`.
+once with `FileNotFoundError` or `PermissionError`. VOSpace (`vos:`,
+`vault:`) copies follow the same policy: the `vos` client's transfer errors,
+dropped connections, timeouts and `5xx` are retried, a missing node raises
+`FileNotFoundError` and refused credentials `SourceAuthError`, and what still
+fails after the retries raises `torchfits.TransientFetchError` naming the URI
+and the host that failed. The `vos` client and cadcutils set no overall
+deadline and retry a `503` for minutes on their own, so torchfits also bounds
+a `vos:` or `vault:` transfer, and the node lookup before it: one that makes
+no progress for `TORCHFITS_HTTP_TIMEOUT` seconds is abandoned and retried.
+The client writes its own partial file, and resumes it where the service
+allows: each attempt keeps it in a directory of its own beside the entry
+(`.<entry>.partial.work/`), so a transfer that failed, or whose process was
+killed, resumes on the next attempt, and one that was abandoned, which may
+still be writing, is never resumed.
 The byte-range requests of partial reads (`torchfits.read(url)`,
 `read_subset`, the header readers, table reads and scans) follow the same
-policy: a dropped connection, a truncated or stalled body, `429` and `5xx`
-are retried (an interrupted streamed body continues with ranged requests
+policy: a dropped connection, a truncated or stalled body and the statuses
+above are retried (an interrupted streamed body continues with ranged requests
 from where it stopped), and what remains raises
 `torchfits.TransientFetchError` (an `OSError`; see [Errors of remote reads](#errors-of-remote-reads)),
 `FileNotFoundError` or `PermissionError` naming the redacted URL.
 
 ### Errors of remote reads
 
-Every error names the redacted URL. All of them are importable from
-`torchfits` (the cache errors also from `torchfits.cache`) and all of them
-are also `torchfits.TorchFitsError`.
+Every error but the built-in `TimeoutError` names the redacted URL, is
+importable from `torchfits` (the first three also from `torchfits.cache`)
+and is a `torchfits.TorchFitsError`.
 
 | Exception | Raised when | Also a |
 |---|---|---|
 | `torchfits.OfflineError` | `TORCHFITS_OFFLINE=1` and the source is not in the cache | `OSError`, `TorchFitsError` |
-| `torchfits.CacheFullError` | the cache disk is still full after evicting every unpinned entry | `OSError`, `TorchFitsError` |
+| `torchfits.CacheFullError` | the cache disk is full (`ENOSPC`/`EDQUOT`) and evicting least recently used unpinned entries, then one retry, did not make room (or nothing was evictable) | `OSError`, `TorchFitsError` |
 | `torchfits.IntegrityError` | a fetched file's `DATASUM` or size does not match (`TORCHFITS_CACHE_VERIFY=0` skips the checksum) | `OSError`, `TorchFitsError` |
-| `torchfits.TransientFetchError` | a dropped connection, stalled or truncated body, `429` or `5xx` that is still failing after `TORCHFITS_FETCH_RETRIES` retries | `OSError`, `TorchFitsError` |
+| `torchfits.TransientFetchError` | a dropped connection, stalled or truncated body, or retryable status (see [Integrity and failures](#integrity-and-failures)) that is still failing after `TORCHFITS_FETCH_RETRIES` retries | `OSError`, `TorchFitsError` |
 | `torchfits.SourceAuthError` | the source refused the credentials (`401` / `403`, expired tokens) | `PermissionError`, `TorchFitsError` |
 | `torchfits.HttpBlockedError` | the SSRF guard refused a host or a redirect target (a private or loopback address without `TORCHFITS_ALLOW_PRIVATE_HOSTS=1`) | `OSError`, `TorchFitsError` |
-| `TimeoutError` | a cache lock was not acquired within `TORCHFITS_LOCK_TIMEOUT` seconds (default 3600); the message names the lock file | `OSError` |
+| `TimeoutError` | a cache lock was not acquired within `TORCHFITS_LOCK_TIMEOUT` seconds (default 3600; `0` waits forever); the message names the lock file | `OSError` |
 
 On a filesystem that refuses `flock` (Lustre mounted with `noflock`, NFSv3
 without `lockd`, some FUSE mounts) torchfits logs one warning per directory
@@ -398,13 +430,14 @@ file to a reader, or to a training loop, download it:
 
 | Call | `http(s)://` | `s3://`, `gs://`, `az://` | `vos:`, `vault:` |
 |---|---|---|---|
-| `read()`, `read_tensor()`, `read_hdus()`, `read_subset()`, `open_subset_reader()`, `read_header()` and the other header readers, `table.read()` / `scan()` / `reader()`, `torchfits cutout` | Partial | Partial | Whole, into the cache |
+| `read()`, `read_tensor()`, `read_hdus()`, `read_subset()`, `open_subset_reader()`, `read_header()` and the other header readers, `table.read()` / `read_torch()` / `scan()` / `scan_torch()` / `reader()`, `torchfits cutout` | Partial | Partial | Whole, into the cache |
 | `read([url, ...])`, `read_batch([url, ...])` | Partial, per URL | Partial, per URL | Whole, into the cache |
 | `torchfits.open()` (`HDUList`) | Whole, by CFITSIO's network driver, into memory (not cached) | Whole, into the cache | Whole, into the cache |
 | Datasets, `stage()`, `make_loader(stage=...)`, `torchfits cache stage` | Whole, into the cache | Whole, into the cache | Whole, into the cache |
 
 A file partial reads cannot serve -- gzip-wrapped (`.fits.gz`), from a
-server without `Range` support, a URL with CFITSIO extended syntax
+server without `Range` support or without a strong `ETag` (nothing would
+pin the version of the cached ranges), a URL with CFITSIO extended syntax
 (`url[1][1:10,1:10]`), or any URL with `TORCHFITS_HTTP_PARTIAL=0` -- is
 downloaded whole: an `http(s)://` URL by CFITSIO's network driver, any other
 into the cache. `torchfits.open()` downloads because an `HDUList` reads every
@@ -455,11 +488,13 @@ VOSpace (`vos:` / `vault:`) files are fetched whole into the cache by the
 read APIs (the `vos` client negotiates a transfer per request, so ranged
 reads would cost more round trips than they save).
 
-Objects of 32 MiB or more are fetched as concurrent 16 MiB Range GETs pinned
-to the object's ETag; smaller ones stream, and one of 1 MiB or less is read
-in a single request. Credentials changed in the
-environment (rotated keys, a refreshed session token) are picked up on the
-next fetch.
+A whole-object fetch starts with one GET for the first 32 MiB, streamed to
+disk (`stage()` and dataset prefetching read an object of 1 MiB or less
+into memory and write it in one go). A larger object's remaining bytes come
+as concurrent 16 MiB Range GETs pinned to its ETag (`If-Match`), requested
+as soon as the first response gives the size: up to 8 per object, 32 in
+flight per process. Credentials changed in the environment (rotated keys, a
+refreshed session token) are picked up on the next fetch.
 
 ## Shared filesystems
 
@@ -467,9 +502,22 @@ A filesystem path given to `stage()` (or to a dataset staged with
 `make_loader(stage=...)`) is copied with `copy_file_range` (in-kernel, and
 server-side where the filesystem supports it), falling back to `sendfile` and
 then to large `pread`/`pwrite` buffers; files of 256 MiB or more are copied as
-four concurrent 64 MiB streams, files of 4 MiB or more up to four at a time,
-and files of 1 MiB or less in one read and one write. The copy is rejected
-and retried if the file changes while it is being copied.
+four concurrent 64 MiB streams, and files of 4 MiB or more up to four at a
+time. A smaller file is read once, checked in memory, written under a
+temporary name and renamed into place. It takes no lock of its own: one lock
+on the staging directory makes ranks that stage the same files take turns,
+so each file is still copied once per node. A copy is published only whole,
+and is rejected and retried if the file changes while it is being copied.
+
+A copy carries its source's modification time and stays current while the
+source has the same size and modification time and an inode change time no
+later than the copy's (see [Cache layout and tiers](#cache-layout-and-tiers)),
+so a warm `stage()` costs two `stat` calls per file and reads no metadata
+file. A changed file is copied again. Filesystem copies go straight to the
+node-local tier, never also into the shared cache: the source already sits
+on a shared filesystem. 128 small files (64 × 64 `float32` FITS) stage in
+about the time `cp -r` takes on an M2 Mac (33 ms), and in about three times
+it on a 4-core Linux VM with ext4 (17 ms against 6 ms).
 
 ## Security
 
@@ -480,12 +528,18 @@ and retried if the file changes while it is being copied.
   pass loopback and private addresses for tests and benchmarks against a
   local server; it warns when used and must not be set in production.
 - **Secrets stay out of cache paths, sidecars, manifests, logs and error
-  messages.** Cache keys drop URL user-info and signature/token query
-  parameters (`X-Amz-*`, `X-Goog-*`, Azure SAS `sig` and its companions,
-  `token`, `access_token`, ...); logs and errors show them as `***`, and the
-  values of credential environment variables (`AWS_SECRET_ACCESS_KEY`,
-  `AWS_SESSION_TOKEN`, `TORCHFITS_HTTP_TOKEN`, ...) are scrubbed from any
-  message a backend returns.
+  messages.** Cache keys drop URL user-info and the URL-signing parameters
+  (`X-Amz-*`, `X-Goog-*`, SigV2 `Signature`, Azure SAS `sig` and its
+  companions), so a re-signed URL hits the same entry. Any other parameter
+  -- `token=` and `access_token=` included, since it may select the object
+  -- stays in the key (entry names are hashes, so it never appears in a
+  path) unless `TORCHFITS_CACHE_KEY_IGNORE_PARAMS` names it (for example
+  `token` for a service whose tokens are per-session credentials).
+  Sidecars, manifests, logs and errors show user-info, signatures and
+  token-like parameters (`token`, `access_token`, `api_key`, `password`, ...)
+  as `***`, and the values of credential environment variables
+  (`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `TORCHFITS_HTTP_TOKEN`, ...)
+  are scrubbed from any message a backend returns.
 - **Credential scopes.** torchfits only reads: give it read-only credentials
   scoped to the buckets or prefixes it needs (`s3:GetObject` plus
   `s3:ListBucket` if you list; GCS `roles/storage.objectViewer`; an Azure SAS

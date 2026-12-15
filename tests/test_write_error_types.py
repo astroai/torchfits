@@ -75,26 +75,36 @@ def test_plio_float_refusal_is_a_value_error_like_other_codec_refusals(tmp_path)
 def test_failed_column_write_stops_and_names_the_column(tmp_path):
     # the column loop kept going on a poisoned CFITSIO status and
     # reported only "Failed to write table data". It now stops at the first
-    # failed column and names it with CFITSIO's reason.
+    # failed column and names it with CFITSIO's reason. table.write refuses
+    # these values before CFITSIO sees them (an 'I3' field holds -99..999),
+    # so the native writer is driven directly.
     import numpy as np
 
-    path = tmp_path / "a.fits"
+    import torchfits._C as cpp
+
+    data = {
+        "ok": np.array([1], dtype=np.int64),
+        "i": np.array([123456], dtype=np.int64),
+        "k": np.array([123456], dtype=np.int64),
+    }
+    schema = {c: {"format": "I3"} for c in ("ok", "i", "k")}
     with pytest.raises(RuntimeError, match=r"column 'i'.*overflow"):
+        cpp.write_fits_table(
+            str(tmp_path / "native.fits"), data, {}, True, schema, "ascii"
+        )
+
+    path = tmp_path / "a.fits"
+    with pytest.raises(ValueError, match=r"Column 'i' .*'I3'.*\[-99, 999\]"):
         torchfits.table.write(
-            str(path),
-            {
-                "ok": np.array([1], dtype=np.int64),
-                "i": np.array([123456], dtype=np.int64),
-                "k": np.array([123456], dtype=np.int64),
-            },
-            schema={c: {"format": "I3"} for c in ("ok", "i", "k")},
-            overwrite=True,
-            table_type="ascii",
+            str(path), data, schema=schema, overwrite=True, table_type="ascii"
         )
     assert not path.exists()
 
 
-def test_failed_row_update_reports_the_cfitsio_reason(tmp_path):
+def test_failed_row_update_names_the_ascii_field_range(tmp_path):
+    # An ASCII 'I2' field holds -9..99. A value past it used to reach CFITSIO
+    # and fail there with "overflow"; it is now refused before anything is
+    # written, naming the range, and the stored row is unchanged.
     import numpy as np
 
     path = str(tmp_path / "u.fits")
@@ -105,7 +115,8 @@ def test_failed_row_update_reports_the_cfitsio_reason(tmp_path):
         overwrite=True,
         table_type="ascii",
     )
-    with pytest.raises(RuntimeError, match="overflow"):
+    with pytest.raises(ValueError, match=r"outside \[-9, 99\]; nothing was written"):
         torchfits.table.update_rows(
             path, {"a": np.array([1000], dtype=np.int16)}, row_slice=(0, 1)
         )
+    assert torchfits.table.read(path)["a"].to_pylist() == [0, 1, 2]

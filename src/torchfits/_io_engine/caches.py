@@ -12,6 +12,12 @@ from threading import RLock
 from typing import Any
 
 from .device import move_table_columns, to_device
+from .paths import (
+    cfitsio_base_path,
+    cfitsio_open_name,
+    file_url_local_path,
+    has_url_scheme,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -126,17 +132,21 @@ def clear_cache_subsystem(
 
 
 def _stat_target(path: str) -> str | None:
-    """The on-disk file behind *path*, or None for a network URL.
+    """The on-disk file CFITSIO opens for *path*, or None for a network URL.
 
-    ``mef.fits[1]`` and ``file:///abs/mef.fits`` name a real file that can be
-    stat'ed; treating them as unstattable kept their cache entries alive
-    across rewrites. Network URLs have no local identity at all.
+    ``mef.fits[1]``, ``" mef.fits"`` and ``file:///abs/mef.fits`` name a real
+    file that can be stat'ed; treating them as unstattable kept their cache
+    entries alive across rewrites. Network URLs have no local identity at all.
     """
-    from .paths import cfitsio_base_path
-
-    path = os.fspath(path)  # callers may pass pathlib.Path
+    try:
+        # The name the readers hand CFITSIO (guard_fits_path): a file: URL's
+        # local path, so file://localhost/x, file:/x and %20 name it too.
+        path = file_url_local_path(os.fspath(path))  # callers may pass a Path
+    except ValueError:  # a file URL for another host: never opened
+        return None
+    path = cfitsio_open_name(path)
     target = path[len("file://") :] if path.startswith("file://") else path
-    if "://" in target:
+    if has_url_scheme(target):
         return None
     return cfitsio_base_path(target)
 
@@ -148,8 +158,10 @@ UNSET_SIGNATURE: Any = object()
 def path_signature(path: str) -> Any:
     """Return a compact file identity for stale-cache detection.
 
-    A network URL gets a fresh object on every call, which never compares
-    equal, so its entries are never served.
+    ``(size, mtime_ns, ino, ctime_ns)``: ctime moves on every write, so an
+    in-place rewrite that keeps the size and restores the mtime is still a
+    new file. A network URL gets a fresh object on every call, which never
+    compares equal, so its entries are never served.
     """
     target = _stat_target(path)
     if target is None:
@@ -158,8 +170,12 @@ def path_signature(path: str) -> Any:
         st = os.stat(target)
     except (OSError, ValueError):  # ValueError: embedded NUL in the path
         return None
-    mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
-    return (int(st.st_size), int(mtime_ns), int(st.st_ino))
+    return (
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ino),
+        int(st.st_ctime_ns),
+    )
 
 
 def path_version(path: str) -> Any:
@@ -699,13 +715,6 @@ def get_cache_performance() -> dict[str, Any]:
         "hits": hits,
         "misses": misses,
     }
-
-
-def reset_cache_stats() -> None:
-    """Reset root FITS I/O cache counters in place."""
-    with cache_lock:
-        cache_stats.clear()
-        cache_stats.update(_CACHE_STATS_DEFAULT)
 
 
 def clear_python_caches(

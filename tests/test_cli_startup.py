@@ -9,6 +9,7 @@ module -- fails the command.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -108,6 +109,9 @@ def files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
     cli_main(["compress", "--table-only", paths["cat"], str(out / "cat.fits.fz")])
     cli_main(["compress", paths["mixed"], str(out / "mixed.fits.fz")])
     cli_main(["compress", "--table", paths["mixed"], str(out / "mixedz.fits.fz")])
+    # setkey edits a file of its own: under xdist the "copy" case that writes
+    # out/cp.fits may run on another worker, after it or not at all.
+    shutil.copyfile(paths["mef"], out / "setkey.fits")
     return paths
 
 
@@ -140,6 +144,8 @@ _CASES = {
     ],
     "compress-split": ["compress", "{mef}", "--split", "hdu", "--out-dir", "{out}/s"],
     "compress-table-only": ["compress", "--table-only", "{cat}", "{out}/ct.fits.fz"],
+    "compress-test-codecs": ["compress", "-T", "{i16}"],
+    "compress-test-codecs-tables": ["compress", "-T", "{mixed}"],
     "compress-with-tables": ["compress", "{mixed}", "{out}/cmx.fits.fz"],
     "compress-tables-too": ["compress", "--table", "{mixed}", "{out}/cmz.fits.fz"],
     "decompress-with-tables": ["decompress", "{out}/mixed.fits.fz", "{out}/dmx.fits"],
@@ -164,7 +170,7 @@ _CASES = {
     "diff-table": ["diff", "{cat}", "{out}/cat.fits.fz"],
     "stats": ["stats", "{mef}", "-f", "json"],
     "table": ["table", "{cat}"],
-    "setkey": ["setkey", "{out}/cp.fits", "--key", "OBSERVER", "--value", "x"],
+    "setkey": ["setkey", "{out}/setkey.fits", "--key", "OBSERVER", "--value", "x"],
 }
 
 

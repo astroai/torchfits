@@ -9,7 +9,11 @@ from typing import Any, Dict, Optional, Sequence, Union
 from ..hdu import HDUList, Header
 from .paths import guard_write_path
 from .checksum_api import write_checksums as _write_checksums_impl
-from ._tile_compression import CompressionOptions, compression_options
+from ._tile_compression import (
+    CompressionOptions,
+    canonical_algorithm,
+    compression_options,
+)
 from ._hdu_rewrite import (
     _write_hdus_uncompressed,
     _write_hdus_with_optional_compression,
@@ -27,6 +31,7 @@ from ._write_coerce import (
     image_hdu_dicts_for_write,
 )
 from ._write_helpers import (
+    _aligned_table_header,
     _can_use_cpp_table_writer,
     encode_logical_nulls,
     split_logical_nulls,
@@ -36,6 +41,7 @@ from ._write_helpers import (
     _prepare_quantized_table_data_for_write,
     _prepare_unsigned_table_data_for_write,
     _write_boundary_header,
+    _without_unfit_column_cards,
     _replay_cards,
 )
 
@@ -84,7 +90,8 @@ def write(
         data: Data to write (Tensor, table mapping, or HDUList)
         header: Optional FITS header dictionary
         overwrite: Whether to overwrite existing files
-        compress: Whether to use tile compression (Rice algorithm)
+        compress: Tile-compress the image HDUs (True is RICE_1); tables
+            are written uncompressed, as fpack leaves them without -table
         quantize: Opt-in robust int16 packing for float images or table
             columns. ``None`` (default) keeps native float storage.
             For images: ``"robust"`` or ``{"lo_q", "hi_q", "keep_zero"}``.
@@ -117,9 +124,8 @@ def write(
     Image tensors on non-CPU devices are detached and copied to CPU before
     the CFITSIO writer runs (in-memory input tensors are not modified).
     """
-    path = os.fspath(path)
-    guard_write_path(path)
-    if str(path).lower().endswith(".bz2"):
+    path = guard_write_path(os.fspath(path))
+    if str(path).rstrip().lower().endswith(".bz2"):
         # CFITSIO would create a plain, uncompressed FITS under this name.
         raise ValueError(
             "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
@@ -140,6 +146,10 @@ def write(
         dither_seed=dither_seed,
         int_to_float=int_to_float,
     )
+    if isinstance(compress, str) and canonical_algorithm(compress) == "NONE":
+        # No tile compression: the plain write of compress=False. The
+        # compressed writer would put an empty primary HDU before the pixels.
+        compress = False
 
     # Always write a fresh temp file and publish it afterwards: a failed write
     # then never creates or deletes anything at ``path`` (the old error path
@@ -188,12 +198,29 @@ def _write_dict_table(
     """Write a dict table through the native CFITSIO table writer."""
     import torchfits._C as cpp
 
-    data, table_schema, _ = _prepare_unsigned_table_data_for_write(data)
+    # A header that names its columns annotates the columns of those names.
+    header = _aligned_table_header(header, list(data))
+    # The caller's TZEROn decides an unsigned column's storage, as in
+    # table.write: a TZERO1 = 0 was overridden by the convention offset.
+    given = dict(data)
+    from .._table._cell_shape import shape_string_cells_for_write
+
+    data, cell_schema = shape_string_cells_for_write(data)
+    data, table_schema, _ = _prepare_unsigned_table_data_for_write(
+        data, cell_schema, header=header
+    )
+    unpacked = dict(data)
     data, q_schema, q_changed = _prepare_quantized_table_data_for_write(
-        data, quantize, table_schema
+        data, quantize, table_schema, given=given
     )
     if q_changed:
         table_schema = q_schema
+        # The quantizer writes the packed columns' TNULL/TSCAL/TZERO: a
+        # caller TNULL1 = 0 made the NaN code read back as a number.
+        from .quantize import without_quantized_column_cards
+
+        packed = {n for n in data if data[n] is not unpacked.get(n)}
+        header = without_quantized_column_cards(header, list(data), packed)
     data = encode_logical_nulls(data)
     if not _can_use_cpp_table_writer(data):
         raise ValueError(
@@ -204,7 +231,9 @@ def _write_dict_table(
     data, nulls = split_logical_nulls(
         _normalize_cpp_table_data(data, fixed_strings=True)
     )
-    header_obj = _write_boundary_header(header)
+    header_obj = _without_unfit_column_cards(
+        _write_boundary_header(header), data, table_schema, source=header
+    )
     # The full card list and the checksums go in through the creating handle.
     cpp.write_fits_table(
         path,
@@ -287,12 +316,16 @@ def _write_new_file(
         write_random_groups(path, data, header, checksum=checksum, compress=compress)
         return
 
-    data = _normalize_table_input(data)
+    columns = _normalize_table_input(data)
+    # An Arrow / pandas / polars / astropy table is a table whatever its
+    # column names: only a plain dict can be the image form {"data", "header"}.
+    as_table = columns is not data
+    data = columns
 
     if compress:
         _write_hdus_with_optional_compression(
             path,
-            compressed_hdus_for_write(data, header, quantize),
+            compressed_hdus_for_write(data, header, quantize, as_table=as_table),
             compress=compress,
             overwrite=overwrite,
             options=options,
@@ -311,7 +344,7 @@ def _write_new_file(
         )
         return
 
-    if isinstance(data, dict) and "data" not in data:
+    if isinstance(data, dict) and (as_table or "data" not in data):
         _write_dict_table(path, data, header, quantize, overwrite, checksum)
         return
 

@@ -18,6 +18,8 @@ import re
 from typing import Any
 
 from .._fits_structure import iter_fits_hdus
+from .._hdu.card import written_key_name, written_values
+from .._int_codes import CODE_BITPIX
 
 _DTYPE_BITPIX = {
     "uint8": 8,
@@ -30,11 +32,18 @@ _DTYPE_BITPIX = {
 _BITPIX_CODE = {8: "u1", 16: "i2", 32: "i4", 64: "i8", -32: "f4", -64: "f8"}
 # Cards this writer derives from the payload (or that describe a scaling the
 # decoded data no longer carries); they are dropped from the user header.
+# Matched against the keyword the writers write (card.written_key_name), to
+# the end of it (\Z: "$" also matches before a trailing newline). An index
+# is 1 to 3 ASCII digits, as an 8-character keyword holds: "PTYPE1000" is
+# written as a HIERARCH card of its own, and \d also matches a non-ASCII
+# digit, which the writers refuse.
 _DERIVED = re.compile(
-    r"^(SIMPLE|XTENSION|BITPIX|NAXIS\d*|EXTEND|GROUPS|PCOUNT|GCOUNT|PTYPE\d+"
-    r"|PSCAL\d+|PZERO\d+|BSCALE|BZERO|BLANK|CHECKSUM|DATASUM|END)$"
+    r"^(SIMPLE|XTENSION|BITPIX|NAXIS(?:[0-9]{1,3})?|EXTEND|GROUPS|PCOUNT|GCOUNT"
+    r"|PTYPE[0-9]{1,3}|PSCAL[0-9]{1,3}|PZERO[0-9]{1,3}|BSCALE|BZERO|BLANK"
+    r"|CHECKSUM|DATASUM|END)\Z"
 )
 _MANDATORY = re.compile(r"^(SIMPLE|BITPIX|NAXIS\d*|EXTEND|END)$")
+_PSCALES = ("PSCAL", "PZERO")
 _BLOCK = 2880
 
 
@@ -110,7 +119,11 @@ def write_random_groups(
 
     from .._hdu.groups import RandomGroups
     from ..hdu import Header, HDUList, TensorHDU
-    from ._write_helpers import _merged_write_header
+    from ._write_helpers import (
+        _convention_storage,
+        _fold_key_comments,
+        _merged_write_header,
+    )
 
     if compress:
         raise ValueError(
@@ -131,12 +144,21 @@ def write_random_groups(
 
     values = _numpy(groups.data)
     name = values.dtype.name
-    if name not in _DTYPE_BITPIX:
+    converted = _convention_storage(values)
+    if converted is not None:
+        # int8 / uint16 / uint32 / uint64 take the image BZERO conventions
+        # (BSCALE = 1): the reader decodes them to these dtypes, as it does
+        # an image. The stored code plus BZERO is the value.
+        values, code, bzero = converted
+        bitpix = CODE_BITPIX[code]
+    elif name not in _DTYPE_BITPIX:
         raise TypeError(
             f"random groups data of dtype {name} cannot be written; use uint8, "
-            "int16, int32, int64, float32 or float64"
+            "int8, int16, uint16, int32, uint32, int64, uint64, float32 or "
+            "float64"
         )
-    bitpix = _DTYPE_BITPIX[name]
+    else:
+        bitpix, bzero = _DTYPE_BITPIX[name], None
     if values.ndim < 1:
         raise ValueError("random groups data must have a leading group axis")
     gcount = int(values.shape[0])
@@ -156,13 +178,19 @@ def write_random_groups(
 
     # Parameters are stored in the data's type; PSCALn / PZEROn from the
     # header are inverted, so a RandomGroups read from a file (whose
-    # par_array has them applied) writes back its stored values.
+    # par_array has them applied) writes back its stored values. They are
+    # read by the keyword written, as _DERIVED drops them: "pscal1" or
+    # "HIERARCH PSCAL1" was dropped there without being applied.
     storage = np.dtype(_BITPIX_CODE[bitpix])
     stored = np.empty((gcount, pcount), dtype=storage)
     scales: list[tuple[float, float]] = []
+    given = written_values(
+        merged,
+        frozenset(f"{stem}{i}" for i in range(1, pcount + 1) for stem in _PSCALES),
+    )
     for i in range(pcount):
-        scale = float(merged.get(f"PSCAL{i + 1}", 1.0) or 1.0)
-        zero = float(merged.get(f"PZERO{i + 1}", 0.0) or 0.0)
+        scale = float(given.get(f"PSCAL{i + 1}", 1.0) or 1.0)
+        zero = float(given.get(f"PZERO{i + 1}", 0.0) or 0.0)
         scales.append((scale, zero))
         column = params[:, i].astype(np.float64)
         if (scale, zero) != (1.0, 0.0):
@@ -199,8 +227,18 @@ def write_random_groups(
             cards.append(_card(f"PSCAL{i}", scale))
         if zero != 0.0:
             cards.append(_card(f"PZERO{i}", zero))
+    if bzero is not None:
+        cards.append(_card("BZERO", bzero, "data offset (unsigned convention)"))
 
-    user = Header([c for c in merged.cards if not _DERIVED.match(str(c.key).upper())])
+    # Fold the KEY_COMMENT entries of a read() header first: an entry whose
+    # card is dropped here would be written as a card of its own.
+    user = Header(
+        [
+            c
+            for c in _fold_key_comments(merged).cards
+            if not _DERIVED.match(written_key_name(c.key))
+        ]
+    )
     scratch = f"{path}.groups-scratch.fits"
     from .write_api import _write_new_file
 
@@ -230,7 +268,11 @@ def write_random_groups(
     text = "".join(cards) + "END".ljust(80)
     head = text.encode("ascii")
     head += b" " * (-len(head) % _BLOCK)
-    rows = np.concatenate([stored, values.reshape(gcount, -1).astype(storage)], axis=1)
+    # An explicit group size: reshape(0, -1) cannot infer it for zero groups.
+    group_size = int(np.prod(axes, dtype=np.int64))
+    rows = np.concatenate(
+        [stored, values.reshape(gcount, group_size).astype(storage)], axis=1
+    )
     body = rows.astype(storage.newbyteorder(">")).tobytes()
     body += b"\0" * (-len(body) % _BLOCK)
     with open(path, "wb") as out:

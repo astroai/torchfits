@@ -4,6 +4,11 @@ Reads a pixel subset with ``read_subset``, shifts ``CRPIX*`` by the cutout
 origin, and writes the stamp with the translated WCS cards via
 ``write_tensor(header=...)``. Skips cleanly if no sample is cached (fetch via
 ``bash scripts/fetch_example_samples.sh``).
+
+Data: Spitzer IRAC 4.5 micron mosaic from the GLIMPSE survey
+(NASA/JPL-Caltech/University of Wisconsin), as distributed with the astropy
+photometry tutorial (data.astropy.org). The fallback is the HorseHead sample
+(Digitized Sky Survey, STScI/AURA).
 """
 
 from __future__ import annotations
@@ -47,7 +52,7 @@ def main() -> int:
         return 0
 
     header = torchfits.read_header(str(path), hdu=0)
-    full_shape = torchfits.read_tensor(str(path), hdu=0).shape
+    _bitpix, full_shape = torchfits.read_shape(str(path), hdu=0)  # no pixel read
     print(f"source: {path.name} shape={tuple(full_shape)}")
 
     h, w = int(full_shape[-2]), int(full_shape[-1])

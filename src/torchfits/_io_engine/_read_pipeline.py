@@ -271,7 +271,9 @@ def _read_unified(
 
     if not isinstance(path, str):
         raise ValueError("Path must be a string or list of strings")
-    guard_fits_path(path)
+    # A file: URL becomes the local file it names: Python-side readers
+    # (random groups, the existence checks) open the path, not the URL.
+    path = guard_fits_path(path)
 
     # Fixed: pass hdu then device (matches function signature order)
     force_image, force_table = _validate_single_path_params(
@@ -516,10 +518,16 @@ def _read_batch_paths(
     ):
         if not path:
             raise ValueError("Batch read requires a non-empty path list")
-        hdu_batch = autodetect_hdu(path[0])
-    if not isinstance(hdu_batch, int):
+        # Each file has its own payload HDU: the per-file loop below
+        # autodetects it, and the one-call batch read is taken only when
+        # every local file picks the same HDU.
+        hdu_batch = None
+        if not any(is_remote_read_url(item) for item in path):
+            picks = {autodetect_hdu(item) for item in path}
+            if len(picks) == 1:
+                hdu_batch = picks.pop()
+    elif not isinstance(hdu_batch, int):
         raise ValueError("Batch read requires a single integer HDU")
-    hdu = hdu_batch
 
     # The batch C++ fast path has no fp16/bf16/raw_scale support; route
     # around it so list inputs honor the same conversion contract as single
@@ -544,12 +552,13 @@ def _read_batch_paths(
     if (
         plain_image_read
         and mmap is True
+        and hdu_batch is not None
         and not any(is_remote_read_url(item) for item in path)
     ):
         for item_path in path:
             require_bz2_support(item_path)
         try:
-            data_list = cpp_module.read_images_batch(list(path), hdu, True)
+            data_list = cpp_module.read_images_batch(list(path), hdu_batch, True)
             if len(data_list) != len(path):
                 # Contract enforcement: never surface a silently shrunken or
                 # misaligned batch; per-file reads below attribute
@@ -628,20 +637,17 @@ def _read_batch_hdus(
         and all(isinstance(h, int) and not isinstance(h, bool) for h in hdu)
     )
     if native_ok:
-        if mmap is False:
-            use_mmap = False
-        elif mmap is True:
-            use_mmap = True
-        else:
-            use_mmap = None
+        # mmap="auto" resolves to a plain read like a one-HDU read does. It
+        # used to skip the batch, so a 3-band cutout opened its file once
+        # per band: 175-186 against 93 us a sample on an M2.
+        use_mmap = resolve_image_mmap(path, hdu[0], mmap, cache_capacity)
         data = None
-        if use_mmap is not None:
-            try:
-                data = cpp_module.read_hdus_batch(path, list(hdu), use_mmap)
-            except read_exc_types as exc:
-                # e.g. a table among the HDUs: the per-HDU loop handles it
-                # (and raises per HDU for mode='image').
-                logger.debug("read_hdus_batch failed (%s); falling back per HDU", exc)
+        try:
+            data = cpp_module.read_hdus_batch(path, list(hdu), use_mmap)
+        except read_exc_types as exc:
+            # e.g. a table among the HDUs: the per-HDU loop handles it
+            # (and raises per HDU for mode='image').
+            logger.debug("read_hdus_batch failed (%s); falling back per HDU", exc)
         if data is not None:
             if len(data) != len(hdu):
                 # Never pair tensors with the wrong HDUs: fall

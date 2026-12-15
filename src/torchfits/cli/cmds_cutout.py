@@ -217,7 +217,8 @@ def _cutout_one(
             "cutout needs a CFITSIO section "
             "(e.g. image.fits[10:100,20:200]) or --box x1,y1,x2,y2"
         )
-    from torchfits._native_arrays import numpy_export
+    from torchfits._io_engine._hdu_rewrite import without_storage_cards
+    from torchfits._native_arrays import is_floating, numpy_export
 
     try:
         # The pixels only move between files: read them as numpy (the same
@@ -236,6 +237,11 @@ def _cutout_one(
                 # Keep the stamp on the sky, as CFITSIO does for a section.
                 _shift_crpix(header, x1, y1)
         drop_data_range_cards(header)
+        if is_floating(pixels):
+            # The pixels are physical values: the source scale would apply
+            # to them a second time when the cutout is read, and BLANK and
+            # the checksums describe the source's stored bytes.
+            header = without_storage_cards(header)
         torchfits.io.write(output_path, pixels, header=header, overwrite=True)
     except UsageError:
         raise

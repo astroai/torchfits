@@ -45,10 +45,15 @@ _HDULIST_QUANTIZE = (
 def _with_header_on_first(hdus: List[Any], header: HeaderArg) -> List[Any]:
     """Merge the ``header=`` overlay into the first HDU's header."""
     if header and hdus:
-        hdus[0] = _hdu_with_header(
-            hdus[0],
-            _merged_write_header(getattr(hdus[0], "header", None), header),
+        first = hdus[0]
+        # A write proxy's header is the one it wrote its columns with (their
+        # TZEROn included): the overlay goes on the header it was given.
+        base = (
+            first._given
+            if isinstance(first, _TableHDUWriteProxy)
+            else getattr(first, "header", None)
         )
+        hdus[0] = _hdu_with_header(first, _merged_write_header(base, header))
     return hdus
 
 
@@ -61,8 +66,14 @@ def hdulist_hdus_for_write(
     return _with_header_on_first(list(getattr(data, "_hdus", [])), header)
 
 
-def compressed_hdus_for_write(data: Any, header: HeaderArg, quantize: Any) -> List[Any]:
-    """HDUs for a tile-compressed write of a tensor, table, dict or HDU list."""
+def compressed_hdus_for_write(
+    data: Any, header: HeaderArg, quantize: Any, *, as_table: bool = False
+) -> List[Any]:
+    """HDUs for a tile-compressed write of a tensor, table, dict or HDU list.
+
+    ``as_table`` marks a column dict made from a table object, which is a
+    table even with a column named ``data``.
+    """
     import numpy as np
 
     if is_tensor(data) or isinstance(data, np.ndarray):
@@ -80,7 +91,7 @@ def compressed_hdus_for_write(data: Any, header: HeaderArg, quantize: Any) -> Li
     if isinstance(data, HDUList):
         return hdulist_hdus_for_write(data, header, quantize)
     if isinstance(data, dict):
-        if "data" in data:
+        if "data" in data and not as_table:
             item: Dict[str, Any] = dict(data)
             _require_image_hdu_dict_keys(item)
             if header:
@@ -193,7 +204,7 @@ def image_hdu_dicts_for_write(
                     if overlay
                     else item.header
                 )
-                if _is_header_only_image_hdu(item):
+                if _is_header_only_image_hdu(item, base):
                     hdus_to_write.append(_header_only_hdu_dict(base, native=True))
                 else:
                     from ._hdu_rewrite import _image_write_payload

@@ -38,14 +38,15 @@ def _is_sequence_cell(value: Any) -> bool:
     return isinstance(value, (list, tuple)) or hasattr(value, "ndim")
 
 
-def _predicate_array(value: Any) -> Any:
+def _predicate_array(value: Any, text: bool = True) -> Any:
     """The array a ``where`` predicate may compare a column against.
 
     Returns ``None`` when the grammar has nothing to compare: a vector (TDIM)
     or variable-length column, whose per-row cells are sequences rather than
     scalars. A packed FITS string column is a ``(rows, width)`` uint8 tensor,
     which ``pyarrow.array`` rejects, so it is decoded to text and a predicate
-    sees the same strings the file holds.
+    sees the same strings the file holds. ``text=False`` (the header says the
+    column is not a string, e.g. ``2B``) keeps a uint8 column as bytes.
     """
     import numpy as np
 
@@ -57,7 +58,7 @@ def _predicate_array(value: Any) -> Any:
         tensor = value.detach()
         if tensor.device.type != "cpu":
             tensor = tensor.cpu()
-        if tensor.dtype == torch.uint8 and tensor.dim() == 2:
+        if text and tensor.dtype == torch.uint8 and tensor.dim() == 2:
             from .._string_decode import decode_byte_tensor
 
             return np.asarray(
@@ -67,7 +68,7 @@ def _predicate_array(value: Any) -> Any:
         arr: Any = tensor.numpy()
     else:
         arr = value
-        if arr.dtype == np.uint8 and arr.ndim == 2:
+        if text and arr.dtype == np.uint8 and arr.ndim == 2:
             from .._string_decode import decode_byte_tensor
 
             return np.asarray(
@@ -129,6 +130,11 @@ class TableHDU:
     pre-1.3 signature had ``col_stats`` in the second position, so positional
     callers would otherwise bind a header as ``source_path`` and silently
     drop the header cards on write.
+
+    A ``header`` given as a dict or a list of cards is read into a
+    :class:`Header` when the HDU is built, as the columns are snapshotted.
+    A non-empty ``Header`` is kept as given and an empty one is replaced:
+    set later keys on ``hdu.header``.
     """
 
     def __init__(
@@ -141,6 +147,14 @@ class TableHDU:
     ):
         import numpy as np
 
+        from .._io_engine._write_helpers import _normalize_table_input
+
+        # The table forms table.write takes: a pandas, polars or Arrow table,
+        # and pandas or polars Series or Arrow arrays in a dict, as the
+        # columns those writers write (a Series counted as one row, and a
+        # polars boolean column with nulls was written as variable-length
+        # cells).
+        tensor_dict = _normalize_table_input(tensor_dict)
         if not isinstance(tensor_dict, dict):
             raise TypeError("tensor_dict must be a dictionary of table columns")
         row_counts: dict[str, int] = {}
@@ -163,23 +177,41 @@ class TableHDU:
         self._raw_data = dict(tensor_dict) if tensor_dict else {}
         self._source_path = source_path
         self._source_hdu = source_hdu
+        if isinstance(header, (dict, list, tuple)) and not isinstance(header, Header):
+            # A dict or list of cards is read as cards (the writers and
+            # the header caches read a Header's cards and version), once:
+            # later changes to the caller's dict do not reach the HDU.
+            header = Header(header or None)
         self.header = header or Header()
 
-    def _derived_header(self) -> Header:
+    def _derived_header(self, num_rows: Optional[int] = None) -> Header:
         """Independent copy of this table's header for derived TableHDUs.
 
         select/filter/head/add_column/drop_columns/rename_column/append_rows
         hand their result a *copy* so mutating the derived table's header
         (e.g. setkey-style edits) never corrupts the source table's header.
+        ``num_rows`` (head/filter) rewrites a copied ``NAXIS2``: a later
+        drop of every column reads the row count from it.
         """
-        return Header(self.header)
+        header = Header(self.header)
+        if num_rows is not None and "NAXIS2" in header:
+            header["NAXIS2"] = int(num_rows)
+        return header
 
     def _get_string_columns(self, header: Optional[Header]) -> set[str]:
         if not header:
             return set()
         from ..fits_schema import string_column_names
 
-        return set(string_column_names(header))
+        return set(string_column_names(header, selected=self._present_columns()))
+
+    def _present_columns(self) -> Optional[set[str]]:
+        """Columns this table holds, or ``None`` for a header-only table.
+
+        select/drop_columns keep the source header, whose column cards also
+        describe the columns they left out.
+        """
+        return {str(name) for name in self._raw_data} if self._raw_data else None
 
     # Cache string column derivation and schema builds, invalidated when the
     # header is mutated (Header._version bumps on every change) or replaced.
@@ -214,7 +246,10 @@ class TableHDU:
     def _build_schema(self) -> Dict[str, Any]:
         from ..fits_schema import build_table_schema_dict
 
-        return build_table_schema_dict(self.header)
+        present = self._present_columns()
+        return build_table_schema_dict(
+            self.header, selected_columns=None if present is None else sorted(present)
+        )
 
     def get_vla_column(self, name: str) -> List[Tensor]:
         value = self._raw_data.get(name)
@@ -363,18 +398,41 @@ class TableHDU:
         if num_rows <= 0:
             return self
 
+        from .._where import parse_where_expression, where_columns_from_ast
+        from ..fits_schema import column_null_sentinel_map, iter_table_columns
+
+        # Compare what table.read(where=...) compares: only the named
+        # columns (a complex column elsewhere has no Arrow type), a uint8
+        # column as text only when the header says it is a string, and a
+        # TNULL cell as null rather than as its sentinel value.
+        referenced = set(where_columns_from_ast(parse_where_expression(condition)))
+        missing = sorted(name for name in referenced if name not in data_map)
+        if missing:
+            raise UnknownColumnError.for_names(
+                missing,
+                self.columns,
+                path=self._source_path,
+                hdu=self._source_hdu,
+                prefix=f"where={condition!r}: ",
+            )
+        described = {col.name: col for col in iter_table_columns(self.header)}
+        sentinels = column_null_sentinel_map(self.header)
         eval_locals: Dict[str, Any] = {}
         row_aligned: set[str] = set()
         for name, value in data_map.items():
             if _row_aligned_count(value) != num_rows:
                 continue
             row_aligned.add(str(name))
-            comparable = _predicate_array(value)
+            if str(name) not in referenced:
+                continue
+            col = described.get(str(name))
+            text = col is None or col.tform_info.is_string
+            comparable = _predicate_array(value, text=text)
             if comparable is not None:
                 eval_locals[str(name)] = comparable
 
         if not eval_locals:
-            if row_aligned:
+            if row_aligned & referenced:
                 raise ValueError(
                     "no column in this table can be used in a where condition "
                     "(vector and variable-length columns are not comparable)"
@@ -386,8 +444,11 @@ class TableHDU:
 
         pa_arrays = {}
         for name, arr in eval_locals.items():
+            sentinel = sentinels.get(name)
             if isinstance(arr, np.ndarray) and arr.dtype.kind == "O":
                 pa_arrays[name] = pa.array(arr.tolist())
+            elif isinstance(sentinel, int) and arr.dtype.kind in "iu":
+                pa_arrays[name] = pa.array(arr, mask=arr == sentinel)
             else:
                 pa_arrays[name] = pa.array(arr)
         pa_table = pa.table(pa_arrays)
@@ -423,7 +484,7 @@ class TableHDU:
 
         return TableHDU(
             filtered,
-            header=self._derived_header(),
+            header=self._derived_header(int(mask.sum())),
             source_path=self._source_path,
             source_hdu=self._source_hdu,
         )
@@ -446,7 +507,7 @@ class TableHDU:
                     new_dict[k] = v[:keep]
                 else:
                     new_dict[k] = v
-            return TableHDU(new_dict, header=self._derived_header())
+            return TableHDU(new_dict, header=self._derived_header(keep))
         # A zero-column table has no column data to slice, but its row count
         # still comes from the header's NAXIS2 (see num_rows), so the only way
         # to honour head() is to narrow the derived header. Returning self
@@ -604,13 +665,21 @@ class TableHDU:
         for key, value in raw.items():
             renamed[new_name if key == old_name else key] = value
         header = self._derived_header()
-        from ..fits_schema import iter_table_columns
+        from .._io_engine._write_helpers import _header_column_positions
 
         # Keep the header's column naming in step with the data, so the
         # column's own cards (TUNITn, TDISPn, ...) still follow it on write.
-        for col in iter_table_columns(header):
-            if col.name == old_name:
-                header[f"TTYPE{col.index}"] = new_name
+        # The TTYPEn renamed is the one the writers give the column: past
+        # TFIELDS too, and matched without case or outer blanks. Only the
+        # TTYPEn of columns 1 to TFIELDS that spelled the name exactly was,
+        # and the renamed column lost its cards.
+        found = _header_column_positions(header, [str(name) for name in raw])
+        if found is not None:
+            positions, ttypes, _ = found
+            place = list(raw).index(old_name) + 1
+            for index, target in positions.items():
+                if target == place and index in ttypes:
+                    header[f"TTYPE{index}"] = new_name
         return TableHDU(
             renamed,
             header=header,
@@ -769,7 +838,7 @@ class TableHDU:
             raise
 
     def to_fits(self, file_path: str, overwrite: bool = False) -> None:
-        import torchfits
+        from .._table.write import write as write_table
 
         payload = (
             dict(self._raw_data)
@@ -789,23 +858,27 @@ class TableHDU:
                     value, encoding="ascii", strip=True, column=name
                 )
 
-        header = self.header if self.header is not None else Header()
-        from ..fits_schema import iter_table_columns, remap_table_column_cards
+        from .._io_engine._write_helpers import _fold_key_comments
+        from .card import written_cards
 
-        # drop_columns/select/add_column keep the source header: renumber its
-        # column cards (TUNITn, TNULLn, TDISPn, ...) onto the written columns
-        # by name, and drop those of columns no longer present.
-        old_names = {col.index: col.name for col in iter_table_columns(header)}
-        if old_names:
-            header = Header(
-                remap_table_column_cards(header.cards, old_names, list(payload))
-            )
-        torchfits.write(
-            file_path,
-            payload,
-            header=header,
-            overwrite=overwrite,
-        )
+        # from_fits keeps read_torch's KEY_COMMENT entries: they become card
+        # comments before the cards are renumbered, so each moves with its
+        # card (an entry named for the old column number went to another).
+        header = _fold_key_comments(self.header)
+        header = header if isinstance(header, Header) else Header(header or None)
+        # A keyword in two spellings becomes the one card the writers leave:
+        # the column cards are renumbered under their written names, and of
+        # two cards so named ("TUNIT1" then "tunit1") the replay kept the
+        # earlier one, where the writer keeps the later spelling's value.
+        header = Header._from_cards(written_cards(header.cards))
+        # drop_columns/select/add_column keep the source header: the table
+        # writer gives its column cards (TUNITn, TNULLn, TDISPn, ...) to the
+        # written columns of their names and drops those of columns no
+        # longer present (_aligned_table_header), as every table writer does.
+        # The table writer: torchfits.write reads a dict with a "data" key
+        # as the image form {"data", "header"}, so a column of that name
+        # became a primary image (or, next to other columns, an error).
+        write_table(file_path, payload, header=header, overwrite=overwrite)
 
     def __repr__(self) -> str:
         name = self.header.get("EXTNAME", "TABLE")

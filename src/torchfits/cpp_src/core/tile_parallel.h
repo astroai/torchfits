@@ -85,6 +85,16 @@ TORCHFITS_CORE_API int write_image_pixels(fitsfile* fptr, int datatype, LONGLONG
 
 // Tuning and observability (tests, benchmarks). The minimum is the number of
 // pixels a request must decode or encode before it is split across threads.
+// Read-only disk files whose file system prefers large I/O (Lustre and
+// CephFS: 4 MiB) are read with pread() in blocks of that size instead of
+// through stdio's 8 KiB buffer (vendored CFITSIO patch
+// readonly-block-cache). Policy for files opened afterwards: 0 picks the
+// block from st_blksize (the default), > 0 forces that many bytes (rounded
+// down to a power of two), < 0 keeps stdio. Returns the previous policy.
+// TORCHFITS_READ_BLOCK sets it when torchfits._core is imported.
+TORCHFITS_CORE_API int64_t set_read_block_bytes(int64_t nbytes);
+TORCHFITS_CORE_API int64_t read_block_bytes();
+
 TORCHFITS_CORE_API void set_tile_parallel_min_pixels(int64_t pixels);
 TORCHFITS_CORE_API int64_t tile_parallel_min_pixels();
 // Requests that took the parallel path so far (reads, writes).
@@ -111,16 +121,18 @@ TORCHFITS_CORE_API int64_t tile_parallel_last_write_pending_peak();
 // fits_read_img(fptr, datatype, 1, nelements, NaN, out) of the current,
 // uncompressed integer image HDU (BITPIX 8 or 16 as TFLOAT, 32 or 64 as
 // TDOUBLE): its BSCALE/BZERO applied and its BLANK pixels NaN. The stored
-// pixels are pread from `fd` at `data_offset` in pieces on the core pool, and
+// pixels are pread from `fd` at `data_offset` (where raw_pixel_span says they
+// start) in pieces on the core pool, and
 // each piece is swapped and converted by the routines fits_read_img calls
 // (ffswap2..8, fffi1r4/fffi2r4/fffi4r8/fffi8r8) with the HDU's own scale,
 // zero and null value, so the pixels are the same. Only from
 // core::kParallelReadBytes of stored pixels up and with two or more threads;
 // false otherwise, or on a read error (the caller then reads through
-// CFITSIO).
+// CFITSIO). `blank` false (no integer BLANK: ScaleDetectionResult::blank)
+// checks no pixel for the null value, as a read without a nulval.
 TORCHFITS_CORE_API bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset,
                                                  int bitpix, int datatype, LONGLONG nelements,
-                                                 void* out);
+                                                 void* out, bool blank = true);
 
 }  // namespace detail
 }  // namespace torchfits

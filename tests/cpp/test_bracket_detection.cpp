@@ -1,4 +1,5 @@
-// Standalone self-check for has_cfitsio_extended_filename_syntax.
+// Standalone self-check for has_cfitsio_extended_filename_syntax and
+// needs_literal_disk_name.
 // No test framework needed: header-only, plain checks.
 //
 // Failures are counted and reported by a `check()` helper rather than written
@@ -16,6 +17,7 @@
 #include "security.h"
 
 using torchfits::has_cfitsio_extended_filename_syntax;
+using torchfits::needs_literal_disk_name;
 
 namespace {
 
@@ -49,6 +51,16 @@ int main() {
     check(!has_cfitsio_extended_filename_syntax("/data/obs/file.fits"),
           "plain path");
     check(!has_cfitsio_extended_filename_syntax(""), "empty path");
+
+    // Names a create takes literally (fits_create_diskfile): CFITSIO's own
+    // parser reads a '[' anywhere as a filter and a '(' as a template.
+    check(needs_literal_disk_name("/data/[br]/a.fits"), "'[' in a directory");
+    check(needs_literal_disk_name("/data/run (1)/a.fits"), "'(' in a directory");
+    check(needs_literal_disk_name("image (1).fits"), "'(' in a file name");
+    check(!needs_literal_disk_name("/data/obs/file.fits"), "plain path: parsed");
+    check(!needs_literal_disk_name("/data/run (1)/a.fits[1]"),
+          "a trailing section: parsed");
+    check(!needs_literal_disk_name("https://host/a(1).fits"), "a URL: parsed");
 
     if (failures == 0) {
         std::printf("test_bracket_detection: all checks passed\n");

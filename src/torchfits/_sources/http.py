@@ -38,6 +38,7 @@ from .base import (
     SourceVersion,
     TransientFetchError,
     durable,
+    write_resume_state,
     parse_retry_after,
 )
 
@@ -56,6 +57,17 @@ def _read_resume_validators(meta_path: Path) -> dict[str, str]:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _content_length(raw: str | None) -> int | None:
+    """A ``Content-Length`` of ASCII digits, else ``None`` (absent).
+
+    ``str.isdigit`` and ``int`` also take other scripts' digits ("²", "٣"),
+    signs, underscores and spaces, none of which frame an HTTP body.
+    """
+    if raw and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
 
 
 def _version_from_headers(headers: Any, size: int | None) -> SourceVersion:
@@ -79,8 +91,7 @@ class HttpSource(Source):
         except urllib.error.HTTPError as exc:
             raise _http_error(self.display, exc) from None
         status = getattr(response, "status", None) or response.getcode()
-        raw = response.headers.get("Content-Length")
-        expected = int(raw) if raw and raw.isdigit() else None
+        expected = _content_length(response.headers.get("Content-Length"))
         if status != 200 or expected is None or expected > limit:
             # Large, unframed or unusual: the regular download continues
             # this response under the entry lock.
@@ -115,8 +126,7 @@ class HttpSource(Source):
         try:
             request = http_request(self.uri, method="HEAD")
             with build_http_opener().open(request, timeout=http_timeout()) as resp:
-                length = resp.headers.get("Content-Length")
-                size = int(length) if length and length.isdigit() else None
+                size = _content_length(resp.headers.get("Content-Length"))
                 return _version_from_headers(resp.headers, size)
         except HttpBlockedError:
             raise
@@ -201,6 +211,12 @@ class HttpSource(Source):
         leftover: bool = True,
     ) -> FetchResult:
         status = getattr(response, "status", None) or response.getcode()
+        if status not in (200, 206):
+            # 202 Accepted, 204 No Content, ...: whatever body comes with
+            # them is not the object's bytes, never a cache payload.
+            err = OSError(f"{shown}: HTTP {status} is not the requested object")
+            err.http_status = status  # type: ignore[attr-defined]
+            raise err
         content_range = _parse_http_content_range(response.headers.get("Content-Range"))
         # Server ignored Range → restart from scratch.
         append = (
@@ -220,13 +236,9 @@ class HttpSource(Source):
         if not append:
             existing = 0
         mode = "ab" if append else "wb"
-        content_length = response.headers.get("Content-Length")
-        try:
-            expected = int(content_length) if content_length else None
-        except ValueError:
-            # Malformed/duplicated length: same trust level as an absent
-            # one (connection-close framing, checked by the cache layer).
-            expected = None
+        # A malformed/duplicated length has the same trust level as an
+        # absent one (connection-close framing, checked by the cache layer).
+        expected = _content_length(response.headers.get("Content-Length"))
         wrote = 0
         etag = response.headers.get("ETag")
         last_modified = response.headers.get("Last-Modified")
@@ -241,7 +253,7 @@ class HttpSource(Source):
             if (etag or last_modified) and (
                 expected is None or expected >= RESUME_MIN_BYTES
             ):
-                meta_path.write_text(validators)
+                write_resume_state(meta_path, validators)
                 resumable = True
             elif leftover:
                 # Only a leftover partial can have left resume state behind.
@@ -254,7 +266,7 @@ class HttpSource(Source):
         def keep_for_resume() -> bool:
             if not resumable and (etag or last_modified) and wrote > 0:
                 try:
-                    meta_path.write_text(validators)
+                    write_resume_state(meta_path, validators)
                 except OSError:
                     return False
                 return True

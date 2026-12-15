@@ -3,7 +3,10 @@ libcurl fail with an actionable message instead of a generic open error."""
 
 from __future__ import annotations
 
+import os
+
 import pytest
+import torch
 
 import torchfits
 import torchfits._C as _C
@@ -44,6 +47,19 @@ def test_tls_url_without_libcurl_names_the_cause(monkeypatch, url):
     for fn in (torchfits.read, torchfits.read_header, torchfits.open):
         with pytest.raises(ValueError, match="without libcurl"):
             fn(url)
+
+
+def test_a_local_path_with_a_tls_like_prefix_opens_without_libcurl(
+    tmp_path, monkeypatch
+):
+    # Only a leading "scheme://" is a URL. The scheme was everything before
+    # the first "://", so the local file "ftps_x/http://a.fits" (that is,
+    # ftps_x/http:/a.fits) was refused as an ftps:// URL.
+    monkeypatch.setattr(_C, "HAS_CURL", False, raising=False)
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("ftps_x/http:")
+    torchfits.write("ftps_x/http:/a.fits", torch.ones(2))
+    assert torchfits.read("ftps_x/http://a.fits").tolist() == [1.0, 1.0]
 
 
 def test_open_failure_includes_cfitsio_reason(loopback):

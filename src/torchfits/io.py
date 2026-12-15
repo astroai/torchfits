@@ -54,10 +54,8 @@ from ._io_engine.hdu_api import read_nrows as _read_nrows_impl
 from ._io_engine.hdu_api import read_num_hdus as _read_num_hdus_impl
 from ._io_engine.hdu_api import read_shape as _read_shape_impl
 from ._io_engine.hdu_api import read_table_info as _read_table_info_impl
-from ._io_engine.image_meta import (
-    get_image_meta as _get_image_meta_impl,
-    resolve_image_mmap as _resolve_image_mmap_impl,
-)
+from ._io_engine.paths import has_url_scheme, is_remote_read_url
+from ._io_engine.image_meta import resolve_image_mmap as _resolve_image_mmap_impl
 from ._worker_threads import share_cpus_in_worker
 
 _log = _stdlib_logging.getLogger(__name__)
@@ -122,10 +120,6 @@ def _read_check_cache(*args: Any, **kwargs: Any) -> Any:
     )
 
 
-def _get_image_meta(path: str, hdu: int) -> Any:
-    return _get_image_meta_impl(path, hdu, cpp_module=_cpp_module())
-
-
 def _resolve_image_mmap(
     path: str, hdu: int, mmap: bool | str, cache_capacity: int
 ) -> Any:
@@ -187,7 +181,10 @@ def read(
         type(path) is str
         # A URL is read through its partial local copy (or CFITSIO's
         # network driver): there is no local file generation to replay on.
-        and "://" not in path
+        # ``vos:``/``vault:`` URIs have no "://" but are localized too; the
+        # local file that shares their name is not the file they read.
+        and not has_url_scheme(path)
+        and not is_remote_read_url(path)
         and (device == "cpu" or (type(device) is str and _plannable_device(device)))
         and (mode == "auto" or mode == "image")
         and (mmap is True or mmap is False or mmap == "auto")
@@ -411,7 +408,12 @@ def _rows_of_slice(path: Any, hdu: Any, row_slice: Any) -> tuple[int, int]:
         raise ValueError("row_slice= selects the rows of one table HDU, not a list")
     start_row, num_rows = _normalize_row_slice(row_slice)
     if hdu is None or (isinstance(hdu, str) and hdu.strip().lower() == "auto"):
-        return start_row, num_rows
+        from ._io_engine.paths import is_remote_read_url
+
+        if not isinstance(path, str) or is_remote_read_url(path):
+            return start_row, num_rows  # the partial read resolves the HDU
+        # The HDU the read will autodetect: an image is refused here too.
+        hdu = _autodetect_hdu_impl(path)
     kind = str(read_hdu_type(path, hdu))
     if "TABLE" not in kind.upper():
         raise ValueError(
@@ -485,10 +487,14 @@ def read_hdus(
     hdus: list[int | str] | tuple[int | str, ...],
     *,
     device: str = "cpu",
-    mmap: bool = True,
+    mmap: bool | str = "auto",
     return_header: bool = False,
 ) -> list[Any]:
-    """Read multiple HDUs from a single FITS file. Returns a list of tensors."""
+    """Read multiple HDUs from a single FITS file. Returns a list of tensors.
+
+    ``mmap`` is ``True``, ``False`` or ``"auto"`` (the default, as for
+    :func:`read`: a plain read, no mapping).
+    """
     share_cpus_in_worker()
     from ._io_engine.image import read_hdus as _read_hdus_impl
 
@@ -582,7 +588,7 @@ def open(path: str, mode: str = "r", *, inherit: bool = False) -> HDUList:
 def write(
     path: str | os.PathLike[str],
     data: Any,
-    header: Header | dict[str, Any] | None = None,
+    header: Header | dict[str, Any] | Sequence[Any] | None = None,
     overwrite: bool = False,
     compress: bool | str = False,
     quantize: Any = None,
@@ -599,12 +605,16 @@ def write(
     ``quantize="robust"`` (or a ``lo_q``/``hi_q`` dict) packs float images to
     ``BITPIX=16`` with robust ``BSCALE``/``BZERO``. Default keeps native float.
 
-    ``compress`` accepts an algorithm string (``"RICE_1"``, ``"GZIP_1"``,
-    ``"HCOMPRESS_1"``, ``"PLIO_1"``, ``"BZIP2_1"`` when the build links
-    libbz2). GZIP_1 and integer RICE_1 writes are lossless; float RICE_1,
-    HCOMPRESS_1, PLIO_1 and BZIP2_1 use CFITSIO's default quantization
-    (lossy, matching astropy/fitsio defaults). Note BZIP2_1 files are only
-    readable by CFITSIO builds compiled with bzip2.
+    ``compress`` takes a codec name: ``"RICE_1"``, ``"GZIP_1"``, ``"GZIP_2"``,
+    ``"HCOMPRESS_1"``, ``"PLIO_1"`` or ``"BZIP2_1"`` (when the build links
+    libbz2); ``True`` is ``"RICE_1"``. It compresses the image HDUs: a table
+    is written uncompressed, as ``fpack`` leaves one without ``-table``
+    (``torchfits.table.write(compress=)`` writes a tile-compressed table).
+    Integer images are lossless with every codec. Float images are lossless with ``GZIP_1`` (and with ``GZIP_2``
+    under ``quantize_level=0``); ``GZIP_2``, ``RICE_1``, ``HCOMPRESS_1`` and
+    ``BZIP2_1`` quantize them (lossy) at CFITSIO's default level unless
+    ``quantize_level`` says otherwise, and ``PLIO_1`` refuses them. BZIP2_1
+    files are only readable by CFITSIO builds compiled with bzip2.
 
     ``checksum=True`` writes CFITSIO DATASUM/CHECKSUM keywords for every HDU
     after the payload lands; verify later with :func:`verify_checksums`.
@@ -624,6 +634,10 @@ def write(
     """
     from ._io_engine.write_api import write as _write_impl
 
+    if header is not None and not isinstance(header, dict):
+        from .hdu import Header as CardHeader  # a list of cards
+
+        header = CardHeader(header)
     return _write_impl(
         path,
         data,
@@ -759,7 +773,9 @@ def delete_hdu(
     return _delete_hdu_impl(path, hdu, compress=compress)
 
 
-def read_header(path: str, hdu: Any = 0, *, inherit: bool = False) -> Header:
+def read_header(
+    path: str, hdu: Any = 0, *, inherit: bool = False, decompress: bool = False
+) -> Header:
     """Read the FITS header for the given HDU as a Header dict-like object.
 
     Default ``hdu=0``. Pass ``hdu=None`` or ``hdu="auto"`` to autodetect.
@@ -767,8 +783,16 @@ def read_header(path: str, hdu: Any = 0, *, inherit: bool = False) -> Header:
     with ``INHERIT = T`` also carries the primary header's keywords (its own
     values win; mandatory/structural keywords, ``CHECKSUM``/``DATASUM`` and
     ``COMMENT``/``HISTORY`` are not inherited) and reads back ``INHERIT = F``.
+    ``decompress=True`` returns a tile-compressed image's own header (the
+    one funpack restores: ``BITPIX``/``NAXISn`` of the image, no table or
+    compression cards) instead of the stored ``BINTABLE`` header; other HDUs
+    are unaffected.
     """
     header = _get_header_impl(path, hdu, autodetect_hdu=_autodetect_hdu_impl)
+    if decompress:
+        from ._hdu.header import decompressed_image_header
+
+        header = decompressed_image_header(header)
     if inherit and "XTENSION" in header:
         from ._hdu.header import _header_flag, merge_inherited
 
@@ -790,7 +814,8 @@ def read_nrows(path: str, hdu: Any = 1) -> int:
 def read_keys(path: str, keys: Any, hdu: Any = 0) -> dict[str, Any]:
     """Read selected header keywords without materializing the full header.
 
-    Uses CFITSIO ``fits_read_keyword`` per key. Missing keys raise
+    Each key gets the value :func:`read_header` gives it (native code reads
+    the same header text by the same rules). Missing keys raise
     :class:`torchfits.KeywordNotFoundError` (a ``KeyError`` and ``RuntimeError``).
     Default ``hdu=0`` matches :func:`read_header`.
     """
@@ -895,7 +920,11 @@ def read_batch(
 
 
 def read_batch_info(file_paths: list[str]) -> Any:
-    """Inspect shape and dtype consistency across files for batched reading."""
+    """Count how many of *file_paths* exist before a batch read.
+
+    Returns ``{"num_files": ..., "existing_files": ...}``. It neither opens
+    the files nor compares their shapes or dtypes.
+    """
     from ._io_engine.batch import get_batch_info as _get_batch_info_impl
 
     return _get_batch_info_impl(file_paths)

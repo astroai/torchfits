@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, NoReturn, TypeVar
 
+from .._compression import CFITSIO_OPENS, wrapper_of
 from .._errors import (
     FITSFileNotFoundError,
     FITSFormatError,
@@ -25,7 +26,7 @@ from .._errors import (
     TruncatedFITSError,
     UnknownColumnError,
 )
-from .paths import cfitsio_base_path, is_cfitsio_network_url
+from .paths import cfitsio_open_name, has_url_scheme, local_read_path
 
 _T = TypeVar("_T")
 
@@ -34,26 +35,25 @@ def is_local_fits_path(path: Any) -> bool:
     """True for a path CFITSIO opens from the local filesystem."""
     if not isinstance(path, str) or not path:
         return False
-    stripped = path.strip()
-    if stripped in ("-", "stdin", "stdout"):
+    name = cfitsio_open_name(path)
+    # CFITSIO reads stdin for "-" followed by nothing, a space, '[' or '('
+    # (cfileio.c ffiurl); "-\t" and "\t-" name files.
+    if name[:1] == "-" and name[1:2] in ("", " ", "[", "("):
         return False
-    if is_cfitsio_network_url(stripped) or "://" in stripped:
+    if name.rstrip(" ") in ("stdin", "stdout"):
         return False
-    return not stripped.lower().startswith(("vos:", "vault:"))
+    if has_url_scheme(path):
+        return False
+    return not name.lower().startswith(("vos:", "vault:"))
 
 
 def missing_file_error(path: Any) -> FITSFileNotFoundError | None:
     """``FileNotFoundError`` for a local path that does not exist, else ``None``."""
     if not is_local_fits_path(path):
         return None
-    if os.path.exists(cfitsio_base_path(path)):
+    if os.path.exists(local_read_path(path)):
         return None
     return FITSFileNotFoundError(f"FITS file not found: {path}")
-
-
-# Magic numbers of the whole-file compressions CFITSIO opens transparently
-# (gzip, Unix compress, bzip2, zip): the format probe does not decompress.
-_COMPRESSED_MAGIC = (b"\x1f\x8b", b"\x1f\x9d", b"\x1f\xa0", b"BZh", b"PK\x03\x04")
 
 
 def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
@@ -63,14 +63,16 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
     start with ``SIMPLE``, or one that ends inside a header or data unit
     (:class:`TruncatedFITSError`) is reported as such instead of CFITSIO's
     status text. A truncation past an integer ``hdu`` is not blamed for a
-    failure on that HDU. Returns ``None`` when the file looks fine, is
-    compressed as a whole, is remote, or cannot be opened.
+    failure on that HDU. A file compressed as a whole in a format CFITSIO
+    cannot decompress (zip, pack, LZH) is named as such. Returns ``None``
+    when the file looks fine, is compressed in a format CFITSIO decompresses
+    (the probe does not decompress), is remote, or cannot be opened.
     """
     if not is_local_fits_path(path):
         return None
     from .._fits_structure import FitsStructureError, iter_fits_hdus
 
-    base = cfitsio_base_path(path)
+    base = local_read_path(path)
     try:
         with open(base, "rb") as handle:
             size = os.fstat(handle.fileno()).st_size
@@ -79,8 +81,15 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
                 return FITSFormatError.for_path(
                     base, "is empty (0 bytes), not a FITS file"
                 )
-            if head.startswith(_COMPRESSED_MAGIC):
+            wrapper = wrapper_of(head)
+            if wrapper in CFITSIO_OPENS:
                 return None
+            if wrapper is not None:
+                return FITSFormatError.for_path(
+                    base,
+                    f"is {wrapper}-compressed as a whole, which torchfits cannot "
+                    "read; decompress it first",
+                )
             if not head.startswith(b"SIMPLE  ="):
                 return FITSFormatError.for_path(
                     base,

@@ -20,7 +20,8 @@ The pipeline uses:
 3. `StackDataset` and `make_loader` to build paired PyTorch batches.
 4. A compact, fully convolutional network trained with an L1 Noise2Noise loss.
 5. Reading of whole CCDs, inference, metrics, JSON summaries, Markdown tables,
-   and an optional figure showing each window before and after.
+   and, for each experiment, an optional before/after figure of one science
+   window.
 
 ```mermaid
 flowchart LR
@@ -47,14 +48,15 @@ image of a live field, so the example never writes the blank prediction over
 science data; doing so would erase stars, galaxies, and diffuse structure along
 with the artifacts.
 
-By default the last dark file is set aside as a test exposure. The remaining
-darks train the model, and CCDs 31 through 40 of those training files serve as
-a separate convergence check. The reserved dark gives the model a real exposure
-it never saw during optimization.
+By default the last dark file (by name) is set aside as a test exposure. The
+remaining darks train the model on CCDs 1 through 30, and CCDs 31 through 40 of
+the same files serve as a separate convergence check. The reserved dark gives
+the model a real exposure it never saw during optimization.
 
 Biases provide a read noise control through `--mode bias`. The default
 `--mode both` runs the dark and bias experiments together when both sets are
-present.
+present. Every mode needs at least three darks, and the bias experiment also
+needs at least two biases.
 
 ## The two inference policies
 
@@ -66,7 +68,8 @@ than pixel-perfect truth. The generated `dark_test_metrics.md` and
 `dark_summary.json` report:
 
 - the cosmic ray and sharp outlier fractions before and after cleaning;
-- the dark RMS about the median before and after cleaning; and
+- the standard deviation of the dark before and after cleaning (in the JSON
+  summary); and
 - the file and HDU used for the test.
 
 These numbers come from a real dark exposure rather than synthetic injections.
@@ -81,8 +84,10 @@ test:
 2. it lies more than `5 * robust_sigma` above the median of its 3x3
    neighbourhood.
 
-The blank prediction must also place the pixel more than `4 * MAD` above the
-predicted blank level. Pixels that pass are replaced by their local 3x3 median;
+Here `robust_sigma` is the median absolute residual about the box background,
+with a floor of 0.5 ADU. The pixel must also lie more than `4 * MAD` (the
+median absolute deviation of the whole window) above the network's blank
+prediction. Pixels that pass are replaced by their local 3x3 median;
 every other science pixel is copied unchanged. This favours keeping sources
 over aggressive smoothing of read noise.
 
@@ -91,14 +96,16 @@ and after cleaning, a count of faint structure, the background median, and
 aperture flux ratios at bright local maxima. Because no clean science target
 exists, these values are reported as diagnostics rather than accuracy scores.
 
-The noise-injection test adds the difference of two training darks to a
-science window and measures how much the conservative path changes. It provides
-a stress test of that path.
+The noise-injection probe adds the difference of two training darks to the
+first science CCD, cleans the result, and reports the standard deviation of the
+injected noise and of the cleaned result about the original CCD, next to the
+change the same path makes to the untouched CCD (the `probe` entry of the JSON
+summary). It is a stress test of that path.
 
 ## Optional Astro-SCRAPPY comparison
 
 Astro-SCRAPPY is a classical baseline for removing isolated cosmic rays. It is
-an optional extra, installed separately from `torchfits`. When it is available,
+not a `torchfits` dependency, so install it separately. When it is available,
 pass `--compare-astroscrappy` to run it on the same science and reserved dark
 windows:
 
@@ -111,7 +118,7 @@ python examples/example_megacam_cr_denoise.py \
 The script calls it with `sigclip=5`, `sigfrac=0.3`, `objlim=5`, four
 iterations, and a robust read noise estimate for each window. The baseline
 output lands in `astroscrappy_science_metrics.md` and
-`astroscrappy_test_dark_metrics.md`, and also appears in the dark summary JSON.
+`astroscrappy_test_dark_metrics.md`, and is also copied into each summary JSON.
 If Astro-SCRAPPY is missing, the command prints a short skip message and the
 torchfits path still runs.
 
@@ -133,39 +140,45 @@ python examples/example_megacam_cr_denoise.py \
 ```
 
 For a bounded run, set the example script's own switch
-`TORCHFITS_EXAMPLE_FAST=1`: it trains one epoch, evaluates a single CCD and
-uses 1024x1024 windows, still exercising the dataset, transform, loader,
-inference and reporting paths.
+`TORCHFITS_EXAMPLE_FAST=1`: it trains one epoch on eight patch pairs,
+evaluates one science CCD and one reserved-dark CCD on 1024x1024 windows and
+skips the figure, still exercising the dataset, transform, loader, inference
+and reporting paths.
 
 Useful options:
 
 ```text
---mode {dark,bias,both}       Which calibration experiment to run
---eval-hdus N                 Number of HDUs per evaluation file
---full-eval-files N           Number of science files to inspect
---compare-astroscrappy       Run the optional classical baseline
+--mode {dark,bias,both}       Which calibration experiment to run (default both)
+--full-eval-files N           Number of science files to inspect (default 1)
+--full-hdus N                 CCDs evaluated in the first science file
+                              (default 40)
+--eval-hdus N                 CCDs evaluated in each further science file and
+                              in the reserved dark (default 4)
+--compare-astroscrappy        Run the optional classical baseline
 --inject-stars                Add the synthetic flux recovery appendix
---out-dir PATH                Directory for Markdown, JSON, and figures
+--out-dir PATH                Directory for the Markdown and JSON reports
+                              (default examples/output/denoise_cr)
 ```
 
-A MegaCam file holds many large CCD extensions, so the full run takes a while.
-Start with `--eval-hdus` and `--full-eval-files` to keep a first run short and
-reproducible.
+The figures go to `examples/output/megacam_cr_denoise_dark.png` (and
+`megacam_cr_denoise_bias.png`) whatever `--out-dir` says. A MegaCam file holds
+40 large CCD extensions, so the full run takes a while: lower `--full-hdus`
+(and `--eval-hdus`) to keep a first run short.
 
 ## Reading the figure
 
-The optional gallery image is a 512x512 crop chosen because it has the most
-cosmic ray candidates under the diagnostic mask. It is a focused patch, so a
-sparse region can look nearly empty. The figure shows localized pixel changes
-rather than overall photometry.
+The optional gallery image is the 512x512 crop of the first science CCD with
+the most cosmic ray candidates under the diagnostic mask. It is a focused
+patch, so a sparse region can look nearly empty. The figure shows localized
+pixel changes rather than overall photometry.
 
 Each panel is stretched independently between its 1st and 99th percentiles, so
 the on-screen brightness has no calibrated meaning. For quantitative
 interpretation, use the Markdown metrics and the aperture flux and background
-values in the JSON summary. The "cosmic ray removed" value counts pixels that
-the before image proxy flagged and that the same proxy no longer flags after
-cleaning; it measures a change in that proxy rather than supervised detection
-accuracy.
+values in the JSON summary. The "cr removed" column of the Markdown tables is
+the percentage of pixels flagged by the proxy in the before image that the same
+proxy no longer flags after cleaning; it measures a change in that proxy rather
+than supervised detection accuracy.
 
 ## Limitations
 

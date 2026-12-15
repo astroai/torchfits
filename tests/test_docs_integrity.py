@@ -231,6 +231,31 @@ def test_architecture_md_env_tables_cover_every_source_getenv() -> None:
     )
 
 
+def test_architecture_md_names_every_vendored_cfitsio_patch() -> None:
+    """docs/architecture.md counts the vendored CFITSIO patches and names each.
+
+    The count went stale twice in 1.4.1, and one patch went unnamed.
+    """
+    section = re.search(
+        r"^### Vendored CFITSIO patches\n(.*?)(?=^### )",
+        (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8"),
+        re.M | re.S,
+    )
+    assert section, "docs/architecture.md has no 'Vendored CFITSIO patches' section"
+    text = section.group(1)
+    tags = sorted(
+        p.name.removeprefix("cfitsio-4.7.0-").removesuffix(".patch")
+        for p in (ROOT / "extern" / "patches").glob("cfitsio-*.patch")
+    )
+    count = re.search(r"applies the (\d+) `extern/patches/", text)
+    assert count, "the section no longer states how many patches vendor.sh applies"
+    assert int(count.group(1)) == len(tags), (
+        f"the section says {count.group(1)} patches; extern/patches holds {len(tags)}"
+    )
+    unnamed = [tag for tag in tags if f"`{tag}`" not in text]
+    assert not unnamed, f"patches the section does not name: {unnamed}"
+
+
 def test_cpp_env_flags_go_through_the_canonical_helpers() -> None:
     """No hand-rolled ``getenv`` parsing of a TORCHFITS_* flag in cpp_src.
 
@@ -1261,6 +1286,17 @@ def test_every_documented_repository_path_is_tracked_or_ignored() -> None:
     such as ``docs/published-examples/`` is a legitimate reason). Being neither
     is the incoherence this catches.
     """
+    inside = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        # An sdist or an exported tree: no git index to compare against.
+        pytest.skip("not a git checkout")
+
     cited: dict[str, set[str]] = {}
     for page in _doc_pages_citing_paths():
         for match in _DOC_PATH_IN_CODE.finditer(page.read_text(encoding="utf-8")):

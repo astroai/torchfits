@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <shared_mutex>
 #include <atomic>
 #include <limits>
@@ -56,17 +57,36 @@ namespace torchfits {
 // ---------------------------------------------------------------------------
 // BScaleGuard — temporarily disable BSCALE/BZERO for raw read
 // ---------------------------------------------------------------------------
+// Saves and puts back the pair CFITSIO reads the HDU with, not the cards: a
+// card that is no number (BSCALE = F) counts as 1 or 0 there and an empty
+// BSCALE as 0, which fits_set_bscale refuses, so the pair is copied as is.
 struct BScaleGuard {
     fitsfile* fptr = nullptr;
     double bscale = 1.0;
     double bzero = 0.0;
     bool active = false;
-    BScaleGuard() = default;
-    explicit BScaleGuard(fitsfile* f) : fptr(f) {}
+    explicit BScaleGuard(fitsfile* f) : fptr(f) {
+        if (const auto s = slots(fptr); s.first != nullptr) {
+            bscale = *s.first;
+            bzero = *s.second;
+        }
+    }
     ~BScaleGuard() {
-        if (!active || !fptr) return;
-        int status = 0;
-        fits_set_bscale(fptr, bscale, bzero, &status);
+        if (!active) return;
+        if (const auto s = slots(fptr); s.first != nullptr) {
+            *s.first = bscale;
+            *s.second = bzero;
+        }
+    }
+    // Where CFITSIO keeps the pair for the handle's HDU; fits_get_hdu_type
+    // first makes Fptr describe that HDU.
+    static std::pair<double*, double*> slots(fitsfile* f) {
+        int status = 0, hdutype = 0;
+        if (!f || fits_get_hdu_type(f, &hdutype, &status) != 0) return {nullptr, nullptr};
+        FITSfile* file = f->Fptr;
+        if (file->compressimg) return {&file->cn_bscale, &file->cn_bzero};
+        if (file->tableptr == nullptr) return {nullptr, nullptr};
+        return {&file->tableptr[1].tscale, &file->tableptr[1].tzero};
     }
 };
 
@@ -175,7 +195,7 @@ bool FITSFile::shares_current_file() const {
 bool FITSFile::path_names_open_file() const {
     if (mode_ != 0 || !open_identity_valid_) return true;
     struct stat st {};
-    if (::stat(filename_.c_str(), &st) != 0) return true;
+    if (::stat(cfitsio_stat_path(filename_).c_str(), &st) != 0) return true;
     return names_open_file(st);
 }
 
@@ -196,8 +216,7 @@ void FITSFile::publish_scale(int hdu_num, const ScaleInfo& info) const {
     if (!shared_meta_ || !open_identity_valid_) return;
     std::unique_lock<std::shared_mutex> lock(shared_meta_->mutex);
     if (!owns_current_generation_locked()) return;
-    shared_meta_->scale_cache[hdu_num] = std::make_tuple(
-        info.scaled, info.trusted, info.bscale, info.bzero);
+    shared_meta_->scale_cache[hdu_num] = info;
 }
 
 void FITSFile::publish_compressed(int hdu_num, bool compressed) const {
@@ -209,7 +228,6 @@ void FITSFile::publish_compressed(int hdu_num, bool compressed) const {
 
 void FITSFile::close() {
     std::lock_guard<std::recursive_mutex> lock(io_mutex_);
-    close_raw_fd();
     const bool was_open = fptr_ != nullptr && fptr_owner_ != nullptr;
     const bool borrowed = was_open && fptr_owner_.use_count() > 1;
     // A write handle that never got an HDU: CFITSIO reports closing it as
@@ -283,19 +301,12 @@ const FITSFile::ScaleInfo& FITSFile::get_scale_info(int hdu_num, int bitpix) {
         // opened; after an out-of-band rewrite it belongs to the new file.
         auto sit = shared_meta_->scale_cache.find(hdu_num);
         if (owns_current_generation_locked() && sit != shared_meta_->scale_cache.end()) {
-            auto [scaled, trusted, bscale, bzero] = sit->second;
-            ScaleInfo shared_info;
-            shared_info.scaled = scaled; shared_info.trusted = trusted;
-            shared_info.bscale = bscale; shared_info.bzero = bzero;
-            auto inserted = scale_cache_.emplace(hdu_num, shared_info);
+            auto inserted = scale_cache_.emplace(hdu_num, sit->second);
             return inserted.first->second;
         }
     }
-    ScaleInfo info;
     ensure_hdu_checked(hdu_num, "scale lookup");
-    const auto detected = detail::detect_scale_info_fast(fptr_, bitpix);
-    info.scaled = detected.scaled; info.trusted = detected.trusted;
-    info.bscale = detected.bscale; info.bzero = detected.bzero;
+    const ScaleInfo info = detail::detect_scale_info_fast(fptr_, bitpix);
     auto inserted = scale_cache_.emplace(hdu_num, info);
     publish_scale(hdu_num, inserted.first->second);
     return inserted.first->second;
@@ -391,9 +402,7 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
     // on macOS; a scaled image stays float32 through CFITSIO.)
     const bool float_like = (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG);
     auto read_float_thin = [&] {
-        meta.scaled = false;
-        meta.bscale = 1.0;
-        meta.bzero = 0.0;
+        meta.scale = ScaleInfo{};
         meta.compressed = false;
         return detail::read_tensor_canonical(
             fptr_, filename_, meta, /*use_mmap=*/false, /*raw_fd=*/-1, /*use_chunking=*/false);
@@ -410,34 +419,12 @@ native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
     image_info_cache_[hdu_num] = std::make_tuple(bitpix, naxis, naxes_ll);
     publish_image_info(hdu_num, image_info_cache_[hdu_num]);
 
-    const auto& scale_info = get_scale_info(hdu_num, bitpix);
-    meta.scaled = scale_info.scaled;
-    meta.bscale = scale_info.bscale;
-    meta.bzero = scale_info.bzero;
+    meta.scale = get_scale_info(hdu_num, bitpix);
     meta.compressed = is_compressed_image_cached(hdu_num);
 
-    // Raw pread/mmap go through this read-only handle's own descriptor when
-    // it has one: that is the file the geometry above came from, whatever has
-    // happened to the path since. (A write handle may hold blocks CFITSIO has
-    // not flushed; it reads through CFITSIO.)
     std::shared_ptr<detail::RawFdHolder> fd_holder;
-    int fd = -1;
-    if (mode_ == 0 && !meta.compressed && !has_cfitsio_extended_filename_syntax(filename_)) {
-        fd = detail::handle_file_descriptor(fptr_);
-    }
-    if (fd < 0 && !meta.compressed && shared_meta_) {
-        // Hold the refcounted fd for the duration of the canonical read so an
-        // invalidation cannot close it underneath pread/mmap.
-        fd_holder = detail::get_shared_raw_fd(shared_meta_, filename_);
-        // The shared fd follows the path, so after an out-of-band replace it
-        // is the new file. A handle still pinned to the old file must read
-        // through its own CFITSIO handle instead (fd = -1), or it returns
-        // the new file's bytes at the old data offset.
-        if (!shares_current_file()) {
-            fd_holder.reset();
-        }
-        fd = fd_holder ? fd_holder->fd : -1;
-    }
+    const int fd = detail::raw_read_fd(fptr_, shared_meta_, filename_, fd_holder,
+                                       [this] { return shares_current_file(); });
     return detail::read_tensor_canonical(fptr_, filename_, meta, use_mmap, fd, /*use_chunking=*/false);
 }
 
@@ -493,7 +480,9 @@ int FITSFile::resolve_hdu_name(const std::string& name) {
     int current = 0;
     fits_get_hdu_num(fptr_, &current);
     current_hdu_ = current;
-    const int resolved = std::max(0, current - 1);
+    // Counted from the HDU the open landed on (the filter's for "f.fits[1]"),
+    // as ensure_hdu counts.
+    const int resolved = current - start_hdu_;
     if (generation != 0) {
         std::unique_lock<std::shared_mutex> meta_lock(shared_meta_->mutex);
         if (owns_current_generation_locked() &&
@@ -550,76 +539,18 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
     int64_t torch_shape[9];
     for (int i = 0; i < naxis; ++i) torch_shape[i] = static_cast<int64_t>(naxes_ll[naxis - 1 - i]);
     auto tensor = native::empty(torch_shape, static_cast<size_t>(naxis), native::TensorOptions().dtype(dtype));
-    const bool compressed = is_compressed_image_cached(hdu_num);
-    if (want_mmap && !compressed && bitpix == BYTE_IMG) {
-        if (!has_cfitsio_extended_filename_syntax(filename_)) {
-            LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-            status = 0;
-            fits_get_hduaddrll(fptr_, &headstart, &data_offset, &dataend, &status);
-            if (status == 0 && data_offset > 0) {
-                const size_t nbytes = static_cast<size_t>(nelements);
-                if (nbytes > 0) {
-                    const size_t end_off = static_cast<size_t>(data_offset) + nbytes;
-                    if (ensure_raw_fd(end_off)) {
-                        uint8_t* dst = static_cast<uint8_t*>(tensor.data_ptr());
-                        size_t remaining = nbytes;
-                        off_t off = static_cast<off_t>(data_offset);
-                        bool ok = true;
-                        while (remaining > 0) {
-                            ssize_t got = ::pread(raw_fd_, dst, remaining, off);
-                            if (got < 0) { if (errno == EINTR) continue; ok = false; break; }
-                            if (got == 0) { ok = false; break; }
-                            dst += static_cast<size_t>(got);
-                            off += static_cast<off_t>(got);
-                            remaining -= static_cast<size_t>(got);
-                        }
-                        if (ok) return tensor;
-                        // pread failed mid-loop: mmap only the page-aligned range
-                        // covering [data_offset, data_offset+nbytes), not the whole
-                        // file — a whole-file map can OOM on huge files with a small HDU.
-                        // Re-stat first: the file may have been truncated since the
-                        // handle opened; mapping beyond EOF SIGBUSes on first touch.
-                        struct stat fresh_sb {};
-                        if (fstat(raw_fd_, &fresh_sb) == 0 &&
-                            static_cast<size_t>(fresh_sb.st_size) >= end_off) {
-                            static const long kPageSize = sysconf(_SC_PAGESIZE);
-                            const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
-                            const off_t map_page_offset = static_cast<off_t>(data_offset) & ~page_mask;
-                            const size_t map_len = nbytes + static_cast<size_t>(
-                                static_cast<off_t>(data_offset) - map_page_offset);
-                            void* map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED,
-                                                 raw_fd_, map_page_offset);
-                            if (map_ptr != MAP_FAILED) {
-                                const uint8_t* src = static_cast<const uint8_t*>(map_ptr) +
-                                    (static_cast<off_t>(data_offset) - map_page_offset);
-                                std::memcpy(tensor.data_ptr(), src, nbytes);
-                                munmap(map_ptr, map_len);
-                                return tensor;
-                            }
-                        }
-                        // Fall through to the CFITSIO path, which reports a clean error.
-                    }
-                }
-            } else { status = 0; }
+    if (want_mmap && bitpix == BYTE_IMG) {
+        if (const auto span = detail::raw_pixel_span(fptr_, filename_, static_cast<size_t>(nelements))) {
+            std::shared_ptr<detail::RawFdHolder> fd_holder;
+            const int fd = detail::raw_read_fd(fptr_, shared_meta_, filename_, fd_holder,
+                                               [this] { return shares_current_file(); });
+            if (fd >= 0 && detail::pread_full(fd, static_cast<uint8_t*>(tensor.data_ptr()),
+                                              span->nbytes, span->offset)) {
+                return tensor;
+            }
         }
     }
     BScaleGuard guard(fptr_);
-    int key_status = 0;
-    fits_read_key(fptr_, TDOUBLE, "BSCALE", &guard.bscale, nullptr, &key_status);
-    if (key_status != 0 && key_status != KEY_NO_EXIST) {
-        char err_text[31];
-        fits_get_errstatus(key_status, err_text);
-        throw std::runtime_error("Error reading BSCALE: status=" + std::to_string(key_status) +
-                                 " msg=" + std::string(err_text));
-    }
-    key_status = 0;
-    fits_read_key(fptr_, TDOUBLE, "BZERO", &guard.bzero, nullptr, &key_status);
-    if (key_status != 0 && key_status != KEY_NO_EXIST) {
-        char err_text[31];
-        fits_get_errstatus(key_status, err_text);
-        throw std::runtime_error("Error reading BZERO: status=" + std::to_string(key_status) +
-                                 " msg=" + std::string(err_text));
-    }
     status = 0;
     fits_set_bscale(fptr_, 1.0, 0.0, &status);
     if (status != 0) {
@@ -667,7 +598,7 @@ ImageWriteType image_write_type(const nb::dlpack::dtype& dt) {
     auto is = [&](C code, int bits) { return dt.code == (uint8_t)code && dt.bits == bits; };
     if (is(C::UInt, 8)) return {BYTE_IMG, TBYTE, 1, true, false, nullptr};
     // int8 keeps CFITSIO's SBYTE_IMG conversion (it writes BZERO = -128).
-    if (is(C::Int, 8)) return {SBYTE_IMG, TSBYTE, 1, false, false, nullptr};
+    if (is(C::Int, 8)) return {SBYTE_IMG, TSBYTE, 1, false, false, "-128"};
     if (is(C::Int, 16)) return {SHORT_IMG, TSHORT, 2, true, false, nullptr};
     if (is(C::UInt, 16)) return {SHORT_IMG, TSHORT, 2, true, true, "32768"};
     if (is(C::Int, 32)) return {LONG_IMG, TINT, 4, true, false, nullptr};
@@ -679,16 +610,13 @@ ImageWriteType image_write_type(const nb::dlpack::dtype& dt) {
     throw std::runtime_error("Unsupported tensor dtype");
 }
 
-// An unsigned payload is stored offset by BZERO (FITS 4.0 §5.3); a caller
-// that did not put BSCALE/BZERO in the header gets them here, after its own
-// cards, so a header that has them keeps their place and spelling.
+// An unsigned (or int8) payload is stored offset by BZERO (FITS 4.0 §5.3).
+// The cards name the offset the pixels were stored with, after the caller's
+// own cards (a card already there keeps its place): a caller BZERO = 0 on a
+// uint16 image left the codes shifted under BZERO = 0, so [0, 1, 32768,
+// 65535] read back as [-32768, -32767, 0, 32767].
 void ensure_unsigned_offset_cards(fitsfile* fptr, const ImageWriteType& t, int* status) {
-    if (!t.flip_sign || *status > 0) return;
-    char value[FLEN_VALUE];
-    char comment[FLEN_COMMENT];
-    int probe = 0;
-    fits_read_keyword(fptr, "BZERO", value, comment, &probe);
-    if (probe == 0) return;
+    if (t.bzero == nullptr || *status > 0) return;
     double one = 1.0;
     fits_update_key(fptr, TDOUBLE, "BSCALE", &one, nullptr, status);
     // The exact integer spelling, as the Python writer and FITS 4.0 give it.
@@ -865,47 +793,23 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
             naxes[i] = static_cast<long>(naxes_ll[i]);
         }
     }
-    if (naxis < 2) throw std::runtime_error("Subset reading requires at least 2D image");
+    if (naxis < 1) throw std::runtime_error("Subset reading requires an image with data (NAXIS >= 1)");
     {
         std::vector<long> dims(naxes, naxes + naxis);
         detail::ensure_image_data_within_file(
             fptr_, bitpix, detail::checked_nelements_product(dims));
     }
-    long max_x = naxes[0], max_y = naxes[1];
+    // A 1-D image is one row: the y window keeps or drops it, and the result
+    // has only the x axis.
+    long max_x = naxes[0], max_y = naxis >= 2 ? naxes[1] : 1;
     if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
     if (x2 > max_x) x2 = max_x; if (y2 > max_y) y2 = max_y;
-    const auto& scale_info = get_scale_info(hdu_num, bitpix);
-    bool scaled = scale_info.scaled;
-    native::ScalarType dtype;
-    int datatype;
-    // Mirror the dtype conventions of read_tensor_canonical: BZERO=32768 /
-    // 2^31 / -128 are unsigned/signed integer conventions, not float scale.
-    const bool signed_byte_scaled =
-        scaled && bitpix == BYTE_IMG && scale_info.bscale == 1.0 && scale_info.bzero == -128.0;
-    const bool unsigned_short =
-        scaled && bitpix == SHORT_IMG && scale_info.bscale == 1.0 && detail::is_unsigned_short_offset(scale_info.bzero);
-    const bool unsigned_long =
-        scaled && bitpix == LONG_IMG && scale_info.bscale == 1.0 && detail::is_unsigned_long_offset(scale_info.bzero);
-    if (signed_byte_scaled) { dtype = native::kInt8;  datatype = TSBYTE; }
-    else if (unsigned_short) { dtype = native::kUInt16; datatype = TUSHORT; }
-    else if (unsigned_long) { dtype = native::kUInt32; datatype = TUINT; }
-    else if (scaled && bitpix == LONGLONG_IMG && scale_info.bscale == 1.0 &&
-             detail::is_unsigned_longlong_offset(scale_info.bzero)) {
-        dtype = native::kUInt64; datatype = TULONGLONG;
-    }
-    else if (scaled && (bitpix == BYTE_IMG || bitpix == SHORT_IMG)) {
-        dtype = native::kFloat32; datatype = TFLOAT;
-    } else if (scaled) { dtype = native::kFloat64; datatype = TDOUBLE; }
-    else {
-        switch (bitpix) {
-            case BYTE_IMG:     dtype = native::kUInt8;  datatype = TBYTE;      break;
-            case SHORT_IMG:    dtype = native::kInt16;  datatype = TSHORT;     break;
-            case LONG_IMG:    dtype = native::kInt32;  datatype = TINT;       break;
-            case LONGLONG_IMG: dtype = native::kInt64;  datatype = TLONGLONG;  break;
-            case FLOAT_IMG:    dtype = native::kFloat32; datatype = TFLOAT;     break;
-            case DOUBLE_IMG:   dtype = native::kFloat64; datatype = TDOUBLE;    break;
-            default: throw std::runtime_error("Unsupported BITPIX");
-        }
+    const auto scale = get_scale_info(hdu_num, bitpix);
+    const auto type = detail::image_read_type(bitpix, scale);
+    const native::ScalarType dtype = type.dtype;
+    const int datatype = type.datatype;
+    if (naxis == 1 && (x2 <= x1 || y2 <= y1)) {
+        return native::empty({0}, native::TensorOptions().dtype(dtype));
     }
     if (x2 <= x1 || y2 <= y1) {
         // Preserve whichever of width/height is non-degenerate instead of
@@ -922,12 +826,16 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     long width = x2 - x1, height = y2 - y1;
     std::vector<int64_t> shape;
     for (int i = naxis - 1; i >= 2; --i) shape.push_back(naxes[i]);
-    shape.push_back(height);
+    if (naxis >= 2) shape.push_back(height);
     shape.push_back(width);
     auto tensor = native::empty(shape, native::TensorOptions().dtype(dtype));
     std::vector<long> fpixel(naxis, 1), lpixel(naxis, 1);
-    fpixel[0] = x1 + 1; fpixel[1] = y1 + 1;
-    lpixel[0] = x2; lpixel[1] = y2;
+    fpixel[0] = x1 + 1;
+    lpixel[0] = x2;
+    if (naxis >= 2) {
+        fpixel[1] = y1 + 1;
+        lpixel[1] = y2;
+    }
     for (int i = 2; i < naxis; ++i) {
         lpixel[i] = naxes[i];
     }
@@ -939,7 +847,7 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
             detail::read_image_subset(fptr_, datatype, naxis, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
-        &status);
+        &status, scale.blank);
     if (status != 0) {
         throw std::runtime_error("Error reading subset: " + detail::image_read_status(status, fptr_));
     }
@@ -1292,8 +1200,15 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
             nb::dict header_dict;
             if (nb::hasattr(hdu_obj, "header"))
                 header_dict = nb::cast<nb::dict>(hdu_obj.attr("header"));
+            // compress= leaves tables as they are: the same schema as the
+            // plain writer, or string cells lost their TDIM.
+            nb::object schema_obj = nb::none();
+            if (nb::hasattr(hdu_obj, "_schema")) {
+                schema_obj = hdu_obj.attr("_schema");
+                if (schema_obj.is_none()) schema_obj = nb::none();
+            }
             (void)require_open_for_write();
-            write_table_hdu(fptr, data_dict, header_dict, nb::none(), false, true);
+            write_table_hdu(fptr, data_dict, header_dict, schema_obj, false, true);
             continue;
         }
         nb::object data_obj;
@@ -1388,6 +1303,9 @@ ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<
                                      const std::string& storage, int compression_type,
                                      nb::handle options, nb::handle header, int reserve_keys)
     : path_(path), shape_(shape) {
+    // The filename policy every FITSFile open applies (no '|' pipes, no
+    // sh:// commands) before CFITSIO sees the name.
+    check_fits_filename_security(path_);
     // Called with the GIL held: the options and header are Python objects.
     if (shape_.empty() || shape_.size() > 3)
         throw std::invalid_argument("a compressed image stream has 1 to 3 axes");
@@ -1523,29 +1441,6 @@ std::string FITSFile::read_header_to_string(int hdu_num) {
     return core::header_text(fptr_);
 }
 
-bool FITSFile::ensure_raw_fd(size_t required_end) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
-    if (has_cfitsio_extended_filename_syntax(filename_)) return false;
-    if (!raw_fd_ready_) {
-        raw_fd_ready_ = true;
-        raw_fd_ = detail::open_readonly_fd(filename_);
-        if (raw_fd_ == -1) return false;
-        struct stat sb {};
-        if (fstat(raw_fd_, &sb) != 0) {
-            ::close(raw_fd_); raw_fd_ = -1; raw_file_size_ = 0; return false;
-        }
-        raw_file_size_ = sb.st_size;
-    }
-    return raw_fd_ != -1 && required_end <= static_cast<size_t>(raw_file_size_);
-}
-
-void FITSFile::close_raw_fd() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
-    if (raw_fd_ != -1) { ::close(raw_fd_); raw_fd_ = -1; }
-    raw_file_size_ = 0;
-    raw_fd_ready_ = false;
-}
-
 // ===========================================================================
 // SubsetReader implementation
 // ===========================================================================
@@ -1586,66 +1481,33 @@ void SubsetReader::init_from_hdu() {
     max_x_ = naxes_[0];
     max_y_ = naxes_[1];
     const auto scale = file_.get_scale_info_for_hdu(hdu_num_);
-    // Match full-image logical dtypes — do not float-promote signed-byte /
-    // unsigned integer conventions (that lost to fitsio int8 cutouts).
-    // Keep mmap eligible for the three FITS integer conventions (same as
-    // read_tensor_canonical); only arbitrary BSCALE/BZERO falls back to
-    // fits_read_subset float promotion.
-    if (scale.scaled && bitpix == BYTE_IMG && scale.bscale == 1.0 && scale.bzero == -128.0) {
-        dtype_ = native::kInt8; datatype_ = TSBYTE; elem_bytes_ = 1;
-        mmap_conv_ = MmapConv::SignedByte;
-    } else if (scale.scaled && bitpix == SHORT_IMG && scale.bscale == 1.0 &&
-               detail::is_unsigned_short_offset(scale.bzero)) {
-        dtype_ = native::kUInt16; datatype_ = TUSHORT; elem_bytes_ = 2;
-        mmap_conv_ = MmapConv::UInt16;
-    } else if (scale.scaled && bitpix == LONG_IMG && scale.bscale == 1.0 &&
-               detail::is_unsigned_long_offset(scale.bzero)) {
-        dtype_ = native::kUInt32; datatype_ = TUINT; elem_bytes_ = 4;
-        mmap_conv_ = MmapConv::UInt32;
-    } else if (scale.scaled && bitpix == LONGLONG_IMG && scale.bscale == 1.0 &&
-               detail::is_unsigned_longlong_offset(scale.bzero)) {
-        // uint64 convention: CFITSIO converts (TULONGLONG); no mmap path.
-        dtype_ = native::kUInt64; datatype_ = TULONGLONG; return;
-    } else if (scale.scaled && (bitpix == BYTE_IMG || bitpix == SHORT_IMG)) {
-        dtype_ = native::kFloat32; datatype_ = TFLOAT; return;
-    } else if (scale.scaled) {
-        dtype_ = native::kFloat64; datatype_ = TDOUBLE; return;
-    } else if ((bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
-               detail::float_image_has_scale(file_.get_fptr())) {
-        // The scale info treats float images as unscaled, and the pread and
-        // mapped paths copy stored values: CFITSIO's subset read applies
-        // BSCALE/BZERO, as read() does for the whole image.
-        dtype_ = bitpix == FLOAT_IMG ? native::kFloat32 : native::kFloat64;
-        datatype_ = bitpix == FLOAT_IMG ? TFLOAT : TDOUBLE;
+    const auto type = detail::image_read_type(bitpix, scale);
+    dtype_ = type.dtype;
+    datatype_ = type.datatype;
+    blank_ = scale.blank;
+    // The raw paths copy stored pixels, unscaled or under the int8 / uint16 /
+    // uint32 conventions. CFITSIO's subset read converts the rest: the uint64
+    // convention, any other scale, and a float image's BSCALE/BZERO (the
+    // scale info treats float images as unscaled).
+    using detail::IntConvention;
+    if (type.convention == IntConvention::UInt64 ||
+        (type.convention == IntConvention::None && scale.scaled) ||
+        ((bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
+         detail::float_image_has_scale(file_.get_fptr()))) {
         return;
-    } else {
-        switch (bitpix) {
-            case BYTE_IMG:     dtype_ = native::kUInt8;  datatype_ = TBYTE;      elem_bytes_ = 1; break;
-            case SHORT_IMG:    dtype_ = native::kInt16;  datatype_ = TSHORT;     elem_bytes_ = 2; break;
-            case LONG_IMG:     dtype_ = native::kInt32;  datatype_ = TINT;       elem_bytes_ = 4; break;
-            case LONGLONG_IMG: dtype_ = native::kInt64;  datatype_ = TLONGLONG;  elem_bytes_ = 8; break;
-            case FLOAT_IMG:    dtype_ = native::kFloat32; datatype_ = TFLOAT;    elem_bytes_ = 4; break;
-            case DOUBLE_IMG:   dtype_ = native::kFloat64; datatype_ = TDOUBLE;   elem_bytes_ = 8; break;
-            default: throw std::runtime_error("Unsupported BITPIX");
-        }
     }
+    mmap_conv_ = type.convention;
+    elem_bytes_ = static_cast<size_t>(bitpix < 0 ? -bitpix : bitpix) / 8;
 
-    // Uncompressed primary/local 2D image: row mmap + endian swap beats
-    // fits_read_subset on large mosaics (page-cache + memcpy, like fitsio memmap).
-    const bool compressed = file_.is_compressed_image_cached(hdu_num_);
-    if (!compressed && naxis_ == 2 && elem_bytes_ > 0 &&
-        !has_cfitsio_extended_filename_syntax(filename_) &&
-        filename_.find("://") == std::string::npos) {
-        LONGLONG headstart = 0, data_offset = 0, dataend = 0;
-        status = 0;
-        fits_get_hduaddrll(file_.get_fptr(), &headstart, &data_offset, &dataend, &status);
-        if (status == 0 && data_offset > 0) {
-            data_offset_ = data_offset;
-            raw_fast_ok_ = true;
-            // A persistent reader maps at construction, a one-shot reader on
-            // its read; on a network file system neither maps.
-            if (!one_shot_ && ensure_raw_fd() && !network_fs_) (void)ensure_data_mmap();
-        }
+    // Uncompressed 2D image: row mmap + endian swap beats fits_read_subset on
+    // large mosaics (page-cache + memcpy, like fitsio memmap).
+    if (naxis_ == 2 && elem_bytes_ > 0) {
+        raw_span_ = detail::raw_pixel_span(
+            file_.get_fptr(), filename_,
+            static_cast<size_t>(detail::checked_nelements_product(naxes_)) * elem_bytes_);
+        // A persistent reader maps at construction, a one-shot reader on
+        // its read; on a network file system neither maps.
+        if (raw_span_ && !one_shot_ && ensure_raw_fd() && !network_fs_) (void)ensure_data_mmap();
     }
 }
 
@@ -1744,10 +1606,10 @@ constexpr int64_t kIovRows = 8;
 
 bool SubsetReader::ensure_raw_fd() {
     if (raw_fd_holder_) return true;
-    if (!raw_fast_ok_ || elem_bytes_ == 0 || data_offset_ <= 0 || !shared_meta_) return false;
+    if (!raw_span_ || !shared_meta_) return false;
     raw_fd_holder_ = detail::get_shared_raw_fd(shared_meta_, filename_);
     // The shared fd follows the path; once the file was replaced it is not
-    // the file this reader's handle (and data_offset_) describe.
+    // the file this reader's handle (and raw_span_) describe.
     if (!raw_fd_holder_ || raw_fd_holder_->fd < 0 || !file_.shares_current_file()) {
         raw_fd_holder_.reset();
         return false;
@@ -1758,44 +1620,17 @@ bool SubsetReader::ensure_raw_fd() {
 
 bool SubsetReader::ensure_data_mmap() {
     if (pixel_base_ != nullptr) return true;
-    if (!raw_fast_ok_ || elem_bytes_ == 0 || data_offset_ <= 0) return false;
-    if (!shared_meta_) return false;
-    const auto& meta = shared_meta_;
-    if (naxes_.size() < 2 || naxes_[0] <= 0 || naxes_[1] <= 0) return false;
-    const uint64_t w = static_cast<uint64_t>(naxes_[0]);
-    const uint64_t h = static_cast<uint64_t>(naxes_[1]);
-    const uint64_t eb = static_cast<uint64_t>(elem_bytes_);
-    if (eb == 0 || w > SIZE_MAX / eb) return false;
-    if (w * eb > SIZE_MAX / h) return false;
-    const size_t nbytes = static_cast<size_t>(w * h * eb);
-    if (nbytes == 0) return false;
     if (!ensure_raw_fd()) return false;
-
     // Never map beyond the actual file: header-claimed sizes on truncated or
     // corrupt files would SIGBUS on first touch. Fall back to fits_read_subset.
-    struct stat sb {};
-    if (fstat(raw_fd_holder_->fd, &sb) != 0) {
+    if (!raw_span_->in_file(raw_fd_holder_->fd)) {
         raw_fd_holder_.reset();
         return false;
     }
     static const long kPageSize = sysconf(_SC_PAGESIZE);
     const off_t page_mask = kPageSize > 0 ? static_cast<off_t>(kPageSize - 1) : 0;
-    map_page_offset_ = static_cast<off_t>(data_offset_) & ~page_mask;
-    const size_t page_delta = static_cast<size_t>(
-        static_cast<off_t>(data_offset_) - map_page_offset_);
-    if (nbytes > std::numeric_limits<size_t>::max() - page_delta) {
-        throw std::runtime_error("NAXIS product overflow: image byte range exceeds addressable mmap");
-    }
-    map_len_ = nbytes + page_delta;
-    const size_t map_page = static_cast<size_t>(map_page_offset_);
-    if (map_page > std::numeric_limits<size_t>::max() - map_len_) {
-        throw std::runtime_error("NAXIS product overflow: image byte range exceeds addressable mmap");
-    }
-    const size_t map_end = map_page + map_len_;
-    if (static_cast<size_t>(sb.st_size) < map_end) {
-        raw_fd_holder_.reset();
-        return false;
-    }
+    map_page_offset_ = raw_span_->offset & ~page_mask;
+    map_len_ = raw_span_->nbytes + static_cast<size_t>(raw_span_->offset - map_page_offset_);
     map_ptr_ = mmap(nullptr, map_len_, PROT_READ, MAP_SHARED, raw_fd_holder_->fd, map_page_offset_);
     if (map_ptr_ == MAP_FAILED) {
         map_ptr_ = nullptr;
@@ -1808,8 +1643,7 @@ bool SubsetReader::ensure_data_mmap() {
     // CephFS (CANFAR /arc) and 0.44 s on local ext4, against 0.70 s and
     // 0.05 s unadvised. MADV_WILLNEED reads only the first read-ahead window
     // of the image and walks every page of it (17 us for 16 MiB).
-    pixel_base_ = static_cast<const uint8_t*>(map_ptr_) +
-                  (static_cast<off_t>(data_offset_) - map_page_offset_);
+    pixel_base_ = static_cast<const uint8_t*>(map_ptr_) + (raw_span_->offset - map_page_offset_);
     return true;
 }
 
@@ -1827,11 +1661,11 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
     const bool swap = host_is_little_endian() && elem_bytes_ > 1;
     if (elem_bytes_ == 1) {
         if (src != dst) std::memcpy(dst, src, n);
-        if (mmap_conv_ == MmapConv::SignedByte) detail::xor_sign_bit_u8(dst, n);
+        if (mmap_conv_ == detail::IntConvention::SignedByte) detail::xor_sign_bit_u8(dst, n);
     } else if (elem_bytes_ == 2) {
         auto* dst16 = reinterpret_cast<uint16_t*>(dst);
         const auto* src16 = reinterpret_cast<const uint16_t*>(src);
-        if (mmap_conv_ == MmapConv::UInt16) {
+        if (mmap_conv_ == detail::IntConvention::UInt16) {
             if (swap) {
                 internal::bswap16_copy_u16_offset(src16, dst16, n, static_cast<uint16_t>(32768));
             } else {
@@ -1845,7 +1679,7 @@ void SubsetReader::convert_pixels(const uint8_t* src, uint8_t* dst, size_t n) co
     } else if (elem_bytes_ == 4) {
         auto* dst32 = reinterpret_cast<uint32_t*>(dst);
         const auto* src32 = reinterpret_cast<const uint32_t*>(src);
-        if (mmap_conv_ == MmapConv::UInt32) {
+        if (mmap_conv_ == detail::IntConvention::UInt32) {
             if (swap) {
                 internal::bswap32_copy_u32_offset(src32, dst32, n, 2147483648u);
             } else {
@@ -1867,6 +1701,14 @@ bool SubsetReader::try_read_via_mmap(
     long x1, long y1, long x2, long y2, native::Tensor& out
 ) {
     if (!ensure_data_mmap()) return false;
+    // The mapping was sized to the file when it was made: a page past the
+    // end of a file truncated since then raises SIGBUS on first touch.
+    if (!raw_span_->in_file(raw_fd_holder_->fd)) {
+        release_data_mmap();
+        throw std::runtime_error(
+            "SubsetReader: " + filename_ + " is shorter than its image data "
+            "(the file was truncated after it was opened)");
+    }
     const size_t naxis1 = static_cast<size_t>(naxes_[0]);
     const size_t n = static_cast<size_t>(x2 - x1);
     const size_t row_bytes = n * elem_bytes_;
@@ -1896,7 +1738,7 @@ bool SubsetReader::try_read_via_pread(
     const size_t gap = stride - seg;
     const int64_t rows = y2 - y1;
     uint8_t* base = static_cast<uint8_t*>(out.data_ptr());
-    const off_t first = static_cast<off_t>(data_offset_) + static_cast<off_t>(
+    const off_t first = raw_span_->offset + static_cast<off_t>(
         (static_cast<size_t>(y1) * naxis1 + static_cast<size_t>(x1)) * elem_bytes_);
     const int64_t streams = std::min<int64_t>(rows, kPreadStreams);
     const int64_t per = (rows + streams - 1) / streams;
@@ -1985,7 +1827,7 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
             detail::read_image_subset(fptr, datatype_, naxis_, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
-        &status);
+        &status, blank_);
     if (status != 0) {
         throw std::runtime_error("Error reading subset: " + detail::image_read_status(status, file_.get_fptr()));
     }

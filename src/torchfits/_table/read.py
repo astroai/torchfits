@@ -6,7 +6,12 @@ import itertools
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
-from .._io_engine.paths import coerce_fits_path, guard_fits_path, is_remote_read_url
+from .._io_engine.paths import (
+    coerce_fits_path,
+    guard_fits_path,
+    has_url_scheme,
+    is_remote_read_url,
+)
 
 if TYPE_CHECKING:
     from .time_columns import TimeColumnsSpec
@@ -25,6 +30,7 @@ from ._read_scan import (
 )
 from ._read_schema import (
     _empty_table_with_schema,
+    _time_header,
     _validate_projection_columns,
     _validate_where_columns,
     schema,
@@ -268,17 +274,11 @@ def _read_prelude(
     return header, columns
 
 
-def _wants_time_columns(spec: Any) -> bool:
-    from .time_columns import check_spec
+def _time_spec(spec: Any) -> Any:
+    """The ``time_columns=`` spec read once (``None``: no conversion)."""
+    from .time_columns import resolved_spec
 
-    return check_spec(spec)
-
-
-def _time_header(path: Any, hdu: Any) -> Any:
-    """The table header whose time keywords ``time_columns=`` interprets."""
-    import torchfits
-
-    return torchfits.read_header(path, hdu)
+    return resolved_spec(spec)
 
 
 def scan(
@@ -304,7 +304,8 @@ def scan(
     share_cpus_in_worker()
     path = coerce_fits_path(path)
     guard_fits_path(path)
-    if _wants_time_columns(time_columns):
+    time_columns = _time_spec(time_columns)
+    if time_columns is not None:
         header = _time_header(path, hdu)
         batches = scan(
             path,
@@ -427,7 +428,8 @@ def read(
     share_cpus_in_worker()
     path = coerce_fits_path(path)
     guard_fits_path(path)
-    if _wants_time_columns(time_columns):
+    time_columns = _time_spec(time_columns)
+    if time_columns is not None:
         from .time_columns import convert_time_columns
 
         header = _time_header(path, hdu)
@@ -620,7 +622,9 @@ def read_torch(
         num_rows=num_rows,
     )
     if not (isinstance(hdu, int) and columns is None):
-        _header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
+        # A where= on an int HDU without columns= is checked by the engine's
+        # cached plan, which a repeated filtered read reuses.
+        _header, columns = _read_prelude(path, hdu, columns, where, arrow_api=False)
     import torchfits
 
     if row_slice is not None and start_row > 1:
@@ -694,9 +698,9 @@ def scan_torch(
         path, windows = local, None
     if isinstance(hdu, str):
         hdu = _resolve_table_hdu_index_and_columns(path, hdu)[0]
-    # Torch dict scans serve complex columns, so only the projection is
-    # validated here.
-    header, columns = _read_prelude(path, hdu, columns, None, arrow_api=False)
+    # Torch dict scans serve complex columns, so only the projection and the
+    # where= columns are validated here.
+    header, columns = _read_prelude(path, hdu, columns, where, arrow_api=False)
     shapes = _cell_shapes(path, hdu, header, columns) if shape_cells else {}
 
     def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[dict[str, Any]]:
@@ -745,10 +749,11 @@ def reader(
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
     path = coerce_fits_path(path)
-    time_header = _time_header(path, hdu) if _wants_time_columns(time_columns) else None
+    time_columns = _time_spec(time_columns)
+    time_header = _time_header(path, hdu) if time_columns is not None else None
     # A compressed table is decoded here, so the empty-result fallback below
     # types its schema from the uncompressed header.
-    if not (isinstance(path, str) and "://" in path):  # URLs: scan() decodes
+    if not (isinstance(path, str) and has_url_scheme(path)):  # URLs: scan() decodes
         path, hdu = _localize_compressed_table(
             path, hdu, columns=columns, row_slice=row_slice, where=where
         )
@@ -822,6 +827,16 @@ def dataset(
     return ds.dataset(data)
 
 
+def _with_time_columns(columns: list[str], spec: Any) -> list[str]:
+    """*columns* plus the column names a resolved ``time_columns`` spec
+    (see :func:`_time_spec`) gives."""
+    if spec is None or spec is True:
+        return columns
+    named = [spec] if isinstance(spec, str) else spec
+    extra = [name for name in named if isinstance(name, str) and name not in columns]
+    return [*columns, *extra] if extra else columns
+
+
 def scanner(
     data: str | Any,
     *,
@@ -832,6 +847,14 @@ def scanner(
     use_threads: bool = True,
     **kwargs: Any,
 ) -> Any:
+    """A ``pyarrow.dataset.Scanner`` over a FITS table, a dataset or a table.
+
+    For a path, :func:`reader` streams the table (``where=`` and ``**kwargs``
+    go to it) and the scanner applies ``columns=`` and the Arrow ``filter=``
+    expression to each batch. A list of column names without ``filter=`` is
+    read alone, as by :func:`scan`, with any column ``time_columns=`` names;
+    with ``filter=``, which may test other columns, every column is read.
+    """
     share_cpus_in_worker()
     try:
         import pyarrow.dataset as ds
@@ -843,6 +866,23 @@ def scanner(
         kwargs["where"] = where
 
     if isinstance(data, str):
+        if "time_columns" in kwargs:
+            # Read once: the projection below and the reader both use it.
+            kwargs = {**kwargs, "time_columns": _time_spec(kwargs["time_columns"])}
+        if (
+            filter is None
+            and isinstance(columns, list)
+            and all(isinstance(c, str) for c in columns)
+            and "columns" not in kwargs
+        ):
+            # Read only the projection: a column it leaves out (a complex
+            # one the Arrow readers refuse, a wide one) is never read. The
+            # named time_columns are read as well: the reader converts them,
+            # and the scanner's own projection then drops those not asked for.
+            kwargs = {
+                **kwargs,
+                "columns": _with_time_columns(columns, kwargs.get("time_columns")),
+            }
         rdr = reader(data, **kwargs)
         return ds.Scanner.from_batches(
             rdr,

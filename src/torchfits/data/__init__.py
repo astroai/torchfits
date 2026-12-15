@@ -50,6 +50,7 @@ from .datasets import (
 )
 from .._worker_threads import share_cpus_in_worker
 from .collate import ShapeBucketBatchSampler, fits_collate_fn
+from ._packed import PackingCollate
 from .multiband import Band, Ext, FitsMultiBandDataset
 from .prefetch import DevicePrefetcher
 from .remote import resolve_local_path
@@ -1150,6 +1151,7 @@ def _where_mask_for_chunk(
     from .._table._read_schema import (
         _build_fits_metadata,
         _column_tforms_for_decode,
+        _is_ascii_table,
         _unsigned_column_dtypes,
     )
     from .._table._read_where import _where_mask_for_table
@@ -1170,6 +1172,7 @@ def _where_mask_for_chunk(
         apply_fits_nulls=True,
         column_tforms=_column_tforms_for_decode(path, hdu, pred_set, header=header),
         unsigned_dtypes=_unsigned_column_dtypes(path, hdu, pred_set, header=header),
+        ascii_table=_is_ascii_table(header),
     )
     # A pyarrow BooleanArray (the annotation says ndarray).
     mask: Any = _where_mask_for_table(
@@ -1573,7 +1576,9 @@ class FitsCutoutDataset(Dataset[Any]):
                     f"cutout origin must be non-negative; got ({x1}, {y1}) "
                     f"for {path!r} hdu={hdu!r}"
                 )
-            if x2 <= x1 or y2 <= y1:
+            # The read truncates each bound to an int: a window of 0.9
+            # pixels selects none.
+            if int(x2) <= int(x1) or int(y2) <= int(y1):
                 raise ValueError(
                     f"cutout {path!r} hdu={hdu!r} selects no pixels: "
                     f"({x1}, {y1}) -> ({x2}, {y2}); a half-open window needs "
@@ -1584,6 +1589,9 @@ class FitsCutoutDataset(Dataset[Any]):
         self.device = device
         self.add_channel_dim = add_channel_dim
         self.files = sorted({c[0] for c in self.cutouts})
+        # Where each cutout path sits in ``files``: make_loader(stage=)
+        # rewrites ``files``, and the read follows it.
+        self._file_index = {f: i for i, f in enumerate(self.files)}
 
     def __len__(self) -> int:
         return len(self.cutouts)
@@ -1593,6 +1601,7 @@ class FitsCutoutDataset(Dataset[Any]):
         from torchfits import read_subset
 
         path, hdu, x1, y1, x2, y2 = self.cutouts[idx]
+        path = self.files[self._file_index[path]]
         # HTTP(S) uncompressed 2D uses Range cutouts; compressed/vos fall back
         # inside read_subset. Do not force full prefetch here.
         image = read_subset(path, hdu, x1, y1, x2, y2)
@@ -1708,6 +1717,10 @@ def make_loader(
         When set, return a :class:`DevicePrefetcher` that yields batches
         already on this device, copying the next batch while the current one
         is used (CUDA copy stream; MPS one batch ahead; CPU pass-through).
+        With workers, each batch's small tensors (up to 256 KiB each, such as
+        catalog columns) leave the worker in one shared-memory buffer and
+        reach the device as views of one copy of it, instead of one transfer
+        per tensor.
     device_transform : callable or None
         Applied to each batch on the device after the copy (requires
         ``device``); for ``(payload, label)`` batches it gets the payload.
@@ -1808,6 +1821,21 @@ def make_loader(
             # pinned memory (one host copy; the DataLoader's pinning and the
             # DevicePrefetcher then leave them as they are).
             collate_fn = functools.partial(collate_fn, pin_memory=True)
+
+    if num_workers > 0 and device is not None:
+        # The DevicePrefetcher below unpacks them: a batch's small tensors
+        # (catalog columns) reach this process in one shared buffer instead
+        # of one transfer each (see torchfits.data._packed).
+        if collate_fn is None:
+            # DataLoader's own: default_collate when it batches, else
+            # default_convert on each sample.
+            batching = batch_size is not None or "batch_sampler" in loader_kwargs
+            collate_fn = (
+                torch.utils.data.default_collate
+                if batching
+                else torch.utils.data.default_convert
+            )
+        collate_fn = PackingCollate(collate_fn)
 
     loader_args: dict[str, Any] = dict(
         batch_size=batch_size,

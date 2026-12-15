@@ -27,6 +27,7 @@ from .common import (
     ensure_unique_basenames,
     _hdu_width,
     ensure_unique_split_stems,
+    hdu_out_of_range,
     hdu_type_name,
     reject_same_path,
     resolve_file_jobs,
@@ -243,7 +244,9 @@ def _exact_float_operand_op(
         )
 
     abs_est = np.abs(est)
-    trusted = (np.abs(af) <= 2.0**53) & (abs_est < 2.0**52)
+    # Strictly below 2**53: every pixel past it (2**53 + 1 included) rounds
+    # to a float64 >= 2**53, so this keeps only pixels float64 holds exactly.
+    trusted = (np.abs(af) < 2.0**53) & (abs_est < 2.0**52)
     huge = abs_est >= 2.0**65  # includes +-inf: saturates whatever the rounding
     out = np.empty(shape, dtype=np_out)
     n_clipped = 0
@@ -539,14 +542,18 @@ def _b_image(
     a_index: int,
     hdu2: int | None,
 ) -> tuple[torch.Tensor, Any]:
-    if hdu2 is not None:
+    try:
+        with torchfits.open(operand2) as hdul:
+            count = len(hdul)
+    except Exception as exc:
+        raise IoError(f"{operand2}: {exc}") from exc
+    if hdu2 is None:
+        b_index = a_index if 0 <= a_index < count else 0
+    elif 0 <= hdu2 < count:
         b_index = hdu2
     else:
-        try:
-            with torchfits.open(operand2) as hdul:
-                b_index = a_index if 0 <= a_index < len(hdul) else 0
-        except Exception as exc:
-            raise IoError(f"{operand2}: {exc}") from exc
+        # The usage error -e gives for an HDU past the end of operand A.
+        raise hdu_out_of_range(operand2, hdu2, count)
     return _read_image(operand2, b_index)
 
 

@@ -521,6 +521,28 @@ def test_rice_decoders_match_cfitsio(tmp_path: Path) -> None:
     assert "all checks passed" in result.stdout
 
 
+def test_cfitsio_never_uses_a_record_that_did_not_load(tmp_path: Path) -> None:
+    """A record whose read failed is not served, copied through or written back.
+
+    ``extern/patches/cfitsio-4.7.0-read-error-record`` leaves the buffer of a
+    record that did not load holding no record, as ``fits_flush_buffer(f, 1)``
+    leaves every buffer. The probe calls CFITSIO's byte routines straight
+    after either state (they worked out a negative length from the record
+    number -1), retries a write whose record failed to load, and runs writes
+    into such a record on a file open for writing, which wrote the bytes the
+    failed read left over the record on disk; a long write stopped partway
+    by a file size limit did the same to its last record. Measured: against
+    CFITSIO develop all twelve cases fail (other bytes, a crash, the primary
+    header overwritten, up to a whole record rewritten).
+    """
+    result = _run_core_probe("test_cfitsio_record_buffers", tmp_path)
+    assert result.returncode == 0, (
+        f"CFITSIO used a buffer whose record did not load:\n"
+        f"{result.stdout}\n{result.stderr}"
+    )
+    assert "all checks passed" in result.stdout
+
+
 def test_cfitsio_survives_concurrent_first_opens(tmp_path: Path) -> None:
     """Eight threads start CFITSIO together, then open/create/close in a loop.
 

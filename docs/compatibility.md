@@ -40,17 +40,586 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 
 - **Universal CUDA / CPU Wheels:** A single `torchfits` wheel functions with every CUDA flavor of every supported PyTorch (`cu126`, `cu128`, `cu130`, ...) as well as CPU-only (`+cpu`) installations. Decoding runs on the CPU; `device=` moves the result with PyTorch.
 - **Apple Silicon (MPS):** Native `arm64` wheels for macOS leverage Metal Performance Shaders (`device="mps"`).
-- **Graceful Fallback:** CUDA-built environments run seamlessly on CPU-only machines via automatic CPU fallback.
+- **No GPU needed to read:** decoding runs on the CPU, so a CUDA build of PyTorch reads files on a machine without a GPU as long as `device=` stays `"cpu"` (the default). There is no automatic fallback: `device="cuda"` on such a machine raises PyTorch's error.
 - **MPS dtype handling:** `device="mps"` (and `mps:N`) downcasts `float64 → float32` and `complex128 → complex64` before the host-to-device transfer because MPS has no native 64-bit float/complex. Each downcast emits a `UserWarning` (Python's default filter shows it once per call site): `MPS does not support float64; downcasting to float32 (precision loss)` and `MPS does not support complex128; downcasting to complex64 (precision loss)`. The result keeps its shape and lands on the requested device; CPU and CUDA paths keep 64-bit.
-- **Scaled images:** A real `BSCALE`/`BZERO` on BITPIX=8 or 16 is read as float32. The same on BITPIX=32 or 64 is read as float64, so integers above 2^24 are not rounded. `BLANK` on a plain integer image uses that same float dtype so the blank pixel can be NaN. Signed-byte and unsigned integer conventions (`BZERO` of -128, 32768, or 2147483648 with `BSCALE=1`) stay integers. Native `BITPIX=-32` images stay float32. Table `TSCAL`/`TZERO` on real columns is float64.
+- **Scaled images:** A real `BSCALE`/`BZERO` on BITPIX=8 or 16 is read as float32. The same on BITPIX=32 or 64 is read as float64, so integers above 2^24 are not rounded. `BLANK` on a plain integer image uses that same float dtype so the blank pixel can be NaN. Signed-byte and unsigned integer conventions (`BZERO` of -128, 32768, 2^31 or 2^63 with `BSCALE=1`) stay integers unless the image has an integer `BLANK`; then they read as that same float dtype, with NaN at the blank pixels. A `BSCALE` or `BZERO` that is no number is read as CFITSIO reads it (see [Upgrading from 1.4.0](#upgrading-from-140)). Native `BITPIX=-32` images stay float32. Table `TSCAL`/`TZERO` on real columns is float64.
 
 ### Known limitations
 
 - **Windows is unsupported in 1.4; use WSL2.**
 - **Python 3.15 on macOS needs PyTorch 2.15+:** PyTorch 2.14's cp315 macOS wheels were built against CPython 3.15.0b3 headers and segfault on the first tensor operation outside the main thread ([pytorch/pytorch#200779](https://github.com/pytorch/pytorch/issues/200779)). torchfits requires `torch>=2.15` there, so `pip` installs a working pair.
 - **Runtime env knobs:** every `TORCHFITS_*` variable the library reads, with its default and effect, is listed under [Environment variables](architecture.md#environment-variables). Those knobs are not a stable public API and may change without notice.
-- **`KMP_DUPLICATE_LIB_OK`:** importing `torchfits` runs `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")` before PyTorch loads. macOS otherwise aborts when PyTorch's `libomp` and a second OpenMP runtime (Homebrew or conda) are both mapped. An existing value is left alone. See [Install](install.md) if you import `torch` first.
+- **`KMP_DUPLICATE_LIB_OK`:** on macOS, importing `torchfits` runs `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")` before PyTorch loads; other platforms leave the variable alone. macOS otherwise aborts when PyTorch's `libomp` and a second OpenMP runtime (Homebrew or conda) are both mapped. An existing value is left alone. See [Install](install.md) if you import `torch` first.
 - **CFITSIO DNS:** `http`/`https`/`ftp`/`ftps` paths (and CFITSIO's `httpmem://`, `httpfile://`, `root://`, `gsiftp://` and similar driver variants) are classified at guard time: any address that is not globally routable (private, loopback, link-local, shared `100.64.0.0/10`, reserved) is blocked, and a numeric host must be canonical dotted-decimal IPv4 (`0177.0.0.1`, `127.1` or `2130706433` are refused because resolvers disagree on them). Python fetches (`http_open`) dial the addresses from that lookup, or, when `http_proxy`/`https_proxy` applies, connect to the proxy, which resolves the (still guarded) target itself. A URL that CFITSIO opens itself is only checked then; the driver re-resolves the host afterwards (residual TOCTOU, DNS rebinding). CFITSIO follows an `http` 301/302 redirect only when it stays on the same host; a redirect to another host fails the open instead of reaching an unchecked target (libcurl `https` opens never follow redirects). Pinning those connections would need a custom CFITSIO driver and is not implemented.
+
+---
+
+## Upgrading from 1.4.0 to 1.4.1 {#upgrading-from-140}
+
+1.4.1 is a bug-fix release and most code needs no change. Some reads of valid
+files return different values or dtypes, because 1.4.0 read them wrongly.
+Check the items below if you read ASCII tables, unsigned images that have a
+`BLANK` card, images with a negative `BSCALE`, random groups, uncommon
+binary-table formats, time columns or header values.
+
+1.4.1 adds `read_header(..., decompress=True)`, `torchfits.set_num_threads()`
+and `get_num_threads()`, and `transforms.ivar_from()` and `sigma_from()`.
+`read_hdus()` now defaults to `mmap="auto"`, as `read()` does, instead of
+`True`; its results are the same.
+
+**Tables**
+
+- ASCII table fields are typed by their width, as CFITSIO types them. `Iw` is
+  `int16` up to 4 digits, `int32` up to 9 and `int64` beyond. `Fw.d` and
+  `Ew.d` fields too wide for `float32` are `float64`. `table.schema`, empty
+  reads and full reads now agree. `I10` and wider fields, read as `int32` in
+  1.4.0 (which refused values past it), read exactly as `int64`.
+- `TSCAL` and `TZERO` on an ASCII field are a plain linear map, never an
+  unsigned convention: the field reads as `float64`. 1.4.0 read an `I1` to
+  `I4` field with `TZERO = 32768` as `uint16` and an `I5` or wider field with
+  `TZERO = 2**31` as `uint32`, and `table.read` wrapped `I5`-and-wider values
+  past 65535 into `uint16`.
+- An ASCII field is null when its text is its column's `TNULLn` (an integer
+  `TNULLn` of an `Iw` field matches the fields holding that integer). 1.4.0
+  read null fields as whatever the cell's memory held, and CFITSIO's own test
+  took a field for null when it began with the `TNULLn`: `TNULLn = '-9'` made
+  `-99` null, and a valid `-99.00` read as null under `TNULLn = '-99'`.
+- Writing an integer larger than 2^53 in magnitude to an ASCII table raises
+  `ValueError`. CFITSIO writes ASCII numbers through `float64`, so 1.4.0
+  stored a rounded value (2^63 - 1 read back as -2^63).
+- An ASCII table's `Fw.d`, `Ew.d` and `Dw.d` fields read as the float
+  nearest the number they spell. 1.4.0 read them through CFITSIO's
+  converters, which sum the digits in a double and multiply by a power of
+  ten, rounding up to three times: `-2.03D+02` read as -202.99999999999997
+  and `0.0D+400` as NaN. Values can change in the last bit; they now match
+  astropy's.
+- A float column written to an ASCII table reads back exactly: `float64`
+  goes to `E24.16` and `float32` to `E16.8`, 17 and 9 significant digits.
+  1.4.0 wrote `E25.15` and `E15.7`, 16 and 8 digits, so -130.90103234796914
+  read back as -130.9010323479691 and 12.33 as 12.330000000000002. Both
+  fields read as `float64`, as `E15.7` did (CFITSIO and astropy read an
+  `Ew.d` field with more than 6 decimals as double precision).
+- A null written to an ASCII table is its column's `TNULLn` text, on every
+  writer (see [Nulls in an ASCII table](api-tables.md#nulls-in-an-ascii-table)):
+  `schema=` and `insert_column` take a text `TNULLn` such as `'NULL'`, an
+  integer column with nulls and no `TNULLn` gets one from `table.write`,
+  `table.writer` and `insert_column` (the row mutations and
+  `replace_column` raise `ValueError`), as does a floating-point column,
+  whose `TNULLn` is `'NULL'` (`'*'` in a field narrower than four
+  characters). An infinite value raises `ValueError`. 1.4.0 refused a text
+  `TNULLn`, wrote a NaN from `append_rows` or `update_rows` as the text
+  `nan`, after which the table no longer read, and refused NaN in
+  `table.write`; so an ASCII table whose scaled integer field held nulls,
+  read as floats, could not be written back to an ASCII table under its
+  header.
+- The `TNULL` a writer picks for an integer column with nulls is the
+  dtype's most negative value (the largest for an unsigned dtype), else the
+  other extreme, else the smallest value the column does not hold; in an
+  ASCII table, one the column's `Iw` field holds, and whose text begins no
+  full-width field (CFITSIO reads `TNULLn` as a prefix of the field). 1.4.0's
+  `table.writer` raised `ValueError` ("uses every int64 value") for a 32- or
+  64-bit column holding both ends of its type's range.
+- Null cells are nulls on every table writer (`table.write`,
+  `torchfits.write`, an `HDUList`'s tables, `table.writer`, the row
+  mutations, `insert_column`, `replace_column`): a masked element (NumPy
+  masked array, astropy `MaskedColumn`), `None` or `pandas.NA` among
+  numbers, `None`, `pandas.NA` or NaN among strings, a pandas / polars null
+  and an Arrow null (see [Null cells](api-tables.md#tablewrite)). 1.4.0
+  wrote a masked element as its underlying value (a masked boolean too: it
+  is now the logical null, which every reader reads as `False`), wrote
+  `pandas.NA` among strings as the text `<NA>`, refused a pandas `string`
+  column with nulls, and its row mutations refused `None` and Arrow nulls.
+  An integer column stores them as its `TNULL`; the mutations raise
+  `ValueError` for a column without one, and `table.write` keeps an `int64`
+  column with values past 2^53 as integers under a `TNULL` it picks (1.4.0
+  rounded them through float64). `table.write` writes a polars integer
+  column with nulls as float64, as a pandas or Arrow one (1.4.0: float32
+  for 8- and 16-bit ones), and `table.writer` writes a pandas or polars one
+  as integers under a `TNULL` it picks, as an Arrow one (1.4.0: float).
+- A complex column's null (a masked element, `None` or `pandas.NA` among
+  numbers, a NaN of a pandas complex column or of real values written to a
+  complex format) is NaN in both parts on every writer, column write and
+  row mutation. 1.4.0 wrote a masked complex element as its underlying
+  value, refused a list of complex numbers with `None` among them, and
+  raised `TypeError` for `pandas.NA` among complex numbers in a row
+  mutation. Real values given a complex `format` are complex values with a
+  zero imaginary part (1.4.0 read their bytes as (real, imaginary) pairs),
+  and complex values given another fixed-width format raise `TypeError`
+  (1.4.0 wrote two rows per row; see
+  [Complex columns](api-tables.md#tableread)).
+- A string column read with `read_torch` (a `(rows, w)` `uint8` byte
+  matrix) is written as text under a character format: its `schema=` or
+  `format=` one, or the column's `TFORMn` in `header=`, on every writer,
+  column write and row mutation. 1.4.0 wrote it as a `wB` byte column
+  (`table.write`, `torchfits.write`, `table.writer`, an `HDUList`), and
+  failed on it in an ASCII table, a column write ("string dtype is not
+  supported") and a row mutation; so a table read with `read_torch` and
+  written back under its header lost its strings.
+- A column of nulls only (`None` or `pandas.NA` in a list, tuple, object
+  array or pandas `object` or `string` column; an Arrow `null` or polars
+  `Null` column) is the nulls of its column's format on every writer: the
+  `schema=` / `format=` format, a stream's laid-out type, the existing
+  column's type in a replacement or row mutation, and else blank `1A`
+  strings (`A1` in an ASCII table; see
+  [Null cells](api-tables.md#tablewrite)). 1.4.0 wrote `[None, None]` under
+  an integer, floating-point or vector `format` as zeros (in an ASCII
+  table, an object array or Arrow column of nulls as well), raised
+  `RuntimeError` for an object array or Arrow column of nulls under a
+  binary-table format ("not an ASCII (A) column", or `std::bad_cast`),
+  wrote a list of nulls with no format as `1PE` variable-length cells (an
+  ASCII table failed with "Failed to create table") and a polars `Null`
+  column as `float32` NaN, refused a pandas `string` column of nulls and
+  most later `table.writer` batches of nulls, and its row mutations
+  refused `None`.
+- Values of a kind their column's format does not take raise `TypeError`
+  (also a `ValueError` and a `RuntimeError`) before anything is written, on
+  every table writer, column write and row mutation and in a later
+  `table.writer` batch (see
+  [Values under a format](api-tables.md#tablewrite)): booleans for a
+  numeric or character column, numbers for a logical or character one, text
+  for a numeric one, complex values for a real one, cells of different
+  lengths for a fixed-width one. 1.4.0 wrote cells of different lengths
+  under a fixed-width format as extra rows, cells of another repeat as rows
+  or complex pairs, text in an ASCII number field as a file neither
+  torchfits nor astropy reads, real cells under `PC` / `PM` as complex
+  pairs, booleans into a complex or variable-length numeric column (and a
+  later `table.writer` batch of booleans, masked or not, into a numeric
+  one) as 1 and 0, and, in the row mutations, numbers, booleans and cells
+  into a character column as their text and anything into a
+  variable-length logical column as `True`; it raised an opaque error
+  (`RuntimeError`, `std::bad_cast`) for the others. A flat array for a
+  variable-length column is a cell of one value per row, the rows of a 2-D
+  tensor are its cells, and a later `table.writer` batch's cells of a
+  fixed-width column's repeat are its rows; 1.4.0 failed on each.
+- The row mutations take what `table.write` takes: `rows=` may be a pandas
+  or polars DataFrame or an astropy `Table`, and a column a pandas or polars
+  Series or an Arrow array. 1.4.0 refused a DataFrame, and took a Series or
+  Arrow array given for a string column as a single row.
+- Every table writer takes the tables `table.write` takes. 1.4.0 refused a
+  dict holding pandas or polars Series or Arrow arrays on `table.write`,
+  `torchfits.write`, `insert_hdu`, `replace_hdu` and `TableHDU`, and a
+  DataFrame or an Arrow table on `insert_hdu`, `replace_hdu` and `TableHDU`.
+  In such a dict, `table.writer` writes a Series or an Arrow array as an
+  Arrow batch's column: 1.4.0 wrote an integer one with nulls as float64,
+  rounding its values past 2^53, an Arrow boolean one of nulls as strings
+  and an Arrow fixed-size list as variable-length cells. An `HDUList`
+  writes a polars or Arrow boolean column with nulls as a logical column
+  (1.4.0: variable-length cells). `insert_hdu` and `replace_hdu` take a
+  NumPy image, as `write()` does; 1.4.0 refused it.
+- A null element inside a variable-length cell (`None` in a list cell, a
+  masked element) is written as an Arrow list column's: NaN in a float
+  cell, the complex null in a complex one, a `float64` cell for an integer
+  one; an integer or logical variable-length format refuses it. 1.4.0
+  refused list cells holding `None`, raised "iteration over a 0-d array"
+  for masked cells, and wrote a masked element's hidden value in
+  `insert_column`, `append_rows` and under a variable-length format.
+- An offset convention (`TZERO = 32768` on `I` as `uint16`, and the
+  others) needs `TSCAL` exactly 1 on every reader, as CFITSIO and the native
+  reader decide: `table.read` took a `TSCAL` within 1e-5 of 1 for one, and
+  cast the column's scaled values into the unsigned type (`TSCAL =
+  1.000001` read -0.0328 as 0). 1.4.0 does the same.
+- An Arrow, polars or pandas list column of no rows (a table read with no
+  rows, or sliced to none) is written as the variable-length column of its
+  element type, by every writer, `insert_column` and `replace_column`.
+  1.4.0 raised `ValueError` ("cannot infer a FITS format from an empty
+  sequence") on the writers and `TypeError` on the column writes.
+- A list of integers keeps them exact on every table writer and in
+  `insert_column`: an `int64` column when `int64` holds them, else a
+  `uint64` one (under `TZERO = 2**63`), else `ValueError` naming the column.
+  A float among them makes the column float64, also where NumPy makes an
+  object array (`[1.5, 2**64]`), and the Python-list cells of a
+  variable-length column are typed together. 1.4.0 wrote `[1, 2**64 - 1]`
+  and `[-1, 2**63 + 1]` as float64, rounding them (`insert_column` too, and in
+  variable-length cells); refused `[2**64 - 1]` on `table.write`,
+  `torchfits.write`, `insert_hdu` and an `HDUList`, and `[1.5, 2**64]` on
+  every writer; and refused variable-length cells mixing integers and
+  floats in `table.write` ("VLA column rows must share a single dtype").
+- A NaN written to an integer column is a null: its `TNULL`.
+  `table.write` with an integer `format` in `schema=`, the row mutations
+  and `replace_column` stored it in 1.4.0 as an arbitrary integer
+  (`-2147483648` for `J`) whatever the `TNULL`, the row mutations with a
+  warning that it "will become undefined". An infinity for an integer
+  column raises `ValueError` (1.4.0 warned, wrote it as the `TNULL` in a
+  scaled `replace_column`, or failed with an opaque `RuntimeError`).
+- `insert_column` and `replace_column` check the values they write into an
+  integer column as the row mutations do: a value the column cannot hold
+  raises `ValueError` naming the column, before anything is written, and a
+  fraction a plain integer column drops warns. 1.4.0 passed them to CFITSIO,
+  which failed with `RuntimeError` ("datatype conversion overflow"), stored
+  `[-1, 2**63]` in a `K` column as `[-1, -2**63]`, and dropped fractions
+  without a warning.
+- `table.write` and `table.writer` check the values they write into an
+  integer `format` of `schema=` the same way (`B`, `I`, `J`, `K`, an ASCII
+  `Iw` field, variable-length cells): a value the format cannot hold raises
+  `ValueError` naming the column, before anything is written, and a
+  fraction it drops warns. `int8` and unsigned data whose offset convention
+  the format cannot hold says so (`uint32` under `format="I"`; `bzero=0`
+  stores the values as they are). 1.4.0 failed with `RuntimeError`
+  ("datatype conversion overflow") and dropped fractions silently.
+  `table.writer` picks the null of a signed integer column with nulls among
+  the values of a narrower `format` (`-32768` for `I`), as `table.write`
+  does; it picked one of the column's dtype (`-2**63` for `int64`), which
+  failed the same way.
+- A fraction written to an ASCII `Iw` field is rounded, not truncated:
+  CFITSIO prints the value with no decimals (`1.5` as `2`). The warning of
+  every writer now says so; the row mutations said "truncated toward zero"
+  (as in 1.4.0), and `insert_column` / `replace_column` said nothing.
+- A variable-length cell is 1-D on every writer, and cells of different
+  dtypes take one: NumPy's promotion of them (`[1, 2]` and `[3.5]` make a
+  `1PD` column), integers kept exact (`int64`, else `uint64`, else
+  `ValueError`). A number is a cell of one value. Under a TFORM a value the
+  cells cannot hold raises `ValueError`, and a dropped fraction warns.
+  1.4.0 refused cells of different dtypes on `table.write`, `table.writer`
+  and `torchfits.write`, while `insert_column` took the first cell's dtype:
+  `[3.5]` after `[1, 2]` was stored as `[3]`, `[2**40]` after `int32` cells
+  as `[0]`, `[2**64 - 1]` after `int64` cells as `[-1]`, `[3]` after a
+  boolean cell as `True`, and list cells `[1, 2**64 - 1]` and `[-1]` as
+  rounded `float64`. It flattened an N-D cell in `insert_column`
+  (refused elsewhere) and took a number as a cell only there and in an
+  `HDUList`.
+- A `schema=` entry of `table.write` and `table.writer` takes each setting
+  by its short or its card name (`format`/`tform`, `unit`/`tunit`,
+  `null`/`tnull`, `bscale`/`tscal`, `bzero`/`tzero`, `dim`/`tdim`), and a
+  setting given as `None` is no setting. Any other key raises `ValueError`
+  naming the column and the key, as does one setting given under both its
+  names with different values, and an entry that is not a `dict` raises
+  `TypeError`. An entry for a column the table does not have warns
+  (`UserWarning`) and is not applied. 1.4.0 checked `tscal` and `tzero`
+  and then wrote no `TSCALn`/`TZEROn` for them, failed with
+  `std::bad_cast` on a `None` setting and on text cells under a `tform` of
+  `PA` (which `format` took), and ignored any other key, such as a typo
+  (`nul`), and an entry for a missing column, without a word.
+- `int8` and unsigned data in a column scaled by `bscale` / `tscal=` (or
+  by a `bzero` / `tzero=` that is no integer) is the column's stored
+  integers, as any other dtype's (`table.write`, `table.writer`,
+  `insert_column`, `replace_column`). 1.4.0 shifted it by its
+  offset convention first, which the `TSCAL` then multiplied: `uint16`
+  `[100, 1]` under `bscale = 2` read back as `[-32568, -32766]` (in an `E`
+  column too), and variable-length cells were refused.
+- `TFORM U` and `TFORM V` columns are 2- and 4-byte unsigned integers and
+  read as `uint16` and `uint32` on every path; `where=` filters compare them
+  unsigned. 1.4.0 read a `U` value of 40000 as -25536. `PU`, `PV` and `PW`
+  cells read as `uint16`, `uint32` and `uint64`; 1.4.0 read `PV` cells as
+  `float32` and refused `PU` cells. `TFORM S` columns read as the signed
+  bytes they store, and `where=` filters compare them as `int8`.
+  Variable-length `1PK` columns with `TZERO = 2**63` read as `uint64`, like
+  fixed `K` columns.
+- Variable-length columns with an offset convention read in their integer
+  dtype: `1PB` with `TZERO = -128` as `int8`, `1PI` with `TZERO = 32768` as
+  `uint16`, `1PJ` with `TZERO = 2**31` as `uint32`. 1.4.0 read them as
+  `float64`.
+- `int8` variable-length cells (lists, Arrow `list<int8>`, object arrays,
+  pandas or polars columns) are written with `TZERO = -128` and read back
+  signed. 1.4.0 stored them as `uint8`, so -1 read back as 255. `uint16`,
+  `uint32` and `uint64` cells are written with their offset conventions,
+  which 1.4.0 refused.
+- A table HDU read from a file and written again (`write(dst, open(src))`,
+  `HDUList`, `insert_hdu`, `replace_hdu`) keeps its string columns as
+  strings; 1.4.0 wrote them as byte vectors. It keeps the `TNULL` of a
+  variable-length column with 64-bit `Q` descriptors, which it writes with
+  `P` descriptors when its heap allows; 1.4.0 dropped it with the `Q`
+  `TFORM`, so the column's nulls read back as numbers.
+- Row edits store a scaled integer variable-length cell as
+  `(value - TZERO) / TSCAL` rounded half away from zero, as `table.write`
+  does; 1.4.0 truncated before scaling and refused some valid values.
+- Bit (`X`) columns ignore `TNULL`, which applies to integer columns. 1.4.0
+  read zero bits as nulls from `table.read`, and every bit as `True` when
+  `TSCAL` was also present. Floating-point, complex, logical and string
+  columns of a binary table ignore it too: 1.4.0's `table.read` read a
+  float column's values equal to its `TNULLn` card as nulls (`read_torch`
+  and astropy did not). The writers refuse a `tnull` for such a column, and
+  a rewrite (`insert_column`, `replace_column`, ...) drops the card.
+- Every binary-table writer writes a `TNULLn` as an integer card: a
+  header's `'-5'` or `-5.0` as -5, and the null string of a header read
+  from an ASCII table (`'NULL'`) on a signed integer column as the value
+  `read_torch` reads the null fields as (`-2147483648` for an `I6` field);
+  any other card goes. An ASCII table read with `read_torch` and written to
+  a binary table under its header, or through an `HDUList`, so keeps its
+  nulls. 1.4.0 wrote a text card as text, which CFITSIO and astropy take for
+  no null (torchfits reads `'-5'` as -5), and the ASCII table's nulls read
+  back as numbers.
+- String cells with blanks before trailing NULs (`'ab '` and a NUL) read
+  trimmed, as `'ab'`, on the ASCII and UTF-8 paths too, so `where=`
+  equality matches them.
+- A column with no, an empty or a repeated `TTYPE` gets a name no other
+  column has (`COL2`, then `COL2_1`). 1.4.0 could give two columns one name
+  and return only one of them.
+- `time_columns=` adds `TIMEOFFS` (1.4.0 ignored it), uses a split
+  `MJDREFI`/`MJDREFF` or `JDREFI`/`JDREFF` pair only when it is complete or
+  the single `MJDREF`/`JDREF` is absent (1.4.0 took `MJDREFI` alone), and
+  reads the time keywords from the table HDU a name selects (1.4.0 used the
+  first HDU of that name).
+- `to_arrow(..., vla_policy="drop")` keeps a column of strings; 1.4.0
+  dropped it with the variable-length columns.
+- A `None` element of a string array is written as a blank cell; 1.4.0
+  stored the text `'None'`.
+
+**Images**
+
+- An integer image with an unsigned offset (`BZERO` of 32768, 2^31 or 2^63,
+  or -128 for `int8`) and an integer `BLANK` reads as float, with NaN at
+  the blank pixels, on every read path. 1.4.0 returned the blank pixel as a
+  valid unsigned value. `BLANK` is compared with the stored integer, and a
+  logical `BLANK = T` is not a blank.
+- A `BSCALE` or `BZERO` value that is no number (`F`, a quoted `'2.0'`) is
+  read as CFITSIO reads it, on every read path: it counts as 1 (`BSCALE`)
+  or 0 (`BZERO`), and the other card still applies, so `BSCALE = F` with
+  `BZERO = 5` adds 5. The image metadata warns, naming the value it used.
+  1.4.0 applied `BZERO` on some paths and not on others. Tile-compressed
+  images keep CFITSIO's reading of their cards (`F` is 0, `'2.0'` is 2).
+- When `BSCALE` or `BZERO` repeats, `read()` scales by the card CFITSIO
+  and astropy apply: the last, or the first in a tile-compressed image.
+  1.4.0 read the image with the first. `DataView` dtypes, the image
+  metadata, `FITSHeaderScale`, `FITSHeaderNormalize`, the random-groups
+  decoder and every rewrite of the image use the same card. A repeated
+  `BLANK` nulls by its last card, as CFITSIO and astropy do, and only an
+  integer is a code: with `BLANK = 'x'` then `BLANK = 2` the 2s read as
+  NaN, and with `BLANK = 2` then `BLANK = 'x'` the image reads as integers.
+  1.4.0 took the first card to decide whether the image had a code at all.
+  A `BLANK` card with no value marks no pixel (CFITSIO reads it as 0, which
+  turned the stored 0s of a scaled image into NaN). `read_header` and
+  `read_keys` still show the first card.
+- Random groups take a `BSCALE` or `BZERO` that is no number (a quoted
+  `'2.0'`) as an image read does: it counts as 1 or 0, with a warning.
+- Remote cutouts and `write_subset` of an image with random-groups
+  parameters (`PCOUNT`) before its pixels address the pixels after them;
+  1.4.0 shifted the box by the parameters.
+- `write_subset` inverts the scale the read applies: a quoted `BSCALE`, a
+  `BSCALE = F` and a repeated `BSCALE` are taken as the read takes them, so
+  the values written read back. A `BSCALE` of 0 raises `ValueError`. NaN is
+  stored only as a `BLANK` inside the stored range; with a `BLANK` outside
+  it, NaN raises `ValueError`, as with no `BLANK`, where 1.4.0 stored a
+  wrapped number.
+- An `int16` or `int32` image with a negative or zero `BSCALE` reads as
+  scaled floats, like any other scaled image. 1.4.0's `read()` and
+  `read_subset()` returned the stored integers.
+- A `.fits.gz` image is decompressed by CFITSIO on every read path. 1.4.0
+  could take the pixels of some images, and `raw_scale=True` reads, from the
+  gzip bytes, which gave wrong values.
+- Random groups data follow the image dtype rules: the unsigned and
+  signed-byte `BZERO` conventions read as integers (`BITPIX = 64` with
+  `BZERO = 2**63` as `uint64`) where 1.4.0 returned `float32` or `float64`,
+  and a logical `BLANK = T` no longer turns pixels into NaN.
+- The dtype that an HDU's `repr()`, `dtype_str`, `hdul.info()` and
+  `torchfits info` show is the one `to_tensor()` returns (`float32` for a
+  scaled image, `uint16`, `int8`), not the storage type.
+
+**Headers**
+
+- `read_header`, `open()` and `read(..., return_header=True)` now map every
+  card the same way. When a keyword repeats, `read(..., return_header=True)`
+  keeps its first value, as `read_header` already did, and maps blank-keyword
+  cards and `CONTINUE` cards without a string before them as `read_header`
+  does.
+- An unquoted `+inf` or `nan` value stays text. Only the characters a FITS
+  number is written with are parsed as a number.
+- HIERARCH values have the same type on every read path. A HIERARCH value in
+  double quotes reads without them from `read_header` and `open()` too, as
+  `read()` already returned it.
+- `COMMENT` and `HISTORY` cards with `=` in column 9 are commentary, as in
+  CFITSIO. A `CONTINUE= 'x'` card, with `=` in column 9, is a value card
+  named `CONTINUE`, not a continuation of the string before it.
+- `read_keys` returns what `read_header` returns for each key: a repeated
+  keyword's first value, a complex value as `complex`, `5 junk` as text, an
+  unquoted `EXTNAME = 12` as the text `'12'`, and the latest `COMMENT` or
+  `HISTORY` line. 1.4.0 used CFITSIO's lookup, which differed on all of these.
+- `read(..., fast_header=False)` returns the same typed header as the
+  default; 1.4.0 returned every value as text.
+- Every writer writes a repeated keyword once, with its first value, the one
+  `read_header` shows; 1.4.0 wrote the last. Every `HISTORY` and `COMMENT`
+  card is still written.
+- A `KEY_COMMENT` entry of `read(..., return_header=True)` holds the comment
+  of the card the mapping shows, with a long string's `CONTINUE` comments
+  joined. Every writer takes such an entry back as the comment of its
+  `KEY` card; a comment the card has of its own comes first, and the entry
+  then goes, so `header[key] = (value, comment)` replaces the comment.
+  1.4.0 wrote each entry as a `HIERARCH KEY_COMMENT` card and dropped the
+  comments. An entry is spelled as that reader spells one (no padding, no
+  `HIERARCH` token) and holds text with no comment of its own; any other
+  card so named, such as a real `OBS_COMMENT` keyword with a comment, is
+  written as a card, as in 1.4.0.
+- A card indented by a blank (its name in column 2) is commentary, as in
+  CFITSIO; 1.4.0 read `' BSCALE = 99.0'` as a keyword that could take the
+  place of the real `BSCALE` in the mapping.
+- A complex value with `D` exponents, `(1.0D0, -2.5D-1)`, reads as
+  `complex`; 1.4.0 returned the text.
+- A header byte above `0x7F` reads as a blank. 1.4.0 removed it, which
+  shifted every later card and garbled their keywords.
+- A long string whose `&` is followed by blanks inside the quotes drops the
+  `&` when its `CONTINUE` cards are joined, on every path.
+- A header given to `TensorHDU` or `TableHDU` as a dict is read into a
+  `Header` when the HDU is built. 1.4.0 kept the dict, so a key added to it
+  afterwards was written; set such a key on `hdu.header`.
+- The writers take a header card under the keyword they write it as:
+  `bzero`, `BZERO   ` and `HIERARCH BZERO` all write `BZERO`, and each is
+  dropped, replaced or applied as `BZERO` is. 1.4.0 kept such a card past
+  the cards it owns, so it could shift an unsigned image, rescale a column
+  or random groups, or leave a compressed image unreadable.
+- `update_header` checks a `HIERARCH` keyword short enough for a plain card
+  as that card, which is how it is written: `"HIERARCH NAXIS1"` raises as
+  `NAXIS1` does, and `"HIERARCH HISTORY"` as `HISTORY` does.
+- `update_header` refuses a keyword that is not printable ASCII and names
+  the byte, as the writers do. 1.4.0 stripped a tab or a no-break space
+  from it, so `"OBJECT\t"` set, deleted or renamed `OBJECT`.
+
+**Reads and writes**
+
+- `read([a, b], hdu=None)` autodetects the HDU of each file. 1.4.0 read
+  every file at the HDU it found in the first.
+- `write(path, x, compress="NONE")` writes `x` as the primary HDU, as
+  `compress=False` does; 1.4.0 wrote an empty primary and put `x` in HDU 1.
+- `uint16`, `uint32` and `int8` data written with a caller's `BZERO` or
+  `TZERO` of 0 read back unchanged: a table column stores the values with
+  that offset in a wider signed column, and an image keeps its convention's
+  offset. 1.4.0 read both back shifted by the convention's offset.
+- An edit that rewrites a `.fits.bz2` file (`delete_hdu`, `insert_column`,
+  ...) keeps it bzip2-compressed; 1.4.0 wrote plain FITS under the `.bz2`
+  name.
+- `torchfits.open` lists the HDUs of the file it opens. 1.4.0 took their
+  count from the per-path metadata, which trusts what it saw for
+  `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` (1 s): a file another program
+  replaced within that time raised, or had its last HDUs left out.
+
+**Datasets**
+
+- `fits_collate_fn(pad=True)` pads in the samples' promoted dtype, so a
+  batch that mixes `int32` and `int64` samples is `int64`.
+- A `FitsMultiBandDataset` flux that combines a float band with an integer
+  band wider than 2 bytes is `float64`, so large integer values stay exact.
+- A `uint16` band (`BZERO = 32768`) stacks beside `int16` and `uint8` bands
+  in `FitsMultiBandDataset` and `FitsImageDataset.from_bands`, as `int32` by
+  NumPy's promotion rule (`uint64` with `int64` gives `float64`). 1.4.0
+  raised `RuntimeError`.
+- `FitsSpectrumDataset` and `FitsSpectrumIterableDataset` with a named
+  `hdu=` read `label_key` from that HDU; 1.4.0 read it from the primary.
+- `FitsImageDataset.from_bands` reads a band by `EXTNAME` only when that
+  name is unique, else by index, so repeated `SCI` extensions return their
+  own pixels; 1.4.0 read the first `SCI` for each.
+
+**Transforms**
+
+- `FITSHeaderScale` and `FITSHeaderNormalize` read `BSCALE` and `BZERO` as
+  the image read does. A card the read takes as no number (`BSCALE = F`)
+  raises `ValueError` naming the value the read applies. 1.4.0 took `F` as
+  0, so `FITSHeaderNormalize` mapped every pixel to 0.
+- `FITSHeaderNormalize` of a tile-compressed image uses its `ZBITPIX`;
+  1.4.0 used the table's `BITPIX` of 8 and mapped an `int16` image by the
+  `uint8` range.
+- `LogStretch`, `ArcsinhStretch` and the inverse-variance weights compute
+  in float64 (float32 on MPS) and return the input dtype, so large
+  `float32` or `float16` values no longer overflow to `inf` or 0.
+- `InterquantileScale(weighted=True, zero_preserving=False)` is centred on
+  the weighted median; 1.4.0 used the unweighted median.
+- `mask_from_dq` tests signed DQ codes in their stored width (`bad_bits=16`
+  on `int16` matches nothing), `apply_mask` keeps a complex dtype,
+  `TNullToNan.from_header` compares stored codes, and a transform of a dict
+  payload sets `ivar` to 0 where it blanks the flux.
+- `TNullToNan.from_header` takes an ASCII table's nulls as `read_torch`
+  stores them: its `TNULLn` is the text of the null fields, and 1.4.0
+  raised `ValueError` on one such as `'NULL'`.
+
+**CLI**
+
+- `transform` computes integer images wider than 16 bits in float64, not
+  float32, so `int32` pixels stay exact, and `arith` keeps `int64` pixels
+  past 2^53 exact; 1.4.0 rounded them.
+- A `cutout` of a scaled float image drops `BSCALE`/`BZERO`, and `convert`
+  (like `table.insert_column`) no longer scales a scaled variable-length
+  column twice; 1.4.0's output read back scaled twice.
+- `header` text output quotes every string value and prints `HIERARCH`
+  keywords as such, and `diff` reports cards whose values differ only in
+  type.
+
+**Paths and staging**
+
+- A name with leading spaces reads, writes and edits the file CFITSIO
+  opens, which skips the spaces. 1.4.0 read `x.fits` for `" x.fits"` while
+  `open()` found no file, and writers created a file whose name began with
+  spaces.
+- Editors (`update_header`, `write_subset`, appending writers) open
+  `"!x.fits"` as a file of that name, as CFITSIO opens a name to edit it. A
+  write that creates its file still refuses a leading `!`.
+- `stage()` copies a file again when another file with the same size and
+  modification time took the source's place (`cp -p`, `rsync -t`, `tar x`),
+  and after a `chmod` of the source: it compares the source's inode change
+  time too.
+- Edits open a plain local name as reads open it. 1.4.0 edited `x.fits`
+  for `"x.fits "`, `"file:x.fits"` and `"x.fits+1"`, and HDU 1 of it for
+  the last.
+- A URL after leading spaces (`" s3://b/k.fits"`) is read as that URL; 1.4.0
+  passed it to CFITSIO as a local name. Only a scheme at the start makes a
+  URL: `d/http://x.fits` is a local file, which 1.4.0 handed to CFITSIO's
+  URL parser. A `/` inside a filter section is part of the filter, not a
+  directory separator: `"t.fits[1][X/2 > 3]"` names `t.fits`, where 1.4.0
+  raised `FITSFileNotFoundError` (CFITSIO row filters in a name are
+  otherwise unsupported; use `where=`).
+
+**Files cut short**
+
+- A file that ends inside the fill after its last data unit holds every
+  byte its headers declare, and it reads on every path. Such a file is
+  usually a copy cut inside its padding, or the output of a writer that
+  leaves the fill out. 1.4.0 read the larger images of such a file, but
+  failed on small float images, scaled images and cutouts with
+  `RuntimeError` (`status=108`).
+- The table readers raise `TruncatedFITSError`, with its `hdu` set, for a
+  table whose data unit is cut short, as `read` and `read_torch` already
+  did. This covers `table.read`, `read_arrow`, `read_polars`,
+  `read_astropy`, `scan`, `scan_torch`, `reader`, and `where=` and `rows=`
+  reads. 1.4.0 raised a bare `RuntimeError`. `TruncatedFITSError` is a
+  `RuntimeError`, and its message still contains "Invalid table geometry".
+- A cutout (`read_subset`) of a tile-compressed image whose tiles run past
+  the end of the file raises `TruncatedFITSError`, as a cutout of an
+  uncompressed image does. 1.4.0 returned the cutout when the tiles it
+  needed were whole.
+- A read through an open handle (`torchfits.open`) that follows a failed
+  read of the same bytes reads the file again. This happens when a file is
+  rewritten in place while the handle has it open, or when a network file
+  system fails a read once. 1.4.0 could return the bytes the failed read
+  left, without an error, or fail the next read of the bytes that follow.
+- An edit made in place (`write_subset`, `update_header`, row edits) that
+  fails on such a read, or partway through a long write (a full disk),
+  changes only the bytes it wrote before the failure; it still raises. 1.4.0
+  could also overwrite the rest of the 2880-byte record the edit failed in,
+  with the bytes the failed read left or bytes read from the wrong place,
+  when it closed the file.
+- An edit made in place (`update_header`, `write_checksums`, row and
+  column edits) of an HDU whose data unit is cut short raises
+  `TruncatedFITSError` and leaves the file unchanged; an edit of an HDU
+  before it is made. 1.4.0 made the edit, or raised, and in either case
+  could write zeros for the missing bytes, out of place, when it closed the
+  file: a cut table then read without an error, with zeros for the rows it
+  had lost.
+
+**Errors**
+
+- A `vos:` or `vault:` transfer, or the node lookup before it, that makes no
+  progress for `TORCHFITS_HTTP_TIMEOUT` seconds (default 120) is abandoned
+  and retried. Dropped connections, timeouts and `5xx` answers are retried
+  like those of other sources, and what still fails raises
+  `TransientFetchError` naming the URI and the host. A missing node raises
+  `FileNotFoundError` and a refused credential `SourceAuthError` (a
+  `PermissionError`). 1.4.0 raised the `vos` client's or cadcutils' own
+  exception, or waited on cadcutils' own retries, which take many minutes
+  on a dead service.
+- `write_subset` on a zip-, pack- or LZH-compressed file raises
+  `ValueError` naming the compression, as `update_header` does; 1.4.0
+  raised `RuntimeError("Failed to open FITS file")`. Reading such a file
+  raises `FITSFormatError`, still a `RuntimeError` and an `OSError`.
+- A destination that starts with `!` raises `ValueError` for the Parquet,
+  CSV, IPC, VOTable and PNG exports and in `torchfits convert` (exit 3), as
+  it already did for FITS writers. 1.4.0 wrote a file whose name began with
+  `!`. Pass `overwrite=True` to replace a file.
+- `table.writer(compress=...)` checks its target when it is created, as
+  every writer does, and refuses a `.bz2` name, which CFITSIO cannot write.
+- A variable-length column in an ASCII table raises `ValueError` before
+  anything is written.
+- Row edits (`append_rows`, `insert_rows`, `update_rows`, `delete_rows`,
+  `rename_columns`, `drop_columns`) on a `.gz`, `.bz2`, zip, pack or LZH
+  file raise `ValueError` naming the compression, as `update_header` does.
+- A table stream batch whose variable-length cells do not fit the column's
+  dtype raises `TypeError` naming the column. 1.4.0 checked only the first
+  non-empty cell, and stored 2.5 as 2 in an `int16` column.
 
 ---
 
@@ -178,7 +747,7 @@ show. Tests marked `performance` (`test_scale_large.py`) run with
 | In-place image section updates | Supported | `write_subset()` on uncompressed images: inverse scaling, checksum refresh, `atomic=True` for a published copy | `test_write_subset.py::test_box_update_matches_rewrite`<br>`test_write_subset.py::test_checksums_stay_valid_without_full_recompute`<br>`test_write_subset.py::test_atomic_copy_on_write` |
 | Random groups (`GROUPS = T`, UVFITS) | Supported | `read(path, hdu=0)` returns `RandomGroups`; `open()`, `read_shape()`, `read_hdu_type()` and `torchfits info` describe it; `write()` writes a `RandomGroups` (or an opened UVFITS `HDUList`) that passes fitsverify. See [Random groups](api-core-io.md#random-groups) | `test_random_groups.py::test_read_returns_random_groups`<br>`test_random_groups.py::test_scaled_integer_groups_and_blank`<br>`test_random_groups.py::test_open_lists_a_groups_hdu`<br>`test_random_groups.py::test_write_round_trips_a_read_uvfits`<br>`test_random_groups.py::test_write_an_opened_uvfits_with_its_extensions` |
 | Binary tables, every `TFORM` type (`L X B I J K A E D C M`) | Supported | Scalar, vector and N-D (`TDIMn`) cells; scaled columns (`TSCAL`/`TZERO`) and `TNULL` | `test_table_bit_read.py::test_bit_column_roundtrip`<br>`test_table_vla_heap_decode.py::test_logical_cells_and_theap_gap`<br>`test_fits_schema.py::test_complex_tform_schema_and_bignum_repeat`<br>`test_table_tdim_cells.py::test_write_nd_cells_emits_tform_and_tdim`<br>`test_identity_scaled_tnull.py::test_schema_matches_read_for_identity_scaled_tnull` |
-| ASCII tables | Supported | Read on every path and written with `table_type="ascii"` (finite scalars only) | `test_cli_convert_fits.py::test_convert_fits_ascii_table`<br>`test_write_header_conformance.py::test_ascii_table_of_finite_scalars_still_writes`<br>`test_cfitsio_backports.py::test_ascii_string_column_ignores_narrower_tdisp` |
+| ASCII tables | Supported | Read on every path and written with `table_type="ascii"` (scalars; a null is its column's `TNULLn` text) | `test_cli_convert_fits.py::test_convert_fits_ascii_table`<br>`test_ascii_table_null_write.py::test_read_then_write_under_the_source_header_keeps_nulls`<br>`test_write_header_conformance.py::test_ascii_table_of_finite_scalars_still_writes`<br>`test_cfitsio_backports.py::test_ascii_string_column_ignores_narrower_tdisp` |
 | `XTENSION = 'A3DTABLE'` / `'3DTABLE'` | Supported | Read as a binary table on every path | `test_a3dtable.py::test_type_and_metadata`<br>`test_a3dtable.py::test_table_reads_match_bintable` |
 | Variable-length arrays (`P` and `Q` descriptors) | Supported | Read on every path; writers switch to 64-bit `Q` when a heap passes 2 GiB (or on request with `1QJ`) | `test_table_vla_q_descriptors.py::test_q_column_reads_on_every_path`<br>`test_table_vla_q_descriptors.py::test_write_keeps_schema_q_descriptor`<br>`test_table_vla_q_descriptors.py::test_append_and_insert_rows_on_q_column`<br>`test_scale_large.py::test_vla_heap_past_2_gib_writes_q_descriptors` |
 | String arrays (`TFORM = 'nA'` with `TDIM`) | Supported | `shape_cells=True` reads nested lists of strings / `uint8` cells; written from `(N, ...)` string arrays; `TDIM` survives an Arrow round trip. See [N-D cells](api-tables.md#n-d-cells-tdim) | `test_table_tdim_cells.py::test_tnull_and_string_tdim_columns`<br>`test_table_tdim_cells.py::test_fits_arrow_fits_round_trip_keeps_tdim` |
@@ -214,9 +783,9 @@ Timings for these cases are in
 | Image HDU larger than 4 GiB | 4.46 GB int16 primary + extension past the 4 GiB offset | extension read, cutout at the last pixel, `write_checksums` and `verify_checksums` work |
 | Image with more than 2^31 pixels | 2.15 GB uint8, `mmap=True` and `False` | full read at peak RSS ≈ image size |
 | Tile compression of a > 2 GiB image | `torchfits compress --algorithm RICE_1` / `decompress` | peak RSS ≈ image size + 0.2 GB |
-| Table with more than 2^31 rows | 2^31 + 1000 one-byte rows | `row_slice` / `rows=` / `start_row` at the end, `where=` over every row; `scan(where=)` at 0.3 GB RSS |
-| Table larger than 4 GiB | 600 M rows × 12 bytes (7.2 GB) | last-row reads; full `scan` / `scan_torch` at 0.2–0.3 GB RSS |
-| Streaming write across 2^31 rows | `table.writer()` in 16 Mi-row batches, then `append_rows`, checksums | peak RSS 0.3 GB |
+| Table with more than 2^31 rows | 2^31 + 1000 one-byte rows | `row_slice` / `rows=` / `start_row` at the end, `where=` and `scan(where=)` over every row |
+| Table larger than 4 GiB | 600 M rows × 12 bytes (7.2 GB) | last-row reads, `scan` of the last rows, `where=` on a trailing slice |
+| Streaming write across 2^31 rows | `table.writer()` in 16 Mi-row batches, then `append_rows`, checksums | rows past 2^31 and the appended rows read back; checksums verify |
 | Variable-length heap past 2 GiB | 17 × 128 MiB `PJ` cells: `table.write`; `table.writer()` and `append_rows` crossing 2 GiB | written with `Q` descriptors; widening a 2 GiB `P` table to `Q` mid-stream or on append rewrites its heap once |
 | Streaming image write past 4 GiB | `image.writer()`: 33,000 × 32,768 `float32` (4.3 GB) in 512-row bands; the same mosaic with `compress="RICE_1"` | peak RSS 0.14 GB above the interpreter's (one 64 MB band in flight) |
 | Tile-compressed table past 2^31 rows | `table.writer(compress=True)`: 2^31 + 5 one-byte rows in 16 Mi-row batches | 9.4 MB `ZTABLE` at 0.6 GB peak RSS; rows past 2^31 decode only their tiles |
@@ -238,11 +807,10 @@ materialized:
   cache (`TORCHFITS_RANGE_CACHE_BYTES`, 256 MiB by default), never the
   whole file.
 - `table.read(where=)` and `table.read_torch(where=)` keep the matching rows
-  only. `read_torch` scans one row window (about 64 MB) at a time, natively
-  where it can (only the matching rows are gathered), else reading and
-  masking the window:
-  `where=` over a 2.1 GB one-byte column peaks at 0.26 GB RSS, and a 10%
-  match on a 1.2 GB table at 0.5 GB.
+  only. `read_torch` scans one row window at a time, natively where it can
+  (only the matching rows are gathered), else reading and masking the
+  window. The window is 64 MiB of rows, clamped to 65,536-4,194,304 rows,
+  so a 1-byte column of 2.1 billion rows is scanned 4 MiB at a time.
 - `FitsTableDataset` loads the table at construction; `lazy=True` keeps
   `cache_blocks × block_rows` rows per process (per `DataLoader` worker). With
   4 workers over a 5 M-row table: ~100 MB PSS per worker eager (copy-on-write
@@ -291,13 +859,13 @@ variables are listed with their effect under
 | `cache_capacity=` (read cache) | `10` results | Repeated reads of the same small HDU are served from memory; entries are dropped when the file changes, and `0` turns the cache off. |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` descriptors | Raw descriptors kept open across reads. Unbounded retention starved every other library in the process (measured: 90 reads at `RLIMIT_NOFILE=64` held all 64 descriptors). Up to 8 table readers per thread are cached on top. |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | 64 MiB | Header offsets of visited HDUs (8 bytes each), so reaching HDU *n* of a 10,000-HDU file does not walk *n* - 1 headers again. |
-| `where=` window (`read_torch`) | ~64 MB of rows | Bounds peak memory of a filtered read to the matching rows plus one window (a 2.1 GB column peaks at 0.26 GB RSS). |
+| `where=` window (`read_torch`) | 64 MiB of rows, clamped to 65,536-4,194,304 rows | Bounds peak memory of a filtered read to the matching rows plus one window (4 MiB for a 1-byte column). |
 
 ### Threads
 
 | Setting | Default | Why |
 |---|---|---|
-| `TORCHFITS_NUM_THREADS` | the CPUs the process may use (on Linux the affinity mask and cgroup CPU quota, so a container's share, not its node's), capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores. One pool per process, which CLI `-J` shares instead of multiplying threads; torchfits' datasets cap it in each `DataLoader` worker at that worker's share of the CPUs. |
+| `TORCHFITS_NUM_THREADS` | the CPUs the process may use (on Linux the affinity mask and cgroup CPU quota, so a container's share, not its node's), capped at 64 | Sizes the one native pool for column decode, row filters, byte swaps and tile (de)compression; tile coding scales with cores. One pool per process, which CLI `-J` shares instead of multiplying threads; torchfits' datasets cap it in each `DataLoader` worker at that worker's share of the CPUs, and [`set_num_threads()`](api-core-io.md#threads) lowers the cap at run time. |
 | CLI `-j` / `--jobs` | `0` = all cores | Intra-file threads for one file at a time. Output does not depend on it (byte-identical compressed files). |
 | CLI `-J` / `--file-jobs` | `0` = all cores when 2+ files, else 1 | Files are independent; each worker caps PyTorch to one intra-op thread so the two knobs do not oversubscribe. |
 
@@ -319,6 +887,6 @@ variables are listed with their effect under
 | Setting | Default | Why |
 |---|---|---|
 | `overwrite=` | `False` | An existing file is never replaced by accident. |
-| Atomic publish | always | Every write goes to a temp file renamed into place when complete, so a failure or Ctrl-C never leaves a partial file. |
+| Atomic publish | always | Every whole-file write goes to a temp file renamed into place when complete, so a failure or Ctrl-C never leaves a partial file. Edits made in place are listed under [Atomic writes](api-core-io.md#atomic-writes). |
 | `TORCHFITS_FSYNC` | unset | Atomic but not synced: an `fsync` per write costs a disk flush; set it to `1` for durability against power loss. |
 | `checksum=` | `False` | `DATASUM` / `CHECKSUM` cost a pass over the data; opt in when the file is archived or shared. |

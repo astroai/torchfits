@@ -6,8 +6,13 @@ caches stay valid -- where ``key`` is the source's canonical, secret-free URI.
 Beside an entry live its hidden sidecar ``.<name>.json`` (source URI, the
 version it was fetched at, size, pin flag; its mtime is the LRU clock), its
 lock ``.<name>.lock`` and, while a transfer runs, ``<name>[.<host>].partial``
-plus ``.partial.meta`` (resume validators). An entry is identified by its
-source URI and validated against the source version recorded in the sidecar.
+plus ``.partial.meta`` (resume validators), or for a ``vos`` transfer the
+``.<partial name>.work`` directory of its attempts (``_sources.base.work_root``).
+An entry is identified by its source URI and validated against the source
+version recorded in the sidecar; a filesystem copy is validated by its own
+size and mtime (stamped with the source's, see :func:`file_entry_is_current`),
+and a small FITS one has no sidecar unless pinned and no lock file of its own
+(:func:`fill_small_file`).
 
 Tiers. The *shared* tier is :func:`torchfits.cache.remote_cache_root`
 (``TORCHFITS_REMOTE_CACHE`` or ``$TORCHFITS_CACHE_DIR/remote``): it persists
@@ -15,7 +20,8 @@ across jobs and may sit on a shared filesystem. The node-local *fast* tier is
 ``TORCHFITS_LOCAL_CACHE`` or, when unset, auto-detected: ``$SLURM_TMPDIR``, the
 per-job ``$TMPDIR`` under PBS/LSF/SGE, or CANFAR's ``/scratch``. With a local
 tier, a fetch lands in the shared tier once and is copied to the local tier;
-reads use the local copy. ``TORCHFITS_LOCAL_CACHE=off`` disables it.
+reads use the local copy. A filesystem source is copied to the local tier
+only. ``TORCHFITS_LOCAL_CACHE=off`` disables it.
 
 Safety. A transfer writes a partial file under an exclusive ``flock`` on the
 entry, so one process per node fetches and every other waits and then reuses
@@ -34,17 +40,15 @@ and never fetches.
 
 from __future__ import annotations
 
-import bz2
 import errno
 import fnmatch
-import gzip
 import hashlib
 import io
 import json
 import logging
 import os
 import secrets
-import socket
+import stat as stat_module
 import threading
 import time
 import urllib.parse
@@ -61,10 +65,11 @@ except ImportError:  # e.g. Windows: isolation comes from unique temp names
     _fcntl = None  # type: ignore[assignment]
 
 from torchfits import _posix
+from torchfits._compression import WRAPPER_MAGIC, open_wrapped, wrapper_of
 from torchfits._fits_structure import FITS_BLOCK, FITS_CARD
 from torchfits._fits_structure import FitsStructureError as _FitsStructureError
 from torchfits._fits_structure import hdu_data_size as _hdu_data_size
-from torchfits._fits_structure import walk_fits_hdus as _walk_fits_hdus
+from torchfits._fits_structure import walk_fits_hdus
 from torchfits._sources import base as _base
 from torchfits._sources.base import (
     CacheFullError,
@@ -105,6 +110,12 @@ _SIZE_UNITS = {
     "TB": 1024**4,
     "TIB": 1024**4,
 }
+
+
+def _walk_fits_hdus(handle: Any, size: int | None) -> int:
+    """Walk a downloaded body: with no length to check against, a tail that
+    is the start of ``XTENSION=`` was cut short, not padded with junk."""
+    return walk_fits_hdus(handle, size, cut_header_prefix=True)
 
 
 def parse_size(text: str | int | None) -> int | None:
@@ -425,9 +436,7 @@ def lock_path(entry: Path) -> Path:
     return entry.parent / f".{entry.name}.lock"
 
 
-_HOST_TOKEN = "".join(
-    c if c.isalnum() or c in "-_" else "_" for c in socket.gethostname()
-)[:64]
+_HOST_TOKEN = _base.HOST_TOKEN
 
 
 def partial_path(entry: Path) -> Path:
@@ -470,6 +479,9 @@ def _lockless(entry: Path) -> bool:
 
 
 _LOCK_FLAGS = os.O_CREAT | os.O_RDWR | _base.O_NOFOLLOW | _base.O_CLOEXEC
+_NEW_FILE_FLAGS = (
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _base.O_NOFOLLOW | _base.O_CLOEXEC
+)
 _thread_locks: dict[str, threading.Lock] = {}
 _thread_locks_guard = threading.Lock()
 
@@ -624,17 +636,9 @@ def _unlink(path: str | Path) -> None:
 # --------------------------------------------------------------------------
 # Payload validation (complete FITS, DATASUM).
 
-# Leading bytes of a body CFITSIO can open: a FITS primary header, or a
-# whole-file compression wrapper it decompresses (gzip, bzip2, Unix compress,
-# pack, pkzip).
-FITS_PAYLOAD_MAGIC = (
-    b"SIMPLE  =",
-    b"\x1f\x8b",
-    b"BZh",
-    b"\x1f\x9d",
-    b"\x1f\x1e",
-    b"PK\x03\x04",
-)
+# Leading bytes of a FITS body: a primary header, or a whole-file compression
+# wrapper (not an HTML error page).
+FITS_PAYLOAD_MAGIC = (b"SIMPLE  =", *WRAPPER_MAGIC)
 
 
 def looks_like_fits_payload(path: Path) -> bool:
@@ -643,7 +647,30 @@ def looks_like_fits_payload(path: Path) -> bool:
             head = handle.read(9)
     except OSError:
         return False
-    return any(head.startswith(magic) for magic in FITS_PAYLOAD_MAGIC)
+    return head.startswith(FITS_PAYLOAD_MAGIC)
+
+
+@contextmanager
+def _open_fits_body(path: Path, head: bytes) -> Iterator[Any]:
+    """Yield the decompressed stream of a gzip/bzip2/pkzip *path*, else ``None``.
+
+    *head* is the file's leading bytes; a zip yields its first member.
+    """
+    wrapper = wrapper_of(head)
+    if wrapper == "zip":
+        with zipfile.ZipFile(path) as archive:
+            members = archive.infolist()
+            if not members:
+                raise _FitsStructureError("empty zip archive")
+            with archive.open(members[0]) as stream:
+                yield stream
+        return
+    unwrapped = open_wrapped(path, wrapper)
+    if unwrapped is None:
+        yield None
+        return
+    with unwrapped:
+        yield unwrapped
 
 
 def verify_fits_payload(path: Path, *, framed: bool) -> None:
@@ -664,23 +691,12 @@ def verify_fits_payload(path: Path, *, framed: bool) -> None:
     if framed:
         return
     try:
-        if head.startswith(b"\x1f\x8b") or head.startswith(b"BZh"):
-            opener: Any = gzip.open if head.startswith(b"\x1f\x8b") else bz2.open
-            with opener(path, "rb") as stream:
+        with _open_fits_body(path, head) as stream:
+            if stream is not None:
                 _walk_fits_hdus(stream, None)
                 while stream.read(1 << 20):
                     pass
-            return
-        if head.startswith(b"PK\x03\x04"):
-            with zipfile.ZipFile(path) as archive:
-                members = archive.infolist()
-                if not members:
-                    raise _FitsStructureError("empty zip archive")
-                with archive.open(members[0]) as stream:
-                    _walk_fits_hdus(stream, None)
-                    while stream.read(1 << 20):
-                        pass
-            return
+                return
     except (EOFError, OSError, zlib.error, zipfile.BadZipFile) as exc:
         raise _FitsStructureError(
             f"compressed stream is incomplete or corrupt ({exc})"
@@ -732,15 +748,31 @@ def _ones_complement_sum(handle: Any, offset: int, length: int) -> int:
 
 
 def check_datasums(path: Path) -> str:
-    """``"ok"`` / ``"absent"`` / ``"not-fits"``; raise IntegrityError on mismatch.
+    """``"ok"`` / ``"absent"`` / ``"not-fits"`` / ``"unchecked"``; raise
+    IntegrityError on mismatch.
 
     Every HDU whose header carries a non-blank ``DATASUM`` has its data unit
-    (with its fill to the 2880-byte record) summed and compared.
+    (with its fill to the 2880-byte record) summed and compared. A gzip,
+    bzip2 or pkzip body is decompressed first (``"not-fits"`` when it holds
+    no FITS); one compressed otherwise (Unix compress, pack, LZH) is
+    ``"unchecked"``.
     """
     with open(path, "rb") as handle:
-        if not handle.read(9).startswith(b"SIMPLE  ="):
-            return "not-fits"
-        return _check_datasums_handle(handle, os.fstat(handle.fileno()).st_size)
+        head = handle.read(9)
+        if head.startswith(b"SIMPLE  ="):
+            return _check_datasums_handle(handle, os.fstat(handle.fileno()).st_size)
+    try:
+        with _open_fits_body(path, head) as stream:
+            if stream is None:
+                return "not-fits" if wrapper_of(head) is None else "unchecked"
+            if not stream.read(9).startswith(b"SIMPLE  ="):
+                return "not-fits"
+            # Unknown decompressed size: the walk stops at the last HDU.
+            return _check_datasums_handle(stream, 1 << 62)
+    except (EOFError, zlib.error, zipfile.BadZipFile) as exc:
+        raise _FitsStructureError(
+            f"compressed stream is incomplete or corrupt ({exc})"
+        ) from exc
 
 
 def _check_datasums_handle(handle: Any, size: int) -> str:
@@ -793,10 +825,12 @@ _verified: dict[str, tuple[int, int]] = {}
 _verified_lock = threading.Lock()
 
 
-# Entries are only ever created, replaced (rename) or removed -- never
-# rewritten in place -- so while a tier directory's own (inode, mtime) is
-# unchanged, no entry in it changed either. Warm epochs check that once per
-# directory and second instead of stat-ing every file.
+# torchfits only ever creates, replaces (rename) or removes entries, never
+# rewrites one in place, so while a tier directory's own (inode, mtime) is
+# unchanged, no entry in it was replaced or removed. Warm epochs check that
+# once per directory and second instead of stat-ing every file. Another
+# program can still cut an entry short in place; datasets._read_item then
+# resolves it again when its read fails (GitHub #298).
 _DIR_RECHECK_S = 1.0
 _dir_sigs: dict[str, tuple[tuple[int, int] | None, float]] = {}
 # Entry -> (its directory, the directory signature under which it was last
@@ -839,8 +873,9 @@ def quietly_verified(dest: Path | str) -> bool:
     """:func:`is_verified`, without the ``stat`` while *dest*'s directory has
     not changed since the entry was last found unchanged (see
     :func:`_dir_sig`): one ``stat`` of the directory a second, not one per
-    entry. An entry removed in that second is still answered verified; its
-    reader then fails to open it and resolves it again."""
+    entry. An entry removed in that second, or cut short in place at any
+    time, is still answered verified; its reader then fails to read it and
+    resolves it again."""
     key = os.fspath(dest)
     quiet = _quiet_since.get(key)
     if quiet is not None and _dir_sig(quiet[0]) == quiet[1]:
@@ -1009,17 +1044,21 @@ _touched: dict[str, float] = {}
 
 
 def touch(entry: Path | str) -> None:
-    """Mark *entry* recently used (sidecar mtime), at most once a minute."""
+    """Mark *entry* recently used, at most once a minute: its sidecar's
+    mtime, or a bare entry's access time (its mtime is the version stamp of
+    a filesystem copy, see :func:`file_entry_is_current`)."""
     now = time.monotonic()
     key = os.fspath(entry)
     last = _touched.get(key)
     if last is not None and now - last < _TOUCH_INTERVAL:
         return
     _touched[key] = now
-    path = Path(key)
-    side = sidecar_path(path)
+    side = sidecar_path(Path(key))
     try:
-        os.utime(side if side.exists() else path)
+        if side.exists():
+            os.utime(side)
+        else:
+            os.utime(key, ns=(time.time_ns(), os.stat(key).st_mtime_ns))
     except OSError:
         pass
 
@@ -1056,7 +1095,7 @@ def list_entries(tier: Tier) -> list[EntryInfo]:
         except OSError:
             continue
         entry = Path(item.path)
-        last_used = st.st_mtime
+        last_used = st.st_atime  # a bare entry's clock (see touch)
         meta: dict[str, Any] = {}
         if f".{item.name}.json" in names:  # no failed open per bare entry
             meta = read_sidecar(entry)
@@ -1090,7 +1129,12 @@ def tier_usage(tier: Tier) -> int:
     except OSError:
         return 0
     for item in scan:
-        if item.name.startswith(".") or len(item.name) < 33:
+        if item.name.startswith("."):
+            # A vos download's attempts (_base.work_root) hold its partial.
+            if item.name.endswith(_base.WORK_SUFFIX):
+                total += _base.tree_bytes(item.path)
+            continue
+        if len(item.name) < 33:
             continue
         try:
             if item.is_file(follow_symlinks=False):
@@ -1183,6 +1227,7 @@ def set_pinned(entry: Path, pinned: bool) -> None:
 def _cleanup_partial(tmp: Path) -> None:
     tmp.unlink(missing_ok=True)
     Path(str(tmp) + ".meta").unlink(missing_ok=True)
+    _base.remove_work_root(tmp)
 
 
 # fetch_with_retries() installs a per-thread hook here that every
@@ -1216,7 +1261,7 @@ def _validate_payload(
         raise OSError(f"{shown}: download produced no file") from None
     with handle:
         head = handle.read(9)
-        magic = any(head.startswith(m) for m in FITS_PAYLOAD_MAGIC)
+        magic = head.startswith(FITS_PAYLOAD_MAGIC)
         plain = head.startswith(b"SIMPLE  =")
         if source.require_fits_magic and not magic:
             # A 200 error page (CDN outage, login wall, quota notice) is
@@ -1628,7 +1673,12 @@ def copy_between_tiers(
 
 
 def upstream_for(key: str, dest: Path) -> Path | None:
-    """The shared-tier entry backing a local-tier *dest*, if tiers apply."""
+    """The shared-tier entry backing a local-tier *dest*, if tiers apply.
+
+    Never for a filesystem source: it already sits on the shared filesystem,
+    and a second copy in the shared tier is only a slower first stage."""
+    if key.startswith("file://"):
+        return None
     managed = tiers()
     if len(managed) < 2 or not _same_dir(dest.parent, managed[0].root):
         return None
@@ -1679,6 +1729,10 @@ def fill(
 
 def entry_is_complete_for(source: Source, entry: Path) -> bool:
     """A cached *entry* is usable for *source* (complete; current for files)."""
+    from torchfits._sources.fs import FileSource
+
+    if isinstance(source, FileSource):
+        return file_entry_is_current(source.path, entry)
     # An entry this process proved complete and that has not changed since
     # (one stat) needs no magic read: warm stage() hits were paying one.
     if not is_verified(entry) and (
@@ -1686,21 +1740,181 @@ def entry_is_complete_for(source: Source, entry: Path) -> bool:
     ):
         if not entry_is_complete(entry):
             return False
-    from torchfits._sources.fs import FileSource
+    return True
 
-    if isinstance(source, FileSource):
-        # Filesystem versions cost one stat: always revalidate.
-        recorded = SourceVersion.from_json(read_sidecar(entry).get("version"))
+
+def _same_mtime(entry: os.stat_result, source_ns: int) -> bool:
+    """*entry*'s mtime is *source_ns* as the entry's filesystem stored it.
+
+    Exact, unless that filesystem keeps only microseconds or whole seconds:
+    then the stamp is the source's mtime truncated to that unit. Whether it
+    does shows in the entry's atime, which :func:`stamp_mtime` takes from
+    the clock and the filesystem truncates alike. Where it keeps finer
+    times, a whole-second stamp is another version: the source was
+    rewritten within that second.
+    """
+    entry_ns = entry.st_mtime_ns
+    if entry_ns == source_ns:
+        return True
+    for unit in (1_000, 1_000_000_000):
+        if (
+            entry.st_atime_ns % unit == 0
+            and entry_ns % unit == 0
+            and entry_ns == source_ns - source_ns % unit
+        ):
+            return True
+    return False
+
+
+def _source_unchanged(entry: os.stat_result, src: os.stat_result) -> bool:
+    """*src* has the size and mtime stamped on *entry*, and its inode last
+    changed before *entry* was written or last marked used.
+
+    Size and mtime alone (rsync's quick check) miss a different file put in
+    the source's place with the same size and mtime: ``cp -p``, ``rsync -t``
+    and ``tar x`` keep the mtime, and FITS files of one shape share a size.
+    Such a file still gets a new inode change time, not earlier than the
+    copy's. The times tick with the kernel's coarse clock, so equal times
+    mean the source changed in the tick the copy was stamped in: changed,
+    as far as the times tell. :func:`~torchfits._sources.fs.stamp_mtime`
+    moves a new copy's time past its source's, so an unchanged source is
+    still a hit. Both times come from the stat calls the check makes anyway.
+    """
+    return (
+        entry.st_size == src.st_size
+        and _same_mtime(entry, src.st_mtime_ns)
+        and src.st_ctime_ns < entry.st_ctime_ns
+    )
+
+
+def file_entry_is_current(path: str, entry: Path | str) -> bool:
+    """A filesystem copy is current while its source is unchanged since the
+    copy (:func:`_source_unchanged`): every copy is stamped with the
+    source's mtime and published by a rename, so this costs two ``stat``
+    calls and no sidecar. A vanished source keeps serving its copy."""
+    try:
+        st = os.stat(entry)
+    except OSError:
+        return False
+    try:
+        src = os.stat(path)
+    except OSError:
+        return True
+    return _source_unchanged(st, src)
+
+
+def fill_small_file(
+    source: Source,
+    dest: Path,
+    *,
+    limit: int,
+    pinned: bool = False,
+    progress: Progress | None = None,
+) -> bool | None:
+    """Copy a filesystem file of at most *limit* bytes into *dest* without
+    the entry lock: ``True`` when copied, ``False`` when *dest* already holds
+    it, ``None`` for the regular path (:func:`ensure`) -- a larger or
+    compressed file, an existing stale entry, or any failure, which that path
+    retries and reports.
+
+    The file is read whole, proven complete in memory, written under a name
+    unique to this thread, stamped with the source's mtime (its version, see
+    :func:`file_entry_is_current`) and renamed into place: concurrent copies
+    of one file each publish a complete entry, and the last rename wins. No
+    lock file and, unless *pinned*, no sidecar for a FITS file: on APFS each
+    was a file creation as costly as the copy itself (#297). Another file's
+    copy records its source, as its name (``.fits`` for a source without a
+    suffix) does not tell it from a broken FITS copy.
+    """
+    from torchfits._sources.fs import FileSource, _version_of, stamp_mtime
+
+    assert isinstance(source, FileSource)
+    started = time.perf_counter()
+    try:
+        fd = _posix.open(source.path, os.O_RDONLY | _base.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if st.st_size > limit or not stat_module.S_ISREG(st.st_mode):
+            return None
         try:
-            current = source.stat()
-        except OSError:
-            return recorded is not None  # source gone: keep serving the copy
-        return current.matches(recorded)
+            have = os.stat(dest)
+        except FileNotFoundError:
+            have = None
+        if have is not None:
+            if _source_unchanged(have, st):
+                return False
+            return None  # stale: replaced (with its sidecar) under the lock
+        data = _posix.pread(fd, st.st_size + 1, 0)
+        while len(data) < st.st_size + 1:
+            more = _posix.pread(fd, st.st_size + 1 - len(data), len(data))
+            if not more:
+                break
+            data += more
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) != st.st_size or (
+        data[:9] != b"SIMPLE  =" and data.startswith(FITS_PAYLOAD_MAGIC)
+    ):
+        return None  # changing underneath, or compressed: the regular path
+    tmp = Path(f"{dest}.{os.getpid()}.{threading.get_ident():x}.partial")
+    try:
+        _, datasum = _validate_payload(
+            source, tmp, FetchResult(framed=True, payload=data)
+        )
+    except OSError:
+        return None
+    try:
+        out = _posix.open(tmp, _NEW_FILE_FLAGS, 0o644)
+    except OSError:
+        return None
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(out, view) :]
+            stamp_mtime(out, tmp, st.st_mtime_ns, st.st_ctime_ns)
+            if _base.durable():
+                os.fsync(out)
+        finally:
+            os.close(out)
+        now = os.stat(source.path)
+        if (now.st_size, now.st_mtime_ns, now.st_ino) != (
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ino,
+        ):
+            raise OSError("changed while being copied")
+        os.replace(tmp, dest)
+    except OSError:
+        _unlink(tmp)
+        return None
+    meta = _entry_meta(
+        source,
+        FetchResult(framed=True, version=_version_of(st)),
+        st.st_size,
+        datasum,
+        pinned=pinned,
+    )
+    if pinned or datasum == "not-fits":
+        write_sidecar(dest, meta, fresh=True)
+    _fresh.entry = (str(dest), _mark_verified(dest), meta)
+    count("remote_misses")
+    _record_fetch(source, st.st_size, time.perf_counter() - started)
+    if progress is not None:
+        progress(st.st_size)
     return True
 
 
 def revalidate(source: Source, entry: Path) -> bool:
     """True when *entry* still holds the source's current version."""
+    from torchfits._sources.fs import FileSource
+
+    if isinstance(source, FileSource):
+        return file_entry_is_current(source.path, entry)
     recorded = SourceVersion.from_json(read_sidecar(entry).get("version"))
     if recorded is None:
         return False
@@ -1762,15 +1976,6 @@ def remove_entry_locked(entry: Path) -> None:
     with _verified_lock:
         _verified.pop(str(entry), None)
         _quiet_since.pop(str(entry), None)
-
-
-def find_cached(key: str) -> Path | None:
-    """The fastest tier's complete entry for *key*, if any."""
-    for tier in tiers():
-        entry = entry_path(key, tier.root)
-        if entry.is_file():
-            return entry
-    return None
 
 
 def match_entries(

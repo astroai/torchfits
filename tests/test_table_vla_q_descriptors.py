@@ -149,3 +149,28 @@ def test_q_column_moves_to_device(q_table):
         isinstance(t, torch.Tensor) and t.device.type == "meta" for t in data["v"]
     )
     assert [t.shape[0] for t in data["v"]] == [len(r) for r in ROWS]
+
+
+@pytest.mark.parametrize(
+    "fmt, dtype, tnull",
+    [
+        ("1QJ", np.int32, -(2**31)),
+        ("1QB", np.uint8, 228),
+        ("1QK", np.int64, -(2**63)),
+    ],
+)
+@pytest.mark.parametrize("how", ["hdul.write", "torchfits.write"])
+def test_an_hdu_rewrite_keeps_a_q_columns_tnull(tmp_path, fmt, dtype, tnull, how):
+    # The rewrite writes 'P' descriptors (its heap is small) and dropped
+    # the TNULL with the 'Q' TFORM: the nulls read back as numbers.
+    src = str(tmp_path / "src.fits")
+    cells = [np.array([tnull, 3, 40], dtype), np.array([5], dtype)]
+    T.write(src, {"v": cells}, schema={"v": {"format": fmt, "null": tnull}})
+    out = str(tmp_path / "out.fits")
+    with torchfits.open(src) as hdul:
+        if how == "hdul.write":
+            hdul.write(out)
+        else:
+            torchfits.write(out, hdul)
+    assert torchfits.read_header(out, 1)["TNULL1"] == tnull
+    assert T.read(out).column("v").to_pylist() == [[None, 3, 40], [5]]

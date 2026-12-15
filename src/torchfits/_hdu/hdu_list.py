@@ -8,18 +8,17 @@ import threading
 from dataclasses import dataclass
 from collections.abc import Iterator
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, List, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Type, Union, cast
 
 from torchfits._io_engine.paths import (
-    cfitsio_base_path,
     guard_fits_path,
     is_cfitsio_network_url,
+    local_read_path,
 )
 
 from .._errors import FITSFileNotFoundError, HDUNotFoundError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from ._repr import render_html_table
-from .card import _reassemble_longstr_cards
 from .header import Header, merge_inherited
 
 if TYPE_CHECKING:
@@ -99,6 +98,15 @@ def _image_format(hdu: Any) -> str:
     return f"{dtype} ({codec})" if codec else dtype
 
 
+def _display_name(idx: int, hdu: Any) -> str:
+    """The ``info()`` name: ``EXTNAME``, else ``PRIMARY`` for HDU 0 and blank
+    for an unnamed extension (as astropy's ``info()``)."""
+    name = hdu.header.get("EXTNAME")
+    if name is not None:
+        return str(name)
+    return "PRIMARY" if idx == 0 else ""
+
+
 class HDUList:
     def __init__(
         self, hdus: Optional[List[Union[TensorHDU, TableHDU, TableHDURef]]] = None
@@ -125,12 +133,12 @@ class HDUList:
                 "modified HDUs with hdul.write(path, overwrite=True)."
             )
 
-        guard_fits_path(path)
+        path = guard_fits_path(path)
         # Network URLs are opened by CFITSIO; only local paths need exists().
         if (
             mode == "r"
             and not is_cfitsio_network_url(path)
-            and not os.path.exists(cfitsio_base_path(path))
+            and not os.path.exists(local_read_path(path))
         ):
             raise FITSFileNotFoundError(f"FITS file not found: {path}")
 
@@ -146,7 +154,6 @@ class HDUList:
             from torchfits import _core_api as core
             from torchfits.header_parser import fast_parse_header_cards
 
-            num_hdus = int(core.read_num_hdus(path))
             from torchfits._table.ztable import uncompressed_header_text
 
             hdu_infos = [
@@ -163,9 +170,7 @@ class HDUList:
                         else header_text
                     ),
                 )
-                for i, (hdu_type, header_text) in enumerate(
-                    core.read_hdu_listing(path, num_hdus)
-                )
+                for i, (hdu_type, header_text) in enumerate(core.read_hdu_listing(path))
             ]
 
             from .._io_engine.caches import _register_open_hdulist
@@ -175,17 +180,13 @@ class HDUList:
             primary_header: Header | None = None
             for info in hdu_infos:
                 i = info.index
-                # LONGSTRN '&'+CONTINUE chains are rejoined at construction
-                # (r4b-13 root fix): the core keeps the chain markers and
-                # detached CONTINUE cards verbatim, so without reassembly every
-                # >68-char string value read back truncated and every rewrite
-                # through this header corrupted it.
-                header = Header(_reassemble_longstr_cards(info.header))
+                # fast_parse_header_cards has joined the LONGSTRN chains, as
+                # for read_header: another pass would fuse a malformed orphan
+                # CONTINUE card into the card before it.
+                header = Header(info.header)
                 if inherit and i > 0:
                     if primary_header is None:
-                        primary_header = Header(
-                            _reassemble_longstr_cards(hdu_infos[0].header)
-                        )
+                        primary_header = Header(hdu_infos[0].header)
                     header = merge_inherited(primary_header, header)
 
                 hdu_type = info.type
@@ -279,7 +280,9 @@ class HDUList:
 
     def _not_found(self, key: Union[int, str]) -> HDUNotFoundError:
         where = self._source_path if self._source_path else "this HDUList"
-        return HDUNotFoundError.for_request(where, key, len(self._hdus))
+        return HDUNotFoundError.for_request(
+            where, key, len(self._hdus), negative_ok=True
+        )
 
     def __enter__(self) -> HDUList:
         return self
@@ -378,6 +381,16 @@ class HDUList:
                         # check skipped, so nothing about a table was ever
                         # validated.
                         hdu.read(row_slice=slice(0, 1))
+                elif type(hdu).__name__ == "GroupsHDU":
+                    from .groups import GroupsHDU
+
+                    groups = cast(GroupsHDU, hdu)
+                    if groups._data is not None or not groups._source_path:
+                        continue
+                    # Unread random groups: the data is decoded from the
+                    # source file on first use, so the file must still open.
+                    with open(local_read_path(groups._source_path), "rb"):
+                        pass
 
             return True
         except Exception:
@@ -422,17 +435,14 @@ class HDUList:
         lines.append("No.    Name         Type       Cards   Dimensions   Format")
 
         for idx, hdu in enumerate(self._hdus):
-            name = str(hdu.header.get("EXTNAME", "PRIMARY"))
+            name = _display_name(idx, hdu)
 
             if self._is_table_hdu(hdu):
                 hdu_type = "TableHDU"
             elif type(hdu).__name__ == "GroupsHDU":
                 hdu_type = "GroupsHDU"
             else:
-                if idx == 0 and name == "PRIMARY":
-                    hdu_type = "PrimaryHDU"
-                else:
-                    hdu_type = "ImageHDU"
+                hdu_type = "PrimaryHDU" if idx == 0 else "ImageHDU"
 
             cards = (
                 len(hdu.header._cards)
@@ -461,7 +471,7 @@ class HDUList:
     def _repr_html_(self) -> str:
         rows = []
         for idx, hdu in enumerate(self._hdus):
-            name = str(hdu.header.get("EXTNAME", "PRIMARY"))
+            name = _display_name(idx, hdu)
             if self._is_table_hdu(hdu):
                 hdu_type = "TableHDU"
                 dims = (
@@ -473,7 +483,7 @@ class HDUList:
                     "GroupsHDU"
                     if type(hdu).__name__ == "GroupsHDU"
                     else "PrimaryHDU"
-                    if idx == 0 and name == "PRIMARY"
+                    if idx == 0
                     else "ImageHDU"
                 )
                 dims = getattr(hdu, "_get_shape_str")()

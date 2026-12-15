@@ -33,7 +33,9 @@ on the real science frames of ``scripts/fetch_cfht_megacam_sample.sh``:
 - optional ``--inject-stars``: flux-recovery appendix on synthetic Moffat
   stars dropped onto a real CCD (off by default)
 
-Data: CFHT MegaCam, 40 CCDs per MEF, 4644x2112 int16, ~230 MB / file.
+Data: CFHT MegaCam (Canada-France-Hawaii Telescope) darks, biases and
+science exposures from the Canadian Astronomy Data Centre (CADC); 40 CCDs per
+MEF, 4644x2112 int16, ~230 MB / file.
 The default run reserves one dark exposure for the test set and skips cleanly
 when calibration frames are missing.
 
@@ -349,7 +351,7 @@ def _pair_loader(
     seed: int,
 ) -> Any:
     rng = np.random.default_rng(seed)
-    _ndim, shape = torchfits.read_shape(str(files[0]), hdus[0])
+    _bitpix, shape = torchfits.read_shape(str(files[0]), hdus[0])
     x_lim, y_lim = int(shape[-1]), int(shape[-2])
     cutouts: list[tuple[str, int, int, int, int]] = []
     for _ in range(n_pairs * n_patches):
@@ -497,7 +499,7 @@ def eval_science(
     the smoke cheap while exercising the exact same pipeline path.
     """
     rows: list[dict[str, Any]] = []
-    _ndim, shape = torchfits.read_shape(str(files[0]), 1)
+    _bitpix, shape = torchfits.read_shape(str(files[0]), 1)
     x_lim, y_lim = int(shape[-1]), int(shape[-2])
     for fi, path in enumerate(files):
         n_hdus = full_hdus if fi == 0 else other_hdus
@@ -542,7 +544,7 @@ def eval_dark(
     """
     rows: list[dict[str, Any]] = []
     for path in files:
-        _ndim, shape = torchfits.read_shape(str(path), 1)
+        _bitpix, shape = torchfits.read_shape(str(path), 1)
         x_lim, y_lim = int(shape[-1]), int(shape[-2])
         for hdu in range(1, max_hdus + 1):
             ccd = torchfits.read_subset(str(path), hdu, 0, 0, x_lim, y_lim).float()
@@ -611,7 +613,7 @@ def eval_astroscrappy(
 
     rows: list[dict[str, Any]] = []
     for fi, path in enumerate(files):
-        _ndim, shape = torchfits.read_shape(str(path), 1)
+        _bitpix, shape = torchfits.read_shape(str(path), 1)
         x_lim, y_lim = int(shape[-1]), int(shape[-2])
         n_hdus = first_hdus if fi == 0 else (other_hdus or first_hdus)
         for hdu in range(1, n_hdus + 1):
@@ -650,7 +652,7 @@ def noise_injection_probe(
     statistics are at least as harsh as bias statistics, so this is the
     uniform, harder test for either net. ``size > 0`` probes a square
     window instead of the full CCD (FAST mode)."""
-    _ndim, shape = torchfits.read_shape(str(science), hdu)
+    _bitpix, shape = torchfits.read_shape(str(science), hdu)
     x_lim, y_lim = int(shape[-1]), int(shape[-2])
     if size > 0:
         x_lim = min(x_lim, size)
@@ -683,7 +685,7 @@ def _inject_stars(
     appendix only quantifies recovery on KNOWN injected flux.
     """
     rng = np.random.default_rng(7)
-    _ndim, shape = torchfits.read_shape(str(science), hdu)
+    _bitpix, shape = torchfits.read_shape(str(science), hdu)
     x_lim, y_lim = int(shape[-1]), int(shape[-2])
     ccd = torchfits.read_subset(str(science), hdu, 0, 0, x_lim, y_lim).float()
     synth = ccd.clone()
@@ -753,7 +755,7 @@ def _render_gallery(
     except ImportError:
         print("skipping gallery figure: matplotlib not installed")
         return None
-    _ndim, shape = torchfits.read_shape(str(science), hdu)
+    _bitpix, shape = torchfits.read_shape(str(science), hdu)
     x_lim, y_lim = int(shape[-1]), int(shape[-2])
     ccd = torchfits.read_subset(str(science), hdu, 0, 0, x_lim, y_lim).float()
     mask = _cr_mask(ccd).bool()

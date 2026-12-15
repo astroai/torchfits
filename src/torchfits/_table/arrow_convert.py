@@ -10,7 +10,8 @@ if TYPE_CHECKING:
 
 # -- imported from the parent table module (resolved via bottom-of-file import) -----
 
-from .._table.utils import _fits_tform_is_bit, _parse_tform, _require_pyarrow  # noqa: E402
+from .._table.utils import _fits_tform_is_bit, _require_pyarrow  # noqa: E402
+from ..fits_schema import parse_tform  # noqa: E402
 
 # Dtypes supported by the torch buffer-protocol fast path. Tensor values keep
 # their explicit torch boundary; raw native columns use the string map below.
@@ -226,9 +227,18 @@ def _coerce_null_sentinel(value: "np.ndarray", sentinel: Any) -> Any:
 
 
 def _column_tnull_from_meta(
-    null_meta: Optional[dict[str, dict[str, str]]], name: str
+    null_meta: Optional[dict[str, dict[str, str]]],
+    name: str,
+    unsigned_dtypes: Optional[dict[str, str]] = None,
+    ascii_table: bool = False,
 ) -> Any:
-    """The column's TNULL in the decoded domain (raw TNULL, before TSCAL/TZERO)."""
+    """The column's TNULL in the decoded domain (raw TNULL, before TSCAL/TZERO).
+
+    *unsigned_dtypes* (the header's unsigned-convention columns, none for an
+    ASCII table) settles whether TZERO is a convention; without it the TFORM
+    and TZERO decide, as for a binary table. *ascii_table* reads a TNULLn
+    that is not an integer as the value its null fields read as.
+    """
     if not null_meta:
         return None
     field = null_meta.get(name)
@@ -241,6 +251,8 @@ def _column_tnull_from_meta(
         field.get("fits_tform"),
         field.get("fits_tscal"),
         field.get("fits_tzero"),
+        unsigned=None if unsigned_dtypes is None else name in unsigned_dtypes,
+        ascii_table=ascii_table,
     )
 
 
@@ -248,8 +260,7 @@ def _tform_code(tform: Any) -> Optional[str]:
     """TFORM repeat code (``A``, ``B``, ``X``, …) or None when unknown."""
     if not tform:
         return None
-    _vla, code, _repeat = _parse_tform(tform)
-    return code or None
+    return parse_tform(tform).code or None
 
 
 def _tform_is_scalar(tform: Any) -> bool:
@@ -260,11 +271,11 @@ def _tform_is_scalar(tform: Any) -> bool:
     """
     if not tform:
         return False
-    vla, code, repeat = _parse_tform(tform)
+    info = parse_tform(tform)
     return (
-        not vla
-        and repeat == 1
-        and code in {"L", "B", "I", "J", "K", "E", "D", "C", "M"}
+        not info.vla
+        and info.repeat == 1
+        and info.code in {"L", "B", "I", "J", "K", "E", "D", "C", "M"}
     )
 
 
@@ -335,7 +346,9 @@ def _decode_uint8_matrix_to_arrow(
             import pyarrow.compute as pc
 
             out = pc.cast(_pa_array(pa, byte_view), pa.string())
-            if np.any(arr[:, -1] == 32):
+            # A NUL-padded cell can hide blanks before its NULs ('ab \0').
+            last = arr[:, -1]
+            if np.any((last == 32) | (last == 0)):
                 out = pc.utf8_rtrim(out, characters=" \x00")
             return out
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
@@ -475,71 +488,6 @@ def _tensor_to_arrow_array(
         fits_tform=fits_tform,
         unsigned_dtype=unsigned_dtype,
     )
-
-
-def _column_value_to_arrow_array(
-    pa: Any,
-    value: Any,
-    decode_bytes: bool,
-    encoding: str,
-    strip: bool,
-    null_sentinel: Any = None,
-    *,
-    fits_tform: str | None = None,
-    unsigned_dtype: str | None = None,
-) -> Any:
-    """Convert one C++ table column value to a PyArrow array."""
-    import numpy as np
-
-    if _is_raw_column(value):
-        return _raw_column_to_arrow_array(
-            pa,
-            value,
-            decode_bytes,
-            encoding,
-            strip,
-            null_sentinel=null_sentinel,
-            fits_tform=fits_tform,
-            unsigned_dtype=unsigned_dtype,
-        )
-    if _is_torch_tensor(value):
-        return _tensor_to_arrow_array(
-            pa,
-            value,
-            decode_bytes,
-            encoding,
-            strip,
-            null_sentinel=null_sentinel,
-            fits_tform=fits_tform,
-            unsigned_dtype=unsigned_dtype,
-        )
-    if isinstance(value, np.ndarray):
-        return _numpy_to_arrow_array(
-            pa,
-            value,
-            decode_bytes,
-            encoding,
-            strip,
-            null_sentinel=null_sentinel,
-            fits_tform=fits_tform,
-            unsigned_dtype=unsigned_dtype,
-        )
-    if isinstance(value, list):
-        converted = []
-        for item in value:
-            if _is_torch_tensor(item):
-                t = item.detach()
-                if t.device.type != "cpu":
-                    t = t.cpu()
-                if not t.is_contiguous():
-                    t = t.contiguous()
-                converted.append(t.numpy())
-            else:
-                converted.append(item)
-        return _pa_array(pa, converted)
-    if _is_vla_tuple(value):
-        return _vla_tuple_to_arrow_array(pa, value, null_sentinel=null_sentinel)
-    return _pa_array(pa, value)
 
 
 # -- native raw-column and VLA helpers ---------------------------------------------
@@ -694,6 +642,7 @@ def _chunk_to_record_batch(
     apply_fits_nulls: bool = False,
     column_tforms: Optional[dict[str, str]] = None,
     unsigned_dtypes: Optional[dict[str, str]] = None,
+    ascii_table: bool = False,
 ) -> Any:
     import numpy as np
 
@@ -735,7 +684,9 @@ def _chunk_to_record_batch(
             for name in ordered_names:
                 value = chunk[name]
                 null_sentinel = (
-                    _column_tnull_from_meta(null_meta, name)
+                    _column_tnull_from_meta(
+                        null_meta, name, unsigned_dtypes, ascii_table
+                    )
                     if apply_fits_nulls
                     else None
                 )
@@ -811,7 +762,9 @@ def _chunk_to_record_batch(
         for name in ordered_names:
             value = chunk[name]
             null_sentinel = (
-                _column_tnull_from_meta(null_meta, name) if apply_fits_nulls else None
+                _column_tnull_from_meta(null_meta, name, unsigned_dtypes, ascii_table)
+                if apply_fits_nulls
+                else None
             )
             if _is_raw_column(value):
                 arr = _raw_column_to_arrow_array(

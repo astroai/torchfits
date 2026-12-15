@@ -157,6 +157,78 @@ def test_structural_table_and_compression_keywords_are_refused(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"updates": {"HIERARCH NAXIS1": 7}}, "structural keyword"),
+        ({"updates": {"hierarch bitpix": 16}}, "structural keyword"),
+        ({"delete": ["HIERARCH NAXIS2"]}, "structural keyword"),
+        ({"rename": {"OBJECT": "HIERARCH NAXIS3"}}, "structural keyword"),
+        ({"updates": {"HIERARCH CONTINUE": "x"}}, "normal FITS card"),
+        ({"updates": {"HIERARCH HISTORY": "x"}}, "pass history="),
+        ({"updates": {"HIERARCH COMMENT": "x"}}, "pass comment="),
+    ],
+)
+def test_a_hierarch_spelled_reserved_keyword_is_refused(tmp_path, kwargs, match):
+    # The writers drop the token from a short name: "HIERARCH NAXIS1" is
+    # written as NAXIS1, and "HIERARCH CONTINUE" added a CONTINUE card on
+    # every call. Each is refused as the keyword it is written as.
+    path = _image(tmp_path / "img.fits")
+    blob = open(path, "rb").read()
+    with pytest.raises(ValueError, match=match):
+        torchfits.update_header(path, **kwargs)
+    assert open(path, "rb").read() == blob
+
+
+def test_a_hierarch_spelled_compression_keyword_is_refused(tmp_path):
+    # "HIERARCH ZNAXIS1" set ZNAXIS1 and reshaped the image.
+    packed = tmp_path / "packed.fits"
+    image = torch.arange(64, dtype=torch.int16).reshape(8, 8)
+    torchfits.write(str(packed), image, compress="RICE")
+    blob = packed.read_bytes()
+    for key in ("HIERARCH ZNAXIS1", "HIERARCH ZCMPTYPE"):
+        with pytest.raises(ValueError, match=r"\[1\]: Z\w+ is a structural"):
+            torchfits.update_header(packed, {key: 2}, hdu=1)
+    assert packed.read_bytes() == blob
+
+
+def test_a_hierarch_spelled_short_keyword_sets_that_card(tmp_path):
+    path = _image(tmp_path / "img.fits")
+    torchfits.update_header(path, {"HIERARCH OBJECT": "M32", "HIERARCH LONG NAME": 1})
+    header = torchfits.read_header(path)
+    assert header["OBJECT"] == "M32"
+    assert [c.key for c in header.cards].count("OBJECT") == 1
+    assert header["LONG NAME"] == 1
+
+
+_UNPRINTABLE = r"printable ASCII characters \(32\.\.126\); unexpected byte"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"updates": {"OBJECT\t": "x"}},
+        {"updates": {"bzero\xa0": 1.0}},
+        {"updates": {"\x1cOBJECT": "x"}},
+        {"updates": {"HISTORY\t": "x"}},
+        {"updates": {"COMMENT\xa0": "x"}},
+        {"delete": "OBJECT\t"},
+        {"rename": {"OBJECT": "TARGET\t"}},
+        {"rename": {"OBJECT\xa0": "TARGET"}},
+    ],
+)
+def test_a_keyword_that_is_not_printable_ascii_is_refused(tmp_path, edit):
+    # strip() took "OBJECT\t" for OBJECT and "bzero\xa0" for BZERO, so the
+    # card was set, deleted or renamed under another keyword, and "HISTORY\t"
+    # was refused as a HISTORY card. Refused now as the writers refuse it,
+    # naming the byte, before any byte is written.
+    path = _image(tmp_path / "img.fits")
+    blob = open(path, "rb").read()
+    with pytest.raises(ValueError, match=_UNPRINTABLE):
+        torchfits.update_header(path, **edit)
+    assert open(path, "rb").read() == blob
+
+
 def test_checksums_stay_valid(tmp_path):
     path = str(tmp_path / "mef.fits")
     torchfits.write(path, [torch.zeros(2, 2), torch.ones(3, 3)], checksum=True)
@@ -246,6 +318,17 @@ def test_compressed_remote_and_filtered_paths_are_refused(tmp_path):
         torchfits.update_header(path + "[0]", {"OBJECT": "x"})
     with pytest.raises(FileNotFoundError):
         torchfits.update_header(str(tmp_path / "missing.fits"), {"OBJECT": "x"})
+
+
+def test_every_whole_file_compression_is_refused(tmp_path):
+    # The refusal knew gzip, bzip2, compress and zip, but not pack (1f 1e),
+    # which then failed in CFITSIO as "not a FITS file".
+    packed = tmp_path / "img.fits.z"
+    packed.write_bytes(b"\x1f\x1e" + open(_image(tmp_path / "img.fits"), "rb").read())
+    blob = packed.read_bytes()
+    with pytest.raises(ValueError, match="pack-compressed as a whole"):
+        torchfits.update_header(str(packed), {"OBJECT": "x"})
+    assert packed.read_bytes() == blob
 
 
 def test_setkey_and_update_header_write_the_same_bytes(tmp_path):

@@ -23,8 +23,9 @@ from every reader's `columns=` and
 `where=`, every mutation helper, and the `TableHDU` / `TableHDURef` column
 accessors (`hdu[name]`, `select`, `drop_columns`, `rename_column`,
 `append_rows`). The message names the file and HDU, lists the table's
-columns and suggests a close match; the attributes `columns`, `path` and
-`hdu` carry the same values:
+columns and suggests a close match. The attributes `columns` (a tuple of the
+unknown names, not the table's columns), `path` and `hdu` hold what the
+message names (`None` when the call does not know it):
 
 ```python
 try:
@@ -48,6 +49,9 @@ except torchfits.ColumnExistsError as exc:
     # Column 'RA' already exists in HDU 1 of catalog.fits; choose a new name,
     # or use torchfits.table.replace_column() to overwrite it
 ```
+
+`ColumnExistsError` carries the same three attributes; its `columns` holds
+the names that already exist.
 
 An unparseable `where=` expression raises `ValueError` quoting the
 expression.
@@ -97,7 +101,7 @@ torchfits.table.read(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `path` | `str` | *(required)* | FITS file path or HTTP(S) URL (read partially, see below) |
+| `path` | `str` | *(required)* | FITS file path or URL (`http(s)://` and object-store URLs are read partially; see *Remote tables* below) |
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Columns to read (`None` = all) |
 | `row_slice` | `slice` or `tuple[int,int]` or `None` | `None` | Row range |
@@ -110,7 +114,7 @@ torchfits.table.read(
 | `decode_errors` | `str` | `"strict"` | `"strict"`, `"replace"` or `"ignore"`; see below |
 | `strip` | `bool` | `True` | Strip trailing spaces on strings |
 | `include_fits_metadata` | `bool` | `False` | Attach FITS column metadata on the Arrow schema |
-| `apply_fits_nulls` | `bool` | `True` | Honor `TNULL` as nulls |
+| `apply_fits_nulls` | `bool` | `True` | Honor `TNULL` as nulls (in a binary table, of integer columns: a `TNULLn` on a floating-point, logical, string or bit column is not FITS and is ignored, as CFITSIO and astropy ignore it) |
 | `backend` | `str` | `"auto"` | `"auto"`, `"cpp"`, or `"torch"` |
 | `shape_cells` | `bool` | `False` | Read a column with a multi-axis `TDIMn` as N-D cells; see [N-D cells](#n-d-cells-tdim) |
 | `time_columns` | `True`, `str`, `list[str]` or `None` | `None` | Read FITS time columns as Arrow timestamps; see [Time columns](#time-columns) |
@@ -146,7 +150,45 @@ df = torchfits.table.read(
 print(df.num_rows, df.column_names)
 ```
 
-**Remote tables.** For an `http(s)://` URL, `table.read`, `table.scan`,
+**Column dtypes.** A numeric column reads in the dtype CFITSIO gives its
+`TFORM`, `TSCAL` and `TZERO` cards. The offset conventions (`TZERO` of -128,
+2^15, 2^31 or 2^63, with `TSCAL` absent or 1) read as `int8`, `uint16`,
+`uint32` and `uint64`, in fixed-width and variable-length columns alike.
+They belong to binary tables: an ASCII table's field is decimal text, and any
+`TSCAL` or `TZERO` on it is a plain linear map that reads as `float64`.
+Some writers use the codes `S`, `U`, `V` and `W`, which are not in the FITS
+standard: `S` reads as `int8`, `U` and `V` as `uint16` and `uint32`, and
+variable-length `W` cells as `uint64`. A fixed-width `W` column is refused.
+CFITSIO writes none of these codes: `append_rows`, `insert_rows` and
+`update_rows` with `mmap=False` raise on a table with a `U` or `V` column,
+while `update_rows` with `mmap=True` or `"auto"` writes the values a read
+returns.
+
+**Complex columns.** Arrow has no complex type: a `C` or `M` column makes
+`table.read` and the other Arrow readers (`scan`, `reader`, `schema`,
+`read_polars`, `read_astropy`, `to_pandas`, ...) raise `NotImplementedError`
+naming it, unless `columns=` leaves it out. `table.read_torch` and
+`table.scan_torch` return it as a `complex64` / `complex128` tensor.
+Variable-length complex and bit columns (`PC`, `PM`, `PX` and their `Q`
+forms) are refused by every reader; leave them out with `columns=`.
+`table.write` still writes complex cells as `PC` / `PM` (valid FITS, read
+by astropy and fitsio), so such a table does not read back with torchfits;
+real cells given a `PC` / `PM` format are complex cells with a zero
+imaginary part, their NaN the complex null.
+Every writer, column write and row mutation writes real values given a
+complex `format` (`C`, `M`, in `schema=` or `format=`) as complex values
+with a zero imaginary part, their nulls and NaN as the complex null, NaN
+in both parts (see [Null cells](#tablewrite)), and refuses complex values
+given any other fixed-width format with `TypeError` before writing
+anything. torchfits 1.4.0 wrote a complex column given a real format as
+two rows per row (`NAXIS2` doubled, the other columns padded with zeros),
+and read the bytes of real values given a complex format as (real,
+imaginary) pairs (`[1, 2]` under `C` was `1+2j` and `0`).
+It refuses bool cells for a `PX` / `QX` format: without `format=` they are
+written as variable-length logicals (`PL`), which every reader reads back.
+
+**Remote tables.** For an `http(s)://` or object-store (`s3://`, `gs://`,
+`az://`) URL, `table.read`, `table.scan`, `table.reader`,
 `table.read_torch`, `table.scan_torch` and `torchfits.read(url, hdu=...)`
 fetch the headers, then only the requested row window (`row_slice`, `rows`,
 `start_row`/`num_rows`) of the requested columns: whole rows when the rows
@@ -154,9 +196,11 @@ are narrow, each column's bytes alone when a narrow projection meets wide
 rows. `where=` adds its columns to what is fetched (over the window, or the
 whole table without one) and filters locally, and variable-length columns
 fetch the heap cells of the selected rows only. Results are identical to a
-read of the downloaded file; see
-[Remote files](api-core-io.md#remote-files) for the cache, the opt-out and
-what falls back to a full download.
+read of the downloaded file. A `vos:` / `vault:` URL is downloaded whole
+into the cache first. See [Remote files](api-core-io.md#remote-files) for
+the byte-range cache, the opt-out and what falls back to a full download,
+and [Partial reads and whole downloads](api-remote.md#partial-reads-and-whole-downloads)
+for every call.
 
 ```python
 rows = torchfits.table.read(
@@ -195,7 +239,7 @@ torchfits.table.read_torch(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `path` | `str` | *(required)* | FITS file path |
+| `path` | `str` | *(required)* | FITS file path or URL (remote URLs as for `table.read`) |
 | `hdu` | `int` or `str` | `1` | Table HDU index or EXTNAME |
 | `columns` | `list[str]` or `None` | `None` | Columns to return (`None` = all) |
 | `row_slice` | `slice`, `(start, stop)` or `None` | `None` | 0-based row window, the same argument `table.read`, `table.scan`, `table.scan_torch` and `table.reader` take; a window past the last row is empty |
@@ -212,19 +256,31 @@ torchfits.table.read_torch(
 **Returns:** `dict[str, torch.Tensor]` (scalar columns; VLA columns use
 list/tuple values), or `(dict, Header)` when `return_header=True`.
 
-#### Scalar-column shapes
+`TNULL` is not applied to the returned values: an integer cell holding its
+column's `TNULLn` comes back as that stored sentinel, and a scaled
+(`TSCAL`/`TZERO`) column's `TNULL` cells read as NaN. Use `table.read` to get
+nulls.
 
-FITS scalar columns (repeat == 1) are returned as rank-1 tensors of shape
-`(N,)` on every access path: `table.read_torch`, `torchfits.read`,
-`hdul[n].data[col]`, `hdul[n][col]`, `TableHDURef`, `iter_rows`, and
-streaming chunks. Vector columns (repeat > 1) keep `(N, repeat)`; packed
-string columns stay `(N, width)` uint8 matrices.
+In an ASCII table, `TNULLn` is the string that stands for a null field
+(FITS 4.0, section 7.2.2). In an integer (`Iw`) field whose `TNULLn` is an
+integer of the field's dtype, the fields holding that integer are null and
+`read_torch` returns that integer, as in a binary table. Under any other
+`TNULLn` (a word such as `'NULL'`, `''` for a blank field, a number in an `F`,
+`E` or `D` field) a field is null when its text, leading and trailing blanks
+aside, is the `TNULLn`'s; `read_torch` gives it NaN in a floating-point
+column and the dtype's minimum in an integer one (`-2**15` for an `I1`–`I4`
+field, `-2**31` for `I5`–`I9`, `-2**63` for a wider one). A null field of a
+scaled (`TSCAL`/`TZERO`) column is NaN. `table.read`, `table.scan` and the
+`where=` filters read these fields as nulls. CFITSIO matches the `TNULLn` as
+a prefix of the field instead (`TNULLn = '-9'` makes `-99` null); torchfits
+does not. An `Iw` field of 10 or more digits reads as `int64`, exactly.
 
 `where=` on `read_torch` accepts only **simple** predicates: comparisons
-(`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those. Expressions
-with `OR`, `IN`, `IS NULL`, or `NOT` raise `ValueError` — use
+(`==`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, and `AND` of those, on scalar
+numeric or logical columns. Expressions with `OR`, `IN`, `IS NULL`, or `NOT`,
+and comparisons of a character or vector column, raise `ValueError` — use
 `table.read(..., where=...)` for the full dialect. The predicate is evaluated
-one row window (about 64 MB of rows) at a time and only matching rows are
+one row window (about 64 MiB of rows) at a time and only matching rows are
 kept, so memory follows the result, not the table. With `mmap=True` (or
 `"auto"`) on an uncompressed local binary table, a conjunction of integer and
 float comparisons runs in the native scan, which gathers only the matching
@@ -247,6 +303,14 @@ bright = torchfits.table.read_torch(
 For many unfiltered column reads on one file, use
 `torchfits.open_table_reader(path, hdu=1)` (no `where=` on the handle).
 
+### Scalar-column shapes
+
+FITS scalar columns (repeat == 1) are returned as rank-1 tensors of shape
+`(N,)` on every access path: `table.read_torch`, `torchfits.read`,
+`hdul[n].data[col]`, `hdul[n][col]`, `TableHDURef`, `iter_rows`, and
+streaming chunks. Vector columns (repeat > 1) keep `(N, repeat)`; packed
+string columns stay `(N, width)` uint8 matrices.
+
 ---
 
 ### Time columns
@@ -264,9 +328,9 @@ only (no WCS); the default `None` leaves every column as stored.
 - A column named `MJD` (or `JD`) holds absolute Modified (or plain) Julian
   Dates in days. Any other time column is an offset from the reference
   time: `MJDREFI` + `MJDREFF`, else `MJDREF`, else `JDREFI` + `JDREFF`, else
-  `JDREF`, else `DATEREF`, else MJD 0, plus `TIMEZERO`, in the unit of the
-  column's `TUNITn`, else `TIMEUNIT`, else seconds (`s`, `min`, `h`, `d`,
-  `a` = 365.25 d, `cy`).
+  `JDREF`, else `DATEREF`, else MJD 0, plus `TIMEZERO` and `TIMEOFFS`, in
+  the unit of the column's `TUNITn`, else `TIMEUNIT`, else seconds (`s`,
+  `min`, `h`, `d`, `a` = 365.25 d, `cy`).
 - The time scale is the column's `TCTYPn` when it names one, else
   `TIMESYS` (default `UTC`). Arrow timestamps carry no time scale, so:
   `UTC` (and `GMT`) becomes a `tz="UTC"` timestamp, and offsets from a UTC
@@ -348,7 +412,10 @@ An `(N, d1, d2, ...)` array of strings (numpy `U`/`S`, or an Arrow
 `TFORM = '<w*d1*d2*...>A'` with `TDIM = '(w, ..., d2, d1)'`, `w` being the
 array's declared width (numpy) or the longest element (Arrow; at least the
 `fits_tdim` width when the field carries one). A `dim=` must describe the
-same cell, and its width must fit every element. A string column read back
+same cell, and its width must fit every element. A `format` in `schema=`
+of fewer characters gives each element its share (`'4A'` for an `(N, 2)`
+array: `TDIM = '(2,2)'`) when every element fits it, and raises
+`ValueError` otherwise. A string column read back
 flat with `fits_tdim` metadata keeps its `TFORM` and `TDIM` when written.
 Row updates (`append_rows`, ...) of a string-array column take the joined
 row strings.
@@ -501,13 +568,13 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `path` | `str` | *(required)* | Output path |
-| `data` | `dict`, `Table`, DataFrame, or batch stream | *(required)* | Column dictionary, Astropy Table, PyArrow Table/RecordBatch, or DataFrame; or a stream of batches -- a `pyarrow.RecordBatchReader`, or an iterable / generator of `RecordBatch`, `pyarrow.Table` or column dicts -- written incrementally (see [`table.writer()`](#tablewriter)) |
-| `schema` | `dict[str, dict[str, Any]]` or `None` | `None` | Per-column FITS layout overrides: `format`/`tform` (e.g. `{"bits": {"format": "4X"}}`), `unit`/`tunit`, `null`/`tnull`, `bscale`, `bzero`, `dim`/`tdim` |
-| `header` | `dict` or `None` | `None` | FITS header key-value pairs |
-| `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`) |
+| `data` | `dict`, `Table`, DataFrame, or batch stream | *(required)* | Column dictionary (NumPy arrays, tensors, lists, pandas or polars Series, Arrow arrays), Astropy Table, PyArrow Table/RecordBatch, or DataFrame; or a stream of batches -- a `pyarrow.RecordBatchReader`, or an iterable / generator of `RecordBatch`, `pyarrow.Table` or column dicts -- written incrementally (see [`table.writer()`](#tablewriter)) |
+| `schema` | `dict[str, dict[str, Any]]` or `None` | `None` | Per-column FITS layout overrides, each by its short or its card name: `format`/`tform` (e.g. `{"bits": {"format": "4X"}}`), `unit`/`tunit`, `null`/`tnull`, `bscale`/`tscal`, `bzero`/`tzero`, `dim`/`tdim`. A setting given as `None` is no setting. Any other key raises `ValueError` naming the column and the key, as does one setting given under both its names with different values; an entry that is not a `dict` raises `TypeError`. An entry for a column the data does not have warns (`UserWarning`; names match exactly) and is not applied |
+| `header` | `dict` or `None` | `None` | FITS header key-value pairs (a repeated keyword is written as [`write()`](api-core-io.md#write) writes it) |
+| `extname` | `str` or `None` | `None` | `EXTNAME` for the written table HDU (merged into `header`, overriding an `EXTNAME` there). With neither, the HDU is named `Table` |
 | `overwrite` | `bool` | `False` | Overwrite existing file |
-| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one finite value per cell: NaN or infinite values, vector or N-D cells and `schema=` `tdim` raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. |
-| `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone. Default keeps native float `TFORM`. For a batch stream the first batch with rows fixes each column's scale (see [`table.writer()`](#tablewriter)). |
+| `table_type` | `str` | `"binary"` | `"binary"` or `"ascii"`. An ASCII table holds one value per cell, or a null, which it stores as the column's `TNULLn` text (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)): infinite values, vector, N-D or variable-length cells (or a `P`/`Q` `schema=` format), `schema=` `tdim` and integers past `2**53` in magnitude (CFITSIO writes ASCII numbers through float64, which rounds them) raise `ValueError`, and `TDIMn` cards in `header=` are dropped with a `UserWarning`. A float column is written as `E24.16` (`float64`) or `E16.8` (`float32`), whose 17 and 9 significant digits give every value back; both read as `float64`. |
+| `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `TFORM=I` + `TSCAL`/`TZERO` for float columns (`"robust"` for all floats, `{"FLUX": "robust"}` per column, or options `{"lo_q","hi_q","keep_zero"}`). Integer columns are left alone, those with nulls too (stored as `float64` with NaN or under a `TNULLn`); naming one raises `TypeError`. Default keeps native float `TFORM`. For a batch stream the first batch with rows fixes each column's scale (see [`table.writer()`](#tablewriter)). |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (as `torchfits.write(..., checksum=True)`) |
 | `compress` | `bool`, `str` or `dict` | `False` | Write a [tile-compressed table](#tile-compressed-tables) (`ZTABLE`, what `fpack -table` writes): `True` picks fpack's codec per column, `"GZIP_1"` / `"GZIP_2"` / `"RICE_1"` applies one codec wherever the column type allows it, `{"FLUX": "GZIP_2"}` sets columns one by one. Binary tables only. |
 | `tile_rows` | `int` or `None` | `None` | Rows per tile with `compress=` (default: about 10 MB of rows, as fpack) |
@@ -518,21 +585,170 @@ torchfits.table.write(path, data, *, schema=None, header=None,
 - With `bscale`/`bzero`, the column data you pass is written as the stored
   integers and the file's readers apply `value = stored * TSCAL + TZERO`.
   `{"F": {"format": "I", "bscale": 0.5, "bzero": 10.0}}` with data `[100, 200]`
-  reads back as `[60.0, 110.0]`.
+  reads back as `[60.0, 110.0]`. `int8` and unsigned data too: without a
+  `format` they take the narrowest signed TFORM that holds their dtype
+  (`J` for `uint16`), and a value the TFORM cannot hold raises `ValueError`
+  naming the column. The exception is an integer `bzero` alone (no
+  `bscale`, or 1) on such data: it is the column's offset, and the column
+  stores `value - bzero` (see `TZEROn` below).
 - `null`/`tnull` is written verbatim as `TNULLn`, which FITS compares with
   the stored value before `TSCAL`/`TZERO`. The exception is a column written
   from `uint16`/`uint32`/`uint64`/`int8` data: torchfits stores it with the
   standard `TZERO` offset, so give `tnull` as a value of that dtype (for
-  example `65535` for `uint16`) and it is written as `65535 - 32768`.
-  A `tnull` outside the dtype's range raises `ValueError`.
+  example `65535` for `uint16`) and it is written as `65535 - 32768` (as
+  given in a scaled column, which stores the data as given).
+  A `tnull` outside the dtype's range raises `ValueError`, and so does a
+  `tnull` for a binary-table column that is not an integer one (only an
+  integer column has a `TNULL`; a floating-point column's null is NaN).
 - A `tnull` that is not an integer (or an integer string), and a `bscale` /
   `bzero` that is not a finite number, raise `ValueError` naming the field;
   so do the `tnull=` / `tscal=` / `tzero=` arguments of `insert_column` and
-  `replace_column`.
+  `replace_column`. An ASCII table's `tnull` is the text of its null fields
+  and may be any text, such as `'NULL'`.
+- A `TZEROn` card in `header=` is the offset of an `int8` or unsigned
+  column in a binary table, as `bzero` is: the column stores
+  `value - TZERO`, so `uint16` under `TZERO1 = 0` is written as `J`. A
+  header that also gives the column's `TFORMn` describes the column as a
+  file stores it (a header read from a file does), so its `TZEROn` is no
+  offset: the column is stored with its own dtype's convention, and a
+  `uint64` column written in place of a `uint32` one under the source's
+  header is `K` under `TZERO = 2**63`, not under the `2**31` of the
+  `uint32`. To set the offset of a column under such a header, give
+  `bzero` in `schema=`, or delete the header's `TFORMn`: a `TZEROn`
+  changed in a header that keeps the `TFORMn` is still the card of the
+  stored column. The `TZEROn` card of any other column, and
+  of an ASCII table's, is dropped, and its values are written as given.
+  Every table writer takes the card so.
+- An integer `bzero`, or a `TZEROn` card on a column it offsets, that a
+  float64 cannot hold, such as `2**63 + 1`, raises `ValueError` naming the
+  column: FITS readers read `TZERO` as a float64, so every value would read
+  back shifted.
+- A `K` column under a `TZERO` other than 0 or `2**63` (a `bzero`, or a
+  `TZEROn` card on a `uint64` column) reads back as float64 in torchfits:
+  the file holds its values exactly, but those beyond 2^53 in magnitude
+  lose their low bits when read. Other readers may not read such a column
+  at all (astropy 8.0.3 raises an error).
+
+**Column cards in `header=`.** A header that names its columns (`TTYPEn`,
+as a header read from a file does) annotates the written columns of those
+names: the `TUNITn`, `TNULLn`, `TDISPn`, `TZEROn` and other column cards of
+a header column go to the written column of its name, wherever it is
+written, in column order, and those of a named column that is not written
+are dropped. Every `TTYPEn` names a column, past the header's `TFIELDS`
+too, as for a column added to a header read from a file. A subset or a
+reordering of the columns keeps each column's cards with it. A renamed
+column loses the cards of its old name: rename it in the header too (its
+`TTYPEn`), or with `TableHDU.rename_column`, which renames both. A column
+card of a column the header does not name (`TUNIT3` with no `TTYPE3`, or
+any card of a hand-built `{"TUNIT1": "m"}`) annotates the written column in
+its place, unless that column is another header column's by name. Names
+compare as the readers give them (`COLn` for a column without a name, or
+with the name of an earlier column), and without case or outer blanks when
+that singles out one column. Every table writer applies `header=` so:
+`table.write`, `table.writer`, `torchfits.write`, `TableHDU.to_fits`,
+`HDUList.write`, `insert_hdu` and `replace_hdu`.
+
+A header column's `TNULLn` is a stored value of the column as the header's
+file stored it, so every table writer writes it only where it is still the
+null of the written column:
+
+- A null in `schema=` (`null`/`tnull`), and the null `table.writer` picks
+  for a column with nulls, is the column's `TNULLn`: the header's card does
+  not replace it. For the other column cards, the header's card is written
+  over the same card from `schema=` (a `TUNITn` over `unit`).
+- In a binary table, a column stored as floating point takes none (FITS
+  gives `TNULLn` to integer columns only): a float column, or an integer
+  column with nulls that `table.write` or `torchfits.write` stores as
+  `float64`, is written without the header's card.
+- A header that gives the column's `TFORMn` (a header read from a binary
+  table) keeps its `TNULLn` on a column stored with that type and cell and
+  under that `TZEROn`, and drops it on any other: an `int16` column's
+  `TNULL1 = -1` made a valid -1 null in an `int32` column written in its
+  place, and 32767 null in a `uint16` one (stored under `TZERO = 32768`).
+  A header read from a tile-compressed table (`ZTABLE = T`) gives the
+  column's type as `ZFORMn`; its `TFORMn` is the compressed tile column.
+  A header without `TFORMn` gives an integer column its `TNULLn` as is.
+- An ASCII table's `TNULLn` is the string a null field holds and goes with
+  any field, except that the integer `TNULLn` of a header integer column
+  (`-1`) is dropped on a column written as a floating-point field (`E`, `F`,
+  `D`), where it would make a valid `-1.0` null. A null string such as
+  `'NULL'` is no value of the field and stays.
+- A binary table's `TNULLn` is an integer (FITS 4.0, section 7.3.2), and
+  every writer writes it as one: the header's `'-5'` or `-5.0` as -5, and
+  the null string of a header read from an ASCII table (`'NULL'`, `'*'`),
+  on a signed integer column the header does not scale, as the value
+  `read_torch` reads the null fields as (the dtype's smallest value,
+  `-2147483648` for an `I6` field), when the column holds it. Any other
+  card is dropped. So an ASCII table read with `read_torch` and written to
+  a binary table under its header, or through an `HDUList`, keeps its
+  nulls. torchfits 1.4.0 wrote a text card as text, which CFITSIO and
+  astropy take for no null; torchfits reads such a card holding an integer
+  (`'-5'`) as that integer, and a rewrite gives every reader the null.
+
+A value an integer `format` in `schema=` cannot hold -- `70000` for `I`,
+`-1` for `B`, `1000` for an ASCII `I3` field, which holds `-99` to `999` --
+raises `ValueError` naming the column, before anything is written, as in
+the row mutations; so does a value of variable-length cells (`1PJ`). The
+values are the stored integers, under `bscale` / `bzero` too, except `int8`
+and unsigned data stored under its offset convention, and the error says
+so: `uint32` `[5, 7]` under `format="I"` is stored as `value - 2**31`,
+which `I` cannot hold (`bzero=0` stores the values as they are). A fraction
+the format drops warns (`RuntimeWarning`): a binary column truncates it
+toward zero, and an ASCII `Iw` field rounds it (CFITSIO prints the value
+with no decimals, ties to even: `1.5` and `2.5` as `2`). `table.writer`
+checks each batch so. torchfits 1.4.0 failed with CFITSIO's `RuntimeError`
+("datatype conversion overflow") and dropped fractions silently.
 
 A string value longer than the width `schema` gives its column (`"8A"`, or
 `"A8"` in an ASCII table) is clipped to that width with a `RuntimeWarning`,
 as in the row mutations; without a `format`, the width fits the longest value.
+
+**Values under a format.** A column's format takes values of its kind:
+booleans for a logical (`L`) column; booleans, or `uint8` values one per
+bit, for a bit (`X`) column; numbers for `B`, `I`, `J`, `K`, `E`, `D` and
+an ASCII table's `I`, `F`, `E`, `D` fields; numbers and complex values for
+`C` and `M`; text (`str` or `bytes`) for a character (`A`) column. The
+format is the one `schema=` gives (`table.write`, `table.writer`,
+compressed tables), the type a `table.writer` stream's first batch laid
+out, the `format=` of `insert_column` / `replace_column`, or the column a
+row mutation or `replace_column` writes into. A fixed-width format takes a
+value per row, or a cell of its repeat per row (cells of one length are its
+rows, as one `(rows, r)` array). Cells of different lengths go only in a
+variable-length (`P`/`Q`) column, whose cells take elements of the kind its
+code takes (a `PA` cell `uint8` bytes too, a `PB` cell text too). A
+character format also takes a `(rows, w)` `uint8` byte matrix of text, how
+`read_torch` returns a string column; so does the column's character
+`TFORMn` in `header=` (a binary `wA`, an ASCII `Aw`) on `table.write`,
+`torchfits.write`, `table.writer` and an `HDUList`, so a table read with
+`read_torch` and written back under its header keeps its strings (bytes
+that are not printable ASCII stay a `wB` byte column under a header's
+`TFORMn`). torchfits 1.4.0 wrote such a matrix as a `wB` byte column, and
+failed on it in an ASCII table, a column write and a row mutation. Under a
+variable-length format, a value per row is a cell of one value, the rows of
+a 2-D array or tensor are its cells, and a masked, `None` or `pandas.NA`
+value is an empty cell. An ASCII
+table takes no cells. Nulls are of no kind. A list of values of several
+kinds is of the kind NumPy makes of it: text with anything is text
+(`[1, "a"]` under `4A` is `"1"` and `"a"`), complex values with real ones
+complex, booleans with numbers numbers. Values of another kind raise
+`TypeError` naming the column, what it holds and its format, before
+anything is written: `Column 'x' holds booleans, which its FITS format '1E'
+cannot store (booleans are written only to a logical (L) or bit (X)
+column); nothing was written`. The error is also a `ValueError` and a
+`RuntimeError`, which some of these values raised before. torchfits 1.4.0
+wrote cells of different lengths under a fixed-width format as extra rows
+(`NAXIS2` grown, the other columns padded with zeros), cells of one length
+under a format of another repeat as rows too, or as complex pairs, text in
+an ASCII number field as a file neither torchfits nor astropy reads, real
+cells under `PC` / `PM` as complex pairs (`[1.5]` read as an empty cell),
+and booleans into a complex or variable-length numeric column, and a later
+`table.writer` batch of booleans into a numeric column, as 1 and 0. Its
+row mutations wrote numbers, booleans and cells into a character column as
+their text (`True` as `"Tr"`) and anything into a variable-length logical
+column as `True`. It refused the other values with an opaque error
+(`std::bad_cast`, "Failed to write table column"), and failed on a flat
+array of values for a variable-length column, now a cell of one value per
+row.
 
 `quantize` applies to binary tables only (`ValueError` when `table_type="ascii"`).
 If it is set and no floating-point column qualifies, `QuantizeError` is raised
@@ -552,10 +768,69 @@ torchfits.table.write(
 )
 ```
 
+**List columns.** A list or tuple of numbers is written as the array NumPy
+makes of it (`numpy.asarray`), its integers kept exact: an `int64` column
+when `int64` holds every one, else a `uint64` one (stored under
+`TZERO = 2**63`) when every one is between 0 and `2**64 - 1`; integers no
+64-bit column holds (`[-1, 2**63]`) raise `ValueError` naming the column and
+their range (convert them to float64 to store them rounded). A bool among
+the integers counts as the integer it is, as NumPy takes `[True, 2]`. A
+float among them makes the column float64, as NumPy does, also where NumPy
+gives up and makes an object array (`[1.5, 2**64]`). The Python-list cells
+of a variable-length column are typed together, as one list of all their
+numbers would be (`[[1.5, 2], [3]]` is two `float64` cells); array and
+tensor cells keep their own dtypes. Every table writer types a list so, and
+so does `insert_column`; the row mutations and `replace_column` type it for
+the column it goes into (a NumPy scalar in it as the number it holds), whose
+checks then apply. torchfits 1.4.0 wrote
+`[1, 2**64 - 1]` and `[-1, 2**63 + 1]` as float64, rounding them.
+
+**Null cells** are the same on every writer: a masked element (a NumPy
+masked array, an astropy `MaskedColumn`), `None` or `pandas.NA` among
+numbers (real or complex) in a list or object array, `None`, `pandas.NA`
+or NaN among strings (how pandas marks a missing string), a null of a
+pandas nullable, pandas `string` or polars column, a NaN of a pandas
+complex column (how pandas marks a missing complex value), and an Arrow
+null. A floating-point column stores them as NaN, a complex one as NaN in
+both parts (`nan+nanj`), a boolean one as the FITS logical null (see
+below), a string one as blanks. An integer column stores them as its `TNULLn`: the `null`/`tnull`
+in `schema=`; without one, a column of one value per row whose values
+float64 holds exactly is written as float64 with NaN (as an Arrow integer
+column with nulls always was), and any other keeps its integers under a
+`TNULLn` it never holds, picked as [`table.writer`](#tablewriter) picks one
+(an `int64` column with values past `2**53` is not rounded). A
+floating-point column given an integer `format` in `schema=` stores its NaN
+elements as that column's `TNULLn` (given, else picked), and an infinity
+there raises `ValueError`; CFITSIO stored a NaN as an arbitrary integer
+(`-2147483648` in a `J` column) whatever the `TNULLn`. A complex NaN given
+as a value (`complex(nan, 0)` in a NumPy array) is written as given.
+torchfits 1.4.0 wrote a masked element as its underlying value and
+`pandas.NA` among strings as the text `<NA>`, and refused a pandas
+`string` column with nulls and a list of complex numbers with `None`
+among them.
+
+**A column of nulls only** -- every cell `None` or `pandas.NA`, in a list,
+tuple, object array or pandas `object` or `string` column, or an Arrow
+`null` or polars `Null` column -- has no type of its own. It is the nulls of
+the `format` its `schema=` entry gives (NaN, an integer column's `TNULLn`,
+given or picked as above, the logical null, blanks, empty variable-length
+cells; a bit column, `X`, has no null and raises `ValueError`), and without
+one a column of blank one-character strings (`1A`; `A1` in an ASCII table),
+on every writer. A column whose dtype says what it holds (a pandas
+`Float32` or an Arrow `int16` column of nulls) keeps it, and a column with
+no rows and no type raises `ValueError`. torchfits 1.4.0 wrote
+`[None, None]` under an integer, floating-point or vector `format` as
+zeros (in an ASCII table, an object array or Arrow column of nulls as
+well), raised `RuntimeError` for an object array or Arrow column of nulls
+under a binary-table `format` ("not an ASCII (A) column", or
+`std::bad_cast`), wrote a list of nulls with no `format` as
+variable-length cells (`1PE`; an ASCII table failed) and a polars `Null`
+column as `float32` NaN, and refused a pandas `string` column of nulls.
+
 An Arrow table or batch converts its columns as follows: a fixed-size list of
 numbers or booleans (how the readers return a vector column) is written as a
-fixed-width vector column (`TFORM rX`, with `TDIM` when nested); float nulls
-are written as NaN and string nulls as blanks.
+fixed-width vector column (`TFORM rX`, with `TDIM` when nested), and its
+nulls as above.
 
 **Nulls in vector and N-D cells** keep that fixed layout (`table.write`):
 
@@ -567,8 +842,8 @@ are written as NaN and string nulls as blanks.
 
 The integer sentinel is the `tnull` your `schema=` gives (a value of the
 column's dtype, as for scalar columns; one that the data also holds raises
-`ValueError`), else the dtype's minimum (signed) or maximum (unsigned), or
-the first value the column never holds; it is written as `TNULLn`. FITS
+`ValueError`), else the one [`table.writer`](#tablewriter) picks for a
+scalar column; it is written as `TNULLn`. FITS
 nulls are per element, so a null cell reads back as a cell of nulls
 (`[None, None, None]`, or NaN for floats), not as a null cell; integer
 elements read back as nulls with `apply_fits_nulls=True` and as the stored
@@ -576,8 +851,9 @@ sentinel from `read_torch`. An integer column that uses every value of its
 dtype cannot store them this way and is written as a variable-length float
 column.
 
-**Boolean nulls** -- `None`, `pandas.NA` or NaN among booleans, in a list,
-an object array, a pandas `boolean` column or an Arrow column -- are
+**Boolean nulls** -- a masked element, `None`, `pandas.NA` or NaN among
+booleans in a list or an object array, a null of a pandas `boolean` or
+polars `Boolean` column, and an Arrow null -- are
 written as the FITS logical null, the byte `0` CFITSIO's
 `fits_write_colnull` writes: in scalar columns, and in vector and N-D cells
 of one shape (nested lists or arrays of one shape, an Arrow
@@ -589,25 +865,125 @@ without changing what any reader returns. Refused, naming the column:
 
 - booleans and nulls mixed with other values (`"False"`, `5`, `2.5`):
   `ValueError`;
-- a null inside a variable-length boolean cell (ragged cells, or an Arrow
-  `list` column): `ValueError` -- a whole null cell there is written as an
-  empty cell;
+- a null inside a variable-length boolean cell (ragged cells, an Arrow
+  `list` column, or cells under a `PL` format): `ValueError` on every
+  writer, column write and row mutation -- a whole null cell there is
+  written as an empty cell;
 - boolean nulls written to a bit (`X`) column, which has no null value:
   `ValueError` from `table.write` and `table.writer`, `TypeError` from the
   row mutations;
-- boolean nulls written into a numeric column by the row mutations or by a
-  later `table.writer` batch: `TypeError`.
+- booleans, with nulls or without, written to a format that is neither
+  logical nor bit, by any writer: `TypeError`, before anything is written
+  (see Values under a format, above; torchfits 1.4.0 raised an opaque
+  `RuntimeError` in the row mutations, and its `table.writer` wrote a
+  later batch's booleans, masked or not, as 1 and 0).
 
 A list of 1-D arrays (or an Arrow list column) is written as a
-variable-length column (`TFORM 1PX`, cells in the heap). Its descriptors are
+variable-length column (`TFORM = '1P<code>'`, such as `1PD` for `float64`
+cells; cells in the heap). Its descriptors are
 32-bit `P` unless the heap would pass 2^31 - 1 bytes (or one cell 2^31 - 1
 elements): then every variable-length column of the table is written with
-64-bit `Q` descriptors (`1QX`). `schema={"V": {"format": "1QJ"}}` asks for
+64-bit `Q` descriptors (`1Q<code>`). `schema={"V": {"format": "1QJ"}}` asks for
 `Q` up front; a `P` in `schema=` is widened when the heap needs it, and a
 `TFORMn` card in `header=` never relabels the descriptors. A
 variable-length character column (`schema={"S": {"format": "PA"}}`, or
 `"QA"`) takes `str` or `bytes` cells (ASCII) as well as `uint8` arrays;
 `str` cells for any other variable-length format raise `TypeError`.
+`int8`, `uint16`, `uint32` and `uint64` cells are stored in their dtype's
+offset convention, as a fixed-width column is (`1PB` with `TZERO = -128`;
+`1PI`, `1PJ`, `1PK` with `TZERO` = 2^15, 2^31, 2^63), and read back in
+that dtype. An Arrow, polars or pandas (Arrow-backed) list column of no
+rows -- a table read with no rows, or sliced to none -- is the column of
+cells of its element type, on every writer and column write (a list of
+`uint16` is `1PI` with `TZERO = 32768`); a list of an element type no FITS
+format holds (strings, `float16`) still asks for `schema=` or `format=`.
+torchfits 1.4.0 raised `ValueError` ("cannot infer a FITS format from an
+empty sequence") on the writers and `TypeError` on `insert_column` and
+`replace_column`.
+
+A variable-length cell is 1-D, on every writer (`table.write`,
+`table.writer`, `torchfits.write`, an `HDUList`, `insert_column`,
+`replace_column`): a number (a NumPy scalar, a 0-d array or tensor, a
+Python number) is a cell of one value, `None` an empty cell, and a cell of
+more dimensions raises `ValueError` naming the column (flatten the cells,
+or give cells of one shape as one `(rows, ...)` array, a fixed-shape
+column). Cells of different dtypes take NumPy's promotion of them
+(`numpy.result_type`: `[1, 2]` and `[3.5]` make a `1PD` column), except
+that integer cells stay exact: `int64` when it holds them all, else
+`uint64`, else `ValueError` (NumPy makes `int64` and `uint64` cells
+float64). Python-list cells are typed together by their numbers, as a list
+column is. Under a TFORM -- a `schema=` format, the `format=` of
+`insert_column`, the column `replace_column` replaces -- the cells are
+converted to it: a value its cells cannot hold raises `ValueError` before
+anything is written, and a fraction an integer cell drops warns
+(`RuntimeWarning`).
+
+A null element inside a variable-length cell -- `None`, `pandas.NA` or NaN
+in a list cell, a masked element of a masked-array cell (or of a masked
+2-D array's row under a variable-length format), an Arrow null inside a
+`list` cell -- is written as an Arrow `list` column's always was, on every
+writer, column write and row mutation: NaN in a floating-point cell, the
+complex null (NaN in both parts) in a complex one, and an integer cell
+with one is a `float64` cell (`[[1, None, 3], [4]]` is a `1PD` column;
+`ValueError` when `float64` does not hold its integers). An integer
+variable-length format (`1PJ`) has no NaN and refuses it (`ValueError`,
+before anything is written), as a logical one does (see the boolean nulls
+below). A masked cell with nothing masked is its data. torchfits 1.4.0
+refused list cells holding `None` (`std::bad_cast`, or "Dictionary table
+writes currently require CFITSIO-native column types"), raised "iteration
+over a 0-d array" for masked cells, and wrote a masked element's hidden
+value in `insert_column`, `append_rows` and under a variable-length format.
+
+### Nulls in an ASCII table
+
+An ASCII table (`table_type="ascii"`) stores a null as its column's
+`TNULLn` text, left-justified in the field and padded with blanks, as
+CFITSIO's `fits_write_col_null` writes it (FITS 4.0, section 7.2.2). Every
+writer of an ASCII table writes the null cells of a numeric column so:
+`table.write`, `table.writer`, `append_rows`, `insert_rows` and
+`update_rows` (and an omitted column of `append_rows` / `insert_rows`),
+`insert_column` and `replace_column`. A cell is null when the input marks
+it (a NaN, or a null cell as [above](#tablewrite): a masked element, `None`
+among numbers, an Arrow null) or holds what the readers return for a null
+field: the column's `TNULLn` when it is an integer, or
+under any other `TNULLn` a signed dtype's minimum, which
+[`read_torch`](#tableread_torch) gives such a field in an integer column. A
+table read with `read_torch` or `table.read` and written back under its
+header keeps its null fields.
+
+The `TNULLn` is the column's `null`/`tnull` in `schema=` (or the `tnull=`
+of `insert_column` / `replace_column`), else the column's `TNULLn` card in
+`header=`, else, for the row mutations, the column's card in the file.
+
+- An integer column with nulls and no `TNULLn` gets one from `table.write`,
+  `table.writer` and `insert_column` (without `format=`), as
+  [`table.writer`](#tablewriter) picks it, among the integers its `Iw`
+  field holds (whose text fits the field, of the dtype
+  [`read_torch`](#tableread_torch) reads the field as): the dtype's most
+  negative value (the largest for an unsigned dtype), else the other
+  extreme, else the smallest value no cell holds whose text does not begin
+  a full-width field (CFITSIO takes `TNULLn` for a prefix of the field:
+  `'1'` would make `199` null in an `I3` field). It keeps its `Iw` field: a
+  `uint64` column (written in `I20`) gets `2**63 - 1`, an `int16` one in
+  `schema={"N": {"format": "I3"}}` gets `-99`. The row mutations and
+  `replace_column` do not make one up: they raise `ValueError` (give
+  `replace_column` a `tnull=`).
+- A floating-point column with nulls and no `TNULLn` gets `'NULL'`
+  (`'*'` in a field narrower than four characters), which no number's text
+  begins with, from `table.write`, `table.writer` and `insert_column`; the
+  row mutations and `replace_column` raise `ValueError`, as for an integer
+  column, and so does a later `table.writer` batch with nulls in a column
+  its first batch wrote without them. A header's integer `TNULLn` (`'-99'`)
+  is no `TNULLn` of a column written as a floating-point field, such as a
+  scaled integer field read as floats: CFITSIO takes it for a prefix of the
+  field's text. torchfits 1.4.0 refused any NaN, so such a table could not
+  be written back under its header.
+- A `TNULLn` longer than the column's field (`'NULL'` in an `I3` field)
+  raises `ValueError`.
+- An infinite value raises `ValueError`: no ASCII field reads back as one.
+
+Each refusal comes before anything is written. `astropy.io.fits` reads a
+null field as NaN in a floating-point column and as 0 in an integer one.
 
 ---
 
@@ -656,29 +1032,43 @@ with torchfits.table.writer(
 - **Layout.** The first batch with rows fixes the FITS layout exactly as
   `table.write()` would lay out that batch (`schema=` overrides it the same
   way); zero-row batches before it are skipped. Every later batch must have
-  the same column names in the same order (`ValueError`), values whose dtype
-  casts safely to the first batch's (`TypeError`; e.g. `int16` into an
-  `int64` column is accepted, `float64` into it is not) and the same cell
-  shape. String widths are fixed too: a longer string raises `ValueError`
+  the same column names in the same order (`ValueError`), values (and
+  variable-length cells) whose dtype casts safely to the first batch's
+  (`TypeError`; e.g. `int16` into an `int64` column is accepted, `float64`
+  into it is not) and the same cell shape. String widths are fixed too: a longer string raises `ValueError`
   naming the column -- pass `schema={"NAME": {"format": "32A"}}` to size it
   up front.
-- **Nulls.** As `table.write()`: float nulls become NaN, string nulls
-  blanks. An integer column cannot widen to float mid-stream the way the
-  one-shot writer widens a nullable integer column, so its nulls are stored
-  as a `TNULL` sentinel and read back as nulls. `schema={"ID": {"tnull": -1}}`
+- **Nulls.** The null cells of `table.write()` (masked elements, `None`
+  among numbers, pandas / polars / Arrow nulls): float nulls become NaN,
+  string nulls blanks. An integer column cannot widen to float mid-stream the
+  way the one-shot writer widens a nullable integer column, so its nulls are
+  stored as a `TNULL` sentinel and read back as nulls; so are the NaN of a
+  floating-point column given an integer `format` in `schema=`. `schema={"ID": {"tnull": -1}}`
   sets it (values equal to it then read as null too). Otherwise, when the
   first batch with rows has nulls in the column, the writer picks one: the
   type's most negative value (`-2**31` for `int32`; the largest value for
-  unsigned types), else the other extreme, else a value just outside the
-  batch's range -- the first one no value of that batch uses (`ValueError`
-  if an 8- or 16-bit column uses every value). A later batch holding that
-  value raises `ValueError` (it would read back as null), and so does a null
-  in a column whose first batch had none (the column was laid out without a
-  `TNULL`; pass `schema=` for it). Vector and N-D cells keep their fixed
+  unsigned types; the type of the column's integer `format` in `schema=`
+  when that is narrower, `-32768` for `I`, as `table.write()` picks it),
+  else the other extreme, else the smallest value no value
+  of that batch holds (`ValueError` if an 8- or 16-bit column holds every
+  value); every writer that makes up a `TNULL` picks it so. A later batch
+  holding that value raises `ValueError` (it would read back as null), and
+  so does a null in a column whose first batch had none (the column was laid
+  out without a `TNULL`; pass `schema=` for it). In an ASCII table nulls are the
+  column's `TNULLn` text (see
+  [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Vector and N-D cells keep their fixed
   `TFORM` under the same rules: null elements (and every element of a null
   cell) are stored as NaN in float columns and as the column's `TNULL` in
   integer ones, and boolean nulls (in any batch) as FITS logical nulls,
-  as `table.write()` writes them.
+  as `table.write()` writes them. A later batch whose column holds nulls
+  only -- in any form, typed or not, as it has no value to lose -- is the
+  nulls of the column's type (a column laid out without a `TNULL` raises
+  `ValueError`, as for any integer null); a first batch of nulls only lays
+  the column out as `table.write()` does, as blank `1A` strings without a
+  `format` in `schema=`, so give the column's format there when later
+  batches hold other values. torchfits 1.4.0 refused most later batches of
+  nulls (`TypeError`) and failed with `std::bad_cast` in a variable-length
+  column.
 - **Quantize.** `quantize=` packs float columns to `TFORM=I` with
   `TSCAL`/`TZERO` as in `table.write()`: the first batch with rows gets
   exactly the robust range `table.write(quantize=)` would give it, and that
@@ -805,7 +1195,7 @@ Pass `where=` to keep matching rows.
 
 | Call | Dialect | How it filters |
 |---|---|---|
-| `table.read` / `table.scan` / `table.scan_torch` | Full (see operators below) | Native filtered scan when eligible (see below); otherwise read then Arrow filter. Arrow `where=` reads never import PyTorch |
+| `table.read` / `table.scan` / `table.reader` / `table.scan_torch` | Full (see operators below) | Native filtered scan when eligible (see below); otherwise read then Arrow filter. Arrow `where=` reads never import PyTorch |
 | `table.read_torch` | Simple only: compare / `BETWEEN` / `AND` | Read projected columns and torch-mask them one row window at a time. `OR` / `IN` / `IS NULL` / `NOT` raise `ValueError` |
 
 Root `torchfits.read()` has no `where=` parameter.
@@ -819,11 +1209,12 @@ inside the requested window (`row_slice=`, and each `table.scan` /
 `scan_torch` batch window), so every window is read once and only its
 matching rows are gathered. It needs `mmap=True` (or `backend="cpp"`), an
 uncompressed local binary table, and a projection without VLA or scaled
-(`TSCAL`/`TZERO`) columns. Anything else -- string, logical or vector
-predicates, `OR` / `IN` / `NOT` / `IS NULL`, `rows=`, `mmap=False` -- uses
-the Arrow evaluator; both give the same rows and values.
+(`TSCAL`/`TZERO`) columns. Anything else -- string or logical predicates,
+`OR` / `IN` / `NOT` / `IS NULL`, `rows=`, `mmap=False` -- uses the Arrow
+evaluator; both give the same rows and values. A predicate on a vector, N-D
+or variable-length column raises `ValueError` on every path.
 
-**Operators on `table.read` / `table.scan`:**
+**Operators (full dialect):**
 
 | Operator | Example |
 |---|---|
@@ -831,14 +1222,17 @@ the Arrow evaluator; both give the same rows and values.
 | `<` / `>` / `<=` / `>=` | `where="MAG_G < 20"` |
 | `AND` / `OR` | `where="MAG_G < 20 AND DEC > 0"` |
 | `NOT` | `where="NOT CLASS == 'star'"` |
-| `IN (...)` | `where="id IN (1, 2, 3)"` |
-| `NOT IN (...)` | `where="id NOT IN (4, 5)"` |
-| `BETWEEN ... AND ...` | `where="MAG_G BETWEEN 15 AND 20"` |
+| `IN (...)` | `where="ID IN (1, 2, 3)"` |
+| `NOT IN (...)` | `where="ID NOT IN (4, 5)"` |
+| `BETWEEN ... AND ...` / `NOT BETWEEN` | `where="MAG_G BETWEEN 15 AND 20"` |
 | `IS NULL` / `IS NOT NULL` | `where="DEC IS NOT NULL"` |
+
+Keywords are case-insensitive; column names are case-sensitive.
 
 !!! note "Use `==` for equality"
     The WHERE dialect is Python-expression based — single `=` is not an
-    operator; write `==` (also accepts `&&` / `||` / `~` C-style forms).
+    operator; write `==`. The C-style forms `&&` / `&`, `||` / `|` and `~`
+    stand for `AND`, `OR` and `NOT`.
 
 !!! note "String literals are literal"
     Quote strings with `'...'` or `"..."`. A doubled quote is one quote
@@ -863,7 +1257,10 @@ the Arrow evaluator; both give the same rows and values.
     do `NOT (A > 1)` / `A <= 1` and `NOT (A IN (...))` / `A NOT IN (...)`.
     On float columns a NaN pixel is treated the same way: IEEE makes
     `NaN != v` true, but the comparison is unknown, so the row is excluded,
-    and `IS NULL` selects it. A scaled column's `TNULL` cells read as NaN.
+    and `IS NULL` selects it. A scaled column's `TNULL` cells read as nulls
+    from `table.read` and as NaN from `read_torch`, and so does an ASCII
+    table's null field (its text is the column's `TNULLn`) in a
+    floating-point column.
     This holds identically on all three read backends (`auto`, `cpp`, `torch`)
     and matches the `torchfits.where` reference evaluator. Use `IS NULL` /
     `IS NOT NULL` to test for absence. `== NULL` / `!= NULL` on a numeric or
@@ -895,9 +1292,9 @@ outside of table reads.
 ```python
 from torchfits.where import evaluate_where, parse_where_expression
 
-ast = parse_where_expression("MAG_G < 20 AND DEC IS NOT NULL")
-mask = evaluate_where(ast, {"MAG_G": magnitudes, "DEC": declinations})
-# mask: np.ndarray[bool]
+expr = parse_where_expression("MAG_G < 20 AND DEC IS NOT NULL")
+mask = evaluate_where(expr, {"MAG_G": magnitudes, "DEC": declinations})
+# mask: numpy bool array, one entry per row
 ```
 
 Additional public names: `parse_where_literal`, `tokenize_where_expression`,
@@ -952,27 +1349,69 @@ def drop_columns(path, columns, hdu=1): ...
 `delete_rows` also takes a single row index. `insert_rows` requires the
 keyword `row=` (0-based insert index; no default).
 
+`rows` is a dict of columns (lists, NumPy arrays, tensors, pandas or polars
+Series, Arrow arrays), an Arrow table or record batch, a pandas or polars
+DataFrame, or an astropy `Table`; torchfits 1.4.0 refused a DataFrame, and
+took a Series or Arrow array given for a string column as one row.
 `append_rows` / `insert_rows` accept a subset of the columns. On a binary
 table an omitted column is filled with its undefined value: `TNULL` for an
 integer column that has one (stored as-is, so it reads back as null whatever
-its `TSCAL` / `TZERO`), NaN for a floating-point or complex column. Other
+its `TSCAL` / `TZERO`), NaN for a floating-point or complex column. On an
+ASCII table an omitted numeric column that has a `TNULLn` gets null fields
+(its `TNULLn` text), and a NaN written to an ASCII column is a null field
+too (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Other
 omitted columns get zeros (blank strings, empty variable-length arrays).
 
-`update_rows`, `append_rows` and `insert_rows` raise `ValueError`, before
-writing anything, when a value does not fit an integer column (for example
-`70000` into a `uint16` column, or `2.0**40` into an `int32` one). Float values
+**Null cells** in `append_rows`, `insert_rows` and `update_rows` -- masked
+elements, `None` or `pandas.NA` among numbers, `None`, `pandas.NA` or NaN
+among strings, Arrow, pandas and polars nulls, and a NaN for an integer
+or complex column -- are written as the column's null:
+NaN in a floating-point column, NaN in both parts in a complex one, the
+logical null in a logical one, blanks in a string one, the `TNULLn` text
+in an ASCII table, and in an
+integer column its `TNULL`, stored as is (it reads back as null whatever the
+column's `TSCAL` / `TZERO`). An integer column without a `TNULL` has no
+null: the call raises `ValueError` and writes nothing
+(`torchfits.update_header(path, {"TNULL3": -1}, hdu=1)` gives column 3
+one). An infinity for an integer column raises `ValueError`. A null inside a
+variable-length cell raises `ValueError`. A column of nulls only (`[None]`,
+an Arrow `null` array) is the column's nulls whatever its form: empty cells
+in a variable-length column, every element null in a vector one, and a
+bit column (`X`), which has no null, raises `ValueError`. torchfits 1.4.0
+wrote a masked element as its underlying value (and so, in a complex
+column, did 1.4.1's development series) and `pandas.NA` among strings as
+the text `<NA>`, refused `None` and Arrow nulls, raised `TypeError` for
+`pandas.NA` among complex numbers and for a real tensor written to a
+complex column, and wrote a NaN into an integer column as an arbitrary
+integer (`-2147483648` for `J`) with a warning.
+
+Values of a kind the column's format does not take (booleans for a
+numeric column, numbers for a character one, cells of different lengths for
+a fixed-width one) raise `TypeError` before anything is written, as in
+`table.write` (see [Values under a format](#tablewrite)); a value per row
+written to a variable-length column is a cell of one value, and the rows
+of a 2-D array its cells.
+
+`update_rows`, `append_rows`, `insert_rows`, `insert_column` and
+`replace_column` raise `ValueError`, before writing anything, when a value
+does not fit an integer column (for example `70000` into a `uint16` column,
+or `2.0**40` into an `int32` one). Float values
 are judged as they will be stored: a plain integer column truncates them
 toward zero (with a `RuntimeWarning` when a fraction is dropped), while a
 `TSCAL` / `TZERO` column (unsigned conventions included) stores
 `(value - TZERO) / TSCAL` rounded half away from zero, and that stored value
-must fit the column's `TFORM`.
+must fit the column's `TFORM`. An ASCII table's `Iw` field holds the integers
+whose text fits in `w` characters, up to `2**53` in magnitude.
 
 Without `format=`, `insert_column` / `replace_column` infer the TFORM from
 the values. As in `table.write`, `uint16` / `uint32` / `uint64` values become
 `I` / `J` / `K` with `TZERO` = `2**15` / `2**31` / `2**63`, and `int8` becomes
 `B` with `TZERO = -128`. On an ASCII table (`XTENSION = 'TABLE'`) the inferred format is an
-ASCII one (`I6`, `I11`, `E25.15`, `A8`, ...); values an ASCII table cannot
+ASCII one (`I6`, `I11`, `E24.16`, `A8`, ...); values an ASCII table cannot
 hold (booleans, vectors, complex) raise `ValueError` asking for `format=`.
+An ASCII field has no `TZERO` convention: as in `table.write`, `int8` values
+take `I6`, `uint16` `I11` and `uint32` / `uint64` `I20`, holding the values
+themselves (values past `2**53` raise `ValueError`).
 
 Without `format=`, `replace_column` keeps the column's TFORM unless the new
 values are `uint16` / `uint32` / `uint64` / `int8` and the column does not
@@ -989,10 +1428,27 @@ values, the ones a read returns, as `update_rows` does: `[1, 2, 3]` on a
 `uint16` column reads back as `[1, 2, 3]`, and on a `TSCAL = 0.5`,
 `TZERO = 10` column it is stored as `(value - 10) / 0.5` (rounded half away
 from zero for an integer TFORM). A value the column cannot hold (`70000` for
-`uint16`, a fraction for an unsigned column, NaN without a `TNULL`) raises
-`ValueError` naming the column, before anything is written. Passing `tscal=`
-or `tzero=` sets a new scaling, and the values are then the stored integers,
-as with `bscale` / `bzero` in `table.write`.
+`uint16`, a fraction for an unsigned column, an infinity for an integer
+TFORM) raises `ValueError` naming the column, before anything is written.
+Passing `tscal=` or `tzero=` sets a new scaling, and the values are then the
+stored integers, as with `bscale` / `bzero` in `table.write`: `int8` and
+unsigned values too (without `format=`, in the TFORM `table.write` gives
+them, `J` for `uint16`), except under an integer `tzero=` alone, which is
+their offset (`value - tzero` is stored).
+
+`insert_column` and `replace_column` take null cells as the row mutations
+do, NaN for an integer column included. An integer column's null is its
+`TNULL`: `tnull=`, else (`replace_column`) the column's card, in the domain
+of the values (a value of an unsigned convention, a stored integer of any
+other scaled column); without one the call raises `ValueError` -- except
+`insert_column` with neither `tnull=` nor `format=`, which writes integers
+with nulls as `table.write` does: float64 with NaN when float64 holds the
+values, else (and always in an ASCII table) the integers under the `TNULL`
+`table.write` picks. A `tnull=` outside the column's range, or for a column
+that is not an integer one, raises `ValueError`. Values of nulls only are
+the nulls of the column's format, as in the row mutations: `insert_column`
+takes `format=`'s, and without one writes blank strings (`1A`), as
+`table.write` writes a column of nulls only.
 
 ```python
 import numpy as np
@@ -1002,6 +1458,7 @@ torchfits.table.write(
     "s.fits",
     {"f": np.array([100, 200], dtype=np.int16)},
     schema={"f": {"format": "I", "bscale": 0.5, "bzero": 10.0}},
+    overwrite=True,
 )
 torchfits.table.replace_column("s.fits", "f", [11.5, 12.0])
 assert torchfits.table.read_arrow("s.fits").column("f").to_pylist() == [11.5, 12.0]
@@ -1013,8 +1470,8 @@ import torchfits
 
 torchfits.table.write("t.fits", {"a": np.arange(3, dtype=np.int64)}, overwrite=True)
 u16 = np.array([0, 40000, 65535], dtype=np.uint16)
-torchfits.table.replace_column("t.fits", "a", u16)  # now TFORM 'I', TZERO 32768
-assert torchfits.read("t.fits", hdu=1)["a"].dtype.is_floating_point is False
+torchfits.table.replace_column("t.fits", "a", u16)  # now TFORM '1I', TZERO 32768
+torchfits.table.read_torch("t.fits")["a"].dtype  # torch.uint16
 torchfits.table.replace_column("t.fits", "a", u16, format="1J")  # plain int32
 ```
 
@@ -1029,6 +1486,15 @@ at that moment holds the file open read-only; the mutation waits for it (up
 to about ten seconds) instead of failing. A reader you keep open yourself
 (`torchfits.open_table_reader(...)`) is not released by waiting: close it
 before mutating the file, or the mutation raises `RuntimeError`.
+
+`append_rows`, `insert_rows`, `update_rows`, `delete_rows`, `rename_columns`
+and `drop_columns` edit the file in place, which a file compressed as a whole
+(`.gz`, `.bz2`, `.Z`, `.zip`, ...) cannot be: they raise `ValueError` naming
+the compression before anything is written, as
+[`update_header()`](api-core-io.md#update_header) and
+[`write_subset()`](api-core-io.md#write_subset) do. `insert_column` and
+`replace_column` rewrite the file, so they take a gzip or bzip2 file and
+compress the result again.
 
 String (`A`) columns take ASCII text in every row and column mutation:
 non-ASCII `str` or `bytes` values raise `ValueError` (as `table.write` does),
@@ -1126,7 +1592,9 @@ Native DataFrame path — FITS table → Polars dataframe in one call.
 ```python
 # One-call FITS to Polars (preserves FITS metadata)
 df = torchfits.table.read_polars("catalog.fits", hdu=1)
-# df: FITSPolarsFrame — wraps pl.DataFrame with .field_meta, .table_meta
+# df: FITSPolarsFrame, not a pl.DataFrame subclass: df.frame is the DataFrame,
+# df.field_meta / df.table_meta the FITS metadata; other attributes (df.height,
+# df.filter(...)) are the DataFrame's
 
 # Streaming FITS to Polars (no full materialization)
 for batch in torchfits.table.scan_polars("catalog.fits", hdu=1):
@@ -1169,8 +1637,9 @@ result = torchfits.table.duckdb_query(
     hdu=1,
     relation_name="tbl",
 )
-# result: pyarrow object (Table or RecordBatchReader by version);
-# call result.read_all() to force a pyarrow.Table
+# result: a pyarrow.Table or pyarrow.RecordBatchReader, depending on the DuckDB
+# version; pyarrow.table(result) gives a Table either way.
+# return_arrow=False returns the DuckDB relation instead.
 ```
 
 ### Arrow and Pandas
@@ -1236,14 +1705,16 @@ torchfits.table.group_members(path, hdu="GROUPING")
 - `path`: the member's file. A blank `MEMBER_LOCATION` is the grouping
   table's own file; a relative location is resolved against its directory
   (or its URL). A `MEMBER_URI_TYPE` other than `URL` raises `ValueError`.
-- `hdu`: the 0-based index of the HDU whose `EXTNAME` / `EXTVER` (and
-  `XTENSION`) match `MEMBER_NAME` / `MEMBER_VERSION` (and
+- `hdu`: the 0-based index of the HDU whose `EXTNAME` (or `HDUNAME`) /
+  `EXTVER` (and `XTENSION`) match `MEMBER_NAME` / `MEMBER_VERSION` (and
   `MEMBER_XTENSION`); else `MEMBER_POSITION - 1` (the convention counts the
-  primary HDU as 1); else the `EXTNAME`. A remote member file is not opened
-  for the lookup (it would be downloaded whole), so its position is used.
+  primary HDU as 1); else the `MEMBER_NAME` string, or `None` when the row
+  gives neither a name nor a position. A remote or missing member file is
+  not opened for the lookup (a remote one would be downloaded whole), so
+  its position is used.
 - the other fields are the row as stored, `None` for a missing column or a
-  blank cell. A table with none of the `MEMBER_*` columns raises
-  `ValueError`.
+  blank cell (and for a `MEMBER_VERSION` or `MEMBER_POSITION` of 0). A table
+  with none of the `MEMBER_*` columns raises `ValueError`.
 
 ```python
 for member in torchfits.table.group_members("observation.fits"):
@@ -1262,6 +1733,18 @@ sc = torchfits.table.scanner("catalog.fits", columns=["RA", "DEC"])
 # Cache cleanup
 torchfits.table.clear_cache()
 ```
+
+- `table.dataset(path, **kwargs)` reads the whole table into memory
+  (through `table.reader`, which takes the keywords) and returns it as an
+  in-memory `pyarrow.dataset.Dataset`.
+- `table.scanner(path, *, columns=None, where=None, filter=None,
+  batch_size=65536, use_threads=True, **kwargs)` streams
+  `table.reader(path, where=where, **kwargs)` through a
+  `pyarrow.dataset.Scanner`, which applies `columns=` and the Arrow `filter=`
+  expression to each batch. A list of column names without `filter=` is read
+  alone (as `scan(columns=...)` reads it), with any column `time_columns=`
+  names; with `filter=`, which may test any column, every column is read.
+- `table.clear_cache()` calls [`torchfits.cache.clear_cache()`](api-core-io.md#cache-utilities).
 
 The public constant `torchfits.table.TABLE_BACKENDS` lists recognized table
 backend names for callers that select an explicit backend.

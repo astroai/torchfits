@@ -48,6 +48,51 @@ def test_keyword_prefixes_only_reserve_indexed_names(tmp_path, writer):
     assert {key: got[key] for key in header} == header
 
 
+# A header kept over new data (replace_hdu without header=, the CLI's
+# transform and cutout) loses its compression cards. Their prefixed ones are
+# indexed too, so a keyword that only starts like one stays: ZVALUE, ZNAMES,
+# ZTILES and the rest were dropped, and later ZFORMAT and ZCTYPE as well.
+LOOKALIKES = {
+    "ZVALUE": "a",
+    "ZNAMES": "b",
+    "ZTILES": "c",
+    "ZNAXISER": 1,
+    "ZDITHERS": 2,
+    "ZFORMAT": "fits",
+    "ZCTYPE": "redshift",
+    "ZFORM": 3,
+}
+
+
+def test_replace_hdu_keeps_keywords_that_only_start_like_compression_cards(
+    tmp_path,
+):
+    path = str(tmp_path / "kept.fits")
+    torchfits.write(path, torch.zeros(2, 2), overwrite=True)
+    header = {"EXTNAME": "SCI", **LOOKALIKES}
+    torchfits.insert_hdu(path, torch.ones(3, 3), index=1, header=header)
+    torchfits.replace_hdu(path, "SCI", torch.full((3, 3), 2.0))
+    got = torchfits.read_header(path, "SCI")
+    assert {key: got.get(key) for key in LOOKALIKES} == LOOKALIKES
+
+
+def test_a_kept_header_still_loses_its_indexed_compression_cards():
+    from torchfits._io_engine._hdu_rewrite import without_storage_cards
+    from torchfits.hdu import Header
+
+    indexed = {
+        "ZNAXIS1": 4,
+        "ZTILE1": 4,
+        "ZNAME1": "BLOCKSIZE",
+        "ZVAL1": 32,
+        "ZDITHER0": 3,
+        "ZFORM2": "1PB",
+        "ZCTYP2": "RICE_1",
+    }
+    kept = without_storage_cards(Header({**LOOKALIKES, **indexed, "BZERO": 0.0}))
+    assert dict(kept) == LOOKALIKES
+
+
 @pytest.mark.parametrize("writer", ["write", "rice", "dict", "hdulist", "write_tensor"])
 @pytest.mark.parametrize(
     "header", [{"BZERO": 0}, {"bzero": 0, "BSCALE": 1}, {"BITPIX": 8, "BZERO": 0}]
@@ -119,18 +164,17 @@ def _write_ascii(path, data, *, stream, **kw):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "column",
+    "column, match",
     [
-        np.array([1.0, np.nan]),
-        np.array([1.0, np.inf], dtype=np.float32),
-        torch.tensor([1.0, float("nan")]),
-        [1.0, float("-inf")],
+        # (A NaN is a null, the column's TNULLn text: 'NULL' without one.)
+        (np.array([1.0, np.inf], dtype=np.float32), "infinite"),
+        ([1.0, float("-inf")], "infinite"),
     ],
-    ids=["nan64", "inf32", "tensor", "list"],
+    ids=["inf32", "list"],
 )
-def test_ascii_table_refuses_non_finite(tmp_path, stream, column):
+def test_ascii_table_refuses_non_finite(tmp_path, stream, column, match):
     path = tmp_path / "t.fits"
-    with pytest.raises(ValueError, match="NaN or infinite"):
+    with pytest.raises(ValueError, match=match):
         _write_ascii(str(path), {"a": column}, stream=stream)
     assert not path.exists()
 
@@ -150,6 +194,41 @@ def test_ascii_table_refuses_vector_cells_and_tdim(tmp_path, stream, data, schem
     with pytest.raises(ValueError, match="ASCII tables"):
         _write_ascii(str(path), data, stream=stream, schema=schema)
     assert not path.exists()
+
+
+def _cells_object_array():
+    out = np.empty(2, dtype=object)
+    out[0], out[1] = np.array([1, 2], np.int16), np.array([3], np.int16)
+    return out
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "data, schema",
+    [
+        ({"k": np.arange(2), "v": [np.array([1, 2]), np.array([3])]}, None),
+        ({"v": _cells_object_array()}, None),
+        ({"v": [[1.5, 2.0], [3.0]]}, None),
+        ({"v": np.arange(2, dtype=np.int32)}, {"v": {"format": "PJ"}}),
+    ],
+    ids=["arrays", "object-array", "lists", "schema-format"],
+)
+def test_ascii_table_refuses_variable_length_cells(tmp_path, stream, data, schema):
+    # CFITSIO refused them with "Failed to create table" (or std::bad_cast).
+    path = tmp_path / "t.fits"
+    with pytest.raises(ValueError, match="'v': ASCII tables have no variable-length"):
+        _write_ascii(str(path), data, stream=stream, schema=schema)
+    assert not path.exists()
+
+
+def test_ascii_insert_column_refuses_a_variable_length_format(tmp_path):
+    path = str(tmp_path / "t.fits")
+    torchfits.table.write(path, {"k": np.arange(2, dtype=np.int16)}, table_type="ascii")
+    before = open(path, "rb").read()
+    cells = [np.array([1, 2], np.int16), np.array([3], np.int16)]
+    with pytest.raises(ValueError, match="'v': ASCII tables have no variable-length"):
+        torchfits.table.insert_column(path, "v", cells, format="1PI")
+    assert open(path, "rb").read() == before
 
 
 @pytest.mark.parametrize("stream", [False, True])

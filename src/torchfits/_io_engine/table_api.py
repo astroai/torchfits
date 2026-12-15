@@ -546,6 +546,7 @@ def _where_plan(
     """
     import torchfits
     from torchfits.fits_schema import column_null_sentinel_map
+    from torchfits._table._read_schema import _validate_where_columns
     from torchfits._table._read_where import _native_where_output_columns
 
     from .caches import path_version
@@ -557,6 +558,9 @@ def _where_plan(
     if plan is not None and version is not None and plan.version == version:
         return plan
     header = torchfits.read_header(path, hdu=hdu)
+    # Checked once per plan: an unknown or variable-length column raises the
+    # error every other read path raises, before any row is read.
+    _validate_where_columns(header, where, path=path, hdu=hdu)
     out_cols = _native_where_output_columns(header, columns)
     plan = _WherePlan(
         version=version,

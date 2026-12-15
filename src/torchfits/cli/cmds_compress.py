@@ -13,6 +13,7 @@ from typing import Any
 
 import torchfits
 import torchfits.io
+from torchfits._compression import STREAMED, open_wrapped, sniff
 from torchfits._fits_structure import BINARY_TABLE_XTENSIONS, axis_count
 from torchfits._io_engine._tile_compression import (
     QUANTIZE_METHODS,
@@ -281,11 +282,23 @@ _QUANTIZE_OPTIONS = ("quantize_level", "quantize_method", "dither_seed")
 
 
 def _cli_option_names(message: str) -> str:
-    """Spell library keyword names in a validation message as CLI flags."""
-    for key in ("tile_shape", "int_to_float", *_QUANTIZE_OPTIONS):
-        flag = "--tile" if key == "tile_shape" else "--" + key.replace("_", "-")
-        message = message.replace(f"{key}=", f"{flag} ").replace(key, flag)
-    return message.replace("compress=", "--algorithm ")
+    """Spell library keyword names in a validation message as CLI flags.
+
+    ``key=value`` becomes ``--flag value``; a bare ``key=`` (``use another
+    compress= codec``) becomes the flag alone.
+    """
+    import re
+
+    names = [("tile_shape", "--tile")]
+    names += [(key, "--" + key.replace("_", "-")) for key in ("int_to_float",)]
+    names += [(key, "--" + key.replace("_", "-")) for key in _QUANTIZE_OPTIONS]
+    names.append(("compress", "--algorithm"))
+    for key, flag in names:
+        message = re.sub(rf"{key}=(?=[\s/;,)]|$)", flag, message)
+        message = message.replace(f"{key}=", f"{flag} ")
+        if key != "compress":
+            message = message.replace(key, flag)
+    return message
 
 
 def _parse_tile(text: str | None) -> tuple[int, ...] | None:
@@ -355,27 +368,19 @@ def _compressed_table_indices(path: str) -> list[int]:
     ]
 
 
-def _wrapper_codec(path: str) -> Any:
-    """The ``gzip`` or ``bz2`` module when ``path`` is wrapped in one, else None."""
-    with open(cfitsio_base_path(path), "rb") as handle:
-        magic = handle.read(3)
-    if magic[:2] == b"\x1f\x8b":
-        import gzip
-
-        return gzip
-    if magic == b"BZh":
-        import bz2
-
-        return bz2
-    return None
+def _wrapper(path: str) -> str | None:
+    """``"gzip"`` or ``"bzip2"`` when ``path`` is wrapped in one, else None."""
+    wrapper = sniff(cfitsio_base_path(path))
+    return wrapper if wrapper in STREAMED else None
 
 
 def _plain_fits(path: str, scratch: str) -> str:
     """``path``, or its gzip/bzip2-unwrapped copy at ``scratch``."""
-    codec = _wrapper_codec(path)
-    if codec is None:
-        return cfitsio_base_path(path)
-    with codec.open(cfitsio_base_path(path), "rb") as src, open(scratch, "wb") as dst:
+    base = cfitsio_base_path(path)
+    stream = open_wrapped(base, _wrapper(path))
+    if stream is None:
+        return base
+    with stream as src, open(scratch, "wb") as dst:
         shutil.copyfileobj(src, dst, 8 << 20)
     return scratch
 
@@ -536,9 +541,8 @@ def _move_card_before(path: str, hdu: int, key: str, anchor: str) -> None:
     """
     from torchfits._io_engine._hdu_splice import scan_hdus
 
-    with open(path, "rb") as handle:
-        if handle.read(2) == b"\x1f\x8b":
-            return  # offsets would be into the gunzipped stream
+    if sniff(path) is not None:
+        return  # offsets would be into the decompressed stream
     header_start, _data_start, _end, raw = scan_hdus(path)[hdu]
     cards = [raw[i : i + 80] for i in range(0, len(raw), 80)]
     keys = [card[:8].decode("ascii", "replace").rstrip() for card in cards]
@@ -967,12 +971,12 @@ def _check_input_rewrite(
             )
         if not os.path.isfile(path):
             raise UsageError(f"{flag}: no such file: {path}")
-        codec = _wrapper_codec(path) if in_place else None
-        if codec is not None and (compress or codec.__name__ == "bz2"):
+        wrapper = _wrapper(path) if in_place else None
+        if wrapper is not None and (compress or wrapper == "bzip2"):
             # Rewritten under its own name, the output would be a .fz inside
             # gzip, or a plain FITS file named .bz2.
             raise UsageError(
-                f"{flag}: {path} is {codec.__name__}-wrapped; use -D (writes "
+                f"{flag}: {path} is {wrapper}-wrapped; use -D (writes "
                 "the output beside it) or -o"
             )
 
@@ -1001,7 +1005,9 @@ def _warm_up(source: str, scratch: str, codec: str, tables: dict[str, Any]) -> N
     with torchfits.open(source) as hdul:
         with_table = bool(_table_hdus(hdul))
     tiny = os.path.join(scratch, "warm.fits")
-    torchfits.write(tiny, np.zeros((16, 16), dtype=np.float32))
+    # torchfits.io.write, not torchfits.write: the root name sets up the
+    # tensor runtime (imports torch), which -T otherwise never needs.
+    torchfits.io.write(tiny, np.zeros((16, 16), dtype=np.float32))
     if with_table:
         with torchfits.table.writer(tiny, append=True) as writer:
             writer.write({"X": np.arange(4, dtype=np.int32)})

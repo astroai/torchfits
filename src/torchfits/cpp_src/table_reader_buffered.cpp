@@ -31,7 +31,11 @@ void* get_tensor_data_ptr(native::Tensor& tensor, long offset) {
         case native::kUInt8: return tensor.data_ptr<uint8_t>() + offset;
         case native::kInt8: return tensor.data_ptr<int8_t>() + offset;
         case native::kInt16: return tensor.data_ptr<int16_t>() + offset;
+        // TFORM U: a 2-byte cell gathered like 'I', read as uint16.
+        case native::kUInt16: return tensor.data_ptr<uint16_t>() + offset;
         case native::kInt32: return tensor.data_ptr<int32_t>() + offset;
+        // TFORM V: a 4-byte cell gathered like 'J', read as uint32.
+        case native::kUInt32: return tensor.data_ptr<uint32_t>() + offset;
         case native::kInt64: return tensor.data_ptr<int64_t>() + offset;
         case native::kFloat32: return tensor.data_ptr<float>() + offset;
         case native::kFloat64: return tensor.data_ptr<double>() + offset;
@@ -71,7 +75,17 @@ void TableReader::read_columns_buffered(
         read_columns_pread_tiled(col_indices, start_row, num_rows, result, data_fd);
         return;
     }
+    read_columns_tblbytes(col_indices, start_row, num_rows, result);
+}
 
+// Whole rows through CFITSIO (fits_read_tblbytes) a chunk at a time, each
+// requested column gathered out of them with its byte swap: the buffered
+// read without a raw fd (borrowed handle, compressed or remote input), and
+// the columns fits_read_col cannot read (read_columns).
+void TableReader::read_columns_tblbytes(
+    const std::vector<int>& col_indices,
+    long start_row, long num_rows,
+    std::unordered_map<int, ColumnData>& result) {
     // 16MB chunk target, then align with CFITSIO's suggested table row buffer.
     // Clamp to the requested row window so small tables do not allocate a full
     // 16 MiB scratch (visible as rss when mmap/cache are off in scorecard).
@@ -106,8 +120,6 @@ void TableReader::read_columns_buffered(
     }
     std::vector<uint8_t>& buffer = scratch_buffer_;
 
-    // No raw fd (borrowed handle, compressed or remote input): read whole
-    // rows through CFITSIO a chunk at a time and de-interleave them.
     long rows_done = 0;
     while (rows_done < num_rows) {
         const long rows = std::min(rows_per_chunk, num_rows - rows_done);
@@ -140,7 +152,7 @@ void TableReader::read_columns_buffered(
     }
 }
 
-// Direct-I/O buffered read: the row window is split into ~512 KiB tiles
+// Direct-I/O buffered read: the row window is split into ~128 KiB tiles
 // of whole rows, and each pool thread preads one tile into its own
 // cache-resident scratch and gathers every requested column out of it
 // before claiming the next. The 16 MiB serial scratch it replaces sent
@@ -156,7 +168,11 @@ void TableReader::read_columns_pread_tiled(
     int data_fd) {
     const size_t row_width_size = internal::checked_nonnegative_cast<size_t>(
         row_width_bytes_, "Invalid table geometry for scratch row width");
-    constexpr size_t kTileBytes = 512u * 1024u;
+    // 128 KiB, not 512: a 1.3 MB window was three tiles, so one helper
+    // woken late or on a busy core held a third of the read. On a loaded M2
+    // the 100k-row, 13-byte-row read took 130-135 us against 145-245 us, and
+    // the 1M-row read 846-857 us against 910-1030 us; 64 KiB lost at 1M rows.
+    constexpr size_t kTileBytes = 128u * 1024u;
     const long rows_per_tile = std::max<long>(
         1L, std::min<long>(num_rows, static_cast<long>(kTileBytes / row_width_size)));
     const size_t tile_bytes = internal::checked_nonnegative_multiply<size_t>(

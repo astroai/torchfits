@@ -63,6 +63,22 @@ def test_nd_cells_with_nulls_keep_tform_and_tdim(tmp_path):
     assert T.read(out, shape_cells=True)["c"].to_pylist() == table["c"].to_pylist()
 
 
+def test_nd_cells_of_a_sliced_child_keep_their_values(tmp_path):
+    from torchfits._table._cell_shape import arrow_unnest
+
+    leaf = pa.array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], type=pa.int32())
+    child = pa.FixedSizeListArray.from_arrays(leaf, 2).slice(1, 4)
+    column = pa.FixedSizeListArray.from_arrays(child, 2)
+    assert column.to_pylist() == [[[3, 4], [5, 6]], [[7, 8], [9, 10]]]
+    # The child's offset was dropped: [[1, 2, 3, 4], [5, 6, 7, 8]].
+    assert arrow_unnest(pa, column).to_pylist() == [[3, 4, 5, 6], [7, 8, 9, 10]]
+    # A null cell sends the write through arrow_unnest.
+    nulls = pa.FixedSizeListArray.from_arrays(child, 2, mask=pa.array([False, True]))
+    path, hdr = _write(tmp_path, nulls)
+    assert (hdr["TFORM1"], hdr["TDIM1"]) == ("4J", "(2,2)")
+    assert T.read(path, shape_cells=True)["c"].to_pylist()[0] == [[3, 4], [5, 6]]
+
+
 def test_schema_tnull_is_used_and_checked(tmp_path):
     column = pa.array([[1, None], [3, 4]], type=pa.list_(pa.int32(), 2))
     path, hdr = _write(tmp_path, column, schema={"c": {"tnull": -1}})
@@ -427,14 +443,15 @@ def test_the_native_writers_take_the_null_mask_as_an_argument(tmp_path):
         cpp.write_fits_table(path, {"F": values}, {}, True, logical_nulls={"G": mask})
 
 
-def test_a_users_masked_boolean_array_is_written_as_its_values(tmp_path):
-    """astropy and fitsio write a masked boolean column's values, mask
-    ignored; torchfits does too (its own null carrier is a private type)."""
+def test_a_users_masked_boolean_array_writes_its_masked_elements_as_nulls(tmp_path):
+    """A masked element is a null on every writer (test_table_null_inputs.py):
+    in a boolean column the FITS logical null, byte 0. torchfits 1.4.0 wrote
+    the element's value, as astropy and fitsio do (they ignore the mask)."""
     path = str(tmp_path / "masked.fits")
     T.write(
         path, {"F": np.ma.masked_array([True, True, False], mask=[False, True, False])}
     )
-    assert _data_unit(path, 3) == b"TTF"
+    assert _data_unit(path, 3) == b"T\0F"
 
 
 @pytest.mark.parametrize(

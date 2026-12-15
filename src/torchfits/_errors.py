@@ -61,16 +61,25 @@ class HDUNotFoundError(KeyError, IndexError, ValueError, RuntimeError, TorchFits
 
     @classmethod
     def for_request(
-        cls, path: Any, hdu: Any, n_hdus: int | None = None
+        cls,
+        path: Any,
+        hdu: Any,
+        n_hdus: int | None = None,
+        *,
+        negative_ok: bool = False,
     ) -> HDUNotFoundError:
-        """Build the standard message for ``hdu`` missing from ``path``."""
+        """Build the standard message for ``hdu`` missing from ``path``.
+
+        ``negative_ok`` is for lookups that count a negative index from the
+        end (``HDUList``): the message then does not call it invalid.
+        """
         where = os.fspath(path) if isinstance(path, (str, os.PathLike)) else path
         count = "" if n_hdus is None else f" ({n_hdus} HDU{'s' if n_hdus != 1 else ''})"
         if isinstance(hdu, str):
             message = f"HDU {hdu!r} not found in {where}{count}"
         else:
             message = f"HDU index {hdu} out of range for {where}{count}"
-            if isinstance(hdu, int) and hdu < 0:
+            if isinstance(hdu, int) and hdu < 0 and not negative_ok:
                 message += ": an HDU index must be non-negative"
         return cls(message, hdu=hdu, path=where, n_hdus=n_hdus)
 
@@ -274,6 +283,18 @@ class HDUTypeError(TypeError, RuntimeError, TorchFitsError):
 _FormatT = TypeVar("_FormatT", bound="FITSFormatError")
 
 
+def _os_sentence(error: OSError) -> str:
+    """The message: OSError.__str__ formats (errno, strerror) pairs instead.
+
+    Raised as ``cls(errno, message)`` the first argument is the errno and
+    the message is the second, not ``args[0]``.
+    """
+    args = error.args
+    if len(args) >= 2 and isinstance(args[0], int) and isinstance(args[1], str):
+        return args[1]
+    return str(args[0]) if args else ""
+
+
 class FITSFormatError(OSError, RuntimeError, TorchFitsError):
     """The file is not a readable FITS file.
 
@@ -287,8 +308,7 @@ class FITSFormatError(OSError, RuntimeError, TorchFitsError):
     path: str | None = None
 
     def __str__(self) -> str:
-        # OSError.__str__ formats (errno, strerror) pairs; this is a sentence.
-        return str(self.args[0]) if self.args else ""
+        return _os_sentence(self)
 
     @classmethod
     def for_path(cls: type[_FormatT], path: Any, reason: str) -> _FormatT:
@@ -318,15 +338,28 @@ class UnsupportedURLSchemeError(ValueError, OSError, RuntimeError, TorchFitsErro
     """
 
     def __str__(self) -> str:
-        # OSError.__str__ formats (errno, strerror) pairs; this is a sentence.
-        return str(self.args[0]) if self.args else ""
+        return _os_sentence(self)
 
 
 class _CodecRefusedError(ValueError, RuntimeError, TorchFitsError):
-    """A ``compress=`` codec that cannot store the image's pixel type.
+    """A ``compress=`` codec torchfits cannot use for the write.
 
-    For example ``PLIO_1`` on a floating-point image. A ``ValueError`` like
-    the other compression refusals; it also subclasses ``RuntimeError``.
+    An unknown codec name, or one that cannot store the image's pixel type
+    (``PLIO_1`` on a floating-point image). A ``ValueError`` like the other
+    compression refusals; it also subclasses ``RuntimeError``, which the
+    writers raised for both before.
+    """
+
+
+class _ColumnKindError(TypeError, ValueError, RuntimeError, TorchFitsError):
+    """A table column whose values are of a kind its FITS format cannot store.
+
+    Booleans under a numeric format, text under a numeric one, numbers
+    under a logical or character one, cells of different lengths under a
+    fixed-width one: every writer refuses them before it writes anything,
+    and the message names the column, what it holds and its format. A
+    ``TypeError``; it also subclasses ``ValueError`` and ``RuntimeError``,
+    the types the writers raised for these values before.
     """
 
 

@@ -65,6 +65,62 @@ def test_relative_tt_times_use_the_split_reference_and_timezero(tmp_path):
     assert table.schema.field("PHA").type == pa.int32()  # untouched
 
 
+def test_timeoffs_is_added_like_timezero(tmp_path):
+    # TIMEOFFS=12.5 was ignored: TIME=0 read 2000-01-01T00:00:00.
+    path = _write(
+        tmp_path / "offs.fits",
+        {"TIME": torch.tensor([0.0], dtype=torch.float64)},
+        {"TIMESYS": "TT", "MJDREF": 51544.0, "TIMEUNIT": "s", "TIMEOFFS": 12.5},
+    )
+    table = torchfits.table.read(path, time_columns=True)
+    assert _ints(table, "TIME") == [_ns("2000-01-01T00:00:12.5")]
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [{"MJDREF": 51544.5, "MJDREFI": 51544}, {"JDREF": 2451545.0, "JDREFI": 2451544}],
+)
+def test_half_a_split_reference_does_not_replace_the_single_value(tmp_path, ref):
+    # MJDREFI alone replaced MJDREF (midnight), JDREFI alone replaced JDREF
+    # (1999-12-31T12:00:00).
+    path = _write(
+        tmp_path / "ref.fits",
+        {"TIME": torch.tensor([0.0], dtype=torch.float64)},
+        {"TIMESYS": "TT", "TIMEUNIT": "s", **ref},
+    )
+    table = torchfits.table.read(path, time_columns=True)
+    assert _ints(table, "TIME") == [_ns("2000-01-01T12:00:00")]
+
+
+def test_dateref_takes_a_leap_second_and_a_signed_year(tmp_path):
+    # Second 60 raised "second must be in 0..59"; '+02000' was not ISO-8601.
+    cols = {"TIME": torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64)}
+    leap = torchfits.table.read(
+        _write(
+            tmp_path / "leap.fits",
+            cols,
+            {"TIMESYS": "UTC", "DATEREF": "2016-12-31T23:59:60", "TIMEUNIT": "s"},
+        ),
+        time_columns=True,
+    )
+    # The leap second itself reads as the next second (POSIX); one second
+    # after it is 2017-01-01T00:00:00, two seconds after it 00:00:01.
+    assert _ints(leap, "TIME") == [
+        _ns("2017-01-01T00:00:00"),
+        _ns("2017-01-01T00:00:00"),
+        _ns("2017-01-01T00:00:01"),
+    ]
+    signed = torchfits.table.read(
+        _write(
+            tmp_path / "signed.fits",
+            cols,
+            {"TIMESYS": "TT", "DATEREF": "+02000-01-01T12:00:00", "TIMEUNIT": "s"},
+        ),
+        time_columns=True,
+    )
+    assert _ints(signed, "TIME")[0] == _ns("2000-01-01T12:00:00")
+
+
 def test_mjd_and_jd_columns_are_absolute_days(tmp_path):
     path = _write(
         tmp_path / "lc.fits",
@@ -143,6 +199,36 @@ def test_units_and_reference_spellings(tmp_path):
     assert named.schema.field("T_OBS").metadata[b"fits_timesys"] == b"TT"
 
 
+def test_a_name_takes_the_time_keywords_of_the_table_hdu(tmp_path):
+    # Image HDU 1 and table HDU 2 are both EVENTS: the rows come from the
+    # table, so must MJDREF/TIMEUNIT (1995-10-11 came from the image's).
+    path = str(tmp_path / "clash.fits")
+    torchfits.HDUList(
+        [
+            torchfits.TensorHDU(torch.empty(0)),
+            torchfits.TensorHDU(
+                torch.zeros(2, 2),
+                torchfits.Header(
+                    {"EXTNAME": "EVENTS", "MJDREF": 50000.0, "TIMEUNIT": "d"}
+                ),
+            ),
+            torchfits.TableHDU(
+                {"TIME": torch.tensor([1.0], dtype=torch.float64)},
+                header=torchfits.Header(
+                    {"EXTNAME": "EVENTS", "MJDREF": 59000.0, "TIMEUNIT": "s"}
+                ),
+            ),
+        ]
+    ).write(path, overwrite=True)
+    want = [_ns("2020-05-31T00:00:01")]
+    assert _ints(torchfits.table.read(path, hdu=2, time_columns=True), "TIME") == want
+    by_name = torchfits.table.read(path, hdu="EVENTS", time_columns=True)
+    assert _ints(by_name, "TIME") == want
+    assert by_name.schema.equals(
+        torchfits.table.schema(path, hdu="EVENTS", time_columns=True)
+    )
+
+
 def test_scan_pandas_and_polars_paths(tmp_path):
     path = _write(
         tmp_path / "ev.fits",
@@ -156,6 +242,15 @@ def test_scan_pandas_and_polars_paths(tmp_path):
     assert str(frame["TIME"].dtype) == "datetime64[ns]"
     assert frame.attrs["fits_time_scales"] == {"TIME": "TT"}
     assert frame["TIME"].iloc[0] == pd.Timestamp("2001-01-01T00:01:04.184")
+    # An in-memory converted table keeps the scales too (attrs were {}).
+    table = torchfits.table.read(path, time_columns=True)
+    for memory in (
+        torchfits.table.to_pandas(table),
+        torchfits.table.to_pandas(table.to_batches()),
+        next(torchfits.table.to_pandas(table, stream=True)),
+    ):
+        assert memory.attrs["fits_time_scales"] == {"TIME": "TT"}
+        assert memory["TIME"].iloc[0] == frame["TIME"].iloc[0]
     pl = pytest.importorskip("polars")
     polars_frame = torchfits.table.to_polars(path, time_columns=True)
     assert polars_frame.schema["TIME"] == pl.Datetime("ns")
@@ -243,6 +338,32 @@ def test_bad_column_requests(tmp_path):
         torchfits.table.read(path, time_columns=["NAME"])
     with pytest.raises(TypeError, match="time_columns must be"):
         torchfits.table.read(path, time_columns=3)
+    with pytest.raises(TypeError, match="time_columns must be"):
+        torchfits.table.scanner(path, columns=["TIME"], time_columns=3)
+
+
+@pytest.mark.parametrize("api", ["scan", "reader", "scanner"])
+def test_a_one_shot_spec_converts_every_batch(tmp_path, api):
+    """A reader converts each batch with the spec: an iterator was used up by
+    the first batch (``reader`` then refused the mixed schemas), and the
+    scanner's projection used it up before the reader saw it."""
+    path = _write(
+        tmp_path / "ev.fits",
+        {"TIME": torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64), "a": [1, 2, 3]},
+        FERMI,
+    )
+    spec = iter(["TIME"])
+    if api == "scan":
+        batches = list(torchfits.table.scan(path, time_columns=spec, batch_size=1))
+        assert len(batches) == 3
+        types = {batch.schema.field("TIME").type for batch in batches}
+    elif api == "reader":
+        reader = torchfits.table.reader(path, time_columns=spec, batch_size=1)
+        types = {reader.read_all().schema.field("TIME").type}
+    else:
+        scan = torchfits.table.scanner(path, columns=["a", "TIME"], time_columns=spec)
+        types = {scan.to_table().schema.field("TIME").type}
+    assert types == {pa.timestamp("ns")}
 
 
 def test_leap_second_table_matches_erfa():

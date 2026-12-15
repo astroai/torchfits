@@ -1,9 +1,13 @@
 """Example: inspect a multi-extension FITS header (astropy FITS-Header tutorial file).
 
 Lists HDUs like ``example_image_mef.py``, then reads a header by EXTNAME when
-the file has one, falling back to HDU index otherwise. ``torchfits.open`` and
-header inspection run without importing PyTorch. Skips cleanly if the sample
+the file has one, falling back to HDU index otherwise (the tutorial file's two
+image HDUs carry no EXTNAME). ``torchfits.open``, header inspection and
+``hdu.data.shape`` run without importing PyTorch. Skips cleanly if the sample
 isn't cached (fetch via ``bash scripts/fetch_example_samples.sh``).
+
+Data: the small synthetic two-HDU file of the astropy FITS-Header tutorial
+(data.astropy.org).
 """
 
 from __future__ import annotations
@@ -36,8 +40,9 @@ def main() -> int:
         hdu_ref: int | str = 0
         for i, hdu in enumerate(hdul):
             extname = hdu.header.get("EXTNAME")
+            label = extname or ("PRIMARY" if i == 0 else "(no EXTNAME)")
             shape = hdu.data.shape if hasattr(hdu.data, "shape") else "?"
-            print(f"  [{i}] name={extname or 'PRIMARY'} shape={shape}")
+            print(f"  [{i}] name={label} shape={shape}")
             if extname and hdu_ref == 0 and i > 0:
                 hdu_ref = extname
 
@@ -45,7 +50,7 @@ def main() -> int:
         print(f"read_shape(hdu={hdu_ref!r}): bitpix={bitpix} shape={shape}")
         print(f"read_hdu_type: {torchfits.read_hdu_type(str(path), hdu=hdu_ref)}")
         header = torchfits.read_header(str(path), hdu=hdu_ref)
-        print(f"read_header cards: {len(list(header.keys()))}")
+        print(f"read_header cards: {len(header.cards)}")
     return 0
 
 

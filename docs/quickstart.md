@@ -18,7 +18,7 @@ import torchfits
 image, header = torchfits.read("science.fits", hdu=0, return_header=True)
 print(image.shape, image.dtype, header.get("OBJECT"))
 
-# Decoded on the host, then copied to the GPU (CUDA on Linux, MPS on macOS)
+# Decoded on the host, then copied to the GPU (device="mps" on Apple Silicon)
 gpu_image = torchfits.read_tensor("science.fits", hdu=0, device="cuda")
 ```
 
@@ -30,8 +30,9 @@ import torchfits
 table = torchfits.table.read(
     "catalog.fits", columns=["RA", "DEC", "MAG_G"], where="MAG_G < 20.0"
 )  # pyarrow.Table
-df = table.to_pandas()
+df = table.to_pandas()  # needs pandas, which torchfits does not install
 
+# Columns as a dict of torch.Tensor
 tensors = torchfits.table.read_torch("catalog.fits", columns=["RA", "DEC"])
 ```
 

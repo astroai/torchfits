@@ -20,6 +20,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
+from .._compression import sniff
+from .._hdu.card import written_key_name
+
 # Cards that define the HDU's data layout. CFITSIO maintains them; an edit
 # would either be dropped silently or corrupt the file, so they are refused.
 STRUCTURAL_KEY = re.compile(
@@ -40,22 +43,48 @@ _HIERARCH_KEY = re.compile(r"[A-Z0-9_.-]+(?: +[A-Z0-9_.-]+)*")
 _NOT_VALUED = frozenset({"HISTORY", "COMMENT", "CONTINUE"})
 
 
+def _refuse_unprintable_keyword(raw: str) -> None:
+    """Raise as ``detail::require_fits_ascii`` does for a keyword's UTF-8 bytes."""
+    for index, byte in enumerate(raw.encode("utf-8", "surrogatepass")):
+        if not 32 <= byte <= 126:
+            raise ValueError(
+                "FITS keyword must contain only printable ASCII characters "
+                f"(32..126); unexpected byte {byte} at index {index}"
+            )
+
+
 def normalize_keyword(raw: Any) -> str:
     """The card name for *raw*: short keys uppercased, long ones HIERARCH.
 
     A name longer than 8 characters or containing a space becomes an
-    upper-cased ``HIERARCH`` card (ESO convention), as the writers spell it.
+    upper-cased ``HIERARCH`` card (ESO convention), as the writers spell it;
+    a ``HIERARCH`` name that fits a short card is that card, as they write it.
     Characters CFITSIO would silently drop (``=``, ``/``, ...) are refused:
-    they would make it write a different keyword.
+    they would make it write a different keyword. So is a name that is not
+    printable ASCII, naming the byte as the native writers do: ``strip()``
+    took ``"OBJECT\t"`` for OBJECT and ``"bzero\xa0"`` for BZERO, so the
+    card was set under another keyword, and ``"HISTORY\t"`` was refused as a
+    HISTORY card.
     """
     if not isinstance(raw, str):
         raise TypeError(f"a header keyword must be a str, got {type(raw).__name__}")
+    if not (raw.isascii() and raw.isprintable()):
+        _refuse_unprintable_keyword(raw)
     key = raw.strip()
-    if not key or key.upper() in _NOT_VALUED:
+    upper = key.upper()
+    if upper.startswith("HIERARCH ") and _SHORT_KEY.fullmatch(
+        upper[len("HIERARCH ") :].strip()
+    ):
+        # The writers drop the token from a name that fits a short card
+        # (detail::sanitize_fits_key): "HIERARCH ZNAXIS1" is written as
+        # ZNAXIS1, so it is checked, and named, as that keyword. Passed as
+        # given, it set a compressed image's ZNAXIS1, and "HIERARCH CONTINUE"
+        # added a CONTINUE card on every call.
+        key = upper = upper[len("HIERARCH ") :].strip()
+    if not key or upper in _NOT_VALUED:
         raise ValueError(
             f"keyword {raw!r} must be a normal FITS card (not HISTORY/COMMENT)"
         )
-    upper = key.upper()
     if upper.startswith("HIERARCH "):
         bare = upper[len("HIERARCH ") :].strip()
     elif " " in key or len(key) > 8:
@@ -411,47 +440,40 @@ def _apply(path: str, plans: Sequence[HduPlan]) -> None:
             _io._invalidate_path_caches(path)
 
 
-_COMPRESSED_MAGIC_NAMES = {
-    b"\x1f\x8b": "gzip",
-    b"\x1f\x9d": "compress (.Z)",
-    b"\x1f\xa0": "compress (.Z)",
-    b"BZh": "bzip2",
-    b"PK\x03\x04": "zip",
-}
-
-
 def require_editable_file(path: str, *, writable: bool = True) -> None:
     """Refuse what cannot be edited in place: remote, missing, whole-file
     compressed, or CFITSIO extended-syntax paths (and, with *writable*, a
-    file this process cannot write)."""
+    file this process cannot write). The file checked is the one CFITSIO
+    opens to edit (:func:`~.paths.edit_path`): ``"!x.fits"`` is a file of
+    that name."""
     from .._errors import FITSFileNotFoundError
     from ._hdu_lookup import is_local_fits_path
+    from .paths import edit_path
 
     if not is_local_fits_path(path):
         raise ValueError(
             f"{path}: a header can only be edited in a local file; download it "
             "first (torchfits.stage) and edit the copy"
         )
-    if path.endswith("]") or path.lstrip().startswith("!"):
+    if path.endswith("]"):
         raise ValueError(
             f"{path}: pass a plain file path; select the HDU with hdu= instead "
             "of a CFITSIO filter"
         )
+    name = edit_path(path)
     try:
-        with open(path, "rb") as handle:
-            magic = handle.read(4)
+        wrapper = sniff(name)
     except FileNotFoundError:
         raise FITSFileNotFoundError(f"FITS file not found: {path}") from None
     except IsADirectoryError:
         raise IsADirectoryError(f"{path} is a directory, not a FITS file") from None
-    for prefix, name in _COMPRESSED_MAGIC_NAMES.items():
-        if magic.startswith(prefix):
-            raise ValueError(
-                f"{path} is {name}-compressed as a whole, so its header cannot be "
-                "edited in place: decompress it, edit the .fits file, and "
-                "recompress it"
-            )
-    if writable and not os.access(path, os.W_OK):
+    if wrapper is not None:
+        raise ValueError(
+            f"{path} is {wrapper}-compressed as a whole, so its header cannot be "
+            "edited in place: decompress it, edit the .fits file, and "
+            "recompress it"
+        )
+    if writable and not os.access(name, os.W_OK):
         raise PermissionError(f"{path}: the file is not writable")
 
 
@@ -467,8 +489,8 @@ def _card_updates(
         )
     sets: list[tuple[str, Any, str | None]] = []
     for key, value in updates.items():
-        if isinstance(key, str) and key.strip().upper() in ("HISTORY", "COMMENT"):
-            option = key.strip().lower()
+        if isinstance(key, str) and written_key_name(key) in ("HISTORY", "COMMENT"):
+            option = written_key_name(key).lower()
             raise ValueError(
                 f"{key} cards are not set by keyword: pass {option}=[...] to "
                 "append them"
@@ -506,11 +528,11 @@ def update_header(
 ) -> None:
     """Implementation of :func:`torchfits.update_header`."""
     from .checksum_api import _validate_hdu
-    from .paths import coerce_fits_path, guard_fits_path
+    from .paths import edit_path, guard_fits_path
 
     if checksum not in ("keep", "write"):
         raise ValueError(f"checksum must be 'keep' or 'write', got {checksum!r}")
-    path = coerce_fits_path(path)
+    path = edit_path(path)
     if not isinstance(path, str) or not path:
         raise TypeError("path must be a non-empty str or os.PathLike")
     if rename is not None and not isinstance(rename, Mapping):

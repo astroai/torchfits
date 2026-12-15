@@ -221,6 +221,13 @@ CASES: list[Case] = [
         ("{mef}", "not a table"),
     ),
     (
+        "open_table_reader-image",
+        lambda f: torchfits.open_table_reader(f["img"], 0),
+        HDUTypeError,
+        RuntimeError,
+        ("{img}", "HDU 0", "an image, not a table", "torchfits.read"),
+    ),
+    (
         "read_shape-table",
         lambda f: torchfits.read_shape(f["tab"], hdu=1),
         HDUTypeError,
@@ -513,6 +520,22 @@ def test_gzip_wrapped_file_is_not_probed(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError) as info:
         torchfits.read(str(path))
     assert not isinstance(info.value, FITSFormatError)
+
+
+def test_zip_wrapped_file_is_named(tmp_path: Path) -> None:
+    """CFITSIO takes a zip for compressed but cannot open it; its bare "Could
+    not open FITS file" left out what update_header says: zip-compressed."""
+    import zipfile
+
+    plain = tmp_path / "img.fits"
+    torchfits.write(str(plain), torch.zeros(4, 4))
+    path = tmp_path / "img.fits.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("img.fits", plain.read_bytes())
+    with pytest.raises(FITSFormatError, match="zip-compressed as a whole"):
+        torchfits.read(str(path))
+    with pytest.raises(FITSFormatError, match="zip-compressed as a whole"):
+        torchfits.open(str(path))
 
 
 @pytest.mark.parametrize(

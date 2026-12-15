@@ -355,8 +355,12 @@ def test_plan_cache_is_safe_under_concurrent_readers(monkeypatch, tmp_path):
 
     path = str(tmp_path / "plans.fits")
     torchfits.table.write(path, {"A": np.arange(10, dtype=np.int32)}, overwrite=True)
-    # Only the cache is exercised: header parse and planner are stubbed out.
+    # Only the cache is exercised: header parse, column check and planner
+    # are stubbed out.
     monkeypatch.setattr(torchfits, "read_header", lambda *a, **k: {})
+    monkeypatch.setattr(
+        "torchfits._table._read_schema._validate_where_columns", lambda *a, **k: None
+    )
     monkeypatch.setattr(table_api, "_native_torch_where_filters", lambda *a: None)
     monkeypatch.setattr(table_api, "_WHERE_PLANS", {})
     errors: list[BaseException] = []

@@ -11,6 +11,7 @@ Two regimes, both pinned:
 from __future__ import annotations
 
 import bz2
+import shutil
 
 import numpy as np
 import pytest
@@ -100,6 +101,25 @@ def test_bz2_scan_batches(bz2_mef):
     assert table["A"].to_pylist() == list(range(100))
 
 
+def test_hdu_edits_keep_a_bz2_file_bzip2(bz2_mef, tmp_path):
+    # An edit that rewrites the file read x.fits.bz2 through bzip2 but
+    # published plain FITS under the .bz2 name; a gzip file stays gzip.
+    _require_capable()
+    plain, bz = bz2_mef
+    path = tmp_path / "mef.fits.bz2"
+    shutil.copyfile(bz, path)
+    torchfits.table.insert_column(str(path), "B", np.arange(100, dtype=np.int16))
+    assert path.read_bytes()[:3] == b"BZh"
+    assert torchfits.read(str(path), hdu=1)["B"].tolist() == list(range(100))
+    torchfits.delete_hdu(str(path), 1)
+    assert path.read_bytes()[:3] == b"BZh"
+    assert bz2.decompress(path.read_bytes())[:6] == b"SIMPLE"
+    torch.testing.assert_close(
+        torchfits.read_tensor(str(path)), torchfits.read_tensor(plain)
+    )
+    assert [p.name for p in tmp_path.iterdir()] == ["mef.fits.bz2"]
+
+
 # ---------------------------------------------------------------------------
 # Both builds: write-side guard (CFITSIO would write an uncompressed file)
 # ---------------------------------------------------------------------------
@@ -113,6 +133,40 @@ def test_write_rejects_bz2_output_name(tmp_path):
 def test_table_write_rejects_bz2_output_name(tmp_path):
     with pytest.raises(ValueError, match="not supported"):
         torchfits.table.write(str(tmp_path / "y.fits.bz2"), {"A": [1, 2]})
+
+
+@pytest.mark.parametrize(
+    "open_writer",
+    [
+        lambda p: torchfits.write(p, torch.zeros(2, 2)),
+        lambda p: torchfits.table.write(p, {"A": [1, 2]}),
+        lambda p: torchfits.image.writer(p, (2, 2), torch.float32),
+        lambda p: torchfits.table.writer(p),
+    ],
+)
+def test_bz2_output_name_with_trailing_space_is_rejected(tmp_path, open_writer):
+    # 'w.fits.bz2 ' published a plain FITS file under that name, while
+    # 'w.fits.bz2' raises.
+    path = str(tmp_path / "w.fits.bz2 ")
+    with pytest.raises(ValueError, match="not supported"):
+        open_writer(path)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["c.fits.bz2", "c.fits.bz2 "])
+@pytest.mark.parametrize(
+    "open_writer",
+    [
+        lambda p: torchfits.table.write(p, {"A": [1, 2]}, compress=True),
+        lambda p: torchfits.table.writer(p, compress="GZIP_2"),
+    ],
+)
+def test_compressed_table_output_name_bz2_is_rejected(tmp_path, open_writer, name):
+    # A tile-compressed table was published as plain FITS under a '.bz2'
+    # name, which every other writer refuses.
+    with pytest.raises(ValueError, match="not supported"):
+        open_writer(str(tmp_path / name))
+    assert list(tmp_path.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

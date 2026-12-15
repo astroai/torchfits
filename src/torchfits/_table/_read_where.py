@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     import torch
 
 from .. import fits_schema
+from .._int_codes import CONVENTION_OFFSET
 from .._fits_structure import BINARY_TABLE_XTENSIONS
 from .._table.cache import _acquire_cpp_reader
 from .._where import parse_where_expression, where_columns_from_ast
@@ -796,7 +797,7 @@ def _native_layout_ok(header: Any, col: Any) -> bool:
     )
     if not has_scale_cards:
         return True
-    offset = fits_schema._UNSIGNED_TZERO.get(col.tform_info.code)
+    offset = CONVENTION_OFFSET.get(col.tform_info.code)
     return col.tscal == 1.0 and offset is not None and col.tzero == float(offset)
 
 
@@ -863,7 +864,7 @@ def _native_where_filters(
         if isinstance(literal, int) and not (-(2**63) <= literal < 2**64):
             return None  # the binding takes int64 / uint64 integer literals
         if is_int_col and isinstance(literal, int):
-            offset = fits_schema._UNSIGNED_TZERO.get(info.code)
+            offset = CONVENTION_OFFSET.get(info.code)
             unsigned64 = (
                 info.code == "K" and offset is not None and col.tzero == float(offset)
             )

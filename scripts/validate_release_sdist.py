@@ -26,7 +26,11 @@ REQUIRED = {
     # extern/cfitsio carries no stamp of the inputs it was vendored from.
     "extern/cfitsio/.torchfits-vendor-stamp",
     "extern/vendor_stamp.cmake",
+    "extern/licenses/BZIP2-LICENSE.txt",
     "extern/licenses/CFITSIO-LICENSE.txt",
+    "extern/licenses/CFITSIO-NOTICES.txt",
+    "extern/licenses/NANOBIND-LICENSE.txt",
+    "extern/licenses/ROBIN-MAP-LICENSE.txt",
     "pyproject.toml",
     "src/torchfits/__init__.py",
 }
@@ -37,6 +41,9 @@ FORBIDDEN_ROOTS = {
     ".github",
     ".pixi",
 }
+# Rejected at any depth. `.github` is rejected only at the root: the CFITSIO
+# release tarball ships its own `.github/`, which extern/cfitsio keeps.
+FORBIDDEN_ANYWHERE = FORBIDDEN_ROOTS - {".github"}
 FORBIDDEN_PARTS = {
     "__pycache__",
     "build",
@@ -56,8 +63,12 @@ def _safe_path(name: str) -> PurePosixPath | None:
 
 
 def _link_target(member: tarfile.TarInfo, root: str) -> PurePosixPath | None:
-    target = _safe_path(member.linkname)
-    if target is None:
+    # `..` is resolved below, not refused: only the resolved target must stay
+    # inside the root.
+    if not member.linkname or "\\" in member.linkname:
+        return None
+    target = PurePosixPath(member.linkname)
+    if target.is_absolute():
         return None
     member_path = PurePosixPath(member.name)
     resolved = target if member.islnk() else member_path.parent / target
@@ -127,11 +138,14 @@ def validate(sdist: Path, version: str) -> list[str]:
                     resource_exceeded = True
                 total += max(member.size, 0)
                 relative = path.parts[1:]
-                if (relative and relative[0] in FORBIDDEN_ROOTS) or any(
-                    part in FORBIDDEN_PARTS for part in relative
+                if (
+                    (relative and relative[0] in FORBIDDEN_ROOTS)
+                    or any(part in FORBIDDEN_ANYWHERE for part in relative)
+                    or any(part in FORBIDDEN_PARTS for part in relative)
                 ):
                     problems.append(f"{sdist.name}: forbidden member {normalized}")
-                if path.suffix.lower() in FORBIDDEN_SUFFIXES:
+                # Every suffix, so a soname such as `libcfitsio.so.10` counts.
+                if any(s.lower() in FORBIDDEN_SUFFIXES for s in path.suffixes):
                     problems.append(f"{sdist.name}: forbidden member {normalized}")
                 if member.issym() or member.islnk():
                     target = _link_target(member, expected_root)

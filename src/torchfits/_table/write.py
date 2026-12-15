@@ -66,9 +66,11 @@ def write(
     untouched and no temp file remains.
     """
     from .._io_engine.paths import guard_write_path
+    from ._schema_keys import checked_schema
     from .write_stream import is_batch_stream, write_batches
 
-    guard_write_path(path)
+    path = guard_write_path(path)
+    schema = checked_schema(schema)
     if compress is not None and compress is not False:
         _check_table_compression(compress, tile_rows, table_type)
         _write_compressed(
@@ -139,11 +141,14 @@ def _write_single_table(
     table_type: str,
     quantize: Any,
     checksum: bool,
+    checked: bool = False,
 ) -> None:
-    """:func:`write` of one in-memory table (not a stream, not compressed)."""
+    """:func:`write` of one in-memory table (not a stream, not compressed).
+    *checked*: the caller (a column write) has checked the values of its
+    integer columns, and warned about them (``_check_integer_payload``)."""
     from .._io_engine._write_helpers import _normalize_table_input
 
-    if str(path).lower().endswith(".bz2"):
+    if str(path).rstrip().lower().endswith(".bz2"):
         # CFITSIO would create a plain, uncompressed FITS under this name.
         raise ValueError(
             "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
@@ -154,16 +159,19 @@ def _write_single_table(
     # Nulls in vector / N-D Arrow cells: NaN or a TNULL sentinel, so the
     # column keeps its fixed TFORM instead of turning variable-length.
     data, schema = fill_table_cell_nulls(data, schema)
+    table_kind = str(table_type).lower().strip()
     data = _normalize_table_input(data)
     if not isinstance(data, dict) or not data:
         raise ValueError(
             "data must be a non-empty dictionary or table/dataframe object"
         )
+    from ._schema_keys import warn_unknown_schema_columns
+
+    warn_unknown_schema_columns(schema, data)
     from .._io_engine._write_helpers import encode_logical_nulls
 
     # Booleans with nulls (any cell shape) before cells are shaped for TDIM.
     data = encode_logical_nulls(data)
-    table_kind = str(table_type).lower().strip()
     if table_kind not in {"binary", "ascii"}:
         raise ValueError("table_type must be 'binary' or 'ascii'")
     if schema is not None and not isinstance(schema, dict):
@@ -174,10 +182,15 @@ def _write_single_table(
     data, schema = shape_cells_for_write(data, schema)
     if quantize is not None and table_kind == "ascii":
         raise ValueError("quantize= is only supported for binary tables")
+    from .._io_engine._write_helpers import _aligned_table_header
+
+    # A header that names its columns annotates the columns of those names.
+    header = _aligned_table_header(header, list(data))
     hdr: dict[str, Any] | None = None
     if extname is not None:
-        hdr = dict(header or {})
-        hdr["EXTNAME"] = str(extname)
+        from .._io_engine._write_helpers import _header_with_extname
+
+        hdr = _header_with_extname(header, extname)
     else:
         hdr = header
     if table_kind == "ascii":
@@ -192,12 +205,23 @@ def _write_single_table(
     )
 
     data = _encode_text_vla_cells(data, schema)
+    given = dict(data)
     data, schema, unsigned_converted = _prepare_unsigned_table_data_for_write(
-        data, schema, ascii_table=table_kind == "ascii"
+        data,
+        schema,
+        ascii_table=table_kind == "ascii",
+        header=hdr,
+        check_payloads=not checked,
     )
+    unpacked = dict(data)
     data, schema, quantized = _prepare_quantized_table_data_for_write(
-        data, quantize, schema
+        data, quantize, schema, given=given
     )
+    if quantized:
+        from .._io_engine.quantize import without_quantized_column_cards
+
+        packed = {n for n in data if data[n] is not unpacked.get(n)}
+        hdr = without_quantized_column_cards(hdr, list(data), packed)
     if quantize is not None and quantize is not False and not quantized:
         raise QuantizeError(
             f"quantize={quantize!r} requested but no table column qualifies for "
@@ -207,7 +231,16 @@ def _write_single_table(
     from .._io_engine._write_helpers import is_logical_nulls, split_logical_nulls
 
     nulls_here = any(is_logical_nulls(v) for v in data.values())
-    if schema or unsigned_converted or quantized or table_kind == "ascii" or nulls_here:
+    # torchfits.write reads a dict with a "data" key as the image form
+    # {"data", "header"}: a table with a column of that name is written here.
+    if (
+        schema
+        or unsigned_converted
+        or quantized
+        or table_kind == "ascii"
+        or nulls_here
+        or "data" in data
+    ):
         import torchfits._C as cpp
         from .._io_engine.write_api import atomic_write_target
 
@@ -223,20 +256,36 @@ def _write_single_table(
         # reaches fits_create_file("!path"), which unlinks the target before the
         # payload is validated. A rejected overwrite therefore destroyed the
         # caller's file. Same wrapper, same protection.
-        from .._io_engine._write_helpers import _replay_cards
+        from .._io_engine._write_helpers import (
+            _cpp_header_mapping,
+            _replay_cards,
+            _without_unfit_column_cards,
+            _write_boundary_header,
+        )
 
+        # The cards torchfits.write keeps: a header copied from another table
+        # must not rename the columns (TTYPEn) or leave cards for columns the
+        # new table lacks, and HISTORY/COMMENT go in by replay only (the card
+        # loop wrote them as value cards as well).
+        header_obj = _without_unfit_column_cards(
+            _write_boundary_header(hdr),
+            data,
+            schema,
+            source=hdr,
+            ascii_table=table_kind == "ascii",
+        )
         with atomic_write_target(path, overwrite) as write_path:
             cpp.write_fits_table(
                 write_path,
                 data,
-                hdr if hdr else {},
+                _cpp_header_mapping(header_obj),
                 # The temp path does not exist; asking CFITSIO to overwrite it
                 # would be meaningless, and False fails loudly if one ever does.
                 False,
                 schema if schema else None,
                 table_kind,
                 # Card replay and checksums in the creating handle.
-                _replay_cards(hdr),
+                _replay_cards(header_obj),
                 checksum,
                 nulls,
             )
@@ -262,7 +311,9 @@ def _encode_text_vla_cells(
     column the schema declares variable-length failed with a bare
     ``std::bad_cast``. They are now stored as their ASCII bytes (what a
     ``PA`` heap holds); text cells for any other variable-length element type
-    raise a ``TypeError`` naming the column.
+    raise a ``TypeError`` naming the column. Bool cells for a variable-length
+    bit column (``PX`` / ``QX``), which CFITSIO refused with "not a logical
+    (L) column", raise a ``ValueError`` naming the column.
     """
     if not schema:
         return data
@@ -272,13 +323,20 @@ def _encode_text_vla_cells(
 
     out: dict[str, Any] | None = None
     for name, meta in schema.items():
-        fmt = meta.get("format") if isinstance(meta, dict) else None
+        fmt = meta.get("format", meta.get("tform")) if isinstance(meta, dict) else None
         if not isinstance(fmt, str) or name not in data:
             continue
         info = parse_tform(fmt)
         cells = data[name]
         if not info.vla or isinstance(cells, (str, bytes)):
             continue
+        if info.code == "X" and _has_bool_cells(cells):
+            raise ValueError(
+                f"column {name!r} has format {fmt!r}: CFITSIO writes no bool "
+                "cells to a variable-length bit column; drop the format to "
+                "write them as variable-length logicals ('PL'), which every "
+                "torchfits reader reads back"
+            )
         if isinstance(cells, np.ndarray) and cells.dtype.kind not in "OSU":
             continue
         try:
@@ -308,6 +366,29 @@ def _encode_text_vla_cells(
         out = dict(data) if out is None else out
         out[name] = encoded
     return data if out is None else out
+
+
+def _has_bool_cells(cells: Any) -> bool:
+    """True when a variable-length column's cells hold booleans."""
+    import numpy as np
+
+    dtype = getattr(cells, "dtype", None)
+    if dtype is not None and str(dtype) in ("bool", "torch.bool"):
+        return True
+    try:
+        seq = list(cells)
+    except TypeError:
+        return False
+    for cell in seq:
+        kind = getattr(cell, "dtype", None)
+        if kind is not None:
+            if str(kind) in ("bool", "torch.bool"):
+                return True
+        elif isinstance(cell, (list, tuple)) and any(
+            isinstance(v, (bool, np.bool_)) for v in cell
+        ):
+            return True
+    return False
 
 
 def writer(
@@ -427,15 +508,28 @@ def _publish_compressed(
     _invalidate_written_target(path)
 
 
+def _check_compressed_target(path: str, overwrite: bool) -> None:
+    """Refuse what every writer refuses about its target, for a table that
+    is written to a temp file first and tile-compressed into ``path``."""
+    if path.rstrip().lower().endswith(".bz2"):
+        raise ValueError(
+            "Writing bzip2-wrapped FITS files ('.bz2') is not supported; "
+            "compress= tile-compresses the table inside a plain FITS file."
+        )
+    if os.path.isdir(path):
+        raise IsADirectoryError(path)
+    if not overwrite and os.path.exists(path):
+        raise FileExistsError(
+            f"File '{path}' already exists. Use overwrite=True to overwrite."
+        )
+
+
 def _write_compressed(
     path: str, overwrite: bool, compress: Any, tile_rows: Any, write_plain: Any
 ) -> None:
     """Write the table uncompressed to a temp file, then tile-compress it."""
     path = os.fspath(path)
-    if not overwrite and os.path.exists(path):
-        raise FileExistsError(
-            f"File '{path}' already exists. Use overwrite=True to overwrite."
-        )
+    _check_compressed_target(path, overwrite)
     plain = _plain_temp_path(path)
     try:
         write_plain(plain)
@@ -460,11 +554,12 @@ class _CompressingTableWriter(TableWriter):
         tile_rows: Any,
         **kwargs: Any,
     ) -> None:
-        path = os.fspath(path)
-        if not overwrite and os.path.exists(path):
-            raise FileExistsError(
-                f"File '{path}' already exists. Use overwrite=True to overwrite."
-            )
+        from .._io_engine.paths import guard_write_path
+
+        # The inner writer only sees the temp file: check the target here,
+        # before any byte is written, as every other writer does.
+        path = guard_write_path(os.fspath(path))
+        _check_compressed_target(path, overwrite)
         self._path = path
         self._overwrite = overwrite
         self._compress = compress
@@ -581,14 +676,18 @@ def _synthesized_column_ttypes(header_map: dict[str, Any]) -> dict[str, str | No
     return out
 
 
-_UNSIGNED_OFFSETS = {"int8": -128, "uint16": 32768, "uint32": 2**31, "uint64": 2**63}
-
-
 def _extract_table_schema_from_header(
     header_map: dict[str, Any], columns: list[str]
 ) -> dict[str, dict[str, Any]]:
-    from ..fits_schema import decoded_tnull, unsigned_column_dtype_names_from_header
+    from .._int_codes import OFFSET_CONVENTION
+    from ..fits_schema import (
+        NON_INTEGER_TFORM_CODES,
+        decoded_tnull,
+        parse_tform,
+        unsigned_column_dtype_names_from_header,
+    )
 
+    binary_table = str(header_map.get("XTENSION", "")).strip().upper() != "TABLE"
     name_by_idx = _column_name_index_map(header_map)
     index_by_name = {name: idx for idx, name in name_by_idx.items()}
     unsigned = unsigned_column_dtype_names_from_header(header_map)
@@ -608,14 +707,27 @@ def _extract_table_schema_from_header(
         if tdim is not None:
             meta["dim"] = str(tdim)
         tnull = header_map.get(f"TNULL{idx}")
-        if tnull is not None:
+        if (
+            tnull is not None
+            and binary_table
+            and (parse_tform(str(tform or "")).code or "") in NON_INTEGER_TFORM_CODES
+        ):
+            # Not the column's: only an integer column has a TNULL, and the
+            # writers refuse one on any other (_check_stored_tnull). The
+            # rewrite drops the card.
+            tnull = None
+        if tnull is not None and _text_tnull(header_map, tnull):
+            # An ASCII null string ('NULL'): the text the writer writes the
+            # column's null fields as (_rewrite_table_header keeps its card).
+            meta["tnull"] = str(tnull)
+        elif tnull is not None:
             # Unsigned columns are read back as values (raw + TZERO); the
             # writer moves their TNULL by the same offset, so hand it over in
             # that domain too (decoded_tnull also reads a 1.3.1 value-domain
             # TNULL, which the rewrite then stores the standard way).
-            offset = _UNSIGNED_OFFSETS.get(unsigned.get(name, ""), 0)
+            convention = OFFSET_CONVENTION.get(unsigned.get(name, ""))
             meta["tnull"] = (
-                decoded_tnull(tnull, tform, 1.0, offset) if offset else tnull
+                decoded_tnull(tnull, tform, 1.0, convention[1]) if convention else tnull
             )
         tscal = header_map.get(f"TSCAL{idx}")
         if tscal is not None:
@@ -670,13 +782,18 @@ def _rewrite_table_header(
         card
         for card in source.cards
         if str(card.key).upper() not in _TABLE_STRUCTURAL_SKIP_KEYS
+        # A text TNULL is kept (it is no schema null); any other is rederived.
+        and not (
+            str(card.key).upper().startswith("TNULL")
+            and not _text_tnull(header_map, card.value)
+        )
     ]
     return torchfits.Header(
         remap_table_column_cards(
             cards,
             _column_name_index_map(header_map),
             new_columns,
-            drop=_TABLE_COLUMN_REDERIVED,
+            drop=_TABLE_COLUMN_REDERIVED - {"TNULL"},
         )
     )
 
@@ -745,6 +862,42 @@ def _table_column_spans(
     return out
 
 
+def _vla_cells_as_stored(path: str, hdu: int, col: Any) -> list[Any]:
+    """Stored codes of a scaled variable-length column, cell by cell."""
+    import numpy as np
+
+    import torchfits
+
+    cells = torchfits.table.read_torch(path, hdu=hdu, columns=[col.name])[col.name]
+    integer = col.tform_info.code in {"B", "I", "J", "K"}
+    out = []
+    for cell in cells:
+        phys = np.asarray(cell.numpy(), dtype=np.float64)
+        stored = (phys - (col.tzero or 0.0)) / (col.tscal or 1.0)
+        if integer:
+            if col.tnull is not None:
+                stored = np.where(np.isnan(stored), float(col.tnull), stored)
+            stored = np.rint(stored).astype(np.int64)
+        out.append(stored)
+    return out
+
+
+def _text_tnull(header_map: dict[str, Any], tnull: Any) -> bool:
+    """Whether ``tnull`` is an ASCII-table null string that is not a number."""
+    ascii_table = str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
+    return ascii_table and _numeric_ascii_tnull(tnull) is None
+
+
+def _numeric_ascii_tnull(tnull: Any) -> float | None:
+    """An ASCII-table ``TNULL`` as a number, or None when it is other text."""
+    if tnull is None:
+        return None
+    try:
+        return float(str(tnull).strip())
+    except ValueError:
+        return None
+
+
 def _scaled_columns_as_stored(
     path: str, hdu: int, header_map: dict[str, Any]
 ) -> dict[str, Any]:
@@ -763,18 +916,23 @@ def _scaled_columns_as_stored(
     unsigned = fits_schema.unsigned_column_dtype_names_from_header(header_map)
     ascii_table = str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
     columns = list(fits_schema.iter_table_columns(header_map))
-    scaled = [
+    all_scaled = [
         col
         for col in columns
         if col.name not in unsigned
-        and not col.tform_info.vla
         and col.tform_info.code in {"B", "I", "J", "K", "E", "D", "F"}
         and ((col.tscal or 1.0) != 1.0 or (col.tzero or 0.0) != 0.0)
     ]
-    if not scaled:
-        return {}
-
+    scaled = [col for col in all_scaled if not col.tform_info.vla]
     out: dict[str, Any] = {}
+    # Variable-length cells live in the heap: recover their stored integers
+    # by inverting the scaling of the decoded cells, as for ASCII columns.
+    for col in all_scaled:
+        if col.tform_info.vla:
+            out[col.name] = _vla_cells_as_stored(path, hdu, col)
+    if not scaled:
+        return out
+
     if ascii_table:
         import torchfits
 
@@ -787,9 +945,13 @@ def _scaled_columns_as_stored(
             )
             stored = (phys - (col.tzero or 0.0)) / (col.tscal or 1.0)
             if col.tform_info.code == "I":
-                if col.tnull is not None:
-                    stored = np.where(np.isnan(stored), float(col.tnull), stored)
-                stored = np.rint(stored).astype(np.int64)
+                # An ASCII TNULL is the text of an undefined field ('NULL',
+                # '*'); only a numeric one can stand in for NaN here.
+                tnull = _numeric_ascii_tnull(col.tnull)
+                if tnull is not None:
+                    stored = np.where(np.isnan(stored), tnull, stored)
+                if not np.isnan(stored).any():
+                    stored = np.rint(stored).astype(np.int64)
             out[col.name] = stored
         return out
 
@@ -863,12 +1025,18 @@ def _rewrite_table_hdu_with_schema(
     tmp_path = tmp.name
     tmp.close()
     try:
-        write(
+        # The column writes checked (and warned about) their values.
+        _write_single_table(
             tmp_path,
-            data=data,
+            data,
             schema=schema,
+            header=None,
             overwrite=True,
+            extname=None,
             table_type=table_type,
+            quantize=None,
+            checksum=False,
+            checked=True,
         )
         # Replayed card by card: the mapping write path re-emits HISTORY and
         # COMMENT as valued cards and collapses repeated lines.

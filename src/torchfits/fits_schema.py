@@ -8,6 +8,9 @@ import functools
 import re
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from ._hdu.card import written_key_name
+from ._int_codes import CODE_RANGE, CONVENTION_OFFSET, convention_dtype_of
+
 if TYPE_CHECKING:
     import torch
 
@@ -107,19 +110,28 @@ def tform_is_bit(tform: Any) -> bool:
 
 
 def _tfields_count(header: Mapping[str, Any]) -> int:
+    # In any spelling the writers write as TFIELDS: a "tfields" card read as
+    # absent sent a hand-built header to the card scan, which counted the
+    # TTYPEn cards past TFIELDS that the plain spelling leaves out.
     try:
-        return int(header.get("TFIELDS", 0))
+        count = int(_kw_lookup(header)("TFIELDS") or 0)
     except (TypeError, ValueError):
         return 0
+    # FITS allows at most 999 columns: a larger TFIELDS, in a hand-built or
+    # damaged header, was looped over to its value (10**6 took seconds).
+    return min(count, 999)
 
 
 def _kw_lookup(header: Mapping[str, Any]) -> Callable[[str], Any]:
-    """Return a case-insensitive FITS keyword getter for ``header``.
+    """Return a FITS keyword getter for ``header`` that finds a keyword in
+    any spelling the writers write as it.
 
-    Exact-case ``dict.get`` first (the hot path).  A miss folds the mapping to
-    uppercase once so case-variant keyword spellings still resolve: FITS
-    keywords are case-insensitive, and dropping a lowercase ``TZERO``/``TNULL``
-    silently changes dtype / null interpretation.
+    Exact ``dict.get`` first (the hot path).  A miss folds the mapping once to
+    the names the writers write (:func:`written_key_name`), so a lowercase,
+    padded or ``HIERARCH`` spelling still resolves: dropping a lowercase
+    ``TZERO``/``TNULL`` silently changes dtype / null interpretation, and a
+    padded ``TTYPE1`` (folded to upper case only) was not found, so
+    ``TableHDU.to_fits`` dropped the cards of the column it names.
     """
     folded: dict[str, Any] | None = None
 
@@ -129,10 +141,40 @@ def _kw_lookup(header: Mapping[str, Any]) -> Callable[[str], Any]:
             return val
         nonlocal folded
         if folded is None:
-            folded = {str(k).upper(): v for k, v in header.items()}
+            if _spelled_as_written(header):
+                folded = {}  # the exact lookup has every key already
+            else:
+                folded = {written_key_name(k): v for k, v in header.items()}
         return folded.get(key)
 
     return get
+
+
+def _spelled_as_written(keys: Any) -> bool:
+    """True when every key is already the keyword the writers write it as:
+    no lowercase letter, no blank around it and no leading ``HIERARCH``.
+
+    One pass over the joined keys. A call of :func:`written_key_name` per key
+    (its cache holds 4096 names) recomputed every name of a wider header on
+    each pass, as a table read's lookups of the TDIMn or TNULLn it lacks.
+    """
+    try:
+        text = "\n".join(keys)
+    except TypeError:  # a key that is not a string
+        return False
+    return not (
+        text != text.upper()
+        or text[:1] == " "
+        or text[-1:] == " "
+        or "\n " in text
+        or " \n" in text
+        or text.startswith("HIERARCH ")
+        or "\nHIERARCH " in text
+    )
+
+
+def _same_name(key: Any) -> str:
+    return str(key)
 
 
 def _default_column_name(index: int) -> str:
@@ -159,14 +201,31 @@ def _reader_column_name(raw: Any, index: int, seen: set[str]) -> str:
     """
     name = "" if raw is None else str(raw)
     if not name or name in seen:
-        name = _default_column_name(index)
+        name = _free_column_name(index, seen)
     seen.add(name)
+    return name
+
+
+def _free_column_name(index: int, seen: set[str]) -> str:
+    """``COL<i>``, or ``COL<i>_<k>`` when an earlier column already has it.
+
+    ``TTYPE1 = 'COL2'`` and no ``TTYPE2`` name the columns ``COL2`` and
+    ``COL2_1``; reusing ``COL2`` made every reader return one of the two.
+    """
+    base = name = _default_column_name(index)
+    k = 1
+    while name in seen:
+        name = f"{base}_{k}"
+        k += 1
     return name
 
 
 def table_column_names(header: Mapping[str, Any]) -> list[str]:
     """Reader column names in file order (``COL<i>`` fallbacks included)."""
     return [name for _idx, name, _tform, _tdim in _iter_tfields_indexed(header)]
+
+
+_CARD_SCAN_RE = re.compile(r"(TTYPE|TFORM|TDIM)([0-9]{1,3})\Z")
 
 
 def _iter_tfields_indexed(
@@ -192,7 +251,7 @@ def _iter_tfields_indexed(
             # every schema pass.
             label = "" if name is None else str(name)
             if not label or label in seen:
-                label = _default_column_name(i)
+                label = _free_column_name(i, seen)
             seen.add(label)
             yield (
                 i,
@@ -205,22 +264,17 @@ def _iter_tfields_indexed(
     name_by_idx: dict[int, str] = {}
     tform_by_idx: dict[int, str] = {}
     tdim_by_idx: dict[int, str] = {}
+    by_stem = {"TTYPE": name_by_idx, "TFORM": tform_by_idx, "TDIM": tdim_by_idx}
+    keys = [key for key in header if isinstance(key, str)]
+    name_of = _same_name if _spelled_as_written(keys) else written_key_name
     for key, value in header.items():
         if not isinstance(key, str):
             continue
-        key_u = key.upper()
-        if key_u.startswith("TTYPE"):
-            suffix = key_u[5:]
-            if suffix.isdigit():
-                name_by_idx[int(suffix)] = str(value)
-        elif key_u.startswith("TFORM"):
-            suffix = key_u[5:]
-            if suffix.isdigit():
-                tform_by_idx[int(suffix)] = str(value)
-        elif key_u.startswith("TDIM"):
-            suffix = key_u[4:]
-            if suffix.isdigit():
-                tdim_by_idx[int(suffix)] = str(value)
+        # As written: " TDIM2" and "HIERARCH TTYPE2" are those cards, and
+        # "TDIM\u0662" (a non-ASCII digit) none, as the writers have it.
+        match = _CARD_SCAN_RE.match(name_of(key))
+        if match is not None:
+            by_stem[match.group(1)][int(match.group(2))] = str(value)
 
     all_indices = (
         set(name_by_idx.keys()) | set(tform_by_idx.keys()) | set(tdim_by_idx.keys())
@@ -347,27 +401,27 @@ def bit_column_names(header: Mapping[str, Any]) -> set[str]:
 def unsigned_column_dtype_names_from_header(
     header: Mapping[str, Any],
 ) -> dict[str, str]:
-    """Map standard unsigned FITS conventions to dtype names without torch."""
+    """Map standard unsigned FITS conventions to dtype names without torch.
+
+    The conventions belong to binary-table integer columns: an ASCII table's
+    ``Iw`` field is a decimal number, and ``TZERO = 32768`` on it is a plain
+    offset (its values read as float64, like any other scaled field).
+    """
     out: dict[str, str] = {}
     # Runs on every table read over every column, so it reads only the cards
     # it needs (no TableColumnMeta, no TNULL) -- but still validates TSCAL /
     # TZERO exactly like iter_table_columns.
     get = _kw_lookup(header)
+    if str(get("XTENSION") or "").strip().upper() == "TABLE":
+        return out
     for idx, name, tform, _tdim in _iter_tfields_indexed(header):
         tscal = _scale_card(f"TSCAL{idx}", get(f"TSCAL{idx}"), 1.0)
         tzero = _scale_card(f"TZERO{idx}", get(f"TZERO{idx}"), 0.0)
-        if tzero == 0.0 or abs(tscal - 1.0) > 1e-5:
+        if tzero == 0.0 or tscal != 1.0:  # exact, as the native reader's
             continue
-        code = parse_tform(tform).code
-        if code == "B" and tzero == -128.0:
-            # Signed-byte convention: uint8 storage, TZERO = -128.
-            out[name] = "int8"
-        elif code == "I" and abs(tzero - 32768.0) < 1e-5:
-            out[name] = "uint16"
-        elif code == "J" and abs(tzero - 2147483648.0) < 1e-5:
-            out[name] = "uint32"
-        elif code == "K" and tzero == 9223372036854775808.0:
-            out[name] = "uint64"
+        dtype = convention_dtype_of(parse_tform(tform).code, tzero)
+        if dtype is not None:
+            out[name] = dtype
     return out
 
 
@@ -396,21 +450,49 @@ def column_tnull_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-_UNSIGNED_TZERO = {"B": -128, "I": 32768, "J": 2147483648, "K": 2**63}
-# Range of the integer actually stored for each TFORM code (B is unsigned).
-_STORED_INT_RANGE = {
-    "B": (0, 255),
-    "I": (-(2**15), 2**15 - 1),
-    "J": (-(2**31), 2**31 - 1),
-    "K": (-(2**63), 2**63 - 1),
-}
+def stored_null_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
+    """Map column name -> the value a null of the column is stored as in
+    ``read_torch``'s tensors.
+
+    In a binary table that is the ``TNULLn`` card as written (a stored code,
+    compared before ``TSCALn`` / ``TZEROn``): :func:`column_tnull_map`. In an
+    ASCII table ``TNULLn`` is the text of the null fields ('NULL'), and the
+    stored value is what a null field of an unscaled ``Iw`` column reads as
+    (:func:`ascii_null_field_value`); a floating-point or scaled field's null
+    is NaN already, and a character field has no stored null.
+    """
+    get = _kw_lookup(header_map)
+    if str(get("XTENSION") or "").strip().upper() != "TABLE":
+        return column_tnull_map(header_map)
+    out: dict[str, Any] = {}
+    for idx, name, tform, _ in _iter_tfields_indexed(header_map):
+        tnull = get(f"TNULL{idx}")
+        if tnull is None:
+            continue
+        if get(f"TSCAL{idx}") not in (None, 1, 1.0) or get(f"TZERO{idx}") not in (
+            None,
+            0,
+            0.0,
+        ):
+            continue  # a scaled field's null reads as NaN
+        value = ascii_null_field_value(tform, tnull)
+        if isinstance(value, int) and not isinstance(value, bool):
+            out[name] = value
+    return out
+
 
 # Keywords indexed by table column (FITS 4.0 sec. 7.2-7.3, WCS paper III),
-# optionally followed by a WCS alternate-version letter.
+# optionally followed by a WCS alternate-version letter. Such a keyword has
+# at most 8 characters and a column index of 1 to 3 ASCII digits (TFIELDS
+# <= 999): a longer name is written as a HIERARCH card of its own, and \d
+# also matches a non-ASCII digit, which the writers refuse ("TNULL\u0663").
+# \Z, not $: "$" also matches before a trailing newline, so "TUNIT9\n" was
+# taken for column 9's card and dropped, where the writers refuse the key.
 _COLUMN_CARD_RE = re.compile(
-    r"^(TTYPE|TFORM|TUNIT|TNULL|TSCAL|TZERO|TDISP|TDIM|TBCOL|TLMIN|TLMAX|TDMIN"
+    r"^(?=.{1,8}\Z)"
+    r"(TTYPE|TFORM|TUNIT|TNULL|TSCAL|TZERO|TDISP|TDIM|TBCOL|TLMIN|TLMAX|TDMIN"
     r"|TDMAX|TCTYP|TCUNI|TCRPX|TCRVL|TCDLT|TCROT|TCRDE|TCSYE|TCNAM|TRPOS)"
-    r"(\d+)([A-Z]?)$"
+    r"([0-9]{1,3})([A-Z]?)\Z"
 )
 
 
@@ -431,9 +513,14 @@ def remap_table_column_cards(
     """
     new_index = {name: idx for idx, name in enumerate(new_names, start=1)}
     out: list[Any] = []
+    keys = [str(card[0]) for card in cards]
+    name_of = _same_name if _spelled_as_written(keys) else written_key_name
     for card in cards:
         key, value, comment = card[0], card[1], card[2]
-        match = _COLUMN_CARD_RE.match(str(key).upper())
+        # Matched by the keyword the writers write: a padded or HIERARCH
+        # spelling is that column's card too, and a key that is not printable
+        # ASCII is none ("tunıt1".upper() is "TUNIT1"); the writers refuse it.
+        match = _COLUMN_CARD_RE.match(name_of(key))
         if match is None:
             out.append(card)
             continue
@@ -447,14 +534,87 @@ def remap_table_column_cards(
     return out
 
 
-def decoded_tnull(tnull: Any, tform: Any, tscal: Any, tzero: Any) -> Any:
+# An ASCII table's TNULLn that is an integer: blanks, a sign and decimal
+# digits, as the native reader parses it (table_reader_ascii.cpp).
+_ASCII_INTEGER_TNULL_RE = re.compile(r" *[+-]?[0-9]+ *", re.ASCII)
+
+# The range of the integer dtype an ASCII ``Iw`` field reads as: CFITSIO's
+# TSHORT up to ``I4``, TLONG up to ``I9``, and int64 from ``I10``
+# (table_reader_layout.cpp).
+_ASCII_FIELD_RANGE = (
+    (4, -(2**15), 2**15 - 1),
+    (9, -(2**31), 2**31 - 1),
+    (None, -(2**63), 2**63 - 1),
+)
+
+
+def ascii_null_field_value(tform: Any, tnull: Any) -> Any:
+    """What a null field of an ASCII-table column reads as, before scaling.
+
+    The native reader's rule (``table_reader_ascii.cpp``): in an integer
+    (``Iw``) field whose ``TNULLn`` is an integer of the field's dtype, the
+    fields holding that integer are null and keep it. Under any other
+    ``TNULLn`` ('NULL', '*', '', a number in an ``F``, ``E`` or ``D`` field, an
+    integer past the dtype) the fields whose text is the ``TNULLn``'s, blanks
+    aside, are null: NaN in a floating-point column, the dtype's smallest value
+    in an integer one (a value too long for any field narrower than 20
+    characters). Any other column (``Aw``) gets *tnull* back.
+    """
+    text = str(tform or "").strip().upper()
+    code, width = text[:1], text[1:].split(".")[0]
+    if code in ("F", "E", "D"):
+        return float("nan")
+    if code != "I" or not width.isdigit():
+        return tnull
+    lo, hi = ascii_field_range(int(width))
+    if _ASCII_INTEGER_TNULL_RE.fullmatch(str(tnull)) is not None:
+        value = int(str(tnull))
+        if lo <= value <= hi:
+            return value
+    return lo
+
+
+def ascii_field_range(width: int) -> tuple[int, int]:
+    """``(min, max)`` of the integer dtype an ASCII-table ``Iw`` field of
+    *width* characters reads as (``_ASCII_FIELD_RANGE``)."""
+    for widest, lo, hi in _ASCII_FIELD_RANGE:
+        if widest is None or width <= widest:
+            return lo, hi
+    raise AssertionError("unreachable: the last range has no width limit")
+
+
+# Binary-table TFORM codes of columns with no TNULL (FITS 4.0, 7.3.2: only
+# integer columns have one).
+NON_INTEGER_TFORM_CODES = frozenset("EDCMLAX")
+
+
+def decoded_tnull(
+    tnull: Any,
+    tform: Any,
+    tscal: Any,
+    tzero: Any,
+    *,
+    unsigned: bool | None = None,
+    ascii_table: bool = False,
+) -> Any:
     """TNULL in the domain of the decoded column values.
 
     ``TNULLn`` is the raw stored integer, compared before ``TSCALn`` /
     ``TZEROn`` (FITS standard, CFITSIO). Unscaled columns decode to the stored
     value; unsigned-convention columns decode to ``raw + TZERO``; other scaled
     columns decode a TNULL cell to NaN, so the sentinel is NaN. A non-integer
-    TNULL (ASCII-table null strings) is returned unchanged.
+    TNULL (ASCII-table null strings) is returned unchanged, unless
+    *ascii_table*: then it is the value the column's null fields read as
+    (:func:`ascii_null_field_value`; NaN in a scaled column). In a binary
+    table only an integer column (``B``/``I``/``J``/``K``, fixed or
+    variable-length) has a TNULL: a floating-point or complex column's null
+    is NaN, a logical column's its null byte, and a string or bit (``X``)
+    column has none, so their TNULL is ignored (None), as CFITSIO and
+    astropy ignore it.
+
+    *unsigned* says whether the column follows an unsigned convention; None
+    works it out from TFORM and TZERO, which is right for a binary table only
+    (an ASCII ``I10`` field with ``TZERO = 32768`` is a scaled field).
 
     torchfits 1.3.1 wrote an unsigned-convention TNULL as the decoded value
     (``TNULL1 = 65535`` on ``I`` / ``TZERO = 32768``). Such a TNULL lies
@@ -464,18 +624,28 @@ def decoded_tnull(tnull: Any, tform: Any, tscal: Any, tzero: Any) -> Any:
     """
     if tnull is None:
         return None
+    code = parse_tform(str(tform or "")).code or ""
+    if code == "X" or (not ascii_table and code in NON_INTEGER_TFORM_CODES):
+        return None  # no integer null: the TNULL is not the column's
+    scal = float(tscal) if tscal not in (None, "") else 1.0
+    zero = float(tzero) if tzero not in (None, "") else 0.0
+    if ascii_table:
+        # What the native reader gives a null field of this column. A null
+        # field of a scaled column is NaN, whatever its stored value.
+        if scal != 1.0 or zero != 0.0:
+            return float("nan")
+        return ascii_null_field_value(tform, tnull)
     try:
         raw = int(str(tnull).strip())
     except (TypeError, ValueError):
         return tnull
-    scal = float(tscal) if tscal not in (None, "") else 1.0
-    zero = float(tzero) if tzero not in (None, "") else 0.0
     if scal == 1.0 and zero == 0.0:
         return raw
-    code = parse_tform(str(tform or "")).code or ""
-    offset = _UNSIGNED_TZERO.get(code)
-    if scal == 1.0 and offset is not None and zero == float(offset):
-        lo, hi = _STORED_INT_RANGE[code]
+    offset = CONVENTION_OFFSET.get(code)
+    if unsigned is None:
+        unsigned = scal == 1.0 and offset is not None and zero == float(offset)
+    if unsigned and offset is not None:
+        lo, hi = CODE_RANGE[code]
         if not lo <= raw <= hi and lo <= raw - offset <= hi:
             return raw  # legacy (1.3.1) TNULL written in the decoded domain
         return raw + offset
@@ -488,9 +658,18 @@ def column_null_sentinel_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
     See :func:`decoded_tnull`; :func:`column_tnull_map` keeps the raw cards.
     """
     out: dict[str, Any] = {}
+    unsigned = unsigned_column_dtype_names_from_header(header_map)
+    ascii_table = str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
     for col in iter_table_columns(header_map):
         if col.tnull is not None:
-            out[col.name] = decoded_tnull(col.tnull, col.tform, col.tscal, col.tzero)
+            out[col.name] = decoded_tnull(
+                col.tnull,
+                col.tform,
+                col.tscal,
+                col.tzero,
+                unsigned=col.name in unsigned,
+                ascii_table=ascii_table,
+            )
     return out
 
 

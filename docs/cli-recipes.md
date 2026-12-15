@@ -24,10 +24,13 @@ in the [Cookbook](cookbook.md).
 | Batch uncompress, writing `NAME` | `funpack *.fz` | `torchfits decompress *.fz --out-dir unpacked -J 0` |
 | Uncompress only some HDUs | `funpack -E 2 mef.fits.fz` | `torchfits cutout 'mef.fits.fz[2]' ccd2.fits` or `torchfits decompress mef.fits.fz --split hdu -e 2 --out-dir out` |
 | Compression test statistics | `fpack -T img.fits` | `torchfits compress -T img.fits` (`--json` for records) |
-| Replace the input / delete it afterwards | `fpack -F img.fits` / `fpack -D img.fits` | `torchfits compress -F img.fits` / `torchfits compress -D img.fits` (writes `img.fits.fz`) (`funpack -F`/`-D`: `torchfits decompress -F`/`-D`) |
+| Replace the input / delete it afterwards | `fpack -F img.fits` / `fpack -D img.fits` | `torchfits compress -F img.fits` / `torchfits compress -D img.fits` (`-D` writes `img.fits.fz`) |
+| The same when uncompressing | `funpack -F` / `funpack -D` | `torchfits decompress -F` / `torchfits decompress -D` |
 
-Checksums are kept as fpack keeps them (`ZHECKSUM`/`ZDATASUM`), and
-`decompress` restores them as funpack does (see [`compress`](cli.md#compress)).
+An HDU that carries checksums gets fresh ones, and a compressed HDU keeps the
+original's as `ZHECKSUM`/`ZDATASUM`, which `decompress` restores as funpack
+does. Unlike fpack, `compress` does not add checksums to HDUs that have none
+(see [`compress`](cli.md#compress)).
 
 ## imcopy and fitscopy (CFITSIO)
 
@@ -55,10 +58,10 @@ instead of copying the whole file.
 | Task | Classic command | torchfits |
 |---|---|---|
 | Check FITS standard conformance | `fitsverify in.fits` | `torchfits verify --strict in.fits` |
-| One-line verdict for many files | `fitsverify -q *.fits` | `torchfits verify --strict *.fits -J 0` (exit `4` on any error) |
+| Short verdict for many files | `fitsverify -q *.fits` | `torchfits verify --strict *.fits -J 0` (one line per HDU; exit `4` on any error) |
 | Errors only | `fitsverify -e in.fits` | `torchfits verify --strict in.fits` (warnings are listed but never fail) |
 | Verify checksums | `fitscheck in.fits` / `ftchecksum in.fits` | `torchfits verify in.fits` |
-| Write or update checksums | `fitscheck --write in.fits` / `ftchecksum update+` | `torchfits setkey in.fits --checksum -e all` |
+| Write or update checksums | `fitscheck --write in.fits` / `ftchecksum in.fits update+` | `torchfits setkey in.fits --checksum -e all` |
 | Compressed or remote files | `fitsverify in.fits.gz` | `torchfits verify --strict in.fits.gz` (also `.bz2` and `https://` URLs) |
 | Compare two files | `fitsdiff a.fits b.fits` | `torchfits diff a.fits b.fits` |
 | Ignore keywords / comments | `fitsdiff -k DATE,ORIGIN -c '*' a.fits b.fits` | `torchfits diff a.fits b.fits --ignore-keyword DATE,ORIGIN --ignore-comment '*'` |
@@ -78,7 +81,7 @@ number of header cards; `diff` removes it before comparing.
 | HDU summary | `fitsinfo in.fits` / `fstruct in.fits` | `torchfits info in.fits` |
 | Header listing | `ftlist in.fits H` / `fitsheader in.fits` | `torchfits header in.fits` |
 | Some keywords of some HDUs | `fitsheader -e 1 -k OBJECT -k 'NAXIS*' in.fits` | `torchfits header in.fits -e 1 -k OBJECT -k 'NAXIS*'` |
-| Keyword table across files | `fitsheader -t -k OBJECT *.fits` / `dfits \| fitsort` | `torchfits header *.fits --keyword-table -k OBJECT` |
+| Keyword table across files | `fitsheader -t -k OBJECT *.fits` / `dfits` piped to `fitsort` | `torchfits header *.fits --keyword-table -k OBJECT` |
 | Table columns | `ftlist cat.fits C` / `fstruct` | `torchfits table cat.fits -n 0` |
 | Table rows, some columns | `ftlist 'cat.fits[1]' T columns=RA,DEC rows=1-10` | `torchfits table cat.fits -c RA,DEC -n 10` |
 | Table rows as CSV | `ftlist ... T > out.txt` / `stilts tcopy ofmt=csv` | `torchfits convert cat.fits out.csv -c RA,DEC --row-slice :10` |
@@ -130,15 +133,19 @@ Python on the arrays and Arrow tables torchfits returns.
   returns a tensor, so the expression is PyTorch code:
 
   ```bash
-  python -c "import torchfits as tf; a, b = tf.read('a.fits'), tf.read('b.fits'); tf.write('ratio.fits', (a - b) / b.clamp(min=1), header=tf.read_header('a.fits'), overwrite=True)"
+  python -c "import torchfits as tf; a, b = tf.read('a.fits').float(), tf.read('b.fits').float(); tf.write('ratio.fits', (a - b) / b.clamp(min=1), header=tf.read_header('a.fits'), overwrite=True)"
   ```
 
   ```python
   import torchfits
 
-  a = torchfits.read("a.fits")
+  a = torchfits.read("a.fits").float()
   torchfits.write("masked.fits", a.where(a > 100, float("nan")), overwrite=True)
   ```
+
+  `.float()` makes integer images safe to compute on: an unsigned 16-bit
+  image reads as `torch.uint16`, for which PyTorch implements few operations
+  (use `.double()` to keep float64 precision).
 
 - **Computed columns, sorting, column joins (`fitscopy [col X = ...]`,
   `ftsort`, `ftpaste`, STILTS `addcol` / `sort`).** Read Arrow tables, combine

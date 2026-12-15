@@ -53,6 +53,12 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 25 | `hputcom()` parses an unterminated copy of an IRAF header card | `cfitsio-4.7.0-iraffits-terminate-card.patch` | stack out-of-bounds read |
 | 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.7.0-net-address-alignment.patch` | not thread-safe |
 | 27 | RICE_1 decoders read the bit stream one byte at a time | `cfitsio-4.7.0-ricecomp-word-decode.patch` | performance |
+| 28 | A read-only file that ends inside a record: buffered reads fail where direct reads succeed | `cfitsio-4.7.0-partial-final-record.patch` | spurious read error |
+| 29 | A record whose read failed stays loaded, and the next read skips its seek | `cfitsio-4.7.0-read-error-record.patch` | wrong values without an error; a write rewrites the record |
+| 30 | The byte routines copy through a buffer that holds no record | `cfitsio-4.7.0-read-error-record.patch` | crash, file corruption |
+| 31 | A failed write of a buffer counts its record as written, and the next access skips its seek | `cfitsio-4.7.0-write-failure-position.patch` | file corruption |
+| 32 | A file open for writing that ends inside a record: its last record loads with a failed read, and records appended after it land out of place | `cfitsio-4.7.0-write-partial-final-record.patch` | file corruption |
+| 33 | `ffiblk` moves the HDU addresses when moving the blocks failed | `cfitsio-4.7.0-insert-block-failure.patch` | file corruption, data loss |
 
 Backports of upstream `develop` commits need no report; drop each with the
 first release that contains its commits (listed in each patch header):
@@ -1017,7 +1023,7 @@ opened with `fits_open_file(&f, "bad.fits[1]", READONLY, &status)` in a
 `-fsanitize=address` build:
 
 - 4.7.0: `AddressSanitizer: requested allocation size 0x35b5b9c08f1a00 ... in calloc ... in ffbinit` (the size varies with the stack).
-- patched: `fits_open_file` fails with `BAD_NAXES` (212).
+- patched: `fits_open_file` fails with `BAD_NAXES` (213).
 
 **Suggested fix.** `return(*status = BAD_NAXES);` on both lines.
 
@@ -1344,3 +1350,404 @@ FS values above the maximum on a checked byte-wise path, which keeps
 4.7.0's messages and its handling of corrupt streams. Raw (FS = max)
 blocks read each pixel with its own load. Leave the coders' output format
 unchanged.
+
+## 28. A file that ends inside a record fails buffered reads that direct reads serve
+
+**Patch:** `extern/patches/cfitsio-4.7.0-partial-final-record.patch` (the
+code is unchanged in `develop` 639120c, 2026-12-10). Reported to torchfits as
+astroai/torchfits#296.
+
+**Symptom.** A FITS file whose last HDU stops inside its 2880-byte fill
+holds every byte its header declares. That happens with an interrupted copy
+or download, or with a writer that skips the final fill. CFITSIO reads the
+data of such a file, or refuses it, depending on how large the read is:
+
+- `ffgbyt` reads 3 records or more (`MINDIRECT`) straight from the file, so
+  those bytes read.
+- Smaller requests go through `ffldrc`, which reads whole records. Loading
+  the last, partial record fails with `READ_ERROR` (108), even when the
+  caller needs none of the missing bytes.
+
+As a result, a 4x4 float image fails where a 64x64 one reads. A scaled image
+or a cutout of the same file can fail where a plain read succeeds. A last
+record that holds a single data byte fails as well: the disk driver's
+`file_read` takes any one-byte read for an editor's stray end-of-file mark.
+
+**Reproducer.** Write a float image with `fits_write_img`, truncate the
+file to the end of its data (or one byte short of it), then read it back
+with `fits_read_img`:
+
+```c
+fits_create_img(f, FLOAT_IMG, 2, naxes, &status);   /* naxes = {side, side} */
+fits_write_img(f, TFLOAT, 1, side * side, pix, &status);
+fits_close_file(f, &status);
+truncate(name, 2880 + 4 * side * side);              /* drop the fill */
+fits_open_file(&f, name, READONLY, &status);
+fits_read_img(f, TFLOAT, 1, side * side, NULL, back, NULL, &status);
+```
+
+A probe of the last byte of the cut file, and of a byte past its end, each
+on a fresh handle (`ffmbyt` is in `fitsio2.h`):
+
+```c
+fits_open_file(&f, name, READONLY, &status);
+ffmbyt(f, filesize - 1, REPORT_EOF, &status);        /* or filesize + 8 */
+```
+
+Run on 2026-12-12:
+
+- `develop` 639120c:
+  - a 4x4 float image that ends right after its data fails with status 108;
+  - a 64x64 one reads;
+  - both fail with 108 when the file ends one byte short of the data;
+  - a 2881-pixel `BYTE_IMG` that ends right after its data fails with 108;
+  - `ffmbyt` to the last byte of a cut file fails with 108, and so does a
+    move past its end. (Each probe needs its own handle: a record whose load
+    failed stays marked as loaded, so a second move into it succeeds.)
+- patched:
+  - the 4x4 and 2881-pixel images read, with the right last pixel;
+  - both images that end one byte short still fail with 108;
+  - `ffmbyt` to the last byte succeeds, and a move past the end fails with
+    `END_OF_FILE` (107), as it does when a file ends on a record boundary.
+
+**Suggested fix.** In `ffldrc`, for a read-only file whose size leaves the
+requested record partial, read the bytes that are present and fill the rest
+of the buffer, as the EOF branch already does for write mode. Do not mark
+that buffer modified. When only one byte is present, read it only if it
+lies inside the current HDU's data unit, and read it together with the byte
+before it so that `file_read` does not take it for an end-of-file mark.
+After the last HDU, a lone byte is still that mark.
+
+Make `ffgbyt` (buffered branch) and `ffgbytoff` refuse a request that
+reaches past the end of such a file with `READ_ERROR`. A read that needs a
+missing byte then still fails, so reads that need no missing byte behave the
+same whatever their size.
+
+Make `ffmbyt` with `REPORT_EOF` return `END_OF_FILE` for a position at or
+past the end of such a file. Once `ffldrc` loads the partial record, a move
+there would otherwise succeed. A caller that probes the last byte of a
+region before it reads or allocates for it would then take a region cut
+short for one that is all there. torchfits does this for a compressed
+table's heap. Handles open for writing load such a record too (§32).
+
+## 29. A record whose read failed stays loaded, and the next read skips its seek
+
+**Patch:** `extern/patches/cfitsio-4.7.0-read-error-record.patch` (the code
+is unchanged in `develop` 639120c, 2026-12-10).
+
+**Symptom.** When `ffread` fails in `ffldrc` (`READ_ERROR` or
+`END_OF_FILE`), `ffldrc` still records the record number in the buffer
+(`bufrecnum[nbuff] = record`), and it sets `io_pos` as if the whole record
+had been read. Two things follow:
+
+- Every later access to that record finds it loaded. `ffmbyt` and `ffldrc`
+  skip the read, and `ffgbyt` copies whatever the buffer held with status 0:
+  the bytes the failed read left there, zeros, or another record's data.
+  Handles open on the same file share the `FITSfile`, so all of them see
+  it. On a file open for writing, a write into the record -- a retried
+  write, or the rest of the write that ran into it -- copies its bytes into
+  that buffer and marks it modified, so the flush writes the bytes the
+  failed read left over the record on disk. The direct branch of `ffpbyt`
+  does the same with its last record when reading that record fails, or
+  when the direct write before it fails: it then reads the record from
+  wherever the failed write left the stream.
+- The next read of the bytes that follow skips its seek, because `io_pos`
+  already equals their offset. It reads from wherever the failed read left
+  the stream. glibc keeps the end-of-file mark of a short read, so that read
+  fails too; after an `EIO` partway through a read, it would return the
+  wrong bytes. The direct branch of `ffgbyt` (`MINDIRECT` bytes or more)
+  advances `io_pos` the same way after a failed read.
+
+A read fails like this when a file shrinks under an open handle (a file
+rewritten in place, or a copy being replaced), or when a network file
+system fails a read once. A caller that retries then gets wrong values
+without an error, and a writer damages the record around the bytes it
+wrote, even when its own call reported the error.
+
+**Reproducer.** Each case writes a float image in HDU 2, opens it
+read-only, cuts the file inside the data, reads (and fails), writes the
+bytes back in place, and reads again:
+
+```c
+fits_open_file(&f, name, READONLY, &status);
+fits_movabs_hdu(f, 2, NULL, &status);
+truncate(name, 2880 * 3 + 100);                    /* cut in record 3 */
+fits_read_subset(f, TFLOAT, fpix, lpix, inc, NULL, row, NULL, &status);
+pwrite(fd, saved, saved_size, 0);                  /* restore in place */
+status = 0;
+fits_read_subset(f, TFLOAT, fpix, lpix, inc, NULL, row, NULL, &status);
+```
+
+Run on 2026-12-12, 100x100 floats (record 3 holds rows 9 to 14 whole,
+record 4 rows 16 to 21) and, for the direct read, 20000x2 floats:
+
+- `develop` 639120c:
+  - row 9 again after the restore: status 0, 100 of 100 values wrong;
+  - row 16 (the next record) after the restore: status 108; a second
+    read of it returns status 0 with 100 of 100 values wrong;
+  - pixels 3101 to 6100 of row 1 (read directly), after a failed direct
+    read of pixels 101 to 3100 and the restore: status 108.
+- patched: every read after the restore returns the right values.
+
+On a file open for writing (`tests/cpp/test_cfitsio_record_buffers.cpp`,
+a 20-record `BYTE_IMG` cut inside data record 5, run on 2026-12-13):
+
+```c
+fits_open_file(&f, name, READWRITE, &status);
+truncate(name, 2880 * 6 + 100);
+fits_write_img(f, TBYTE, 6 * 2880 + 11, 10, mine, &status);  /* 108 */
+pwrite(fd, saved, saved_size, 0);                  /* restore in place */
+status = 0;
+fits_write_img(f, TBYTE, 6 * 2880 + 11, 10, mine, &status);  /* retry */
+fits_close_file(f, &status);
+```
+
+- `develop` 639120c:
+  - the retried write and the close return 0, and 2,859 bytes of the
+    record are wrong;
+  - a write that runs into the record from the one before it (buffered,
+    direct, or in groups with `ffpbytoff`) returns 108; after the restore
+    the close returns 0, and 2,784 to 2,880 bytes of the record are wrong;
+  - a direct write (`ffpbyt`, 4 x 2880 + 100 bytes) that a file size limit
+    stops partway (`EFBIG`) returns 106; with the limit lifted the close
+    returns 0, and the 2,680 bytes after the write are wrong.
+- patched: only the bytes written before the failure change.
+
+**Suggested fix.** After a failed read in `ffldrc`, set `io_pos` to -1 so
+that the next read seeks, and set `bufrecnum[nbuff]` to -1, as
+`ffflsh(clearbuf)` does, so that the next access reads the record again.
+Keep `curbuf` on that buffer: the copy loops of `ffgbyt` and `ffgbytoff` go
+on indexing it after a load inside the loop fails. The write loops of
+`ffpbyt` and `ffpbytoff` must then return after a load that failed, instead
+of copying into the buffer and marking it modified (`ffbfwt` would write it
+at record -1). In the direct branch of `ffgbyt`, set `io_pos` to -1 after a
+failed read; in the direct branch of `ffpbyt`, return with `io_pos` at -1
+when the direct write or the read of its last record fails. The reloads at
+the top of the four byte routines must also take a buffer that holds no
+record (§30).
+
+`ffbfwt` has the same flaw on the write side: it counts a record whose write
+failed as written (§31).
+
+## 30. The byte routines copy through a buffer that holds no record
+
+**Patch:** `extern/patches/cfitsio-4.7.0-read-error-record.patch` (the code
+is unchanged in `develop` 639120c, 2026-12-10).
+
+**Symptom.** `ffgbyt`, `ffgbytoff`, `ffpbyt` and `ffpbytoff` reload the
+current buffer only when there is none (`curbuf < 0`); otherwise they copy
+at `bytepos - bufrecnum[curbuf] * IOBUFLEN` into or out of it.
+`fits_flush_buffer(f, 1)` leaves every buffer holding no record
+(`bufrecnum` -1) and keeps `curbuf`, so the offset lies past the buffer and
+the length to copy is negative. The copy loops then move the caller's
+pointer and `bytepos` back by that length and go on. A read made after the
+flush without a move (`ffmbyt`) first writes the file's bytes over the
+caller's memory before its buffer; a write puts the caller's memory before
+its buffer over earlier records of the file. Every CFITSIO caller moves
+first, so only code that calls these internal routines directly meets it;
+torchfits calls `ffgbyt` and `ffpbyt`, always after `ffmbyt`. The fix for
+§29 leaves a buffer in the same state after a failed load.
+
+**Reproducer.** `tests/cpp/test_cfitsio_record_buffers.cpp`, a 20-record
+`BYTE_IMG`:
+
+```c
+fits_open_file(&f, name, READWRITE, &status);
+ffmbyt(f, datastart + 100, REPORT_EOF, &status);
+fits_flush_buffer(f, 1, &status);
+ffpbyt(f, 50, bytes, &status);                     /* no move first */
+fits_close_file(f, &status);
+```
+
+Run on 2026-12-13:
+
+- `develop` 639120c: `ffpbyt` returns 0 and the close fails
+  (`UNKNOWN_REC`, 252, or `END_OF_FILE`, 107, with the memory written): the
+  primary header was overwritten. The same with `ffpbytoff`; with 4 x 2880 +
+  100 bytes (the direct branch of `ffpbyt`), some 19,850 bytes of the data
+  are wrong (19,847 and 19,848 in two builds of the reproducer). On a
+  read-only handle, a 50-byte `ffgbyt` after the flush returns 0 and writes
+  3,342 bytes over the memory in front of the caller's buffer (`SIGSEGV`
+  when that buffer is on the stack; ASan reports `negative-size-param` in
+  the `memcpy`).
+- patched: the bytes are written (or read) at the file position.
+
+**Suggested fix.** At the top of each of the four routines, reload when
+`curbuf < 0 || bufrecnum[curbuf] < 0`, and return the error of a reload
+that fails instead of copying.
+
+## 31. A failed write of a buffer counts its record as written, and the next access skips its seek
+
+**Patch:** `extern/patches/cfitsio-4.7.0-write-failure-position.patch` (the
+code is unchanged in `develop` 639120c, 2026-12-10).
+
+**Symptom.** `ffbfwt` writes a modified buffer back to the file. It then
+sets `io_pos` to the end of that record (in the append branch, to the new
+end of the file) whether or not `ffwrite` succeeded. A write that fails --
+`EFBIG` past a file size limit, `ENOSPC`, `EIO` -- stops partway or is never
+made, and the disk driver's own position does not move. The next access to
+the record after it finds `io_pos` equal to its offset and does not seek,
+so the driver goes back to where it last was, the start of the record whose
+write failed:
+
+- a flush of two adjacent modified records that a file size limit stops
+  inside the first writes the start of the second over the first;
+- a write made through the handle after that flush reads its record from
+  wherever the failed writes left the file, and the next flush writes those
+  bytes over the record.
+
+torchfits closes a handle after the first error, but the close writes the
+handle's other modified buffers.
+
+**Reproducer.** `tests/cpp/test_cfitsio_record_buffers.cpp`, a 20-record
+`BYTE_IMG`:
+
+```c
+fits_open_file(&f, name, READWRITE, &status);
+fits_write_img(f, TBYTE, 3 * 2880 + 1, 2 * 2880, mine, &status);  /* data records 3, 4 */
+setrlimit(RLIMIT_FSIZE, &limit);           /* datastart + 3 * 2880 + 100 */
+fits_flush_buffer(f, 0, &status);          /* 106 (EFBIG) */
+setrlimit(RLIMIT_FSIZE, &old);
+status = 0;
+fits_write_img(f, TBYTE, 5 * 2880 + 1, 11, more, &status);   /* data record 5 */
+fits_close_file(f, &status);
+```
+
+Run on 2026-12-13:
+
+- `develop` 639120c: the write and the close return 0, and 2,969 bytes of the
+  data unit are wrong from the start of data record 3: the failed flush wrote
+  100 bytes of record 4 there, and the write after it 2,869 bytes from
+  elsewhere in the file.
+- patched: the 11 bytes are in data record 5, and the rest of the data unit
+  holds either its old bytes or the bytes written to records 3 and 4.
+
+**Suggested fix.** In both branches of `ffbfwt`, set `io_pos` to -1 after a
+failed `ffwrite`, so that the next access seeks, as `ffldrc` does after a
+failed read (§29).
+
+## 32. A file open for writing that ends inside a record: its last record loads with a failed read, and records appended after it land out of place
+
+**Patch:** `extern/patches/cfitsio-4.7.0-write-partial-final-record.patch` (the
+code is unchanged in `develop` 639120c, 2026-12-10). It extends the change
+of §28 to handles open for writing, which the change of §29 made fail.
+
+**Symptom.** Open for writing, `ffldrc` loads the last record of a file that
+ends inside a 2880-byte record -- a copy cut inside the fill after its last
+data unit, a writer that leaves the fill out, or stray bytes after the last
+HDU -- with a read of a whole record, which fails. `ffbfwt` then appends
+records after that record from the end of the file, and they land out of
+place:
+
+- an HDU appended to a file whose last data unit has no fill does not read
+  back (`END_OF_FILE`, 107): its header lands right after the data, 2,780
+  bytes before where it belongs (after a data unit of 100 bytes);
+- an HDU appended after one or two stray bytes fails with `NO_BITPIX` (222)
+  at the first write of its data, and the close with `UNKNOWN_REC` (252).
+  The file is left with one more record, which holds the first one or two
+  bytes of `XTENSION=` and then an `END` card.
+
+Edits of such a file work in `develop` only because the failed load keeps
+the buffer as loaded, with whatever it held (§29): the close pads the last
+record with the fill, and a header that grows over a stray byte moves its
+last block there. With §29 applied, a failed load leaves the buffer holding
+no record, and those edits fail instead. The close of a file cut at the
+end of its data, or inside its fill, fails with `READ_ERROR` (108) and
+leaves the file unpadded. A header that grows over a stray byte fails with
+`END_OF_FILE` (107) at the key that needs a new block, and its data unit no
+longer reads. The three appends fail with 107 or 108.
+
+**Reproducer.** `tests/cpp/test_cfitsio_record_buffers.cpp`, a `BYTE_IMG`
+whose last record holds 100 data bytes:
+
+```c
+truncate(name, datastart + 19 * 2880 + 100);       /* or + 150: inside the fill */
+fits_open_file(&f, name, READWRITE, &status);
+fits_update_key_lng(f, "EDITED", 1, "", &status);
+fits_close_file(f, &status);                       /* padded to 20 records */
+```
+
+and, on a file with one or two bytes after its last record, or whose last
+data unit has no fill:
+
+```c
+fits_open_file(&f, name, READWRITE, &status);
+fits_create_img(f, BYTE_IMG, 1, naxes, &status);
+fits_write_img(f, TBYTE, 1, 100, data, &status);
+fits_close_file(f, &status);
+```
+
+Run on 2026-12-13, `develop` 639120c: the appends after one or two stray
+bytes fail with 222 (close 252); after a data unit without its fill, the
+append and the close return 0 and the second HDU does not read (107). The
+edits pad the file. The patched build, with §29, pads the edited files,
+appends all three HDUs where they belong, and grows the header over the
+stray byte with the data intact.
+
+**Suggested fix.** In `ffldrc`, load the last, partial record of a file
+open for writing as §28 does for a read-only one: read the bytes that are
+there, fill the rest, and count the record to its end in `logfilesize`.
+Mark it modified when it belongs to the current data unit, so that closing
+the file pads it. Keep a read of a record that misses data of the current
+data unit (the file ends inside the data) failing, as on a read-only file;
+let a write load it, with the missing bytes as zeros, so the data unit is
+completed as one cut at a record boundary is. Treat a record that holds a
+single stray byte as past the end of the file when it is loaded to be
+written. In `ffbfwt`, write such a record whole in its place (in the
+within-file branch, count it to its end in `filesize`), and before
+appending a record after it when no buffer holds it, fill the rest of it
+with zeros.
+
+Not patched, seen in the code: after a write of a fill record fails in
+`ffbfwt`'s append branch, the buffer itself is still written, at wherever
+the failed write left the file.
+
+## 33. `ffiblk` moves the HDU addresses when moving the blocks failed
+
+**Patch:** `extern/patches/cfitsio-4.7.0-insert-block-failure.patch` (the
+code is unchanged in `develop` 639120c, 2026-12-10).
+
+**Symptom.** `ffiblk` inserts blocks after a header that grows (or after a
+data unit) by moving every later block down. When a move fails, it returns
+the error but has already added the inserted size to `datastart` and to the
+following `headstart` entries. The header then seems to own the first block
+of the data unit, and closing the file writes the end of the header over
+it. Inserting a single block, `ffiblk` moves each block as it reads the next
+and stops at the first it cannot read, which it takes for the end of the
+file: on a file open for writing whose data unit is cut inside its data,
+it stops at the cut record with every block before it moved and the last
+one lost.
+
+**Reproducer.** `tests/cpp/test_cfitsio_record_buffers.cpp`, a 20-record
+`BYTE_IMG` (one header record) cut 100 bytes into its first data record, or
+into its sixth, opened for writing:
+
+```c
+truncate(name, datastart + 100);                   /* or + 5 * 2880 + 100 */
+fits_open_file(&f, name, READWRITE, &status);
+fits_read_img(f, TBYTE, 1, 57600, NULL, data, &anynul, &status);  /* 108 */
+status = 0;
+for (k = 0; k < 40 && !status; k++)
+    fits_write_key_lng(f, keyname[k], k, "", &status);  /* the header grows */
+fits_close_file(f, &status);
+```
+
+Run on 2026-12-13:
+
+- `develop` 639120c: every key is written and the close returns 0. Cut in
+  the first data record, the file no longer opens (`READ_ERROR`, 108); cut
+  in the sixth, its data reads back wrong from byte 11,620.
+- with the patches of §29 and §32 but not this one: the key that needs the
+  new block fails with `READ_ERROR` (108), but the data unit's address has
+  moved a block down. The close returns 0 with the end of the header
+  written over the first data record, and the data reads back wrong from
+  byte 0 (cut in the first record) or 11,520 (cut in the sixth).
+- patched: the key that needs the new block fails with 108, nothing moves,
+  the close completes the data unit with zeros, and the data that is there
+  reads back.
+
+**Suggested fix.** Return before updating `datastart` and `headstart` when
+a move failed. When inserting a single block into a file that ends inside a
+record, load that record first, and fail before moving anything if it does
+not read (`END_OF_FILE`, for a stray end-of-file byte, ends the file as the
+loop already takes it).

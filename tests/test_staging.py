@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -105,6 +107,175 @@ def test_stage_revalidates_filesystem_sources(tmp_path, caches):
     assert first.paths == second.paths
 
 
+def test_a_small_filesystem_copy_carries_its_source_mtime_and_no_sidecar(
+    tmp_path, caches
+):
+    """#297: the copy's size and mtime are its version stamp; no lock file
+    or sidecar per file, which cost more than the copy itself."""
+    (src,) = _write_images(tmp_path / "project", 1)
+    os.utime(src, ns=(1, 1_234_567_891_234_567_891))
+    out = tmp_path / "nvme"
+    result = torchfits.stage(str(src), to=out, manifest=True)
+    entry = Path(result.paths[0])
+    assert entry.stat().st_mtime_ns == src.stat().st_mtime_ns
+    assert not store.sidecar_path(entry).exists()
+    assert not store.lock_path(entry).exists()
+    # A warm call hits, and its manifest still names the source's version.
+    again = torchfits.stage(str(src), to=out, manifest=True)
+    assert again.fetched == []
+    (record,) = json.loads(Path(again.manifest).read_text())["entries"]
+    assert (
+        record["version"]
+        == json.loads(Path(result.manifest).read_text())["entries"][0]["version"]
+    )
+    assert record["version"] is not None
+
+
+def test_a_manifest_lists_the_copy_of_a_vanished_filesystem_source(tmp_path, caches):
+    """A vanished source keeps serving its copy, but the manifest stat'ed it
+    for the version a small copy no longer keeps in a sidecar: stage()
+    raised FileNotFoundError for the copy it had just found."""
+    (src,) = _write_images(tmp_path / "project", 1)
+    out = tmp_path / "nvme"
+    first = torchfits.stage(str(src), to=out, manifest=True)
+    src.unlink()
+    again = torchfits.stage(str(src), to=out, manifest=True)
+    assert again.paths == first.paths
+    assert again.fetched == []
+    (record,) = json.loads(Path(again.manifest).read_text())["entries"]
+    assert record["path"] == first.paths[0]
+    assert record["version"] is None
+
+
+def test_a_stale_filesystem_copy_is_replaced_with_its_sidecar(tmp_path, caches):
+    """A changed source whose entry has a sidecar (a pin, an older copy) is
+    replaced under the entry lock: the sidecar never outlives its copy."""
+    (src,) = _write_images(tmp_path / "project", 1)
+    out = tmp_path / "nvme"
+    first = torchfits.stage(str(src), to=out, pin=True)
+    entry = Path(first.paths[0])
+    assert store.read_sidecar(entry)["pinned"] is True
+    torchfits.write(str(src), torch.ones(16, 16), overwrite=True)
+    second = torchfits.stage(str(src), to=out)
+    assert second.fetched == [str(src)]
+    assert entry.read_bytes() == src.read_bytes()
+    assert store.read_sidecar(entry).get("pinned") is not True
+
+
+def test_a_file_put_in_the_sources_place_is_copied_again(tmp_path, caches):
+    """cp -p, rsync -t and tar x put a different file in the source's place
+    with the size and mtime it had: stage() kept serving the old copy, as
+    size and mtime were its only version."""
+    (src,) = _write_images(tmp_path / "project", 1)
+    out = tmp_path / "nvme"
+    first = torchfits.stage(str(src), to=out)
+    time.sleep(0.05)  # inode times tick with the kernel's coarse clock
+    other = tmp_path / "other.fits"
+    torchfits.write(str(other), torch.full((8, 8), 7.0), overwrite=True)
+    assert other.stat().st_size == src.stat().st_size
+    os.utime(other, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
+    os.replace(other, src)
+    again = torchfits.stage(str(src), to=out)
+    assert again.fetched == [str(src)]
+    assert again.paths == first.paths
+    assert float(torchfits.read(again.paths[0]).sum()) == 7.0 * 64
+    # Unchanged since that copy: a hit again.
+    assert torchfits.stage(str(src), to=out).fetched == []
+
+
+@pytest.mark.parametrize("unit", [1_000, 1_000_000_000])
+def test_a_copy_on_a_coarser_clock_is_still_current(tmp_path, unit):
+    """Filesystems that keep microseconds or whole seconds truncate the
+    stamped mtime (and every other time): the copy still matches its
+    source."""
+    src = tmp_path / "src.fits"
+    src.write_bytes(b"x" * 2880)
+    os.utime(src, ns=(1, 1_234_567_891_234_567_891))
+    time.sleep(0.05)  # inode times tick with the kernel's coarse clock
+    entry = tmp_path / "entry.fits"
+    entry.write_bytes(b"x" * 2880)
+    mtime = src.stat().st_mtime_ns
+    coarse_atime = 1_700_000_000 * 1_000_000_000
+    os.utime(entry, ns=(coarse_atime, mtime - mtime % unit))
+    assert store.file_entry_is_current(str(src), entry)
+    os.utime(entry, ns=(coarse_atime, mtime - mtime % unit - unit))
+    assert not store.file_entry_is_current(str(src), entry)
+
+
+def test_a_source_changed_in_its_copys_clock_tick_reads_as_changed():
+    """Inode times tick with the kernel's coarse clock (a few milliseconds):
+    a source rewritten in the tick its copy was stamped in has the copy's
+    change time, and its size and mtime when it is rewritten within that
+    tick too. stage() took it as unchanged and served the old copy (seen on
+    a CANFAR node)."""
+    from types import SimpleNamespace
+
+    tick = 1_765_000_000_000_000_000
+    times = dict(st_size=5760, st_atime_ns=tick, st_mtime_ns=tick)
+    src = SimpleNamespace(**times, st_ctime_ns=tick)
+    assert not store._source_unchanged(SimpleNamespace(**times, st_ctime_ns=tick), src)
+    later = SimpleNamespace(**times, st_ctime_ns=tick + 4_000_000)
+    assert store._source_unchanged(later, src)
+
+
+def test_a_copy_is_stamped_past_its_sources_clock_tick(tmp_path):
+    """A copy stamped in the tick its source last changed in is stamped again
+    once the clock has moved on: its change time is then later than the
+    source's, so a hit right after the copy stays a hit."""
+    from torchfits._sources.fs import stamp_mtime
+
+    copy = tmp_path / "copy.fits"
+    copy.write_bytes(b"x" * 2880)
+    fd = os.open(copy, os.O_RDWR)
+    try:
+        os.utime(fd, ns=(1, 2))
+        same_tick = os.fstat(fd).st_ctime_ns  # the source's change time
+        stamp_mtime(fd, copy, 2, same_tick)
+        assert os.fstat(fd).st_ctime_ns > same_tick
+        assert os.fstat(fd).st_mtime_ns == 2
+    finally:
+        os.close(fd)
+
+
+def test_a_whole_second_stamp_on_a_fine_clock_is_not_a_later_rewrite(tmp_path, caches):
+    """A source at a whole second is staged; it becomes ones 0.5 s later
+    (same size). stage() was a hit (cached sum 0, source sum 64): on a
+    filesystem that keeps nanoseconds the truncated match does not apply."""
+    src = tmp_path / "project" / "img.fits"
+    src.parent.mkdir()
+    torchfits.write(str(src), torch.zeros(8, 8), overwrite=True)
+    second = 1_700_000_000 * 1_000_000_000
+    os.utime(src, ns=(second, second))
+    out = tmp_path / "nvme"
+    first = torchfits.stage(str(src), to=out)
+    entry = Path(first.paths[0])
+    if entry.stat().st_atime_ns % 1_000_000_000 == 0:
+        pytest.skip("the cache filesystem keeps whole seconds only")
+    assert entry.stat().st_mtime_ns == second
+    torchfits.write(str(src), torch.ones(8, 8), overwrite=True)
+    os.utime(src, ns=(second, second + 500_000_000))
+    again = torchfits.stage(str(src), to=out)
+    assert again.fetched == [str(src)]
+    assert float(torchfits.read(again.paths[0]).sum()) == 64.0
+
+
+def test_filesystem_sources_skip_the_shared_tier(tmp_path, monkeypatch):
+    """A /arc or $PROJECT file staged to node-local storage is copied once,
+    straight there: never also into the shared cache."""
+    shared, local = tmp_path / "shared", tmp_path / "local"
+    monkeypatch.setenv("TORCHFITS_REMOTE_CACHE", str(shared))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", str(local))
+    sources = _write_images(tmp_path / "project", 2)
+    big = tmp_path / "project" / "big.fits"
+    torchfits.write(str(big), torch.zeros(1200, 1000), overwrite=True)
+    monkeypatch.setattr("torchfits.staging.LOCAL_PARALLEL_BYTES", 1024 * 1024)
+    result = torchfits.stage([str(p) for p in sources] + [str(big)])
+    assert all(Path(p).parent == local for p in result.paths)
+    assert not shared.exists() or not [
+        p for p in shared.iterdir() if store.is_entry_name(p.name)
+    ]
+
+
 def test_stage_urls_into_the_cache_then_datasets_hit_it(tmp_path, caches):
     sources = _write_images(tmp_path / "srv", 2)
     blobs = {p.name: p.read_bytes() for p in sources}
@@ -191,6 +362,18 @@ def test_make_loader_stage_directory_copies_filesystem_files(tmp_path, caches):
     assert all(store.read_sidecar(Path(f))["pinned"] for f in ds.files)
 
 
+def test_make_loader_stage_directory_cutouts_read_the_staged_file(tmp_path, caches):
+    from torchfits.data import FitsCutoutDataset
+
+    src = tmp_path / "project" / "img.fits"
+    src.parent.mkdir()
+    torchfits.write(str(src), torch.arange(16.0).reshape(4, 4), overwrite=True)
+    ds = FitsCutoutDataset([(str(src), 0, 0, 0, 2, 2)])
+    make_loader(ds, batch_size=1, shuffle=False, stage=tmp_path / "nvme")
+    src.unlink()  # the read must come from the staged copy
+    assert ds[0][0].tolist() == [[0.0, 1.0], [4.0, 5.0]]
+
+
 def test_make_loader_stage_needs_a_file_list():
     class NoFiles(torch.utils.data.Dataset):
         def __len__(self):
@@ -253,6 +436,34 @@ def test_stage_a_directory_stages_every_file_under_it(tmp_path, caches):
     assert isinstance(staged, list) and len(staged) == 3
     for src in sources:
         assert Path(staged.mapping[str(src)]).read_bytes() == src.read_bytes()
+
+
+@pytest.mark.parametrize("scheme", ["file://", "file://localhost", "FILE://"])
+def test_stage_a_file_url_directory_stages_the_files_in_it(tmp_path, caches, scheme):
+    # file://localhost/<dir> raised FileNotFoundError for a path ending in
+    # localhost/<dir>, and FILE://<dir> raised IsADirectoryError.
+    project = tmp_path / "dir"
+    (source,) = _write_images(project, 1)
+    staged = torchfits.stage(scheme + str(project), to=tmp_path / "nvme")
+    assert list(staged.mapping) == [str(source)]
+    assert Path(staged.mapping[str(source)]).read_bytes() == source.read_bytes()
+
+
+def test_a_percent_encoded_file_url_names_the_decoded_file(tmp_path, caches):
+    # Path.as_uri() spells a space %20: torchfits.read looked up a%20b.fits
+    # (FITSFileNotFoundError), and stage() stat'ed my%20dir, missed it, and
+    # handed the directory to FileSource, which opened "my dir" as a file.
+    project = tmp_path / "my dir"
+    (source,) = _write_images(project, 1)
+    spaced = source.rename(project / "a b.fits")
+    url = spaced.as_uri()
+    assert url.endswith("my%20dir/a%20b.fits")
+    assert torchfits.read(url).flatten()[0] == 0.0
+    with torchfits.open(url) as hdul:
+        assert hdul[0].data.shape == (8, 8)
+    staged = torchfits.stage(project.as_uri(), to=tmp_path / "nvme")
+    assert list(staged.mapping) == [str(spaced)]
+    assert Path(staged.mapping[str(spaced)]).read_bytes() == spaced.read_bytes()
 
 
 def test_stage_reuses_keep_alive_connections_for_many_small_files(
@@ -383,6 +594,7 @@ def test_stage_copies_large_filesystem_files_side_by_side(
     copies release the interpreter), small ones on the calling thread."""
     import threading
 
+    from torchfits import _cache_store
     from torchfits import staging
     from torchfits._sources import fs as fs_source
 
@@ -402,7 +614,16 @@ def test_stage_copies_large_filesystem_files_side_by_side(
         seen[self.path] = threading.current_thread().name
         return real(self, tmp, **kwargs)
 
+    real_small = _cache_store.fill_small_file
+
+    def spy_small(source, dest, **kwargs):
+        copied = real_small(source, dest, **kwargs)
+        if copied:
+            seen[source.path] = threading.current_thread().name
+        return copied
+
     monkeypatch.setattr(fs_source.FileSource, "download", spy)
+    monkeypatch.setattr(_cache_store, "fill_small_file", spy_small)
     out = tmp_path / "nvme"
     paths = [str(p) for p in sources] + [str(small)]
     result = torchfits.stage(paths, to=out, workers=4)

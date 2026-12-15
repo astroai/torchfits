@@ -565,6 +565,14 @@ def test_cli_prune_by_pattern_age_and_budget(shared, capsys):
     assert not paths[0].exists()
 
 
+def test_cli_prune_bad_size_is_a_usage_error(shared, capsys):
+    _populate(shared, 1)
+    assert _cli("cache", "prune", "--max-bytes", "nope", "-n") == 2
+    err = capsys.readouterr().err
+    assert "--max-bytes: cannot parse 'nope'" in err
+    assert "Traceback" not in err
+
+
 def test_cli_prune_cleans_stale_partials_and_orphan_sidecars(shared):
     paths = _populate(shared, 1)
     partial = paths[0].with_name(paths[0].name + ".partial")
@@ -586,6 +594,98 @@ def test_cli_verify_reports_and_removes_bad_entries(shared, capsys):
     assert "FAIL  https://example.test/f1.fits" in out
     assert _cli("cache", "verify", "--remove") == 4
     assert not paths[1].exists() and paths[0].exists()
+    assert _cli("cache", "verify") == 0
+
+
+def test_cli_verify_checks_gzip_datasum_and_rejects_non_fits(
+    shared, checksummed, capsys
+):
+    import gzip
+
+    corrupt = bytearray(checksummed)
+    corrupt[2880 + 100] ^= 0xFF
+    shared.mkdir(parents=True)
+    plain = shared / ("0123456789abcdef0123456789abcdef.fits")
+    plain.write_bytes(bytes(corrupt))
+    assert _cli("cache", "verify") == 4
+    assert "DATASUM mismatch" in capsys.readouterr().out
+    plain.unlink()
+    # The gzip of the same bad file fails the same way.
+    packed = shared / "0123456789abcdef0123456789abcdef.gz"
+    packed.write_bytes(gzip.compress(bytes(corrupt)))
+    assert _cli("cache", "verify") == 4
+    assert "DATASUM mismatch" in capsys.readouterr().out
+    packed.write_bytes(gzip.compress(checksummed))
+    assert _cli("cache", "verify") == 0
+    packed.unlink()
+    # Text in a .fits entry is not FITS.
+    plain.write_bytes(b"not fits content!!!!!!!")
+    assert _cli("cache", "verify") == 4
+    assert "FAIL" in capsys.readouterr().out
+
+
+def test_cli_verify_checks_zip_datasum(shared, checksummed, capsys):
+    # A pkzip entry skipped the DATASUM check (only gzip/bzip2 were opened),
+    # so a corrupt zipped body verified OK.
+    import io
+    import zipfile
+
+    def zipped(body: bytes) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("sum.fits", body)
+        return buffer.getvalue()
+
+    corrupt = bytearray(checksummed)
+    corrupt[2880 + 100] ^= 0xFF
+    shared.mkdir(parents=True)
+    packed = shared / "0123456789abcdef0123456789abcdef.zip"
+    packed.write_bytes(zipped(bytes(corrupt)))
+    assert _cli("cache", "verify") == 4
+    assert "DATASUM mismatch" in capsys.readouterr().out
+    packed.write_bytes(zipped(checksummed))
+    assert _cli("cache", "verify") == 0
+
+
+def test_cli_verify_judges_an_entry_by_its_source(shared, tmp_path, capsys):
+    # Entries were judged by their own name: a staged README (entry
+    # <digest>.fits) and a staged gzip or zip of text failed, so --remove
+    # deleted good copies, while the zeroed copy of a .fits.fz or .fits.gz
+    # file (cut short by a power loss) passed.
+    import gzip
+    import io
+    import zipfile
+
+    import torchfits
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "README").write_text("notes\n")
+    (data / "notes.txt.gz").write_bytes(gzip.compress(b"text\n" * 100))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("cat.csv", "a,b\n1,2\n")
+    (data / "cat.csv.zip").write_bytes(buffer.getvalue())
+    (data / "x.fits.fz").write_bytes(_fits_bytes(100))
+    (data / "y.fits.gz").write_bytes(gzip.compress(_fits_bytes(100)))
+    staged = torchfits.stage(str(data))
+    entries = {
+        name: Path(staged.mapping[str(data / name)]) for name in os.listdir(data)
+    }
+    assert _cli("cache", "verify") == 0
+    for name in ("x.fits.fz", "y.fits.gz"):
+        entries[name].write_bytes(b"\0" * entries[name].stat().st_size)
+    capsys.readouterr()
+    assert _cli("cache", "verify", "--remove") == 4
+    failed = [line for line in capsys.readouterr().out.splitlines() if "FAIL" in line]
+    assert len(failed) == 2
+    assert all(
+        line.endswith("not a FITS file (no 'SIMPLE  =' header)") for line in failed
+    )
+    assert sorted(name for name, entry in entries.items() if not entry.exists()) == [
+        "x.fits.fz",
+        "y.fits.gz",
+    ]
     assert _cli("cache", "verify") == 0
 
 
@@ -716,8 +816,9 @@ def test_forked_child_does_not_inherit_a_held_entry_lock(shared):
 
 
 def test_touch_takes_an_entry_path_or_its_str(tmp_path, monkeypatch):
-    """touch() marks an entry used by its sidecar's mtime, else its own,
-    given a Path or (the warm resolve path) a str."""
+    """touch() marks an entry used by its sidecar's mtime, else by its own
+    access time (a bare entry's mtime is its version stamp), given a Path or
+    (the warm resolve path) a str."""
     monkeypatch.setattr(store, "_touched", {})
     bare = tmp_path / "bare.fits"
     bare.write_bytes(b"x")
@@ -729,12 +830,13 @@ def test_touch_takes_an_entry_path_or_its_str(tmp_path, monkeypatch):
         os.utime(p, ns=(0, 0))
     store.touch(str(bare))
     store.touch(with_side)
-    assert bare.stat().st_mtime_ns > 0
+    assert bare.stat().st_atime_ns > 0
+    assert bare.stat().st_mtime_ns == 0  # the version stamp is kept
     assert side.stat().st_mtime_ns > 0
     assert with_side.stat().st_mtime_ns == 0  # the sidecar carries the mark
     os.utime(bare, ns=(0, 0))
     store.touch(str(bare))  # within the interval: no second utime
-    assert bare.stat().st_mtime_ns == 0
+    assert bare.stat().st_atime_ns == 0
 
 
 def test_fresh_sidecar_ignores_a_record_of_an_older_copy(tmp_path):

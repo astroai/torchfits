@@ -1,7 +1,8 @@
 """Example: ``make_loader`` vs a plain ``torch.utils.data.DataLoader``.
 
 Both wrap the same ``FitsImageDataset``; ``make_loader`` supplies torchfits'
-collation and map-style shuffle defaults on top of ``DataLoader``.
+collation and map-style shuffle defaults on top of ``DataLoader``. With
+shuffling off, the two yield the same batches.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-
+import torch
 from torch.utils.data import DataLoader
 
 import torchfits
@@ -31,19 +32,26 @@ def main() -> int:
     try:
         _write_tiny_files(data_dir)
         dataset = FitsImageDataset(str(data_dir / "*.fits"), hdu=0)
-        print(f"dataset: n={len(dataset)} has_files_attr={hasattr(dataset, 'files')}")
+        print(f"dataset: n={len(dataset)}")
 
         plain = DataLoader(dataset, batch_size=2, collate_fn=fits_collate_fn)
-        images, labels = next(iter(plain))
+        plain_images, plain_labels = next(iter(plain))
         print(
-            f"plain DataLoader: batch images={tuple(images.shape)} labels={labels.tolist()}"
+            f"plain DataLoader: batch images={tuple(plain_images.shape)} "
+            f"labels={plain_labels.tolist()}"
         )
 
+        # make_loader shuffles map-style datasets by default; turn it off here
+        # so the first batch can be compared with the plain DataLoader's.
         loader = make_loader(dataset, batch_size=2, shuffle=False)
         images, labels = next(iter(loader))
         print(
             f"make_loader: batch images={tuple(images.shape)} labels={labels.tolist()}"
         )
+        same = torch.equal(images, plain_images) and torch.equal(labels, plain_labels)
+        if not same:
+            raise RuntimeError("make_loader and DataLoader disagree on the first batch")
+        print("same first batch: True")
     finally:
         shutil.rmtree(data_dir, ignore_errors=True)
     return 0

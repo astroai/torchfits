@@ -237,6 +237,137 @@ bool read_datatype_supported(int datatype) {
     }
 }
 
+// The byte ranges a handle reads next, told to its disk driver for as long as
+// this lives, so that its read-ahead windows (extern/patches/
+// cfitsio-4.7.0-readonly-read-ahead.patch) stop at their ends instead of
+// reading on into bytes another thread's handle decodes, or past the HDU.
+// windows() is false for a handle that reads through stdio, another driver
+// or an environment CFITSIO: nothing to tell, and nothing worth computing.
+class ReadRangeScope {
+public:
+    explicit ReadRangeScope(fitsfile* fptr) : fptr_(fptr) {
+#if defined(TORCHFITS_CFITSIO_HAS_READ_AHEAD)
+        windows_ = fits_set_diskfile_read_ranges(fptr_, 0, nullptr, nullptr) == 0;
+#endif
+    }
+    ~ReadRangeScope() {
+#if defined(TORCHFITS_CFITSIO_HAS_READ_AHEAD)
+        if (windows_) fits_set_diskfile_read_ranges(fptr_, 0, nullptr, nullptr);
+#endif
+    }
+    ReadRangeScope(const ReadRangeScope&) = delete;
+    ReadRangeScope& operator=(const ReadRangeScope&) = delete;
+
+    bool windows() const { return windows_; }
+
+    // [lo[i], hi[i]), widened to whole 2880-byte FITS records: CFITSIO reads
+    // headers, table rows and small heap arrays a record at a time.
+    void set(int n, LONGLONG* lo, LONGLONG* hi) {
+        if (!windows_) return;
+        for (int i = 0; i < n; ++i) {
+            lo[i] = lo[i] / kFitsRecord * kFitsRecord;
+            hi[i] = (hi[i] + kFitsRecord - 1) / kFitsRecord * kFitsRecord;
+        }
+#if defined(TORCHFITS_CFITSIO_HAS_READ_AHEAD)
+        fits_set_diskfile_read_ranges(fptr_, n, lo, hi);
+#endif
+    }
+
+    // The data of the HDU the handle is on: everything an image read touches.
+    void set_current_hdu_data() {
+        if (!windows_) return;
+        const FITSfile* f = fptr_->Fptr;
+        if (fptr_->HDUposition != f->curhdu || f->datastart < 0) return;
+        LONGLONG lo = f->datastart;
+        LONGLONG hi = f->headstart[f->curhdu + 1];
+        if (hi <= lo) return;
+        set(1, &lo, &hi);
+    }
+
+private:
+    static constexpr LONGLONG kFitsRecord = 2880;
+    fitsfile* fptr_;
+    bool windows_ = false;
+};
+
+// The byte ranges that decoding tiles [b, e) along axis `split` of the box
+// [fpixel, lpixel] of the compressed image `h` is on reads: the rows of its
+// tile table, and the heap bytes of those tiles' data. False if they cannot
+// be known (a descriptor read fails: the decode will report it).
+bool band_byte_ranges(fitsfile* h, int ndim, const long* fpixel, const long* lpixel, int split,
+                      long first_tile, int64_t b, int64_t e, LONGLONG* lo, LONGLONG* hi) {
+    FITSfile* f = h->Fptr;
+    if (f->datastart < 0 || f->rowlength <= 0) return false;
+    long t_lo[kMaxCompressDim];
+    long t_hi[kMaxCompressDim];
+    LONGLONG stride[kMaxCompressDim];
+    LONGLONG step = 1;
+    for (int i = 0; i < ndim; ++i) {
+        const long ts = f->tilesize[i];
+        t_lo[i] = (fpixel[i] - 1) / ts;
+        t_hi[i] = (lpixel[i] - 1) / ts;
+        stride[i] = step;
+        step *= (f->znaxis[i] - 1) / ts + 1;
+    }
+    t_lo[split] = first_tile + static_cast<long>(b);
+    t_hi[split] = first_tile + static_cast<long>(e) - 1;
+    LONGLONG row_first = 1;
+    LONGLONG row_last = 1;
+    for (int i = 0; i < ndim; ++i) {
+        row_first += t_lo[i] * stride[i];
+        row_last += t_hi[i] * stride[i];
+    }
+    lo[0] = f->datastart + (row_first - 1) * f->rowlength;
+    hi[0] = f->datastart + row_last * f->rowlength;
+
+    // A tile's bytes sit in one of these heap columns (the others are empty).
+    int cols[3];
+    long widths[3];
+    int ncols = 0;
+    for (int col : {f->cn_compressed, f->cn_gzip_data, f->cn_uncompressed}) {
+        if (col < 1) continue;
+        int typecode = 0;
+        long repeat = 0;
+        long width = 0;
+        int st = 0;
+        ffgtcl(h, col, &typecode, &repeat, &width, &st);
+        if (st > 0 || typecode >= 0 || width <= 0) return false;  // not a heap column
+        cols[ncols] = col;
+        widths[ncols] = width;
+        ++ncols;
+    }
+    LONGLONG heap_lo = LLONG_MAX;
+    LONGLONG heap_hi = -1;
+    const LONGLONG heap = f->datastart + f->heapstart;
+    long t[kMaxCompressDim];
+    std::copy(t_lo, t_lo + ndim, t);
+    while (true) {
+        LONGLONG row = 1;
+        for (int i = 0; i < ndim; ++i) row += t[i] * stride[i];
+        for (int c = 0; c < ncols; ++c) {
+            LONGLONG nelem = 0;
+            LONGLONG offset = 0;
+            int st = 0;
+            ffgdesll(h, cols[c], row, &nelem, &offset, &st);
+            if (st > 0) return false;
+            if (nelem <= 0) continue;
+            heap_lo = std::min(heap_lo, heap + offset);
+            heap_hi = std::max(heap_hi, heap + offset + nelem * widths[c]);
+        }
+        int i = 0;  // next tile of the band, fastest axis first
+        while (i < ndim && t[i] == t_hi[i]) {
+            t[i] = t_lo[i];
+            ++i;
+        }
+        if (i == ndim) break;
+        ++t[i];
+    }
+    if (heap_hi < 0) return false;
+    lo[1] = heap_lo;
+    hi[1] = heap_hi;
+    return true;
+}
+
 // Decode [fpixel, lpixel] (1-based, inclusive, increment 1) of the compressed
 // image `fptr` is on in bands of whole tiles, concurrently. False (nothing
 // read, *status untouched) when the request should stay serial.
@@ -308,6 +439,16 @@ bool try_parallel_read(fitsfile* fptr, int datatype, int naxis, const long* fpix
         sl[split] = std::min<long>(lpixel[split], (first_tile + static_cast<long>(e)) * ts);
         char* dst = out_bytes + static_cast<size_t>(sf[split] - fpixel[split]) *
                                     static_cast<size_t>(inner) * elem;
+        // Each handle has its own read-ahead: keep it to this band's bytes,
+        // or every band reads the start of the next one too.
+        ReadRangeScope ranges(h);
+        if (ranges.windows()) {
+            LONGLONG lo[2];
+            LONGLONG hi[2];
+            if (band_byte_ranges(h, ndim, fpixel, lpixel, split, first_tile, b, e, lo, hi)) {
+                ranges.set(2, lo, hi);
+            }
+        }
         int st = 0;
         int an = 0;
         fits_read_subset(h, datatype, sf, sl, inc, nulval, dst, &an, &st);
@@ -1074,6 +1215,8 @@ int read_image_subset(fitsfile* fptr, int datatype, int naxis, long* fpixel, lon
         return *status;
     }
     long inc[9] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+    ReadRangeScope ranges(fptr);
+    ranges.set_current_hdu_data();
     return fits_read_subset(fptr, datatype, fpixel, lpixel, inc, nulval, out, anynul, status);
 }
 
@@ -1107,6 +1250,8 @@ int read_image_pixels(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nel
             }
         }
     }
+    ReadRangeScope ranges(fptr);
+    ranges.set_current_hdu_data();
     return fits_read_img(fptr, datatype, first, nelements, nulval, out, anynul, status);
 }
 
@@ -1204,6 +1349,25 @@ ProgressSlot* current_progress_slot() { return t_progress_slot; }
 
 void set_current_progress_slot(ProgressSlot* slot) { t_progress_slot = slot; }
 
+// An environment CFITSIO has no read-ahead windows: every file reads through
+// stdio (policy -1), whatever is asked.
+int64_t set_read_block_bytes(int64_t nbytes) {
+#if defined(TORCHFITS_CFITSIO_HAS_READ_AHEAD)
+    return static_cast<int64_t>(fits_set_read_block_policy(static_cast<long>(nbytes)));
+#else
+    (void)nbytes;
+    return -1;
+#endif
+}
+
+int64_t read_block_bytes() {
+#if defined(TORCHFITS_CFITSIO_HAS_READ_AHEAD)
+    return static_cast<int64_t>(fits_get_read_block_policy());
+#else
+    return -1;
+#endif
+}
+
 void set_tile_parallel_min_pixels(int64_t pixels) {
     g_min_pixels.store(pixels < 1 ? 1 : pixels, std::memory_order_relaxed);
 }
@@ -1218,7 +1382,7 @@ int64_t tile_parallel_last_write_pending_peak() {
 }
 
 bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset, int bitpix,
-                              int datatype, LONGLONG nelements, void* out) {
+                              int datatype, LONGLONG nelements, void* out, bool blank) {
     if (fptr == nullptr || fptr->Fptr == nullptr || fd < 0 || data_offset < 0 || nelements <= 0)
         return false;
     const FITSfile* f = fptr->Fptr;
@@ -1241,7 +1405,7 @@ bool read_scaled_image_pieces(fitsfile* fptr, int fd, LONGLONG data_offset, int 
     const double zero = image->tzero;
     const LONGLONG tnull = image->tnull;
     int nullcheck = 1;
-    if (tnull == 1234554321 /* NULL_UNDEFINED */) {
+    if (!blank || tnull == 1234554321 /* NULL_UNDEFINED */) {
         nullcheck = 0;
     } else if (bitpix == SHORT_IMG && (tnull > SHRT_MAX || tnull < SHRT_MIN)) {
         nullcheck = 0;

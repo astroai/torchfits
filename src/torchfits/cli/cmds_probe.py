@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import math
 import multiprocessing
 import time
@@ -11,7 +12,7 @@ from collections.abc import Callable
 from multiprocessing.connection import Connection
 from typing import Any, cast
 
-from ..header_parser import fast_parse_header_cards
+from ..header_parser import fast_parse_header_cards, header_text_from_bytes
 from ..vos_uri import is_vos_path, normalize_vos_uri
 from .cmds_info import run as info_run
 from .common import (
@@ -80,16 +81,19 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
     parser.set_defaults(func=run)
 
 
+_VOS_MISSING = (
+    "vos: probe requires the optional 'vos' package "
+    "(pip/pixi install vos); HTTP(S) probe needs no extra dep"
+)
+
+
 def _probe_vos_now(path: str, *, header_bytes: int) -> dict[str, Any]:
     """Header probe via optional ``vos`` client (CANFAR VOSpace)."""
     # importlib: optional dep; avoids mypy import-not-found vs import-untyped flip-flop
     try:
         vos = importlib.import_module("vos")
     except ImportError as exc:
-        raise UsageError(
-            "vos: probe requires the optional 'vos' package "
-            "(pip/pixi install vos); HTTP(S) probe needs no extra dep"
-        ) from exc
+        raise UsageError(_VOS_MISSING) from exc
     uri = normalize_vos_uri(path)
     handle = None
     try:
@@ -175,6 +179,15 @@ def _call_with_deadline(
 
 
 def _probe_vos(path: str, *, header_bytes: int, timeout: float) -> dict[str, Any]:
+    # Refused here, before a worker is spawned: the worker imports vos in its
+    # own fresh interpreter, so a caller that cannot import it got a worker
+    # that might (and a usage error only after the spawn).
+    try:
+        missing = importlib.util.find_spec("vos") is None
+    except (ImportError, ValueError):
+        missing = False  # an odd module object: the worker decides
+    if missing:
+        raise UsageError(_VOS_MISSING)
     return _call_with_deadline(
         _probe_vos_now,
         path,
@@ -189,7 +202,10 @@ def _is_http_path(path: str) -> bool:
 
 
 def _cards_map(header_text: str) -> dict[str, Any]:
-    return {key: value for key, value, _comment in fast_parse_header_cards(header_text)}
+    """read_header's mapping: a repeated keyword gives its first value."""
+    from .._hdu.header import Header
+
+    return dict(Header(fast_parse_header_cards(header_text)))
 
 
 def _complete_header_text(chunk: bytes, path: str) -> str:
@@ -197,7 +213,7 @@ def _complete_header_text(chunk: bytes, path: str) -> str:
         raise IoError(f"{path}: response too short for one FITS header block")
     for offset in range(0, len(chunk) - 79, 80):
         if chunk[offset : offset + 8] == b"END     ":
-            return chunk[: offset + 80].decode("latin-1", errors="replace")
+            return header_text_from_bytes(chunk[: offset + 80])
     raise IoError(
         f"{path}: FITS header truncated before END within {len(chunk)} fetched bytes"
     )

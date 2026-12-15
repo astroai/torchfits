@@ -218,3 +218,40 @@ def test_filtered_read_gathers_complex_columns(tmp_path):
     out = C.read_fits_table_filtered(path, 1, [], [("K", ">=", 1)])
     assert out["Z"].tolist() == z[1:].tolist()
     assert out["W"].tolist() == w[1:].tolist()
+
+
+def test_compressed_image_stream_applies_the_filename_policy(tmp_path):
+    # ImageStreamWriter created its file without the check FITSFile runs
+    # first, so a name that check rejects reached CFITSIO's create.
+    from torchfits._io_engine.image_stream import _CFITSIO_CODES
+
+    path = str(tmp_path / "x.fits") + "|"
+    with pytest.raises(RuntimeError, match="Security Error"):
+        C.ImageStreamWriter(
+            path, [2, 2], "float32", _CFITSIO_CODES["RICE_1"], None, None, 4
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_shared_meta_generation_applies_the_filename_policy():
+    # shared_meta_generation("|not-a-file") returned a generation id while
+    # read_num_hdus on that path raises Security Error.
+    with pytest.raises(RuntimeError, match="Security Error"):
+        C.read_num_hdus("|not-a-file")
+    with pytest.raises(RuntimeError, match="Security Error"):
+        C.shared_meta_generation("|not-a-file")
+
+
+@pytest.mark.parametrize(
+    "entry", ["write_fits_file", "write_fits_file_compressed_images"]
+)
+def test_image_writers_apply_the_filename_policy_before_the_clobber_check(
+    entry, tmp_path, monkeypatch
+):
+    # A '!'-prefixed command-injection name was refused by the clobber check
+    # (ValueError) before the filename policy ran, so the hostile name was
+    # never reported as one.
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError, match="Security Error"):
+        getattr(C, entry)("!| echo pwned", [], False)
+    assert list(tmp_path.iterdir()) == []

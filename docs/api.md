@@ -28,7 +28,7 @@ For step-by-step code tutorials, see [Python Workflows](python-workflows.md) and
 | Table colnames / info (skinny) | `read_colnames` / `read_table_info` | [Core I/O](api-core-io.md#skinny-colnames-table-info) |
 | Multi-HDU context manager | `open(path, mode="r")` | [Core I/O](api-core-io.md#open) |
 | Batch-read many files | `read_batch(file_paths, hdu=0)` | [Core I/O](api-core-io.md#read_batch) |
-| Inspect a batch before reading | `read_batch_info(file_paths)` | [Core I/O](api-core-io.md#read_batch_info) |
+| Count the existing files of a batch | `read_batch_info(file_paths)` | [Core I/O](api-core-io.md#read_batch_info) |
 | Write images, tables, or HDU lists | `write(path, data, overwrite=False)` | [Core I/O](api-core-io.md#write) |
 | Write an image larger than memory | `image.writer(path, shape, dtype)` | [Core I/O](api-core-io.md#imagewriter) |
 | Update a box of an image in place | `write_subset(path, data, start, hdu=0)` | [Core I/O](api-core-io.md#write_subset) |
@@ -149,6 +149,7 @@ The root `torchfits.__all__` (public surface; see `__all__`):
 - **Checksums / header and HDU mutation:** `verify_checksums`,
   `write_checksums`, `update_header`, `insert_hdu`, `replace_hdu`, `delete_hdu`
 - **Cache:** `get_cache_performance`, `clear_all_caches`, `clear_file_cache`
+- **Threads:** `set_num_threads`, `get_num_threads`
 - **Remote:** `stage` (see [Remote sources and caching](api-remote.md))
 - **Interop:** `to_astropy`, `to_pandas`, `to_arrow`, `to_polars`
 - **HDU types:** `Header`, `Card`, `HDUList`, `TensorHDU`, `TableHDU`,
@@ -198,7 +199,7 @@ against the live annotations, so it cannot drift.
 | `torchfits.read_header()` | `Header` |
 | `torchfits.read_keys()` | `dict[str, Any]` |
 | `torchfits.read_colnames()` | `list[str]` |
-| `torchfits.read_extname()` | `str \| None` |
+| `torchfits.read_extname()` | `str`, or `None` when the HDU has no `EXTNAME` |
 | `torchfits.read_hdu_type()` | `str` (`"IMAGE"`, `"BINARY_TABLE"`, `"ASCII_TABLE"`, `"RANDOM_GROUPS"`) |
 | `torchfits.read_nrows()` | `int` |
 | `torchfits.read_num_hdus()` | `int` |
@@ -216,6 +217,8 @@ against the live annotations, so it cannot drift.
 | `torchfits.get_cache_performance()` | `dict[str, Any]` |
 | `torchfits.clear_all_caches()` | `None` |
 | `torchfits.clear_file_cache()` | `None` |
+| `torchfits.set_num_threads()` | `None` |
+| `torchfits.get_num_threads()` | `int` |
 | `torchfits.stage()` | `StageResult` |
 | `torchfits.to_arrow()` | `pa.Table` (`pyarrow.Table`) |
 | `torchfits.to_pandas()` | `pd.DataFrame` (`pandas.DataFrame`) |
@@ -269,7 +272,7 @@ against the live annotations, so it cannot drift.
 | `cache.set_cache_policy()` | `None` |
 | `cache.clear_cache()` | `None` |
 | `cache.clear_all_caches()` | `None` |
-| `data.make_loader()` | `DataLoader[Any] \| DevicePrefetcher` (a `DevicePrefetcher` when `device=` is given) |
+| `data.make_loader()` | `DataLoader[Any]`, or a `DevicePrefetcher` when `device=` is given |
 | `data.fits_collate_fn()` | `Any`: the batch, shaped like one sample (tensors stacked, dicts and payloads collated per field) |
 | `data.discover_bands()` | `list[BandInfo]` |
 | `transforms.as_module()` | `AsModule` |
@@ -277,8 +280,10 @@ against the live annotations, so it cannot drift.
 | `transforms.mask_from_dq()` | `torch.Tensor` |
 | `transforms.mask_from_ivar()` | `torch.Tensor` |
 | `transforms.mask_from_nan()` | `torch.Tensor` |
-| `transforms.combine_masks()` | `torch.Tensor \| None` |
+| `transforms.combine_masks()` | `torch.Tensor`, or `None` when every mask is `None` |
 | `transforms.apply_mask()` | `torch.Tensor` |
+| `transforms.ivar_from()` | `torch.Tensor` |
+| `transforms.sigma_from()` | `torch.Tensor` |
 | `transforms.lupton_rgb()` | `torch.Tensor` |
 | `transforms.rgb()` | `torch.Tensor` |
 | `transforms.safe_arcsinh()` | `torch.Tensor` |
@@ -306,12 +311,18 @@ against the live annotations, so it cannot drift.
 | `Header` | Dict-like FITS header preserving card order and semantics |
 | `Card` | Single FITS header card: `Card(key, value, comment)` |
 
+- `TableHDU(data)` takes the tables `table.write` takes: a dict of columns
+  (NumPy arrays, tensors, lists, pandas or polars Series, Arrow arrays), an
+  Arrow table or record batch, a pandas or polars DataFrame, or an astropy
+  `Table`, each column as `table.write` writes it. torchfits 1.4.0 took a
+  dict only, counted a Series in it as one row, and an `HDUList` wrote a
+  polars or Arrow boolean column with nulls as variable-length cells.
 - `TableHDU.head(n)` requires `n >= 0` and raises `ValueError` otherwise;
   `TableHDURef.head(n)` treats a negative `n` as a count from the end of the
   current row window.
-- `TableHDURef(row_slice=...)`, `read(row_slice=...)` and `head()` accept
-  the same row windows: a `(start, stop)` tuple or a slice with
-  `start >= 0`, a non-negative `stop` and step 1.
+- `TableHDURef(row_slice=...)` and `read(row_slice=...)` accept the same
+  row windows (`head()` produces one): a `(start, stop)` tuple or a slice
+  with `start >= 0`, a non-negative `stop` and step 1.
 - `TableHDURef.select(cols)` and `TableHDURef(columns=...)` need at least
   one column; an empty list raises `ValueError`.
 - `iter_rows(batch_size)` on `TableHDU` and `TableHDURef` needs
@@ -329,10 +340,13 @@ against the live annotations, so it cannot drift.
 
 ## Limitations
 
-- VLA columns use buffered I/O; mmap reads and in-place updates are not supported.
-- Scaled table columns do not support mmap updates; use the buffered path.
-- Non-CPU image tensors are copied to host before FITS writes; table-column
-  handling has a separate backend path.
-- Compressed writes accept tensor-convertible IMAGE-HDU payloads; table mappings
-  are also supported, but dict image descriptors must contain tensor-convertible
-  data.
+- Variable-length (VLA) and scaled table columns are updated through
+  buffered I/O: `table.update_rows()` handles them with its default
+  `mmap="auto"` or `mmap=False`, and refuses them with `mmap=True`. A read
+  with `mmap=True` falls back to buffered I/O for a VLA column.
+- Non-CPU tensors, image data and table columns alike, are copied to the
+  host before they are written.
+- `write(..., compress=)` tile-compresses image HDUs only: a table (a
+  `dict` of columns, or a table HDU of an `HDUList`) is written as an
+  ordinary binary table. Use `table.write(..., compress=True)` for a
+  tile-compressed table.

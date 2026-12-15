@@ -1,10 +1,15 @@
 """
 Example: FITS tables as dataframes.
 
-Primary path: ``table.read`` → Arrow (portable dataframe). The Arrow columns
-are zero-copy views over the native column buffers, and ``table.read`` does not
-import PyTorch. Also: ``table.read_torch`` (tensor columns),
-``open_table_reader``, streaming, then mutations.
+Primary path: ``table.read`` → Arrow (portable dataframe). Numeric scalar
+columns wrap the decoded native buffers without a copy, and ``table.read``
+does not import PyTorch. Also: ``table.read_torch`` (tensor columns),
+``open_table_reader``, ``scan_torch`` streaming, ``read_polars``, a ``where=``
+filter on a real event list, then mutations of the file (append, update,
+insert, rename and drop).
+
+Data: Chandra ACIS event list of Sgr A* (ObsID 5950, Chandra X-ray Center),
+as distributed with the astropy FITS-tables tutorial (data.astropy.org).
 """
 
 from __future__ import annotations

@@ -416,6 +416,15 @@ else()
         endif()
         message(STATUS "Vendored CFITSIO https/ftps (libcurl): ${_TORCHFITS_CFITSIO_HAS_CURL}")
 
+        # CFITSIO's Fortran-77 wrappers (f77_wrap*.c) expand cfortran.h, which
+        # is licensed LGPL-2+ or under its own cfortran terms, not CFITSIO's.
+        # torchfits calls none of them, and torchfits_core links this archive
+        # with --whole-archive, so they used to ship in every wheel and export
+        # about 500 ft*_ symbols. Build CFITSIO without them.
+        get_target_property(_cfitsio_sources cfitsio SOURCES)
+        list(FILTER _cfitsio_sources EXCLUDE REGEX "(^|/)f77_wrap[0-9]*\\.c$")
+        set_target_properties(cfitsio PROPERTIES SOURCES "${_cfitsio_sources}")
+
         # The vendored cfitsio CMakeLists publishes its dependency include
         # dirs (zlib/curl/bzip2) as PUBLIC usage requirements. A dep resolved
         # inside the source tree (e.g. pixi's .pixi/bld/ build prefix) fails
@@ -503,6 +512,7 @@ set(SOURCES
     fits_file.cpp
     table_bindings.cpp
     table_ops.cpp
+    table_reader_ascii.cpp
     table_reader_buffered.cpp
     table_reader_filter.cpp
     table_reader_layout.cpp
@@ -519,6 +529,26 @@ if(APPLE)
     set(TORCHFITS_SIBLING_RPATH "@loader_path")
 else()
     set(TORCHFITS_SIBLING_RPATH "\$ORIGIN")
+endif()
+
+# A source build in a conda or pixi environment whose C++ compiler comes from
+# outside it (a cluster's gcc module, the system compiler) links that
+# compiler's libstdc++. The loader looks for libstdc++.so.6 beside the
+# extension, then in the system directories, so a metadata call (which loads
+# the core without importing torch) found an older system copy and failed with
+# "GLIBCXX_3.4.30 not found" (narval, gcc 12.3, 2026-12-13). The environment's
+# own libstdc++ is the one torch loads and is at least as new as any compiler
+# it ships with: search its directory after the extension's own.
+if(NOT APPLE AND NOT WIN32 AND DEFINED ENV{CONDA_PREFIX})
+    set(_torchfits_env "$ENV{CONDA_PREFIX}")
+    set(_torchfits_env_lib "${_torchfits_env}/lib")
+    cmake_path(IS_PREFIX _torchfits_env "${CMAKE_CXX_COMPILER}" NORMALIZE
+        _torchfits_compiler_in_env)
+    if(EXISTS "${_torchfits_env_lib}/libstdc++.so.6" AND NOT _torchfits_compiler_in_env)
+        string(APPEND TORCHFITS_SIBLING_RPATH ";${_torchfits_env_lib}")
+        message(STATUS "C++ compiler outside $CONDA_PREFIX: libstdc++ from "
+            "${_torchfits_env_lib} (RUNPATH)")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -564,6 +594,10 @@ if(TARGET cfitsio)
     # .patch; an environment CFITSIO does not have it (fits_core.cpp then falls
     # back to stat()ing the path around each open).
     target_compile_definitions(torchfits_core PRIVATE TORCHFITS_CFITSIO_HAS_DISKFILE_FD=1)
+    # fits_set_read_block_policy() and fits_set_diskfile_read_ranges() come from
+    # cfitsio-4.7.0-readonly-read-ahead.patch; with an environment CFITSIO
+    # every file reads through stdio.
+    target_compile_definitions(torchfits_core PRIVATE TORCHFITS_CFITSIO_HAS_READ_AHEAD=1)
     # A static archive only contributes the members something references, so
     # the core would export just the subset its own sources happen to call --
     # ffpcks/ffvcks (the checksum paths _C owns) would be missing and _C would

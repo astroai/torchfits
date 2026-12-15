@@ -71,6 +71,26 @@ def test_write_parquet_stream_failure_keeps_destination(tmp_path):
     _assert_intact(dest)
 
 
+def test_a_scheme_inside_a_local_path_is_published_atomically(tmp_path):
+    # Only a leading scheme is a URL. Any "://" handed "d/http://out.parquet"
+    # (the file d/http:/out.parquet) to pyarrow as a URI, which wrote it in
+    # place: a failed stream left a partial file there.
+    folder = tmp_path / "d" / "http:"
+    folder.mkdir(parents=True)
+    dest = folder / "out.parquet"
+    _seed(dest)
+
+    def batches():
+        yield pa.record_batch({"a": [1, 2]})
+        raise _Boom("injected failure")
+
+    with pytest.raises(_Boom):
+        torchfits.table.write_parquet(
+            f"{tmp_path}/d/http://out.parquet", batches(), stream=True
+        )
+    _assert_intact(dest)
+
+
 def test_write_csv_failure_keeps_destination(tmp_path, monkeypatch):
     import pyarrow.csv as pacsv
 

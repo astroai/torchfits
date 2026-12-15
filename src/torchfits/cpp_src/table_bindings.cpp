@@ -45,9 +45,12 @@ namespace {
 // when it checks for an already-open file, so a reader cached as 'x.fits'
 // blocked writes to another directory's x.fits after a chdir. Names
 // realpath() cannot resolve (extended syntax, URLs) are kept as given.
+// The name is resolved after CFITSIO's open prefix: " x.fits" opens x.fits,
+// and resolved as given it named a file " x.fits" that CFITSIO never reads.
 std::string canonical_reader_path(const std::string& filename) {
     std::string resolved;
-    if (torchfits::detail::resolve_existing_local_path(filename, &resolved)) {
+    if (torchfits::detail::resolve_existing_local_path(
+            filename.substr(torchfits::open_prefix_length(filename)), &resolved)) {
         return resolved;
     }
     return filename;
@@ -820,6 +823,31 @@ void with_handle_table_reader(nb::object file_obj, int hdu_num, F&& fn) {
 void bind_table(nb::module_& m) {
     nb::exception<torchfits::TableReaderUnsupported>(
         m, "TableReaderUnsupportedError", PyExc_RuntimeError);
+    // A cut table raises torchfits.TruncatedFITSError, as a cut image or
+    // header does (_hdu_lookup.format_error). Every table reader (read,
+    // scan, where=, rows=, ...) meets this check, so callers catch one type
+    // for a cut file; so does every edit made in place of a cut data unit
+    // (refuse_cut_data_unit, fits_handle.h). The translator is global to the
+    // module. RuntimeError if the error class cannot be imported.
+    nb::register_exception_translator([](const std::exception_ptr& p, void*) {
+        try {
+            std::rethrow_exception(p);
+        } catch (const torchfits::DataUnitTruncated& e) {
+            try {
+                nb::object cls =
+                    nb::module_::import_("torchfits._errors").attr("TruncatedFITSError");
+                nb::object err = cls.attr("for_path")(
+                    e.path,
+                    "is truncated (HDU " + std::to_string(e.hdu) + ": " + e.what() +
+                        "): it is shorter than its headers declare, usually an "
+                        "interrupted download or copy; fetch or copy it again");
+                err.attr("hdu") = e.hdu;
+                PyErr_SetObject(cls.ptr(), err.ptr());
+            } catch (const nb::python_error&) {
+                PyErr_SetString(PyExc_RuntimeError, e.what());
+            }
+        }
+    });
     nb::class_<torchfits::TableReader>(m, "TableReader")
         .def("__init__", [](torchfits::TableReader* self, const std::string& filename, int hdu_num) {
             new (self) torchfits::TableReader(filename, hdu_num);
@@ -927,14 +955,16 @@ void bind_table(nb::module_& m) {
     // table's 'P' descriptors widened to 'Q' and widen_in_place is False; the
     // Python mutators then redo the call on a temp copy and publish it.
     m.def("append_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
-                                       bool widen_in_place, nb::object logical_nulls) {
+                                       bool widen_in_place, nb::object logical_nulls,
+                                       const std::vector<std::string>& stored_columns) {
         // The payload is converted with the GIL; the IO runs without it.
         InvalidateAround invalidate_around(filename);
         return append_rows(filename.c_str(), hdu_num,
                            torchfits::fold_logical_nulls(tensor_dict, logical_nulls),
-                           widen_in_place);
+                           widen_in_place, stored_columns);
     }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("tensor_dict"),
-       nb::arg("widen_in_place") = true, nb::arg("logical_nulls") = nb::none());
+       nb::arg("widen_in_place") = true, nb::arg("logical_nulls") = nb::none(),
+       nb::arg("stored_columns") = std::vector<std::string>());
 
     // Incremental writer behind torchfits.table.writer(): one open handle per
     // stream, so a batch costs its column writes rather than an open/close.
@@ -990,6 +1020,10 @@ void bind_table(nb::module_& m) {
             if (self.closed()) {
                 return;
             }
+            // The close writes NAXIS2 (and flushes the rows): a read during
+            // the stream cached the old row count, which the stat validation
+            // window would keep serving after close returned.
+            InvalidateAround invalidate_around(self.filename());
             {
                 StreamWriterBusy busy(self);
                 nb::gil_scoped_release release;
@@ -1001,23 +1035,27 @@ void bind_table(nb::module_& m) {
         .def_prop_ro("closed", &TableStreamWriter::closed);
 
     m.def("insert_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
-                                       long start_row, bool widen_in_place, nb::object logical_nulls) {
+                                       long start_row, bool widen_in_place, nb::object logical_nulls,
+                                       const std::vector<std::string>& stored_columns) {
         InvalidateAround invalidate_around(filename);
         return insert_rows(filename.c_str(), hdu_num,
                            torchfits::fold_logical_nulls(tensor_dict, logical_nulls), start_row,
-                           widen_in_place);
+                           widen_in_place, stored_columns);
     }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("tensor_dict"), nb::arg("start_row"),
-       nb::arg("widen_in_place") = true, nb::arg("logical_nulls") = nb::none());
+       nb::arg("widen_in_place") = true, nb::arg("logical_nulls") = nb::none(),
+       nb::arg("stored_columns") = std::vector<std::string>());
 
     m.def("update_fits_table_rows", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
                                        long start_row, long num_rows, bool widen_in_place,
-                                       nb::object logical_nulls) {
+                                       nb::object logical_nulls,
+                                       const std::vector<std::string>& stored_columns) {
         InvalidateAround invalidate_around(filename);
         return update_rows(filename.c_str(), hdu_num,
                            torchfits::fold_logical_nulls(tensor_dict, logical_nulls), start_row,
-                           num_rows, widen_in_place);
+                           num_rows, widen_in_place, stored_columns);
     }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("tensor_dict"), nb::arg("start_row"),
-       nb::arg("num_rows"), nb::arg("widen_in_place") = true, nb::arg("logical_nulls") = nb::none());
+       nb::arg("num_rows"), nb::arg("widen_in_place") = true, nb::arg("logical_nulls") = nb::none(),
+       nb::arg("stored_columns") = std::vector<std::string>());
 
     m.def("update_fits_table_rows_mmap", [](const std::string& filename, int hdu_num, nb::dict tensor_dict,
                                             long start_row, long num_rows, nb::object logical_nulls) {

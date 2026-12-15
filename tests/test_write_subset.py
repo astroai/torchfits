@@ -92,6 +92,28 @@ def test_round_trip_with_read_subset_and_extname(tmp_path):
     assert changed and max(changed) - min(changed) < 5 * 50 * 4
 
 
+def test_a_name_resolves_to_the_hdu_read_finds(tmp_path):
+    # read() matches EXTNAME or HDUNAME per HDU (CFITSIO's rule) and finds
+    # HDU 1; write_subset matched EXTNAME only and updated HDU 2.
+    path = tmp_path / "names.fits"
+    torchfits.write(
+        path,
+        HDUList(
+            [
+                TensorHDU(torch.zeros(2, 2)),
+                TensorHDU(torch.full((4, 4), 2.0), header={"HDUNAME": "SCI"}),
+                TensorHDU(torch.full((4, 4), 3.0), header={"EXTNAME": "SCI"}),
+            ]
+        ),
+    )
+    torchfits.write_subset(path, torch.full((2, 2), 9.0), (0, 0), hdu="SCI")
+    assert torchfits.read_subset(str(path), "SCI", 0, 0, 2, 2).tolist() == [
+        [9.0, 9.0],
+        [9.0, 9.0],
+    ]
+    assert torchfits.read(str(path), hdu=2)[0, 0] == 3.0
+
+
 def test_lower_rank_block_and_numpy_input(tmp_path):
     path = tmp_path / "cube.fits"
     torchfits.write(path, torch.zeros(4, 6, 6, dtype=torch.int32))
@@ -284,6 +306,33 @@ def test_refusals(tmp_path):
         torchfits.write_subset(comp, torch.ones(1, 1), (0, 0), hdu="NOPE")
 
 
+def test_refuses_every_whole_file_compression(tmp_path):
+    # Only gzip and bzip2 were refused up front: a zip-wrapped image reached
+    # CFITSIO's open and failed with RuntimeError("Could not open FITS
+    # file"), where update_header refuses it as zip-compressed.
+    import zipfile
+
+    plain = tmp_path / "img.fits"
+    torchfits.write(plain, torch.zeros(4, 4))
+    zipped = tmp_path / "img.fits.zip"
+    with zipfile.ZipFile(zipped, "w") as archive:
+        archive.writestr("img.fits", plain.read_bytes())
+    blob = zipped.read_bytes()
+    with pytest.raises(ValueError, match="zip-compressed as a whole"):
+        torchfits.write_subset(zipped, torch.ones(1, 1), (0, 0))
+    assert zipped.read_bytes() == blob
+
+
+def test_a_tab_before_a_scheme_is_part_of_a_local_name(tmp_path, monkeypatch):
+    # CFITSIO skips leading spaces only, so "\thttp://h/x.fits" is the local
+    # file every other torchfits call opens; write_subset refused it as a URL.
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("\thttp:/h")
+    torchfits.write("\thttp:/h/x.fits", torch.zeros(4, 4))
+    torchfits.write_subset("\thttp://h/x.fits", torch.ones(1, 1), (1, 2))
+    assert torchfits.read("\thttp://h/x.fits")[1, 2] == 1.0
+
+
 def test_zero_datasum_falls_back_to_a_full_recompute(tmp_path, monkeypatch):
     # 0 mod 2**32-1 has two encodings (+0 for an all-zero data unit, -0
     # otherwise); the incremental update cannot tell them apart.
@@ -300,3 +349,165 @@ def test_zero_datasum_falls_back_to_a_full_recompute(tmp_path, monkeypatch):
     assert calls
     assert torchfits.verify_checksums(str(path))["status"] == "ok"
     assert torchfits.read_header(str(path))["DATASUM"].strip() == "0"
+
+
+@pytest.mark.parametrize("hdu", [0, 1])
+def test_box_lands_after_pcount_parameters(tmp_path, hdu):
+    # An image header with PCOUNT > 0 puts that many parameter values before
+    # the pixels, and every reader reads the image after them, as CFITSIO
+    # does. write_subset placed a box from the start of the data unit:
+    # PCOUNT pixels early, over the parameters for a box at the origin.
+    def block(cards):
+        text = "".join(c.ljust(80) for c in [*cards, "END"]).encode("ascii")
+        return text + b" " * (-len(text) % 2880)
+
+    params = np.array([111, 99, 77], dtype=">i2").tobytes()
+    pixels = np.arange(6 * 8, dtype=">i2").reshape(6, 8)
+    raw = block(
+        [
+            "XTENSION= 'IMAGE   '" if hdu else "SIMPLE  =                    T",
+            "BITPIX  =                   16",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =                    6",
+            "PCOUNT  =                    3",
+            "GCOUNT  =                    1",
+        ]
+    )
+    if hdu:
+        primary = ["SIMPLE  =                    T", "BITPIX  =                    8"]
+        raw = block([*primary, "NAXIS   =                    0"]) + raw
+    data_start = len(raw)
+    data = params + pixels.tobytes()
+    path = tmp_path / "pcount.fits"
+    path.write_bytes(raw + data + b"\0" * (-len(data) % 2880))
+
+    torchfits.write_subset(path, torch.full((2, 3), -5, dtype=torch.int16), (1, 2), hdu)
+    torchfits.write_subset(path, torch.full((1, 2), 7, dtype=torch.int16), (0, 0), hdu)
+    want = torch.from_numpy(pixels.astype(np.int16))
+    want[1:3, 2:5] = -5
+    want[0, 0:2] = 7
+    assert torch.equal(torchfits.read(str(path), hdu=hdu, use_cache=False), want)
+    assert path.read_bytes()[data_start : data_start + len(params)] == params
+
+
+# Cards CFITSIO reads the pixels with otherwise than float() of the first
+# card's text (ffgphd): name -> (cards, the physical value written).
+SCALE_CARDS = {
+    # A quoted number and a logical are no number: BSCALE 1, BZERO applies.
+    "quoted_bscale": (["BSCALE  = '2.0'", "BZERO   =                    5"], 11.0),
+    "logical_bscale": (
+        ["BSCALE  =                    F", "BZERO   =                    5"],
+        11.0,
+    ),
+    # A repeated card: the last one counts.
+    "repeated_bscale": (
+        [
+            "BSCALE  =                    2",
+            "BSCALE  =                    3",
+            "BZERO   =                    5",
+        ],
+        11.0,
+    ),
+    # '=' in column 9 with the value right after it is a value card.
+    "no_space_after_equals": (["BSCALE  =2.0", "BZERO   =                    5"], 11.0),
+    # A quoted BLANK marks no pixel: NaN has no code to be stored as.
+    "quoted_blank": (
+        [
+            "BSCALE  =                    2",
+            "BZERO   =                    5",
+            "BLANK   = '7'",
+        ],
+        float("nan"),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(SCALE_CARDS))
+def test_written_values_read_back_through_the_scale_the_read_applies(tmp_path, name):
+    # write_subset parsed the first card's text with float(): it stored
+    # (11 - 5) / 2 for a quoted '2.0' that the read scales by 1, raised on
+    # BSCALE = F, and stored NaN as a quoted BLANK the read never nulls.
+    cards, value = SCALE_CARDS[name]
+    head = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                   16",
+        "NAXIS   =                    2",
+        "NAXIS1  =                    2",
+        "NAXIS2  =                    2",
+        *cards,
+        "END",
+    ]
+    text = "".join(card.ljust(80) for card in head).encode("ascii")
+    text += b" " * (-len(text) % 2880)
+    data = np.array([1, 2, 3, 4], dtype=">i2").tobytes()
+    path = tmp_path / "scaled.fits"
+    path.write_bytes(text + data + b"\0" * (-len(data) % 2880))
+    before = torchfits.read(str(path), use_cache=False)
+    if np.isnan(value):
+        with pytest.raises(ValueError, match="BLANK"):
+            torchfits.write_subset(path, np.array([[value]]), (0, 0))
+        assert torch.equal(torchfits.read(str(path), use_cache=False), before)
+        return
+    torchfits.write_subset(path, np.array([[value]]), (0, 0))
+    after = torchfits.read(str(path), use_cache=False)
+    assert after[0, 0].item() == value
+    assert torch.equal(after.flatten()[1:], before.flatten()[1:])
+
+
+def test_a_zero_bscale_is_refused(tmp_path):
+    # An empty BSCALE reads as 0 (CFITSIO): every pixel is BZERO, and no
+    # value has a stored code.
+    head = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                  -32",
+        "NAXIS   =                    1",
+        "NAXIS1  =                    2",
+        "BSCALE  =",
+        "BZERO   =                    5",
+        "END",
+    ]
+    text = "".join(card.ljust(80) for card in head).encode("ascii")
+    text += b" " * (-len(text) % 2880)
+    data = np.array([1, 2], dtype=">f4").tobytes()
+    path = tmp_path / "zero.fits"
+    path.write_bytes(text + data + b"\0" * (-len(data) % 2880))
+    assert torchfits.read(str(path), use_cache=False).tolist() == [5.0, 5.0]
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="BSCALE is 0"):
+        torchfits.write_subset(path, np.array([7.0]), (0,))
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("bitpix", "blank"), [(16, 99999), (16, -32769), (64, 2**63 - 1), (32, -(2**31))]
+)
+def test_nan_is_stored_as_a_blank_the_read_nulls(tmp_path, bitpix, blank):
+    # NaN was stored as float(BLANK) cast to the storage type: a BLANK
+    # outside it wrapped (99999 in int16 read back as a number), and 2**63 - 1
+    # rounded to 2**63 and wrapped to -2**63.
+    head = [
+        "SIMPLE  =                    T",
+        f"BITPIX  = {bitpix:20d}",
+        "NAXIS   =                    1",
+        "NAXIS1  =                    2",
+        "BSCALE  =                    2",
+        f"BLANK   = {blank:20d}",
+        "END",
+    ]
+    text = "".join(card.ljust(80) for card in head).encode("ascii")
+    text += b" " * (-len(text) % 2880)
+    data = np.array([1, 2], dtype=f">i{bitpix // 8}").tobytes()
+    path = tmp_path / "blank.fits"
+    path.write_bytes(text + data + b"\0" * (-len(data) % 2880))
+    before = path.read_bytes()
+    nan = np.array([np.nan])
+    low, high = -(2 ** (bitpix - 1)), 2 ** (bitpix - 1) - 1
+    if not low <= blank <= high:
+        with pytest.raises(ValueError, match="outside its stored range"):
+            torchfits.write_subset(path, nan, (0,))
+        assert path.read_bytes() == before
+        return
+    torchfits.write_subset(path, nan, (0,))
+    back = torchfits.read(str(path), use_cache=False)
+    assert torch.isnan(back[0]) and back[1].item() == 4.0

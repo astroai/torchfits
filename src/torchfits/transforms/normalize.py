@@ -73,8 +73,10 @@ class AffineTransform(FITSTransform):
 class ZScaleNormalize(FITSTransform):
     """IRAF zscale auto-contrast normalisation.
 
-    ``forward`` maps data to [0, 1] using dynamically computed limits.
-    ``inverse`` uses the limits from the most recent forward pass.
+    ``forward`` maps the zscale display range ``[z1, z2]``, computed per
+    call, to ``[0, 1]``; pixels outside that range land outside ``[0, 1]``
+    (the output is not clipped). ``inverse`` uses the limits from the most
+    recent forward pass.
 
     Parameters
     ----------
@@ -83,7 +85,7 @@ class ZScaleNormalize(FITSTransform):
     dim : tuple
         Dimensions the limits are computed over.
     algorithm : str
-        ``"proxy"`` (default) — ``median ± MAD/contrast``, fast.
+        ``"proxy"`` (default) — ``median ± (1.4826 × MAD) / contrast``, fast.
         ``"iraf"`` — the iterative line-fit IRAF algorithm (astropy parity).
     weighted : bool
         Use inverse-variance weighted limits when the payload carries ``ivar``.
@@ -772,10 +774,11 @@ class InterquantileScale(FITSTransform):
             if self.weighted and ivar is not None:
                 q_lo = _weighted_quantile(xf, self.q_low, dim, mask=mask, ivar=ivar)
                 q_hi = _weighted_quantile(xf, self.q_high, dim, mask=mask, ivar=ivar)
+                # The weighted center, like the weighted limits.
                 median = (
                     None
                     if self.zero_preserving
-                    else _median(xf, dim, mask=mask).to(xf.dtype)
+                    else _weighted_quantile(xf, 0.5, dim, mask=mask, ivar=ivar)
                 )
             else:
                 # One selection for every quantile the transform needs.

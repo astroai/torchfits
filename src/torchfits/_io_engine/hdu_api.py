@@ -33,10 +33,10 @@ from ._hdu_lookup import (
     require_existing_file,
 )
 from .paths import (
-    cfitsio_base_path,
     coerce_fits_path,
     guard_fits_path,
     is_cfitsio_network_url,
+    local_read_path,
 )
 
 _log = logging.getLogger(__name__)
@@ -58,16 +58,23 @@ def localize_metadata(path: Any, hdu: Any = None) -> tuple[Any, Any]:
 
 
 def read_header_fast(file_handle: Any, hdu_index: int, fast_header: bool = True) -> Any:
-    """Read header using fast bulk parsing or fallback to slow method."""
+    """Read the header read(return_header=True) returns: read_header's values,
+    plus each card comment as ``KEY_COMMENT``.
+
+    ``fast_header`` does not change it. ``False`` used to build the header from
+    CFITSIO's card list, whose values are untyped text (and which drops blank
+    cards and keeps the blanks before COMMENT text), so the same call gave
+    another header.
+    """
     import torchfits._C as cpp
 
-    if fast_header:
-        try:
-            header_string = cpp.read_header_string(file_handle, hdu_index)
-            if header_string:
-                return fast_parse_header(header_string)
-        except (AttributeError, RuntimeError, OSError):
-            pass
+    _ = fast_header
+    try:
+        header_string = cpp.read_header_string(file_handle, hdu_index)
+        if header_string:
+            return fast_parse_header(header_string)
+    except (AttributeError, RuntimeError, OSError):
+        pass
 
     # cpp.read_header keeps LONGSTRN '&' markers and detached CONTINUE cards.
     # The fast parser joins them; this fallback has to as well.
@@ -198,100 +205,10 @@ def autodetect_hdu(path: str) -> int:
     return value
 
 
-def _reassemble_longstr_cards(cards: Any) -> list[Any] | None:
-    """Join LONGSTRN ``&``+CONTINUE chains in an ordered header card list.
-
-    ``cpp.open_and_read_headers`` surfaces CONTINUE segments verbatim (the raw
-    quoted field rides in the card's comment slot), so ``HDUList.fromfile``
-    headers kept the ``&`` marker and detached CONTINUE cards while
-    ``read_header`` joined them. Mirrors ``FastHeaderParser`` semantics: a
-    string value ending in ``&`` joins the CONTINUE card(s) that follow (the
-    ``&`` is chain notation and is restored verbatim when no CONTINUE
-    follows). Returns a rebuilt card list, or ``None`` when nothing needs
-    joining.
-    """
-    # Without a CONTINUE card every '&' marker is restored as it was: nothing
-    # to join (the common case; a cheap scan for 100k-card headers).
-    if not any(card[0] == "CONTINUE" for card in cards):
-        return None
-
-    from ..header_parser import FastHeaderParser
-
-    from .._hdu.card import _COMMENTARY_KEYS, _is_string_typed
-
-    out: list[Any] = []
-    target: int | None = None  # index of the string card CONTINUE extends
-    marker: int | None = None  # index of the card with a pending trailing '&'
-    changed = False
-
-    def restore_marker() -> None:
-        nonlocal marker, changed
-        if marker is not None:
-            card = out[marker]
-            out[marker] = card._replace(value=card.value + "&")
-            marker = None
-            changed = True
-
-    for card in cards:
-        if card.key != "CONTINUE":
-            # Any non-CONTINUE card ends the chain: the '&' is content again,
-            # and only a string-valued card can be the next CONTINUE target
-            # (a CONTINUE after a number or COMMENT is an orphan).
-            restore_marker()
-            out.append(card)
-            target = None
-            if not isinstance(card.value, str) or card.key in _COMMENTARY_KEYS:
-                continue
-            if card.value.endswith("&"):
-                # A trailing '&' is the quoted-chain signal (see _hdu/card.py):
-                # judge the card, not the shape of the unquoted value, so a
-                # chain like KEY = '(1.5,2.5)...&' or a run of digits is still
-                # joined to itself instead of to the preceding keyword.
-                out[-1] = card._replace(value=card.value[:-1])
-                marker = len(out) - 1
-                changed = True
-                target = len(out) - 1
-            elif _is_string_typed(card.key, card.value):
-                target = len(out) - 1
-            continue
-        field = (
-            card.comment
-            if str(card.comment).strip()
-            else (card.value if isinstance(card.value, str) else "")
-        )
-        if target is None or not isinstance(out[target].value, str):
-            out.append(card)  # orphan CONTINUE: keep verbatim
-            continue
-        comment_start = FastHeaderParser._find_comment_separator(field)
-        segment = (field[:comment_start] if comment_start != -1 else field).strip()
-        seg_comment = field[comment_start + 1 :].strip() if comment_start != -1 else ""
-        changed = True  # the CONTINUE card itself is consumed
-        if not segment:
-            continue
-        has_marker = segment.startswith("'") and segment.endswith("&'")
-        seg_value = (
-            FastHeaderParser._parse_string_value(segment)
-            if segment.startswith("'")
-            else segment
-        )
-        if has_marker and isinstance(seg_value, str) and seg_value.endswith("&"):
-            seg_value = seg_value[:-1]
-        head = out[target]
-        out[target] = head._replace(value=head.value + seg_value)
-        if seg_comment:
-            out[target] = out[target]._replace(
-                comment=f"{head.comment} {seg_comment}" if head.comment else seg_comment
-            )
-        marker = target if has_marker else None
-
-    restore_marker()
-    return out if changed else None
-
-
 def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDUList:
     """Open a FITS file for reading/writing."""
     path = coerce_fits_path(path)
-    guard_fits_path(path)
+    path = guard_fits_path(path)
     if mode == "r" and isinstance(path, str):
         from .paths import is_remote_read_url
 
@@ -304,7 +221,7 @@ def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDULis
             from .remote_partial import whole_file
 
             path = whole_file(path)
-    check_path = cfitsio_base_path(path)
+    check_path = local_read_path(path)
     # Network URLs are opened by CFITSIO itself; only local paths need exists().
     if (
         mode == "r"
@@ -314,18 +231,7 @@ def open_hdulist(path: str, mode: str = "r", *, inherit: bool = False) -> HDULis
         raise FITSFileNotFoundError(f"FITS file not found: {path}")
 
     try:
-        hdul = HDUList.fromfile(path, mode, inherit=inherit)
-        # join LONGSTRN '&'+CONTINUE chains in place (the object is
-        # shared with TensorHDU's DataView) so open() headers carry the same
-        # string values read_header produces.
-        for i in range(len(hdul)):
-            header = hdul[i].header
-            rebuilt = _reassemble_longstr_cards(header.cards)
-            if rebuilt is not None:
-                header.clear()
-                for card in rebuilt:
-                    header.append(card)
-        return hdul
+        return HDUList.fromfile(path, mode, inherit=inherit)
     except PermissionError:
         raise PermissionError(f"Permission denied accessing file: {path}")
     except (ValueError, FileNotFoundError, KeyError, FITSFormatError):
@@ -438,7 +344,7 @@ def read_keys(
     keys: list[str] | tuple[str, ...],
     hdu: Union[int, str, None] = 0,
 ) -> dict[str, Any]:
-    """Read named header keywords via CFITSIO ``fits_read_keyword`` (no full dump).
+    """Read named header keywords as read_header gives them (no full parse).
 
     Missing keys raise ``KeywordNotFoundError`` (also a ``RuntimeError``).
     Default ``hdu=0`` matches ``read_header``.

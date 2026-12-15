@@ -12,8 +12,11 @@ as a default — it is the failure mode this helper avoids. Torch-only (no numpy
 from __future__ import annotations
 
 import math
+import os
+import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Mapping
+from types import FrameType
+from typing import TYPE_CHECKING, Any, Collection, Final, Mapping, Optional
 
 from .._native_arrays import LazyModule, is_tensor
 
@@ -96,6 +99,46 @@ def parse_image_quantize_spec(spec: Any) -> QuantizeOptions | None:
     return parse_quantize_options(spec)
 
 
+def is_integer_column(value: Any) -> bool:
+    """Whether table column *value*, as the caller gave it, holds integers:
+    an integer numpy (or masked) array or tensor, a pandas nullable integer
+    array (``Int64``), an Arrow or polars integer column, a list of Python
+    or numpy integers with nulls (``None``, ``pandas.NA``). A write stores
+    such a column's nulls as float64 NaN or under a ``TNULL``; ``quantize=``
+    leaves it alone either way ("Integer columns are left alone"), where it
+    packed the NaN-holding float64 a masked or nullable integer column
+    became."""
+    if is_tensor(value):
+        return not (
+            value.is_floating_point() or value.is_complex() or value.dtype == torch.bool
+        )
+    dtype = getattr(value, "dtype", None)
+    if getattr(dtype, "kind", None) in ("i", "u"):
+        return True  # numpy, numpy masked and pandas extension dtypes
+    is_integer = getattr(dtype, "is_integer", None)  # polars
+    if callable(is_integer):
+        try:
+            return bool(is_integer())
+        except TypeError:
+            return False
+    typ = getattr(value, "type", None)  # an Arrow array or chunked array
+    pa = sys.modules.get("pyarrow")
+    if typ is not None and pa is not None and isinstance(typ, pa.DataType):
+        return bool(pa.types.is_integer(typ))
+    if isinstance(value, (list, tuple)):
+        np = sys.modules.get("numpy")
+        integers: tuple[type, ...] = (int,) if np is None else (int, np.integer)
+        types = {
+            t
+            for t in set(map(type, value))
+            if t is not type(None) and t.__name__ != "NAType"
+        }
+        return bool(types) and all(
+            issubclass(t, integers) and not issubclass(t, bool) for t in types
+        )
+    return False
+
+
 def _is_floating_column(value: Any) -> bool:
     if is_tensor(value):
         return bool(value.is_floating_point())
@@ -110,11 +153,15 @@ def parse_table_quantize_spec(
     spec: Any,
     columns: list[str],
     data: Mapping[str, Any] | None = None,
+    integers: Collection[str] = (),
 ) -> dict[str, QuantizeOptions]:
     """Parse table ``write(..., quantize=)`` into per-column options.
 
     - ``\"robust\"`` / ``True`` → all *floating* columns (integer columns skipped)
     - ``{name: spec, ...}`` → only named columns (must be floating)
+
+    *integers* names the columns the caller gave as integers
+    (:func:`is_integer_column`), whatever *data* holds for them now.
     """
     if spec is None or spec is False:
         return {}
@@ -125,7 +172,7 @@ def parse_table_quantize_spec(
         return {
             name: opts
             for name in columns
-            if name in data and _is_floating_column(data[name])
+            if name in data and name not in integers and _is_floating_column(data[name])
         }
     if not isinstance(spec, Mapping):
         raise TypeError(
@@ -142,7 +189,7 @@ def parse_table_quantize_spec(
         return {
             name: parsed_opts
             for name in columns
-            if name in data and _is_floating_column(data[name])
+            if name in data and name not in integers and _is_floating_column(data[name])
         }
 
     out: dict[str, QuantizeOptions] = {}
@@ -153,6 +200,10 @@ def parse_table_quantize_spec(
         parsed = parse_quantize_options(col_spec)
         if parsed is None:
             continue
+        if key in integers:
+            raise TypeError(
+                f"quantize column {key!r} must be floating-point, got an integer column"
+            )
         if data is not None and not _is_floating_column(data[key]):
             raise TypeError(
                 f"quantize column {key!r} must be floating-point, "
@@ -387,6 +438,13 @@ def quantize_int16_minmax(values: Tensor | Any) -> QuantizeInt16Result:
             clipped = clipped.clone()
             clipped[~finite_mask] = lo
         codes = _pack_codes(clipped, scale, zero)
+    # A non-finite sample is the BLANK code, as in the other packers: packed
+    # as lo, [1.0, nan, 5.0] dequantized to [1.0, 1.0, 5.0].
+    blank_code = None
+    if not bool(finite_mask.all()):
+        codes = codes.reshape(-1).clone()
+        codes[~finite_mask] = BLANK_CODE
+        blank_code = BLANK_CODE
     codes = codes.reshape(shape)
     if device.type != "cpu":
         codes = codes.to(device)
@@ -397,6 +455,7 @@ def quantize_int16_minmax(values: Tensor | Any) -> QuantizeInt16Result:
         lo=lo,
         hi=hi,
         n_clipped=0,
+        blank_code=blank_code,
     )
 
 
@@ -417,4 +476,69 @@ def dequantize_int16(
     out = codes.to(dtype=dtype) * float(scale) + float(zero)
     if blank is not None:
         out = torch.where(codes == blank, torch.nan, out)
+    return out
+
+
+_QUANTIZE_OWNED_CARDS = ("TNULL", "TSCAL", "TZERO")
+
+
+_PACKAGE_DIR: Final = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _caller_stacklevel() -> int:
+    """``stacklevel`` of the first frame outside torchfits, as seen from the
+    function that calls this one and then ``warnings.warn``.
+
+    The writers reach the warning below through call chains of different
+    depths (``table.write``, ``torchfits.write`` of a dict, its compressed
+    form), so no fixed level names the caller's line.
+    """
+    frame: Optional[FrameType] = sys._getframe(1)
+    level = 1
+    prefix = _PACKAGE_DIR + os.sep
+    while frame is not None and frame.f_code.co_filename.startswith(prefix):
+        frame = frame.f_back
+        level += 1
+    return level
+
+
+def without_quantized_column_cards(
+    header: Any, columns: list[str], quantized: Any
+) -> Any:
+    """*header* without the ``TNULLn``/``TSCALn``/``TZEROn`` of quantized columns.
+
+    Those cards belong to the packed codes: the quantizer writes its own. A
+    caller ``TNULL1 = 0`` replayed over them made the NaN code read back as
+    0.000985, and ``TSCAL1 = 2`` turned 0.0 into -65531.5. The dropped cards
+    are named in a ``UserWarning``.
+    """
+    if not header:
+        return header
+    from ._write_helpers import _fold_key_comments
+
+    header = _fold_key_comments(header)
+    owned = {
+        f"{card}{index}"
+        for index, name in enumerate(columns, start=1)
+        if name in quantized
+        for card in _QUANTIZE_OWNED_CARDS
+    }
+    from .._hdu.card import written_key_name
+
+    dropped = [k for k in header.keys() if written_key_name(k) in owned]
+    if not dropped:
+        return header
+    import warnings
+
+    from ..hdu import Header
+
+    warnings.warn(
+        f"quantize= writes its own scale and null cards; ignoring header "
+        f"{', '.join(str(k) for k in dropped)}",
+        UserWarning,
+        stacklevel=_caller_stacklevel(),
+    )
+    out = Header(header)
+    for key in dropped:
+        del out[key]
     return out

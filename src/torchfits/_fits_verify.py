@@ -20,7 +20,6 @@ tensor runtime.
 from __future__ import annotations
 
 from torchfits._errors import TorchFitsError
-import bz2
 import gzip
 import os
 import re
@@ -29,6 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterator
 
+from ._compression import open_wrapped, wrapper_of
 from ._fits_structure import (
     BINARY_TABLE_XTENSIONS,
     FITS_BLOCK,
@@ -36,6 +36,7 @@ from ._fits_structure import (
     ByteStream,
     FitsStructureError,
     hdu_data_size,
+    header_int,
     skip_bytes,
     walk_fits_hdus,
 )
@@ -65,15 +66,10 @@ def open_fits_stream(
     """
     with open(path, "rb") as probe:
         magic = probe.read(9)
-    if magic[:2] == b"\x1f\x8b":
-        with gzip.open(path, "rb") as stream:
-            with _decompression_errors():
-                yield stream, None
-        return
-    if magic[:3] == b"BZh":
-        with bz2.open(path, "rb") as stream:
-            with _decompression_errors():
-                yield stream, None
+    unwrapped = open_wrapped(path, wrapper_of(magic))
+    if unwrapped is not None:
+        with unwrapped as stream, _decompression_errors():
+            yield stream, None
         return
     if not magic.startswith(b"SIMPLE  ="):
         raise NotFitsBytes(str(path))
@@ -167,7 +163,12 @@ def _walk_raw(stream: ByteStream, size: int | None) -> tuple[list[_RawHdu], int]
             block = stream.read(FITS_BLOCK)
         if len(block) < FITS_BLOCK:
             raise FitsStructureError(f"HDU {index}: header record truncated")
-        data_size = hdu_data_size(first, index == 0)
+        size_cards = first
+        if header_int(first, "GCOUNT", 1) < 0:
+            # Reported by _check_mandatory. Walked as one group, so the HDUs
+            # after it are still found instead of a negative data size.
+            size_cards = {**first, "GCOUNT": b"1"}
+        data_size = hdu_data_size(size_cards, index == 0)
         got = skip_bytes(stream, data_size, size)
         if got < data_size:
             raise FitsStructureError(
@@ -436,6 +437,8 @@ def _check_mandatory(hdu: _Hdu) -> str:
         if match and naxis is not None and int(match.group(1)) > naxis:
             hdu.error(f"{key} is not allowed with NAXIS = {naxis}")
     pcount, gcount = hdu.int_value("PCOUNT"), hdu.int_value("GCOUNT")
+    if primary and gcount is not None and gcount < 0:
+        hdu.error(f"GCOUNT = {gcount} is negative")
     if not primary:
         if pcount is not None and pcount < 0:
             hdu.error(f"PCOUNT = {pcount} is negative")
@@ -531,6 +534,13 @@ def _binary_width(hdu: _Hdu, n: int, tform: str) -> tuple[int, str, int] | None:
         return None
     repeat = int(match.group(1)) if match.group(1) else 1
     code = match.group(2)[0]
+    # Only a character column takes text after the code: the 'rAw'
+    # substring width (or a ':' convention such as 'rA:SSTRw').
+    if match.group(3) and not (
+        code == "A" and re.fullmatch(r"[0-9]+|:.*", match.group(3))
+    ):
+        hdu.error(f"TFORM{n} = '{tform}' is not a valid binary table format")
+        return None
     if code == "X":
         return (repeat + 7) // 8, code, repeat
     if code == "A" and match.group(3):

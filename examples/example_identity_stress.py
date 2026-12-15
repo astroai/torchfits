@@ -33,10 +33,11 @@ from torchfits.hdu import HDUList, TableHDU, TensorHDU  # noqa: E402
 
 
 def _check(a, b, msg: str) -> None:
+    """Exact equality: every path below is lossless (NaN compares equal)."""
     a = np.asarray(a.numpy() if isinstance(a, torch.Tensor) else a)
     b = np.asarray(b.numpy() if isinstance(b, torch.Tensor) else b)
     if a.dtype.kind in "f" or b.dtype.kind in "f":
-        assert np.allclose(a, b, equal_nan=True), msg
+        assert np.array_equal(a, b, equal_nan=True), msg
     else:
         assert np.array_equal(a, b), msg
 
@@ -55,10 +56,9 @@ def image_identity(tmp: str) -> None:
         got = torchfits.read_tensor(p).numpy()
         _check(got, data, f"image {p}")
         assert torchfits.read_header(p)["OBJECT"] == "M31"
-    hl = torchfits.open(p_a)
-    assert np.array_equal(hl[0].data[:, :].numpy(), data)
-    assert np.array_equal(hl[0].data[1:3, 1:3].numpy(), data[1:3, 1:3])
-    hl.close()
+    with torchfits.open(p_a) as hl:
+        assert np.array_equal(hl[0].data[:, :].numpy(), data)
+        assert np.array_equal(hl[0].data[1:3, 1:3].numpy(), data[1:3, 1:3])
     print("image identity: OK")
 
 
@@ -86,7 +86,7 @@ def table_identity(tmp: str) -> None:
         assert sum(b.num_rows for b in batches) == n
         f = tf_table.read(p, hdu=1, where="I > 10")
         ft = tf_table.read_torch(p, hdu=1, where="I > 10")
-        assert f.num_rows == len(ft["I"])
+        assert f.num_rows == len(ft["I"]) == int((tbl["I"] > 10).sum())
     print("table identity: OK")
 
 
@@ -136,7 +136,7 @@ def compression_identity(tmp: str) -> None:
     p2 = os.path.join(tmp, "c_GZIP_1.fits")
     torchfits.write(p2, t_f, overwrite=True, compress="GZIP_1")
     got2 = torchfits.read_tensor(p2, hdu=1).numpy()
-    assert np.allclose(got2, data_f, equal_nan=True)
+    assert np.array_equal(got2, data_f)  # GZIP_1 keeps floats lossless
     print("compression identity: OK")
 
 

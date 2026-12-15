@@ -1,7 +1,12 @@
 """Example: stack multiple exposures (M13 blue frames) into a mean image.
 
+The five consecutive 5 s frames of the globular cluster M13 are already
+aligned (no shift between them), so a pixel-wise mean is the whole coadd.
 Skips cleanly if the M13 samples aren't cached (fetch via
 ``bash scripts/fetch_example_samples.sh``).
+
+Data: astropy FITS-images tutorial frames (data.astropy.org), taken on
+2013-05-05 with an Orion StarShoot camera (``INSTRUME = 'Orion SSDSI'``).
 """
 
 from __future__ import annotations

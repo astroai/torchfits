@@ -16,6 +16,7 @@
 #include "checked_arithmetic.h"
 #include "fits_detail.h"
 #include "security.h"
+#include "column_names.h"
 
 namespace torchfits {
 
@@ -41,7 +42,7 @@ TableReader::TableReader(const std::string& filename, int hdu_num)
         if (data_fd_ >= 0) {
             stat_valid_ = (::fstat(data_fd_, &file_stat_) == 0);
         } else {
-            stat_valid_ = (::stat(filename_.c_str(), &file_stat_) == 0);
+            stat_valid_ = (::stat(cfitsio_stat_path(filename_).c_str(), &file_stat_) == 0);
         }
         status = 0;
         fits_movabs_hdu(fptr_, target_hdu_, nullptr, &status);
@@ -115,8 +116,10 @@ void TableReader::open_data_fd(const FileIdentityCheck* same_file) {
         return;
     }
     // O_NONBLOCK: a FIFO must not block the open; it is a no-op for the
-    // regular files kept below.
-    const int fd = ::open(filename_.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    // regular files kept below. The file CFITSIO opened, not the spelling:
+    // " t.fits" opens t.fits.
+    const int fd =
+        ::open(cfitsio_stat_path(filename_).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         return;
     }
@@ -162,7 +165,7 @@ bool TableReader::file_unchanged() const {
         return false;
     }
     struct stat st;
-    if (::stat(filename_.c_str(), &st) != 0) {
+    if (::stat(cfitsio_stat_path(filename_).c_str(), &st) != 0) {
         return false;
     }
     if (st.st_dev != file_stat_.st_dev || st.st_ino != file_stat_.st_ino ||
@@ -220,14 +223,12 @@ void TableReader::analyze_table() {
         snprintf(keyname, FLEN_KEYWORD, "TTYPE%d", i);
         fits_read_key(fptr_, TSTRING, keyname, ttype, nullptr, &col_status);
 
-        if (col_status != 0 || ttype[0] == '\0' || seen_names.count(ttype) != 0) {
-            // TTYPE is optional: a column without one (or with an empty
-            // or repeated one) is named COL<i>, as
-            // fits_schema._reader_column_name.
-            col_status = 0; // Reset status
-            snprintf(ttype, FLEN_VALUE, "COL%d", i);
-        }
-        seen_names.insert(ttype);
+        // TTYPE is optional: a column without one (or with an empty or
+        // repeated one) gets a COL<i> name no other column has.
+        const std::string name = reader_column_name(
+            col_status == 0 ? std::string(ttype) : std::string(), i, seen_names);
+        col_status = 0; // Reset status
+        snprintf(ttype, FLEN_VALUE, "%s", name.c_str());
 
         snprintf(keyname, FLEN_KEYWORD, "TFORM%d", i);
         fits_read_key(fptr_, TSTRING, keyname, tform, nullptr, &col_status);
@@ -289,6 +290,12 @@ void TableReader::analyze_table() {
                 case TINT: col.torch_type = native::kInt32; break;
                 case TLONG: col.torch_type = native::kInt32; break;
                 case TLONGLONG: col.torch_type = native::kInt64; break;
+                // 'PU' / 'PV' / 'PW' (CFITSIO's unsigned codes): their own
+                // element width and dtype; float32 decoded the bytes as
+                // garbage (and overran the heap for 'PU').
+                case TUSHORT: col.torch_type = native::kUInt16; break;
+                case TULONG: col.torch_type = native::kUInt32; break;
+                case TULONGLONG: col.torch_type = native::kUInt64; break;
                 case TFLOAT: col.torch_type = native::kFloat32; break;
                 case TDOUBLE: col.torch_type = native::kFloat64; break;
                 // 'PA': raw bytes, like fixed-width string columns.
@@ -335,9 +342,15 @@ void TableReader::analyze_table() {
                     col.width = 1;
                     break;
                 case TSHORT:
-                case TUSHORT:
                     col.type = FITSColumnType::SHORT;
                     col.torch_type = native::kInt16;
+                    col.width = 2;
+                    break;
+                case TUSHORT:
+                    // TFORM 'U' (CFITSIO's unsigned 16-bit code), read as
+                    // uint16: int16 turned 40000 into -25536.
+                    col.type = FITSColumnType::SHORT;
+                    col.torch_type = native::kUInt16;
                     col.width = 2;
                     break;
                 case TINT:
@@ -383,21 +396,27 @@ void TableReader::analyze_table() {
                     }
                     break;
                 case TLONG:
+                    if (is_ascii_ && width_long >= 10) {
+                        // An ASCII 'Iw' field of 10 or more characters holds
+                        // values past int32 (I10: 2147483648): read int64,
+                        // and take the TZERO conventions of a 'K' column.
+                        col.type = FITSColumnType::LONG;
+                        col.torch_type = native::kInt64;
+                        col.width = 8;
+                        col.fits_typecode = TLONGLONG;
+                        break;
+                    }
                     // CFITSIO reports TLONG as FITS 32-bit integer (same code as TINT32BIT).
                     col.type = FITSColumnType::INT;
                     col.torch_type = native::kInt32;
                     col.width = 4;
                     break;
                 case TULONG:
-                    if (sizeof(long) == 8) {
-                        col.type = FITSColumnType::LONG;
-                        col.torch_type = native::kInt64;
-                        col.width = 8;
-                    } else {
-                        col.type = FITSColumnType::INT;
-                        col.torch_type = native::kInt32;
-                        col.width = 4;
-                    }
+                    // TFORM 'V' (CFITSIO's unsigned 32-bit code): a 4-byte
+                    // field whatever sizeof(long) is, read as uint32.
+                    col.type = FITSColumnType::INT;
+                    col.torch_type = native::kUInt32;
+                    col.width = 4;
                     break;
                 case TLONGLONG:
                     col.type = FITSColumnType::LONG;
@@ -542,15 +561,23 @@ void TableReader::ensure_column_scale(int col_idx) {
         scale_status = 0;
         col.tzero = 0.0;
     }
+    col.scaled = (col.tscale != 1.0 || col.tzero != 0.0);
+    if (is_ascii_) {
+        // An ASCII field is decimal text: TSCALn / TZEROn are a plain linear
+        // map (TZERO = 32768 on an I4 field is no uint16), and its TNULLn is
+        // a text read_ascii_columns matches field by field.
+        return;
+    }
     snprintf(scale_key, FLEN_KEYWORD, "TNULL%d", i);
     long long tnull_val = 0;
     int tnull_status = 0;
     fits_read_key(fptr_, TLONGLONG, scale_key, &tnull_val, nullptr, &tnull_status);
-    if (tnull_status == 0) {
+    // TNULLn applies to integer columns (B/I/J/K); a bit column has no
+    // undefined value, so a TNULL there must not turn bits into NaN (true).
+    if (tnull_status == 0 && col.type != FITSColumnType::BIT) {
         col.has_tnull = true;
         col.tnull = tnull_val;
     }
-    col.scaled = (col.tscale != 1.0 || col.tzero != 0.0);
     const int typecode = col.fits_typecode;
     if (col.tscale == 1.0) {
         if ((typecode == TSHORT || typecode == TUSHORT) && detail::is_unsigned_short_offset(col.tzero)) {
@@ -648,10 +675,13 @@ void TableReader::validate_physical_table_extent() const {
     const LONGLONG file_size = internal::checked_nonnegative_cast<LONGLONG>(
         st.st_size, "Invalid table geometry: physical file size");
     if (required > file_size) {
-        throw std::runtime_error(
+        // DataUnitTruncated (fits_handle.h): the message keeps "Invalid table
+        // geometry", which the Python readers re-raise instead of falling back.
+        throw DataUnitTruncated(
             "Invalid table geometry: declared HDU data extent " +
             std::to_string(required) + " exceeds physical file size " +
-            std::to_string(file_size));
+            std::to_string(file_size),
+            filename_, hdu_num_);
     }
 }
 
@@ -666,12 +696,9 @@ std::vector<std::string> TableReader::get_column_names() const {
 // Only a plain disk handle has the on-disk layout used by fd/pread/mmap.
 // CFITSIO detects gzip by magic even when the name has no ".gz" suffix.
 bool TableReader::direct_io_ok() const {
-    if (filename_.empty() || !fptr_ || filename_.find("://") != std::string::npos ||
-        has_cfitsio_extended_filename_syntax(filename_)) return false;
-    char driver[FLEN_FILENAME];
-    int status = 0;
-    fits_url_type(fptr_, driver, &status);
-    return status == 0 && std::strcmp(driver, "file://") == 0;
+    return !filename_.empty() && !has_url_scheme(filename_) &&
+           !has_cfitsio_extended_filename_syntax(filename_) &&
+           detail::handle_reads_disk_file(fptr_);
 }
 
 // Move to the target table HDU when the handle is shared via the cache.

@@ -17,6 +17,7 @@ from ._read_schema import (
     _can_use_torch_table_path_for_full_read,
     _column_tforms_for_decode,
     _empty_table_with_schema,
+    _is_ascii_table,
     _row_slice_from_start_num,
     _unsigned_column_dtypes,
 )
@@ -631,6 +632,7 @@ def _scan_iter(
             apply_fits_nulls=apply_fits_nulls,
             column_tforms=col_tforms,
             unsigned_dtypes=unsigned_dtypes,
+            ascii_table=_is_ascii_table(_hdr),
         )
 
 
@@ -689,6 +691,7 @@ def _raw_chunk_converter(
             apply_fits_nulls=apply_fits_nulls,
             column_tforms=col_tforms,
             unsigned_dtypes=unsigned_dtypes,
+            ascii_table=_is_ascii_table(header),
         )
 
     return convert
@@ -911,6 +914,7 @@ def _read_cpp_table_chunk(
         apply_fits_nulls=apply_fits_nulls,
         column_tforms=col_tforms,
         unsigned_dtypes=unsigned_dtypes,
+        ascii_table=_is_ascii_table(_get_hdr()),
     )
     return pa.Table.from_batches([batch])
 
@@ -1146,6 +1150,7 @@ def _scan_torch_where_evaluator(
             apply_fits_nulls=True,
             column_tforms=col_tforms,
             unsigned_dtypes=unsigned_dtypes,
+            ascii_table=_is_ascii_table(header),
         )
         # A pyarrow BooleanArray (the annotation says ndarray).
         mask: Any = _where_mask_for_table(

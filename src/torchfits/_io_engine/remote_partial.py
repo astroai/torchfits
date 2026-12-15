@@ -525,7 +525,8 @@ def plan_image_subset(hdu: Hdu, x1: int, y1: int, x2: int, y2: int) -> list[Rang
     for n in axes[2:]:
         planes *= n
     row = n1 * elem
-    base = hdu.data_start
+    # The pixels follow any PCOUNT parameter values, as CFITSIO reads them.
+    base = hdu.data_start + max(0, hdu.int("PCOUNT", 0)) * elem
     out: list[Range] = []
     if (n1 - (x2 - x1)) * elem <= IMAGE_ROW_GAP_BYTES:
         for p in range(planes):

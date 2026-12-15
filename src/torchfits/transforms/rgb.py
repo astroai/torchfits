@@ -42,6 +42,37 @@ def _require_float_dtype(dtype: torch.dtype | None) -> None:
         )
 
 
+def _native_band(band: Any) -> Any:
+    """*band* in a form ``torch.as_tensor`` takes.
+
+    A NumPy array in big-endian byte order (an astropy read of a FITS image)
+    or with a negative stride (a flipped view) is copied to a native,
+    contiguous array of the same shape; torch refused both.
+    """
+    if isinstance(band, torch.Tensor):
+        return band
+    import numpy as np
+
+    if isinstance(band, np.ndarray) and (
+        not band.dtype.isnative or any(step < 0 for step in band.strides)
+    ):
+        # astype, not ascontiguousarray: that returns at least 1-D, so a 0-d
+        # band came back as (1,).
+        array = np.asarray(band)
+        return array.astype(array.dtype.newbyteorder("="), order="C")
+    return band
+
+
+def _is_float32_band(band: Any) -> bool:
+    """A float32 tensor or NumPy array. A list or Python number of floats is
+    float64 data, which ``torch.as_tensor`` would take as float32."""
+    if isinstance(band, torch.Tensor):
+        return band.dtype == torch.float32
+    import numpy as np
+
+    return bool(np.asarray(band).dtype == np.float32)
+
+
 def lupton_rgb(
     r: Any,
     g: Any,
@@ -58,12 +89,13 @@ def lupton_rgb(
     linear intensity scale (smaller → brighter preview); Astropy's default is
     ``5``, while ``0.5`` suits typical survey cutout previews.
 
-    ``dtype`` casts only the returned image; the stretch is always evaluated
-    in the working dtype (float64 on CPU) for accuracy. Pass
-    ``torch.float32`` when feeding a network so the preview does not cost 2×
-    the memory of the data it came from. Must be a floating dtype — integer
-    requests raise ``TypeError`` because an un-scaled float→int cast would
-    truncate the image to zeros.
+    The stretch is computed in float32 when the three bands are float32
+    tensors or arrays (or on MPS), and in float64 otherwise: mixed bands,
+    integer bands, and lists or numbers of floats. ``dtype`` casts only the
+    returned image; pass ``torch.float32`` when feeding a network so the
+    preview does not cost 2× the memory of the data it came from. Must be a
+    floating dtype — integer requests raise ``TypeError`` because an
+    un-scaled float→int cast would truncate the image to zeros.
     """
     if Q < 0:
         raise ValueError(f"Q must be non-negative, got {Q}")
@@ -78,16 +110,26 @@ def lupton_rgb(
     elif q > _LUPTON_Q_MAX:
         q = _LUPTON_Q_MAX
 
-    r_t = torch.as_tensor(r)
-    # float32 inputs stay float32 (display path, full survey tiles); anything
-    # else is computed in float64 on CPU for accuracy.
-    if r_t.device.type == "mps" or r_t.dtype == torch.float32:
+    sources = [_native_band(band) for band in (r, g, b)]
+    # Three float32 bands stay float32 (display path, full survey tiles);
+    # anything else, mixed bands and lists of floats included, is computed in
+    # float64 for accuracy (MPS has no float64). Each band is converted from
+    # its source: a list taken through torch's float32 lost that precision.
+    if any(
+        isinstance(band, torch.Tensor) and band.device.type == "mps" for band in sources
+    ) or all(_is_float32_band(band) for band in sources):
         work_dtype = torch.float32
     else:
         work_dtype = torch.float64
-    red = torch.as_tensor(r, dtype=work_dtype) - float(minimum)
-    green = torch.as_tensor(g, dtype=work_dtype) - float(minimum)
-    blue = torch.as_tensor(b, dtype=work_dtype) - float(minimum)
+    red, green, blue = (
+        torch.as_tensor(band, dtype=work_dtype) - float(minimum) for band in sources
+    )
+    if not red.shape == green.shape == blue.shape:
+        # Broadcasting would copy a shorter band into every row.
+        raise ValueError(
+            "lupton_rgb bands must have the same shape, got "
+            f"{tuple(red.shape)}, {tuple(green.shape)}, {tuple(blue.shape)}"
+        )
     out = _lupton_map(red, green, blue, q, float(stretch))
     return out if dtype is None else out.to(dtype)
 
@@ -187,7 +229,7 @@ def _as_band_stack(*bands: Any) -> tuple[torch.Tensor, bool]:
         raise ValueError("rgb() needs at least one band")
     batched = False
     if len(bands) == 1:
-        tensor = torch.as_tensor(bands[0])
+        tensor = torch.as_tensor(_native_band(bands[0]))
         if tensor.ndim == 2:
             stack = tensor.unsqueeze(0)
         elif tensor.ndim == 3:
@@ -200,7 +242,7 @@ def _as_band_stack(*bands: Any) -> tuple[torch.Tensor, bool]:
                 f"(B, C, H, W), got {tuple(tensor.shape)}"
             )
     else:
-        tensors = [torch.as_tensor(band) for band in bands]
+        tensors = [torch.as_tensor(_native_band(band)) for band in bands]
         if any(item.ndim not in (2, 3) for item in tensors):
             raise ValueError(
                 "each rgb() band must be a 2-D image (or a (B, H, W) batch)"

@@ -12,16 +12,17 @@ Metadata interpretation only: a numeric column is mapped to an Arrow
   (``fits_timesys``). ``UT1``, ``LOCAL`` and anything else are refused.
 - The reference time: ``MJDREFI`` + ``MJDREFF``, else ``MJDREF``, else
   ``JDREFI`` + ``JDREFF``, else ``JDREF``, else ``DATEREF``, else MJD 0 (the
-  standard's default).
+  standard's default). Half of a split pair counts only without the
+  single-value keyword (``MJDREFI`` alone does not replace ``MJDREF``).
 - The unit: the column's ``TUNITn``, else ``TIMEUNIT``, else seconds
   (``s``, ``min``, ``h``, ``d``, ``a`` = 365.25 d, ``cy`` = 36525 d).
-- ``TIMEZERO`` is added to relative times, in that unit.
+- ``TIMEZERO`` and ``TIMEOFFS`` are added to relative times, in that unit.
 
 A column named ``MJD`` (or ``JD``) holds absolute Modified (or plain) Julian
-Dates in days and ignores the reference and ``TIMEZERO``; any other time
-column is relative to the reference. ``time_columns=True`` converts the
-columns named ``TIME``, ``MJD`` or ``JD`` and those whose ``TCTYPn`` is a
-time scale or ``TIME``. Like astropy's FITS time reader, offsets are added to
+Dates in days and ignores the reference, ``TIMEZERO`` and ``TIMEOFFS``; any
+other time column is relative to the reference. ``time_columns=True``
+converts the columns named ``TIME``, ``MJD`` or ``JD`` and those whose
+``TCTYPn`` is a time scale or ``TIME``. Like astropy's FITS time reader, offsets are added to
 the reference with 86400-second days: for ``UTC`` a leap second between the
 reference and the value is not counted (POSIX time).
 """
@@ -177,18 +178,22 @@ def _split_days(value: float) -> tuple[int, float]:
 
 def _reference_mjd(header: Mapping[str, Any]) -> tuple[int, float, str]:
     """``(integer MJD, fraction of a day, the keyword used)``."""
+    # A complete split pair wins; half of one (MJDREFI alone) does not
+    # replace the single-value keyword it would truncate.
     refi, reff = _number(header, "MJDREFI"), _number(header, "MJDREFF")
-    if refi is not None or reff is not None:
+    mjdref = _number(header, "MJDREF")
+    split = refi is not None and reff is not None
+    if split or ((refi is not None or reff is not None) and mjdref is None):
         whole, frac = _split_days(refi or 0.0)
         extra, frac2 = _split_days(frac + (reff or 0.0))
         return whole + extra, frac2, "MJDREFI/MJDREFF"
-    mjdref = _number(header, "MJDREF")
     if mjdref is not None:
         return (*_split_days(mjdref), "MJDREF")
     jdi, jdf = _number(header, "JDREFI"), _number(header, "JDREFF")
     jdref = _number(header, "JDREF")
     if jdi is not None or jdf is not None or jdref is not None:
-        used = "JDREF" if jdi is None and jdf is None else "JDREFI/JDREFF"
+        split = jdi is not None and jdf is not None
+        used = "JDREFI/JDREFF" if split or jdref is None else "JDREF"
         whole, frac = _split_days((jdref if used == "JDREF" else jdi) or 0.0)
         if used != "JDREF":
             extra, frac = _split_days(frac + (jdf or 0.0))
@@ -198,7 +203,7 @@ def _reference_mjd(header: Mapping[str, Any]) -> tuple[int, float, str]:
         return whole - 2_400_001 + extra, frac, used
     dateref = _text(header.get("DATEREF"))
     if dateref is not None:
-        when = _parse_iso(dateref)
+        when, _leap = _parse_iso(dateref)
         days = (when - _dt.datetime(1858, 11, 17)).days
         midnight = when.replace(hour=0, minute=0, second=0, microsecond=0)
         frac = (when - midnight).total_seconds() / 86400.0
@@ -206,18 +211,34 @@ def _reference_mjd(header: Mapping[str, Any]) -> tuple[int, float, str]:
     return 0, 0.0, "default (MJD 0)"
 
 
-_ISO = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?)?$")
+# FITS datetime (4.0 section 9.1.1): a year of four digits, or a sign and
+# five or more.
+_ISO = re.compile(
+    r"^(\d{4}|[+-]\d{5,})-(\d{2})-(\d{2})"
+    r"(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?)?$"
+)
 
 
-def _parse_iso(text: str) -> _dt.datetime:
+def _parse_iso(text: str) -> tuple[_dt.datetime, int]:
+    """``(time, leap)``: a UTC leap second ``23:59:60`` is returned as
+    ``23:59:59`` and ``leap`` 1, the second still to elapse."""
     match = _ISO.match(text)
     if match is None:
         raise ValueError(f"DATEREF = {text!r} is not an ISO-8601 date")
     y, mo, d, h, mi, s, frac = match.groups()
+    year = int(y)
+    if not 1 <= year <= 9999:
+        raise ValueError(
+            f"DATEREF = {text!r} is outside the nanosecond timestamp range "
+            "(years 1677-2262)"
+        )
+    second = int(s or 0)
+    leap = 1 if second == 60 and (h, mi) == ("23", "59") else 0
     micro = int((frac or "0")[:6].ljust(6, "0"))
-    return _dt.datetime(
-        int(y), int(mo), int(d), int(h or 0), int(mi or 0), int(s or 0), micro
+    when = _dt.datetime(
+        year, int(mo), int(d), int(h or 0), int(mi or 0), second - leap, micro
     )
+    return when, leap
 
 
 def _unit_ns(raw: str | None, column: str) -> int:
@@ -281,6 +302,18 @@ def check_spec(spec: Any) -> bool:
     )
 
 
+def resolved_spec(spec: Any) -> Any:
+    """*spec* checked and read once: ``None`` when it asks for no conversion,
+    else ``True``, a column name or a list of names. A reader converts each
+    batch with it, so a one-shot iterator read per batch converted the first
+    batch only."""
+    if not check_spec(spec):
+        return None
+    if spec is True or isinstance(spec, str):
+        return spec
+    return list(spec)
+
+
 def _convert_column(
     pa: Any, array: Any, name: str, header: Mapping[str, Any]
 ) -> tuple[Any, Any]:
@@ -328,7 +361,17 @@ def _convert_column(
     else:
         unit_ns = _unit_ns(tunit or _text(header.get("TIMEUNIT")), name)
         ref_days, ref_frac, ref_key = _reference_mjd(header)
-        shifted = clean + (_number(header, "TIMEZERO") or 0.0)
+        # A leap-second DATEREF is 23:59:59 plus one elapsed second.
+        leap = (
+            _parse_iso(_text(header.get("DATEREF")) or "")[1]
+            if ref_key == "DATEREF"
+            else 0
+        )
+        shifted = clean + (
+            (_number(header, "TIMEZERO") or 0.0)
+            + (_number(header, "TIMEOFFS") or 0.0)
+            + leap * (_NS_PER_S / unit_ns)
+        )
         days = np.floor(shifted)  # whole units, not days, in this branch
         frac = shifted - days
         base_days = ref_days

@@ -16,10 +16,15 @@ Train a convolutional neural network on real astronomical survey data: Galaxy Zo
 | **Image Cutouts** | [DESI Legacy Survey `fits-cutout`](https://www.legacysurvey.org/viewer/fits-cutout) ($g, r, z$ bands, $64 \times 64$ pixels) |
 
 ```bash
-# Fetch sample Galaxy Zoo catalog and download Legacy Survey cutouts
+# Fetch the Galaxy Zoo catalog (with the other example samples)
 bash scripts/fetch_example_samples.sh
+# Download up to GZ_N (default 200) Legacy Survey cutouts, then train
 python examples/example_ml_galaxyzoo_legacy.py
 ```
+
+The script trains for one epoch on the CPU (`num_workers=0`, batches of 16,
+the pipeline below as the dataset's `transform=`). The snippets below show the
+same pipeline set up for a GPU.
 
 ### 1. Preprocessing Pipeline & Dataset Setup
 
@@ -44,7 +49,7 @@ def nan_to_zero(x):
 # 1. Define astronomical preprocessing pipeline
 transform = Compose(
     [
-        nan_to_zero,  # Replace off-footprint survey boundary NaNs
+        nan_to_zero,  # Replace NaN pixels with 0 before the sky estimate
         BackgroundSubtract(),  # Subtract the median sky (one value per image and band)
         ArcsinhStretch(a=0.1),  # Reveal faint spiral arm features
         ZScaleNormalize(),  # Map the zscale range [z1, z2] to [0, 1]
@@ -55,7 +60,7 @@ transform = Compose(
 dataset = FitsImageDataset(
     file_paths,
     hdu=0,
-    labels=target_labels,  # 0: Spiral, 1: Elliptical
+    labels=target_labels,  # 1: spiral, 0: elliptical
 )
 
 # 3. Batches arrive on the GPU and are preprocessed there, per image and band
@@ -94,17 +99,24 @@ model = GalaxyClassifier().cuda()
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 criterion = torch.nn.CrossEntropyLoss()
 
-# Training epoch: images and labels are already on the GPU
-model.train()
-for images, labels in loader:
-    optimizer.zero_grad()
-    outputs = model(images)
-    loss = criterion(outputs, labels)
-    loss.backward()
-    optimizer.step()
+# Training epoch: images and labels are already on the GPU. The loader has
+# num_workers=4, so iterate it under the __main__ guard (spawned workers
+# re-import this module).
+if __name__ == "__main__":
+    model.train()
+    for images, labels in loader:
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
 ```
 
 ![Lupton RGB sample of Legacy Survey galaxy cutouts](assets/gallery/ml_gz_class_grid.png)
+
+Images: DESI Legacy Imaging Surveys DR10 (legacysurvey.org) cutouts of Galaxy
+Zoo 1 galaxies (Lintott et al. 2008, 2011). The script drops cutouts the
+service returns blank (no survey coverage there).
 
 Corresponding script: [`example_ml_galaxyzoo_legacy.py`](published-examples/example_ml_galaxyzoo_legacy.py).
 
@@ -150,6 +162,9 @@ on your host with `examples/example_megapipe_cutout_collage.py`.
 
 ![MegaPipe multi-band cutout collage](assets/gallery/megapipe_cutout_collage.png)
 
+Images: CFHTLS Deep D1 g, r, i stacks made by MegaPipe (Gwyn 2008) from CFHT
+MegaCam data, served by the Canadian Astronomy Data Centre.
+
 Corresponding script: [`example_megapipe_cutout_collage.py`](published-examples/example_megapipe_cutout_collage.py).
 
 ---
@@ -169,13 +184,20 @@ from torchfits.data import FitsImageDataset, discover_bands
 
 for info in discover_bands("cutout_000.fits"):
     print(info.name, info.role, info.shape, info.zeropoint)
-# G flux (32, 32) 26.0 / G_IVAR ivar (32, 32) None / G_DQ mask (32, 32) None
+# G flux (32, 32) 26.0
+# G_IVAR ivar (32, 32) None
+# R flux (32, 32) 26.0
+# ...
+# Z_DQ mask (32, 32) None
 
 dataset = FitsImageDataset.from_bands("cutout_*.fits", labels=labels)
 dataset.band_zeropoints()  # {'G': 26.0, 'R': 26.0, 'Z': 26.0}
 ```
 
-`from_bands` decodes a `*_DQ` bitfield into a validity mask (`bad_bits=` names the fatal bits); see [Masks](api-transforms.md#masks).
+`from_bands` decodes a `*_DQ` bitfield into a validity mask: by default any
+set bit is fatal, and `bad_bits=` restricts that to the bits you name (the
+script's frames carry a benign bit 10 next to a fatal bit 2); see
+[Masks](api-transforms.md#masks).
 
 ### 2. Preprocess with masks and IVAR intact
 
@@ -449,10 +471,10 @@ and use DataLoader workers when a sample needs many.
 | [`example_ml_galaxyzoo_legacy.py`](published-examples/example_ml_galaxyzoo_legacy.py) | End-to-end Galaxy Zoo 1 CNN morphology classification |
 | [`example_ml_training_loop.py`](published-examples/example_ml_training_loop.py) | Raw FITS to a training step: band discovery, DQ masks, the data-state contract, and spectra/IFU/catalog loaders |
 | [`example_megacam_cr_denoise.py`](published-examples/example_megacam_cr_denoise.py) | FITS-native Noise2Noise calibration, held-out dark test, and conservative science CR repair |
-| [`example_megapipe_cutout_collage.py`](published-examples/example_megapipe_cutout_collage.py) | High-throughput survey mosaic cutouts and Lupton RGB collage |
+| [`example_megapipe_cutout_collage.py`](published-examples/example_megapipe_cutout_collage.py) | Cutouts from the CFHTLS Deep D1 MegaPipe stacks and a Lupton RGB collage |
 | [`example_image_dataset.py`](published-examples/example_image_dataset.py) | Minimal `FitsImageDataset` + `make_loader` pipeline |
 | [`example_data_catalogs.py`](published-examples/example_data_catalogs.py) | Tabular catalog and cutout dataset integration |
-| [`example_custom_transform.py`](published-examples/example_custom_transform.py) | Custom `FITSTransform` data augmentations |
-| [`example_make_loader_vs_dataloader.py`](published-examples/example_make_loader_vs_dataloader.py) | Performance benchmark comparing `make_loader` vs `DataLoader` |
+| [`example_custom_transform.py`](published-examples/example_custom_transform.py) | Writing custom `FITSTransform` subclasses and using them in a dataset |
+| [`example_make_loader_vs_dataloader.py`](published-examples/example_make_loader_vs_dataloader.py) | `make_loader` next to a plain `DataLoader` with `fits_collate_fn`: the same batches with shuffling off |
 | [`example_ml_survey_recipes.py`](published-examples/example_ml_survey_recipes.py) | Per-survey recipes (HST, JWST, Euclid, Rubin, Legacy Survey, SDSS, DESI) on synthetic files with each archive's HDU layout, with measured loader throughput |
 | [`bench_training_loop.py`](published-examples/bench_training_loop.py) | "GPU never idle": training step with `make_loader(device=...)` vs a perfect in-memory loader on four reference workloads |

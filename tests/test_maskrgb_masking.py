@@ -174,3 +174,22 @@ class TestApplyMaskPreservesValues:
         out = apply_mask(x, torch.tensor([True, False]))
         assert out.dtype == torch.float64
         assert out[0] == 1.5 and torch.isnan(out[1])
+
+
+def test_apply_mask_keeps_a_complex_dtype() -> None:
+    # Complex input was cast to float64, dropping the imaginary part: [1.0, nan].
+    out = apply_mask(torch.tensor([1 + 2j, 3 + 4j]), torch.tensor([True, False]))
+    assert out.dtype == torch.complex64
+    assert out[0].item() == 1 + 2j
+    assert torch.isnan(out[1])
+
+
+def test_mask_from_dq_tests_bits_in_the_stored_width() -> None:
+    # Cast to int64 first, int16 -32768 and -1 had bit 16 set by sign
+    # extension, so bad_bits=16 matched like bad_bits=15.
+    dq = torch.tensor([-32768, 1, -1], dtype=torch.int16)
+    assert mask_from_dq(dq, bad_bits=15).tolist() == [False, True, False]
+    assert mask_from_dq(dq, bad_bits=16).tolist() == [True, True, True]
+    wide = torch.tensor([-2147483648, 1, -1], dtype=torch.int32)
+    assert mask_from_dq(wide, bad_bits=31).tolist() == [False, True, False]
+    assert mask_from_dq(wide, bad_bits=32).tolist() == [True, True, True]

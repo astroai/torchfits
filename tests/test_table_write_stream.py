@@ -168,7 +168,7 @@ def test_schema_mismatches_raise_clearly(tmp_path) -> None:
         table.write(path, [{"A": np.arange(2, dtype=np.int32)}, {"A": np.ones(2)}])
     with pytest.raises(ValueError, match="cell shape"):
         table.write(path, [{"A": np.zeros((2, 3))}, {"A": np.zeros((2, 4))}])
-    with pytest.raises(TypeError, match="str values"):
+    with pytest.raises(TypeError, match="'A' holds text, which its FITS format"):
         table.write(path, [{"A": np.arange(2)}, {"A": ["x", "y"]}])
     assert not os.path.exists(path)
     assert os.listdir(tmp_path) == []
@@ -256,6 +256,23 @@ def test_schema_scaling_is_applied_once(tmp_path) -> None:
     stored = [np.array([0, 2], np.int32), np.array([4, 6], np.int32)]
     table.write(path, [{"A": s} for s in stored], schema=schema)
     assert table.read(path)["A"].to_pylist() == [10.0, 11.0, 12.0, 13.0]
+
+
+@pytest.mark.parametrize(
+    "dtype, values",
+    [(np.uint16, [0, 1, 32768, 65535]), (np.int8, [-128, -1, 0, 127])],
+)
+def test_every_batch_keeps_the_callers_tzero(tmp_path, dtype, values) -> None:
+    # The first batch was stored as value - TZERO under the caller's TZERO = 0,
+    # the later ones in the offset convention (uint16: value - 32768) under
+    # the same card, so they read back shifted.
+    path = str(tmp_path / "zero.fits")
+    batch = {"c": np.array(values, dtype)}
+    with table.writer(path, schema={"c": {"bzero": 0}}) as writer:
+        writer.write(batch)
+        writer.write(batch)
+    assert table.read(path)["c"].to_pylist() == values * 2
+    assert torchfits.read_header(path, hdu=1)["TZERO1"] == 0
 
 
 def test_vla_and_ascii_streams(tmp_path) -> None:
@@ -520,3 +537,18 @@ def test_writer_attributes_survive_close(tmp_path):
         assert w.num_rows == 7
     assert (w.closed, w.num_rows, w.hdu) == (True, 7, 1)
     assert torchfits.read_nrows(path, w.hdu) == 7
+
+
+def test_native_stream_writer_close_publishes_the_row_count(tmp_path):
+    import torchfits._C as C
+
+    path = str(tmp_path / "s.fits")
+    torchfits.table.write(path, {"A": torch.tensor([1, 2], dtype=torch.int32)})
+    writer = C.TableStreamWriter(path, 1)
+    writer.write_rows({"A": torch.tensor([3, 4], dtype=torch.int32)})
+    # A read during the stream sees the rows committed so far ...
+    assert torchfits.read_nrows(path, 1) == 2
+    writer.close()
+    # ... and its cached count was still served after close: 2, not 4.
+    assert torchfits.read_nrows(path, 1) == 4
+    assert torchfits.table.read(path)["A"].to_pylist() == [1, 2, 3, 4]

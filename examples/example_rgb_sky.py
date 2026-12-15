@@ -10,6 +10,12 @@ Same ``rgb()`` defaults on every panel. Prefers cached public FITS from
 Missing files fall back to synthetic stamps so the example still runs
 under ``TORCHFITS_EXAMPLE_FAST=1``. PNGs are written to ``examples/output/``.
 HSC-SSP is not fetched.
+
+Data: IC 3418 and NGC 4438 from the DESI Legacy Imaging Surveys DR10 cutout
+service (Dey et al. 2019, AJ 157, 168; legacysurvey.org); JWST NIRCam images of
+SMACS 0723 (NASA, ESA, CSA, STScI; Early Release Observations) through the CDS
+hips2fits service; HST WFC3/UVIS images of Jupiter from the OPAL programme
+(GO 16266, PI A. Simon; NASA, ESA, STScI) via MAST.
 """
 
 from __future__ import annotations

@@ -83,3 +83,90 @@ def test_mutations_address_the_repeated_column(dup_table):
     header = torchfits.read_header(p, 1)
     assert (header["TTYPE1"], header["TTYPE2"]) == ("AA", "AA")
     assert T.read(p).column_names == ["AA", "COL2", "S", "z"]
+
+
+@pytest.fixture()
+def taken_fallback(tmp_path):
+    # TTYPE1 = 'COL2' and no TTYPE2: the fallback COL2 is already taken.
+    from torchfits._io_engine._write_helpers import _delete_header_key_if_supported
+
+    path = str(tmp_path / "taken.fits")
+    T.write(path, {"COL2": np.array([1, 2, 3]), "y": np.array([10, 20, 30])})
+    _delete_header_key_if_supported(path, 1, "TTYPE2")
+    return path
+
+
+def test_a_missing_ttype_does_not_reuse_a_taken_name(taken_fallback):
+    import torchfits._C as C
+
+    p = taken_fallback
+    # Both columns were named COL2: read() returned only [1, 2, 3].
+    assert torchfits.read_colnames(p, 1) == ["COL2", "COL2_1"]
+    assert [f.name for f in T.schema(p)] == ["COL2", "COL2_1"]
+    assert T.read(p).to_pydict() == {"COL2": [1, 2, 3], "COL2_1": [10, 20, 30]}
+    got = torchfits.read(p, hdu=1)
+    assert {k: v.tolist() for k, v in got.items()} == T.read(p).to_pydict()
+    # The native filtered read returned [20, 30] (the nameless column).
+    filtered = C.read_fits_table_filtered(p, 1, [], [("COL2", ">", 1)])
+    assert {k: v.tolist() for k, v in filtered.items()} == {
+        "COL2": [2, 3],
+        "COL2_1": [20, 30],
+    }
+    assert T.read(p, where="COL2 > 1")["COL2_1"].to_pylist() == [20, 30]
+
+
+def test_a_ttype_renamed_to_a_taken_name_keeps_both_columns(tmp_path):
+    path = str(tmp_path / "renamed.fits")
+    T.write(path, {"COL2": np.array([10, 20, 30]), "B": np.array([1, 2, 3])})
+    torchfits.update_header(path, {"TTYPE2": "COL2"}, hdu=1)
+    # Named ['COL2', 'COL2']; read returned only {'COL2': [10, 20, 30]}, and
+    # insert_column dropped the second column.
+    assert T.read(path).to_pydict() == {"COL2": [10, 20, 30], "COL2_1": [1, 2, 3]}
+    T.insert_column(path, "Z", np.array([7, 8, 9]))
+    assert T.read(path).to_pydict() == {
+        "COL2": [10, 20, 30],
+        "COL2_1": [1, 2, 3],
+        "Z": [7, 8, 9],
+    }
+
+
+def _stream(path, data):
+    writer = T.writer(path)
+    try:
+        writer.write(data)
+    except BaseException:
+        writer.abort()
+        raise
+    writer.close()
+
+
+def _arrow_pair():
+    import pyarrow as pa
+
+    return pa.table([pa.array([1, 2]), pa.array([3, 4])], names=["a", "a"])
+
+
+def _pandas_pair():
+    pd = pytest.importorskip("pandas")
+    return pd.DataFrame([[1, 3], [2, 4]], columns=["a", "a"])
+
+
+@pytest.mark.parametrize("make", [_arrow_pair, _pandas_pair], ids=["arrow", "pandas"])
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda p, d: T.write(p, d),
+        lambda p, d: torchfits.write(p, d),
+        lambda p, d: torchfits.HDUList(
+            [torchfits.TensorHDU(), torchfits.TableHDU(d)]
+        ).write(p),
+        lambda p, d: _stream(p, d),
+    ],
+    ids=["table.write", "torchfits.write", "HDUList", "table.writer"],
+)
+def test_a_table_with_two_columns_of_one_name_is_refused(tmp_path, make, write):
+    # As table.writer refuses such a batch: the writers kept the last Arrow
+    # column of the name, and joined the pandas ones into one vector column.
+    path = str(tmp_path / "t.fits")
+    with pytest.raises(ValueError, match="duplicate column names"):
+        write(path, make())

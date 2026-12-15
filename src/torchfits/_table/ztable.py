@@ -218,6 +218,17 @@ def uncompressed_cards(cards: Sequence[str]) -> list[str]:
     drop = set(_DROPPED) | {"CHECKSUM", "DATASUM"}
     drop |= {f"ZFORM{n}" for n in range(1, ncols + 1)}
     drop |= {f"ZCTYP{n}" for n in range(1, ncols + 1)}
+    if _find(out, "THEAP") >= 0:
+        try:
+            theap = _int_value(out, "THEAP")
+        except ValueError:
+            theap = None  # the reads report it
+        if theap is not None and theap < _int_value(out, "NAXIS1") * _int_value(
+            out, "NAXIS2"
+        ):
+            # A THEAP inside the stored rows places the compressed table's
+            # heap, not the restored one's (which then follows its rows).
+            drop.add("THEAP")
     out = [c for c in out if _key(c) not in drop]
     for i, card in enumerate(out):
         if _key(card) == "ZHECKSUM":
@@ -237,16 +248,11 @@ def stored_table_header(path: str, hdu: int) -> Any:
     if not is_ztable_header(header):
         return header
     from .. import _core_api as core
-    from .._hdu.card import _reassemble_longstr_cards
     from .._hdu.header import Header
     from ..header_parser import fast_parse_header_cards
 
     text = core.read_header_string(path, int(hdu))
-    return Header(
-        _reassemble_longstr_cards(
-            fast_parse_header_cards(uncompressed_header_text(text))
-        )
-    )
+    return Header(fast_parse_header_cards(uncompressed_header_text(text)))
 
 
 def uncompressed_header_text(text: str) -> str:
@@ -469,6 +475,10 @@ class _TableGeometry:
             return 0
         return (self.naxis2 - 1) // self.tile_rows + 1
 
+    def rows_in_tiles(self, tiles: Sequence[int]) -> int:
+        """Rows the tiles numbered ``tiles`` hold (the last one may be short)."""
+        return sum(min(self.tile_rows, self.naxis2 - t * self.tile_rows) for t in tiles)
+
 
 def _geometry(packed: Sequence[str], plain: Sequence[str]) -> _TableGeometry:
     naxis1 = _int_value(plain, "NAXIS1")
@@ -476,7 +486,15 @@ def _geometry(packed: Sequence[str], plain: Sequence[str]) -> _TableGeometry:
     pcount = _int_value(plain, "PCOUNT", 0)
     theap = _int_value(plain, "THEAP", naxis1 * naxis2)
     tile = _int_value(packed, "ZTILELEN")
-    if min(naxis1, naxis2, pcount) < 0 or theap < naxis1 * naxis2:
+    # The packed THEAP places the compressed heap: it is checked against the
+    # compressed rows (uncompressed_cards keeps it only when it also fits
+    # the restored rows, as fpack's THEAP gap does).
+    stored = _int_value(packed, "NAXIS1", 0) * _int_value(packed, "NAXIS2", 0)
+    if (
+        min(naxis1, naxis2, pcount) < 0
+        or theap < naxis1 * naxis2
+        or _int_value(packed, "THEAP", stored) < stored
+    ):
         raise ValueError("corrupt tile-compressed table: invalid ZNAXISn/ZPCOUNT")
     if theap - naxis1 * naxis2 > pcount:
         raise ValueError("corrupt tile-compressed table: THEAP past ZPCOUNT")
@@ -490,41 +508,58 @@ def _geometry(packed: Sequence[str], plain: Sequence[str]) -> _TableGeometry:
 
 def _stored_limit(src: str) -> Optional[int]:
     """Upper bound of the bytes ``src`` can hold (None: unknown)."""
+    from .._compression import sniff
+
     try:
         size = os.path.getsize(src)
-        with open(src, "rb") as f:
-            magic = f.read(2)
+        wrapper = sniff(src)
     except (OSError, TypeError, ValueError):
         return None
     # CFITSIO expands a wrapped file in memory: its FITS bytes exceed the
     # file size by up to the wrapper's ratio (deflate: 1032:1; compress and
     # bzip2 have no useful bound).
-    if magic == b"\x1f\x8b":
+    if wrapper == "gzip":
         return size * 1032
-    if magic in (b"\x1f\x9d", b"BZ"):
-        return None
-    return size
+    return size if wrapper is None else None
 
 
 def _check_plausible(
-    packed: Sequence[str], geom: _TableGeometry, src: Optional[str] = None
+    packed: Sequence[str],
+    geom: _TableGeometry,
+    src: Optional[str] = None,
+    tiles: Optional[Sequence[int]] = None,
 ) -> None:
     """Refuse a decoded size no compression ratio could explain.
 
     zlib's ratio is at most about 1032:1 and RICE_1 about 200:1; a header
     claiming more is corrupt (and would otherwise reserve a huge file).
-    The compressed size is the header's, capped by what the file can hold
-    (a header may claim a heap the file does not have).
+    The header's sizes must explain the whole table; what the file can hold
+    (a header may claim a heap the file does not have) must explain the
+    rows of the tiles read (``tiles``; None: every tile), since a file cut
+    after them still serves them.
     """
     stored = _int_value(packed, "NAXIS1", 0) * _int_value(packed, "NAXIS2", 0)
     stored += _int_value(packed, "PCOUNT", 0)
+    _refuse_implausible("ZNAXIS1 x ZNAXIS2 + ZPCOUNT", geom.data_size, stored)
     limit = _stored_limit(src) if src is not None else None
-    if limit is not None:
-        stored = min(stored, limit)
-    if geom.data_size > 4096 * stored + (1 << 20):
+    if limit is None or limit >= stored:
+        return
+    # The file holds less than the header claims: what it holds must explain
+    # what this read decodes. The rows of requested tiles leave out the VLA
+    # heap they point into, so for ``tiles`` this is a lower bound; a header
+    # that lies about its heap is bounded only by its own claim above.
+    if tiles is None:
+        _refuse_implausible("ZNAXIS1 x ZNAXIS2 + ZPCOUNT", geom.data_size, limit)
+    else:
+        rows = geom.naxis1 * geom.rows_in_tiles(tiles)
+        _refuse_implausible("the rows of the tiles read", rows, limit)
+
+
+def _refuse_implausible(what: str, decoded: int, stored: int) -> None:
+    if decoded > 4096 * stored + (1 << 20):
         raise ValueError(
-            f"corrupt tile-compressed table: ZNAXIS1 x ZNAXIS2 + ZPCOUNT = "
-            f"{geom.data_size} bytes cannot come from {stored} compressed bytes"
+            f"corrupt tile-compressed table: {what} = {decoded} bytes cannot "
+            f"come from {stored} compressed bytes"
         )
 
 
@@ -551,7 +586,7 @@ def _write_decoded(
     """
     plain = uncompressed_cards(packed)
     geom = _geometry(packed, plain)
-    _check_plausible(packed, geom, src)
+    _check_plausible(packed, geom, src, tiles)
     mode = "wb" if placeholders else "r+b"
     with open(out_path, mode) as f:
         if placeholders:
@@ -1063,7 +1098,7 @@ def compress_file(
     restamp: list[int] = []
     layout = _walk(src)
     with open(src, "rb") as fin, open(dst, "wb") as fout:
-        for index, (hstart, dstart, end, raw) in enumerate(layout):
+        for index, (hstart, _dstart, end, raw) in enumerate(layout):
             cards = _cards(raw)
             if (
                 index == 0

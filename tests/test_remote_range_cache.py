@@ -485,6 +485,38 @@ class _MemorySource:
         return self.data[start:end], st
 
 
+def test_a_short_range_body_is_never_recorded_as_the_range(tmp_path, monkeypatch):
+    """read_range(100, 132) answering only payload[100:108] made read(100, 32)
+    return defghijk plus 24 zero bytes, and the next read did not fetch."""
+    payload = bytes(range(256)) * 4
+
+    class Short(_MemorySource):
+        calls = 0
+        short = True
+
+        def read_range(self, start, end, *, expect=None):
+            data, st = super().read_range(start, end, expect=expect)
+            if start:
+                Short.calls += 1
+                if Short.short:
+                    data = data[:8]
+            return data, st
+
+    monkeypatch.setenv("TORCHFITS_FETCH_RETRIES", "0")
+    monkeypatch.setattr(range_cache, "OPEN_HEAD_BYTES", 16)
+    entry = RangeCache(tmp_path / "short", budget=1 << 30).entry(
+        Short(payload, etag='"v1"')
+    )
+    entry.open()
+    with pytest.raises(OSError, match="short range body"):
+        entry.read(100, 32)
+    assert Short.calls == 1
+    assert (100, 132) not in entry.ranges
+    Short.short = False
+    assert entry.read(100, 32) == payload[100:132]
+    assert Short.calls == 2
+
+
 def test_an_object_without_validators_is_not_read_partially(tmp_path):
     """Same size is no proof of the same content (review M3)."""
     cache = RangeCache(tmp_path / "nv", budget=1 << 30)
@@ -496,32 +528,26 @@ def test_an_object_without_validators_is_not_read_partially(tmp_path):
         weak.open()
 
 
-def test_a_same_second_last_modified_is_not_trusted_after_the_ttl(
-    tmp_path, monkeypatch
-):
-    import email.utils
-
-    # "Within the second of the caching": a little ahead of the clock, so a
-    # slow (loaded) run cannot push the caching more than a second past it.
-    now = email.utils.formatdate(time.time() + 2, usegmt=True)
-    old = email.utils.formatdate(time.time() - 3600, usegmt=True)
-    for last_modified, kept in ((now, False), (old, True)):
-        root = tmp_path / ("lm-" + str(kept))
-        source = _MemorySource(
-            _blob(300_000), etag='W/"w"', last_modified=last_modified
+def test_last_modified_alone_never_pins_cached_ranges(tmp_path):
+    """Same size and the same Last-Modified, with no ETag, counted as the
+    same object: a 100800-byte body switched from a 300x300 primary (OLD at
+    95040) to a 10x10 primary (NEW at 5760) kept the old prefix and took
+    the new tail. Only a strong ETag pins cached ranges."""
+    lm = "Tue, 15 Nov 1994 12:45:26 GMT"
+    old = range_fetch.SourceStat(100800, None, lm)
+    assert not old.same_version(range_fetch.SourceStat(100800, None, lm))
+    v1 = range_fetch.SourceStat(100800, '"v1"', lm)
+    assert v1.same_version(range_fetch.SourceStat(100800, '"v1"', lm))
+    assert not v1.same_version(range_fetch.SourceStat(100800, '"v2"', lm))
+    # A CDN that drops the ETag on a ranged answer pinned to it.
+    assert v1.same_version(range_fetch.SourceStat(100800, None, lm))
+    for etag in (None, 'W/"w"'):
+        source = _MemorySource(_blob(100_800), etag=etag, last_modified=lm)
+        entry = RangeCache(tmp_path / f"lm-{etag is None}", budget=1 << 30).entry(
+            source
         )
-        entry = RangeCache(root, budget=1 << 30).entry(source)
-        entry.open()
-        entry.ensure([(200_000, 210_000)], gap=0)
-        monkeypatch.setattr(range_cache, "range_cache_ttl", lambda: 0.0)
-        # A rewrite within the same second: same size, same validators.
-        source.data = _blob(300_000, seed=9)
-        again = RangeCache(root, budget=1 << 30).entry(source)
-        again.open()
-        assert ((200_000, 210_000) in again.ranges) is kept
-        if not kept:
-            assert again.read(200_000, 100) == source.data[200_000:200_100]
-        monkeypatch.undo()
+        with pytest.raises(range_cache.PartialUnsupported, match="ETag"):
+            entry.open()
 
 
 def test_offline_mode_refuses_pooled_range_requests(server, tmp_path, monkeypatch):
@@ -619,3 +645,26 @@ def test_open_stream_serves_a_span_up_to_the_largest_piece_whole(
     hits = range_server.settled_log(log)[before:]
     assert all(h[4] == "bytes=0-" for h in hits)
     assert entry.read(0, len(blob)) == blob
+
+
+def test_a_new_entry_is_never_validated_by_the_machine_uptime(tmp_path, monkeypatch):
+    """With TTL 86400 on a machine up for less than a day, a new entry's
+    unset validation clock (0) read as "validated uptime seconds ago": an
+    index validated 200000 s ago returned AAAAAAAAAAAAAAAA after the object
+    changed to etag v2 and bytes B."""
+    import json
+
+    root = tmp_path / "ttl"
+    source = _MemorySource(b"A" * 100_000, etag='"v1"')
+    entry = RangeCache(root, budget=1 << 30).entry(source)
+    entry.open()
+    entry.ensure([(0, 16)], gap=0)
+    raw = json.loads(entry.index_path.read_text())
+    raw["validated"] = time.time() - 200_000
+    entry.index_path.write_text(json.dumps(raw))
+    source.data, source.etag = b"B" * 100_000, '"v2"'
+    monkeypatch.setattr(range_cache, "range_cache_ttl", lambda: 86400.0)
+    monkeypatch.setattr(range_cache.time, "monotonic", lambda: 1000.0)
+    again = RangeCache(root, budget=1 << 30).entry(source)
+    again.open()
+    assert again.read(0, 16) == b"B" * 16

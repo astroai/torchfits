@@ -14,10 +14,12 @@ from collections.abc import Sequence
 from typing import Any, Optional, Union
 
 from torchfits import _posix
+from torchfits._int_codes import CODE_BITPIX, CODE_RANGE, CONVENTION_OFFSET, INT64_MIN
 
 __all__ = ["write_subset"]
 
 _STORAGE = {8: "u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
+_BITPIX_CODE = {bits: code for code, bits in CODE_BITPIX.items()}
 _ONES = 0xFFFFFFFF  # the 32-bit ones'-complement sum works modulo 2**32 - 1
 
 
@@ -32,15 +34,30 @@ def _card_value(cards: Sequence[str], key: str) -> Optional[str]:
     return None
 
 
-def _number(cards: Sequence[str], key: str, default: Any) -> Any:
-    """A numeric card's value: an exact int when it is written as one."""
-    text = _card_value(cards, key)
-    if text is None or text == "":
-        return default
-    try:
-        return int(text)
-    except ValueError:
-        return float(text.replace("D", "E").replace("d", "e"))
+def _read_scale(cards: Sequence[str]) -> tuple[float, float, Optional[int]]:
+    """``(BSCALE, BZERO, BLANK)`` as the image read applies them.
+
+    CFITSIO parses the three when it opens the HDU (ffgphd), each card over
+    the one before it, so the last card of a name counts. BSCALE and BZERO
+    are bare numbers (``scale_card_number``: a logical, a quoted string or a
+    complex pair counts as 1 or 0, an empty value as 0); BLANK counts only
+    as an integer.
+    """
+    from .._hdu.dataview import scale_card_number
+    from ..header_parser import _split_value_comment, _type_value
+
+    values: dict[str, Any] = {}
+    for card in cards:
+        key = card[:8].rstrip()
+        if card[8:9] == "=" and key in ("BSCALE", "BZERO", "BLANK"):
+            values[key] = _type_value(_split_value_comment(card[9:])[0], key)[0]
+    scale = []
+    for key, default in (("BSCALE", 1.0), ("BZERO", 0.0)):
+        number = scale_card_number(values[key]) if key in values else None
+        scale.append(default if number is None else number)
+    blank = values.get("BLANK")
+    code = blank if isinstance(blank, int) and not isinstance(blank, bool) else None
+    return scale[0], scale[1], code
 
 
 def _sum32(buf: bytes) -> int:
@@ -78,6 +95,11 @@ def _stored_values(
     if kind == "b":
         arr = arr.astype(np.uint8)
         kind = "u"
+    if bscale == 0:
+        raise ValueError(
+            "BSCALE is 0: every pixel of this image reads as BZERO, so no value "
+            "can be written"
+        )
     trivial = bscale == 1 and bzero == 0
     if bitpix < 0:
         if trivial:
@@ -86,18 +108,18 @@ def _stored_values(
         return np.ascontiguousarray(values, dtype=storage)
 
     bits = abs(bitpix)
-    lo, hi = (0, 255) if bits == 8 else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
+    lo, hi = CODE_RANGE[_BITPIX_CODE[bits]]
     integral_offset = bscale == 1 and float(bzero).is_integer()
     if kind in "iu" and integral_offset:
         # Exact integer path: unsigned / int8 conventions, plain integers.
         zero = int(bzero)
-        if bits == 64 and zero == 2**63:
+        if bits == 64 and zero == CONVENTION_OFFSET["K"]:
             if kind == "i" and arr.size and int(arr.min()) < 0:
                 raise ValueError(
                     "values below 0 cannot be stored in this image "
                     "(BITPIX = 64, BZERO = 2**63 holds 0..2**64-1)"
                 )
-            raw = arr.astype(np.uint64).view(np.int64) ^ np.int64(-(2**63))
+            raw = arr.astype(np.uint64).view(np.int64) ^ np.int64(INT64_MIN)
             return np.ascontiguousarray(raw, dtype=storage)
         if arr.dtype == np.uint64 and arr.size and int(arr.max()) > 2**63 - 1:
             raise ValueError(
@@ -118,13 +140,16 @@ def _stored_values(
     phys = arr.astype(np.float64)
     codes = np.rint((phys - float(bzero)) / float(bscale))
     nan = np.isnan(codes)
-    if nan.any():
-        if blank is None:
-            raise ValueError(
-                "NaN values need a BLANK card to be stored in an integer image; "
+    if nan.any() and (blank is None or not lo <= blank <= hi):
+        # A BLANK no stored code can equal marks no pixel to the read.
+        raise ValueError(
+            "NaN values need a BLANK card to be stored in an integer image; "
+            + (
                 "this HDU has none"
+                if blank is None
+                else f"this HDU's BLANK = {blank} is outside its stored range"
             )
-        codes[nan] = blank
+        )
     valid = codes[~nan]
     # ``hi + 1`` (a power of two) is exact in float64 where ``hi`` is not:
     # 2**63 compares equal to float(2**63 - 1) and would wrap on the cast.
@@ -135,7 +160,13 @@ def _stored_values(
             "values do not fit this image's stored range after inverse scaling "
             f"(BITPIX = {bitpix}, BSCALE = {bscale}, BZERO = {bzero})"
         )
-    return np.ascontiguousarray(codes.astype(np.int64), dtype=storage)
+    codes[nan] = 0
+    stored = codes.astype(np.int64)
+    if nan.any():
+        # BLANK goes in after the cast: float64 holds no 64-bit code above
+        # 2**53 exactly, and 2**63 - 1 would wrap.
+        stored[nan] = blank
+    return np.ascontiguousarray(stored, dtype=storage)
 
 
 def _placement(
@@ -214,10 +245,11 @@ class _Target:
         self.bitpix = _int_card(cards, "BITPIX")
         if self.bitpix not in _STORAGE:
             raise ValueError(f"HDU {hdu!r} has an invalid BITPIX ({self.bitpix})")
-        self.bscale = _number(cards, "BSCALE", 1)
-        self.bzero = _number(cards, "BZERO", 0)
-        blank = _number(cards, "BLANK", None)
-        self.blank = int(blank) if isinstance(blank, int) else None
+        # The pixels follow any PCOUNT parameter values, where every reader
+        # (and CFITSIO) reads them.
+        self.data_start += max(0, _int_card(cards, "PCOUNT")) * abs(self.bitpix) // 8
+        # The scale the read applies, which the stored values must invert.
+        self.bscale, self.bzero, self.blank = _read_scale(cards)
         self.has_datasum = header_has_card(raw, "DATASUM")
         self.has_checksum = header_has_card(raw, "CHECKSUM")
         datasum = _card_value(cards, "DATASUM") if self.has_datasum else None
@@ -336,14 +368,12 @@ def write_subset(
 
     See ``torchfits.write_subset`` for the contract.
     """
-    import re
-
+    from .._compression import sniff
     from ._file_ops import _atomic_replace_target
-    from .paths import guard_write_path
+    from .paths import guard_edit_path, has_url_scheme
 
-    path = os.fspath(path)
-    guard_write_path(path)
-    if re.match(r"^\s*[A-Za-z][A-Za-z0-9+.-]*://", path):
+    path = guard_edit_path(os.fspath(path))
+    if has_url_scheme(path):
         raise ValueError(
             f"write_subset updates local files in place; {path!r} is a URL"
         )
@@ -351,11 +381,10 @@ def write_subset(
         raise IsADirectoryError(path)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"No such FITS file: '{path}'")
-    with open(path, "rb") as fh:
-        magic = fh.read(3)
-    if magic[:2] == b"\x1f\x8b" or magic == b"BZh":
+    wrapper = sniff(path)
+    if wrapper is not None:
         raise ValueError(
-            f"'{path}' is gzip/bzip2-compressed as a whole; its pixels cannot be "
+            f"'{path}' is {wrapper}-compressed as a whole; its pixels cannot be "
             "updated in place. Decompress it first, or read, edit and write a "
             "new file."
         )

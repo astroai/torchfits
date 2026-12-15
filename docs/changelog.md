@@ -7,8 +7,785 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.4.1rc1] — 2026-12-12
+
+### Changes from 1.4.0
+
+1.4.1 fixes the bugs found by a full audit of 1.4.0 and by independent
+reviews of those fixes: 383 fixes, 358 of them with a test shown to fail
+without the fix. The public API is unchanged but for three additions,
+listed under **Added**. Some reads and writes of valid files now give
+different values, dtypes or cards. Those changes are listed under
+**Results that change** below.
+It bundles CFITSIO 4.7.0, as 1.4.0 did, with 43 local patches (37 in
+1.4.0); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
+
+### Results that change
+
+- ASCII table fields are typed by their width, as CFITSIO does: `Iw` is
+  int16 up to 4 digits, int32 up to 9 and int64 beyond, and wide `Fw.d` and
+  `Ew.d` fields are float64. `I10` and wider fields, read as int32 before,
+  read as int64, exactly: CFITSIO's converter summed the digits in a double
+  (1234567890123456789 read as 1234567890123456768). `F`, `E` and `D`
+  fields read as the float nearest the number they spell, where CFITSIO's
+  converters could be 2 ulps off (`-2.03D+02` read as -202.99999999999997),
+  and floats written to an ASCII table are `E24.16` (float64) or `E16.8`
+  (float32), which give every value back; `E25.15` and `E15.7` did not.
+  The schema and empty reads, which typed a field by its binary-table code,
+  now agree with full reads.
+- `TSCALn` and `TZEROn` on an ASCII field are a plain linear map, whatever
+  their values: `table.read` returns float64, as tensor reads did. 1.4.0 read
+  an `I4` field under `TZERO = 32768` as a uint16, an `I5`–`I9` field under
+  2^31 as a uint32 (`I20` under 2^63 as a uint64), and wider fields under
+  32768 as a uint16 that wrapped values past 65535. Integers beyond 2^53 in
+  magnitude are refused for ASCII tables, which CFITSIO stores through
+  float64.
+- Integer images with an unsigned offset (`BZERO` of 32768, 2^31, 2^63 or
+  -128) and an integer `BLANK` read as float with NaN at the blank pixels.
+  `BLANK` is compared with the stored code. Previously the blank pixel came
+  back as a valid unsigned value.
+- An image's null code is its last `BLANK` card, as CFITSIO and astropy
+  read it, and only when that card holds an integer. 1.4.0 decided from the
+  first card: `BLANK = 'x'` then `BLANK = 2` kept the 2s, and `BLANK = 2`
+  then `BLANK = 'x'` read as float with nothing nulled.
+- `TFORM U` columns read as uint16 and `TFORM V` columns as uint32 on
+  every path, and filters compare them unsigned: 1.4.0 read 40000 in a `U`
+  column as -25536. `PU`, `PV` and `PW` cells read as uint16, uint32 and
+  uint64; 1.4.0 read `PV` cells as float32 and refused `PU` cells.
+  `TFORM S` columns read as the int8 bytes they store, and filters compare
+  them as int8. `1PK` columns with `TZERO = 2**63` read as uint64, like
+  fixed `K` columns.
+- Variable-length columns with an offset convention read in their integer
+  dtype (`1PB` with `TZERO = -128` as int8, `1PI` with 32768 as uint16,
+  `1PJ` with 2^31 as uint32), not float64. int8 variable-length cells are
+  written with `TZERO = -128` and read back signed; 1.4.0 stored them as
+  uint8, so -1 read back as 255.
+- A `BSCALE` or `BZERO` that is no number (`BSCALE = F`, a quoted `'2.0'`)
+  is read as CFITSIO reads it on every path: it counts as 1 or 0, and the
+  other card still applies. 1.4.0 applied `BZERO` on some paths only.
+- Headers: `read_header`, `open()` and `read(..., return_header=True)` map
+  every card alike. A repeated keyword keeps its first value everywhere, an
+  unquoted `+inf` or `nan` stays text, HIERARCH values are typed the same on
+  every path, `COMMENT =` cards are commentary and a `CONTINUE=` card is a
+  value card, as in CFITSIO. `read_keys` returns what `read_header` returns
+  for every key, `read(..., fast_header=False)` returns the same typed
+  header as the default, and every writer writes a repeated keyword with
+  the first value, the one `read_header` shows. Every writer takes the
+  `KEY_COMMENT` entries of a header from `read(..., return_header=True)`
+  back as the comments of their cards, and drops the entry of a card it
+  drops; 1.4.0 wrote each as a `HIERARCH KEY_COMMENT` card. A repeated `BSCALE` or
+  `BZERO` scales an image by the card CFITSIO and astropy apply (the last,
+  or the first in a tile-compressed image); 1.4.0 read the image with the
+  first. `DataView.dtype`, the image metadata, the header transforms and
+  copies of the image use the same card, and copies and random groups null
+  pixels by the last of a repeated `BLANK`, as reads do.
+- Writes: a `header=` that declares axes (`NAXIS` > 0, as a header copied
+  from an image with `read_header` does) given for an HDU with no data,
+  such as the `TensorHDU(header=Header())` primary of a list, raises
+  `ValueError`, as that HDU's own header did in 1.4.0. 1.4.0 wrote the list
+  form as an empty HDU with the other cards, and failed on an `HDUList`
+  with "No file handle available". Drop the `NAXIS` cards to write such a
+  header on an empty HDU.
+- Table writes: a `TZEROn` card in `header=` is the offset of an int8 or
+  unsigned column of a binary table on every table writer, as a schema
+  `bzero` is. The column stores `value - TZERO`, so uint16 under
+  `TZERO1 = 0` is written as `J` and reads back as int32 with the same
+  values. 1.4.0's `table.write` kept the card but stored the values
+  shifted, so 32768 read back as 0, and `table.writer`, `write(dict)` (a
+  list of tables with `compress=` too), `HDUList`, `insert_hdu` and
+  `replace_hdu` dropped the card, so the column read back as uint16. A
+  header that also gives the column's `TFORMn`, as one read from a file
+  does, describes the column as it was stored: its `TZEROn` is no offset,
+  and the column is stored with its own dtype's convention, as 1.4.0 did on
+  every writer but `table.write`. A `TZEROn` on any other column is
+  dropped, as 1.4.0 did in binary tables; ASCII tables drop it too, where
+  1.4.0 kept it and read the column back offset by it.
+- Table writes: a header that names its columns (`TTYPEn`, as one read
+  from a file does) annotates the written columns of those names on every
+  table writer: the `TUNITn`, `TNULLn`, `TDISPn`, `TZEROn` and other column
+  cards of a header column go to the written column of its name, in column
+  order, and those of a named column not written are dropped. Every
+  `TTYPEn` names a column, past the header's `TFIELDS` too. 1.4.0's
+  `table.write`, `table.writer` and `torchfits.write` gave the cards by
+  position, so a subset or reordered table took another column's cards:
+  under the source's `TNULL1 = 7`, the valid 7s of the column written first
+  read back as null. `HDUList`, `insert_hdu` and `replace_hdu` dropped the
+  cards of a column not written in its place, and `TableHDU.to_fits` those
+  of a column named past `TFIELDS` or not named at all. A renamed column no
+  longer takes the cards of its old name: rename its `TTYPEn` in the header
+  too, or use `TableHDU.rename_column`. A card of a column the header does
+  not name (`TUNIT3` with no `TTYPE3`) still annotates the written column
+  in its place, unless that column is another header column's by name, and
+  so does every card of a header without `TTYPEn` cards.
+- Table writes: a header's `TNULLn` is written only where it is still the
+  null the column is stored with. A `schema=` null, and the null
+  `table.writer` picks for a column with nulls, win over it; a binary
+  table's floating-point column takes none; and a header that gives the
+  column's `TFORMn` (one read from a binary table) keeps it only on a
+  column stored with that type and cell, under that `TZEROn`. 1.4.0 wrote
+  the card over whatever column took the name: an `int16` column's
+  `TNULL1 = -1` made a valid -1 null in an `int32` or float column written
+  in its place (`HDUList`, `insert_hdu` and `replace_hdu` dropped it when
+  the `TFORMn` changed), and `table.writer` stored its nulls as -32768
+  under the header's -1. A binary table takes an ASCII table header's
+  `TNULLn` only when it is an integer, and an ASCII table drops the card
+  of a header integer column written as a floating-point field.
+- ASCII tables: a null field reads as
+  a null from `table.read`, `table.scan` and `where=`, and from
+  `read_torch` as NaN in a floating-point column and, in an integer one,
+  as the `TNULLn` when the column's dtype holds it, else the dtype's
+  minimum. 1.4.0 read whatever the cell's memory held, which changed from
+  run to run. A field is null when its text, leading and trailing blanks
+  aside, is the `TNULLn`'s, or, in an `Iw` field whose `TNULLn` is an
+  integer of the field's dtype, when it holds that integer. CFITSIO's
+  prefix match (`TNULLn = '-9'` made `-99` null) is not used.
+- Table writes: a null the input marks -- a masked element, None,
+  `pandas.NA` or an Arrow null, also inside a variable-length cell, and NaN
+  for an integer column -- is written as its column's null on every table
+  writer, column write and row mutation: the `TNULLn` of an integer column
+  (picked when the column has none), NaN in a floating-point cell (in both parts of a
+  complex one), the logical null (byte 0) in a logical column, blanks in a
+  string one, and the `TNULLn` text in an ASCII table. 1.4.0 wrote a masked
+  element as its hidden value, `pandas.NA` among strings as `'<NA>'`, a NaN
+  for a `J` column as -2147483648 whatever its `TNULLn`, and a column of
+  nulls only under a `J`, `K`, `B`, `E` or `D` format as zeros. A binary
+  table's `TNULLn` is written as an integer (`'-5'` as -5), and the HDU
+  rewrites keep the `TNULLn` of a `Q`-descriptor column and of a
+  tile-compressed table's columns, which 1.4.0 dropped.
+- Table writes check values against their column before anything is
+  written, and raise `ValueError` naming the column. A list of Python
+  integers is int64 when int64 holds them, else uint64 (stored under
+  `TZERO = 2^63`): 1.4.0 wrote `[1, 2**64 - 1]` as float64, rounding it.
+  A value an integer column cannot hold raises (1.4.0's `replace_column`
+  stored 2^63 as -2^63 in a `K` column); a fraction an integer column drops
+  warns. A value of another kind than the format's (text under `J`, a
+  number under `A`) raises, and so do a `schema=` key torchfits does not
+  know and a setting given under both its names with different values;
+  1.4.0 ignored them, and
+  wrote some of those values wrong. int8 and unsigned data in a column the
+  caller scales (`bscale` other than 1, or a fractional `bzero`) are stored
+  as given: 1.4.0 shifted them by their offset convention before the scale
+  (uint16 `[100, 1]` under `bscale = 2` read back as `[-32568, -32766]`).
+  A byte matrix (a string column as `read_torch` returns it) under a
+  character format is written as text; 1.4.0 wrote it as a `wB` byte
+  column. A table with two columns of one name raises: 1.4.0 kept the
+  last Arrow column of the name and joined pandas' into one vector column.
+  A string array of two or more dimensions under an `A` format narrower
+  than its cells gives each element its share of the format, under a
+  `TDIM` that says so, and raises when a string does not fit that share;
+  1.4.0 wrote the cells under a larger `TDIM` and lost every element past
+  the first. `replace_column` types a list of NumPy scalars for the column
+  it goes into, as a list of the numbers they hold: 1.4.0 took
+  `[np.uint16(1), ...]` as uint16 values, which put `TZERO = 32768` on an
+  `E`, `D` or `J` column (read back as float64) and failed on a `B`
+  column, and made a `B` column signed under int8 scalars.
+- Table writes: `quantize=` leaves an integer column with nulls alone, as
+  it does one without (`Integer columns are left alone`); naming one in
+  `quantize=` raises `TypeError`. 1.4.0 packed one given in a pandas
+  DataFrame or an Arrow table into int16 under a scale, rounding its
+  values (2000000000 read back as 1994370370.37).
+- An offset-convention `TZEROn` (32768 on `I`, 2^31 on `J`, 2^63 on `K`,
+  -128 on `B`) makes an unsigned or int8 column only under a `TSCALn` of
+  exactly 1, as CFITSIO reads it: `TSCAL1 = 1.000001` is a scaled column,
+  read as float64. 1.4.0 read it as uint16 and dropped the scale.
+- Paths: a name with leading spaces reads, writes and edits the one file
+  CFITSIO opens. 1.4.0 read `x.fits` for `" x.fits"`, while writers
+  created a file whose name began with the spaces. Edits open a plain local
+  name as reads do: 1.4.0 edited `x.fits` for `"x.fits "`, `"file:x.fits"`
+  and `"x.fits+1"` (HDU 1 of it for the last).
+- Data loading: `fits_collate_fn(pad=True)` pads in the samples' promoted
+  dtype. A multiband flux with an integer band wider than 2 bytes is
+  float64, so large integers stay exact. `FitsCubeDataset` and
+  `FitsCubeIterableDataset` take `slice_index` / `spectral_slice` before
+  `transform=` runs, so the transform sees the item they return; 1.4.0
+  transformed the whole cube first, so a per-channel normalisation used
+  every channel's statistics. An ivar or mask companion without the
+  spectral axis, an image every plane shares, is returned whole; 1.4.0 cut
+  it like the cube, so `slice_index=2` gave the weights of image row 2.
+- Transforms: `lupton_rgb` computes bands given as lists or Python numbers
+  in float64, as documented, and returns float64; 1.4.0 used float32.
+- Files cut short: a file that ends inside the fill after its last data
+  unit holds every byte its headers declare, and it reads on every path;
+  1.4.0 failed on its small float images, scaled images and cutouts with
+  `RuntimeError` (`status=108`) (#296). A table whose data unit is cut short
+  raises `TruncatedFITSError` naming the HDU, as a cut image does; it is
+  still a `RuntimeError`. A cutout of a tile-compressed image cut inside its
+  tiles raises it too, as an uncompressed cutout does; 1.4.0 returned the
+  tiles the file still held. A read retried through an open handle after a
+  read failed, as on a file rewritten in place, reads the file again; 1.4.0
+  could return the bytes the failed read left, without an error. An edit
+  made in place that fails on such a read, or partway through a long write
+  (a full disk), changes only the bytes it wrote before the failure; 1.4.0
+  could also overwrite the rest of the 2880-byte record it failed in when
+  it closed the file. An edit made in place (`update_header`,
+  `write_checksums`, row and column edits) of an HDU whose data unit is cut
+  short raises `TruncatedFITSError` and changes nothing; 1.4.0 made the
+  edit, or raised, and could write zeros for the missing bytes, out of
+  place, when it closed the file: a cut table then read without an error,
+  with zeros for the rows it had lost.
+
+### Highlights
+
+- Tables: Fixed TNULL and bit-column handling, time-column references
+  (`TIMEOFFS`, `DATEREF` leap seconds, split `MJDREF`/`JDREF`), cut
+  compressed heaps, and `THEAP` checks. Fixed variable-length int8, ASCII
+  `uint16`/`int8` widths, and None or zero-size strings on write. Schema
+  repeats that differ from the payload are now refused. Row updates keep
+  Python ints beyond int64 exact and check a binary `I8` column as int16.
+  A caller's `TZERO` holds for every batch of a table stream and for int8
+  variable-length cells, and `insert_column` takes int8 and unsigned columns
+  into ASCII tables as `table.write` does. `uint16`, `uint32` and `uint64`
+  variable-length cells are written with their offset conventions, and
+  `table.writer` honours a header `TZEROn` as `table.write` does. Table
+  streams check every variable-length cell of every batch against the
+  column's dtype; 1.4.0 checked the first non-empty cell, so 2.5 was stored
+  as 2 in an `int16` column. Row edits round scaled integer cells as
+  `table.write` does and take read-only NumPy arrays and Arrow columns. A
+  table HDU read from a file keeps its string columns when written again,
+  and an all-null Arrow list column is written as variable-length cells.
+- Headers: Indented cards, LONGSTRN continuations, complex values with `D`
+  exponents, high-bit bytes and card comments are read as FITS defines them.
+  `KEY_COMMENT` entries hold the comment of the card the mapping shows, and
+  `torchfits probe` reads a remote header as `read_header` does.
+- Images and HDUs: `.fits.gz` images are read through CFITSIO, not as gzip
+  bytes. Random groups now follow the image dtype and BLANK rules and can be
+  written with zero groups. `write(compress="NONE")` is a plain write.
+  `TensorHDU` dtypes and chunks match `to_tensor`. A mapped file that
+  shrinks raises instead of crashing with SIGBUS. An image with
+  random-groups parameters is checked for truncation with them counted, and
+  its remote cutouts and `write_subset` boxes start after them.
+  `write_subset` inverts the scale the read applies, whatever form the
+  `BSCALE`, `BZERO` and `BLANK` cards take, and stores NaN only as a
+  `BLANK` the read can null; 1.4.0 wrapped an out-of-range `BLANK` to a
+  number.
+- Compressed files: An edit that rewrites a `.fits.bz2` file keeps it
+  bzip2-compressed; 1.4.0 wrote plain FITS under the `.bz2` name.
+  `stage(decode="fits")` and `cache_layout="fits"` accept bzip2 files.
+  In-place edits (`write_subset`, `update_header` and row edits) refuse every
+  whole-file compression with a `ValueError` naming it, and reading a zip,
+  pack or LZH file names the compression in its error. Header transforms
+  normalize a tile-compressed image by its `ZBITPIX`, not its table's
+  `BITPIX` of 8.
+- Paths and remote reads: A name is read as CFITSIO reads it: leading spaces
+  are skipped, a tab is part of the name, at most one `!` replaces a file,
+  and only a leading scheme makes a URL (`d/http://x.fits` is a local file);
+  a URL after leading spaces is read as that URL. A `/` inside a filter
+  section is part of the filter, so `t.fits[1][X/2 > 3]` reads `t.fits`.
+  Caches follow the file CFITSIO opens, and every export refuses a leading
+  `!`. Fixed `file:` URLs and filtered names. Range reads now refuse short or
+  invalid bodies, pin cached ranges to strong ETags only, and keep
+  object-store and VOSpace credentials, version ids and signed query
+  parameters intact. Staged and cached copies compare mtimes to the
+  nanosecond and include ctime in the file identity, so `stage()` copies a
+  source again when a file with the same size and mtime takes its place.
+  Editors open `"!x.fits"` as a file of that name, as CFITSIO does, and
+  `table.writer(compress=...)` checks its target like every writer. A
+  DataLoader worker forked during a VOSpace transfer no longer deadlocks.
+  A `vos:` or `vault:` transfer, or its node lookup, that makes no progress
+  for `TORCHFITS_HTTP_TIMEOUT` seconds is abandoned and retried; the vos
+  client's dropped connections, timeouts and `5xx` answers are retried and
+  raise `TransientFetchError` naming the host, a missing node raises
+  `FileNotFoundError` and a refused credential `SourceAuthError`, and a
+  failed transfer resumes on the next attempt (#290).
+- Data loading and transforms: A uint16 band stacks beside int16 and uint8
+  bands. Fixed multiband EXTVER selection, image companions, cutouts, labels
+  from named HDUs, uint4 batches, masked complex data, DQ bits, Lupton RGB
+  shapes and weighted interquantile scaling. `FITSHeaderScale` and
+  `FITSHeaderNormalize` read `BSCALE` and `BZERO` as the image read does.
+  Inverse-variance weights and the log and arcsinh stretches are computed in
+  float64, so large float32 values no longer overflow. Outputs keep their
+  input dtype. A dataset fetches again a cached copy that another program
+  cut short in place, instead of failing on it until it is removed (#298).
+- CLI: `transform` and `arith` keep int64 pixels exact. `diff`, header
+  output, cutouts of scaled images, `setkey`, `compress`/`decompress`
+  output names, cache pruning and DATASUM checks of cache entries are fixed.
+  `cache verify` judges an entry by its source, so `--remove` keeps good
+  copies of non-FITS files and catches a zeroed `x.fits.gz` or `x.fits.fz`.
+  `probe` reports a missing `vos` package before it starts a worker.
+- Build and release tooling: A source build in a conda or pixi environment
+  with a compiler from outside it loads the environment's libstdc++, not an
+  older system one. The sdist, wheel-matrix and changelog checks are
+  stricter, and stable docs publish from the release commit.
+- Performance: ASCII tables are read a row block at a time and converted as
+  CFITSIO does. Binary-table row windows are read in 128 KiB tiles. A list
+  of HDUs is read with one open under `mmap="auto"`. Read-only files on
+  Lustre, CephFS and NFS are read through `pread` read-ahead windows instead
+  of stdio's 8 KiB buffer: a tile-compressed image takes tens of read calls
+  instead of about one per tile, and reads no more bytes. Data loader
+  workers send a batch's small tensors in one buffer and stack large ones in
+  shared memory. VOSpace clients are pooled, and small local files are
+  staged without a lock or sidecar each. A table stream extends its table
+  once per batch: with a variable-length column first, 200,000 cells took
+  24 s in 1.4.0 and take 2 s now. `read_header` and `open()` parse a header
+  20 to 30% faster: each card is typed once. A string column is written
+  without a cast per cell: a 2000-row table write with one string column
+  took 0.60 ms in 1.4.0 and takes 0.35 ms now. Writes check each header card
+  and column at the write boundary, so a 2000-row numeric table write takes
+  about 30 µs more than in 1.4.0, about 60 µs more with a `header=`.
+
+The [upgrade guide](compatibility.md#upgrading-from-140) describes the
+results that change. The benchmark evidence for this release is published in
+[torchfits-harness](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md).
+
+### Added
+- header: Read a tile-compressed image's own header with read_header(decompress=True)
+- transforms: Convert uncertainty planes with ivar_from and sigma_from
+- threads: Cap native threads per process with set_num_threads
+
+### Performance
+- staging: Copy small filesystem files without a lock or sidecar each
+- remote: Pool VOSpace clients instead of making one per file
+- table: Read ASCII table rows at once and convert them as CFITSIO does
+- table: Read binary-table row windows in 128 KiB tiles
+- table: Gather logical columns without a branch per byte
+- Read a list of HDUs with one open under mmap="auto"
+- data: Carry a batch's small tensors from workers in one buffer
+- data: Stack a worker's large batch tensors in shared memory
+- io: Skip the magic table for a file that is not compressed
+- io: Cache the offset convention of each column dtype
+- header: Test for a value card first in both text parsers
+- io: Read files on Lustre, CephFS and NFS through read-ahead windows
+- io: Keep read-ahead windows to the bytes a read needs
+- table: Extend a stream's table once per batch
+- table: Encode an ASCII numpy string column without a cast per cell
+  (numpy casts a `U` column to bytes one cell at a time: a 2000-row table
+  write with one string column took 0.60 ms in 1.4.0, 0.35 ms now)
+- write: Find a header keyword without a scan of every card
+- write: Find header keywords in one pass over the keys
+- table: Skip the written-name fold of a header spelled as written
+- write: Replay a header in one pass unless a keyword has two spellings
+- table: Look up a stream's header TZEROn once, not per batch
+- write: Merge a header's keyword spellings in the replay's one pass
+- table: Realign only a header's column cards, in column order
+- write: Build the write boundary's header without parsing cards
+- table: Name a header's columns once a table write
+- write: Type list and string columns by the set of their item types
+- table: Read ASCII float fields without strtod where exact
+
+### Docs
+- architecture: Describe the ASCII-table row read
+- io: Document the two trailing-byte rules of the HDU walkers in one place
+- write: Put the write-open retry comment above open_fits_for_write
+- cli: Correct the -e, -o and --out-dir rows for each command
+- transforms: State the proxy zscale limits as median ± 1.4826 × MAD / contrast
+- tables: A scaled TNULL cell is a null from table.read, NaN from read_torch
+- extern: Give BAD_NAXES its status code 213 in UPSTREAM.md
+- data: Correct FitsMultiBandDataset mmap default and ivar_hdu arity
+- compatibility: Drop unmeasured RSS and warm-epoch figures
+- performance: Drop unmeasured RSS figures and fix the where= window size
+- paper: Start the JOSS paper
+- table: Describe int8 and unsigned variable-length cells
+- io: List the convention dtypes random groups are written with
+- tables: Name the dtypes the unsigned and signed-byte codes read as
+- compatibility: Add the upgrade notes for 1.4.0 to 1.4.1
+- paper: Update the JOSS paper's counts and AI disclosure
+- paper: Count the tests of the 1.4.1 suite
+- paper: Give the software references a year, a version and a link
+- readme: Add an edge-docs badge and trim the wheel line
+- assets: Ship KaTeX's MIT licence beside the vendored copy
+- guides: Correct where=, codec, open() and install claims
+- api: Fix stale table and remote-cache reference details
+- ml: Correct data/transform API details and ML example notes
+- api: Correct core I/O reference and 1.4.1 upgrade notes
+- Correct the GPU fallback, retry and GZIP_1 notes
+- examples: Correct claims, add data credits, fix MaNGA H-alpha
+- examples: Credit the gallery images and name their scripts
+- dev: Correct architecture, release and CLI pages
+- release: Merge the release PR with a merge commit
+- dev: Give macOS the CPython 3.15 cell in the build-script notes
+- api: Correct five docstrings that misstated behaviour
+- hdu: Say that an HDU reads a dict or list header when it is built
+- hdu: Note that an empty Header given to an HDU is replaced
+- write: Say that compress= leaves a table HDU uncompressed
+- table: Say how a header TZEROn offsets a column
+- tables: Say where a header's column cards and TZEROn go
+- tables: Say where a header's unnamed column cards go
+- tables: Say how to give an offset under a header with TFORMn
+
 ### Fixed
+- io: Read a file cut inside its last fill through CFITSIO's buffers (#296)
+- io: Report end of file for a byte past a file cut inside its last record
+- io: Read a record again after a failed read instead of serving stale bytes
+- io: Stop a failed write from rewriting the record it failed in
+- io: Make the write after a failed one seek to its record
+- io: Edit in place a file that ends inside a 2880-byte record
+- io: Refuse an edit in place of a data unit cut short
+- table: Raise TruncatedFITSError for a cut table data unit
+- io: Check a compressed cutout against its table's extent
+- data: Fetch again a cached copy cut short in place (#298)
+- remote: Bound vos transfers and type their transient errors (#290)
 - docs: Publish stable docs from the release commit when its tag is not visible yet
+- paths: Decode file URLs once, in file_url_local_path
+- transforms: Square the delta-method ivar slope in float64
+- cli: Check DATASUM in zipped cache entries too
+- io: Check truncation from any HDU selector in Metadata.num_hdus
+- write: Strip the clobber prefix of a literal name like every caller
+- table: Resolve an integer column's range once in the coercion check
+- hdu: Read random groups with the integer-BLANK image rule
+- io: Do not count one trailing byte as a cut-off HDU header
+- table: Range-check an ASCII Iw field by its width, not as int16
+- data: Read a spectrum label_key from the selected named HDU
+- header: Sanitize card comments in read_header_dict
+- transforms: Compare TNullToNan sentinels with stored codes
+- header: Blank a high-bit header byte instead of deleting it
+- table: Type ASCII fields by their width in schema and reader
+- io: Number HDUs from the one a filtered name opened
+- io: Raise instead of SIGBUS when a mapped image file shrinks
+- io: Check an HDU selector's file for a truncated header too
+- io: Read a filter section that has trailing whitespace
+- table: Read TFORM V as a 4-byte unsigned field
+- io: Read a handle's raw uint8 image from the file it opened
+- write: Handle CFITSIO's '!' prefix in one place
+- table: Read the blocks of a cut compressed heap that are present
+- table: Drop cached metadata when a native stream writer closes
+- io: Pin cached remote ranges to a strong ETag only
+- io: Treat '://' as a URL only when a scheme starts the path
+- table: Scale integer payloads of a 'K' column exactly
+- io: Raise when a range-cache fetch returns a short body
+- table: Name a column without a usable TTYPE with a free name
+- io: Keep a range-cache entry's never-validated clock unset
+- table: Bound a cut compressed table by the tiles a read decodes
+- table: Read and filter TFORM S bytes as stored int8
+- io: Apply the filename check to stream writers and generation lookups
+- table: Check a tile-compressed table's THEAP against its stored rows
+- data: Rescan a multiband file's EXTVER directory when it changes
+- table: Store variable-length int8 cells with TZERO = -128
+- cache: Compare a staged copy's mtime to the nanosecond
+- table: Keep time scales when an in-memory table goes to pandas
+- io: Include ctime in the header and gzip-index file identity
+- Read a .fits.gz image through CFITSIO, not the gzip bytes
+- Write random groups with zero groups
+- table: Parse a DATEREF leap second and a signed year
+- io: Keep one sizing GCOUNT when an HDU moves to or from the primary
+- table: Keep MJDREF and JDREF over half of a split reference
+- vos: Treat a negative VOSpace node length as unknown
+- table: Write ASCII uint16/int8 columns as wide-enough Iw fields
+- vos: Raise when a VOSpace range body is cut short
+- io: Reject a negative GCOUNT in the FITS structure walk
+- vos: Key pooled VOSpace clients on VOSPACE_CERTFILE
+- table: Add TIMEOFFS to relative time columns
+- sources: Raise an object-store range error inside the object
+- sources: Match object-store status codes as whole numbers
+- interop: Keep a string column under to_arrow(vla_policy='drop')
+- io: Resolve file URLs to the local path they name
+- table: Take time keywords from the table HDU a name reads
+- table: Write zero-size string arrays without np.char.ljust
+- sources: Pass an object-store URL's versionId to every request
+- http: Send a URL with a malformed port through http_open
+- table: Refuse a schema repeat that differs from the payload's
+- http: Refuse a 206 range body shorter than its Content-Range
+- table: Write a None string element as a blank cell
+- table: Infer a 2-D uint8 column as bytes, not characters
+- header: Leave an unquoted +inf as text
+- sources: Keep URL userinfo out of an object-store bucket name
+- table: Keep an ASCII null string through a column rewrite
+- http: Do not cache the body of a 2xx other than 200 or 206
+- io: Resolve an HDU name by EXTNAME or HDUNAME in place edits
+- header: Keep a repeated keyword's first value in read(return_header=True)
+- read: Apply BLANK before the unsigned offset and store a value BLANK as its code
+- read: Check row_slice against the autodetected HDU
+- data: Require an image companion to have the image's shape
+- header: Do not read an indented card as a keyword
+- read: Do not replay a vos:/vault: read from a same-named local file
+- http: Read Content-Length as ASCII digits only
+- table: Trim blanks before trailing NULs on the ascii/utf-8 path
+- data: Select from_bands HDUs by EXTVER and by index when unnamed
+- errors: Keep the message of an errno-first FITSFormatError
+- header: Type HIERARCH values the same on every read path
+- table: Add a sliced child's offset when unnesting N-D cells
+- sources: Never write a resume record through a symlink
+- read: Autodetect the HDU of each file in a list read
+- transforms: Keep inverse-variance weights in float64
+- data: Refuse a bare tensor in a batch of labeled pairs
+- verify: Reject a binary TFORM with text after the type code
+- header: Read a complex pair with D exponents as complex
+- verify: Report a negative GCOUNT and walk past it
+- data: Pad a collated batch in the samples' promoted dtype
+- io: Refuse a .bz2 output name that ends in a space
+- sources: Decode a file URL's path in FileSource
+- header: Drop a LONGSTRN '&' that blanks follow inside the quotes
+- data: Read a staged cutout file after make_loader(stage=)
+- where: Keep a placeholder-spelled word out of literal binding
+- io: Keep an edited gzip file gzip when its name has no .gz
+- data: Refuse a cutout window that truncates to no pixel
+- transforms: Test DQ bits in the stored integer width
+- sources: Keep a signed URL's other query parameters as spelled
+- data: Read a string multi-band sample from its own path
+- table: Map write_ipc stream compression like the file path
+- data: Promote a wide integer band to float64 beside a float band
+- transforms: Keep a complex dtype in apply_mask
+- data: Pack a uint4 batch tensor by its bytes
+- transforms: Compute LogStretch and ArcsinhStretch in float64
+- stub: Declare read_header_dict as (keyword, value, comment) string triples
+- io: Strip every leading '!' and space before the URL scheme check
+- table: Write a RecordBatch to parquet without stream=True
+- sources: Strip whitespace around a URL before the scheme check
+- transforms: Require lupton_rgb bands of one shape
+- table: Reject a fractional schema TNULL in the native table writer
+- transforms: Center weighted InterquantileScale on the weighted median
+- transforms: Label forward and inverse output with the state it is in
+- release: Keep --python to abi3 wheels and wheel paths whole in the matrix
+- release: Read every torch requirement and the Name in wheel METADATA
+- vendor: Stop calling a patched tree unpatched when other-tag patches exist
+- release: Reject sonames, nested .git, and resolve .. in sdist links
+- release: Mask rc and stable versions as whole tokens on both sides
+- release: Read changelog headings dated with a hyphen or en dash
+- table: Read 'PK' columns with TZERO 2**63 as uint64
+- table: Keep the quantizer's TNULL and scale over caller header cards
+- hdu: Label a TensorHDU with the dtype to_tensor returns
+- table: Refuse a null inside an Arrow cell on row updates
+- transforms: Square the ivar factor in float64
+- quantize: Mark non-finite samples blank in quantize_int16_minmax
+- write: Honor a caller TZERO/BZERO of 0 on unsigned and int8 data
+- hdu: Count TensorHDU.chunks axes as to_tensor does
+- cli: Keep int32 and int64 pixels exact through transform
+- table: Ignore TNULL on bit columns
+- hdu: Give TableHDURef.materialize its own header copy
+- transforms: Zero a dict payload's ivar where the flux is blanked
+- hdu: Build a selected TableHDU's schema from the columns it holds
+- hdu: Write the kept row count to NAXIS2 after head and filter
+- core: Skip PCOUNT parameters in the parallel scaled image read
+- hdu: Make TableHDU.filter compare what table.read compares
+- cli: Do not scale a scaled VLA column twice in convert
+- table: Keep Python ints past int64 exact in row writes
+- cli: Keep arith exact for int64 pixels just past 2**53
+- cli: Drop BSCALE/BZERO from a cutout of a scaled float image
+- io: Make write(compress="NONE") the plain uncompressed write
+- table: Treat TSCAL 0 as a zero scale when checking row writes
+- header: Insert a multi-line HISTORY at a negative index in order
+- HDUList.validate notices a deleted random-groups source
+- transforms: Undo a zero-span FITSHeaderNormalize without dividing by zero
+- table: Stream J/TZERO 32768 and I/TZERO -32768 columns as scaled under mmap
+- examples: Center MegaPipe collage stamps on the source pixel
+- examples: Keep the transit when sigma-clipping the time-series example
+- cli: Keep the column-9 space of template COMMENT and HISTORY lines
+- cli: Refuse a setkey output that is a hard link to its input
+- cli: Quote strings and keep HIERARCH in header text output
+- cli: Report header cards whose values differ only in type in diff
+- cli: Refuse a compress or decompress output that starts with '!'
+- io: Parse BSCALE and BZERO as FITS numbers in image metadata
+- cli: Report an unparsable cache prune --max-bytes as a usage error
+- cli: Check DATASUM of gzip cache entries and fail non-FITS entries
+- hdu: Decode random groups with the image dtype rules
+- write: Apply the filename policy before the clobber check in the image writers
+- transforms: Refuse a storage-transform inverse of a payload it did not produce
+- table: Read ASCII integer fields with TZERO = 32768 as scaled, not uint16
+- release: Append a changelog bullet before the blank line ending its section
+- io: Keep a bzip2 file compressed when an edit rewrites it
+- cache: Derive the fits layout from a bzip2-wrapped file
+- io: Refuse every whole-file compression before an in-place edit
+- io: Name a zip, pack or LZH file in the read error
+- cli: Judge a cache entry by its source in cache verify
+- table: Check a binary I8 column as a 16-bit integer
+- table: Honour a caller TZERO on int8 variable-length cells
+- table: Keep a caller's TZERO on every batch of a table stream
+- table: Insert int8 and unsigned columns into ASCII tables
+- table: Refuse ASCII integers that CFITSIO cannot store exactly
+- header: Map text, blank-keyword and orphan CONTINUE cards as read_header
+- header: Parse open() headers once, as read_header does
+- header: Close a LONGSTRN chain at a blank CONTINUE card in read()
+- header: Type HIERARCH values in read() as read_header does
+- header: Read COMMENT and HISTORY cards with '=' as commentary
+- header: Read a CONTINUE= card as a value card on every path
+- header: Unquote double-quoted HIERARCH values on every path
+- header: Drop a repeated keyword's CONTINUE cards in read()
+- header: Type native card values for CONTINUE as the text parsers
+- header: Name keywords with a leading tab as read_header does
+- header: Keep a last '&' when header text has no END card
+- header: Show the latest card named COMMENT or HISTORY in read()
+- io: Classify names by the prefix CFITSIO reads
+- io: Key native metadata by the file CFITSIO opens
+- io: Index only gzip names that open() and CFITSIO read alike
+- io: Validate Python caches against the file CFITSIO opens
+- io: Treat only a leading scheme as a URL on the read side
+- io: Treat only a leading scheme as a URL on the write side
+- io: Refuse a leading '!' in atomic_write_target
+- io: Invalidate a file named '!' under its own name
+- read: Keep raw_scale reads of a .fits.gz off its compressed bytes
+- Read PCOUNT image pixels after their parameters
+- read: Apply a negative or zero BSCALE to int16 and int32 images
+- hdu: Count only an integer BLANK as a code in the dtype label
+- remote: Retry transient vos client failures; type missing and refused ones
+- read: Resolve read_hdus mmap like read, "auto" by default
+- build: Load the environment's libstdc++ when the compiler is outside it
+- io: Validate cached headers of a file URL against the file it opens
+- staging: List a vanished filesystem source's copy in the manifest
+- data: Stack a uint16 band beside int16 and uint8 bands
+- staging: Copy again a file put in a filesystem source's place
+- vos: Give a forked child a fresh client-pool lock
+- table: Store int8 and unsigned VLA cells in their offset convention
+- table: Keep a streamed VLA column's cell dtype across batches
+- table: Write int8 and unsigned VLA cells through row and column edits
+- table: Honour a header TZEROn in table.writer as table.write does
+- table: Read offset-convention VLA columns in their integer dtype
+- table: Refuse variable-length cells in an ASCII table up front
+- table: Refuse a TZERO that float64 cannot hold
+- image: Read a BSCALE or BZERO that is no number as CFITSIO does
+- image: Count PCOUNT parameters in the image size check
+- remote: Plan image cutouts after the PCOUNT parameters
+- write: Place write_subset boxes after the PCOUNT parameters
+- table: Guard a compressing table writer's path at construction
+- table: Refuse a .bz2 name for a tile-compressed table
+- io: Ignore only spaces after a trailing filter section
+- table: Read and update the table file CFITSIO opens
+- io: Read, write and edit the file a spaced name opens
+- io: Edit a file named "!x.fits" in every editor
+- io: Classify object-store and stdin names after the open prefix
+- core: Answer read_keys as read_header does
+- core: Blank high-bit bytes in native card keyword names
+- io: Give read(fast_header=False) the header fast_header=True gives
+- Write a repeated header keyword with its first value
+- header: Give KEY_COMMENT the comment read_header's card holds
+- cli: Read a remote probe's header as read_header does
+- table: Compare TFORM V cells as unsigned in the filtered scan
+- table: Gather TFORM V columns on the buffered table read
+- table: Accept read-only arrays in append, insert and update rows
+- table: Store scaled variable-length row edits as their stored codes
+- table: Judge every cell of a stream's variable-length batch
+- table: Check a stream's VLA cells after a first batch of None cells
+- io: Keep string columns as strings when a table HDU is written
+- io: Write an all-null Arrow list column as variable-length cells
+- cli: Refuse a vos: probe before spawning when vos is missing
+- table: Refuse in-place table edits of a file compressed as a whole
+- table: Read TFORM V cells from raw rows on the per-column path
+- table: Read TFORM U columns as uint16 on every path
+- table: Read 'PU', 'PV' and 'PW' cells in their unsigned dtype
+- io: Read a '/' inside a filter section as part of the filter
+- table: Write back 'U' and 'V' cells in the dtype reads return
+- transforms: Read BSCALE and BZERO in header transforms as the read does
+- io: Invert in write_subset the scale the image read applies
+- io: Store NaN in write_subset only as a BLANK the read can null
+- io: Open a plain local name for an edit as a read opens it
+- io: Read a remote URL after the open prefix as that URL
+- transforms: Normalize a compressed image by its ZBITPIX
+- io: Scale a repeated BSCALE or BZERO by the card the read applies
+- io: Null by the BLANK the read applies in copies and random groups
+- packaging: Ship every bundled licence and leave out the cfortran wrappers
+- staging: See a source rewritten in the clock tick of its copy
+- table: Check where= columns in read_torch and scan_torch
+- table: Keep table.write headers to the write boundary on every path
+- Write a table column named data as a column
+- write: Refuse an unknown compress= codec up front
+- table: Report an image HDU to open_table_reader as HDUTypeError
+- hdu: Do not call an out-of-range negative HDUList index invalid
+- write: Name both 64-bit dtypes in the tile-compression refusal
+- hdu: List an unnamed extension with a blank name, not PRIMARY
+- data: Select the cube channel or window before the transform
+- transforms: Pick the lupton_rgb working dtype from all three bands
+- table: Refuse bool cells for a variable-length bit column up front
+- table: Read only the projected columns in table.scanner
+- write: Explain the uint32 offset only for a uint32 PLIO_1 image
+- cli: Spell a bare keyword as its flag in compress usage errors
+- cli: Keep compress -T free of PyTorch
+- cli: Report an out-of-range arith --hdu2 as a usage error
+- table: Drop a copied header's TBCOL and tile-compressed-table cards
+- table: Keep a copied TDIM from relabeling N-D cells
+- table: Keep every HISTORY card when extname= is given
+- table: Write a column named data as a column in TableHDU.to_fits
+- hdu: Explain the refusal of {"data": ...} in insert_hdu and replace_hdu
+- transforms: Accept big-endian and flipped NumPy bands in lupton_rgb and rgb
+- hdu: Keep keywords that only start like a compression card
+- table: Read a time_columns iterable once for all batches
+- transforms: Compute lupton_rgb on list bands in float64
+- data: Leave a cube companion without a spectral axis whole
+- data: Hold only the selected channels in a cube shuffle buffer
+- table: Drop a copied TDIM that does not fit its flat column
+- Write a read header's KEY_COMMENT entries as card comments
+- write: Drop a KEY_COMMENT entry along with the card a writer drops
+- table: Drop a TDIM that does not fit on a compressed table write too
+- table: Drop the column cards of columns past the last one written
+- write: Read (value, comment) pairs and lists of cards as cards
+- table: Keep each comment on its column when TableHDU renumbers them
+- write: Fold a skipped empty primary's comment entries on a compressed write
+- write: Drop a caller TNULLn over a quantized column in write(dict) too
+- table: Take every column card stale with its column, alternates included
+- write: Create a path with parentheses literally
+- header: Read a card in a list as its tuple and append() read it
+- header: Read a None comment in a (value, comment) pair as no comment
+- write: Drop a padded key at the write boundary as its bare name
+- hdu: Read a dict or list header given to an HDU as cards
+- write: Apply a padded or lowercase scale card on int_to_float writes
+- header: Unfold an array of HISTORY lines and refuse bytes as text
+- write: Append CONTINUE and padded COMMENT/HISTORY cards on write
+- write: Drop a stale scale card in any key spelling
+- write: Pick header cards by the keyword the writers write
+- write: Let the writer's offset cards replace the header's in any spelling
+- header: Check a short HIERARCH name in update_header as the card it writes
+- write: Keep the base CONTINUE cards under a header= overlay
+- write: Fold a KEY_COMMENT entry onto its keyword in any spelling
+- write: Keep the stored-code BZERO of an int8 BLANK beside a stale one
+- table: Take a caller's TZEROn card in any key spelling
+- table: Let extname= replace an EXTNAME card in any key spelling
+- write: Refuse a non-ASCII BSCALE/BZERO/BLANK key instead of dropping it
+- write: Keep a KEY_COMMENT card that is not the comment of its KEY card
+- hdu: List the HDUs of the file torchfits.open opened, not a cached count
+- write: Match table and groups card filters on the keyword written
+- header: Refuse an update_header keyword that is not printable ASCII
+- write: Overlay header= on an image HDU built from a header alone
+- write: Apply PSCALn and PZEROn of random groups in any key spelling
+- Write a convention card in place of its keyword in any spelling
+- write: Read a header-only HDU's NAXIS and XTENSION in any key spelling
+- write: Let the later spelling of a repeated keyword win, as 1.4.0 did
+- table: Keep a hand-built TableHDU header's column cards by position
+- table: Find a table keyword in any spelling the writers write as it
+- write: Read a TableHDU header's TTYPEn and TFORMn in any key spelling
+- table: Write the later spelling of a column card from TableHDU.to_fits
+- write: Keep a compressed image whose header says NAXIS = 0
+- write: Read PLIO_1 BZERO and BSCALE in any key spelling
+- table: Read TFIELDS in any key spelling
+- Write a long HIERARCH column key with the other header cards
+- Write a keyword given in two spellings as its later value alone
+- write: Judge an int8 image's scale cards by the value they write
+- table: Take a header's TZEROn on every table writer path
+- table: Take a header's TZEROn by column name when it names its columns
+- table: Check a header's TZEROn only on a column it offsets
+- write: Keep a respelled BZERO in place when BLANK becomes a stored code
+- table: Leave a read header's TZEROn to the column it was read with
+- table: Give a header's column cards to the written columns of their names
+- write: Store a compressed list's first table under its header= TZEROn
+- table: Read a header's (value, comment) pairs and cards before naming
+- table: Name a header's columns past TFIELDS; keep cards set by index
+- schema: Count at most 999 columns from a header's TFIELDS
+- table: Read an ASCII field that matches its TNULLn as a null
+- table: Write a header's TNULLn only as its column's stored null
+- table: Rename a column's TTYPEn wherever the writers find it
+- hdu: Read a 1-D image through its DataView
+- read: Null an image by its last BLANK card, and only an integer one
+- table: Keep a compressed table header's TNULLn on its columns
+- table: Null an ASCII field by its whole TNULLn, and never read it unsigned
+- table: Read 64-bit ASCII integer fields exactly
+- table: Write an ASCII table's null cells as its TNULLn text, on every writer
+- table: Write null cells as each column's null on every table writer
+- table: Write a header's TNULLn as each table kind stores it
+- table: Read ASCII float fields as the numbers they spell, and write every float back
+- table: Take every table form table.write takes on every writer
+- table: Keep the integers of a list exact on every table writer
+- table: Pick a writer's TNULL by one rule, for any integer width
+- table: Check column writes against an integer column's range
+- table: Store int8 and unsigned data in a scaled column as given
+- table: One rule for VLA cells and integer formats on every writer
+- table: Check schema= keys and columns on table.write and writer
+- table: One rule for columns of nulls only on every writer
+- table: One rule for complex nulls and complex formats on every writer
+- table: One rule for values of another kind under a column's format
+- table: An ASCII float column with nulls gets a null text
+- table: Write a string column given as bytes as text under a character format
+- io: Keep a Q-descriptor column's TNULL through an HDU rewrite
+- table: Write a list column of no rows as its element type's cells
+- table: Write a null element inside a variable-length cell as NaN
+- table: Take an offset convention under TSCAL exactly 1 only
+- transforms: Read an ASCII table's null text in TNullToNan.from_header
+- table: A replaced column drops the TNULL and scale its format cannot hold
+- write: Move a compressed table's ZFORMn and ZCTYPn with their column
+- write: Refuse an Arrow or DataFrame table with two columns of one name
+- write: Take pandas extension arrays in a dict of columns
+- write: Store string arrays of two or more dimensions as cells
+- write: Store an integer column's nulls as NaN under a float format
+- write: Take big-endian masked columns in table.writer
+- write: Take an integer TNULL text for an ASCII float column
+- write: Leave integer columns with nulls out of quantize
+- write: Keep string cells' TDIM when compress= is given
+- table: Type a list of NumPy scalars as its numbers in replace_column
 
 ## [1.4.0] — 2026-12-06
 
@@ -2296,7 +3073,8 @@ README, API reference, roadmap, and parity matrix for supported behavior.
 [0.2.1]: https://github.com/astroai/torchfits/releases/tag/v0.2.1
 [0.3.0]: https://github.com/astroai/torchfits/releases/tag/v0.3.0
 [0.3.1]: https://github.com/astroai/torchfits/releases/tag/v0.3.1
-[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.1rc1...HEAD
+[1.4.1rc1]: https://github.com/astroai/torchfits/compare/v1.4.0...v1.4.1rc1
 [1.4.0]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0
 [1.4.0rc4]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc4
 [1.4.0rc3]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0rc3

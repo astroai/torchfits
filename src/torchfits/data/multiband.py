@@ -26,6 +26,7 @@ from .datasets import (
     _item_read_path,
     _label_tensor,
     _local_read_path,
+    _promote_dtypes,
     _read_decoded_images,
     _read_image,
     _read_images,
@@ -145,16 +146,12 @@ class Band:
 
 
 def _float_dtype(dtypes: Sequence[torch.dtype]) -> torch.dtype:
-    result = dtypes[0]
-    for dtype in dtypes[1:]:
-        result = torch.promote_types(result, dtype)
-    if result.is_floating_point:
-        return result
-    return (
-        torch.float32
-        if all(d.itemsize <= 2 for d in dtypes if not d.is_floating_point)
-        else torch.float64
-    )
+    # An integer wider than 2 bytes does not fit float32 exactly, whatever
+    # float the other bands are: promoting it with them would truncate it.
+    if any(d.itemsize > 2 for d in dtypes if not d.is_floating_point):
+        return torch.float64
+    result = _promote_dtypes(dtypes)
+    return result if result.is_floating_point else torch.float32
 
 
 class FitsMultiBandDataset(Dataset[Any]):
@@ -265,7 +262,8 @@ class FitsMultiBandDataset(Dataset[Any]):
         self.device = device
         self.mmap = mmap
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
-        self._directories: dict[str, dict[tuple[str, int], int]] = {}
+        # path -> (file version, {(EXTNAME, EXTVER): index})
+        self._directories: dict[str, tuple[Any, dict[tuple[str, int], int]]] = {}
 
     @property
     def band_names(self) -> list[str]:
@@ -318,11 +316,19 @@ class FitsMultiBandDataset(Dataset[Any]):
         a read served by a decoded cache entry never needs the raw file.
         """
         sample = self.samples[idx]
-        if isinstance(sample, str):
+        if isinstance(sample, str) and self._single_file:
+            # ``files`` (which make_loader(stage=) rewrites) holds the path.
             source = sample
 
             def fetch() -> str:
                 return _item_read_path(self, idx)
+        elif isinstance(sample, str):
+            # A string among mapping samples: ``files`` is empty, the
+            # string is the path.
+            source = sample
+
+            def fetch() -> str:
+                return _local_read_path(source, cache_dir=self.cache_dir)
         else:
             source = sample[key] if key is not None else next(iter(sample.values()))
 
@@ -339,10 +345,14 @@ class FitsMultiBandDataset(Dataset[Any]):
         return source, local
 
     def _directory(self, local: str) -> dict[tuple[str, int], int]:
-        """``{(EXTNAME, EXTVER): index}`` of *local*, scanned once per file."""
+        """``{(EXTNAME, EXTVER): index}`` of *local*, scanned once per file
+        version (a rewrite that moves the extensions is scanned again)."""
+        from torchfits._io_engine.caches import path_version
+
+        version = path_version(local)
         found = self._directories.get(local)
-        if found is not None:
-            return found
+        if found is not None and found[0] == version:
+            return found[1]
         import torchfits
 
         directory: dict[tuple[str, int], int] = {}
@@ -356,7 +366,7 @@ class FitsMultiBandDataset(Dataset[Any]):
             except (TypeError, ValueError):
                 ver = 1
             directory.setdefault((str(name).strip().upper(), ver), index)
-        self._directories[local] = directory
+        self._directories[local] = (version, directory)
         return directory
 
     def _file_directory(
@@ -517,13 +527,9 @@ class FitsMultiBandDataset(Dataset[Any]):
             found = planes.get((b, kind))
             if found is None:
                 continue
-            value = found[0].to(dtype)
-            if kind == "ivar":
-                return value
-            var = value * value if kind == "sigma" else value
-            good = torch.isfinite(var) & (var > 0)
-            safe = torch.where(good, var, torch.ones_like(var))
-            return torch.where(good, 1.0 / safe, torch.zeros_like(var))
+            from torchfits.transforms import ivar_from
+
+            return ivar_from(found[0].to(dtype), kind)
         raise AssertionError("unreachable: every band has an uncertainty plane")
 
     def _valid(
@@ -567,7 +573,4 @@ class FitsMultiBandDataset(Dataset[Any]):
 
 
 def _int_dtype(dtypes: Sequence[torch.dtype]) -> torch.dtype:
-    result = dtypes[0]
-    for dtype in dtypes[1:]:
-        result = torch.promote_types(result, dtype)
-    return result
+    return _promote_dtypes(dtypes)

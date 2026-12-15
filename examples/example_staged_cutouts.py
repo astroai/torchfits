@@ -1,14 +1,16 @@
-"""Example: Asynchronous Staged Remote Mosaics and Fast Cutout Extraction.
+"""Example: random cutouts streamed from large mosaics, staged when remote.
 
-This script demonstrates training pipeline data loading from large survey mosaics
-(e.g., CFHT MegaCam, Subaru HSC, Rubin LSST, MegaPipe).
+``FitsStagedCutoutIterableDataset`` walks a list of mosaics (local paths or
+remote URLs), opens each with ``open_subset_reader`` and yields
+``cutouts_per_file`` random stamps from it, so no mosaic is read in full.
+For remote URLs it also downloads the next mosaics in the background into
+``staging_dir`` (default: a ``torchfits_staging`` folder under
+``$SLURM_TMPDIR``, else ``$TMPDIR``, else the system temp directory) and,
+with ``cleanup=True``, deletes each copy once its cutouts are consumed.
 
-Key features demonstrated:
-1. Ephemeral scratch staging (auto-detecting $SLURM_TMPDIR / $TMPDIR).
-2. Background prefetching of the next mosaic while sampling cutouts from the current mosaic.
-3. Fast in-memory / zero-copy subset reading via open_subset_reader.
-4. Automatic cleanup/eviction of consumed files to maintain a bounded local disk footprint.
-5. Standard PyTorch DataLoader integration.
+This demo uses four local 2000x2000 synthetic mosaics, so staging, prefetch
+and cleanup have nothing to do: it shows the cutout stream, the shuffle
+buffer that mixes stamps across mosaics, and a plain ``DataLoader``.
 """
 
 from __future__ import annotations
@@ -57,8 +59,10 @@ def main() -> None:
             paths=mosaic_files,
             cutouts_per_file=10,
             cutout_size=(128, 128),
-            staging_dir=staging_dir,
-            cleanup=False,  # Keep False for local files; True for remote downloads
+            staging_dir=staging_dir,  # used only for remote URLs
+            # Remote copies: True deletes each one once consumed, False keeps
+            # them for the next epoch. Local inputs are never copied or deleted.
+            cleanup=False,
             device="cpu",
             shuffle_files=True,
             shuffle_buffer_size=20,  # Mix cutouts across mosaics in-flight
@@ -76,8 +80,8 @@ def main() -> None:
                 print(f"Batch 0 tensor shape: {batch.shape} (dtype: {batch.dtype})")
 
         print(
-            f"Successfully streamed {total_samples} cutout stamps across "
-            f"{total_batches} batches without loading full mosaics into memory!"
+            f"Streamed {total_samples} cutout stamps in {total_batches} batches; "
+            "no mosaic was read in full."
         )
 
 

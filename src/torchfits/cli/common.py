@@ -346,6 +346,8 @@ def staged_output(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
     failure at any point leaves an existing ``path`` byte-identical and no
     partial file behind. ``gzip_gz=False`` publishes the bytes verbatim even
     for a '.gz' name (byte copies); otherwise a '.gz' target is gzip-wrapped.
+    A leading '!' (CFITSIO clobber syntax) is refused by
+    ``atomic_write_target``, as for every library writer: exit 3.
     """
     from torchfits._io_engine._file_ops import (
         _invalidate_path_caches,
@@ -357,6 +359,10 @@ def staged_output(path: str, *, gzip_gz: bool = True) -> Iterator[str]:
     try:
         with atomic_write_target(path, True, gzip_gz=gzip_gz) as temp_path:
             yield temp_path
+    except ValueError as exc:
+        if temp_path is None:  # refused before a temp file existed
+            raise IoError(str(exc)) from exc
+        raise
     finally:
         if temp_path is not None:
             _invalidate_path_caches(temp_path)

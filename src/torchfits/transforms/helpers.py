@@ -542,10 +542,15 @@ def _weight_flat(
     dims: Tuple[int, ...],
     ivar: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Per-element weights on the flattened reduction plane."""
+    """Per-element weights on the flattened reduction plane.
+
+    In float64 (float32 on MPS), whatever the flux dtype: an ivar of 1e39
+    cast to float32 flux is inf and would be dropped as a zero weight.
+    """
     if ivar is None:
         return torch.ones_like(x_flat)
-    w = _flatten_dims(_stats_upcast(ivar).to(x_flat.dtype), dims).to(x_flat.dtype)
+    wdtype = torch.float32 if x_flat.device.type == "mps" else torch.float64
+    w = _flatten_dims(_stats_upcast(ivar).to(wdtype), dims)
     w = torch.where(torch.isfinite(w), w, torch.zeros_like(w))
     return w.clamp_min(0.0)
 
@@ -628,10 +633,10 @@ def _weighted_dispersion(
     den = _unflatten_result(w.sum(dim=-1, keepdim=True), xf.shape, dims)
     var = torch.where(
         den > 0,
-        num / den.clamp_min(torch.finfo(xf.dtype).tiny),
+        num / den.clamp_min(torch.finfo(den.dtype).tiny),
         torch.full_like(num, float("nan")),
     )
-    return torch.sqrt(torch.clamp_min(var, 0.0))
+    return torch.sqrt(torch.clamp_min(var, 0.0)).to(xf.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -919,7 +924,8 @@ def zscale_limits(
         Opt-in inverse-variance weighting. Non-positive / non-finite weights
         are treated as invalid samples.
     algorithm :
-        ``"proxy"`` (default) — median ± MAD/contrast, fast and differentiable.
+        ``"proxy"`` (default) — median ± (1.4826 × MAD) / contrast, fast and
+        differentiable.
         ``"iraf"`` — the iterative line-fit IRAF zscale algorithm, matching
         ``astropy.visualization.ZScaleInterval``.
     exact :

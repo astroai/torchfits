@@ -72,3 +72,26 @@ def test_long_header_repr_is_truncated_and_str_is_complete():
     assert len(str(header).splitlines()) == 100
     # Still a dict for code that wants one.
     assert dict(header)["KEY99"] == 99
+
+
+def test_an_unnamed_extension_is_not_listed_as_primary(tmp_path):
+    # info() and the HDU reprs named every HDU without EXTNAME "PRIMARY".
+    path = str(tmp_path / "unnamed.fits")
+    torchfits.write(path, [torch.zeros(2, 2), torch.ones(3, 3)])
+    torchfits.insert_hdu(path, {"X": np.arange(3)}, 2)
+    with torchfits.open(path) as hdul:
+        rows = [line.split() for line in repr(hdul).splitlines()[2:]]
+        assert rows[0][:3] == ["0", "PRIMARY", "PrimaryHDU"]
+        assert rows[1][:2] == ["1", "ImageHDU"]
+        assert rows[2][0] == "2" and "TableHDU" in rows[2]
+        html = hdul._repr_html_()
+        assert html.count("PRIMARY") == 1
+        assert repr(hdul[1]) == "TensorHDU(name='', shape=(3, 3), dtype=float32)"
+        assert "PRIMARY" not in hdul[1]._repr_html_()
+
+
+def test_a_named_primary_is_still_the_primary_hdu(tmp_path):
+    path = str(tmp_path / "named.fits")
+    torchfits.write(path, torch.zeros(2, 2), header={"EXTNAME": "MAIN"})
+    with torchfits.open(path) as hdul:
+        assert repr(hdul).splitlines()[2].split()[:3] == ["0", "MAIN", "PrimaryHDU"]

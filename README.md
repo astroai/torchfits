@@ -2,7 +2,8 @@
 
 [![PyPI](https://img.shields.io/pypi/v/torchfits)](https://pypi.org/project/torchfits/)
 [![GitHub release](https://img.shields.io/github/v/release/astroai/torchfits?include_prereleases&label=latest%20release)](https://github.com/astroai/torchfits/releases)
-[![Documentation](https://img.shields.io/badge/docs-stable-brightgreen)](https://astroai.github.io/torchfits/)
+[![Docs: stable](https://img.shields.io/badge/docs-stable-brightgreen)](https://astroai.github.io/torchfits/)
+[![Docs: edge](https://img.shields.io/badge/docs-edge-orange)](https://astroai.github.io/torchfits/edge/)
 [![CI](https://github.com/astroai/torchfits/actions/workflows/ci.yml/badge.svg)](https://github.com/astroai/torchfits/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -12,9 +13,7 @@ Read and write FITS files as PyTorch tensors and Arrow tables. Cutouts,
 Arrow columns are zero-copy views over the decoded buffers, and header or
 Arrow reads do not import PyTorch.
 
-Prebuilt wheels for **Python 3.11–3.15** with **PyTorch 2.12 or newer** (no upper bound; the extension links no libtorch): Linux (x86_64, aarch64) and macOS Apple Silicon.
-
-Docs: [stable](https://astroai.github.io/torchfits/) · [edge](https://astroai.github.io/torchfits/edge/) (`main` tip)
+Prebuilt wheels for **Python 3.11–3.15** with **PyTorch 2.12 or newer**: Linux (x86_64, aarch64) and macOS Apple Silicon.
 
 ## Install
 
@@ -34,7 +33,7 @@ Prebuilt wheels decode FITS on the host, then `device="cuda"` / `"mps"` copies t
 | Columns as tensors | `torchfits.table.read_torch(..., where=...)` |
 | Header without PyTorch | `torchfits.read_header("img.fits")` |
 | Open a MEF | `with torchfits.open("mef.fits") as hdul: …` |
-| Train | `FitsImageDataset` + `make_loader(..., num_workers=4)` |
+| Train | `torchfits.data.FitsImageDataset` + `make_loader(..., num_workers=4)` |
 | Shell | `torchfits info` / `header` / `convert` / `cutout` / … |
 
 ## Quick start

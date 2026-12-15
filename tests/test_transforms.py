@@ -1,5 +1,6 @@
 """Tests for torchfits.transforms — ML-friendly FITS image preprocessing."""
 
+import math
 import pickle
 import sys
 import threading
@@ -19,6 +20,7 @@ from torchfits.transforms import (
     AsymmetricSigmaClip,
     BackgroundSubtract,
     Compose,
+    DataState,
     FITSHeaderNormalize,
     FITSHeaderScale,
     FITSScaleColumns,
@@ -839,7 +841,9 @@ class TestFITSHeaderScale:
         assert len(calls) == 1
         calls.clear()
         t.inverse(out)
-        assert len(calls) == 1
+        # The inverse wrapper owns the state rule: the identity inverse returns
+        # without a check, a real inverse checks once in view().
+        assert len(calls) == (0 if scale == (1.0, 0.0) else 1)
         calls.clear()
         t.forward(torch.tensor([1.0]))
         assert len(calls) == 1
@@ -1127,6 +1131,26 @@ class TestFITSHeaderNormalize:
         assert out.min() >= 0
         assert out.max() <= 1.0
         assert out[1].item() == pytest.approx(0.5, abs=0.01)
+
+    def test_bscale_zero_inverse_returns_the_zero_point(self) -> None:
+        # BSCALE 0 maps every pixel to one physical value (BZERO): forward
+        # gives 0, inverse gives BZERO back instead of ZeroDivisionError.
+        t = FITSHeaderNormalize({"BITPIX": 16, "BSCALE": 0.0, "BZERO": 5.0})
+        fwd = t.forward(torch.tensor([1.0, 2.0, 9.0]))
+        assert fwd.tolist() == [0.0, 0.0, 0.0]
+        assert t.inverse(fwd).tolist() == [5.0, 5.0, 5.0]
+        payload = {"flux": fwd, "ivar": torch.full((3,), 2.0)}
+        assert t.inverse(payload)["ivar"].tolist() == [2.0, 2.0, 2.0]
+
+    def test_constant_float_frame_inverse_keeps_ivar(self) -> None:
+        t = FITSHeaderNormalize({"BITPIX": -32}, scale_floats=True)
+        payload = {"flux": torch.full((2, 2), 5.0), "ivar": torch.full((2, 2), 2.0)}
+        out = t.forward(payload)
+        assert out["flux"][0, 0].item() == 0.0
+        assert out["ivar"][0, 0].item() == 2.0
+        back = t.inverse(out)
+        assert back["flux"][0, 0].item() == 5.0
+        assert back["ivar"][0, 0].item() == 2.0  # was inf
 
 
 # ---------------------------------------------------------------------------
@@ -1947,6 +1971,16 @@ class TestEmptyInputContracts:
         out = MeshBackgroundSubtract(mesh=(2, 2))(x)
         assert out.shape == (0, 4, 4)
 
+    def test_mesh_dict_ivar_is_zero_on_a_nan_pixel_like_payload(self) -> None:
+        flux = torch.tensor([[1.0, float("nan"), 3.0]])
+        ivar = torch.tensor([[4.0, 9.0, 4.0]])
+        t = MeshBackgroundSubtract()
+        from_dict = t({"flux": flux, "ivar": ivar})["ivar"]
+        from_payload = t(Payload(flux=flux, ivar=ivar)).ivar
+        assert from_payload.tolist() == [[4.0, 0.0, 4.0]]
+        assert from_dict.tolist() == [[4.0, 0.0, 4.0]]  # was 9.0
+        assert ivar.tolist() == [[4.0, 9.0, 4.0]]  # the caller's ivar is kept
+
 
 class TestWeightedStatsContracts:
     def test_true_mask_means_valid(self) -> None:
@@ -2421,3 +2455,215 @@ def test_float16_saturates_instead_of_overflowing() -> None:
     assert out.dtype == torch.float16 and torch.isfinite(out).all()
     big = AffineTransform(scale=10.0)(torch.full((2,), 60000.0, dtype=torch.float16))
     assert big.dtype == torch.float16 and torch.isfinite(big).all()
+
+
+def test_ivar_factor_is_squared_in_float64() -> None:
+    # float16 256 * 256 overflowed to inf: scale_ivar gave 0, divide_ivar inf.
+    half = torch.tensor([1.0], dtype=torch.float16)
+    scaled = FITSTransform.scale_ivar(half, 256)
+    assert scaled.dtype == torch.float16
+    assert scaled.tolist() == [1.52587890625e-05]
+    divided = FITSTransform.divide_ivar(torch.tensor([0.01], dtype=torch.float16), 256)
+    assert divided.dtype == torch.float16
+    assert divided.tolist() == [655.5]
+
+
+def test_delta_ivar_slope_is_squared_in_float64() -> None:
+    # A float16 slope of 256 squared to inf in float16, so the delta-method
+    # ivar came out 0 (no information) instead of 1 / 256**2.
+    half = torch.tensor([1.0, 1.0], dtype=torch.float16)
+    slope = torch.tensor([256.0, 0.0], dtype=torch.float16)
+    out = FITSTransform.delta_ivar(half, slope)
+    assert out.dtype == torch.float16
+    assert out.tolist() == [1.52587890625e-05, 0.0]
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [ZScaleNormalize, RobustNormalize, MinMaxNormalize, GlobalScalarNorm],
+)
+def test_forward_and_inverse_label_the_domain_they_return(cls) -> None:
+    # forward() returned normalized numbers labelled physical, and inverse()
+    # restored the flux but left the label normalized.
+    flux = torch.arange(100.0).reshape(10, 10)
+    t = cls()
+    out = t.forward(Payload(flux=flux, state=DataState.PHYSICAL))
+    assert out.state is DataState.NORMALIZED
+    back = t.inverse(out)
+    assert back.state is DataState.PHYSICAL
+    assert torch.allclose(back.flux, flux)
+
+
+def test_minmax_forward_and_inverse_state_on_a_dict() -> None:
+    t = MinMaxNormalize()
+    flux = torch.arange(11.0).reshape(1, 11)
+    out = t.forward({"flux": flux, "state": DataState.PHYSICAL})
+    assert out["flux"][0, :2].tolist() == pytest.approx([0.0, 0.1])
+    assert out["state"] is DataState.NORMALIZED
+    assert t.inverse(out)["state"] is DataState.PHYSICAL
+
+
+def test_inverse_of_a_still_physical_payload_is_a_no_op() -> None:
+    t = GlobalScalarNorm(stat="max")
+    t.forward(Payload(flux=torch.tensor([[1.0, 2.0], [4.0, 8.0]])))
+    ones = Payload(flux=torch.ones(2, 2), state=DataState.PHYSICAL)
+    assert t.inverse(ones).flux.tolist() == [[1.0, 1.0], [1.0, 1.0]]  # was 8s
+
+
+def test_weighted_interquantile_centers_on_the_weighted_median() -> None:
+    # The unweighted median 20 was subtracted: [-1, -0.5, 0, 0.5, 1].
+    flux = torch.tensor([[0.0, 10.0, 20.0, 30.0, 40.0]])
+    ivar = torch.tensor([[1.0, 1.0, 1.0, 1.0, 8.0]])
+    t = InterquantileScale(
+        q_low=0.25, q_high=0.75, zero_preserving=False, weighted=True
+    )
+    out = t({"flux": flux, "ivar": ivar})["flux"]
+    assert out.tolist() == [[-2.0, -1.5, -1.0, -0.5, 0.0]]
+
+
+def test_stretches_compute_float32_input_in_float64() -> None:
+    # a * x overflowed float32: LogStretch(3.5e35) was inf, ArcsinhStretch
+    # (a=10) of -1e38 was -inf; and the inverse exponent cap of 37.9 turned
+    # 1e35 into 7.943e34.
+    log = LogStretch()
+    out = log(torch.tensor([3.5e35]))
+    assert out.dtype == torch.float32
+    assert out.item() == pytest.approx(12.846164, rel=1e-6)
+    back = log.inverse(log(torch.tensor([1e35])))
+    assert back.item() == pytest.approx(1e35, rel=1e-5)
+    asinh = ArcsinhStretch(a=10)(torch.tensor([-1e38]))
+    assert asinh.item() == pytest.approx(-30.183, rel=1e-4)
+
+
+def test_weighted_background_keeps_an_ivar_float32_cannot_hold() -> None:
+    # ivar 1e39 cast to the float32 flux was inf, so the weight became 0 and
+    # the weighted median of [10, 0, 1] was 0 (1e38, or float64 flux: 10).
+    flux = torch.tensor([10.0, 0.0, 1.0])
+    ivar = torch.tensor([1e39, 1.0, 1.0], dtype=torch.float64)
+    med, std = estimate_background(flux, dim=(-1,), ivar=ivar, weighted=True)
+    assert med.tolist() == [10.0]
+    assert med.dtype == std.dtype == torch.float32
+
+
+class TestTNullToNanStoredCodes:
+    """``from_header`` compares the header's TNULL with the stored codes."""
+
+    def test_unsigned_convention_uses_stored_tnull(self) -> None:
+        header = {
+            "TFIELDS": 1,
+            "TTYPE1": "FLUX",
+            "TFORM1": "I",
+            "TZERO1": 32768,
+            "TSCAL1": 1,
+            "TNULL1": -32768,
+        }
+        t = TNullToNan.from_header(header)
+        assert t.nulls == {"FLUX": -32768}
+        stored = torch.tensor([-32768, 0, 1, 100], dtype=torch.int16)
+        out = t({"FLUX": stored})["FLUX"].tolist()
+        assert math.isnan(out[0]) and out[1:] == [0.0, 1.0, 100.0]
+
+    def test_signed_byte_uses_stored_tnull(self) -> None:
+        header = {
+            "TFIELDS": 1,
+            "TTYPE1": "B",
+            "TFORM1": "B",
+            "TZERO1": -128,
+            "TSCAL1": 1,
+            "TNULL1": 0,
+        }
+        out = TNullToNan.from_header(header)(
+            {"B": torch.tensor([0, 128, 255], dtype=torch.uint8)}
+        )["B"].tolist()
+        assert math.isnan(out[0]) and out[1:] == [128.0, 255.0]
+
+    def test_scaled_column_nulls_then_scales(self) -> None:
+        header = {
+            "TFIELDS": 1,
+            "TTYPE1": "FLUX",
+            "TFORM1": "J",
+            "TSCAL1": 0.01,
+            "TZERO1": 0,
+            "TNULL1": -999,
+        }
+        nulled = TNullToNan.from_header(header)(
+            {"FLUX": torch.tensor([1, -999, 3], dtype=torch.int32)}
+        )
+        out = FITSScaleColumns.from_header(header)(nulled)["FLUX"].tolist()
+        assert out[0] == pytest.approx(0.01) and out[2] == pytest.approx(0.03)
+        assert math.isnan(out[1])
+        floats = TNullToNan.from_header(header)(
+            {"FLUX": torch.tensor([-999.0, 1.0, 0.0])}
+        )["FLUX"].tolist()
+        assert math.isnan(floats[0]) and floats[1:] == [1.0, 0.0]
+
+    @pytest.mark.parametrize(
+        ("dtype", "sentinel", "values"),
+        [(torch.int16, 32768, [-32768, 0, 1]), (torch.uint8, 256, [0, 1, 255])],
+    )
+    def test_out_of_range_sentinel_matches_nothing(
+        self, dtype, sentinel, values
+    ) -> None:
+        out = TNullToNan({"C": sentinel})({"C": torch.tensor(values, dtype=dtype)})
+        assert out["C"].tolist() == [float(v) for v in values]
+
+
+def test_storage_transform_inverse_refuses_a_payload_it_did_not_produce() -> None:
+    # Undoing a BSCALE/TSCAL scale on a payload that is still stored (or on a
+    # normalized one) would corrupt it: the storage transforms raise, as they
+    # did before the inverse wrapper took over the state check.
+    from torchfits.transforms import DataStateError
+
+    stored = {"flux": torch.tensor([1.0, 2.0]), "state": DataState.STORED}
+    with pytest.raises(DataStateError):
+        FITSHeaderScale(bscale=2.0, bzero=10.0).inverse(stored)
+    with pytest.raises(DataStateError):
+        FITSHeaderScale(bscale=1.0, bzero=0.0).inverse(stored)
+    columns = {"a": torch.tensor([1.0, 2.0]), "state": DataState.STORED}
+    with pytest.raises(DataStateError):
+        FITSScaleColumns({"a": (2.0, 10.0)}).inverse(columns)
+    physical = {"flux": torch.ones(2, 4, 4), "state": DataState.PHYSICAL}
+    with pytest.raises(DataStateError):
+        FITSHeaderNormalize({"BITPIX": 8}).inverse(physical)
+
+
+class TestTNullToNanAsciiHeader:
+    """An ASCII table's TNULLn is the text of its null fields: from_header
+    takes the values read_torch stores for them (it raised ValueError on
+    'NULL')."""
+
+    def _ascii(self, tmp_path, data, schema=None):
+        import numpy as np  # noqa: F401
+
+        from torchfits import table
+
+        path = tmp_path / "a.fits"
+        table.write(str(path), data, schema=schema, table_type="ascii")
+        return path
+
+    def test_an_integer_fields_null_text_is_read_torchs_null(self, tmp_path) -> None:
+        import numpy as np
+
+        from torchfits import read_header, table
+
+        path = self._ascii(
+            tmp_path,
+            {"N": np.ma.array([1, 2, 3], mask=[0, 1, 0]), "M": np.int32([4, -99, 6])},
+            schema={"N": {"null": "NULL"}, "M": {"null": "-99"}},
+        )
+        header = read_header(str(path), 1)
+        t = TNullToNan.from_header(header)
+        out = t.forward(table.read_torch(str(path)))
+        assert out["N"].isnan().tolist() == [False, True, False]
+        assert out["M"].isnan().tolist() == [False, True, False]
+
+    def test_a_float_fields_null_text_is_nan_already(self, tmp_path) -> None:
+        import numpy as np
+
+        from torchfits import read_header, table
+
+        path = self._ascii(tmp_path, {"X": np.ma.array([1.5, 2.5], mask=[0, 1])})
+        header = read_header(str(path), 1)
+        assert str(header["TNULL1"]).strip() == "NULL"
+        out = TNullToNan.from_header(header).forward(table.read_torch(str(path)))
+        assert out["X"].isnan().tolist() == [False, True]

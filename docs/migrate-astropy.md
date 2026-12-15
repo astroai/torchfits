@@ -27,7 +27,8 @@ both. This page lists what changes besides the calls.
 - **Same axis order and scaling.** Shapes are `(NAXIS2, NAXIS1)` as in
   astropy. `BSCALE`/`BZERO` are applied as astropy applies them: scaled
   integer images read as `float32` (`BITPIX` 8, 16) or `float64` (32, 64),
-  and the unsigned conventions as `uint16` / `uint32` / `uint64`.
+  and the signed-byte and unsigned conventions as `int8` / `uint16` /
+  `uint32` / `uint64`.
   `raw_scale=True` keeps the stored integers.
 - **Cutout boxes are `(x1, y1, x2, y2)`.** `read_subset()` takes the column
   range first, 0-based and half-open; astropy's `section[...]` takes rows

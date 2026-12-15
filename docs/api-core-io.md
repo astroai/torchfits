@@ -13,18 +13,18 @@ the built-in types shown, so an `except` clause on any of them catches it:
 
 | Exception | Raised when | Also a |
 |---|---|---|
-| `FileNotFoundError` | a local path does not exist, or a write's directory does not | `OSError`, `RuntimeError` |
-| `PermissionError` | a write's directory is not writable | `OSError`, `RuntimeError` |
+| `FileNotFoundError` | a local path does not exist, or a write's directory does not | `OSError`, `RuntimeError`, `TorchFitsError` |
+| `PermissionError` | a write's directory is not writable | `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.HDUNotFoundError` | an EXTNAME or index the file does not have | `KeyError`, `IndexError`, `ValueError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.HDUTypeError` | an image HDU given to a table call (`read_nrows`, `read_colnames`, `read_table_info`, `table.*`, `read(mode="table")`) or a table HDU given to an image call (`read_shape`, `read(mode="image")`) | `TypeError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.KeywordNotFoundError` | `read_keys`, `header[key]` or `update_header(delete=/rename=)` names a keyword the HDU does not carry | `KeyError`, `RuntimeError`, `TorchFitsError` |
-| `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, or has an unparseable header | `OSError`, `RuntimeError`, `TorchFitsError` |
-| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy) | `FITSFormatError` |
+| `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, has an unparseable header, or is compressed as a whole in a format CFITSIO cannot read (zip, pack, LZH) | `OSError`, `RuntimeError`, `TorchFitsError` |
+| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy); an edit made in place of such a data unit raises it before it writes. A file that ends inside the fill after its last data unit holds all its data, reads and takes edits | `FITSFormatError` |
 | `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see [Column errors](api-tables.md#column-errors) | `KeyError`, `ValueError`, `TorchFitsError` |
 | `UnsupportedURLSchemeError` | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones. Not exported: catch `ValueError` | `ValueError`, `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.TorchFitsError` | the base of every exception on this page; catches any error torchfits raises on purpose | `Exception` |
 | `torchfits.QuantizeError` | an invalid `quantize=` specification, or a column `quantize=` cannot apply to | `ValueError`, `TorchFitsError` |
-| `torchfits.TransientFetchError` | a remote read still failing after its retries (dropped connection, `429`, `5xx`); `retry_after` holds a server-requested delay | `OSError`, `TorchFitsError` |
+| `torchfits.TransientFetchError` | a remote read still failing after its retries (a dropped connection, a timeout, or a retryable status such as `429` or `503`: see [Integrity and failures](api-remote.md#integrity-and-failures)); `retry_after` holds a server-requested delay | `OSError`, `TorchFitsError` |
 | `torchfits.SourceAuthError` | a remote source rejected the credentials (missing or expired) | `PermissionError`, `TorchFitsError` |
 | `torchfits.HttpBlockedError` | a URL or redirect that targets a blocked (internal) host | `OSError`, `TorchFitsError` |
 | `torchfits.OfflineError`, `torchfits.CacheFullError`, `torchfits.IntegrityError` | remote sources and the cache (also importable from `torchfits.cache`); see [Errors of remote reads](api-remote.md#errors-of-remote-reads) | `OSError`, `TorchFitsError` |
@@ -47,7 +47,7 @@ except torchfits.TorchFitsError as exc:
 import torchfits
 
 try:
-    torchfits.read("download.fits")
+    torchfits.read("download.fits", hdu=1)
 except torchfits.TruncatedFITSError as exc:
     print(exc)
     # download.fits is truncated (HDU 1: data truncated (1000 of 40000 bytes);
@@ -163,7 +163,7 @@ torchfits.read(
 | `path` | `str`, `PathLike`, or sequence | *(required)* | One FITS path or a list/tuple of paths; a sequence returns one result per path |
 | `hdu` | `int`, `str`, sequence, or `None` | `0` | HDU index, EXTNAME, a list/tuple of HDUs from one path, or `None`/`"auto"` for autodetection |
 | `device` | `str` | `"cpu"` | `"cpu"`, `"cuda"`, `"mps"` |
-| `mmap` | `bool` or `str` | `"auto"` | `True`, `False`, or `"auto"` |
+| `mmap` | `bool` or `str` | `"auto"` | `True`, `False`, or `"auto"`. On an image `"auto"` is `False` (a `pread` into the tensor) and `True` maps an uncompressed image; on a table `"auto"` reads the mapped file. See the tip below |
 | `mode` | `str` | `"auto"` | `"auto"`, `"image"`, or `"table"` |
 | `return_header` | `bool` | `False` | Return `(data, Header)` tuple |
 | `fp16` | `bool` | `False` | Convert image results to `torch.float16`; if both precision flags are true, `fp16` takes precedence |
@@ -175,7 +175,7 @@ torchfits.read(
 | `start_row` | `int` | `1` | 1-based first table row; invalid with `mode="image"` |
 | `num_rows` | `int` | `-1` | Number of table rows (`-1` reads through the end; `0` returns every column empty, with its usual dtype); invalid with `mode="image"` |
 | `cache_capacity` | `int` | `10` | Read-cache capacity; `0` disables cached reads |
-| `fast_header` | `bool` | `True` | Use the fast header path in the unified-reader fallback |
+| `fast_header` | `bool` | `True` | `False` reads through the unified-reader fallback; the header is the same either way: `read_header`'s values, plus each card comment as `KEY_COMMENT` |
 | `row_slice` | `slice`, `(start, stop)` or `None` | `None` | 0-based table row window, the same `row_slice=` as `table.read` and the table datasets (`(a, b)` is `start_row=a + 1, num_rows=b - a`; a window past the last row is clipped, a negative start or a step other than 1 is a `ValueError`); pass it or `start_row`/`num_rows`, not both (`ValueError`). It selects the rows of one table HDU: an image HDU or a list of HDUs is a `ValueError` |
 
 **Returns:** `torch.Tensor` (images), a column mapping for tables (scalar
@@ -188,11 +188,15 @@ The options after `return_header` are keyword-only. Unknown keywords raise
 `ValueError`.
 
 !!! tip "When to mmap"
-    Mmap can help eligible large local integer IMAGE HDUs and repeated
-    cutouts. It still returns a normal tensor, and float / compressed images
-    use a buffered path. Prefer `mmap=False` when many workers open the same
-    files, on cold network filesystems, and for VLA / scaled tables. Dataset
-    docs: [Data module](api-data.md).
+    Leave `mmap="auto"`. An uncompressed image is read with `pread` into the
+    output tensor, which is as fast as a mapping or faster; `mmap=True` maps
+    it instead, and a tile-compressed image is never mapped. Either way the
+    image comes back as an ordinary tensor that owns its memory. A table is
+    read by column runs over the mapped file, with a buffered fallback for
+    variable-length and scaled columns; pass `mmap=False` when many workers
+    open the same files or on a cold network filesystem. See
+    [Defaults → Reading](compatibility.md#reading); for datasets, the
+    [Data module](api-data.md).
 
 !!! info "When to use"
     Use `read()` for quick exploration (`hdu=0` by default; `hdu=None`
@@ -245,13 +249,15 @@ ones.
 HDU (`GROUPS = T`, `NAXIS1 = 0`, `PCOUNT`, `GCOUNT`, `PTYPEn`), and
 `write(path, hdul)` / `hdul.write(path)` an `HDUList` opened from a UVFITS
 file, its extensions included. `BITPIX` follows the dtype of `data`
-(`uint8`, `int16`, `int32`, `int64`, `float32`, `float64`; anything else
-raises `TypeError`) and the parameters are stored in the same type, after
-inverting the header's `PSCALn` / `PZEROn`, so a file read and written back
-keeps its stored parameter values. `data` is written as given: `BSCALE`,
-`BZERO` and `BLANK` are dropped (a read applied them). The other header
-cards, `header=` and `checksum=True` work as for images; `compress=` raises
-`ValueError`.
+(`uint8`, `int16`, `int32`, `int64`, `float32`, `float64`; `int8`, `uint16`,
+`uint32` and `uint64` take the image `BZERO` conventions, so they read back
+as the same dtype; anything else raises `TypeError`) and the parameters are
+stored in the same type, after inverting the header's `PSCALn` / `PZEROn`,
+so a file read and written back keeps its stored parameter values. `data` is
+written as given: the header's `BSCALE`, `BZERO` and `BLANK` are dropped (a
+read applied them), and the only `BZERO` written is such a convention's
+offset. The other header cards, `header=` and `checksum=True` work as for
+images; `compress=` raises `ValueError`.
 
 ```python
 from torchfits.hdu import RandomGroups
@@ -281,14 +287,15 @@ fetch only the bytes the call needs, with Range requests:
   `where=` columns and the heap cells of variable-length columns).
 
 The result is identical to reading the downloaded file: the fetched bytes
-land in a sparse local copy (the byte-range cache, `TORCHFITS_RANGE_CACHE`,
-256 MiB budget by default) and the ordinary local reader reads it. Requests
-run concurrently over keep-alive connections; a file whose `ETag`,
+land in a sparse local copy (the byte-range cache in `TORCHFITS_RANGE_CACHE`,
+with a disk budget of `TORCHFITS_RANGE_CACHE_BYTES`, 256 MiB by default) and
+the ordinary local reader reads it. Requests run concurrently over
+keep-alive connections; a file whose `ETag`,
 `Last-Modified` or size changed is fetched afresh, never mixed with the
 cached bytes (object-store ranges are pinned to the ETag with `If-Match`).
 Failed requests are retried like [remote fetches](api-remote.md#integrity-and-failures).
-A file partial reads cannot serve -- gzip-wrapped, or a server without
-Range support -- is downloaded whole (an object or a VOSpace
+A file partial reads cannot serve -- gzip-wrapped, served without a strong
+`ETag`, or a server without Range support -- is downloaded whole (an object or a VOSpace
 `vos:`/`vault:` file through the [remote cache](api-remote.md)), and
 `TORCHFITS_HTTP_PARTIAL=0` forces that for every read. A list of URLs
 passed to `read()` or `read_batch()` is read partially, URL by URL;
@@ -327,7 +334,7 @@ torchfits.read_tensor(
 | `path` | `str` | *(required)* | FITS file path |
 | `hdu` | `int` or `str` | `0` | HDU index or EXTNAME |
 | `device` | `str` | `"cpu"` | `"cpu"`, `"cuda"`, `"mps"` |
-| `mmap` | `bool` | `True` | Request the eligible memory-mapped input path |
+| `mmap` | `bool` | `True` | `True` maps an eligible uncompressed image; `False` reads it with `pread`, as `read()` does by default. A string such as `"auto"` raises `ValueError` |
 | `fp16` | `bool` | `False` | Read as float16 |
 | `bf16` | `bool` | `False` | Read as bfloat16 |
 | `raw_scale` | `bool` | `False` | Skip BSCALE/BZERO, return native storage dtype |
@@ -335,23 +342,27 @@ torchfits.read_tensor(
 
 **Returns:** `torch.Tensor` (or tuple if `return_header=True`).
 
+The live signature also has a `fallback_get_header=None` parameter: an
+internal hook that builds the returned header (`read_header()` by default).
+Do not pass it.
+
 !!! info "When to use"
     Read an IMAGE HDU as a single tensor (spectrum, image, or cube). For
     multi-extension files use `read_hdus()`; for cutouts use `read_subset()`.
 
-!!! tip "GPU reads"
-    Pass `device="cuda"` or `device="mps"` to place the result on device.
-    Generic BSCALE/BZERO scaling yields `float32` for BITPIX 8/16 and `float64`
-    for BITPIX 32/64 unless you opt into storage dtypes with `raw_scale=True`.
-    For example, signed-byte and
-    pseudo-unsigned conventions expose their on-disk `uint8` / `int16` storage
-    dtypes rather than the logical `int8` / `uint16` dtypes.
+!!! tip "Dtypes and GPU reads"
+    Pass `device="cuda"` or `device="mps"` to place the result on a device.
+    An image scaled by `BSCALE`/`BZERO` reads as `float32` for BITPIX 8 and
+    16 and as `float64` for BITPIX 32 and 64. The unsigned and signed-byte
+    conventions read as `uint16`, `uint32`, `uint64` and `int8`.
+    `raw_scale=True` returns the stored values in the storage dtype instead:
+    `int16` for a `uint16` image, `uint8` for an `int8` one.
 
 ```python
 # Read to GPU
 tensor = torchfits.read_tensor("image.fits", hdu=0, device="cuda")
 
-# Native integer dtype (matches fitsio)
+# Stored values in the storage dtype, without BSCALE/BZERO
 tensor = torchfits.read_tensor("image.fits", hdu=0, raw_scale=True)
 
 # 3D cube
@@ -364,8 +375,8 @@ cube = torchfits.read_tensor("cube.fits", hdu=0)
 ## `read_subset()`
 
 Read a rectangular pixel subset from an image HDU. On **3D+ cubes**, the
-window applies to the trailing `(y, x)` axes; the leading depth axis is kept
-in full.
+window applies to the trailing `(y, x)` axes; every leading axis is kept in
+full.
 
 ```python
 torchfits.read_subset(path, hdu, x1, y1, x2, y2)
@@ -378,6 +389,11 @@ torchfits.read_subset(path, hdu, x1, y1, x2, y2)
 | `x1, y1, x2, y2` | `int` | *(required)* | Half-open pixel window `[x1,x2)×[y1,y2)` |
 
 **Returns:** `torch.Tensor`
+
+The window is clipped to the image without an error: a negative `x1` or `y1`
+starts at 0, an edge past the image stops at it, and an empty or inverted
+window returns a tensor with a zero-length axis. On a 500-pixel-wide image,
+`(400, 0, 600, 10)` returns shape `(10, 100)`.
 
 An HTTP(S) URL is read partially (see [Remote files](#remote-files)): the
 headers, then only the rows the window covers -- or, for a tile-compressed
@@ -425,9 +441,14 @@ file once; each call reads a region without re-opening.
 torchfits.open_subset_reader(path, hdu=0, device="cpu")
 ```
 
-`hdu` accepts an integer index or EXTNAME string (same as `read_subset`).
+`hdu` accepts an integer index or EXTNAME string (same as `read_subset`);
+`device` places each cutout.
 
-**Returns:** Context manager yielding a `SubsetReader`. Call `reader(x1, y1, x2, y2)` for each cutout.
+**Returns:** a `SubsetReader`, which is also a context manager. Call
+`reader(x1, y1, x2, y2)` (or `reader.read_subset(...)`) for each cutout;
+`reader.shape` is the `(height, width)` of the image plane (a cube's
+leading axes are left out). Close it with the `with` block or
+`reader.close()`.
 
 ```python
 with torchfits.open_subset_reader("mosaic.fits", hdu=0) as reader:
@@ -447,7 +468,7 @@ with torchfits.open_subset_reader("mosaic.fits", hdu=0) as reader:
 Read multiple image HDUs from a single FITS file as a list of tensors.
 
 ```python
-torchfits.read_hdus(path, hdus, *, device="cpu", mmap=True, return_header=False)
+torchfits.read_hdus(path, hdus, *, device="cpu", mmap="auto", return_header=False)
 ```
 
 | Parameter | Type | Default | Description |
@@ -455,7 +476,7 @@ torchfits.read_hdus(path, hdus, *, device="cpu", mmap=True, return_header=False)
 | `path` | `str` | *(required)* | FITS file path |
 | `hdus` | `list[int or str]` or `tuple[int or str, ...]` | *(required)* | Image HDU indices or EXTNAME strings |
 | `device` | `str` | `"cpu"` | Target device |
-| `mmap` | `bool` | `True` | Request the eligible memory-mapped input path |
+| `mmap` | `bool` or `str` | `"auto"` | `True`, `False`, or `"auto"` (as for `read()`: a plain read) |
 | `return_header` | `bool` | `False` | Also return a parallel list of `Header` objects |
 
 **Returns:** `list[torch.Tensor]`, or `(list[torch.Tensor], list[Header])`
@@ -511,8 +532,9 @@ Multi-HDU context manager for low-level HDU/header access.
 torchfits.open(path, mode="r", *, inherit=False)
 ```
 
-**Returns:** `HDUList` context manager. `inherit=True` merges the primary
-header into every extension header that has `INHERIT = T` (the same rule as
+**Returns:** `HDUList` context manager. `mode` accepts only `"r"`; any other
+value raises `ValueError`. `inherit=True` merges the primary header into
+every extension header that has `INHERIT = T` (the same rule as
 [`read_header(inherit=True)`](#read_header)); the default leaves headers as
 stored.
 
@@ -528,6 +550,13 @@ with torchfits.open("mef.fits") as hdul:
     data = sci.data  # DataView (lazy)
     header = sci.header  # Header (dict-like)
 ```
+
+Indexing a `DataView` reads only what it selects, with the dtype and scaling
+of `read()`: `data[...]` is the whole image, `data[y1:y2, x1:x2]` a window
+(on a cube, the window of every plane), and on a 1-D image such as a
+spectrum `data[i:j]` a range. An integer index keeps its axis with length 1
+(`data[0]` has shape `(1, n)`), and slices take no step; use `read()` for
+NumPy indexing.
 
 In a notebook or REPL every object describes itself in one line or one
 table: `hdul` shows the `hdul.info()` listing, an HDU shows its kind,
@@ -564,6 +593,11 @@ A `TensorHDU` built with a header and no data writes a header-only HDU
 (`NAXIS = 0`), for example a primary that carries only metadata. A header
 that declares axes (`NAXIS` > 0) without data raises `ValueError`.
 
+A header given to `TensorHDU` or `TableHDU` as a dict or a list of cards is
+read into a `Header` when the HDU is built, so a key added to that dict
+afterwards is not written. A non-empty `Header` is kept as given and an empty
+one is replaced by a new `Header`: set later keys on `hdu.header`.
+
 ```python
 hdul = torchfits.HDUList(
     [
@@ -578,9 +612,10 @@ hdul.write("m31.fits", overwrite=True)
     When indexing by EXTNAME (`hdul["SCI"]`), only the **first** HDU with
     that name is returned. The match follows `read(path, hdu="SCI")`:
     case-insensitive, surrounding blanks ignored, and an HDU without a
-    matching EXTNAME matches on `HDUNAME`. `"SCI" in hdul` uses the same rule. FITS files with duplicate EXTNAMEs (e.g.,
-    multi-chip detectors with repeated ``SCI`` extensions) must use
-    numeric indices for the second and subsequent occurrences.
+    matching EXTNAME matches on `HDUNAME`. `"SCI" in hdul` uses the same
+    rule. FITS files with duplicate EXTNAMEs (e.g., multi-chip detectors
+    with repeated `SCI` extensions) must use numeric indices for the second
+    and subsequent occurrences.
 
 ---
 
@@ -589,7 +624,7 @@ hdul.write("m31.fits", overwrite=True)
 Read only the FITS header from an HDU.
 
 ```python
-torchfits.read_header(path, hdu=0, *, inherit=False)
+torchfits.read_header(path, hdu=0, *, inherit=False, decompress=False)
 ```
 
 **Returns:** `Header` (dict-like). Default `hdu=0`; pass `hdu=None` / `"auto"`
@@ -618,6 +653,23 @@ hdr = torchfits.read_header("hst_flt.fits", "SCI", inherit=True)
 hdr["TELESCOP"]  # from the primary header
 ```
 
+**Tile-compressed images.** A tile-compressed image is stored as a
+`BINTABLE` of tiles, and its stored header says so: `ZIMAGE = T`, `BITPIX`
+and `NAXISn` of the tile table, the image's own in `ZBITPIX` and `ZNAXISn`.
+That is what `read_header()` returns by default. With `decompress=True` it
+returns the image's header as funpack restores it: `XTENSION = 'IMAGE'`,
+`BITPIX`/`NAXISn` of the image, `PCOUNT = 0`, `GCOUNT = 1`, every other card
+in order without the table and compression cards (`ZIMAGE`, `ZCMPTYPE`,
+`ZTILEn`, `TTYPEn`, ...) and without the default `EXTNAME =
+'COMPRESSED_IMAGE'`; `ZHECKSUM`/`ZDATASUM` come back as `CHECKSUM`/`DATASUM`.
+Build a WCS or size a cutout from this header. Other HDUs read the same
+either way.
+
+```python
+hdr = torchfits.read_header("calexp.fits.fz", 1, decompress=True)
+hdr["NAXIS1"], hdr["NAXIS2"]  # the image's width and height
+```
+
 For bloated headers when you only need a few cards or the row count, prefer
 the skinny helpers below — they skip the full header dump.
 
@@ -629,7 +681,8 @@ Table row count via CFITSIO `fits_get_num_rows` (no full header materialize).
 torchfits.read_nrows(path, hdu=1)
 ```
 
-**Returns:** `int`. Default `hdu=1`. Raises if the HDU is not a table.
+**Returns:** `int`. Default `hdu=1`. Raises `HDUTypeError` if the HDU is not
+a table.
 
 ```python
 n = torchfits.read_nrows("catalog.fits", hdu=1)
@@ -637,13 +690,30 @@ n = torchfits.read_nrows("catalog.fits", hdu=1)
 
 ## `read_keys()`
 
-Selected header keywords via CFITSIO `fits_read_keyword` (no full header dump).
+Selected header keywords, without building the whole header in Python.
 
 ```python
 torchfits.read_keys(path, keys, hdu=0)
 ```
 
-**Returns:** `dict[str, Any]`. Missing keys raise. Default `hdu=0`.
+**Returns:** `dict[str, Any]`. A missing key raises `KeywordNotFoundError`.
+Default `hdu=0`.
+
+Each key gets the value `read_header` gives it: the native code reads the
+same header text by the same rules, so a repeated keyword gives its first
+value (`COMMENT` and `HISTORY` their latest line), a long string is joined
+across its `CONTINUE` cards, and values are typed alike (`(1.0, 2.0)` is a
+complex number, `5 junk` stays text). A name `read_header` does not hold is
+matched regardless of case, and `"HIERARCH ESO DET TEMP"` names
+`"ESO DET TEMP"`.
+
+The scale of a repeated `BSCALE` or `BZERO` is its last card, as CFITSIO
+applies it to an image (a tile-compressed image takes its first card), while
+the header mapping and `read_keys` show the first. Everything that derives a
+scale takes the card the pixels are read with: `read()`, `DataView.dtype`,
+`FITSHeaderScale` and `FITSHeaderNormalize`, `write_subset`, and the writes
+that copy an HDU's stored pixels (`write()` of an opened `HDUList`,
+`torchfits compress --split hdu`).
 
 ```python
 meta = torchfits.read_keys("image.fits", ["BITPIX", "NAXIS1", "NAXIS2"], hdu=0)
@@ -659,7 +729,9 @@ torchfits.read_shape(path, hdu=0)
 
 **Returns:** `(bitpix, shape)` with torch / row-major `shape` (for a
 random-groups primary, the `(GCOUNT, NAXISn, ..., NAXIS2)` shape of its
-`data`).
+`data`). `bitpix` is the stored `BITPIX`, not the dtype `read()` returns:
+`16` for a scaled or `uint16` image, and the image's `ZBITPIX` and
+`ZNAXISn` for a tile-compressed one.
 
 ## Skinny HDU type / count / EXTNAME
 
@@ -691,11 +763,14 @@ Open one table HDU once; call `read_torch` repeatedly without reopening.
 torchfits.open_table_reader(path, hdu=1)
 ```
 
-**Returns:** context manager yielding a handle with:
+**Returns:** a handle, which is also a context manager, with:
 
 - `num_rows()` → `int`
 - `read_torch(columns=None, start_row=1, num_rows=-1, device="cpu")` →
-  `dict[str, torch.Tensor]`
+  `dict[str, torch.Tensor]`; `start_row` is 1-based and `num_rows=-1` reads
+  through the end
+- `hdu` → the HDU index; `close()` releases the file (the `with` block calls
+  it)
 
 No `where=` on the handle — use `table.read_torch(..., where=...)` for
 filtered reads (each call opens the file).
@@ -712,7 +787,7 @@ with torchfits.open_table_reader("catalog.fits", hdu=1) as reader:
 
 ### `write()`
 
-Write a tensor, numpy array, dict table, or HDUList to FITS.
+Write a tensor, numpy array, table or HDUList to a new FITS file.
 
 ```python
 torchfits.write(
@@ -735,10 +810,10 @@ torchfits.write(
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `path` | `str` or `PathLike` | *(required)* | Output path |
-| `data` | `Tensor`, numpy array, `dict`, or `HDUList` | *(required)* | Data to write. Numpy arrays and tensors write an image HDU; `dict` writes a table. |
-| `header` | `dict` or `Header` or `None` | `None` | FITS header key-value pairs. Cards that would contradict the data are not written: `BSCALE`/`BZERO` on an unsigned or `int8` image (its storage convention's own cards win) and `BLANK` on a float image (not allowed by FITS; dropped with a `UserWarning`). |
-| `overwrite` | `bool` | `False` | Overwrite an existing file. With `False`, a file that appears while writing is left untouched and `FileExistsError` is raised. A leading `!` (CFITSIO clobber syntax) in `path` raises `ValueError`. |
-| `compress` | `bool` or `str` | `False` | codec name or `True` (`RICE_1`); see [Tile-compression controls](#tile-compression-controls) |
+| `data` | `Tensor`, numpy array, `dict`, table, `HDUList` or `RandomGroups` | *(required)* | Data to write. A tensor or numpy array writes an image HDU, and a list of tensors one HDU each (the first is the primary). A `dict` of columns, an Arrow table or record batch, a pandas or polars DataFrame, or an astropy `Table` writes a binary table after an empty primary; a `dict` with a `"data"` key is instead the image form `{"data": tensor, "header": ...}`. An `HDUList` writes its HDUs; a [`RandomGroups`](#random-groups), a random-groups primary. |
+| `header` | `dict`, `Header`, list of cards or `None` | `None` | FITS header cards: a dict of values or `(value, comment)` pairs, a `Header`, or a list of `Card`s or `(key, value, comment)` tuples. Cards that would contradict the data are not written: `BSCALE`/`BZERO` on an unsigned or `int8` image (its storage convention's own cards win) and `BLANK` on a float image (not allowed by FITS; dropped with a `UserWarning`); in a table, a copied `TDIMn` that does not describe its column's cells, and the `TDIMn`, `TNULLn`, `TUNITn` and other per-column cards of a column past the last one written. A table header that names its columns (`TTYPEn`) gives each written column the cards of the header column of its name, as [`table.write()`](api-tables.md#tablewrite) does. A keyword a `Header` repeats is written once, with its first value (the one `read_header` and `header[key]` give); every `HISTORY`, `COMMENT` and blank-keyword card is written. A `KEY_COMMENT` entry next to a `KEY` card (how `read(..., return_header=True)` gives card comments: text with no comment of its own) is written as that card's comment, or dropped if the card has a comment of its own. |
+| `overwrite` | `bool` | `False` | Overwrite an existing file. With `False`, an existing file, or one that appears while writing, is left untouched and `FileExistsError` is raised. A leading `!` (CFITSIO clobber syntax) in `path` raises `ValueError`. |
+| `compress` | `bool` or `str` | `False` | codec name or `True` (`RICE_1`) for the image HDUs; see [Tile-compression controls](#tile-compression-controls). A table is written uncompressed, as `fpack` leaves one without `-table`: [`table.write(compress=)`](api-tables.md#tile-compressed-tables) writes a tile-compressed table |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `BITPIX=16` pack for float images (`"robust"` or `{"lo_q", "hi_q", "keep_zero"}`). Default keeps native float. |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (see [Checksums](#checksums)) |
 | `tile_shape` | sequence of `int` or `None` | `None` | Compression tile size per image axis, in **tensor axis order** (`(rows, cols)` for a 2-D image), like `fpack -t`. It covers the trailing axes; leading axes it leaves out get size 1. `-1` (or a size past the axis length) means the whole axis. Default: one image row per tile (16 rows for `HCOMPRESS_1`). `HCOMPRESS_1` tiles must span exactly two axes of at least 4 pixels. Applies to every image HDU written; requires `compress=`. Keyword-only. |
@@ -775,8 +850,10 @@ torchfits.write(
 
 !!! note "The `write()` data-type convention"
     `write()` dispatches on the *type* of `data`: a `dict` (of tensors or
-    arrays) always writes a **table**, a `Tensor`/numpy array always writes
-    an **image**, and an `HDUList` writes its HDUs verbatim. A dict of
+    arrays) writes a **table**, a `Tensor`/numpy array always writes
+    an **image**, and an `HDUList` writes its HDUs verbatim. A `dict` with
+    a `"data"` key is the exception: it is the image form
+    `{"data": tensor, "header": ...}` and may hold no other key. A dict of
     1-D equal-length columns and a 1-D image tensor are therefore easy to
     confuse — prefer `write_tensor()` for images and `table.write()` for
     tables when the payload shape is ambiguous.
@@ -811,10 +888,11 @@ torchfits.write(
 
 !!! note "Keyword names"
     A keyword uses letters, digits, `-`, `_` and `.`; lower case is written
-    upper case. A name longer than 8 characters, one with spaces, or one
-    spelled `HIERARCH ...` is written with the `HIERARCH` convention. Any
-    other character (`BAD=K`, `A*B`) or an empty name raises `ValueError`
-    naming the keyword instead of being dropped from it.
+    upper case. A name longer than 8 characters, one with a space or a `.`,
+    or one spelled `HIERARCH ...` is written with the `HIERARCH` convention
+    (`"ab.c"` becomes `HIERARCH AB.C`). Any other character (`BAD=K`,
+    `A*B`) or an empty name raises `ValueError` naming the keyword instead
+    of being dropped from it.
 
 !!! note "Byte order"
     Big-endian numpy arrays and table columns (what astropy returns) are
@@ -841,15 +919,18 @@ torchfits.write(
 
 #### Tile-compression controls {#tile-compression-controls}
 
-`compress=` takes a codec name, case-insensitive: `RICE_1` (also `"rice"`),
-`GZIP_1` (also `"gzip"`), `GZIP_2`, `HCOMPRESS_1`, `PLIO_1` or `BZIP2_1`;
-`True` is `RICE_1`.
+`compress=` takes a codec name, case-insensitive: `RICE_1` (also `"rice"`
+or `"r"`), `GZIP_1` (`"gzip"`, `"g"`), `GZIP_2`, `HCOMPRESS_1`
+(`"hcompress"`, `"h"`), `PLIO_1` (`"plio"`, `"p"`) or `BZIP2_1` (`"bzip2"`,
+`"b"`; a torchfits build without bzip2 raises `ValueError`). `True` is
+`RICE_1`, and `"NONE"` writes uncompressed, as `False` does.
 
 - Integer images are lossless with every codec.
 - Float images are lossless only with `GZIP_1` (or `GZIP_2` with
   `quantize_level=0`); float `GZIP_2`, `BZIP2_1`, `RICE_1` and `HCOMPRESS_1`
-  use CFITSIO default quantization (lossy, as astropy and fitsio do by
-  default) unless `quantize_level=` says otherwise.
+  use CFITSIO's default quantization (lossy) unless `quantize_level=` says
+  otherwise. astropy quantizes `GZIP_1` floats as well by default, so a
+  float image it writes with that codec is lossy.
 - NaN pixels survive every codec (quantized codecs store them as `ZBLANK`
   nulls).
 - `PLIO_1` stores integers only, with pixel values `0..2**24-1`: a
@@ -940,7 +1021,8 @@ Runnable, with the matching `torchfits compress` flags:
 
 ### `write_tensor()`
 
-Write a single PyTorch Tensor to a FITS image extension.
+Write a single PyTorch Tensor as the primary image of a new FITS file (with
+`compress=`, as a compressed image extension after an empty primary).
 
 ```python
 torchfits.write_tensor(
@@ -1003,8 +1085,9 @@ written). `quantize=` is not available: its robust scale needs the whole
 image.
 
 **Returns:** an `ImageWriter` with `write(block, start=None)`, `close()`,
-`abort()`, `rows_written`, `tile_rows`, `shape`, `dtype` and `closed`; it is a
-context manager (`close()` on a clean exit, `abort()` on an exception).
+`abort()`, `rows_written`, `tile_rows`, `shape`, `dtype`, `path`,
+`compressed` and `closed`; it is a context manager (`close()` on a clean
+exit, `abort()` on an exception).
 
 ```python
 import torch
@@ -1054,8 +1137,9 @@ with torchfits.image.writer(
   `dither_seed`. 1-3 dimensional images only; `close()` refuses an image
   that is not complete.
 - **Bounded memory.** One block (plus its big-endian copy, or one band of
-  tiles) is in memory at a time. An 8192 x 8192 `float32` mosaic in 512-row
-  bands peaks ~50 MiB above the interpreter; `write()` of the array, ~530 MiB.
+  tiles) is in memory at a time. An 8192 x 8192 `float32` mosaic (256 MiB)
+  written in 512-row bands peaks about 35 MiB above the interpreter (about
+  20 MiB with `RICE_1`); `write()` needs the whole 256 MiB array in memory.
 - **Atomic.** The image is published only when `close()` succeeds; an
   exception, a failed `write()` or `abort()` publishes nothing (see
   [Atomic writes](#atomic-writes)). `checksum=True` stamps
@@ -1099,7 +1183,10 @@ torchfits.write_subset("exp.fits", cut, (200, 1000), hdu="SCI")
   signed-byte (`BZERO = -128`) conventions, big-endian. A value that does not
   fit the stored type raises `ValueError` and nothing is written. Integer
   values in an integer image with an integral `BZERO` are converted exactly;
-  other values go through `float64`.
+  other values go through `float64`. The scale is the one `read()` applies:
+  the last card of a repeated name, a `BSCALE`/`BZERO` that is no number
+  (`F`, a quoted `'2.0'`) as 1 / 0, a `BLANK` only when it is an integer;
+  `BSCALE = 0` (every pixel reads as `BZERO`) raises `ValueError`.
 - **Checksums.** When the HDU has `DATASUM`, it is updated from the bytes the
   box replaced (the rest of the data unit is not read again), and `CHECKSUM`
   is re-derived from the header. An HDU with only `CHECKSUM` gets both
@@ -1115,7 +1202,8 @@ torchfits.write_subset("exp.fits", cut, (200, 1000), hdu="SCI")
 - **Refused.** Tile-compressed image HDUs (rewrite them with
   [`replace_hdu(..., compress=...)`](#hdu-mutation) or stream a new file with
   [`image.writer(compress=...)`](#imagewriter)), tables, random groups,
-  gzip/bzip2-wrapped files and URLs raise `ValueError`.
+  whole-file compressed files (`.gz`, `.bz2`, `.Z`, `.zip`) and URLs raise
+  `ValueError`.
 
 ---
 
@@ -1137,21 +1225,25 @@ Writers that publish this way:
 - `table.write_parquet()`, `write_csv()`, `write_ipc()` and
   `write_votable()` to a local path (the bytes are published as written: a
   `.gz` name is not gzip-wrapped);
-- `transforms.write_rgb_image()` and every CLI output;
+- every CLI output, the PNG of `convert --to png` included;
 - `write_subset(atomic=True)`;
-- a header edit that needs another header block (see
+- a header edit that needs more header blocks (see
   [`update_header()`](#update_header)), and a row mutation that widens a
   table's heap descriptors (see [`table.writer()`](api-tables.md#tablewriter),
   "Large heaps").
 
 Other edits of an existing file (`write_subset()`, the table mutations, a
-header edit that fits the header's padding) are made in place.
+header edit that fits the header's padding) are made in place, so they refuse
+a file compressed as a whole (`ValueError`); `insert_column()` and
+`replace_column()` rewrite one and compress it again (see
+[Table mutation](api-tables.md#table-mutation)).
 
 **Temp files.** The temp file is named `.<name>.<16 hex digits>.tmp.fits`
-(`.gz` appended for a gzip target). A writer killed mid-write, or between
-publishing and removing the old file, leaves it behind; the first write into
-the same directory by a later process removes such files once they are more
-than a day old.
+(`.gz` or `.bz2` appended once it is compressed for a gzip target or for an
+edit of a gzip- or bzip2-compressed file). A writer killed mid-write, or
+between publishing and removing the old file, leaves it behind; the first
+write into the same directory by a later process removes such files once
+they are more than a day old.
 
 **Durability.** By default a publish does not `fsync`: as with a plain
 `open(path, "wb")`, the bytes reach the disk when the OS flushes them, so a
@@ -1189,13 +1281,20 @@ torchfits.replace_hdu(path, hdu, data, header=None, compress=False, *,
 torchfits.delete_hdu(path, hdu, compress=False)
 ```
 
+`data` is one HDU of what [`write()`](#write) writes: a tensor or NumPy
+image, a `TensorHDU` or `TableHDU`, or a table -- a dict of columns (NumPy
+arrays, tensors, lists, pandas or polars Series, Arrow arrays), an Arrow
+table or record batch, a pandas or polars DataFrame, or an astropy `Table`.
+torchfits 1.4.0 refused a NumPy image, a DataFrame, an Arrow table and a
+dict holding Series or Arrow arrays here.
+
 `hdu` is an index or an EXTNAME (matched case-insensitively, as in `read()`).
 Every other HDU keeps its index. An `hdu` (or insert `index`) that is not in
 the file raises `HDUNotFoundError` and leaves the file unchanged; `insert_hdu`
 accepts positions `0..len(file)`, the last one appending.
 
-Only the inserted or replacing HDU is written, from the call's arguments.
-Every other HDU is copied byte for byte, so it keeps the structure it had
+Only the inserted or replacing HDU is written. Every other HDU is copied
+byte for byte, so it keeps the structure it had
 before the edit: tile compression, storage `BITPIX`, `BSCALE`/`BZERO`/`BLANK`,
 scaled table columns with `TSCAL`/`TZERO`, and all other cards. `compress=`
 and the keyword-only tile-compression options (`tile_shape=`,
@@ -1204,6 +1303,12 @@ meaning and validation as in [`write()`](#write), and they likewise require
 `compress=`) apply to the new HDU only. If the file carries `CHECKSUM`/`DATASUM`, the new
 HDU is stamped too. Bytes after the last HDU that do not start an extension
 (junk, zero or blank padding, which readers ignore) stay at the end of the file.
+
+`replace_hdu()` without `header=` keeps the replaced HDU's header (`EXTNAME`,
+WCS and the other cards) for the new data, minus the cards that described
+the old pixels' storage: `BSCALE`, `BZERO`, `BLANK`, `DATAMIN`, `DATAMAX`,
+`CHECKSUM`, `DATASUM` and the tile-compression cards. A `header=`, or a
+`TensorHDU`/`TableHDU` passed as `data`, replaces the header entirely.
 
 They need a writable file and publish the result atomically (see
 [Atomic writes](#atomic-writes)): a file you cannot write (for example mode
@@ -1287,19 +1392,21 @@ leaves the file unchanged:
 | a structural keyword (`SIMPLE`, `XTENSION`, `BITPIX`, `NAXIS`/`NAXISn`, `EXTEND`, `PCOUNT`, `GCOUNT`, `TFIELDS`, `TFORMn`, `TBCOLn`, `THEAP`, `END`), or a tile-compression card (`ZCMPTYPE`, `ZBITPIX`, `ZTILEn`, ...) on a compressed HDU | `ValueError` naming the file, HDU and keyword |
 | deleting or renaming a keyword the HDU does not carry | `KeywordNotFoundError` (attributes `keywords`, `path`, `hdu`) |
 | renaming onto a keyword that exists; deleting or renaming `CHECKSUM`/`DATASUM` | `ValueError` |
-| `HISTORY`/`COMMENT` in `updates` (use `history=` / `comment=`), a keyword CFITSIO would rewrite (`BAD=K`), a non-finite float, non-ASCII text | `ValueError` |
+| `HISTORY`/`COMMENT` in `updates` (use `history=` / `comment=`), a keyword CFITSIO would rewrite (`BAD=K`) or that is not printable ASCII, a non-finite float, non-ASCII text | `ValueError` |
 | a value of another type (a list, bytes, ...) | `TypeError` |
 | an HDU the file does not have | `HDUNotFoundError` |
+| an HDU whose data unit the file ends inside of (an interrupted download or copy) | `TruncatedFITSError` (attribute `hdu`) |
 | a whole-file compressed file (`.gz`, `.bz2`, `.Z`, `.zip`), a remote URL, or a path with a CFITSIO `[...]` filter | `ValueError`: decompress or download the file first |
 
 `update_header()`, [`write_checksums()`](#checksums) and
 [`torchfits setkey`](cli.md#setkey) edit a header the same way. When the new
 cards fit in the header's blank padding only header bytes change: the file
-keeps its inode and size. Otherwise the file is rewritten to a copy with one
-more header block that replaces it [atomically](#atomic-writes) (the file
-gets a new inode; hard links keep the old content), so an interrupted call
-never leaves a half-shifted file. Reads made after the call (`read_header`,
-`read_keys`, `read`, `open`) see the new cards.
+keeps its inode and size. Otherwise the file is rewritten to a copy whose
+header grows by the 2880-byte blocks the new cards need, and the copy
+replaces it [atomically](#atomic-writes) (the file gets a new inode; hard
+links keep the old content), so an interrupted call never leaves a
+half-shifted file. Reads made after the call (`read_header`, `read_keys`,
+`read`, `open`) see the new cards.
 
 ---
 
@@ -1342,7 +1449,8 @@ torchfits.clear_all_caches()  # in-process + configured disk cache
 
 `clear_file_cache()` takes keyword-only flags, all `True` by default:
 `data`, `meta`, `hdu_types`, `stats`, `cpp`. It clears every file's entries;
-it takes no path.
+it takes no path. (Its live signature also has `cpp_module=None`, an internal
+hook; do not pass it.)
 
 `torchfits.cache.clear_cache()` clears in-process data and metadata caches.
 Pass `disk=True` (or call root `clear_all_caches()`) to also remove
@@ -1354,12 +1462,63 @@ Remote downloads and example samples use
 `TORCHFITS_CACHE_DIR` / `TORCHFITS_REMOTE_CACHE` / `TORCHFITS_SAMPLE_CACHE`
 ([Environment variables](architecture.md#environment-variables)). Those roots
 are separate from `clear_file_cache` / `get_cache_performance`.
-`clear_cache(disk=True)` and `clear_all_caches()` remove the whole
-`TORCHFITS_CACHE_DIR` directory. A `TORCHFITS_REMOTE_CACHE` or
-`TORCHFITS_SAMPLE_CACHE` directory outside that root is never deleted: from
+`clear_cache(disk=True)` and `clear_all_caches()` remove the whole cache root
+(`TORCHFITS_CACHE_DIR`, by default `$XDG_CACHE_HOME/torchfits` or
+`~/.cache/torchfits`) and torchfits' entries in the
+[node-local tier](api-remote.md#cache-layout-and-tiers). A
+`TORCHFITS_REMOTE_CACHE` or `TORCHFITS_SAMPLE_CACHE` directory outside that
+root is never deleted: from
 the remote one only torchfits' own download files (`<hash>.<ext>` and their
-`.partial` / `.lock` siblings) are removed, and the sample one is left
+`.partial` / `.lock` siblings, and a `vos` transfer's `.partial.work`
+directory) are removed, and the sample one is left
 untouched, so pointing either at a shared directory such as `$HOME` cannot
 lose your files. Remote-capable image, tensor, cube, and spectrum datasets
 accept `cache_dir=` to override the remote root; see
 [Data module](api-data.md#cache-how-and-when).
+
+## Threads
+
+`set_num_threads(n)` caps the threads torchfits' native pool uses in this
+process, like `torch.set_num_threads` does for PyTorch's (which does not size
+torchfits' pool). The pool runs the tile decode and encode of compressed
+images and the parallel table decodes. The cap applies to every call that
+starts afterwards and never raises the pool above the size fixed at its first
+use (`TORCHFITS_NUM_THREADS`, else the CPUs the process may use, at most 64).
+`n` must be an integer >= 1 (`ValueError` otherwise). `get_num_threads()`
+returns the threads a call started now may use.
+
+```python
+import torchfits
+from torch.utils.data import DataLoader
+
+workers = 8
+share = max(1, torchfits.get_num_threads() // workers)
+
+
+def init_worker(_):
+    torchfits.set_num_threads(share)
+
+
+loader = DataLoader(dataset, num_workers=workers, worker_init_fn=init_worker)
+```
+
+`TORCHFITS_NUM_THREADS` is read once per process, so a worker forked after
+the parent has read cannot lower it; `set_num_threads` in the worker's
+initializer can. In a `DataLoader` worker torchfits applies a share of the
+CPUs on its own ([Workers and threads](performance.md#datasets-and-loaders)); once
+`set_num_threads` has been called, that share is left alone.
+
+## File-system reads
+
+On a file system that prefers large I/O (`st_blksize` above 8 KiB: Lustre
+and CephFS report 4 MiB, NFS its `rsize`), read-only files are read with
+`pread` through read-ahead windows that grow, as the kernel's own
+read-ahead does, from 16 KiB to that block, instead of through stdio's 8 KiB
+buffer. A tile-compressed image then takes tens of read calls instead of
+about one per tile, and no more bytes: a parallel decode keeps each
+thread's windows to its own band of tiles, and every window stops at the
+end of the image's data. Local file systems keep stdio, and so does a build
+against an environment CFITSIO. `TORCHFITS_READ_BLOCK` overrides it for
+files opened afterwards: `0` or `off` keeps stdio everywhere, a byte count
+forces that block
+([Environment variables](architecture.md#environment-variables)).

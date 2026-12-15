@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Optional, Tuple
 from .._fits_structure import axis_count
 from .._io_engine.device import to_device
 from ._repr import render_html_table
-from .dataview import DataView, _BITPIX_TO_KIND
+from .dataview import DataView, _BITPIX_TO_KIND, decoded_kind
 from .header import Header
 
 if TYPE_CHECKING:
@@ -43,6 +43,11 @@ class TensorHDU:
         lazy_handle: Any = None,
     ):
         self._data = data
+        if isinstance(header, (dict, list, tuple)) and not isinstance(header, Header):
+            # A dict or list of cards is read as cards (the writers and
+            # the header caches read a Header's cards and version), once:
+            # later changes to the caller's dict do not reach the HDU.
+            header = Header(header or None)
         self._header = header or Header()
         self._file_handle = file_handle
         self._hdu_index = hdu_index
@@ -170,13 +175,16 @@ class TensorHDU:
         # axis is NAXIS3, so a y-band is not to_tensor()[start:stop].
         # ponytail: a spectral slab reads the whole cube, then views it.
         # An n-d subset would keep the bounded-memory path.
+        # A tile-compressed cube has NAXIS = 2 (its tile table) and
+        # ZNAXIS = 3; a 1-d vector has no rows for SubsetReader to window.
         naxis = 0
         if self._header is not None:
+            naxis_key = _image_geometry_keys(self._header)[0]
             try:
-                naxis = int(self._header.get("NAXIS", 0))
+                naxis = int(self._header.get(naxis_key, 0))
             except (TypeError, ValueError):
                 naxis = 0
-        if naxis >= 3:
+        if naxis >= 3 or naxis == 1:
             data = self.to_tensor()
             step = max(1, int(chunk_size[0])) if chunk_size else 64
             for start in range(0, int(data.shape[0]), step):
@@ -231,9 +239,9 @@ class TensorHDU:
                 bitpix = int(self.header.get(bitpix_key, 0))
             except (TypeError, ValueError):
                 return "unknown"
-            kind = _BITPIX_TO_KIND.get(bitpix)
-            if kind is not None:
-                return kind
+            if bitpix in _BITPIX_TO_KIND:
+                # The dtype to_tensor() returns, not the storage kind.
+                return decoded_kind(bitpix, self.header)
             return str(bitpix)
         return "unknown"
 
@@ -254,8 +262,16 @@ class TensorHDU:
         codec = self.header.get("ZCMPTYPE")
         return str(codec).strip() if codec else "compressed"
 
+    def _display_name(self) -> str:
+        """``EXTNAME``; an unnamed HDU shows ``PRIMARY`` unless its header
+        says it is an extension (``XTENSION``), which shows blank."""
+        name = self.header.get("EXTNAME")
+        if name is not None:
+            return str(name)
+        return "" if "XTENSION" in self.header else "PRIMARY"
+
     def __repr__(self) -> str:
-        name = self.header.get("EXTNAME", "PRIMARY")
+        name = self._display_name()
         codec = self._compression()
         extra = f", compression='{codec}'" if codec else ""
         return (
@@ -269,7 +285,7 @@ class TensorHDU:
             ["Name", "Shape", "Dtype", "Compression"],
             [
                 [
-                    self.header.get("EXTNAME", "PRIMARY"),
+                    self._display_name(),
                     self._get_shape_str(),
                     self._get_dtype_str(),
                     self._compression() or "",

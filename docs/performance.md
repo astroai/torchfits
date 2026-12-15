@@ -43,7 +43,7 @@ torchfits.table.write(
 | Many cutouts of one file | `open_subset_reader()` | `read_subset()` in a loop | harness: "Repeated cutouts (50x 100x100)" |
 | A table that fits in memory | `table.read()` (Arrow) / `table.read_torch()` | `scan()` | harness: table `read_full` cases |
 | Some columns or rows | `columns=`, `row_slice=` / `rows=`, `where=` | reading all, then selecting | harness: `projection`, `row_slice`, `predicate_filter` cases |
-| A table larger than memory | `table.scan()` / `scan_torch()` | `read()` | [Scale limits](compatibility.md#scale-limits): 7.2 GB table at 0.2-0.3 GB RSS |
+| A table larger than memory | `table.scan()` / `scan_torch()` | `read()` | [Scale limits](compatibility.md#scale-limits) |
 | A catalog for shuffled training | `FitsTableDataset` (eager), `lazy=True` past RAM | a per-row `read()` | [Lazy mode](api-data.md#lazy-mode) table |
 | One cutout or header of a big remote file | the same calls on the URL (partial reads) | `stage()` / a download | harness: `http_cutout_rice_cold`, `http_header_cold`, `http_table_rows_cold` |
 | A remote working set read every epoch | `stage()` or `make_loader(..., stage=True)` | partial reads per item | harness: `http_loader_epoch_cold` / `_warm`, `http_small_files_cold` |
@@ -53,8 +53,8 @@ torchfits.table.write(
 
 **Whole images.** `read()` (or `read_tensor()`, which only reads images)
 is the fast path. `torchfits.open()` is for exploring a file:
-it parses headers lazily, and `.data` adds a dispatch per access. Evidence:
-the image `read_full` cases of the harness scorecard
+it parses every header when it opens the file, and `.data` adds a dispatch
+per access. Evidence: the image `read_full` cases of the harness scorecard
 ([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
 
 ```python
@@ -62,13 +62,14 @@ full = torchfits.read("mosaic.fits")
 also_full = torchfits.read_tensor("mosaic.fits", hdu=0)
 ```
 
-**mmap or not.** Leave `mmap="auto"`: it `pread`s an uncompressed image
+**mmap or not.** Leave `read()` at `mmap="auto"`: it `pread`s an uncompressed image
 into the output tensor and converts each piece as it arrives (on the core
 thread pool from 2 MiB up), which is as fast as a mapping or faster (on
 Linux at every size; on macOS a map, its page faults and its unmap cost
-5-15 us a file below 1 MB)
+5-15 µs a file below 1 MB)
 ([Defaults → Reading](compatibility.md#reading)). `mmap=True` maps the file
-instead; the scorecard runs every case with mmap on and off
+instead. `read_tensor()` maps by default (`mmap=True`); its `mmap=False` is
+the `pread` path. The scorecard runs every case with mmap on and off
 ([transport matrix](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#io-transport-and-backend)).
 A mapped read counts the file's pages in RSS; the kernel reclaims them like
 page cache ([Scale limits](compatibility.md#scale-limits)).
@@ -91,6 +92,13 @@ with torchfits.open_subset_reader("mosaic.fits", hdu=0) as reader:
 [Defaults → Threads](compatibility.md#threads)), and output is
 byte-identical to a one-thread run. Evidence: harness compressed-image cases
 ([scorecard](https://github.com/astroai/torchfits-harness/blob/main/docs/benchmarks.md#scorecard)).
+On Lustre, CephFS and NFS, read-only files are read through read-ahead
+windows of up to the file system's block (4 MiB on Lustre) rather than
+stdio's 8 KiB buffer, and read the same bytes: on the Lustre file system of
+the narval cluster, a Hyper Suprime-Cam (HSC) coadd (three 4100² planes)
+took 13,500 read calls through stdio and 78 through the windows on one
+thread (255 on four), at the same wall and system time in a quiet 12-CPU job
+([File-system reads](api-core-io.md#file-system-reads)).
 
 **On the GPU.** `device="cuda"` reads into host memory and copies once;
 there is no GPU decode in 1.4. For training, prefer a loader that copies
@@ -111,14 +119,14 @@ window = torchfits.table.read(
 bright = torchfits.table.read("catalog.fits", where="MAG < 15")
 ```
 
-**`where=` memory.** A filtered `read_torch` scans one ~64 MB row window at
-a time and keeps only the matching rows: `where=` over a 2.1 GB column
-peaks at 0.26 GB RSS ([Scale limits](compatibility.md#scale-limits)).
+**`where=` memory.** A filtered `read_torch` scans one row window at a time
+and keeps only the matching rows. The window is 64 MiB of rows, clamped to
+65,536-4,194,304 rows, so a 1-byte column of 2.1 billion rows is scanned
+4 MiB at a time ([Scale limits](compatibility.md#scale-limits)).
 
 **read or scan.** `table.read()` / `read_torch()` build the whole result;
 `table.scan()` / `scan_torch()` yield one batch at a time and hold one batch
-in memory, which is what a table larger than RAM needs: a full scan of a
-7.2 GB table runs at 0.2-0.3 GB RSS
+in memory, which is what a table larger than RAM needs
 ([Scale limits](compatibility.md#scale-limits)). `table.writer()` is the
 same on the write side.
 
@@ -139,8 +147,8 @@ copies.
 and serves rows from memory; `num_workers=0` is usually fastest for it,
 with `fits_collate_fn` to build batches
 ([`FitsTableDataset`](api-data.md#fitstabledataset)). `lazy=True` holds
-`cache_blocks x block_rows` rows per process: about 9 MB instead of
-89-162 MB on a 2M-row table, near eager speed for sequential or windowed
+`cache_blocks x block_rows` rows per process instead of the whole table,
+near eager speed for sequential or windowed
 access and slower for uniformly random access
 ([Lazy mode](api-data.md#lazy-mode)). Raise `block_rows` for windowed
 shuffles.
@@ -158,14 +166,18 @@ assert torch.equal(row["MAG"], eager[123][0]["MAG"])
 torchfits' datasets cap it at the worker's share of the CPUs (the CPUs the
 process may use divided by `num_workers`, at least one), so four workers on
 four CPUs decode on one thread each instead of four; an explicit
-`TORCHFITS_NUM_THREADS` is left alone. A dataset of your own that reads with
-torchfits in workers can set `TORCHFITS_NUM_THREADS=1` (or a small number)
-([Tile-compressed images](architecture.md#tile-compressed-images)).
+`TORCHFITS_NUM_THREADS` is left alone. Every public read applies the same
+share, so a dataset of your own that reads with torchfits in workers gets it
+too. Other worker pools (`multiprocessing`, `concurrent.futures`) can call
+`torchfits.set_num_threads(n)` in their initializer
+([Threads](api-core-io.md#threads),
+[Tile-compressed images](architecture.md#tile-compressed-images)).
 
 **Device prefetch.** `make_loader(dataset, device="cuda")` pins host
 batches and copies the next one on a side stream while the model runs the
-current one. `examples/bench_training_loop.py` measures a training step fed
-this way against an in-memory loader on four reference workloads.
+current one. [`bench_training_loop.py`](published-examples/bench_training_loop.py)
+measures a training step fed this way against an in-memory loader on four
+reference workloads ([Is the GPU waiting for data?](examples-ml.md#gpu-never-idle)).
 
 <!-- recipe: compile-only -->
 ```python
@@ -189,8 +201,9 @@ Evidence: harness remote lane cases `http_header_cold`,
 
 **Stage a working set.** For files read in full, every epoch, copy them to
 node-local storage once: `torchfits.stage()` or
-`make_loader(..., stage=True)` fetch in parallel, one fetch per node, with a
-manifest ([`stage()`](api-remote.md#stage),
+`make_loader(..., stage=True)` fetch in parallel, one fetch per node;
+`stage(..., manifest=True)` also writes a JSON manifest of what it staged
+([`stage()`](api-remote.md#stage),
 [Defaults → Datasets, loaders and remote files](compatibility.md#datasets-loaders-and-remote-files)).
 Harness cases `http_small_files_cold`, `s3_small_files_cold`,
 `http_loader_epoch_cold` / `_warm` and `fs_stage_small_files` compare it with
@@ -205,15 +218,13 @@ staged = torchfits.stage(urls, workers=16, pin=True)
 **Decode once.** For compressed inputs read for many epochs, keep a decoded
 copy in the cache: `stage(..., decode="blocks")` or
 `cache_layout="blocks"` on the image datasets. Warm epochs then skip tile
-decompression and read at about the speed of an in-memory list of tensors
-([Decoded cache layouts](api-remote.md#decoded-cache-layouts)).
+decompression ([Decoded cache layouts](api-remote.md#decoded-cache-layouts)).
 
 ## Writes
 
 - **Large outputs.** `torchfits.image.writer()` and `table.writer()` write
-  one section or batch at a time; memory stays at one batch (a streaming
-  table write across 2^31 rows peaks at 0.3 GB RSS,
-  [Scale limits](compatibility.md#scale-limits)).
+  one section or batch at a time; memory stays at one batch
+  ([Scale limits](compatibility.md#scale-limits)).
 - **Compression** encodes tiles on all cores, like reads.
 - **Threads.** Writes release the GIL for CFITSIO's work, so threads
   writing separate files run in parallel

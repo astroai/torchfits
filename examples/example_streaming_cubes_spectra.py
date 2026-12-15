@@ -1,7 +1,10 @@
-"""Example: Constant-Memory Streaming of 3D Datacubes and 1D Spectra.
+"""Example: streaming 3D datacubes and multi-arm 1D spectra.
 
-This script demonstrates using FitsCubeIterableDataset and FitsSpectrumIterableDataset
-for deep learning workloads on integral field units (IFUs) and spectroscopic surveys.
+Uses FitsCubeIterableDataset and FitsSpectrumIterableDataset, the iterable
+peers of the map-style datasets, for IFU cubes and spectroscopic surveys.
+Each file is read when the iterator reaches it, so memory holds one file plus
+the shuffle buffer, not the whole dataset. ``slice_index=`` keeps one channel
+of each cube after the cube is read.
 """
 
 from __future__ import annotations
@@ -59,7 +62,7 @@ def main() -> None:
         print("\n1. Streaming 3D IFU Datacubes (sliced channel index = 5):")
         cube_dataset = FitsCubeIterableDataset(
             cube_files,
-            slice_index=5,  # Extracts channel 5 on the fly
+            slice_index=5,  # keep channel 5 of each cube (read whole, then sliced)
             shuffle=True,
             shuffle_buffer_size=10,
         )

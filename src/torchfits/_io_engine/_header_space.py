@@ -16,6 +16,7 @@ import os
 import shutil
 from typing import Any, Callable, Iterable, Mapping
 
+from .._compression import MAGIC_BYTES, wrapper_of
 from .._fits_structure import FITS_BLOCK, FITS_CARD, FitsStructureError, iter_fits_hdus
 
 _COMMENTARY = frozenset({"HISTORY", "COMMENT", ""})
@@ -31,7 +32,7 @@ def header_free_cards(path: str, hdu: int) -> int | None:
     """
     try:
         with open(path, "rb") as handle:
-            if handle.read(2) in (b"\x1f\x8b", b"BZ"):
+            if wrapper_of(handle.read(MAGIC_BYTES)) is not None:
                 return None
             handle.seek(0)
             size = os.fstat(handle.fileno()).st_size
@@ -105,9 +106,10 @@ def edit_header_safely(
     edited in place by CFITSIO as before.
     """
     from ._file_ops import (
+        _atomic_replace_target,
         _invalidate_path_caches,
         _invalidate_written_target,
-        atomic_write_target,
+        _require_writable_parent,
     )
 
     fits = all(
@@ -118,7 +120,10 @@ def edit_header_safely(
     if fits:
         edit(path)
         return True
-    with atomic_write_target(path, True, gzip_gz=False) as temp_path:
+    # An edit, not a new file: atomic_write_target would refuse a leading
+    # '!', which an edit opens as part of the name.
+    _require_writable_parent(path, None)
+    with _atomic_replace_target(path, gzip_gz=False) as temp_path:
         shutil.copyfile(path, temp_path)
         try:
             edit(temp_path)

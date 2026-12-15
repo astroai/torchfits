@@ -344,7 +344,9 @@ def flatten_string_cells(
         return value, None
     arr = np.asarray(value)
     if arr.dtype.kind == "O":
-        arr = arr.astype(str)
+        # A missing (None) element is a blank one, not the text 'None'.
+        blank = np.frompyfunc(lambda v: "" if v is None else v, 1, 1)
+        arr = blank(arr).astype(str)
     shape = tuple(int(d) for d in arr.shape[1:])
     width = _string_width(arr)
     if dim is not None:
@@ -366,9 +368,18 @@ def flatten_string_cells(
         width = int(given[0])
     nrows = int(arr.shape[0])
     count = math.prod(shape)
+    if count == 0:
+        # No 0-width column to store, as for a numeric one.
+        raise ValueError(
+            f"Column '{name}' has zero elements per row (shape {arr.shape}); "
+            "zero-width vector columns are not supported: drop the column or "
+            "give it at least one element"
+        )
     kind = "S" if arr.dtype.kind == "S" else "U"
     padded = arr.reshape(nrows * count).astype(f"{kind}{width}")
-    padded = np.char.ljust(padded, width)
+    if nrows:
+        # np.char.ljust takes the max of the widths: none in a 0-size array.
+        padded = np.char.ljust(padded, width)
     joined = padded.view(f"{kind}{width * count}").reshape(nrows)
     tdim = "(" + ",".join(str(d) for d in (width, *reversed(shape))) + ")"
     return joined, tdim
@@ -409,6 +420,8 @@ def shape_cells_for_write(
     for name, value in data.items():
         meta = (schema or {}).get(name) or {}
         given = meta.get("dim", meta.get("tdim"))
+        if given is None and _is_string_array(value) and _ndim(value) >= 2:
+            given = _string_cells_dim(str(name), value, meta)
         flat, tdim = flatten_cells(str(name), value, given)
         if tdim is None:
             continue
@@ -425,6 +438,67 @@ def shape_cells_for_write(
     if out is None:
         return data, schema
     return out, new_schema
+
+
+def _string_cells_dim(name: str, value: Any, meta: Mapping[str, Any]) -> Optional[str]:
+    """The ``dim`` that fits string cells *value* (``(nrows, *cell)``) to
+    the ``rA`` format of schema entry *meta* when the elements at their
+    declared width do not fit it: ``r // prod(cell)`` characters each, the
+    width every element then gets; None when they fit, or without such a
+    format. Elements longer than that raise ``ValueError``, as numeric cells
+    the format's repeat does not hold do: the cells were written with a
+    TDIM wider than the format (``(4,2)`` under ``4A``), so every element
+    past the first was lost."""
+    import numpy as np
+
+    fmt = meta.get("format", meta.get("tform"))
+    if fmt is None:
+        return None
+    info = fits_schema.parse_tform(str(fmt))
+    if (info.code or "").upper() != "A" or info.vla:
+        return None
+    arr = np.asarray(value)
+    shape = tuple(int(d) for d in arr.shape[1:])
+    count = math.prod(shape)
+    if count == 0 or info.repeat >= count * _string_width(arr):
+        return None
+    each = info.repeat // count
+    if arr.dtype.kind == "O":
+        arr = np.frompyfunc(lambda v: "" if v is None else v, 1, 1)(arr).astype(str)
+    longest = int(np.char.str_len(arr).max(initial=0))
+    if each == 0 or longest > each:
+        raise ValueError(
+            f"Column '{name}' holds {count} strings per row, up to "
+            f"{max(longest, 1)} characters long, which format {fmt!r} "
+            f"({info.repeat} characters) does not hold; pass format "
+            f"'{count * max(longest, 1)}A' or wider"
+        )
+    return "(" + ",".join(str(d) for d in (each, *reversed(shape))) + ")"
+
+
+def shape_string_cells_for_write(
+    data: dict[str, Any],
+) -> tuple[dict[str, Any], Optional[dict[str, dict[str, Any]]]]:
+    """The string cells of *data* (numpy ``U``/``S`` arrays of two or more
+    axes) as one string per row, with the schema entries that store them
+    (``format``, ``dim``), as ``table.write`` stores them
+    (:func:`shape_cells_for_write`); *data* and None without such a column.
+    The writers that take no ``schema=`` (``torchfits.write``, ``HDUList``)
+    handed the array to the native writer, which failed with
+    ``std::bad_cast``."""
+    import numpy as np
+
+    cells = {
+        name: value
+        for name, value in data.items()
+        if isinstance(value, np.ndarray)
+        and value.dtype.kind in "US"
+        and value.ndim >= 2
+    }
+    if not cells:
+        return data, None
+    shaped, schema = shape_cells_for_write(cells, None)
+    return {**data, **shaped}, schema
 
 
 def _arrow_string_cells(pa: Any, arr: Any, field: Any = None) -> Any:
@@ -519,10 +593,14 @@ def arrow_unnest(pa: Any, column: Any) -> Any:
     arr = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
     size = 1
     values = arr
+    # ``.values`` ignores the list's own offset, and a sliced child carries
+    # one too: each level adds its offset before scaling to the level below.
+    start = 0
     while pa.types.is_fixed_size_list(values.type):
-        size *= int(values.type.list_size)
+        list_size = int(values.type.list_size)
+        size *= list_size
+        start = (start + values.offset) * list_size
         values = values.values
-    start = arr.offset * size
     return pa.FixedSizeListArray.from_arrays(
         values.slice(start, len(arr) * size),
         size,
@@ -581,23 +659,6 @@ def _split_metadata_strings(value: Any, tdim: str) -> Any:
 # -- nulls in vector / N-D cells -------------------------------------------
 
 
-def _free_sentinel(values: Any, dtype: Any) -> Optional[int]:
-    """An integer of *dtype* that *values* never holds (TNULL candidate)."""
-    import numpy as np
-
-    info = np.iinfo(dtype)
-    present = np.unique(values) if values.size else values
-    for candidate in (info.min, info.max) if info.min < 0 else (info.max, info.min):
-        if not np.isin(candidate, present):
-            return int(candidate)
-    if present.size >= int(info.max) - int(info.min) + 1:
-        return None  # every value is used
-    # The smallest value above the minimum that is not present.
-    expected = np.arange(int(info.min), int(info.min) + present.size + 1)
-    missing = np.setdiff1d(expected, present, assume_unique=True)
-    return int(missing[0]) if missing.size else None
-
-
 def flat_slots(pa: Any, arr: Any) -> tuple[Any, Any]:
     """``(leaf values, missing mask)`` of a (nested) fixed-size-list array.
 
@@ -626,11 +687,11 @@ def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
 
     Float elements -- and every element of a null cell -- become NaN; integer
     ones become a ``TNULL`` sentinel: *tnull* when given (the same logical
-    value ``schema={'tnull': ...}`` takes), else a value of the column's dtype
-    that it never holds. Returns ``(column, sentinel)`` with ``sentinel``
-    ``None`` for floats; returns ``(column, None)`` unchanged for any other
-    column, a column without nulls, or an integer column whose dtype has no
-    free value.
+    value ``schema={'tnull': ...}`` takes), else the one ``table.write``
+    picks for a scalar column (:func:`pick_integer_tnull`). Returns
+    ``(column, sentinel)`` with ``sentinel`` ``None`` for floats; returns
+    ``(column, None)`` unchanged for any other column, a column without
+    nulls, or an integer column whose dtype has no free value.
     """
     import numpy as np
     import pyarrow.compute as pc
@@ -666,7 +727,9 @@ def fill_cell_nulls(pa: Any, column: Any, tnull: Any = None) -> tuple[Any, Any]:
                     "tnull= the data never holds"
                 )
         else:
-            sentinel = _free_sentinel(present.astype(dtype), dtype)
+            from .._io_engine._write_helpers import pick_integer_tnull
+
+            sentinel = pick_integer_tnull(present, dtype)
             if sentinel is None:
                 return column, None
         filled = pc.if_else(pa.array(missing), pa.scalar(sentinel, type=inner), values)

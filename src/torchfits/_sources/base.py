@@ -21,7 +21,9 @@ import http.client
 import os
 import random
 import re
+import shutil
 import socket
+import stat as stat_module
 import threading
 import time
 import urllib.error
@@ -228,7 +230,9 @@ _SIGNATURE_PARAM_SETS: tuple[tuple[str, frozenset[str], str], ...] = (
         "names",
     ),
 )
-# Always-secret parameter names (redacted in display, dropped from keys).
+# Always-secret parameter names: redact_uri masks their values in display.
+# Cache keys keep them (hashed, never stored in clear); canonical_cache_key
+# drops only the signature parameters and TORCHFITS_CACHE_KEY_IGNORE_PARAMS.
 _SECRET_PARAMS = frozenset(
     {
         "token",
@@ -320,8 +324,14 @@ def canonical_cache_key(uri: str) -> str:
         names = {k.lower() for k, _ in pairs}
         removable = _signature_params(names) | (names & _key_ignored_params())
         if removable:
-            kept = [(k, v) for k, v in pairs if k.lower() not in removable]
-            query = urllib.parse.urlencode(kept)
+            # The kept parameters stay as the URL spelled them: re-encoding
+            # turned ``a%20b`` into ``a+b``, the key of another object.
+            query = "&".join(
+                item
+                for item in query.split("&")
+                if urllib.parse.unquote_plus(item.split("=", 1)[0]).lower()
+                not in removable
+            )
             changed = True
     if not changed:
         return uri
@@ -412,6 +422,59 @@ def env_snapshot(names: tuple[str, ...]) -> tuple[Any, ...]:
 #: never leak the descriptor into an exec'd child.
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def write_resume_state(path: Path, text: str) -> None:
+    """Write a download's ``<tmp>.meta`` resume record as a new file.
+
+    Whatever sits at *path* (a stale record, or a symlink planted in a
+    shared cache directory) is removed first, never written through.
+    """
+    path.unlink(missing_ok=True)
+    fd = _posix.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644
+    )
+    try:
+        _posix.pwrite_all(fd, text.encode("utf-8"), 0)
+    finally:
+        os.close(fd)
+
+
+#: This host's name, reduced to characters safe in a file name: partial
+#: downloads on a shared filesystem carry it.
+HOST_TOKEN = "".join(
+    c if c.isalnum() or c in "-_" else "_" for c in socket.gethostname()
+)[:64]
+
+#: Suffix of a partial download's work root (see :func:`work_root`).
+WORK_SUFFIX = ".work"
+
+
+def work_root(tmp: Path) -> Path:
+    """The hidden directory beside the partial download *tmp* where a source
+    whose client writes files of its own (``vos``) keeps one directory per
+    attempt. The cache store counts its bytes with the partial's and removes
+    it with the partial (``remove_work_root``)."""
+    return tmp.with_name(f".{tmp.name}{WORK_SUFFIX}")
+
+
+def remove_work_root(tmp: Path) -> None:
+    shutil.rmtree(work_root(tmp), ignore_errors=True)
+
+
+def tree_bytes(path: str | os.PathLike[str]) -> int:
+    """Bytes in the regular files under *path* (0 when it is gone)."""
+    total = 0
+    for top, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(top, name))
+            except OSError:
+                continue
+            if stat_module.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
 
 _checked_dirs: set[str] = set()
 
@@ -634,6 +697,12 @@ def http_status(exc: BaseException) -> int | None:
     return None
 
 
+def is_transient_status(status: int) -> bool:
+    """An HTTP status a retry may cure: 408, 425, 429, 500, 502, 503,
+    504, 507 or 509."""
+    return status in _TRANSIENT_HTTP
+
+
 def is_transient(exc: BaseException) -> bool:
     """True for failures a retry may cure: dropped connections, timeouts,
     throttling and 5xx. Never for SSRF blocks, 4xx, integrity failures, or
@@ -646,7 +715,7 @@ def is_transient(exc: BaseException) -> bool:
         return True
     status = http_status(exc)
     if status is not None:
-        return status in _TRANSIENT_HTTP
+        return is_transient_status(status)
     if isinstance(exc, (http.client.IncompleteRead, http.client.RemoteDisconnected)):
         return True
     if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):

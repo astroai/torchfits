@@ -7,8 +7,10 @@
 //   table_reader_layout.cpp    open/close, TFORM/TTYPE column layout, lazy
 //                              TSCAL/TZERO/TNULL resolution, extent checks
 //   table_reader_read.cpp      read_columns dispatch, the CFITSIO column path
-//                              (ASCII strings, logicals, bits) and the shared
+//                              (logicals, bits, complex) and the shared
 //                              scale / null / unsigned-offset conventions
+//   table_reader_ascii.cpp     ASCII tables: fields converted from their
+//                              text, and the TNULLn rule for null fields
 //   table_reader_buffered.cpp  fixed-width projections from raw rows: tiled
 //                              parallel pread, or fits_read_tblbytes chunks
 //   table_reader_mmap.cpp      whole-window mmap reads and in-place updates
@@ -18,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -29,6 +32,7 @@
 #include <fitsio.h>
 
 #include "native_tensor.h"
+#include "fits_handle.h"
 #include "table_types.h"
 
 namespace nb = nanobind;
@@ -43,6 +47,11 @@ namespace torchfits {
 struct TableReaderUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+
+// The integer dtype a variable-length column reads in under an offset
+// convention, or nullopt (table_reader_vla.cpp).
+std::optional<native::ScalarType> vla_convention_dtype(const ColumnInfo& col);
 
 class TableReader {
 public:
@@ -186,8 +195,26 @@ private:
         long start_row, long num_rows,
         std::unordered_map<int, ColumnData>& result,
         int data_fd);
+    void read_columns_tblbytes(
+        const std::vector<int>& col_indices,
+        long start_row, long num_rows,
+        std::unordered_map<int, ColumnData>& result);
     void extract_column_data(const uint8_t* buffer, long num_rows, const ColumnInfo& col, uint8_t* dest,
                              bool allow_parallel = true);
+
+    // --- ASCII-table reads (table_reader_ascii.cpp) ---
+    // Fills every column of col_indices (an ASCII table's) from whole rows
+    // read at once, and flags each column's null fields in *nulls* (by
+    // column; a column without null fields has no entry). The null fields
+    // already hold their value; nan_ascii_null_fields makes them NaN again
+    // once TSCAL/TZERO made a column float.
+    void read_ascii_columns(
+        const std::vector<int>& col_indices,
+        long start_row, long num_rows,
+        std::unordered_map<int, ColumnData>& result,
+        std::unordered_map<int, std::vector<char>>& nulls);
+    static void nan_ascii_null_fields(native::Tensor& values,
+                                      const std::vector<char>& nulls);
 
     // --- variable-length arrays (table_reader_vla.cpp) ---
     std::vector<native::Tensor> read_vla_column(int col_idx, long start_row, long num_rows, const ColumnInfo& col);

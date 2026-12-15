@@ -126,6 +126,16 @@ def test_read_returns_random_groups(uvfits):
     assert got.header["OBJECT"] == "SYNTH"
 
 
+def test_file_url_reads_random_groups(uvfits):
+    # read() and HDUList.fromfile() checked the URL itself on disk and raised
+    # FileNotFoundError / FITSFileNotFoundError for a file that exists.
+    url = "file://" + uvfits
+    got = torchfits.read(url, hdu=0)
+    assert isinstance(got, RandomGroups)
+    np.testing.assert_array_equal(got.data.numpy(), UV_DATA)
+    assert len(torchfits.HDUList.fromfile(url)) == 2
+
+
 def test_autodetect_header_and_metadata(uvfits):
     assert isinstance(torchfits.read(uvfits), RandomGroups)
     got, header = torchfits.read(uvfits, hdu=0, return_header=True)
@@ -318,3 +328,112 @@ def test_write_refusals(uvfits, tmp_path):
             RandomGroups(torch.ones(2, 3), torch.zeros(2, 1), ("A", "B")),
         )
     assert not any(tmp_path.glob("[cbp].fits"))
+
+
+def _image_primary(data: np.ndarray, **keys: object) -> bytes:
+    bitpix = {"u1": 8, "i2": 16, "i8": 64}[data.dtype.str[1:]]
+    cards = [_card("SIMPLE", True), _card("BITPIX", bitpix)]
+    cards += [_card("NAXIS", data.ndim)]
+    cards += [_card(f"NAXIS{i + 1}", n) for i, n in enumerate(reversed(data.shape))]
+    cards += [_card(k, v) for k, v in keys.items()]
+    return _hdu(cards, data.astype(data.dtype.newbyteorder(">")).tobytes())
+
+
+@pytest.mark.parametrize(
+    ("stored", "bzero", "dtype"),
+    [
+        (np.array([[-1, 0, 1]], dtype=np.int64), 2**63, torch.uint64),
+        (np.array([[-32768, 0, 32767]], dtype=np.int16), 32768, torch.uint16),
+        (np.array([[0, 128, 255]], dtype=np.uint8), -128, torch.int8),
+    ],
+    ids=["uint64", "uint16", "int8"],
+)
+def test_integer_conventions_decode_like_an_image(tmp_path, stored, bzero, dtype):
+    params = np.zeros((1, 1), dtype=stored.dtype)
+    groups_path = tmp_path / "groups.fits"
+    groups_path.write_bytes(groups_file(params, stored, ["P"], BSCALE=1, BZERO=bzero))
+    image_path = tmp_path / "image.fits"
+    image_path.write_bytes(_image_primary(stored, BSCALE=1, BZERO=bzero))
+
+    want = [int(v) + bzero for v in stored.reshape(-1).tolist()]
+    image = torchfits.read(str(image_path), hdu=0)
+    assert image.dtype == dtype and image.reshape(-1).tolist() == want
+    got = torchfits.read(str(groups_path), hdu=0)
+    # BITPIX=64 groups used to come back float64, collapsing 2**63 - 1, 2**63
+    # and 2**63 + 1 onto one value; uint16 / int8 came back float32.
+    assert got.data.dtype == dtype
+    assert got.data.reshape(-1).tolist() == want
+
+    out = tmp_path / "round.fits"
+    torchfits.write(str(out), got, overwrite=True)
+    back = torchfits.read(str(out), hdu=0)
+    assert back.data.dtype == dtype and back.data.reshape(-1).tolist() == want
+
+
+def test_logical_blank_is_not_a_pixel_code(tmp_path):
+    stored = np.array([[0, 1, 2, -32768]], dtype=np.int16)
+    params = np.zeros((1, 1), dtype=np.int16)
+    groups_path = tmp_path / "groups.fits"
+    groups_path.write_bytes(groups_file(params, stored, ["P"], BLANK=True))
+    image_path = tmp_path / "image.fits"
+    image_path.write_bytes(_image_primary(stored, BLANK=True))
+
+    image = torchfits.read(str(image_path), hdu=0)
+    got = torchfits.read(str(groups_path), hdu=0).data
+    # BLANK = T made every stored 1 NaN: [0, nan, 2, -32768].
+    assert got.dtype == image.dtype
+    assert got.reshape(-1).tolist() == image.reshape(-1).tolist()
+    assert got.reshape(-1).tolist() == [0.0, 1.0, 2.0, -32768.0]
+
+
+@pytest.mark.parametrize(
+    ("stored", "bzero"),
+    [
+        (np.array([[-1, 0, 1]], dtype=np.int64), 2**63),
+        (np.array([[-32768, 0, 32767]], dtype=np.int16), 32768),
+        (np.array([[0, 128, 255]], dtype=np.uint8), -128),
+    ],
+    ids=["uint64", "uint16", "int8"],
+)
+def test_integer_blank_turns_off_the_unsigned_convention(tmp_path, stored, bzero):
+    code = int(stored.reshape(-1)[1])
+    keys = {"BSCALE": 1, "BZERO": bzero, "BLANK": code}
+    params = np.zeros((1, 1), dtype=stored.dtype)
+    groups_path = tmp_path / "groups.fits"
+    groups_path.write_bytes(groups_file(params, stored, ["P"], **keys))
+    image_path = tmp_path / "image.fits"
+    image_path.write_bytes(_image_primary(stored, **keys))
+
+    image = torchfits.read(str(image_path), hdu=0)
+    got = torchfits.read(str(groups_path), hdu=0).data
+    # An image with an integer BLANK reads as float with the code as NaN,
+    # convention BZERO or not; groups kept the unsigned dtype and read the
+    # code as a value.
+    assert image.dtype.is_floating_point and torch.isnan(image.reshape(-1)[1])
+    assert got.dtype == image.dtype
+    torch.testing.assert_close(got, image, equal_nan=True)
+
+
+def test_validate_notices_a_deleted_groups_source(tmp_path):
+    path = tmp_path / "groups_only.fits"
+    path.write_bytes(groups_file(UV_PARAMS, UV_DATA, UV_NAMES))
+    hdul = torchfits.HDUList.fromfile(str(path))
+    try:
+        assert isinstance(hdul[0], GroupsHDU) and len(hdul) == 1
+        assert hdul.validate() is True
+        path.unlink()
+        assert hdul.validate() is False
+    finally:
+        hdul.close()
+
+
+def test_write_zero_groups_writes_an_empty_data_unit(tmp_path):
+    groups = RandomGroups(torch.zeros(0, 2, 2), torch.zeros(0, 1), ("U",))
+    out = tmp_path / "empty.fits"
+    torchfits.write(str(out), groups)
+    assert out.stat().st_size == 2880  # the header block, no data
+    header = torchfits.read_header(str(out), 0)
+    assert (header["PCOUNT"], header["GCOUNT"]) == (1, 0)
+    back = torchfits.read(str(out))
+    assert tuple(back.data.shape) == (0, 2, 2)
+    assert tuple(back.par_array.shape) == (0, 1)

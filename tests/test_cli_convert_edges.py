@@ -92,3 +92,26 @@ def test_convert_auto_rejects_lupton_flags(tmp_path):
         )
         assert result.returncode == 2, (extra, result.stderr)
         assert not out.exists()
+
+
+def test_convert_refuses_a_bang_output_like_every_command(
+    tmp_path, monkeypatch, capsys
+):
+    # copy, compress and arith refused "!out" (CFITSIO clobber syntax) with
+    # exit 3; convert's PNG, Parquet and CSV outputs wrote a file of that
+    # name and exited 0.
+    import numpy as np
+
+    from torchfits.cli.main import main
+
+    monkeypatch.chdir(tmp_path)
+    torchfits.write("img.fits", torch.rand(3, 8, 8))
+    torchfits.table.write("t.fits", {"a": np.arange(3)})
+    for source, output in (
+        ("img.fits", "!out.png"),
+        ("t.fits", "!out.parquet"),
+        ("t.fits", "!out.csv"),
+    ):
+        assert main(["convert", source, output]) == 3, output
+        assert "starts with '!'" in capsys.readouterr().err
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["img.fits", "t.fits"]

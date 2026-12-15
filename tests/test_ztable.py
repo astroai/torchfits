@@ -628,6 +628,61 @@ def test_row_window_reads_only_its_tiles_variable_length_arrays(tmp_path):
         torchfits.table.read_torch(cut, 1)
 
 
+def test_theap_at_the_compressed_rows_end_reads(tmp_path):
+    # THEAP equal to the compressed NAXIS1 * NAXIS2 (no gap, standard) was
+    # compared with the uncompressed rows and refused as invalid ZNAXISn.
+    rng = np.random.default_rng(5)
+    data = {
+        "a": rng.integers(-100, 100, (85, 40)).astype(np.int32),
+        "v": [np.arange(i % 9, dtype=np.int32) for i in range(85)],
+    }
+    plain = str(tmp_path / "plain.fits")
+    torchfits.table.write(plain, data)
+    packed = str(tmp_path / "packed.fits")
+    torchfits.table.write(packed, data, compress="GZIP_1", tile_rows=40)
+    hstart, dstart, _end, raw = ztable._walk(packed)[1]
+    cards = ztable._cards(raw)
+    theap = ztable._int_value(cards, "NAXIS1") * ztable._int_value(cards, "NAXIS2")
+    block = ztable.header_block([*cards, ztable._int_card("THEAP", theap)])
+    assert len(block) == dstart - hstart
+    blob = bytearray(open(packed, "rb").read())
+    blob[hstart:dstart] = block
+    out = str(tmp_path / "theap.fits")
+    with open(out, "wb") as f:
+        f.write(blob)
+    torchfits.table.clear_cache()
+    _same_torch(
+        torchfits.table.read_torch(plain, 1), torchfits.table.read_torch(out, 1)
+    )
+
+
+def test_a_cut_heap_serves_a_tile_that_is_most_of_it(tmp_path):
+    # 85 rows of 4000 random bytes (ZTILELEN 80): the first tile's block is
+    # 94% of the heap, so the read took the whole heap at once and refused
+    # a file cut 40 bytes before the heap end ("heap extends past the end
+    # of the file"), although that block is in the file and inflates.
+    rows = np.random.default_rng(7).integers(0, 256, (85, 4000)).astype(np.uint8)
+    packed = str(tmp_path / "rand.fits")
+    torchfits.table.write(packed, {"a": rows}, compress="GZIP_1", tile_rows=80)
+    _hstart, dstart, _end, raw = ztable._walk(packed)[1]
+    cards = ztable._cards(raw)
+    end = dstart + ztable._int_value(cards, "NAXIS1") * ztable._int_value(
+        cards, "NAXIS2"
+    )
+    end += ztable._int_value(cards, "PCOUNT")
+    cut = str(tmp_path / "cut.fits")
+    with open(packed, "rb") as f:
+        blob = f.read(end - 40)
+    with open(cut, "wb") as f:
+        f.write(blob)
+    torchfits.table.clear_cache()
+    got = torchfits.table.read_torch(cut, 1, start_row=1, num_rows=80)["a"]
+    assert np.array_equal(got.numpy(), rows[:80])
+    with pytest.raises(ValueError):
+        torchfits.table.read_torch(cut, 1)
+    torchfits.table.clear_cache()
+
+
 def test_fpack_theap_gap_layout_reads(tmp_path):
     # Not counting the gap in PCOUNT is not standard, but it is what CFITSIO
     # writes and funpack reads; the heap is bounded by the file instead.
@@ -779,6 +834,31 @@ def test_header_sizes_the_file_cannot_hold_are_refused(tmp_path):
     bad = _lying_header(tmp_path, 10**9, 10**9)
     with pytest.raises(ValueError, match="cannot come from"):
         torchfits.table.read_torch(bad, 1)
+
+
+def test_a_cut_file_serves_the_tiles_it_holds(tmp_path):
+    # 49152 rows of 2048 zeros (ZTILELEN 1024) cut to 17280 bytes, inside
+    # the second tile: the whole table's 100663296 bytes "cannot come from"
+    # 17280 bytes, but the first tile's 9180-byte block is in the file and
+    # inflates to its 2097152 bytes.
+    packed = str(tmp_path / "zeros.fits")
+    torchfits.table.write(
+        packed,
+        {"z": np.zeros((49152, 2048), np.uint8)},
+        compress="GZIP_1",
+        tile_rows=1024,
+    )
+    cut = str(tmp_path / "cut.fits")
+    with open(packed, "rb") as f:
+        blob = f.read(17280)
+    with open(cut, "wb") as f:
+        f.write(blob)
+    torchfits.table.clear_cache()
+    got = torchfits.table.read_torch(cut, 1, start_row=1, num_rows=1024)["z"]
+    assert got.shape == (1024, 2048) and int(got.sum()) == 0
+    with pytest.raises(ValueError, match="cannot come from 17280"):
+        torchfits.table.read_torch(cut, 1)
+    torchfits.table.clear_cache()
 
 
 def test_p_descriptors_past_2_gib_are_unsigned(tmp_path, monkeypatch):

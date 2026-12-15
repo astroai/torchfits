@@ -22,6 +22,8 @@
 #include "fits_rw.h"
 #include "table_ops.h"
 #include "table_pack.h"
+#include "column_names.h"
+#include "ascii_null_write.h"
 
 namespace nb = nanobind;
 
@@ -116,6 +118,7 @@ fitsfile* open_table_hdu_for_write(const char* filename, int hdu_num) {
         );
     }
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -172,12 +175,8 @@ std::vector<std::string> reader_column_names(fitsfile* fptr) {
         int kst = 0;
         fits_make_keyn("TTYPE", c, keyname, &kst);
         fits_read_key(fptr, TSTRING, keyname, value, nullptr, &kst);
-        std::string effective = kst == 0 ? std::string(value) : std::string();
-        if (effective.empty() || seen.count(effective) != 0) {
-            effective = "COL" + std::to_string(c);
-        }
-        seen.insert(effective);
-        names.push_back(std::move(effective));
+        names.push_back(torchfits::reader_column_name(
+            kst == 0 ? std::string(value) : std::string(), c, seen));
     }
     fits_clear_errmsg();
     return names;
@@ -360,20 +359,14 @@ void write_fits_table(const char* filename, nb::dict tensor_dict, nb::dict heade
     // The payload is converted with the GIL held; creating the file, writing
     // the table data and closing (flushing) it run without it.
     torchfits::check_fits_filename_security(filename ? filename : "");
+    const std::string write_name =
+        torchfits::clobber_write_name(filename ? filename : "", overwrite);
     fitsfile* fptr;
     int status = 0;
 
     {
         nb::gil_scoped_release release;
-        if (overwrite) {
-            std::string path = filename ? filename : "";
-            if (!path.empty() && path[0] != '!') {
-                path = "!" + path;
-            }
-            status = torchfits::create_fits_file(&fptr, path);
-        } else {
-            status = torchfits::create_fits_file(&fptr, filename ? filename : "");
-        }
+        status = torchfits::create_fits_file(&fptr, write_name);
     }
 
     if (status != 0) {
@@ -498,10 +491,16 @@ struct PlannedColumn {
     std::vector<std::string> strings;
     bool is_string = false;
     bool is_null = false;  // fill with the column's undefined value
+    bool stored = false;   // payload holds stored codes: no TSCAL/TZERO on write
+    // ASCII table: the rows written as null fields (a NaN in the payload, or
+    // every row of an omitted column), and the field they get.
+    std::vector<LONGLONG> ascii_null_rows;
+    std::string ascii_null_field;
 };
 
 std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long start_row,
-                                     long num_rows, const std::string& op) {
+                                     long num_rows, const std::string& op,
+                                     const std::vector<std::string>& stored_columns = {}) {
     // Plan pass of populate_rows: resolve, convert and validate every column
     // of tensor_dict for rows [start_row, start_row+num_rows) of the open
     // table HDU, writing nothing. Needs the GIL (it reads the Python payload);
@@ -515,6 +514,8 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
     for (auto item : tensor_dict) {
         PlannedColumn col;
         std::string col_name = nb::cast<std::string>(item.first);
+        col.stored = std::find(stored_columns.begin(), stored_columns.end(), col_name) !=
+                     stored_columns.end();
         int colnum = 0;
         // CASEINSEN: see the name-resolution policy note above. Note that the
         // mmap writer this function falls back FROM (update_rows_mmap) is
@@ -536,10 +537,17 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
 
         if (item.second.is_none()) {
             col.is_null = true;
-            col.writes.push_back({typecode, colnum, start_row,
-                                  null_fill_elements(fptr, colnum, typecode, repeat,
-                                                     num_rows, col_name),
-                                  nullptr});
+            if (fptr->Fptr->hdutype == ASCII_TBL && typecode != TSTRING) {
+                // Null fields: the column's TNULLn text in every row.
+                col.ascii_null_field = torchfits::ascii_null_field(fptr, colnum, col_name);
+                for (long r = 0; r < num_rows; ++r) col.ascii_null_rows.push_back(start_row + r);
+                col.writes.push_back({typecode, colnum, start_row, num_rows, nullptr});
+            } else {
+                col.writes.push_back({typecode, colnum, start_row,
+                                      null_fill_elements(fptr, colnum, typecode, repeat,
+                                                         num_rows, col_name),
+                                      nullptr});
+            }
             plan.push_back(std::move(col));
             continue;
         }
@@ -925,6 +933,19 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
             col.owned.push_back(std::move(contig_buf));
             planned_ptr = col.owned.back().data();
         }
+        if (fptr->Fptr->hdutype == ASCII_TBL) {
+            // A NaN is a null field: 0 in the values written, then the
+            // column's TNULLn text (checked here, before anything is written).
+            std::vector<uint8_t> nan_free;
+            const void* values =
+                torchfits::ascii_payload_nulls(planned_ptr, fits_type, nelements, start_row,
+                                               col_name, col.ascii_null_rows, nan_free);
+            if (values != planned_ptr) {
+                col.ascii_null_field = torchfits::ascii_null_field(fptr, colnum, col_name);
+                col.owned.push_back(std::move(nan_free));
+                planned_ptr = col.owned.back().data();
+            }
+        }
         col.sources.push_back(tensor);
         col.writes.push_back({fits_type, colnum, start_row, nelements, planned_ptr});
         plan.push_back(std::move(col));
@@ -995,10 +1016,10 @@ void ensure_vla_descriptor_capacity(fitsfile* fptr, const std::vector<PlannedCol
 
 // The plan as one row-packed write, when it is one: every column of a
 // binary table, each a single write of the same rows in its stored type
-// (no TSCAL/TZERO conversion unless `stored`), strings 'wA'. Returns false,
+// (no TSCAL/TZERO conversion unless the column is `stored`), strings 'wA'. Returns false,
 // having written nothing, for any other plan.
 bool commit_planned_rows_packed(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
-                                bool stored, int* status) {
+                                int* status) {
     if (fptr == nullptr || fptr->Fptr == nullptr || plan.empty()) return false;
     FITSfile* f = fptr->Fptr;
     if (fptr->HDUposition != f->curhdu || f->hdutype != BINARY_TBL ||
@@ -1041,7 +1062,8 @@ bool commit_planned_rows_packed(fitsfile* fptr, const std::vector<PlannedColumn>
                 default: break;
             }
             if (esize == 0 || w.data == nullptr) return false;
-            if (!stored && !pc.logical && (tc.tscale != 1.0 || tc.tzero != 0.0)) return false;
+            if (!col.stored && !pc.logical &&
+                (tc.tscale != 1.0 || tc.tzero != 0.0)) return false;
             if (w.nelements % tc.trepeat != 0) return false;
             rows = w.nelements / tc.trepeat;
             pc.src = static_cast<const uint8_t*>(w.data);
@@ -1062,19 +1084,19 @@ bool commit_planned_rows_packed(fitsfile* fptr, const std::vector<PlannedColumn>
 }
 
 void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
-                         const std::string& op, bool stored) {
+                         const std::string& op) {
     // Commit. Every column is resolved and converted by now, so nothing below
     // can reject the payload: a non-zero status here is a CFITSIO I/O failure.
     // Touches no Python object, so callers run it with the GIL released.
     //
-    // ``stored`` writes the payload as stored values: TSCALn/TZEROn are
+    // A ``stored`` column is written as stored values: TSCALn/TZEROn are
     // switched off for the handle first, so CFITSIO copies the numbers as
     // given instead of inverting the column's scaling (the convention
     // write_table_hdu's payload follows, since it writes before the scaling
     // cards exist).
     int commit_status = 0;
     ensure_vla_descriptor_capacity(fptr, plan, &commit_status);
-    const bool packed = commit_planned_rows_packed(fptr, plan, stored, &commit_status);
+    const bool packed = commit_planned_rows_packed(fptr, plan, &commit_status);
     for (const PlannedColumn& col : plan) {
         if (packed) break;
         if (commit_status != 0) {
@@ -1083,7 +1105,7 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
             // silently.
             break;
         }
-        if (stored && !col.is_string && !col.writes.empty()) {
+        if (col.stored && !col.is_string && !col.writes.empty()) {
             fits_set_tscale(fptr, col.writes[0].colnum, 1.0, 0.0, &commit_status);
         }
         if (col.is_string) {
@@ -1094,8 +1116,13 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
         }
         if (col.is_null) {
             const PlannedWrite& w = col.writes[0];
-            fits_write_col_null(fptr, w.colnum, w.first_row, 1, w.nelements,
-                                &commit_status);
+            if (!col.ascii_null_rows.empty()) {
+                torchfits::write_ascii_null_fields(fptr, w.colnum, col.ascii_null_rows,
+                                                   col.ascii_null_field, &commit_status);
+            } else {
+                fits_write_col_null(fptr, w.colnum, w.first_row, 1, w.nelements,
+                                    &commit_status);
+            }
             continue;
         }
         for (const PlannedWrite& w : col.writes) {
@@ -1114,6 +1141,10 @@ void commit_planned_rows(fitsfile* fptr, const std::vector<PlannedColumn>& plan,
             if (commit_status != 0) {
                 break;
             }
+        }
+        if (!col.ascii_null_rows.empty() && !col.writes.empty()) {
+            torchfits::write_ascii_null_fields(fptr, col.writes[0].colnum, col.ascii_null_rows,
+                                               col.ascii_null_field, &commit_status);
         }
     }
 
@@ -1147,7 +1178,7 @@ bool refuse_in_place_widening(fitsfile* fptr, const std::vector<PlannedColumn>& 
 }  // namespace
 
 bool append_rows(const char* filename, int hdu_num, nb::dict tensor_dict,
-                 bool widen_in_place) {
+                 bool widen_in_place, const std::vector<std::string>& stored_columns) {
     // Python -> native conversion (the plan) runs with the GIL; the file IO
     // (open, row insert, column writes, close) runs without it. The plan
     // resolves and validates every column before a row is inserted, so a
@@ -1171,7 +1202,8 @@ bool append_rows(const char* filename, int hdu_num, nb::dict tensor_dict,
     std::vector<PlannedColumn> plan;
     try {
         num_rows = infer_num_rows_from_payload(tensor_dict);
-        plan = plan_rows(fptr, tensor_dict, start_row, num_rows, "append_rows");
+        plan = plan_rows(fptr, tensor_dict, start_row, num_rows, "append_rows",
+                         stored_columns);
     } catch (...) {
         close_file_ignore_status(fptr);
         throw;
@@ -1186,7 +1218,7 @@ bool append_rows(const char* filename, int hdu_num, nb::dict tensor_dict,
         throw std::runtime_error("Failed to insert rows for append_rows");
     }
     try {
-        commit_planned_rows(fptr, plan, "append", false);
+        commit_planned_rows(fptr, plan, "append");
     } catch (...) {
         rollback_inserted_rows(fptr, start_row, num_rows);
         throw;
@@ -1199,7 +1231,7 @@ bool append_rows(const char* filename, int hdu_num, nb::dict tensor_dict,
 }
 
 bool insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row,
-                 bool widen_in_place) {
+                 bool widen_in_place, const std::vector<std::string>& stored_columns) {
     long num_rows = infer_num_rows_from_payload(tensor_dict);
     if (num_rows <= 0) {
         return true;
@@ -1227,7 +1259,8 @@ bool insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
     // never shifts a row.
     std::vector<PlannedColumn> plan;
     try {
-        plan = plan_rows(fptr, tensor_dict, start_row, num_rows, "insert_rows");
+        plan = plan_rows(fptr, tensor_dict, start_row, num_rows, "insert_rows",
+                         stored_columns);
     } catch (...) {
         close_file_ignore_status(fptr);
         throw;
@@ -1246,7 +1279,7 @@ bool insert_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
     // open for insert+populate). Best-effort rollback if column writes fail
     // after the structural insert.
     try {
-        commit_planned_rows(fptr, plan, "update", false);
+        commit_planned_rows(fptr, plan, "update");
         fits_close_file(fptr, &status);
         fptr = nullptr;
         if (status != 0) {
@@ -1285,6 +1318,7 @@ void delete_rows(const char* filename, int hdu_num, long start_row, long num_row
     }
 
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -1319,11 +1353,12 @@ void populate_rows(fitsfile* fptr, nb::dict tensor_dict, long start_row, long nu
     // open/close; errors propagate as exceptions (the caller closes).
     std::vector<PlannedColumn> plan =
         plan_rows(fptr, tensor_dict, start_row, num_rows, "update_rows");
-    commit_planned_rows(fptr, plan, "update", false);
+    commit_planned_rows(fptr, plan, "update");
 }
 
 bool update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long start_row,
-                 long num_rows, bool widen_in_place) {
+                 long num_rows, bool widen_in_place,
+                 const std::vector<std::string>& stored_columns) {
     if (num_rows <= 0) {
         return true;
     }
@@ -1337,7 +1372,8 @@ bool update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
 
     std::vector<PlannedColumn> plan;
     try {
-        plan = plan_rows(fptr, tensor_dict, start_row, num_rows, "update_rows");
+        plan = plan_rows(fptr, tensor_dict, start_row, num_rows, "update_rows",
+                         stored_columns);
     } catch (...) {
         close_file_ignore_status(fptr);
         throw;
@@ -1346,7 +1382,7 @@ bool update_rows(const char* filename, int hdu_num, nb::dict tensor_dict, long s
     nb::gil_scoped_release release;
     if (refuse_in_place_widening(fptr, plan, widen_in_place)) return false;
     try {
-        commit_planned_rows(fptr, plan, "update", false);
+        commit_planned_rows(fptr, plan, "update");
     } catch (...) {
         close_file_ignore_status(fptr);
         throw;
@@ -1384,6 +1420,7 @@ void rename_columns(const char* filename, int hdu_num,
     }
 
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -1486,6 +1523,7 @@ void drop_columns(const char* filename, int hdu_num, const std::vector<std::stri
     }
 
     fits_movabs_hdu(fptr, hdu_num + 1, nullptr, &status);
+    torchfits::refuse_cut_data_unit(fptr, filename ? filename : "");
     if (status != 0) {
         close_file_ignore_status(fptr);
         throw std::runtime_error("Failed to move to table HDU");
@@ -1540,6 +1578,7 @@ TableStreamWriter::TableStreamWriter(const std::string& filename, int hdu_num)
     }
     int hdu_type = 0;
     fits_movabs_hdu(fptr_, hdu_num + 1, &hdu_type, &status);
+    torchfits::refuse_cut_data_unit(fptr_, filename_);
     if (status == 0 && hdu_type != BINARY_TBL && hdu_type != ASCII_TBL) {
         close_file_ignore_status(fptr_);
         fptr_ = nullptr;
@@ -1600,12 +1639,43 @@ void TableStreamWriter::write_rows(nb::dict tensor_dict) {
     // released region and is destroyed with the GIL held again.
     std::vector<PlannedColumn> plan =
         plan_rows(fptr_, tensor_dict, num_rows_ + 1, nrows, "write_rows");
+    // The payload is in stored form, like the first batch write_table_hdu
+    // wrote before the scaling cards existed.
+    for (PlannedColumn& col : plan) col.stored = true;
     {
         nb::gil_scoped_release release;
-        // Writing past the last row extends the table (CFITSIO updates
-        // NAXIS2 on close); the payload is in stored form, like the first
-        // batch write_table_hdu wrote before the scaling cards existed.
-        commit_planned_rows(fptr_, plan, "write", true);
+        // Writing past the last row extends the table, but CFITSIO does that
+        // one write at a time and, once the table has a heap, moves the whole
+        // heap each time (ffptbb -> ffirow): a batch whose variable-length
+        // column came first moved the heap once per cell, so every batch of
+        // a stream took longer than the one before. A table with a heap is
+        // extended for the whole batch first, as append_rows does. One
+        // without stays the file's last HDU and grows as it is written:
+        // extending it first would write every batch twice.
+        bool has_heap = false;
+        for (int c = 0; c < fptr_->Fptr->tfield && !has_heap; ++c) {
+            has_heap = fptr_->Fptr->tableptr[c].tdatatype < 0;
+        }
+        if (!has_heap) {
+            commit_planned_rows(fptr_, plan, "write");
+        } else {
+            int status = 0;
+            fits_insert_rows(fptr_, num_rows_, nrows, &status);
+            if (status != 0) {
+                char err_text[FLEN_ERRMSG] = {0};
+                fits_get_errstatus(status, err_text);
+                throw std::runtime_error(
+                    std::string("Failed to extend the table for write_rows: ") + err_text);
+            }
+            try {
+                commit_planned_rows(fptr_, plan, "write");
+            } catch (...) {
+                // Leave the table as the batches before this one wrote it.
+                int rollback_status = 0;
+                fits_delete_rows(fptr_, num_rows_ + 1, nrows, &rollback_status);
+                throw;
+            }
+        }
     }
     num_rows_ += nrows;
     // A batch that widened 'P' descriptors to 'Q' changed the row length.

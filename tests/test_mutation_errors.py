@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import torch
 
 import torchfits
 
@@ -327,3 +328,105 @@ def test_mutation_after_read_through_another_path_spelling(
         str(path), {"a": np.array([9], dtype=np.int32)}, slice(0, 1), mmap=False
     )
     assert torchfits.table.read_torch(alias, hdu=1)["a"].tolist() == [9, 1, 2, 3, 5]
+
+
+def test_ascii_integer_fields_take_values_that_fit_their_width(tmp_path):
+    # An ASCII 'I8' field was range-checked as a binary 16-bit 'I': 100000
+    # fell outside [-32768, 32767] although the field holds it.
+    path = str(tmp_path / "ascii.fits")
+    torchfits.table.write(
+        path,
+        {"n": np.array([1, 2, 3], dtype=np.int32)},
+        table_type="ascii",
+        schema={"n": {"format": "I8"}},
+        overwrite=True,
+    )
+    torchfits.table.append_rows(path, {"n": np.array([100000], dtype=np.int32)})
+    torchfits.table.update_rows(
+        path, {"n": np.array([-9999999], dtype=np.int64)}, slice(0, 1)
+    )
+    assert torchfits.table.read(path)["n"].to_pylist() == [-9999999, 2, 3, 100000]
+    before = open(path, "rb").read()
+    for value in (100_000_000, -10_000_000):
+        with pytest.raises(ValueError, match=r"outside \[-9999999, 99999999\]"):
+            torchfits.table.append_rows(path, {"n": np.array([value])})
+    assert open(path, "rb").read() == before
+
+
+def test_ascii_integer_field_range_holds_at_float_precision_and_tzero(tmp_path):
+    # The float window of a wide 'Iw' field was inclusive at its top: 2.0**63
+    # rounds from 2**63 - 1 + 0.49, so it passed for 'I20' and was written
+    # past int64. And the integer check ignored TZERO while the float check
+    # applied it: -70000 was taken for an 'I6' field with TZERO = 32768,
+    # although its stored code -102768 needs 7 characters.
+    path = str(tmp_path / "ascii.fits")
+    torchfits.table.write(
+        path,
+        {"w": np.array([1], dtype=np.int64), "u": np.array([1], dtype=np.int32)},
+        table_type="ascii",
+        schema={"w": {"format": "I20"}, "u": {"format": "I6"}},
+        overwrite=True,
+    )
+    torchfits.update_header(path, {"TZERO2": 32768}, hdu=1)
+    before = open(path, "rb").read()
+    with pytest.raises(ValueError, match=r"outside \[-9007199254740992, "):
+        torchfits.table.append_rows(
+            path, {"w": np.array([2.0**63]), "u": np.array([1], dtype=np.int32)}
+        )
+    # (an ASCII field has no unsigned convention: TZERO only scales it)
+    with pytest.raises(ValueError, match=r"outside the stored range of 'I6'"):
+        torchfits.table.update_rows(
+            path, {"u": np.array([-70000], dtype=np.int64)}, slice(0, 1)
+        )
+    assert open(path, "rb").read() == before
+
+
+@pytest.mark.parametrize("form", ["int64", "uint64", "tensor", "list"])
+def test_ascii_integers_past_2_53_are_refused(tmp_path, form):
+    # CFITSIO writes (and reads) ASCII-table numbers through float64: 2**53 + 1
+    # was stored as 2**53, and 2**63 - 1 as 2**63, which read back as -2**63.
+    path = str(tmp_path / "big.fits")
+    values = [1, 2**53 + 1] if form != "uint64" else [1, 2**63 - 1]
+    column = {
+        "int64": lambda v: np.array(v, np.int64),
+        "uint64": lambda v: np.array(v, np.uint64),
+        "tensor": lambda v: torch.tensor(v, dtype=torch.int64),
+        "list": list,
+    }[form]
+    with pytest.raises(ValueError, match="holds integers up to 9007199254740992"):
+        torchfits.table.write(path, {"n": column(values)}, table_type="ascii")
+    exact = [1, 2**53, -(2**53)]
+    torchfits.table.write(path, {"n": np.array(exact)}, table_type="ascii")
+    assert torchfits.table.read(path)["n"].to_pylist() == exact
+    before = open(path, "rb").read()
+    span = r"outside \[-9007199254740992, 9007199254740992\]"
+    with pytest.raises(ValueError, match=span):
+        torchfits.table.update_rows(path, {"n": np.array([2**53 + 1])}, slice(0, 1))
+    with pytest.raises(ValueError, match=span):
+        torchfits.table.append_rows(path, {"n": [-(2**60)]})
+    assert open(path, "rb").read() == before
+
+
+@pytest.mark.parametrize("op", ["update", "append", "insert"])
+def test_binary_i8_column_is_checked_as_16_bit(tmp_path, op):
+    # In a binary table 'I8' is one 16-bit integer (rTa: the characters after
+    # the code are reserved). It was checked as an ASCII 8-digit field, so
+    # 100000 reached CFITSIO, which failed with an opaque overflow error, and
+    # update_rows had already stored 32767 in the row.
+    path = str(tmp_path / "bin.fits")
+    torchfits.table.write(
+        path,
+        {"n": np.array([1, 2, 3], dtype=np.int16)},
+        schema={"n": {"format": "I8"}},
+        overwrite=True,
+    )
+    before = open(path, "rb").read()
+    big = {"n": np.array([100000])}
+    with pytest.raises(ValueError, match=r"outside \[-32768, 32767\]"):
+        if op == "update":
+            torchfits.table.update_rows(path, big, slice(0, 1))
+        elif op == "append":
+            torchfits.table.append_rows(path, big)
+        else:
+            torchfits.table.insert_rows(path, big, row=0)
+    assert open(path, "rb").read() == before

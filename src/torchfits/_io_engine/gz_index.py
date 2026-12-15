@@ -8,9 +8,10 @@ with ``torchfits.open`` decompressed it ~40 times (8 s), and ``read`` paid
 Here one CFITSIO handle reads every header, HDU type and the HDU count in a
 single open (one decompression) and the answers are kept per file. They are
 the very strings CFITSIO's per-call probes return. An entry is served only
-while the file's ``(size, mtime_ns, inode, device)`` signature is unchanged,
-the cache is bounded in entries and header bytes, and any failure leaves the
-call to the per-call CFITSIO path (callers get None), so errors are unchanged.
+while the file's ``(size, mtime_ns, inode, device, ctime_ns)`` signature is
+unchanged, the cache is bounded in entries and header bytes, and any failure
+leaves the call to the per-call CFITSIO path (callers get None), so errors are
+unchanged.
 """
 
 from __future__ import annotations
@@ -20,6 +21,9 @@ import threading
 from collections import OrderedDict
 from typing import Any, List, Optional, Tuple
 
+from .._compression import sniff
+from .paths import has_url_scheme, split_clobber_prefix
+
 _MAX_ENTRIES = 64
 _MAX_ENTRY_HEADER_BYTES = 8 * 1024 * 1024
 
@@ -28,23 +32,30 @@ _lock = threading.Lock()
 _index: "OrderedDict[str, Tuple[Any, List[str], List[str]]]" = OrderedDict()
 
 
-def _signature(path: str) -> Optional[Tuple[int, int, int, int]]:
+def _signature(path: str) -> Optional[Tuple[int, int, int, int, int]]:
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino), int(st.st_dev))
+    # ctime: an in-place rewrite that restores size and mtime is still new.
+    return (
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ino),
+        int(st.st_dev),
+        int(st.st_ctime_ns),
+    )
 
 
 def _eligible(path: Any) -> bool:
-    """A plain local gzip file named ``.gz`` (no CFITSIO filter / URL syntax)."""
+    """A plain local gzip file named ``.gz``: no CFITSIO filter, URL or
+    prefix (``open(" x.fits.gz")`` is not the file CFITSIO reads)."""
     if not isinstance(path, str) or not path.lower().endswith(".gz"):
         return False
-    if "://" in path or path.startswith("!"):
+    if split_clobber_prefix(path)[1] != path or has_url_scheme(path):
         return False
     try:
-        with open(path, "rb") as fh:
-            return fh.read(2) == b"\x1f\x8b"
+        return sniff(path) == "gzip"
     except OSError:
         return False
 
