@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shutil
 from typing import Any, Callable, Iterable, Mapping
 
@@ -20,6 +21,8 @@ from .._compression import MAGIC_BYTES, wrapper_of
 from .._fits_structure import FITS_BLOCK, FITS_CARD, FitsStructureError, iter_fits_hdus
 
 _COMMENTARY = frozenset({"HISTORY", "COMMENT", ""})
+# Any other name is written on a HIERARCH card.
+_STANDARD_NAME = re.compile("[A-Z0-9_-]{1,8}")
 
 
 def header_free_cards(path: str, hdu: int) -> int | None:
@@ -67,7 +70,7 @@ def _free_cards(raw: bytes) -> int | None:
 def _string_cards(key: str, value: str) -> int:
     """Upper bound of the cards a string value takes (CONTINUE chain)."""
     text_len = len(value) + value.count("'")  # quotes are doubled
-    long_key = len(key) > 8 or " " in key
+    long_key = not _STANDARD_NAME.fullmatch(key)
     room = max(80 - 9 - len(key) - 5, 1) if long_key else 68
     if text_len <= room:
         return 1
