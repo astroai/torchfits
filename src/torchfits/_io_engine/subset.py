@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 from .device import to_device, validate_device
 from ._hdu_lookup import (
     call_with_lookup,
+    no_image_error,
     raise_hdu_index_error,
     resolve_hdu_name,
 )
@@ -194,9 +195,15 @@ class SubsetReader:
         if isinstance(hdu, str):
             hdu = resolve_hdu_name(path, hdu)
 
-        self._reader = call_with_lookup(
-            path, hdu, cpp.SubsetReader, path, int(hdu), one_shot
-        )
+        try:
+            self._reader = call_with_lookup(
+                path, hdu, cpp.SubsetReader, path, int(hdu), one_shot, expect="image"
+            )
+        except RuntimeError as exc:
+            error = no_image_error(path, hdu, 2)
+            if error is None:
+                raise
+            raise error from exc
 
     @property
     def hdu(self) -> int:

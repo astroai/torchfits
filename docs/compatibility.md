@@ -78,6 +78,12 @@ results differ:
 - A tile-compressed image with a damaged tile that holds more or fewer pixels than
   it should raises `RuntimeError`. 1.4.1 could crash, or return pixels that were
   never set.
+- A gzip-compressed `int64` image with a `BSCALE` or `BZERO` has its values.
+  1.4.1 returned pixels that were never set.
+- An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
+  first one of a `.fits.fz` file, and the message says which HDU has the image.
+  1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
+  before.
 
 ---
 

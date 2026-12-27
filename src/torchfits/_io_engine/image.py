@@ -94,7 +94,15 @@ def read_image(
         hdu = resolve_hdu_name(path, hdu)
 
     data = call_with_lookup(
-        path, hdu, dispatch_read_image_cpp, _cpp, path, hdu, mmap, raw_scale
+        path,
+        hdu,
+        dispatch_read_image_cpp,
+        _cpp,
+        path,
+        hdu,
+        mmap,
+        raw_scale,
+        expect="image",
     )
 
     if fp16:
