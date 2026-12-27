@@ -6,6 +6,9 @@
 # undefined in C, but every supported compiler and target does the
 # two's-complement shift the format relies on, and the decoded pixels are
 # checked bit for bit by the tests. Only this check, only in these files.
+# The PLIO_1 decoder shifts the same way, but only negative words of a
+# damaged line list.
+shift-base:pliocomp.c
 shift-base:ricecomp.c
 shift-base:fits_hcompress.c
 shift-base:fits_hdecompress.c
@@ -16,3 +19,7 @@ shift-base:fits_hdecompress.c
 # C; the coder needs modulo-2**32 arithmetic (written up for upstream in
 # extern/patches/UPSTREAM.md section 21).
 signed-integer-overflow:ricecomp.c
+#
+# A damaged HCOMPRESS_1 tile can give coefficients whose sums or products with
+# the scale do not fit in an int. Its pixels are meaningless either way.
+signed-integer-overflow:fits_hdecompress.c
