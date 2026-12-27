@@ -62,6 +62,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 31 | A failed write of a buffer counts its record as written, and the next access skips its seek | `cfitsio-4.8.0-write-failure-position.patch` | file corruption |
 | 32 | A file open for writing that ends inside a record: its last record loads with a failed read, and records appended after it land out of place | `cfitsio-4.8.0-write-partial-final-record.patch` | file corruption |
 | 33 | `ffiblk` moves the HDU addresses when moving the blocks failed | `cfitsio-4.8.0-insert-block-failure.patch` | file corruption, data loss |
+| 34 | A quadrant without pixels: `qtree_decode` writes past its empty scratch array | `cfitsio-4.8.0-hdecompress-empty-quadrant.patch` | heap overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1759,3 +1760,28 @@ a move failed. When inserting a single block into a file that ends inside a
 record, load that record first, and fail before moving anything if it does
 not read (`END_OF_FILE`, for a stray end-of-file byte, ends the file as the
 loop already takes it).
+
+## 34. HCOMPRESS: `qtree_decode()` writes past the scratch array of a quadrant without pixels
+
+**Patch:** `extern/patches/cfitsio-4.8.0-hdecompress-empty-quadrant.patch`
+(4.7.0, 4.8.0 and `develop` 96aaed6 have the bug). CFITSIO's `SECURITY.md` asks
+for an e-mail to the HEASARC help desk about such reports, not for an issue.
+
+**Symptom.** `dodecode()` splits a tile of `nx` x `ny` pixels into quadrants of
+`(nx+1)/2` or `nx/2` rows, so a tile with one row has two quadrants without
+rows (with one column, two without columns). For those, `qtree_decode()` and
+`qtree_decode64()` allocate `((nqx+1)/2) * ((nqy+1)/2) = 0` bytes. If the
+stream gives them a bit plane coded as a tree, `scratch[0]`, `qtree_expand()`
+and `qtree_copy()` write into that array anyway: about `nqy/2` bytes, whose
+number and values the file chooses. CFITSIO refuses to write tiles with fewer
+than 4 rows or columns, but reads them.
+
+**Reproducer.** `test_hcompress_tile_with_one_row` in
+`tests/test_cfitsio_backports.py` puts such a stream into a compressed image.
+With AddressSanitizer, 4.8.0: `heap-buffer-overflow, WRITE of size 1 ... in
+qtree_copy`, `0 bytes after 1-byte region` allocated in `qtree_decode`.
+
+**Suggested fix.** Allocate at least one element per row and column. The codes
+of an empty quadrant never go past that, so the tiles decode: a round trip
+through `fits_hcompress()` and `fits_hdecompress()` gives back every tile of
+1 x 2 up to 70 x 70 pixels.

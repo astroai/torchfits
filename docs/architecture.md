@@ -777,7 +777,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 34 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 35 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes, and
 `extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
@@ -785,10 +785,12 @@ re-vendored (git checkout) or refused by the build.
 **torchfits fixes for untrusted files**, which now raise `RuntimeError` (or
 `OSError` from header-only calls) instead of crashing or hanging the process:
 
-- tile decoding: `zcompress-truncated-input` (a truncated `GZIP_1`/`GZIP_2`
-  tile looped forever), `zdither0-range` (a `ZDITHER0` near `INT32_MAX` read before the
-  dither table; 4.8.0's own check of it also refused to write quantized float
-  images with the default dither seed);
+- tile decoding: `hdecompress-empty-quadrant` (an `HCOMPRESS_1` tile with one
+  row or column wrote past an empty buffer), `zcompress-truncated-input` (a
+  truncated `GZIP_1`/`GZIP_2` tile looped forever), `zdither0-range` (a
+  `ZDITHER0` near `INT32_MAX` read before the dither table; 4.8.0's own check
+  of it also refused to write quantized float images with the default dither
+  seed);
 - tile encoding: `hcompress-bounds` (the `HCOMPRESS_1` encoder wrote past its
   tile buffer), `hcompress-bufsize` (a buffer large enough for lossless
   `HCOMPRESS_1` of full-range noise),

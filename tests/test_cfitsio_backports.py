@@ -195,6 +195,58 @@ def test_hcompress_tile_with_zero_ny_raises(tmp_path: Path, dtype: torch.dtype) 
     _assert_read_raises(str(path), hdu=1)
 
 
+# CFITSIO's own encoder on one row of 24 pixels, (i * i * 7) % 61 - 30. It writes
+# no such tile into a file, but reads one.
+_ONE_ROW = bytes.fromhex(
+    "dd99000000010000001800000000ffffffffffffff80080600f76d2b004448004c0c4400"
+    "08cc0004c088fb69a6bfeff811110201112310210130033201302030303feffbfeffbfef"
+    "fbfe00022954"
+)
+
+
+def _one_row_of_codes(columns: int) -> bytes:
+    """One row whose quadrant without rows has a bit plane of many codes."""
+    header = struct.pack(">2s3iq3B", b"\xdd\x99", 1, columns, 0, 0, 0, 1, 0)
+    bitmap = (columns // 2 + 1) // 2  # nybbles of the other such quadrant
+    return header + bytes((bitmap + 2) // 2)[:-1] + b"\x0f" + b"\xff" * columns
+
+
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
+@pytest.mark.parametrize("columns", [24, 2000])
+def test_hcompress_tile_with_one_row(
+    tmp_path: Path, dtype: torch.dtype, columns: int
+) -> None:
+    """hdecompress-empty-quadrant: the codes of a quadrant without rows were
+    written past the end of a scratch array of 0 bytes (a heap overflow)."""
+    path = tmp_path / "hcomp-row.fits"
+    noise = torch.randint(-20000, 20000, (4, columns), dtype=dtype)
+    torchfits.write(path, noise, compress="HCOMPRESS_1", tile_shape=(4, columns))
+    _, length, tile, _ = _compressed_tile(path)
+    stream = _ONE_ROW if columns == 24 else _one_row_of_codes(columns)
+    assert len(stream) <= length
+    buf = bytearray(path.read_bytes())
+    buf[tile : tile + len(stream)] = stream
+    for name in (b"ZNAXIS2 ", b"ZTILE2  "):
+        card = buf.index(name + b"=")
+        buf[card + 10 : card + 30] = b"%20d" % 1
+    path.write_bytes(bytes(buf))
+    out = _run_child(
+        """
+        import sys
+        import torchfits
+        for _ in range(20):
+            try:
+                pixels = torchfits.read(sys.argv[1], hdu=1).tolist()
+            except RuntimeError as exc:
+                pixels = str(exc)
+        print(pixels)
+        """,
+        str(path),
+    )
+    if columns == 24:
+        assert out.split("\n")[0] == str([[i * i * 7 % 61 - 30 for i in range(24)]])
+
+
 @pytest.mark.parametrize("algorithm", ["GZIP_1", "GZIP_2"])
 def test_truncated_gzip_tile_raises(tmp_path: Path, algorithm: str) -> None:
     """zcompress-truncated-input: uncompress2mem_from_mem grew its output
