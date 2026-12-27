@@ -56,7 +56,7 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 
 ## Upgrading from 1.4.1 to 1.4.2 {#upgrading-from-141}
 
-1.4.2 is a bug-fix release with CFITSIO 4.8.0, and code needs no change. Two
+1.4.2 is a bug-fix release with CFITSIO 4.8.0, and code needs no change. These
 results differ:
 
 - A header text that does not fit on its card, because the name is long or the
@@ -64,6 +64,12 @@ results differ:
   A name so long that its card has no room for a text raises `ValueError`.
 - A tensor whose sign PyTorch keeps in a flag, such as `x.conj().imag`, is
   written with that sign.
+- A file that another program replaces is read as one version of it. In 1.4.1 a
+  read of an HDU by name, of several HDUs, of data with their header or with
+  `where=` could take the header of one version and the data of the other, also
+  for a second after the change. When this happens to a scan after its first
+  batch, `table.scan` without `where=` goes on with the file it started with,
+  and the other scans raise `RuntimeError`.
 
 ---
 

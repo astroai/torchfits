@@ -32,6 +32,7 @@ from ._hdu_lookup import (
     raise_hdu_index_error,
     require_existing_file,
 )
+from .one_version import file_of
 from .paths import (
     coerce_fits_path,
     guard_fits_path,
@@ -180,7 +181,6 @@ def find_first_hdu(path: str) -> Optional[int]:
 def autodetect_hdu(path: str) -> int:
     """Return the first HDU with payload, preferring image/compressed-image HDUs."""
     path = coerce_fits_path(path)
-    sig = path_signature(path)
     cache_key = (path, "payload")
     # Signature validation (stored != current) lives in exactly one place:
     # signature_cached_get. auto_hdu_cache stores the same (signature, value)
@@ -191,17 +191,19 @@ def autodetect_hdu(path: str) -> int:
     if cached_hdu is not None:
         return int(cached_hdu)
 
+    file, sig = file_of(path), path_signature(path)
     resolved = find_first_hdu(path)
     # Cache the negative answer too (no payload HDU -> 0): uncached, every call
     # on a payload-less file re-opened it and re-walked every HDU header. The
     # stored signature rotates the answer when the file is replaced.
     value = 0 if resolved is None else int(resolved)
 
-    with cache_lock:
-        auto_hdu_cache[cache_key] = (sig, value)
-        auto_hdu_cache.move_to_end(cache_key)
-        while len(auto_hdu_cache) > 512:
-            auto_hdu_cache.popitem(last=False)
+    if file == file_of(path):
+        with cache_lock:
+            auto_hdu_cache[cache_key] = (sig, value)
+            auto_hdu_cache.move_to_end(cache_key)
+            while len(auto_hdu_cache) > 512:
+                auto_hdu_cache.popitem(last=False)
     return value
 
 
@@ -527,8 +529,8 @@ def get_header(
     if cached is not None:
         # A clone, so callers can mutate without poisoning the cache.
         return cast(Header, cached)._clone()
-    # Stat before reading: a write racing the read leaves a stale signature.
-    sig = path_signature(path)
+    # Stat before and after reading: a header read while the file changes is not kept.
+    file, sig = file_of(path), path_signature(path)
 
     def _read_header(path: str, hdu_index: int) -> Header:
         # Both probes go through libtorchfits_core, so reading a header -- the
@@ -539,11 +541,12 @@ def get_header(
             header_string = _core_api.read_header_string(path, hdu_index)
             if header_string:
                 header = Header(fast_parse_header_cards(header_string))
-                with cache_lock:
-                    header_cache[cache_key] = (sig, header)
-                    header_cache.move_to_end(cache_key)
-                    while len(header_cache) > _HEADER_CACHE_MAX:
-                        header_cache.popitem(last=False)
+                if file == file_of(path):
+                    with cache_lock:
+                        header_cache[cache_key] = (sig, header)
+                        header_cache.move_to_end(cache_key)
+                        while len(header_cache) > _HEADER_CACHE_MAX:
+                            header_cache.popitem(last=False)
                 return header._clone()
         except Exception as exc:
             fast_failure = exc
@@ -557,8 +560,9 @@ def get_header(
         # Warn only when the fallback actually rescued the read, i.e. when the
         # fast path was genuinely at fault. A plain user error (missing HDU,
         # unreadable file) fails on both probes, and blaming the fast path for
-        # it emitted a misleading RuntimeWarning next to the real error.
-        if fast_failure is not None:
+        # it emitted a misleading RuntimeWarning next to the real error. So did a
+        # file that was replaced between the two.
+        if fast_failure is not None and file == file_of(path):
             warnings.warn(
                 f"get_header: fast path failed for {path!r} hdu={hdu_index}: "
                 f"{fast_failure}; fell back to read_header_dict",

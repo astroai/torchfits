@@ -58,9 +58,13 @@ class _CoreModule(Protocol):
     def read_shape(
         self, filename: str, hdu_num: int
     ) -> tuple[int, tuple[int, ...]]: ...
+    def forget_other_versions(
+        self, filename: str, dev: int, ino: int, size: int, mtime_ns: int, ctime_ns: int
+    ) -> None: ...
 
 
 __all__ = [
+    "forget_other_versions",
     "read_colnames",
     "read_header_dict",
     "read_header_string",
@@ -242,3 +246,12 @@ def read_hdu_listing(path: str) -> list[tuple[str, str]]:
         for i in range(expected, int(meta.num_hdus())):
             listing.append((str(meta.hdu_type(i)), str(meta.header_text(i))))
         return listing
+
+
+def forget_other_versions(path: str, version: tuple[int, int, int, int, int]) -> None:
+    """Drop what the native readers remember about another file named *path*.
+
+    They trust it for a second; *version* (``caches.path_version``) is what the
+    name stands for now.
+    """
+    _core().forget_other_versions(path, *version)

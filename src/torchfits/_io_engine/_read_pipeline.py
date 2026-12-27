@@ -19,6 +19,7 @@ from ._hdu_lookup import (
     raise_lookup_failure,
     unknown_columns_error,
 )
+from .one_version import of_one_version
 from .paths import coerce_fits_path, is_remote_read_url, require_bz2_support
 from .options import ReadOptions
 from .caches import (
@@ -158,6 +159,7 @@ def _reject_negative_hdu(path: str, hdu: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+@of_one_version
 def read_unified(**kwargs: Any) -> Any:
     """Unified root FITS read dispatcher.
 

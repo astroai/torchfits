@@ -407,7 +407,7 @@ repeated header probing for hot files without sharing CFITSIO CHDU state.
 
 | Env var | Default | Description |
 |---|---|---|
-| `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | Validation interval |
+| `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | Validation interval; a read that looks at its file more than once (an HDU by name, data with their header) validates each time |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` | Raw descriptors kept open across reads (LRU); `0` keeps one per path, which is unbounded |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` | Process-wide budget for learned HDU offsets (8 bytes per HDU); `0` disables the offset cache |
 

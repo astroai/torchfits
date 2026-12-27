@@ -6,6 +6,7 @@ import itertools
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
+from .._io_engine.one_version import batches_of_one_version, of_one_version
 from .._io_engine.paths import (
     coerce_fits_path,
     guard_fits_path,
@@ -281,6 +282,7 @@ def _time_spec(spec: Any) -> Any:
     return resolved_spec(spec)
 
 
+@batches_of_one_version
 def scan(
     path: str,
     hdu: int | str = 1,
@@ -405,6 +407,7 @@ def scan(
     return run(row_slice)
 
 
+@of_one_version
 def read(
     path: str,
     hdu: int | str = 1,
@@ -554,6 +557,7 @@ def read(
     )
 
 
+@of_one_version
 def read_torch(
     path: str,
     hdu: int | str = 1,
@@ -660,6 +664,7 @@ def read_torch(
     return shape_torch_columns(result, shapes)
 
 
+@batches_of_one_version
 def scan_torch(
     path: str,
     hdu: int | str = 1,
@@ -726,6 +731,7 @@ def scan_torch(
     return (shape_torch_columns(batch, shapes) for batch in batches)
 
 
+@of_one_version
 def reader(
     path: str,
     hdu: int | str = 1,

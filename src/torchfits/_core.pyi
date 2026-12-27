@@ -136,6 +136,12 @@ def read_shape(filename: str, hdu_num: int) -> tuple[int, tuple[int, ...]]:
     and the tensor paths -- not ``Metadata.image_info()``.
     """
 
+def forget_other_versions(filename: str, dev: int, ino: int, size: int, mtime_ns: int, ctime_ns: int) -> None:
+    """
+    Drop what is remembered about a file unless it describes this version,
+    which path_version() found under the name.
+    """
+
 def clear_shared_read_meta_cache() -> None: ...
 
 def shared_meta_entry_count() -> int: ...

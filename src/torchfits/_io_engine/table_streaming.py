@@ -45,6 +45,7 @@ def stream_table(
         is_cfitsio_network_url,
         local_read_path,
     )
+    from .one_version import kept_file
     from .table_api import _squeeze_scalar_columns
 
     if chunk_rows <= 0:
@@ -137,29 +138,12 @@ def stream_table(
             # be trusted to carry physical values, so force the buffered path.
             probe_failed = True
 
+    raw_rows = mmap and not (
+        ascii_table or scaled_columns or vla_columns or probe_failed
+    )
     row = start_row
     emitted = 0
-    if (
-        mmap
-        and not ascii_table
-        and not scaled_columns
-        and not vla_columns
-        and not probe_failed
-    ):
-        while row <= total_rows:
-            remaining = total_rows - row + 1
-            size = min(chunk_rows, remaining)
-            yield cast(
-                Dict[str, Any],
-                _squeeze_scalar_columns(
-                    cpp.read_fits_table_rows(file_path, hdu, col_list, row, size, mmap)
-                ),
-            )
-            row += size
-            emitted += 1
-            if max_chunks is not None and emitted >= max_chunks:
-                return
-    elif mmap:
+    if mmap and not raw_rows:
         from .range_cache import FILL_RACE_RETRIES, fill_race_on_cache_file
 
         file_handle = None
@@ -196,19 +180,21 @@ def stream_table(
         finally:
             if file_handle is not None:
                 file_handle.close()
-    else:
-        # The raw mmap route is closed here (ASCII table, scaled columns, or a
-        # failed route probe) or the handle reader is unavailable: always read
-        # buffered so scaling/decoding is applied.
+        return
+
+    # Without mmap the read is buffered, so that scaling/decoding is applied.
+    with kept_file(file_path) as check_file:
         while row <= total_rows:
             remaining = total_rows - row + 1
             size = min(chunk_rows, remaining)
-            yield cast(
-                Dict[str, Any],
-                _squeeze_scalar_columns(
-                    cpp.read_fits_table_rows(file_path, hdu, col_list, row, size, False)
-                ),
-            )
+            try:
+                chunk = cpp.read_fits_table_rows(
+                    file_path, hdu, col_list, row, size, raw_rows
+                )
+            finally:
+                check_file()
+            yield cast(Dict[str, Any], _squeeze_scalar_columns(chunk))
+            del chunk  # not kept while the next one is read
             row += size
             emitted += 1
             if max_chunks is not None and emitted >= max_chunks:

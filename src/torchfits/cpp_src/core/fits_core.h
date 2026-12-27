@@ -272,6 +272,11 @@ TORCHFITS_CORE_API std::optional<RawPixelSpan> raw_pixel_span(fitsfile* fptr,
 // then neither use nor publish meta's caches.
 TORCHFITS_CORE_API bool sync_meta_to_version(const std::shared_ptr<SharedReadMeta>& meta,
                                              const FileVersion& opened, uint64_t* uid);
+// Drop what is remembered about `path` when it describes another file than
+// `version`, which has that name now. Inside the validation window nothing else
+// notices that another program replaced the file.
+TORCHFITS_CORE_API void forget_other_versions(const std::string& path,
+                                              const FileVersion& version);
 TORCHFITS_CORE_API std::shared_ptr<RawFdHolder> get_shared_raw_fd(
     const std::shared_ptr<SharedReadMeta>& meta, const std::string& filename);
 // The descriptor a raw read of the file `fptr` opened goes through: the

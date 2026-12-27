@@ -1475,6 +1475,15 @@ void invalidate_shared_meta_for_path(const std::string& filename) {
     }
 }
 
+void forget_other_versions(const std::string& path, const FileVersion& version) {
+    {
+        const auto meta = get_shared_meta_for_path(path);
+        std::shared_lock<std::shared_mutex> lock(meta->mutex);
+        if (meta->has_stat && meta->version == version) return;
+    }
+    invalidate_shared_meta_for_path(path);
+}
+
 void clear_shared_meta_cache() {
     std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
     g_shared_meta.clear();
