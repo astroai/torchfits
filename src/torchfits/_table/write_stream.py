@@ -1267,6 +1267,7 @@ class _StreamTableWriter(TableWriter):
             _write_boundary_header,
             _write_header_cards_if_supported,
             split_logical_nulls,
+            unwritable_columns_error,
         )
         from .write import _encode_text_vla_cells, _resolve_table_hdu_index_and_columns
 
@@ -1304,11 +1305,7 @@ class _StreamTableWriter(TableWriter):
             and flat is given
             and not _can_use_cpp_table_writer(prepared)
         ):
-            raise ValueError(
-                "Dictionary table writes currently require CFITSIO-native column "
-                "types (numeric/bool/complex, strings, or VLA lists). Unsupported "
-                "object/structure columns should be converted before writing."
-            )
+            raise unwritable_columns_error(prepared)
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         _warn_clipped_string_columns(data, schema, stacklevel=5)
         header = self._header
