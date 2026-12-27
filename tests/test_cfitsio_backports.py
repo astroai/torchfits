@@ -14,6 +14,7 @@ the fixes of some of them, whose patches are gone.
 
 from __future__ import annotations
 
+import gzip
 import struct
 import subprocess
 import sys
@@ -329,6 +330,181 @@ def test_parameters_before_the_pixels_whose_size_overflows(tmp_path: Path) -> No
     path.write_bytes(primary + _hdu(bytes(128), **image))
     with pytest.raises((RuntimeError, OSError)):
         torchfits.read(str(path), hdu=1)
+
+
+def _image_of_one_tile(
+    column: str, bitpix: int, count: int, data: bytes, **keywords: object
+) -> bytes:
+    """A compressed image of 40 pixels, whose tile is in *column*."""
+    size = "E" if column == "UNCOMPRESSED_DATA" else "B"
+    cards = _TABLE | {
+        "NAXIS1": 16,
+        "NAXIS2": 1,
+        "PCOUNT": len(data),
+        "TFIELDS": 2,
+        "TTYPE1": "'COMPRESSED_DATA'" if column != "COMPRESSED_DATA" else "'UNUSED'",
+        "TFORM1": "'1PB(0)  '",
+        "TTYPE2": f"'{column}'",
+        "TFORM2": f"'1P{size}({count})'",
+        "ZIMAGE": "T",
+        "ZCMPTYPE": "'GZIP_1  '",
+        "ZBITPIX": bitpix,
+        "ZNAXIS": 2,
+        "ZNAXIS1": 40,
+        "ZNAXIS2": 1,
+        "ZTILE1": 40,
+        "ZTILE2": 1,
+    }
+    primary = _hdu(b"", SIMPLE="T", BITPIX=8, NAXIS=0)
+    descriptors = struct.pack(">4i", 0, 0, count, 0)
+    return primary + _hdu(descriptors + data, **(cards | keywords))
+
+
+_PIXELS = np.arange(4000, dtype=">f4")
+
+
+def _gzipped(pixels: np.ndarray) -> tuple[int, bytes]:
+    data = gzip.compress(pixels.tobytes())
+    return len(data), data
+
+
+def test_tiles_of_the_right_size(tmp_path: Path) -> None:
+    """The images of the next test, with nothing wrong."""
+    path = tmp_path / "tile.fits"
+    pixels = _PIXELS[:40]
+    for content in (
+        _image_of_one_tile("UNCOMPRESSED_DATA", -32, 40, pixels.tobytes()),
+        _image_of_one_tile("GZIP_COMPRESSED_DATA", -32, *_gzipped(pixels)),
+        _image_of_one_tile(
+            "GZIP_COMPRESSED_DATA", -64, *_gzipped(pixels.astype(">f8"))
+        ),
+    ):
+        path.write_bytes(content)
+        assert torchfits.read(str(path), hdu=1).tolist() == [list(range(40))]
+
+
+def test_compressed_int64_image_with_a_scale(tmp_path: Path) -> None:
+    """ztile-size: the read returned memory that nothing had set."""
+    path = tmp_path / "int64.fits"
+    data = _gzipped(_PIXELS[:40].astype(">i8"))
+    scale = {"BSCALE": 0.5, "BZERO": 3}
+    path.write_bytes(_image_of_one_tile("COMPRESSED_DATA", 64, *data, **scale))
+    image = torchfits.read(str(path), hdu=1)
+    assert image.dtype == torch.float64
+    assert image.tolist() == [[3 + i / 2 for i in range(40)]]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # Written past the buffer of the tile:
+        _image_of_one_tile("UNCOMPRESSED_DATA", -32, 4000, _PIXELS.tobytes()),
+        # The same, for a buffer of 2**62 pixels, or 2**64 bytes, or none:
+        _image_of_one_tile(
+            "UNCOMPRESSED_DATA", -32, 40, _PIXELS[:40].tobytes(), ZTILE1=2**62
+        ),
+        # Pixels that stayed as they were in the buffer:
+        _image_of_one_tile("UNCOMPRESSED_DATA", -32, 10, _PIXELS[:10].tobytes()),
+        # Read through a null pointer:
+        _image_of_one_tile("GZIP_COMPRESSED_DATA", -64, *_gzipped(_PIXELS[:40])),
+        _image_of_one_tile("GZIP_COMPRESSED_DATA", -32, *_gzipped(_PIXELS[:20])),
+        # Pixels of a size that the conversion to the type of the image left out:
+        _image_of_one_tile("COMPRESSED_DATA", 8, *_gzipped(_PIXELS[:80])),
+        # Read past the end of the tile:
+        _image_of_one_tile("COMPRESSED_DATA", -32, *_gzipped(_PIXELS[:20])),
+    ],
+    ids=[
+        "long",
+        "huge",
+        "short",
+        "float32 as float64",
+        "half",
+        "int64 as uint8",
+        "int16 as float32",
+    ],
+)
+def test_tile_of_another_size_raises(tmp_path: Path, content: bytes) -> None:
+    """ztile-size: imcomp_decompress_tile took the size of the pixels that a tile
+    holds for the size of the tile."""
+    path = tmp_path / "tile.fits"
+    path.write_bytes(content)
+    _assert_read_raises(str(path), hdu=1)
+
+
+def test_gzip_tile_that_does_not_inflate_raises(tmp_path: Path) -> None:
+    """ztile-size: it was taken to have the size of the tile before it, here twice
+    that of the buffer, and the bytes after the buffer were swapped."""
+    path = tmp_path / "tile.fits"
+    side = 100_000
+    good = gzip.compress(bytes(4 * side))
+    bad = good[:20] + b"\xff" * 20
+    second_row = struct.pack(">4i", 0, 0, len(bad), len(good))
+    path.write_bytes(
+        _image_of_one_tile(
+            "COMPRESSED_DATA",
+            16,
+            len(good),
+            second_row + good + bad,
+            NAXIS2=2,
+            PCOUNT=len(good + bad),
+            ZNAXIS1=side,
+            ZNAXIS2=2,
+            ZTILE1=side,
+        )
+    )
+    _assert_read_raises(str(path), hdu=1)
+
+
+_PEAK_MEMORY = """
+import resource, sys
+import torch  # some 200 MB, which the first read would load
+import torchfits
+def peak():  # in MB
+    unit = 2**20 if sys.platform == "darwin" else 2**10
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // unit
+before = peak()
+try:
+    torchfits.read(sys.argv[1], hdu=1)
+except RuntimeError:
+    print(peak() - before)
+"""
+
+
+def test_tile_longer_than_the_file_allocates_nothing(tmp_path: Path) -> None:
+    """ztile-size: a damaged descriptor made the read fill up to 4 GB."""
+    path = tmp_path / "tile.fits"
+    path.write_bytes(
+        _image_of_one_tile(
+            "COMPRESSED_DATA",
+            16,
+            2**31 - 1,
+            bytes(100),
+            TFORM2="'1PI(100)'",
+            ZCMPTYPE="'PLIO_1  '",
+        )
+    )
+    assert int(_run_child(_PEAK_MEMORY, str(path))) < 100
+
+
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
+@pytest.mark.parametrize("algorithm", ["HCOMPRESS_1", "PLIO_1"])
+def test_tile_that_leaves_pixels_out_raises(
+    tmp_path: Path, dtype: torch.dtype, algorithm: str
+) -> None:
+    """ztile-size: the read returned the memory of the process where the tile has
+    no pixels."""
+    path = tmp_path / "tile.fits"
+    noise = torch.randint(0, 200, (4, 200), dtype=dtype)
+    torchfits.write(path, noise, compress=algorithm, tile_shape=(4, 200))
+    _, length, tile, _ = _compressed_tile(path)
+    if algorithm == "HCOMPRESS_1":  # 4 x 20 pixels, all 0
+        header = struct.pack(">2s3iq3B", b"\xdd\x99", 4, 20, 0, 0, 0, 0, 0)
+    else:  # no line list
+        header = struct.pack(">7h", 0, 7, 0, 0, 0, 0, 0)
+    buf = bytearray(path.read_bytes())
+    buf[tile : tile + len(header) + 20] = header + bytes(20)
+    path.write_bytes(bytes(buf))
+    _assert_read_raises(str(path), hdu=1)
 
 
 @pytest.mark.parametrize("algorithm", ["GZIP_1", "GZIP_2"])

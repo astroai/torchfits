@@ -1,0 +1,189 @@
+# torchfits: fix in imcompress.c, not (yet) upstream.
+#
+# imcomp_decompress_tile() did not compare the size of what a tile holds with
+# the size of the tile. A damaged compressed image could write any number of
+# bytes past the buffer of a tile (UNCOMPRESSED_DATA, or a ZTILEn product whose
+# size in bytes overflows), read through a null pointer (float pixels in a
+# GZIP_COMPRESSED_DATA tile of a double image), or give pixels that were never
+# set (an HCOMPRESS_1 tile of fewer pixels, a PLIO_1 tile without a line list,
+# a gzipped tile of 8 bytes per pixel). A gzipped tile that does not inflate was
+# taken to have the size of the tile before it, and swapping its bytes changed
+# the memory after the buffer. Such tiles are now refused, without allocating
+# more for one than the file has bytes.
+#
+# A gzipped tile of 64-bit integers gave memory that was never set, too, when it
+# was read as float or double (an int64 image with BSCALE or BZERO); it is now
+# converted.
+#
+# Report draft: extern/patches/UPSTREAM.md §37.
+#
+--- a/imcompress.c
++++ b/imcompress.c
+@@ -5499,7 +5499,9 @@
+            return(*status = DATA_DECOMPRESSION_ERR);          
+         }
+         expect_nrows *= rowFactor;
+-        if (maxtilelen > LONG_MAX/((infptr->Fptr)->tilesize[ii]))
++        /* torchfits: a tile of doubles must have a size in bytes, too */
++        if (maxtilelen > LONG_MAX / (long) sizeof(double) /
++                         (infptr->Fptr)->tilesize[ii])
+         {
+            ffpmsg("numerical overflow in imcomp_get_compressed_image_par");
+            return(*status = DATA_DECOMPRESSION_ERR);  
+@@ -6014,10 +6016,15 @@
+     long tilesize;      /* number of bytes */
+     int smooth, nx, ny, scale;  /* hcompress parameters */
+     LONGLONG nelemll = 0, offset = 0;
++    LONGLONG filebytes;
+ 
+     if (*status > 0)
+        return(*status);
+ 
++    /* torchfits: a seek past the end of a read-only file moves logfilesize */
++    filebytes = (infptr->Fptr)->writemode == READONLY ?
++                (infptr->Fptr)->filesize : (infptr->Fptr)->logfilesize;
++
+ 
+     /* **************************************************************** */
+     /* allocate pointers to array of cached uncompressed tiles, if not already done */
+@@ -6084,6 +6091,12 @@
+             if (nelemll == 0 && offset == 0)  /* this should never happen */
+ 	        return (*status = NO_COMPRESSED_TILE);
+ 
++            /* torchfits: the buffer has space for tilelen pixels */
++            if (nelemll != tilelen) {
++                ffpmsg("error: uncompressed tile has wrong size");
++                return (*status = DATA_DECOMPRESSION_ERR);
++            }
++
+             if (nullcheck <= 1) { /* set any null values in the array = nulval */
+                 fits_read_col(infptr, datatype, (infptr->Fptr)->cn_uncompressed,
+                   nrow, 1, (long) nelemll, nulval, buffer, anynul, status);
+@@ -6103,6 +6116,12 @@
+             if (nelemll == 0 && offset == 0) /* this should never happen */
+ 	        return (*status = NO_COMPRESSED_TILE);
+ 
++            /* torchfits: allocate nothing for more bytes than the file has */
++            if (nelemll < 0 || nelemll > filebytes) {
++                ffpmsg("compressed tile is larger than the file (imcomp_decompress_tile)");
++                return (*status = READ_ERROR);
++            }
++
+ 	    /* allocate memory for the compressed tile of data */
+             cbuf = (unsigned char *) malloc ((long) nelemll);  
+             if (cbuf == NULL) {
+@@ -6189,7 +6208,9 @@
+             free(cbuf);
+ 
+             /* do byte swapping and null value substitution for the tile of pixels */
+-            if (tilebytesize == 4 * tilelen) {  /* float pixels */
++            /* torchfits: ZBITPIX has decided which of the buffers has the pixels */
++            if (tilebytesize == 4 * tilelen &&
++                (infptr->Fptr)->zbitpix == FLOAT_IMG) {  /* float pixels */
+ 
+ #if BYTESWAPPED
+                 if (tempfloat)
+@@ -6252,6 +6273,8 @@
+                 }
+ 	    } else {
+                 ffpmsg("error: uncompressed tile has wrong size");
++                free(tempfloat);
++                free(tempdouble);
+                 return (*status = DATA_DECOMPRESSION_ERR);
+             }
+ 
+@@ -6273,6 +6296,12 @@
+     if (anynul)
+        *anynul = 0;
+ 
++    /* torchfits: allocate nothing for more bytes than the file has */
++    if (nelemll < 0 || nelemll > filebytes) {
++        ffpmsg("compressed tile is larger than the file (imcomp_decompress_tile)");
++        return (*status = READ_ERROR);
++    }
++
+     /* get linear scaling and offset values, if they exist */
+     actual_bzero = (infptr->Fptr)->cn_actual_bzero;
+     if ((infptr->Fptr)->cn_zscale == 0) {
+@@ -6447,12 +6476,19 @@
+ 	        &scale, status);
+         }       
+ 
++        /* torchfits: the other pixels of the tile would stay as malloc gave them */
++        if (*status <= 0 && (LONGLONG) nx * ny != tilelen) {
++            ffpmsg("hcompress: uncompressed tile has wrong size");
++            *status = DATA_DECOMPRESSION_ERR;
++        }
++
+         tiledatatype = TINT;
+ 
+     /* ************************************************************* */
+     } else if ((infptr->Fptr)->compress_type == PLIO_1) {
+         /* uncompress the data */
+-        if (pl_l2pi ((short *) cbuf, (size_t)nelemll, 1, idata, tilelen) < 0) {
++        /* torchfits: it returns 0 and leaves idata as it is for an empty line list */
++        if (pl_l2pi ((short *) cbuf, (size_t)nelemll, 1, idata, tilelen) != tilelen) {
+            ffpmsg("error: out-of-bounds memory access attempt (imcomp_decompress_tile)");
+            free(idata);
+            free(cbuf);
+@@ -6464,8 +6500,14 @@
+     } else if ( ((infptr->Fptr)->compress_type == GZIP_1) ||
+                 ((infptr->Fptr)->compress_type == GZIP_2) ) {
+ 
+-        uncompress2mem_from_mem ((char *)cbuf, (long) nelemll,
+-             (char **) &idata, &idatalen, realloc, &tilebytesize, status);
++        /* torchfits: tilebytesize is not set when this fails */
++        if (uncompress2mem_from_mem ((char *)cbuf, (long) nelemll,
++             (char **) &idata, &idatalen, realloc, &tilebytesize, status)) {
++            ffpmsg("failed to gunzip the image tile");
++            free(idata);
++            free(cbuf);
++            return (*status);
++        }
+ 
+         /* determine the data type of the uncompressed array, and */
+ 	/*  do byte unshuffling and unswapping if needed */
+@@ -6579,6 +6621,21 @@
+     if (nulval == 0)
+          nulval = &dummy;  /* set address to dummy value */
+ 
++    /* torchfits: a gzipped tile may have 1, 2, 4 or 8 bytes per pixel, whatever */
++    /* ZBITPIX says. Refuse those that the conversion below would not read, or   */
++    /* would read as doubles when they are smaller. */
++    if ((datatype == TFLOAT || datatype == TDOUBLE) &&
++        (infptr->Fptr)->quantize_level == NO_QUANTIZE ?
++          tiledatatype == TSHORT || tiledatatype == TBYTE :
++          tiledatatype == TDOUBLE && (datatype == TBYTE || datatype == TSBYTE ||
++            ((datatype == TFLOAT || datatype == TDOUBLE) &&
++             (infptr->Fptr)->zbitpix != LONGLONG_IMG)))
++    {
++        ffpmsg("error: uncompressed tile has wrong size");
++        free(idata);
++        return (*status = DATA_DECOMPRESSION_ERR);
++    }
++
+     if (datatype == TSHORT)
+     {
+         pixlen = sizeof(short);
+@@ -6703,6 +6760,10 @@
+                 (float *) buffer, status);
+           }
+ 	
++        } else if (tiledatatype == TDOUBLE) {   /* torchfits: 64-bit integers */
++          fffi8r4((LONGLONG *) idata, tilelen, bscale, bzero, nullcheck, tnull,
++           fnulval, bnullarray, anynul,
++           (float *) buffer, status);
+         } else if ((infptr->Fptr)->quantize_method == SUBTRACTIVE_DITHER_1 ||
+ 	           (infptr->Fptr)->quantize_method == SUBTRACTIVE_DITHER_2) {
+ 
+@@ -6769,6 +6830,10 @@
+                 (double *) buffer, status);
+           }
+ 	
++        } else if (tiledatatype == TDOUBLE) {   /* torchfits: 64-bit integers */
++          fffi8r8((LONGLONG *) idata, tilelen, bscale, bzero, nullcheck, tnull,
++           dnulval, bnullarray, anynul,
++           (double *) buffer, status);
+ 	} else if ((infptr->Fptr)->quantize_method == SUBTRACTIVE_DITHER_1 ||
+ 	           (infptr->Fptr)->quantize_method == SUBTRACTIVE_DITHER_2) {
+ 

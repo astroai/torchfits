@@ -65,6 +65,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 34 | A quadrant without pixels: `qtree_decode` writes past its empty scratch array | `cfitsio-4.8.0-hdecompress-empty-quadrant.patch` | heap overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 35 | The size of a data unit overflows 64 bits | `cfitsio-4.8.0-unit-size-overflow.patch` | undefined behaviour, a wrong next HDU |
 | 36 | HCOMPRESS: a tile with more bit planes than a value has bits | `cfitsio-4.8.0-hdecompress-too-many-planes.patch` | undefined behaviour, wrong pixels without an error |
+| 37 | The size of a tile's pixels is not compared with the size of the tile | `cfitsio-4.8.0-ztile-size.patch` | heap overflow, crash, uninitialised pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1829,3 +1830,52 @@ ones, and the read returns wrong pixels without an error.
 
 **Suggested fix.** Refuse a tile with more than 31 planes in `decode()` and 63 in
 `decode64()`.
+
+## 37. The size of a tile's pixels is not compared with the size of the tile
+
+**Patch:** `extern/patches/cfitsio-4.8.0-ztile-size.patch`. CFITSIO's
+`SECURITY.md` asks for an e-mail to the HEASARC help desk about such reports, not
+for an issue.
+
+**Symptom.** `imcomp_decompress_tile()` fills a buffer of `tilelen` pixels, but
+takes how many there are from the file:
+
+- `UNCOMPRESSED_DATA`: it reads as many values as the descriptor says straight
+  into the buffer. A longer array is written past its end; the file chooses the
+  length and the bytes. A shorter one leaves the rest of the buffer as `malloc()`
+  gave it.
+- `GZIP_COMPRESSED_DATA` with `ZBITPIX = -64`: a tile that inflates to 4 bytes per
+  pixel takes the branch for `float` pixels, whose buffer was not allocated, and
+  `fffr4r8()` reads through a null pointer. The check of the size also leaks the
+  temporary buffer when it fails.
+- `HCOMPRESS_1`: the stream has its own `nx` and `ny`. With fewer pixels than the
+  tile, the rest of `idata` is returned as `malloc()` gave it.
+- `PLIO_1`: for a line list of length 0, `pl_l2pi()` returns 0 without setting any
+  pixel, and only a negative return counts as an error.
+- `GZIP_1` and `GZIP_2` in `COMPRESSED_DATA`: the status of
+  `uncompress2mem_from_mem()` is not checked. When it fails, `tilebytesize` keeps
+  what was on the stack, usually the size of the tile before, and
+  `fits_unshuffle_*()` and `ffswap*()` change that many bytes of `idata`, which
+  can be smaller.
+- The same with 8 bytes per pixel: `tiledatatype` is then `TDOUBLE`, for which
+  some conversions have no branch. `TBYTE`, `TSBYTE`, and quantized `TFLOAT` and
+  `TDOUBLE` output stays as `malloc()` gave it. An intact file does it, too: an
+  `int64` image (`ZBITPIX = 64`, as Astropy writes it) read as `TFLOAT` or
+  `TDOUBLE`. With 1 or 2 bytes per pixel and `ZQUANTIZ = 'NONE'`, or no `ZSCALE`
+  and `ZZERO` columns, `fffr8r4()` and `fffr8r8()` read past the end of `idata`.
+- The length in the descriptor is allocated and, for `PLIO_1`, byte-swapped before
+  the failed read is noticed: up to 4 GB for a file of a few kB.
+
+And `fits_get_compressed_img_par()` checks that the product of `ZTILEn` fits in a
+`long`, but the buffers have up to 8 bytes per pixel: with `ZTILE1 = 2**62` their
+size wraps to 0, and a tile of the 40 pixels of the image is written to them.
+
+**Reproducer.** `test_tile_of_another_size_raises` and the tests around it in
+`tests/test_cfitsio_backports.py`.
+With AddressSanitizer, 4.8.0: `heap-buffer-overflow, WRITE of size 16000 ... in
+ffgbyt`, and `load of null pointer of type 'float'` at `getcold.c:1389`.
+
+**Suggested fix.** Refuse a tile whose descriptor, inflated size, `nx * ny` or
+number of pixels from `pl_l2pi()` is not that of the tile, tiles of more than
+`LONG_MAX / 8` pixels, gzipped tiles that do not inflate, and descriptors longer
+than the file. Convert 64-bit integers with `fffi8r4()` and `fffi8r8()`.
