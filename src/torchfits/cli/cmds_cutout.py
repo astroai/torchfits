@@ -9,6 +9,7 @@ from typing import Any
 import torchfits
 import torchfits.io
 from torchfits._errors import HDUNotFoundError
+from torchfits._io_engine.one_version import of_one_version
 from torchfits._io_engine.paths import has_cfitsio_filter
 
 from .common import (
@@ -148,6 +149,7 @@ def _shift_crpix(header: Any, x1: int, y1: int) -> None:
         header[key] = value - (x1 if match.group(1) == "1" else y1)
 
 
+@of_one_version
 def _read_box(path: str, hdu: int, box: tuple[int, int, int, int]) -> tuple[Any, Any]:
     """Header and pixel box of one image HDU.
 

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, Any, Iterator, Optional, Tuple
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Tuple
 
 from .._fits_structure import axis_count
 from .._io_engine.device import to_device
@@ -130,15 +131,25 @@ class TensorHDU:
                 from .._io_engine.paths import guard_fits_path
 
                 guard_fits_path(source)
-                handle = cpp.open_fits_file(source, "r")
-                try:
-                    return read_full(handle, self._hdu_index)
-                finally:
-                    handle.close()
+
+                def read() -> Any:
+                    handle = cpp.open_fits_file(source, "r")
+                    try:
+                        return read_full(handle, self._hdu_index)
+                    finally:
+                        handle.close()
+
+                return self._of_the_opened_file(read)
 
             handle = self._file_handle
             hdu_index = self._hdu_index
             return read_full(handle, hdu_index)
+
+    def _of_the_opened_file(self, read: Callable[[], Any]) -> Any:
+        """The result of *read*, for the file that this header came from."""
+        if self._lazy_handle is None:
+            return read()
+        return self._lazy_handle.read(self._hdu_index, read)
 
     def chunks(self, chunk_size: Tuple[int, ...]) -> Iterator[Tensor]:
         """Yield row-band slabs of the image lazily (bounded memory).
@@ -200,7 +211,9 @@ class TensorHDU:
 
             # Private reader per iteration protocol: never shares the
             # HDUList's underlying fitsfile* across threads (H1).
-            reader = cpp.SubsetReader(source, int(self._hdu_index))
+            reader = self._of_the_opened_file(
+                partial(cpp.SubsetReader, source, int(self._hdu_index))
+            )
         try:
             height = int(reader.height)
             step = max(1, int(chunk_size[0])) if chunk_size else 64

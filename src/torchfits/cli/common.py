@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from torchfits._errors import TorchFitsError
+from torchfits._io_engine.one_version import file_of
 import contextlib
 import json
 import math
@@ -318,6 +319,23 @@ def drop_data_range_cards(header: Any) -> None:
     for key in ("DATAMIN", "DATAMAX"):
         if key in header:
             del header[key]
+
+
+class Inputs:
+    """The files that a command reads in several steps. Each has to stay the same
+    one until the command has all of it."""
+
+    def __init__(self, *paths: str) -> None:
+        self._files = {path: file_of(cfitsio_base_path(path)) for path in paths}
+
+    def check(self) -> None:
+        """Fail if one was replaced so far. Commands ask before they publish."""
+        for path, file in self._files.items():
+            if file_of(cfitsio_base_path(path)) != file:
+                raise IoError(
+                    f"{path}: the file was changed while it was read; run the "
+                    "command again"
+                )
 
 
 def reject_same_path(src: str, dst: str) -> None:

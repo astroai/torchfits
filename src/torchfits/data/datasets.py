@@ -19,6 +19,7 @@ from torch.utils.data import Dataset, IterableDataset
 
 from .._errors import TruncatedFITSError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
+from .._io_engine.one_version import of_one_version
 from .._worker_threads import share_cpus_in_worker
 from .remote import (
     _quiet_cached_path,
@@ -806,6 +807,7 @@ def _band_role(name: str) -> str:
     return "flux"
 
 
+@of_one_version
 def discover_bands(
     path: str | Path,
     *,

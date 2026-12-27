@@ -19,6 +19,7 @@ from torchfits._io_engine.paths import (
 )
 
 from .common import (
+    Inputs,
     EXIT_OK,
     IoError,
     UsageError,
@@ -103,6 +104,7 @@ def _copy_hdus(src: str, output_path: str, wanted: list[int]) -> None:
     )
     from torchfits._io_engine.checksum_api import write_checksums
 
+    inputs = Inputs(src)
     hdus = scan_hdus(src)
     for idx in wanted:
         if idx < 0 or idx >= len(hdus):
@@ -129,6 +131,7 @@ def _copy_hdus(src: str, output_path: str, wanted: list[int]) -> None:
             for header, data_start, end in pieces:
                 dst.write(header)
                 _copy_range(fh, dst, data_start, end)
+        inputs.check()
         for index in restamp:
             write_checksums(temp_path, hdu=index)
 

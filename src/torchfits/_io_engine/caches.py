@@ -604,6 +604,14 @@ def _close_hdulist_for_path(path: str) -> None:
         handle, hdulist = handle_ref(), hdulist_ref()
         if handle is None:
             continue  # collected with its HDUs: nothing holds the file open
+        # The HDUs of the list go on with the file that this process writes.
+        if hasattr(handle, "file"):
+            handle.file = None
+        if hdulist is None:
+            # HDUs taken from the list (``torchfits.open(path)[1]``) share its
+            # handle and keep reading after the list itself is collected. The
+            # native handle closes with the last object that uses it.
+            continue
         try:
             handle.close()
         except Exception:
@@ -613,8 +621,6 @@ def _close_hdulist_for_path(path: str) -> None:
                 "closing an open HDUList handle for %r failed", path, exc_info=True
             )
         # Prevent double-close when HDUList.__exit__ calls close() later.
-        if hdulist is None:
-            continue
         try:
             hdulist._file_handle = None
             hdulist._lazy_handle = None

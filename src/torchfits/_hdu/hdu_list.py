@@ -6,9 +6,10 @@ import operator
 import os
 import threading
 from dataclasses import dataclass
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, List, Optional, Type, Union, cast
+from typing import TYPE_CHECKING, Any, List, Optional, Type, TypeVar, Union, cast
 
 from torchfits._io_engine.paths import (
     guard_fits_path,
@@ -18,6 +19,7 @@ from torchfits._io_engine.paths import (
 
 from .._errors import FITSFileNotFoundError, HDUNotFoundError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
+from .._io_engine.one_version import File, file_of, one_version
 from ._repr import render_html_table
 from .header import Header, merge_inherited
 
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
     from .table_hdu import TableHDU
     from .table_hdu_ref import TableHDURef
     from .tensor_hdu import TensorHDU
+
+T = TypeVar("T")
 
 # The tensor-backed HDU classes are resolved on first use: ``TableHDU`` imports
 # torch, and ``torchfits.open`` on a header must not.  ``TensorHDU``/``TableHDURef``
@@ -68,20 +72,58 @@ class _LazyFileHandle:
     first HDU that touches its data opens
     the extension once and every file-backed HDU in the list shares it; closing
     the HDUList closes it if it was ever opened.
+
+    *file* is the one that the headers of the list, *headers*, came from.
     """
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, file: Optional[File], headers: list[tuple[str, str]]):
         self._path = path
         self._handle: Any = None
         self._lock = threading.Lock()
+        # None for a URL, and once this process has changed the file.
+        self.file = file
+        self._headers = [hash(header) for header in headers]
 
     def get(self) -> Any:
         with self._lock:
             if self._handle is None:
                 import torchfits._C as cpp
 
-                self._handle = cpp.open_fits_file(self._path, "r")
+                self._handle = self.read(
+                    None, partial(cpp.open_fits_file, self._path, "r")
+                )
             return self._handle
+
+    def read(self, hdu: Optional[int], work: Callable[[], T]) -> T:
+        """The result of *work*, which reads *hdu* (None: any HDU) by the path.
+
+        Another program can have replaced the file since the list was opened.
+        The data of the new one belong to the header in the list only if they
+        still have the same header.
+        """
+        if self.file is None:
+            return work()
+
+        def checked() -> T:
+            self._check(hdu)
+            return work()
+
+        return one_version(self._path, checked)
+
+    def _check(self, hdu: Optional[int]) -> None:
+        opened, now = self.file, file_of(self._path)
+        if opened is None or now is None or now[:2] == opened[:2]:
+            return  # the same file, perhaps changed in place, or no file
+        from torchfits import _core_api as core
+
+        headers = [hash(header) for header in core.read_hdu_listing(self._path)]
+        if headers == self._headers:
+            self.file = now
+        elif hdu is None or headers[hdu : hdu + 1] != self._headers[hdu : hdu + 1]:
+            raise RuntimeError(
+                f"{self._path}: the file was replaced on disk after it was opened, "
+                "and the new one has other headers; open it again"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -144,8 +186,6 @@ class HDUList:
 
         hdul = cls()
         hdul._source_path = path
-        lazy = _LazyFileHandle(path)
-        hdul._lazy_handle = lazy
 
         try:
             # Headers come from the torch-free core. Importing ``torchfits._C``
@@ -155,6 +195,12 @@ class HDUList:
             from torchfits.header_parser import fast_parse_header_cards
 
             from torchfits._table.ztable import uncompressed_header_text
+
+            file, listing = one_version(
+                path, lambda: (file_of(path), core.read_hdu_listing(path))
+            )
+            lazy = _LazyFileHandle(path, file, listing)
+            hdul._lazy_handle = lazy
 
             hdu_infos = [
                 _HDUInfo(
@@ -170,7 +216,7 @@ class HDUList:
                         else header_text
                     ),
                 )
-                for i, (hdu_type, header_text) in enumerate(core.read_hdu_listing(path))
+                for i, (hdu_type, header_text) in enumerate(listing)
             ]
 
             from .._io_engine.caches import _register_open_hdulist
@@ -202,10 +248,12 @@ class HDUList:
                     from .groups import GroupsHDU
 
                     hdu = GroupsHDU(header=header, source_path=path)
+                    hdu._opened = lazy
                 elif hdu_type in ["ASCII_TABLE", "BINARY_TABLE"]:
                     hdu = _hdu_class("TableHDURef")(
                         header=header, source_path=path, source_hdu=i
                     )
+                    hdu._opened = lazy
                 else:
                     hdu = _hdu_class("TensorHDU")(header=header)
 
@@ -216,10 +264,6 @@ class HDUList:
         except Exception as e:
             # Translation boundary: every open failure is reported as the
             # documented RuntimeError naming the file.
-            try:
-                lazy.close()
-            except Exception:
-                pass  # cleanup only: never mask the open error
             from .._io_engine._hdu_lookup import format_error
 
             problem = format_error(path)
@@ -294,20 +338,6 @@ class HDUList:
         exc_tb: Any,
     ) -> None:
         self.close()
-
-    def __del__(self) -> None:
-        # Only drop the registry entry: HDUs taken from this list
-        # (``torchfits.open(path)[1]``) share its lazy handle and must keep
-        # reading after the list itself is collected. The native handle
-        # closes the file when the last object using it is collected.
-        try:
-            target = self._file_handle or self._lazy_handle
-            if target:
-                from .._io_engine.caches import _unregister_open_hdulist
-
-                _unregister_open_hdulist(self._registry_key, target)
-        except Exception:
-            pass  # finalizer: exceptions here are only printed as noise
 
     def close(self) -> None:
         target = self._file_handle or self._lazy_handle

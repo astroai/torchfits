@@ -65,7 +65,7 @@ def file_of(path: Any) -> File | None:
     )
 
 
-def _read(path: Any, read: Callable[[], T]) -> T:
+def one_version(path: Any, read: Callable[[], T]) -> T:
     """The result of *read*, for which *path* named one file all the time."""
     from .. import _core_api
 
@@ -107,7 +107,7 @@ def of_one_version(read: Callable[P, T]) -> Callable[P, T]:
     @functools.wraps(read)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
         path = args[0] if args else kwargs.get("path")
-        return _read(path, lambda: read(*args, **kwargs))
+        return one_version(path, lambda: read(*args, **kwargs))
 
     return wrapper
 
@@ -177,13 +177,13 @@ def batches_of_one_version(scan: Callable[P, Iterator[T]]) -> Callable[P, Iterat
             return list(itertools.islice(batches, 1)), batches
 
         def all_batches() -> Iterator[T]:
-            first, rest = _read(path, first_batch)
+            first, rest = one_version(path, first_batch)
             while first:
                 yield first.pop()
             yield from rest
 
         # Errors of the request are raised by this call and not by the first batch.
-        begun = [_read(path, start)]
+        begun = [one_version(path, start)]
         return all_batches()
 
     return wrapper

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import torchfits
+from torchfits._io_engine.one_version import of_one_version
 from torchfits._io_engine.paths import cfitsio_base_path
 
 if TYPE_CHECKING:
@@ -527,6 +528,7 @@ def _image_indices(path: str, hdu: str | None) -> list[int]:
         raise IoError(f"{path}: {exc}") from exc
 
 
+@of_one_version
 def _read_image(path: str, index: int) -> tuple[torch.Tensor, Any]:
     import torch
 

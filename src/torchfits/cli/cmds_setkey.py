@@ -21,6 +21,7 @@ from torchfits._io_engine._header_edit import (
 )
 
 from .common import (
+    Inputs,
     EXIT_OK,
     IoError,
     UsageError,
@@ -336,6 +337,7 @@ def _edit_one(job: tuple[str, str, str, HeaderEdit]) -> None:
     try:
         # Validate against the source first: a rejected edit must not leave
         # an unedited copy behind at the destination.
+        inputs = Inputs(src)
         plan = _plan_edits(src, hdu_spec=hdu_spec, edit=edit)
         if os.path.realpath(src) == os.path.realpath(dest):
             # dest resolves to src (e.g. --out-dir reaching the input's
@@ -349,6 +351,7 @@ def _edit_one(job: tuple[str, str, str, HeaderEdit]) -> None:
         # existing dest.
         with staged_output(dest, gzip_gz=False) as temp_path:
             shutil.copy2(src, temp_path)
+            inputs.check()
             apply_plan(temp_path, plan)
     except UsageError:
         raise

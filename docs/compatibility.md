@@ -70,6 +70,14 @@ results differ:
   for a second after the change. When this happens to a scan after its first
   batch, `table.scan` without `where=` goes on with the file it started with,
   and the other scans raise `RuntimeError`.
+- The data of an HDU from `torchfits.open()` belong to the header that the list
+  has. When another program has replaced the file since, and the HDU has another
+  header now, the read raises `RuntimeError`: open the file again. 1.4.1 returned
+  the new data next to the old header. A command that reads its input in several
+  steps stops without an output when the input changes in between.
+- A tile-compressed image with a damaged tile that holds more or fewer pixels than
+  it should raises `RuntimeError`. 1.4.1 could crash, or return pixels that were
+  never set.
 
 ---
 

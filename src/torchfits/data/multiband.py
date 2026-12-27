@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -21,6 +22,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .._errors import HDUNotFoundError
+from .._io_engine.one_version import one_version
 from .datasets import (
     _decoded_item,
     _item_read_path,
@@ -472,9 +474,11 @@ class FitsMultiBandDataset(Dataset[Any]):
         planes_read: dict[tuple[int, str], tuple[torch.Tensor, str, Ext]] = {}
         for key, wanted in by_file.items():
             source, local = self._local(idx, key)
-            for (b, plane, ext), tensor in zip(
-                wanted, self._read_file(source, local, wanted)
-            ):
+            read = partial(self._read_file, source, local, wanted)
+            # A decoded copy is read without the file.
+            decoded = self.__dict__.get("cache_layout") is not None
+            tensors = read() if decoded else one_version(local(), read)
+            for (b, plane, ext), tensor in zip(wanted, tensors):
                 planes_read[(b, plane)] = (tensor, source, ext)
 
         ref_tensor, ref_source, ref_ext = planes_read[(0, "sci")]

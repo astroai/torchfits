@@ -734,6 +734,8 @@ def ztable_info(path: Any, hdu: Any) -> Optional[tuple[int, tuple[str, ...]]]:
         cards = _packed_cards(path, index)
         if cards is not None:
             found = (index, cards)
+    if _identity(path) != ident:
+        return found  # replaced meanwhile: of the new file, or of both
     with _lock:
         _flags[key] = found
         while len(_flags) > 512:
@@ -925,6 +927,7 @@ def localize(
     a tile-compressed table comes back unchanged. ``pin=True`` keeps the
     copy until the process exits (it is never evicted).
     """
+    ident = _identity(path)
     info = ztable_info(path, hdu)
     if info is None:
         return path, hdu
@@ -947,10 +950,10 @@ def localize(
         names = None if extra is None else [*names, *extra]
     cols = _column_indices(plain, names)
     tiles = _tile_set(geom, row_ranges)
-    ident = _identity(path)
+    # No trusted version: decode for this read only (dropped first).
+    only_now = (path, os.getpid(), time.monotonic_ns())
     if ident is None:
-        # No trusted version: decode for this read only (dropped first).
-        ident = (path, os.getpid(), time.monotonic_ns())
+        ident = only_now
     key = (ident, index)
     with _lock:
         for entry in _entries.get(key, []):
@@ -988,6 +991,8 @@ def localize(
             nbytes = int(getattr(os.stat(out), "st_blocks", 0)) * 512
         except OSError:
             nbytes = 0
+        if ident != only_now and _identity(path) != ident:
+            key = (only_now, index)  # replaced meanwhile: perhaps of both files
         entry = _Entry(out, cols, tiles, os.getpid(), nbytes, pin)
         evicted: list[_Entry] = []
         with _lock:
