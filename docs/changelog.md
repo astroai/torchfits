@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - cache: Keep pinned and offline entries in cleanup_downloaded_file
+- cache: Remove the older of two entries first within one clock step
+- errors: Say where the image is when a cutout or a dataset gets no image
+- table: Name the column that cannot be written
+- cfitsio: Keep reads apart in the cache of decompressed tiles
+- io: Keep open files, datasets and commands to one version of a file
+- cfitsio: Compare the pixels in a tile with the size of the tile
+- cfitsio: Refuse an HCOMPRESS tile with too many bit planes
+- io: Read one version of a file that another program replaces
+- ztable: Refuse a compressed table whose heap size overflows
+- cfitsio: Stop the size of a data unit from overflowing
+- cfitsio: Do not write past the buffer of an HCOMPRESS tile with one row
+- io: Write tensors with the signs PyTorch keeps in a flag
+- data: Read a FitsTableDataset subclass and keep its table unchanged
+- header: Continue a text that a HIERARCH card cannot hold
+- io: Let threads that change one file wait for each other
+- core: Let forked children read while the threads of the parent did
+- io: Move more than 2 GiB at once on macOS
+- table: Write cells of many numbers without taking each one in Python
+- warnings: Name the line of the program in every warning about a value
+- table: Read tables that have a column without elements
+- cfitsio: Read valid compressed images that it refused or misread
+- cfitsio: Keep the message about a too large number in its buffer
+
+### Dependencies
+- cfitsio: Bundle CFITSIO 4.8.0
 
 ## [1.4.1] — 2026-12-15
 
