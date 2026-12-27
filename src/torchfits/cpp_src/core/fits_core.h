@@ -18,6 +18,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -119,6 +120,15 @@ struct FileVersion {
 };
 
 TORCHFITS_CORE_API FileVersion file_version_of(const struct stat& st);
+
+// A lock (or condition variable) held over fork(), in the child. Releasing it
+// is not enough: glibc counts the threads that wait for a shared_mutex as its
+// readers, and those threads are not in the child. Nor is it destroyed, which
+// may wait for them.
+template <typename Lock>
+void remake_after_fork(Lock& lock) {
+    new (&lock) Lock();
+}
 
 struct TORCHFITS_CORE_API SharedReadMeta {
     // Rotated whenever out-of-band file changes are detected, so caches keyed

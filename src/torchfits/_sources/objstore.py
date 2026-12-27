@@ -74,7 +74,7 @@ _REQUEST_TIMEOUT = timedelta(seconds=600)
 _part_slots = threading.BoundedSemaphore(32)
 
 _stores: dict[tuple[str, str, str], Any] = {}
-_stores_lock = threading.Lock()
+_stores_lock = _posix.hold_over_fork(threading.Lock())
 
 
 def is_object_store_url(path: str) -> bool:

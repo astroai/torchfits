@@ -7,6 +7,7 @@ from typing import Any, Callable, NamedTuple, Optional, Union
 
 import torch
 
+from .._posix import hold_over_fork
 from ._hdu_lookup import raise_hdu_index_error
 from .paths import coerce_fits_path
 from .hdu_api import _resolve_hdu_index, autodetect_hdu
@@ -528,7 +529,7 @@ _WHERE_PLANS_MAX = 64
 # at once, and the eviction's iterator raised "dictionary changed size during
 # iteration" (and let the cache outgrow its bound) without it. The planning
 # itself runs outside the lock.
-_WHERE_PLANS_LOCK = threading.Lock()
+_WHERE_PLANS_LOCK = hold_over_fork(threading.Lock())
 
 
 def _where_plan(

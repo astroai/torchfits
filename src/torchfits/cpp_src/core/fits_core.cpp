@@ -9,6 +9,7 @@
 
 #include "core/fits_core.h"
 
+#include <pthread.h>
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -40,6 +41,8 @@
 // CFITSIO's parser for a numeric keyword value (fitsio2.h, not included
 // here): the one ffgphd reads an image's BSCALE and BZERO with.
 extern "C" int ffc2dd(const char* cval, double* dval, int* status);
+// CFITSIO's one lock (fitsio2.h too), see ForkLocks.
+extern "C" pthread_mutex_t Fitsio_Lock;
 
 namespace torchfits {
 namespace detail {
@@ -1336,6 +1339,70 @@ void touch_raw_fd_cache(const std::shared_ptr<SharedReadMeta>& meta) {
         held->raw_fd.reset();
     }
 }
+
+// fork() copies this process with the forking thread alone: a mutex that another
+// thread held at that moment stays locked in the child, where the next read of
+// any file then waits for ever. So the fork waits until no thread is inside the
+// structures of this library and holds their locks. The parent releases them
+// and the child makes them anew (remake_after_fork). Python holds the GIL here;
+// no code may ask for the GIL while it holds one of these.
+//
+// The order is that of the code: the registry before an entry, the raw-fd list
+// before an entry, the locks that guard one map after both, CFITSIO last.
+struct ForkLocks {
+    // Every entry of the registry, locked.
+    std::vector<std::shared_ptr<SharedReadMeta>> metas;
+
+    void acquire() {
+        g_shared_meta_mutex.lock();
+        raw_fd_lru_mutex().lock();
+        metas.reserve(g_shared_meta.size());
+        for (const auto& item : g_shared_meta) {
+            item.second->mutex.lock();
+            metas.push_back(item.second);
+        }
+        open_handles_mutex().lock();
+        g_pending_write_mutex.lock();
+        pthread_mutex_lock(&Fitsio_Lock);
+    }
+
+    void release() {
+        pthread_mutex_unlock(&Fitsio_Lock);
+        g_pending_write_mutex.unlock();
+        open_handles_mutex().unlock();
+        for (const auto& meta : metas) meta->mutex.unlock();
+        metas.clear();
+        raw_fd_lru_mutex().unlock();
+        g_shared_meta_mutex.unlock();
+    }
+
+    void remake() {
+        pthread_mutexattr_t recursive;
+        pthread_mutexattr_init(&recursive);
+        pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&Fitsio_Lock, &recursive);
+        pthread_mutexattr_destroy(&recursive);
+        // The writers that waited are threads of the parent.
+        g_pending_writes.clear();
+        g_pending_write_count.store(0, std::memory_order_release);
+        remake_after_fork(g_pending_write_cv);
+        remake_after_fork(g_pending_write_mutex);
+        remake_after_fork(open_handles_mutex());
+        for (const auto& meta : metas) remake_after_fork(meta->mutex);
+        metas.clear();
+        remake_after_fork(raw_fd_lru_mutex());
+        remake_after_fork(g_shared_meta_mutex);
+    }
+};
+
+ForkLocks& fork_locks() {
+    static ForkLocks* locks = new ForkLocks();
+    return *locks;
+}
+
+[[maybe_unused]] const int g_fork_handlers =
+    pthread_atfork([] { fork_locks().acquire(); }, [] { fork_locks().release(); },
+                   [] { fork_locks().remake(); });
 
 }  // namespace
 

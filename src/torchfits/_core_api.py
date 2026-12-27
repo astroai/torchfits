@@ -25,6 +25,7 @@ from typing import Any, Protocol
 
 from torchfits._io_engine import gz_index
 from torchfits._io_engine.paths import guard_fits_path
+from torchfits._posix import hold_over_fork
 
 
 class _CoreModule(Protocol):
@@ -73,7 +74,7 @@ __all__ = [
     "verify_core_link",
 ]
 
-_lock = threading.Lock()
+_lock = hold_over_fork(threading.Lock())
 _module: _CoreModule | None = None
 
 

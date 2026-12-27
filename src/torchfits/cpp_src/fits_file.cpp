@@ -1556,15 +1556,11 @@ bool on_network_filesystem(int fd) {
     if (!internal::env_flag_default_true(kForce)) return false;
     struct stat sb {};
     if (fstat(fd, &sb) != 0) return false;
-    static std::mutex known_mutex;
-    static std::unordered_map<dev_t, bool> known;
-    {
-        std::lock_guard<std::mutex> lock(known_mutex);
-        auto it = known.find(sb.st_dev);
-        if (it != known.end()) return it->second;
-    }
+    // Per thread: a lock here would have to be held over fork().
+    static thread_local std::unordered_map<dev_t, bool> known;
+    auto it = known.find(sb.st_dev);
+    if (it != known.end()) return it->second;
     const bool network = statfs_is_network(fd);
-    std::lock_guard<std::mutex> lock(known_mutex);
     known.emplace(sb.st_dev, network);
     return network;
 }

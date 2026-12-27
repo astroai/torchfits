@@ -21,6 +21,7 @@ treats an ``@`` inside the authority as a credentials separator
 from __future__ import annotations
 
 from torchfits._errors import TorchFitsError
+from torchfits._posix import hold_over_fork
 import errno
 import http.client
 import ipaddress
@@ -744,7 +745,7 @@ class _ConnectionPool:
                 return
 
 
-_pools_lock = threading.Lock()
+_pools_lock = hold_over_fork(threading.Lock())
 _pools: dict[tuple[Any, ...], _ConnectionPool] = {}
 
 

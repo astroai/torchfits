@@ -663,15 +663,19 @@ _commit_pid = -1
 _commit_guard = threading.Lock()
 
 
-def _reset_commit_guard_in_child() -> None:
-    # A forked DataLoader worker must not inherit the guard mid-acquire; its
-    # pool and committer are rebuilt on first use (they are keyed by pid).
-    global _commit_guard
+def _reset_locks_in_child() -> None:
+    # A forked DataLoader worker must not inherit a lock mid-acquire, nor wait
+    # for a transfer whose thread the parent has. Its pool and committer are
+    # rebuilt on first use (they are keyed by pid).
+    global _commit_guard, _prefetch_lock
     _commit_guard = threading.Lock()
+    _prefetch_lock = threading.Lock()
+    _download_locks.clear()
+    _prefetch_threads.clear()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_commit_guard_in_child)
+    os.register_at_fork(after_in_child=_reset_locks_in_child)
 
 
 def _commit_queued(source: Source, dest: Path, pending: Any) -> None:
