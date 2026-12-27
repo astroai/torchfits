@@ -431,7 +431,8 @@ Layout read_layout(fitsfile* f) {
     const int64_t pcount = read_key_ll(f, "PCOUNT", false, 0);
     const int64_t table_bytes = checked_mul(L.c_naxis1, L.c_naxis2, "compressed table size");
     L.c_heap_start = read_key_ll(f, "THEAP", false, table_bytes);
-    if (pcount < 0 || L.c_heap_start < table_bytes)
+    constexpr int64_t kMaxBytes = std::numeric_limits<int64_t>::max() / 4;  // sums stay in range
+    if (pcount < 0 || pcount > kMaxBytes || L.c_heap_start > kMaxBytes || L.c_heap_start < table_bytes)
         corrupt("compressed heap outside the data unit (THEAP/PCOUNT)");
     if (L.c_naxis2 < L.ntiles) corrupt("fewer compressed rows than row tiles (NAXIS2 < ZNAXIS2 / ZTILELEN)");
 
