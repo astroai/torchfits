@@ -329,6 +329,12 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
         else:
             row = {k: v[idx] for k, v in self._data.items()}
         if self.transform is not None:
+            # A vector cell is a view of the table: a transform that changes
+            # its row in place must not change what the next epoch reads.
+            row = {
+                k: v.clone() if isinstance(v, torch.Tensor) else v
+                for k, v in row.items()
+            }
             row = self.transform(row)
         if not self._return_label:
             return row
@@ -345,7 +351,11 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
         of per-row items.
         """
         share_cpus_in_worker()
-        if self._lazy_blocks is not None or self.transform is not None:
+        if (
+            self._lazy_blocks is not None
+            or self.transform is not None
+            or type(self).__getitem__ is not FitsTableDataset.__getitem__
+        ):
             return [self[i] for i in indices]
         n = self._n_rows
         for i in indices:
