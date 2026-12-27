@@ -64,6 +64,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 33 | `ffiblk` moves the HDU addresses when moving the blocks failed | `cfitsio-4.8.0-insert-block-failure.patch` | file corruption, data loss |
 | 34 | A quadrant without pixels: `qtree_decode` writes past its empty scratch array | `cfitsio-4.8.0-hdecompress-empty-quadrant.patch` | heap overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 35 | The size of a data unit overflows 64 bits | `cfitsio-4.8.0-unit-size-overflow.patch` | undefined behaviour, a wrong next HDU |
+| 36 | HCOMPRESS: a tile with more bit planes than a value has bits | `cfitsio-4.8.0-hdecompress-too-many-planes.patch` | undefined behaviour, wrong pixels without an error |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1810,3 +1811,21 @@ overflow`.
 **Suggested fix.** Stop the sizes at a limit past the end of any file (the patch
 takes 2**60 bytes) from which the sums cannot overflow, so that the data unit is
 one that the file does not hold.
+
+## 36. HCOMPRESS: a tile with more bit planes than a value has bits
+
+**Patch:** `extern/patches/cfitsio-4.8.0-hdecompress-too-many-planes.patch`
+
+**Symptom.** `decode()` and `decode64()` read the number of bit planes of each
+quadrant from one byte, and `qtree_bitins()` shifts by that number less one. The
+encoder writes at most 31 planes of an `int` and 63 of a `LONGLONG`, but a
+damaged tile can say up to 255. A shift by more bits than the type has is
+undefined in C; on x86 and ARM the bits of the surplus planes land in the lower
+ones, and the read returns wrong pixels without an error.
+
+**Reproducer.** `test_hcompress_tile_with_too_many_bit_planes` in
+`tests/test_cfitsio_backports.py`. With `-fsanitize=shift`:
+`fits_hdecompress.c:2153: shift exponent 84 is too large for 64-bit type`.
+
+**Suggested fix.** Refuse a tile with more than 31 planes in `decode()` and 63 in
+`decode64()`.

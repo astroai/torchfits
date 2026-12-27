@@ -1,0 +1,35 @@
+# torchfits: fix in fits_hdecompress.c, not (yet) upstream.
+#
+# An HCOMPRESS_1 tile says in one byte each how many bit planes its quadrants
+# have. The decoder shifted by up to 254 bits for a damaged tile, more than an
+# int or a LONGLONG has, which is undefined in C and gave wrong pixels without
+# an error. A tile with more planes than the encoder can write is now refused.
+#
+# Report draft: extern/patches/UPSTREAM.md §36.
+#
+--- a/fits_hdecompress.c
++++ b/fits_hdecompress.c
+@@ -1127,6 +1127,11 @@
+            ffpmsg("decode: attempt to read past end of input buffer");
+            return(DATA_DECOMPRESSION_ERR);
+         }
++	/* torchfits: a value has no more bits than this, besides its sign */
++	if (nbitplanes[0] > 31 || nbitplanes[1] > 31 || nbitplanes[2] > 31) {
++           ffpmsg("decode: too many bit planes");
++           return(DATA_DECOMPRESSION_ERR);
++        }
+ 
+ 	stat = dodecode(hs, a, *nx, *ny, nbitplanes);
+ 	/*
+@@ -1206,6 +1211,11 @@
+            ffpmsg("decode64: attempt to read past end of input buffer");
+            return(DATA_DECOMPRESSION_ERR);
+         }
++	/* torchfits: a value has no more bits than this, besides its sign */
++	if (nbitplanes[0] > 63 || nbitplanes[1] > 63 || nbitplanes[2] > 63) {
++           ffpmsg("decode64: too many bit planes");
++           return(DATA_DECOMPRESSION_ERR);
++        }
+ 
+ 	stat = dodecode64(hs, a, *nx, *ny, nbitplanes);
+ 	/*

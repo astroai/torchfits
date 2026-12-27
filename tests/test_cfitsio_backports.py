@@ -247,6 +247,24 @@ def test_hcompress_tile_with_one_row(
         assert out.split("\n")[0] == str([[i * i * 7 % 61 - 30 for i in range(24)]])
 
 
+@pytest.mark.parametrize("dtype, planes", [(torch.int16, 32), (torch.int32, 64)])
+def test_hcompress_tile_with_too_many_bit_planes(
+    tmp_path: Path, dtype: torch.dtype, planes: int
+) -> None:
+    """hdecompress-too-many-planes: the decoder shifted by more bits than a value
+    has, and the read gave wrong pixels without an error."""
+    path = tmp_path / "hcomp-planes.fits"
+    noise = torch.randint(-20000, 20000, (4, 200), dtype=dtype)
+    torchfits.write(path, noise, compress="HCOMPRESS_1", tile_shape=(4, 200))
+    _, length, tile, _ = _compressed_tile(path)
+    header = struct.pack(">2s3iq3B", b"\xdd\x99", 4, 200, 0, 0, planes, 0, 0)
+    buf = bytearray(path.read_bytes())
+    # Each plane says that it is stored as it is, and has no bits set.
+    buf[tile : tile + length] = header.ljust(length, b"\0")
+    path.write_bytes(bytes(buf))
+    _assert_read_raises(str(path), hdu=1)
+
+
 def _hdu(data: bytes, **keywords: object) -> bytes:
     cards = [f"{key:<8}= {value:>20}".ljust(80) for key, value in keywords.items()]
     header = "".join([*cards, "END"]).encode()
