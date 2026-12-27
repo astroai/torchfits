@@ -28,7 +28,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NoReturn, Optional, Self
 
-from .._native_arrays import dtype_name, is_tensor
+from .._native_arrays import dtype_name, is_tensor, plain_cells, plain_tensor
 
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
@@ -85,7 +85,7 @@ def _canonical_column(value: Any, name: str = "") -> Any:
     import numpy as np
 
     if is_tensor(value):
-        value = value.detach()
+        value = plain_tensor(value)
         if value.device.type != "cpu":
             value = value.cpu()
         return value.numpy()
@@ -98,7 +98,7 @@ def _canonical_column(value: Any, name: str = "") -> Any:
         # integers exactly ([1, 2**64 - 1] went to float64), and a sequence
         # of arrays as a VLA column even when every cell has the same length,
         # its Python-list cells typed together.
-        typed = typed_list_column(name, value)
+        typed = typed_list_column(name, plain_cells(value))
         return typed if isinstance(typed, np.ndarray) else list(typed)
     if isinstance(value, (str, bytes)):
         return [value]
@@ -309,7 +309,7 @@ def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
     out: list[Any] = []
     for cell in cells:
         if is_tensor(cell):
-            cell = cell.detach().cpu().numpy()
+            cell = plain_tensor(cell).cpu().numpy()
         out.append(None if cell is None else np.asarray(cell).astype(dtype))
     return out
 

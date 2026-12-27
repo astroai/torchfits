@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Any, Collection, Final, Mapping, Optional
 
-from .._native_arrays import LazyModule, is_tensor
+from .._native_arrays import LazyModule, is_tensor, plain_tensor
 
 if TYPE_CHECKING:
     import torch
@@ -237,7 +237,9 @@ def _as_work_flat(values: Tensor | Any) -> tuple[Tensor, tuple[int, ...], torch.
             f"quantize_int16_robust requires floating values, got dtype={tensor.dtype}"
         )
     work_dtype = torch.float64 if tensor.dtype == torch.float64 else torch.float32
-    host = tensor.detach().to(device="cpu", dtype=work_dtype).reshape(-1).contiguous()
+    host = (
+        plain_tensor(tensor).to(device="cpu", dtype=work_dtype).reshape(-1).contiguous()
+    )
     return host, tuple(tensor.shape), tensor.device
 
 

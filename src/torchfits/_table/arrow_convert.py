@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 # -- imported from the parent table module (resolved via bottom-of-file import) -----
 
+from .._native_arrays import plain_tensor  # noqa: E402
 from .._table.utils import _fits_tform_is_bit, _require_pyarrow  # noqa: E402
 from ..fits_schema import parse_tform  # noqa: E402
 
@@ -472,7 +473,7 @@ def _tensor_to_arrow_array(
 
     # General path: detach, CPU, contiguous, then delegate to numpy-based
     # conversion for null masks, unsigned dtype casting, 2-D decode, etc.
-    t = tensor.detach()
+    t = plain_tensor(tensor)
     if t.device.type != "cpu":
         t = t.cpu()
     if not t.is_contiguous():
@@ -727,7 +728,7 @@ def _chunk_to_record_batch(
                     converted = []
                     for item in value:
                         if _is_torch_tensor(item):
-                            t = item.detach()
+                            t = plain_tensor(item)
                             if t.device.type != "cpu":
                                 t = t.cpu()
                             if not t.is_contiguous():
@@ -803,7 +804,7 @@ def _chunk_to_record_batch(
                 converted = []
                 for item in value:
                     if _is_torch_tensor(item):
-                        t = item.detach()
+                        t = plain_tensor(item)
                         if t.device.type != "cpu":
                             t = t.cpu()
                         if not t.is_contiguous():

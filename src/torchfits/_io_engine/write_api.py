@@ -14,6 +14,7 @@ from ._tile_compression import (
     canonical_algorithm,
     compression_options,
 )
+from .._native_arrays import plain_cells
 from ._hdu_rewrite import (
     _write_hdus_uncompressed,
     _write_hdus_with_optional_compression,
@@ -198,6 +199,7 @@ def _write_dict_table(
     """Write a dict table through the native CFITSIO table writer."""
     import torchfits._C as cpp
 
+    data = {name: plain_cells(values) for name, values in data.items()}
     # A header that names its columns annotates the columns of those names.
     header = _aligned_table_header(header, list(data))
     # The caller's TZEROn decides an unsigned column's storage, as in

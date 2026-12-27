@@ -17,6 +17,8 @@ from typing import Any
 
 import torch
 
+from ._native_arrays import plain_tensor
+
 # torch dtype → Arrow type factory name (resolved via ``getattr(pa, name)()``).
 _TORCH_DTYPE_ARROW: dict[torch.dtype, str] = {
     torch.float32: "float32",
@@ -57,7 +59,7 @@ def tensor_to_arrow_array(tensor: torch.Tensor, pa: Any) -> Any:
         raise ValueError("tensor_to_arrow_array does not support complex tensors")
 
     # detach so we never keep an autograd graph alive for raw byte access
-    tensor = tensor.detach()
+    tensor = plain_tensor(tensor)
     if tensor.device.type != "cpu":
         tensor = tensor.cpu()
     if not tensor.is_contiguous():

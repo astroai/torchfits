@@ -78,10 +78,10 @@ def _as_array(data: Any) -> Any:
 
     torch = sys.modules.get("torch")  # a tensor argument means torch is loaded
     if torch is not None and isinstance(data, torch.Tensor):
-        data = data.detach()
+        data = plain_tensor(data)
         if data.device.type != "cpu":
             data = data.cpu()
-        return data.resolve_conj().numpy()
+        return data.numpy()
     return np.asarray(data)
 
 

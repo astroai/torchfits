@@ -31,6 +31,7 @@ from typing import Any, Optional
 
 from torchfits import _posix
 from torchfits._int_codes import OFFSET_CONVENTION
+from torchfits._native_arrays import plain_tensor
 
 __all__ = ["ImageWriter", "box_runs", "writer"]
 
@@ -157,10 +158,10 @@ def _block_array(block: Any, np_dtype: Any) -> Any:
     import torch
 
     if isinstance(block, torch.Tensor):
-        block = block.detach()
+        block = plain_tensor(block)
         if block.device.type != "cpu":
             block = block.cpu()
-        arr = block.numpy() if not block.is_conj() else block.resolve_conj().numpy()
+        arr = block.numpy()
     else:
         arr = np.asarray(block)
     if arr.dtype == np_dtype:

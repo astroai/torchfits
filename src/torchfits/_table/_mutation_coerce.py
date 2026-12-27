@@ -24,6 +24,7 @@ from .._int_codes import (
     ascii_integer_storage,
     exact_integer_dtype,
 )
+from .._native_arrays import plain_tensor
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
 from .._table.utils import _arrow_column_to_python
 from ..fits_schema import parse_tform
@@ -610,7 +611,7 @@ def _column_null_cells(
 
     arr: Any = None
     if isinstance(values, torch.Tensor):
-        arr = values.detach().cpu().numpy()
+        arr = plain_tensor(values).cpu().numpy()
     elif isinstance(values, np.ndarray):
         arr = values
     elif isinstance(values, (list, tuple)):
@@ -651,7 +652,11 @@ def _widened_for_nulls(values: Any, nulls: Any) -> tuple[Any, Any]:
 
     from .._io_engine._write_helpers import _float64_holds
 
-    arr = values.detach().cpu().numpy() if isinstance(values, torch.Tensor) else values
+    arr = (
+        plain_tensor(values).cpu().numpy()
+        if isinstance(values, torch.Tensor)
+        else values
+    )
     if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu" or arr.ndim != 1:
         return values, nulls
     mask = np.asarray(nulls, dtype=bool).reshape(arr.shape)
@@ -678,7 +683,11 @@ def _check_column_codes(
     stored integers."""
     import numpy as np
 
-    arr = values.detach().cpu().numpy() if isinstance(values, torch.Tensor) else values
+    arr = (
+        plain_tensor(values).cpu().numpy()
+        if isinstance(values, torch.Tensor)
+        else values
+    )
     if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iuf" or not arr.size:
         return
     unsigned = None
@@ -702,7 +711,11 @@ def _picked_tnull(values: Any, nulls: Any, fmt: str, *, ascii_table: bool) -> An
 
     from .._io_engine._write_helpers import _ascii_field_width, pick_integer_tnull
 
-    arr = values.detach().cpu().numpy() if isinstance(values, torch.Tensor) else values
+    arr = (
+        plain_tensor(values).cpu().numpy()
+        if isinstance(values, torch.Tensor)
+        else values
+    )
     if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu":
         return None
     mask = np.asarray(nulls, dtype=bool).reshape(arr.shape)
@@ -718,7 +731,7 @@ def _with_null_placeholders(values: Any, nulls: Any, fill: float) -> Any:
     import numpy as np
 
     if isinstance(values, torch.Tensor):
-        values = values.detach().cpu().numpy()
+        values = plain_tensor(values).cpu().numpy()
     arr = np.array(_exact_int_list(values), copy=True)
     valid = arr[~nulls.reshape(arr.shape)]
     arr[nulls.reshape(arr.shape)] = valid.reshape(-1)[0] if valid.size else fill
@@ -1241,7 +1254,7 @@ def _read_table_for_rewrite(path: str, hdu: int, columns: list[str]) -> dict[str
                 converted = []
                 for item in values:
                     if isinstance(item, torch.Tensor):
-                        t = item.detach()
+                        t = plain_tensor(item)
                         if t.device.type != "cpu":
                             t = t.cpu()
                         converted.append(np.ascontiguousarray(t.numpy()))
@@ -1253,7 +1266,7 @@ def _read_table_for_rewrite(path: str, hdu: int, columns: list[str]) -> dict[str
             else:
                 value = table_hdu[name]  # type: ignore[index]
                 if isinstance(value, torch.Tensor):
-                    t = value.detach()
+                    t = plain_tensor(value)
                     if t.device.type != "cpu":
                         t = t.cpu()
                     if not t.is_contiguous():
@@ -1354,7 +1367,7 @@ def _coerce_table_column_array(
             )
         return np.asanyarray(encoded)  # the masked array itself
     if isinstance(value, torch.Tensor):
-        tensor = value.detach()
+        tensor = plain_tensor(value)
         if tensor.device.type != "cpu":
             tensor = tensor.cpu()
         if tensor.dim() == 0:
@@ -1563,7 +1576,7 @@ def _coerce_table_vla_values(
         if item is None or type(item).__name__ == "NAType":
             arr = np.asarray([], dtype=dtype)
         elif isinstance(item, torch.Tensor):
-            t = item.detach()
+            t = plain_tensor(item)
             if t.device.type != "cpu":
                 t = t.cpu()
             if t.dim() == 0:
@@ -1687,7 +1700,7 @@ def _scaled_vla_codes(
     out: list[Any] = []
     for item in items:
         if isinstance(item, torch.Tensor):
-            item = item.detach().cpu().numpy()
+            item = plain_tensor(item).cpu().numpy()
         arr = np.asarray([] if item is None else item)
         if arr.dtype == np.object_:
             arr = np.asarray(item, dtype=np.float64)
@@ -1739,7 +1752,7 @@ def _round_half_away(item: Any) -> Any:
     if isinstance(item, torch.Tensor):
         if not item.is_floating_point():
             return item
-        item = item.detach().cpu().numpy()
+        item = plain_tensor(item).cpu().numpy()
     if item is None:
         return item
     arr = np.asarray(item)
@@ -1766,7 +1779,7 @@ def _complex_rows(
     )
     real = value
     if isinstance(real, torch.Tensor):
-        real = real.detach().cpu().numpy() if real.is_floating_point() else None
+        real = plain_tensor(real).cpu().numpy() if real.is_floating_point() else None
     if isinstance(real, np.ndarray) and real.dtype.kind == "f":
         # A real column's NaN is its null: the complex null here, as
         # table.write writes it under a complex format.
@@ -1797,7 +1810,7 @@ def _coerce_table_complex_values(
     dtype = _COMPLEX_DTYPE_MAP[base]
 
     if isinstance(value, torch.Tensor):
-        tensor = value.detach()
+        tensor = plain_tensor(value)
         if tensor.device.type != "cpu":
             tensor = tensor.cpu()
         if tensor.dtype == torch.bool:
@@ -1960,7 +1973,11 @@ def _replacement_column_layout(
             f"Column '{name}' has dtype {dtype}, which format '{format}' cannot "
             "hold; use a numeric TFORM (B, I, J, K, E or D)"
         )
-    arr = values.detach().cpu().numpy() if isinstance(values, torch.Tensor) else values
+    arr = (
+        plain_tensor(values).cpu().numpy()
+        if isinstance(values, torch.Tensor)
+        else values
+    )
     arr = np.asarray(arr)
     target = np.dtype(plain)
     if target.kind in "iu" and arr.size:
@@ -2100,7 +2117,7 @@ def _infer_binary_column_format(name: str, values: Any) -> str:
     import numpy as np
 
     if isinstance(values, torch.Tensor):
-        tensor = values.detach()
+        tensor = plain_tensor(values)
         if tensor.device.type != "cpu":
             tensor = tensor.cpu()
         if tensor.dim() == 0:
@@ -2151,7 +2168,7 @@ def _infer_binary_column_format(name: str, values: Any) -> str:
                 if item is None:
                     continue
                 if isinstance(item, torch.Tensor):
-                    t = item.detach()
+                    t = plain_tensor(item)
                     if t.device.type != "cpu":
                         t = t.cpu()
                     if t.numel() == 0:

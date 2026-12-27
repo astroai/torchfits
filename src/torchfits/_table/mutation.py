@@ -8,9 +8,10 @@ from typing import Any, Callable, Optional
 
 from .._compression import sniff
 from .._errors import ColumnExistsError, UnknownColumnError
+from .._native_arrays import plain_cells
 from ._cell_shape import flatten_cells
-from .._io_engine._write_helpers import (
 from .._io_engine._file_ops import one_change_at_a_time
+from .._io_engine._write_helpers import (
     _validate_schema_numerics,
     check_column_kind,
     empty_cells_format,
@@ -122,8 +123,8 @@ def _is_binary_table(header_map: dict[str, Any]) -> bool:
     return str(header_map.get("XTENSION", "")).strip().upper() != "TABLE"
 
 
-def insert_column(
 @one_change_at_a_time
+def insert_column(
     path: str,
     name: str,
     values: Any,
@@ -171,7 +172,9 @@ def insert_column(
         else "binary"
     )
     ascii_table = table_type == "ascii"
-    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
+    values, format, tzero = _empty_list_layout(
+        plain_cells(values), format, tscal, tzero
+    )
     # Nulls only, which have no type of their own, are the nulls of format=,
     # else blank strings, as table.write writes them (nulls_for_format; a
     # list went in as float64 NaN, and Arrow nulls were refused).
@@ -289,10 +292,10 @@ def _empty_list_layout(
     return np.asarray(no_rows), fmt, tzero
 
 
+@one_change_at_a_time
 def replace_column(
     path: str,
     name: str,
-@one_change_at_a_time
     values: Any,
     *,
     hdu: int | str = 1,
@@ -323,7 +326,9 @@ def replace_column(
     num_rows = _naxis2_row_count(header_map, path)
     existing_schema = _extract_table_schema_from_header(header_map, columns)
     existing_meta = dict(existing_schema.get(name, {}))
-    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
+    values, format, tzero = _empty_list_layout(
+        plain_cells(values), format, tscal, tzero
+    )
     fmt = (
         str(format).strip().upper()
         if format is not None
@@ -515,12 +520,12 @@ def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
     _invalidate_written_target(path, target)
 
 
+@one_change_at_a_time
 def append_rows(
     path: str,
     rows: dict[str, Any],
     hdu: int | str = 1,
 ) -> None:
-@one_change_at_a_time
     path = edit_path(path)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
@@ -556,12 +561,12 @@ def append_rows(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def insert_rows(
     path: str,
     rows: dict[str, Any],
     *,
     row: int,
-@one_change_at_a_time
     hdu: int | str = 1,
 ) -> None:
     path = edit_path(path)
@@ -609,12 +614,12 @@ def insert_rows(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def delete_rows(
     path: str,
     row_slice: int | slice | tuple[int, int],
     *,
     hdu: int | str = 1,
-@one_change_at_a_time
 ) -> None:
     path = edit_path(path)
     if row_slice is None:
@@ -653,12 +658,12 @@ def delete_rows(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def update_rows(
     path: str,
     rows: dict[str, Any],
     row_slice: slice | tuple[int, int],
     hdu: int | str = 1,
-@one_change_at_a_time
     *,
     mmap: bool | str = "auto",
 ) -> None:
@@ -818,12 +823,12 @@ def _write_row_update(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def rename_columns(
     path: str,
     mapping: dict[str, str],
     hdu: int | str = 1,
 ) -> None:
-@one_change_at_a_time
     path = edit_path(path)
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError("mapping must be a non-empty dictionary")
@@ -865,12 +870,12 @@ def rename_columns(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def drop_columns(
     path: str,
     columns: list[str] | tuple[str, ...],
     hdu: int | str = 1,
 ) -> None:
-@one_change_at_a_time
     path = edit_path(path)
     if not isinstance(columns, (list, tuple)) or not columns:
         raise ValueError("columns must be a non-empty list of column names")

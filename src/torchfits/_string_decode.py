@@ -14,6 +14,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from ._native_arrays import plain_tensor
+
 if TYPE_CHECKING:  # torch-free at runtime: the Arrow read paths import this
     import torch
 
@@ -104,7 +106,7 @@ def decode_byte_tensor(
         List of ``N`` decoded strings.
     """
     # detach so we never keep an autograd graph alive for raw byte access
-    tensor = tensor.detach()
+    tensor = plain_tensor(tensor)
     if tensor.device.type != "cpu":
         tensor = tensor.cpu()
     if not tensor.is_contiguous():

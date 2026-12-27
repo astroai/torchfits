@@ -9,6 +9,7 @@ from torch import Tensor
 
 
 from .._errors import ColumnExistsError, FITSFileNotFoundError, UnknownColumnError
+from .._native_arrays import plain_tensor
 from ._repr import render_html_table
 from .header import Header, naxis2_row_count
 
@@ -55,7 +56,7 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
             return None
         return np.asarray(value, dtype=object)
     if isinstance(value, torch.Tensor):
-        tensor = value.detach()
+        tensor = plain_tensor(value)
         if tensor.device.type != "cpu":
             tensor = tensor.cpu()
         if text and tensor.dtype == torch.uint8 and tensor.dim() == 2:

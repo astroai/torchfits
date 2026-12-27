@@ -22,7 +22,7 @@ from .._int_codes import (
     dtype_convention,
     shifted_range,
 )
-from .._native_arrays import is_tensor
+from .._native_arrays import is_tensor, plain_tensor
 from ..fits_schema import parse_tform
 
 
@@ -92,7 +92,7 @@ def offset_storage(
     """
     import numpy as np
 
-    arr = value.detach().cpu().numpy() if is_tensor(value) else np.asarray(value)
+    arr = plain_tensor(value).cpu().numpy() if is_tensor(value) else np.asarray(value)
     info = np.iinfo(arr.dtype)
     dtype_lo, dtype_hi = int(info.min), int(info.max)
     if arr.size:
@@ -142,7 +142,7 @@ def scaled_storage(
         if (is_tensor(value) or isinstance(value, np.ndarray)) and dtype_convention(
             value.dtype
         ) is not None:
-            arr = value.detach().cpu().numpy() if is_tensor(value) else value
+            arr = plain_tensor(value).cpu().numpy() if is_tensor(value) else value
             return np.asarray(arr, dtype=np.float64), None
         return None
     if code is not None and code not in CODE_RANGE:
@@ -207,7 +207,7 @@ def convention_cells(value: Any) -> Optional[Tuple[List[Any], Tuple[str, int]]]:
             return None  # another dtype, or mixed ones (which are refused)
         convention = found
         if is_tensor(cell):
-            cell = cell.detach().cpu().numpy()
+            cell = plain_tensor(cell).cpu().numpy()
         dtype = cell.dtype.newbyteorder("=")
         cells.append(np.ascontiguousarray(np.asarray(cell).reshape(-1), dtype=dtype))
     convention = convention or first

@@ -28,7 +28,14 @@ from .._int_codes import (
     leaves,
     shifted_range,
 )
-from .._native_arrays import LazyModule, dtype_name, is_floating, is_tensor, numel
+from .._native_arrays import (
+    LazyModule,
+    dtype_name,
+    is_floating,
+    is_tensor,
+    numel,
+    plain_tensor,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -1034,7 +1041,9 @@ def _char_matrices_as_strings(
             or getattr(value, "ndim", 0) != 2
         ):
             continue
-        arr = value.detach().cpu().numpy() if is_tensor(value) else np.asarray(value)
+        arr = (
+            plain_tensor(value).cpu().numpy() if is_tensor(value) else np.asarray(value)
+        )
         if arr.dtype != np.uint8:
             continue
         # A cell ends at its last non-NUL byte; the NULs after it are padding.
@@ -1281,8 +1290,9 @@ def _host_tensor_for_fits_write(tensor: Tensor) -> Tensor:
         import numpy as np
 
         return np.ascontiguousarray(tensor)  # type: ignore[return-value]
+    tensor = plain_tensor(tensor)
     if tensor.device.type != "cpu":
-        tensor = tensor.detach().cpu()
+        tensor = tensor.cpu()
     return tensor.contiguous()
 
 
@@ -2788,7 +2798,7 @@ def _normalize_vla_item(item: Any) -> np.ndarray:
     import numpy as np
 
     if is_tensor(item):
-        t = item.detach()
+        t = plain_tensor(item)
         if t.device.type != "cpu":
             t = t.cpu()
         if t.dim() == 0:
@@ -2989,7 +2999,7 @@ def _typed_cells(name: str, value: Any) -> Any:
             cells.append(None)
             continue
         if is_tensor(cell):
-            cell = cell.detach().cpu().numpy()
+            cell = plain_tensor(cell).cpu().numpy()
         # Python numbers as typed together: alone, NumPy makes [1, 2**64 - 1]
         # float64 (stored as [1, 0]) and [1.5, 2**64] an object array.
         number = isinstance(cell, (list, tuple, bool, int, float, complex))
@@ -3135,7 +3145,7 @@ def _convention_storage(value: Any) -> tuple[Any, str, int] | None:
     code, offset = convention
     if is_tensor(value):
         stored = getattr(torch, CODE_DTYPE[code])
-        return value.detach().contiguous().view(stored) ^ -offset, code, offset
+        return plain_tensor(value).contiguous().view(stored) ^ -offset, code, offset
     dtype = np.dtype(CODE_DTYPE[code])
     raw = np.ascontiguousarray(value).view(dtype) ^ dtype.type(-offset)
     return raw, code, offset
@@ -3154,7 +3164,7 @@ def _ascii_signed_integer_column(name: str, value: Any) -> Any | None:
     if storage is None or storage[0] == dtype:
         return None
     if is_tensor(value):
-        value = value.detach().cpu().numpy()
+        value = plain_tensor(value).cpu().numpy()
     # No uint64 value past int64 reaches here: _check_ascii_table_columns
     # refuses those past ASCII_INT_EXACT.
     return value.astype(storage[0])
@@ -4115,7 +4125,7 @@ def vla_value_cells(value: Any, *, rows: bool = True) -> Optional[List[Any]]:
         if value.dim() not in (1, 2):
             return None
         try:
-            value = value.detach().cpu().numpy()
+            value = plain_tensor(value).cpu().numpy()
         except TypeError:  # a dtype NumPy has not (bfloat16)
             return None
     elif not isinstance(value, np.ndarray) or value.dtype == np.object_:
@@ -4151,7 +4161,7 @@ def _complex_cells(value: Any, code: str) -> Any:
             return None
         if is_tensor(cell):
             try:
-                cell = cell.detach().cpu().numpy()
+                cell = plain_tensor(cell).cpu().numpy()
             except TypeError:
                 return cell
         arr = np.asarray(cell)
@@ -4189,7 +4199,7 @@ def _stacked_cells(value: Any) -> Any:
     for cell in items:
         if is_tensor(cell):
             try:
-                cell = cell.detach().cpu().numpy()
+                cell = plain_tensor(cell).cpu().numpy()
             except TypeError:
                 return None
         elif not isinstance(cell, np.ndarray):
@@ -4330,7 +4340,7 @@ def _complex_format_values(
             if value.is_complex():
                 marked: Any = None if target_complex else value
             elif target_complex:
-                marked = value.detach().cpu().numpy()
+                marked = plain_tensor(value).cpu().numpy()
             else:
                 continue
         else:
@@ -4395,7 +4405,7 @@ def _integer_format_nulls(
         if is_tensor(value):
             if not value.is_floating_point():
                 continue
-            data = value.detach().cpu().numpy()
+            data = plain_tensor(value).cpu().numpy()
         elif isinstance(value, np.ndarray) and value.dtype.kind == "f":
             data = value
         else:
@@ -4565,7 +4575,7 @@ def _numpy_cell(cell: Any) -> Any:
     import numpy as np
 
     if is_tensor(cell):
-        return np.asarray(cell.detach().cpu().numpy())
+        return np.asarray(plain_tensor(cell).cpu().numpy())
     return np.asarray(cell)
 
 
@@ -4647,7 +4657,7 @@ def _ascii_null_cells(
             mask = np.ma.getmaskarray(value)
             data = np.asarray(value.data)
         elif is_tensor(value):
-            data = value.detach().cpu().numpy()
+            data = plain_tensor(value).cpu().numpy()
         elif isinstance(value, np.ndarray):
             data = value
         elif isinstance(value, (list, tuple)) and not _has_array_cells(value):
@@ -4854,7 +4864,7 @@ def _past_ascii_int_exact(value: Any) -> bool:
     if is_tensor(value):
         if value.dtype not in (torch.int64, torch.uint64):
             return False
-        value = value.detach().cpu().numpy()
+        value = plain_tensor(value).cpu().numpy()
     if value.dtype.kind not in "iu" or value.dtype.itemsize < 8 or not value.size:
         return False
     return int(value.max()) > ASCII_INT_EXACT or int(value.min()) < -ASCII_INT_EXACT
@@ -5439,8 +5449,9 @@ def _normalize_cpp_table_data(
         elif isinstance(value, (list, tuple)):
             out[name] = _normalize_list_sequence(list(value))
         elif is_tensor(value):
+            value = plain_tensor(value)
             if value.device.type != "cpu":
-                value = value.detach().cpu()
+                value = value.cpu()
             out[name] = value
         elif isinstance(value, np.ndarray) or hasattr(value, "__array__"):
             arr = _native_byte_order(np.asarray(value))

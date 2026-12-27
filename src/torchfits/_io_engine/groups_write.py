@@ -20,6 +20,7 @@ from typing import Any
 from .._fits_structure import iter_fits_hdus
 from .._hdu.card import written_key_name, written_values
 from .._int_codes import CODE_BITPIX
+from .._native_arrays import plain_tensor
 
 _DTYPE_BITPIX = {
     "uint8": 8,
@@ -90,7 +91,7 @@ def _numpy(value: Any) -> Any:
     import numpy as np
 
     if hasattr(value, "detach"):
-        value = value.detach().cpu().numpy()
+        value = plain_tensor(value).cpu().numpy()
     return np.asarray(value)
 
 
