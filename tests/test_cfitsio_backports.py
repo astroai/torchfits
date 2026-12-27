@@ -247,6 +247,72 @@ def test_hcompress_tile_with_one_row(
         assert out.split("\n")[0] == str([[i * i * 7 % 61 - 30 for i in range(24)]])
 
 
+def _hdu(data: bytes, **keywords: object) -> bytes:
+    cards = [f"{key:<8}= {value:>20}".ljust(80) for key, value in keywords.items()]
+    header = "".join([*cards, "END"]).encode()
+    return b"".join(
+        [
+            header.ljust(-(-len(header) // 2880) * 2880),
+            data.ljust(-(-len(data) // 2880) * 2880, b"\0"),
+        ]
+    )
+
+
+_TABLE = {
+    "XTENSION": "'BINTABLE'",
+    "BITPIX": 8,
+    "NAXIS": 2,
+    "NAXIS1": 8,
+    "NAXIS2": 2,
+    "PCOUNT": 0,
+    "GCOUNT": 1,
+    "TFIELDS": 1,
+    "TFORM1": "'1K      '",
+}
+_IMAGE = {
+    "XTENSION": "'IMAGE   '",
+    "BITPIX": 8,
+    "NAXIS": 2,
+    "NAXIS1": 4,
+    "NAXIS2": 4,
+    "PCOUNT": 0,
+    "GCOUNT": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "keywords",
+    [
+        _TABLE | {"NAXIS2": 2**61 + 2},  # 16 bytes in arithmetic modulo 2**64
+        _TABLE | {"NAXIS2": 2**63 - 1},
+        _TABLE | {"PCOUNT": 2**63 - 1},
+        _IMAGE | {"NAXIS1": 2**33, "NAXIS2": 2**33},
+        _IMAGE | {"GCOUNT": 2**60},
+    ],
+    ids=["rows", "most rows", "heap", "pixels", "groups"],
+)
+def test_data_unit_whose_size_overflows(tmp_path: Path, keywords: dict) -> None:
+    """unit-size-overflow: the product of its sizes overflowed, and the bytes at
+    some place in the file passed for the next HDU."""
+    path = tmp_path / "huge.fits"
+    primary = _hdu(b"", SIMPLE="T", BITPIX=8, NAXIS=0)
+    path.write_bytes(primary + _hdu(bytes(16), **keywords) + _hdu(bytes(16), **_IMAGE))
+    assert torchfits.read_num_hdus(str(path)) == 2
+    with pytest.raises((RuntimeError, OSError)):
+        torchfits.read(str(path), hdu=2)
+
+
+def test_parameters_before_the_pixels_whose_size_overflows(tmp_path: Path) -> None:
+    """unit-size-overflow: the pixels follow PCOUNT parameters of 8 bytes, whose
+    size overflowed to 0, and the parameters passed for pixels."""
+    path = tmp_path / "huge.fits"
+    image = _IMAGE | {"BITPIX": 64, "PCOUNT": 2**61}
+    primary = _hdu(b"", SIMPLE="T", BITPIX=8, NAXIS=0)
+    path.write_bytes(primary + _hdu(bytes(128), **image))
+    with pytest.raises((RuntimeError, OSError)):
+        torchfits.read(str(path), hdu=1)
+
+
 @pytest.mark.parametrize("algorithm", ["GZIP_1", "GZIP_2"])
 def test_truncated_gzip_tile_raises(tmp_path: Path, algorithm: str) -> None:
     """zcompress-truncated-input: uncompress2mem_from_mem grew its output

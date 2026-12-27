@@ -63,6 +63,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 32 | A file open for writing that ends inside a record: its last record loads with a failed read, and records appended after it land out of place | `cfitsio-4.8.0-write-partial-final-record.patch` | file corruption |
 | 33 | `ffiblk` moves the HDU addresses when moving the blocks failed | `cfitsio-4.8.0-insert-block-failure.patch` | file corruption, data loss |
 | 34 | A quadrant without pixels: `qtree_decode` writes past its empty scratch array | `cfitsio-4.8.0-hdecompress-empty-quadrant.patch` | heap overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 35 | The size of a data unit overflows 64 bits | `cfitsio-4.8.0-unit-size-overflow.patch` | undefined behaviour, a wrong next HDU |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1785,3 +1786,27 @@ qtree_copy`, `0 bytes after 1-byte region` allocated in `qtree_decode`.
 of an empty quadrant never go past that, so the tiles decode: a round trip
 through `fits_hcompress()` and `fits_hdecompress()` gives back every tile of
 1 x 2 up to 70 x 70 pixels.
+
+## 35. The size of a data unit overflows 64 bits
+
+**Patch:** `extern/patches/cfitsio-4.8.0-unit-size-overflow.patch`
+
+**Symptom.** `ffpinit()`, `ffainit()` and `ffbinit()` multiply the axis
+lengths, the bytes per value and `GCOUNT`, and add `PCOUNT`; `ffgtbc()` adds up
+the column widths, `THEAP` is taken as it is, `ffgtbp()` subtracts 1 from
+`TBCOLn`, and `ffgcprll()` adds the offset of a variable-length array to the
+start of the heap. The values come from the file, so a damaged one overflows
+`LONGLONG`. That is undefined in C. In practice the size wraps: `NAXIS1 = 8`,
+`NAXIS2 = 2305843009213693954` is a data unit of 16 bytes, and `ffmahd()` goes
+on to whatever follows them. `PCOUNT = 2305843009213693952` in an image of 8-byte
+values puts the pixels where the parameters before them are.
+
+**Reproducer.** `test_data_unit_whose_size_overflows` and
+`test_parameters_before_the_pixels_whose_size_overflows` in
+`tests/test_cfitsio_backports.py`. With `-fsanitize=signed-integer-overflow`,
+opening HDU 2 of such a file reports `fitscore.c:5110: signed integer
+overflow`.
+
+**Suggested fix.** Stop the sizes at a limit past the end of any file (the patch
+takes 2**60 bytes) from which the sums cannot overflow, so that the data unit is
+one that the file does not hold.

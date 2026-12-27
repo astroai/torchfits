@@ -1,0 +1,193 @@
+# torchfits: fix in fitscore.c, not (yet) upstream.
+#
+# The size of a data unit is computed from NAXISn, PCOUNT, GCOUNT, THEAP and
+# the TFORMn of its header, the place of an ASCII column from TBCOLn, and that
+# of a variable-length array from its descriptor. In a damaged file these can be
+# so large that the products and sums do not fit in 64 bits: signed overflow,
+# which is undefined in C and gave a data unit of any size, also a negative one.
+# The sizes now stop at 2**60 bytes, past the end of any file, so that such a
+# unit is one that the file does not hold.
+#
+# Report draft: extern/patches/UPSTREAM.md §35.
+#
+--- a/fitscore.c
++++ b/fitscore.c
+@@ -4520,6 +4520,25 @@
+     return(*status);
+ }
+ /*--------------------------------------------------------------------------*/
++/* torchfits: the sizes of a data unit that a damaged header gives can be more
++   than 64 bits hold. They stay below this limit, far past the end of any file,
++   and sums of a few of them cannot overflow. */
++#define DATA_SIZE_MAX (LONGLONG_MAX / 8)
++
++static LONGLONG capped(LONGLONG size)
++{
++    return(maxvalue(-DATA_SIZE_MAX, minvalue(size, DATA_SIZE_MAX)));
++}
++
++static LONGLONG capped_product(LONGLONG a, LONGLONG b)
++{
++    a = capped(a);
++    b = capped(b);
++    if (b != 0 && (a > DATA_SIZE_MAX / llabs(b) || a < -DATA_SIZE_MAX / llabs(b)))
++        return((a < 0) == (b < 0) ? DATA_SIZE_MAX : -DATA_SIZE_MAX);
++    return(a * b);
++}
++/*--------------------------------------------------------------------------*/
+ int ffpinit(fitsfile *fptr,      /* I - FITS file pointer */
+            int *status)          /* IO - error status     */
+ /*
+@@ -4530,7 +4549,7 @@
+     int groups, tstatus, simple, bitpix, naxis, extend, nspace;
+     int ttype = 0, bytlen = 0, ii, ntilebins;
+     long  pcount, gcount;
+-    LONGLONG naxes[999], npix, blank;
++    LONGLONG naxes[999], npix, size, blank;
+     double bscale, bzero;
+     char comm[FLEN_COMMENT];
+     tcolumn *colptr;
+@@ -4635,7 +4654,7 @@
+         (fptr->Fptr)->imgnaxis[0] = naxes[0];
+         for (ii=1; ii < naxis; ii++)
+         {
+-            npix = npix*naxes[ii];   /* calc number of pixels in the array */
++            npix = capped_product(npix, naxes[ii]); /* number of pixels */
+             (fptr->Fptr)->imgnaxis[ii] = naxes[ii];
+         }
+     }
+@@ -4645,16 +4664,17 @@
+        the next HDU begins in the next logical block after the data
+     */
+ 
++    size = capped_product(npix + capped(pcount), bytlen); /* of a group */
+     (fptr->Fptr)->headstart[ (fptr->Fptr)->curhdu + 1] =
+          (fptr->Fptr)->datastart + 
+-         ( ((LONGLONG) pcount + npix) * bytlen * gcount + 2879) / 2880 * 2880;
++         (capped_product(size, gcount) + 2879) / 2880 * 2880;
+ 
+     /*
+       initialize the fictitious heap starting address (immediately following
+       the array data) and a zero length heap.  This is used to find the
+       end of the data when checking the fill values in the last block. 
+     */
+-    (fptr->Fptr)->heapstart = (npix + pcount) * bytlen * gcount;
++    (fptr->Fptr)->heapstart = capped_product(size, gcount);
+     (fptr->Fptr)->heapsize = 0;
+ 
+     (fptr->Fptr)->compressimg = 0;  /* this is not a compressed image */
+@@ -4714,7 +4734,7 @@
+         (fptr->Fptr)->numrows = gcount;
+         (fptr->Fptr)->origrows = gcount;
+ 
+-        (fptr->Fptr)->rowlength = (npix + pcount) * bytlen; /* total size */
++        (fptr->Fptr)->rowlength = size; /* total size */
+         (fptr->Fptr)->tfield = 2;  /* 2 fields: group params and the image */
+ 
+         /* free the tile-compressed image cache, if it exists */
+@@ -4776,7 +4796,7 @@
+         colptr++;  /* increment pointer to the second column */
+ 
+         /* the second column represents the image array */
+-        colptr->tbcol = pcount * bytlen; /* col starts after the group parms */
++        colptr->tbcol = capped_product(pcount, bytlen); /* col starts after the group parms */
+         colptr->tdatatype = ttype; 
+         colptr->twidth = bytlen;
+         colptr->trepeat = npix;
+@@ -4898,7 +4918,7 @@
+     */
+     (fptr->Fptr)->numrows = nrows;
+     (fptr->Fptr)->origrows = nrows;
+-    (fptr->Fptr)->heapstart = rowlen * nrows;
++    (fptr->Fptr)->heapstart = capped_product(rowlen, nrows);
+     (fptr->Fptr)->heapsize = 0;
+ 
+     (fptr->Fptr)->compressimg = 0;  /* this is not a compressed image */
+@@ -5000,7 +5020,7 @@
+     /* the next HDU begins in the next logical block after the data  */
+     (fptr->Fptr)->headstart[ (fptr->Fptr)->curhdu + 1] =
+          (fptr->Fptr)->datastart +
+-         ( ((LONGLONG)rowlen * nrows + 2879) / 2880 * 2880 );
++         ( (capped_product(rowlen, nrows) + 2879) / 2880 * 2880 );
+ 
+     /* reset next keyword pointer to the start of the header */
+     (fptr->Fptr)->nextkey = (fptr->Fptr)->headstart[ (fptr->Fptr)->curhdu ];
+@@ -5107,8 +5127,8 @@
+     */
+     (fptr->Fptr)->numrows = nrows;
+     (fptr->Fptr)->origrows = nrows;
+-    (fptr->Fptr)->heapstart = rowlen * nrows;
+-    (fptr->Fptr)->heapsize = pcount;
++    (fptr->Fptr)->heapstart = capped_product(rowlen, nrows);
++    (fptr->Fptr)->heapsize = capped(pcount);
+ 
+     (fptr->Fptr)->compressimg = 0;  /* initialize as not a compressed image */
+ 
+@@ -5282,15 +5302,15 @@
+ 
+         if (colptr->tdatatype == TSTRING)
+         {
+-            nbytes =  colptr->trepeat;   /* one byte per char */
++            nbytes = capped(colptr->trepeat);   /* one byte per char */
+         }
+         else if (colptr->tdatatype == TBIT)
+         {
+-            nbytes = ( colptr->trepeat + 7) / 8;
++            nbytes = ( capped(colptr->trepeat) + 7) / 8;
+         }
+         else if (colptr->tdatatype > 0)
+         {
+-            nbytes =  colptr->trepeat * (colptr->tdatatype / 10);
++            nbytes = capped_product(colptr->trepeat, colptr->tdatatype / 10);
+         }
+         else  {
+ 	
+@@ -5299,10 +5319,10 @@
+ 	
+ 	  if (*cptr == 'P')  
+ 	   /* this is a 'P' variable length descriptor (neg. tdatatype) */
+-            nbytes = colptr->trepeat * 8;
++            nbytes = capped_product(colptr->trepeat, 8);
+ 	  else if (*cptr == 'Q') 
+ 	   /* this is a 'Q' variable length descriptor (neg. tdatatype) */
+-            nbytes = colptr->trepeat * 16;
++            nbytes = capped_product(colptr->trepeat, 16);
+ 
+ 	  else {
+ 		snprintf(message,FLEN_ERRMSG,
+@@ -5313,7 +5333,7 @@
+ 	  }
+  	}
+ 
+-       *totalwidth = *totalwidth + nbytes;
++       *totalwidth = capped(*totalwidth + nbytes);
+     }
+     return(*status);
+ }
+@@ -5431,7 +5451,7 @@
+             ffpmsg(message);
+             return(*status);
+         }
+-        colptr->tbcol = ivalue - 1; /* convert to zero base */
++        colptr->tbcol = capped(ivalue) - 1; /* convert to zero base */
+     }
+     else if(!FSTRNCMP(name + 1, "SCAL", 4) )
+     {
+@@ -5558,7 +5578,7 @@
+             /* ignore this error, so don't return error status */
+             return(*status);
+         }
+-        (fptr->Fptr)->heapstart = jjvalue; /* starting byte of the heap */
++        (fptr->Fptr)->heapstart = capped(jjvalue); /* first byte of the heap */
+         return(*status);
+     }
+ 
+@@ -6070,7 +6090,7 @@
+             return(*status = BAD_ELEM_NUM);
+         }
+ 
+-        *startpos = datastart + heapoffset + (fptr->Fptr)->heapstart;
++        *startpos = datastart + capped(heapoffset) + (fptr->Fptr)->heapstart;
+       }
+     }
+     return(*status);
