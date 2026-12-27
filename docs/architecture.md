@@ -634,6 +634,22 @@ Each concurrent read owns a private `fitsfile*`. `SharedReadMeta` uses a
 per-entry `std::shared_mutex`. Thread-local `LocalHduMeta` avoids cross-thread
 contention on hot image metadata.
 
+Handles that write to one file share its state inside CFITSIO, so every
+function that changes a file by its path holds a lock of that file
+(`one_change_at_a_time` in `_io_engine/_file_ops.py`): threads that change
+the same file wait for each other, and changes of other files run side by
+side. The lock is one of threads. Processes that change one file have to
+arrange that themselves.
+
+A process may fork while its threads read, as a `DataLoader` with workers
+does. The child has only the thread that forked, so a lock that another
+thread held at that moment would stay locked there. `pthread_atfork` handlers
+(`ForkLocks` in `core/fits_core.cpp`, the reader cache in
+`table_bindings.cpp`) hold the native locks and CFITSIO's over the fork, and
+the child makes them anew; `_posix.hold_over_fork` does the same for the
+locks of the Python modules. An object that a thread of the parent was using
+at the moment of the fork, such as an open `HDUList`, is not for the child.
+
 ---
 
 ## CFITSIO function mapping

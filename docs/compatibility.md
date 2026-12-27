@@ -54,6 +54,19 @@ The floor and the newest tested minor live in `scripts/torch_support.json`.
 
 ---
 
+## Upgrading from 1.4.1 to 1.4.2 {#upgrading-from-141}
+
+1.4.2 is a bug-fix release with CFITSIO 4.8.0, and code needs no change. Two
+results differ:
+
+- A header text that does not fit on its card, because the name is long or the
+  text has quotes, goes on in `CONTINUE` cards. 1.4.1 cut it without an error.
+  A name so long that its card has no room for a text raises `ValueError`.
+- A tensor whose sign PyTorch keeps in a flag, such as `x.conj().imag`, is
+  written with that sign.
+
+---
+
 ## Upgrading from 1.4.0 to 1.4.1 {#upgrading-from-140}
 
 1.4.1 is a bug-fix release and most code needs no change. Some reads of valid
@@ -837,6 +850,16 @@ written without a copy, do not resize, `set_()` or otherwise mutate a tensor
 from another thread while it is being written (the same contract as torch's
 own operations): a resize frees the buffer being written and can crash the
 process.
+
+Threads that change the same file (`append_rows`, `update_header`,
+`insert_hdu` and the other edits of a file by its path) wait for each other,
+so none of the changes is lost. Processes do not: let one of them write, or
+lock the file yourself.
+
+A process may fork while its threads read, as a `DataLoader` with
+`num_workers` does on Linux: the workers can read and write files. A handle
+that a thread uses at that moment (an open `HDUList`, a cutout reader) is
+not for the workers; let each open its own.
 
 ---
 

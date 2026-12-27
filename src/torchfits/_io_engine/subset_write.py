@@ -15,6 +15,9 @@ from typing import Any, Optional, Union
 
 from torchfits import _posix
 from torchfits._int_codes import CODE_BITPIX, CODE_RANGE, CONVENTION_OFFSET, INT64_MIN
+from torchfits._native_arrays import plain_tensor
+
+from ._file_ops import one_change_at_a_time
 
 __all__ = ["write_subset"]
 
@@ -356,6 +359,7 @@ def _drop_cached_copies(path: str) -> None:
             decoded._valid_memo.pop(str(hit[0]), None)
 
 
+@one_change_at_a_time
 def write_subset(
     path: str | os.PathLike[str],
     data: Any,

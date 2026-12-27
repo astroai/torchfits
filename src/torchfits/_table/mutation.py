@@ -10,6 +10,7 @@ from .._compression import sniff
 from .._errors import ColumnExistsError, UnknownColumnError
 from ._cell_shape import flatten_cells
 from .._io_engine._write_helpers import (
+from .._io_engine._file_ops import one_change_at_a_time
     _validate_schema_numerics,
     check_column_kind,
     empty_cells_format,
@@ -122,6 +123,7 @@ def _is_binary_table(header_map: dict[str, Any]) -> bool:
 
 
 def insert_column(
+@one_change_at_a_time
     path: str,
     name: str,
     values: Any,
@@ -290,6 +292,7 @@ def _empty_list_layout(
 def replace_column(
     path: str,
     name: str,
+@one_change_at_a_time
     values: Any,
     *,
     hdu: int | str = 1,
@@ -517,6 +520,7 @@ def append_rows(
     rows: dict[str, Any],
     hdu: int | str = 1,
 ) -> None:
+@one_change_at_a_time
     path = edit_path(path)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
@@ -557,6 +561,7 @@ def insert_rows(
     rows: dict[str, Any],
     *,
     row: int,
+@one_change_at_a_time
     hdu: int | str = 1,
 ) -> None:
     path = edit_path(path)
@@ -609,6 +614,7 @@ def delete_rows(
     row_slice: int | slice | tuple[int, int],
     *,
     hdu: int | str = 1,
+@one_change_at_a_time
 ) -> None:
     path = edit_path(path)
     if row_slice is None:
@@ -652,6 +658,7 @@ def update_rows(
     rows: dict[str, Any],
     row_slice: slice | tuple[int, int],
     hdu: int | str = 1,
+@one_change_at_a_time
     *,
     mmap: bool | str = "auto",
 ) -> None:
@@ -816,6 +823,7 @@ def rename_columns(
     mapping: dict[str, str],
     hdu: int | str = 1,
 ) -> None:
+@one_change_at_a_time
     path = edit_path(path)
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError("mapping must be a non-empty dictionary")
@@ -862,6 +870,7 @@ def drop_columns(
     columns: list[str] | tuple[str, ...],
     hdu: int | str = 1,
 ) -> None:
+@one_change_at_a_time
     path = edit_path(path)
     if not isinstance(columns, (list, tuple)) or not columns:
         raise ValueError("columns must be a non-empty list of column names")
