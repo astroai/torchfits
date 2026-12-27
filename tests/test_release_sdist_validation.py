@@ -256,6 +256,22 @@ def test_successful_rc_run_requires_tag_and_sha_identity() -> None:
     assert release_run.has_successful_run(runs, "v1.3.1rc2", "same")
 
 
+def test_a_run_started_by_hand_counts_where_it_may() -> None:
+    """ci.yml and sanitizer.yml do not start at a push to main."""
+    runs: list[dict[str, object]] = [
+        {
+            "event": "workflow_dispatch",
+            "conclusion": "success",
+            "headBranch": "main",
+            "headSha": "same",
+        }
+    ]
+    assert not release_run.has_successful_run(runs, "main", "same")
+    events = ["push", "workflow_dispatch"]
+    assert release_run.has_successful_run(runs, "main", "same", events)
+    assert not release_run.has_successful_run(runs, "main", "other", events)
+
+
 def test_sdist_accepts_vendored_upstream_github_directory(tmp_path: Path) -> None:
     """The CFITSIO release tarball ships `.github/`; the 1.4.0 sdist carries it."""
     entries = _entries()

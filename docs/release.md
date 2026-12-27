@@ -82,7 +82,8 @@ strings (`scripts/check_release_rc.py`, which `build_wheels.yml` runs too).
 So every other change, including deleting the temporary files in
 `docs/work/`, lands before the final rc. The wheel, Comprehensive CI and
 sanitizer runs must pass for the rc commit on `main` before a stable build
-can proceed.
+can proceed. The last two do not start at a push to `main`: start `ci.yml` and
+`sanitizer.yml` by hand on `main`, right after the merge of the rc.
 
 `check-lane` fails unless all four files agree with
 `scripts/torch_support.json`, and when a workflow hard-codes a torch pin

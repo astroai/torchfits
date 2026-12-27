@@ -5,11 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Collection
 
 
-def has_successful_run(runs: list[dict[str, object]], tag: str, sha: str) -> bool:
+def has_successful_run(
+    runs: list[dict[str, object]],
+    tag: str,
+    sha: str,
+    events: Collection[str] = ("push",),
+) -> bool:
     return any(
-        run.get("event") == "push"
+        run.get("event") in events
         and run.get("conclusion") == "success"
         and run.get("headBranch") == tag
         and run.get("headSha") == sha
@@ -21,11 +27,19 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True)
     parser.add_argument("--sha", required=True)
+    parser.add_argument(
+        "--event",
+        action="append",
+        help="an event whose runs count, repeatable (default: push)",
+    )
     args = parser.parse_args()
+    events = args.event or ["push"]
     runs = json.load(sys.stdin)
-    if not isinstance(runs, list) or not has_successful_run(runs, args.tag, args.sha):
+    if not isinstance(runs, list) or not has_successful_run(
+        runs, args.tag, args.sha, events
+    ):
         print(
-            f"no successful push workflow run for {args.tag} at {args.sha}",
+            f"no successful {' or '.join(events)} workflow run for {args.tag} at {args.sha}",
             file=sys.stderr,
         )
         return 1

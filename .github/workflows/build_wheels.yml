@@ -219,7 +219,7 @@ jobs:
             gh run list --repo "$GITHUB_REPOSITORY" --workflow build_wheels.yml --branch "$RC_TAG" --event push --limit 100 --json conclusion,event,headBranch,headSha | python scripts/check_release_run.py --tag "$RC_TAG" --sha "$RC_SHA"
             for workflow in ci.yml sanitizer.yml; do
               echo "Checking $workflow for $RC_SHA on main"
-              gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --commit "$RC_SHA" --branch main --event push --limit 100 --json conclusion,event,headBranch,headSha | python scripts/check_release_run.py --tag main --sha "$RC_SHA"
+              gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --commit "$RC_SHA" --branch main --limit 100 --json conclusion,event,headBranch,headSha | python scripts/check_release_run.py --tag main --sha "$RC_SHA" --event push --event workflow_dispatch
             done
           else
             python scripts/check_release_rc.py --version "$VERSION"
