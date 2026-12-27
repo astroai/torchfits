@@ -301,7 +301,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
             # are word-aligned exactly where the checksum's words are.
             lo = offset - offset % 4
             hi = -(-(offset + len(run)) // 4) * 4
-            old = _posix.pread(fd, hi - lo, lo)
+            old = _posix.pread_all(fd, hi - lo, lo)
             if len(old) != hi - lo:
                 raise OSError(f"short read of the image data unit in {path!r}")
             new = bytearray(old)

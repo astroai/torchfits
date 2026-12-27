@@ -437,7 +437,7 @@ inline void read_float_image_pixels(
 // pread() all n bytes at off into dst; false on an error or a short file.
 inline bool pread_full(int fd, uint8_t* dst, size_t n, off_t off) {
     while (n > 0) {
-        const ssize_t got = ::pread(fd, dst, n, off);
+        const ssize_t got = ::pread(fd, dst, std::min(n, internal::kMostBytesPerCall), off);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return false;
         dst += got;

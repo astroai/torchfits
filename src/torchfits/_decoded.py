@@ -955,7 +955,7 @@ def _index_of(path: Path | str, fd: int) -> BlocksIndex:
         )
     if index_offset + index_len > total:
         raise ValueError(f"{path}: blocks index lies past the end of the file")
-    raw = _posix.pread(fd, index_len, index_offset)
+    raw = _posix.pread_all(fd, index_len, index_offset)
     if zlib.crc32(raw) != crc:
         raise ValueError(f"{path}: blocks index fails its checksum")
     doc = json.loads(raw)
