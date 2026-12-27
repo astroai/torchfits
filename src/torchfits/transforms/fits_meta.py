@@ -64,7 +64,7 @@ def _table_linear_remove(x: torch.Tensor, scale: float, zero: float) -> torch.Te
     return (x.double() - zero) / scale
 
 
-def _require_columns(x: Any, who: str) -> Any:
+def _require_columns(x: Any, who: str) -> dict[str, torch.Tensor]:
     """Column transforms act on ``{column: tensor}`` dicts only."""
     if not isinstance(x, dict):
         raise TypeError(

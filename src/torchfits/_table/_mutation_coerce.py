@@ -1365,7 +1365,8 @@ def _coerce_table_column_array(
             raise ValueError(
                 f"Column '{name}' has {encoded.shape[0]} rows, expected {expected_rows}"
             )
-        return np.asanyarray(encoded)  # the masked array itself
+        checked: np.ndarray = np.asanyarray(encoded)  # the masked array itself
+        return checked
     if isinstance(value, torch.Tensor):
         tensor = plain_tensor(value)
         if tensor.device.type != "cpu":
