@@ -66,6 +66,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 35 | The size of a data unit overflows 64 bits | `cfitsio-4.8.0-unit-size-overflow.patch` | undefined behaviour, a wrong next HDU |
 | 36 | HCOMPRESS: a tile with more bit planes than a value has bits | `cfitsio-4.8.0-hdecompress-too-many-planes.patch` | undefined behaviour, wrong pixels without an error |
 | 37 | The size of a tile's pixels is not compared with the size of the tile | `cfitsio-4.8.0-ztile-size.patch` | heap overflow, crash, uninitialised pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 38 | The tile cache ignores the null value, the scaling and the null flags | `cfitsio-4.8.0-ztiles-cached.patch` | wrong pixels without an error, crash |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1879,3 +1880,32 @@ ffgbyt`, and `load of null pointer of type 'float'` at `getcold.c:1389`.
 number of pixels from `pl_l2pi()` is not that of the tile, tiles of more than
 `LONG_MAX / 8` pixels, gzipped tiles that do not inflate, and descriptors longer
 than the file. Convert 64-bit integers with `fffi8r4()` and `fffi8r8()`.
+
+## 38. The tile cache ignores the null value, the scaling and the null flags
+
+**Patch:** `extern/patches/cfitsio-4.8.0-ztiles-cached.patch`.
+
+**Symptom.** `imcomp_decompress_tile()` keeps the last decompressed tiles, unless a
+tile is one row of the image, and gives them out by row and data type alone.
+Through one handle:
+
+- `fits_read_img()` with a null value of 100, then of 200, returns 100 for the
+  undefined pixels both times. The same for no null value and any other.
+- `fits_set_bscale()` between two reads of the same data type has no effect on the
+  second.
+- `fits_read_imgnull()` after `fits_read_img()` copies the null flags from
+  `tilenullarray[tilecol]`, which is a null pointer. So does a second
+  `fits_read_imgnull()` of an image without `ZBLANK`.
+
+`tilenullarray[tilecol]` is also allocated twice, and the first array lost.
+
+**Reproducer.** `tests/cpp/test_cfitsio_tile_cache.cpp`:
+
+```text
+4.8.0:   null value 100: 5, expected 100; null value 200: 5, expected 200;
+         scaled: 4, expected 41; Segmentation fault
+patched: all checks passed
+```
+
+**Suggested fix.** Keep the null check, the null value and `cn_bscale` and
+`cn_bzero` with the cached tiles, and drop them when a read has others.

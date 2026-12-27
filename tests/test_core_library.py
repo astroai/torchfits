@@ -543,6 +543,17 @@ def test_cfitsio_never_uses_a_record_that_did_not_load(tmp_path: Path) -> None:
     assert "all checks passed" in result.stdout
 
 
+def test_cfitsio_tile_cache_keeps_reads_apart(tmp_path: Path) -> None:
+    """A read never gets the null value or the scaling of the read before it.
+
+    ``extern/patches/cfitsio-4.8.0-ztiles-cached``: CFITSIO's cache of
+    decompressed tiles gave them out by row and data type alone.
+    """
+    result = _run_core_probe("test_cfitsio_tile_cache", tmp_path)
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "all checks passed" in result.stdout
+
+
 def test_cfitsio_survives_concurrent_first_opens(tmp_path: Path) -> None:
     """Eight threads start CFITSIO together, then open/create/close in a loop.
 

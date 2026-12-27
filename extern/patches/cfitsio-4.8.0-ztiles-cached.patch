@@ -1,0 +1,94 @@
+# torchfits: fix in imcompress.c and fitsio.h, not (yet) upstream.
+#
+# imcomp_decompress_tile() keeps the last tiles that it decompressed, for the
+# next read of the same pixels. It gave them out by row and data type alone, so
+# a read with another null value, or after fits_set_bscale(), returned the pixels
+# of the read before it, and one that asks for null flags after one that did not
+# copied them from a null pointer. The null check, the null value and the scaling
+# of the cached tiles are now kept with them, and other tiles are read again. The
+# array of null flags was also allocated twice, and the first one lost.
+#
+# Report draft: extern/patches/UPSTREAM.md §38.
+#
+--- a/fitsio.h
++++ b/fitsio.h
+@@ -447,6 +447,10 @@
+     void **tiledata;        /* array of uncompressed tile of data, for row *tilerow */
+     void **tilenullarray;   /* array of optional array of null value flags */
+     int *tileanynull;       /* anynulls in the array of tile? */
++    int tilenullcheck;      /* null checking used for the tiles in tiledata */
++    char tilenulval[8];     /* value used for the undefined pixels in them */
++    double tilescale;       /* scaling factors applied to them */
++    double tilezero;
+ 
+     char *iobuffer;         /* pointer to FITS file I/O buffers */
+     long bufrecnum[NIOBUF]; /* file record number of each of the buffers */
+--- a/imcompress.c
++++ b/imcompress.c
+@@ -6048,6 +6048,38 @@
+     /* **************************************************************** */
+     /* check if this tile was cached; if so, just copy it out */
+     if ((infptr->Fptr)->tilerow)  {
++
++      /* the cached tiles are of no use to a read that treats undefined pixels */
++      /* in another way, or that applies another scaling */
++      char thisnulval[8] = {0};
++      size_t nulsize = 4;
++
++      if (datatype == TDOUBLE)
++         nulsize = 8;
++      else if (datatype == TLONG || datatype == TULONG)
++         nulsize = sizeof(long);
++      else if (datatype == TSHORT || datatype == TUSHORT)
++         nulsize = 2;
++      else if (datatype == TBYTE || datatype == TSBYTE)
++         nulsize = 1;
++
++      if (nullcheck == 1)
++         memcpy(thisnulval, nulval, nulsize);
++
++      if ((infptr->Fptr)->tilenullcheck != nullcheck ||
++          memcmp((infptr->Fptr)->tilenulval, thisnulval, 8) ||
++          (infptr->Fptr)->tilescale != (infptr->Fptr)->cn_bscale ||
++          (infptr->Fptr)->tilezero != (infptr->Fptr)->cn_bzero)
++      {
++         ntilebins =  (((infptr->Fptr)->znaxis[0] - 1) / ((infptr->Fptr)->tilesize[0])) + 1;
++         memset((infptr->Fptr)->tilerow, 0, ntilebins * sizeof(int));
++
++         (infptr->Fptr)->tilenullcheck = nullcheck;
++         memcpy((infptr->Fptr)->tilenulval, thisnulval, 8);
++         (infptr->Fptr)->tilescale = (infptr->Fptr)->cn_bscale;
++         (infptr->Fptr)->tilezero = (infptr->Fptr)->cn_bzero;
++      }
++
+       /* calculate the column bin of the compressed tile */
+       tilecol = (nrow - 1) % ((long)(((infptr->Fptr)->znaxis[0] - 1) / ((infptr->Fptr)->tilesize[0])) + 1);
+ 
+@@ -6055,8 +6087,10 @@
+ 
+          memcpy(buffer, ((infptr->Fptr)->tiledata)[tilecol], (infptr->Fptr)->tiledatasize[tilecol]);
+ 	 
+-	 if (nullcheck == 2)
++	 if (nullcheck == 2 && (infptr->Fptr)->tilenullarray[tilecol])
+              memcpy(bnullarray, (infptr->Fptr)->tilenullarray[tilecol], tilelen);
++	 else if (nullcheck == 2)  /* the image has no undefined pixels */
++             memset(bnullarray, 0, tilelen);
+ 
+          *anynul = (infptr->Fptr)->tileanynull[tilecol];
+ 
+@@ -7050,11 +7084,14 @@
+       }
+ 
+       /* copy the tile array(s) into cache buffer */
++      (infptr->Fptr)->tilerow[tilecol] = 0;
+       memcpy((infptr->Fptr)->tiledata[tilecol], buffer, tilesize);
+ 
+       if (nullcheck == 2) {
+-	    if ((infptr->Fptr)->tilenullarray != 0)  {
++	    if ((infptr->Fptr)->tilenullarray[tilecol] == 0)  {
+        	      (infptr->Fptr)->tilenullarray[tilecol] = malloc(tilelen);
++	      if ((infptr->Fptr)->tilenullarray[tilecol] == 0)
++	          return (*status);
+             }
+             memcpy((infptr->Fptr)->tilenullarray[tilecol], bnullarray, tilelen);
+       }
