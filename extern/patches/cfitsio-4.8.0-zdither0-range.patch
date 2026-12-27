@@ -1,0 +1,152 @@
+# torchfits: fix in imcompress.c and quantize.c, not (yet) upstream.
+#
+# The subtractive-dither offset of a tile is taken from the random table at
+# (tile + ZDITHER0 - 2) mod N_RANDOM. imcomp_decompress_tile() adds the tile
+# number and ZDITHER0 -- read from the file -- in int, so a ZDITHER0 near
+# INT32_MAX overflows to a negative row, and the unquantize routines then
+# index fits_rand_value[] (heap) before its start: an out-of-bounds read whose
+# value becomes the next index, which segfaults depending on what lies there.
+# Found by the torchfits fuzz lane (tests/data/fuzz_regressions/
+# fuzz-hostile-s2026113000117-10-comp_gz2-zdither0-segv.fits, ZDITHER0 =
+# 2147483647; crashed about one read in twenty). The row is now summed in
+# long, and every table index is brought into 0..N_RANDOM-1, so a seed in the
+# standard 1..10000 decodes exactly as before and no seed reads outside the
+# table.
+#
+# cfitsio-4.8.0 added its own check, in imcomp_get_compressed_image_par: a
+# ZDITHER0 outside 1..10000 is an error on opening the HDU. That check also
+# rejects the placeholder (0 or -1) CFITSIO itself writes into a new file
+# until its first tile is compressed, so 4.8.0 cannot write a quantized float
+# image with the default dither seed. Upstream fixed the writing after the
+# release (9d9c5fb, 2026-12-16) and keeps the error for reading. This patch
+# takes the check out: every seed is safe with the wrapped index, and files
+# that torchfits 1.4.1 reads stay readable.
+#
+# Report draft: extern/patches/UPSTREAM.md §23.
+#
+--- a/imcompress.c
++++ b/imcompress.c
+@@ -5429,11 +5429,10 @@ int imcomp_get_compressed_image_par(fitsfile *infptr, int *status)
+ 	/* by default start with 1st element of random sequence */
+         (infptr->Fptr)->dither_seed = 1;  
+     } else {
+-        if (doffset < 1 || doffset > N_RANDOM)
+-        {
+-           ffpmsg("invalid ZDITHER0 value in file");
+-           return (*status = DATA_DECOMPRESSION_ERR);
+-        }
++        /* torchfits: any value is accepted here. imcomp_init_table writes
++           ZDITHER0 = 0 or -1 as a placeholder until the first tile is
++           compressed, so cfitsio-4.8.0's range check here broke writing with
++           the default seed; the unquantize routines wrap the table index. */
+         (infptr->Fptr)->dither_seed = doffset;
+     }
+ 
+@@ -6710,17 +6709,17 @@ int imcomp_decompress_tile (fitsfile *infptr,
+          /* use the new dithering algorithm (introduced in July 2009) */
+ 
+          if (tiledatatype == TINT)
+-          unquantize_i4r4(nrow + (infptr->Fptr)->dither_seed - 1, idata, 
++          unquantize_i4r4((long) nrow + (infptr->Fptr)->dither_seed - 1, idata, 
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, tnull,
+            fnulval, bnullarray, anynul,
+             (float *) buffer, status);
+          else if (tiledatatype == TSHORT)
+-          unquantize_i2r4(nrow + (infptr->Fptr)->dither_seed - 1, (short *)idata, 
++          unquantize_i2r4((long) nrow + (infptr->Fptr)->dither_seed - 1, (short *)idata, 
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, (short) tnull,
+            fnulval, bnullarray, anynul,
+             (float *) buffer, status);
+          else if (tiledatatype == TBYTE)
+-          unquantize_i1r4(nrow + (infptr->Fptr)->dither_seed - 1, (unsigned char *)idata, 
++          unquantize_i1r4((long) nrow + (infptr->Fptr)->dither_seed - 1, (unsigned char *)idata, 
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, (unsigned char) tnull,
+            fnulval, bnullarray, anynul,
+             (float *) buffer, status);
+@@ -6775,17 +6774,17 @@ int imcomp_decompress_tile (fitsfile *infptr,
+ 
+          /* use the new dithering algorithm (introduced in July 2009) */
+          if (tiledatatype == TINT)
+-          unquantize_i4r8(nrow + (infptr->Fptr)->dither_seed - 1, idata,
++          unquantize_i4r8((long) nrow + (infptr->Fptr)->dither_seed - 1, idata,
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, tnull,
+            dnulval, bnullarray, anynul,
+             (double *) buffer, status);
+          else if (tiledatatype == TSHORT)
+-          unquantize_i2r8(nrow + (infptr->Fptr)->dither_seed - 1, (short *)idata,
++          unquantize_i2r8((long) nrow + (infptr->Fptr)->dither_seed - 1, (short *)idata,
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, (short) tnull,
+            dnulval, bnullarray, anynul,
+             (double *) buffer, status);
+          else if (tiledatatype == TBYTE)
+-          unquantize_i1r8(nrow + (infptr->Fptr)->dither_seed - 1, (unsigned char *)idata,
++          unquantize_i1r8((long) nrow + (infptr->Fptr)->dither_seed - 1, (unsigned char *)idata,
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, (unsigned char) tnull,
+            dnulval, bnullarray, anynul,
+             (double *) buffer, status);
+@@ -7595,6 +7594,7 @@ static int unquantize_i1r4(long row, /* tile number = row number in table  */
+ 
+     /* initialize the index to the next random number in the list */
+     iseed = (int) ((row - 1) % N_RANDOM);
++    if (iseed < 0) iseed += N_RANDOM;  /* a ZDITHER0 outside 1..10000 */
+     nextrand = (int) (fits_rand_value[iseed] * 500);
+ 
+     if (nullcheck == 0)     /* no null checking required */
+@@ -7676,6 +7676,7 @@ static int unquantize_i2r4(long row, /* seed for random values  */
+ 
+     /* initialize the index to the next random number in the list */
+     iseed = (int) ((row - 1) % N_RANDOM);
++    if (iseed < 0) iseed += N_RANDOM;  /* a ZDITHER0 outside 1..10000 */
+     nextrand = (int) (fits_rand_value[iseed] * 500);
+ 
+     if (nullcheck == 0)     /* no null checking required */
+@@ -7757,6 +7758,7 @@ static int unquantize_i4r4(long row, /* tile number = row number in table    */
+ 
+     /* initialize the index to the next random number in the list */
+     iseed = (int) ((row - 1) % N_RANDOM);
++    if (iseed < 0) iseed += N_RANDOM;  /* a ZDITHER0 outside 1..10000 */
+     nextrand = (int) (fits_rand_value[iseed] * 500);
+ 
+     if (nullcheck == 0)     /* no null checking required */
+@@ -7834,6 +7836,7 @@ static int unquantize_i1r8(long row, /* tile number = row number in table  */
+ 
+     /* initialize the index to the next random number in the list */
+     iseed = (int) ((row - 1) % N_RANDOM);
++    if (iseed < 0) iseed += N_RANDOM;  /* a ZDITHER0 outside 1..10000 */
+     nextrand = (int) (fits_rand_value[iseed] * 500);
+ 
+     if (nullcheck == 0)     /* no null checking required */
+@@ -7915,6 +7918,7 @@ static int unquantize_i2r8(long row, /* tile number = row number in table  */
+ 
+     /* initialize the index to the next random number in the list */
+     iseed = (int) ((row - 1) % N_RANDOM);
++    if (iseed < 0) iseed += N_RANDOM;  /* a ZDITHER0 outside 1..10000 */
+     nextrand = (int) (fits_rand_value[iseed] * 500);
+ 
+     if (nullcheck == 0)     /* no null checking required */
+@@ -7995,6 +7999,7 @@ static int unquantize_i4r8(long row, /* tile number = row number in table    */
+ 
+     /* initialize the index to the next random number in the list */
+     iseed = (int) ((row - 1) % N_RANDOM);
++    if (iseed < 0) iseed += N_RANDOM;  /* a ZDITHER0 outside 1..10000 */
+     nextrand = (int) (fits_rand_value[iseed] * 500);
+ 
+     if (nullcheck == 0)     /* no null checking required */
+--- a/quantize.c
++++ b/quantize.c
+@@ -177,6 +177,7 @@ If the function value is zero, the data were not copied to idata.
+ 
+ 	    /* initialize the index to the next random number in the list */
+             iseed = (int) ((row - 1) % N_RANDOM);
++            if (iseed < 0) iseed += N_RANDOM;
+ 	    nextrand = (int) (fits_rand_value[iseed] * 500.);
+ 	}
+ 
+@@ -377,6 +378,7 @@ If the function value is zero, the data were not copied to idata.
+ 
+ 	    /* initialize the index to the next random number in the list */
+             iseed = (int) ((row - 1) % N_RANDOM);
++            if (iseed < 0) iseed += N_RANDOM;
+ 	    nextrand = (int) (fits_rand_value[iseed] * 500);
+ 	}
+ 

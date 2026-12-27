@@ -490,7 +490,7 @@ def test_hcompress_tiles_are_byte_identical_in_parallel(tmp_path: Path) -> None:
     """HCOMPRESS tiles coded concurrently equal the serial bytes and pixels.
 
     The vendored HCOMPRESS coder keeps its bit-stream state per call
-    (``extern/patches/cfitsio-4.7.0-h{,de}compress-reentrant``), so the
+    (``extern/patches/cfitsio-4.8.0-h{,de}compress-reentrant``), so the
     tile-parallel paths run its tiles concurrently instead of one at a time
     under the CFITSIO lock. The probe covers what Python cannot set: lossy
     scales (relative and absolute) and decode-time smoothing, on int16,
@@ -507,7 +507,7 @@ def test_hcompress_tiles_are_byte_identical_in_parallel(tmp_path: Path) -> None:
 def test_rice_decoders_match_cfitsio(tmp_path: Path) -> None:
     """The vendored RICE_1 decoders behave exactly like CFITSIO's own.
 
-    ``extern/patches/cfitsio-4.7.0-ricecomp-word-decode`` decodes the bit
+    ``extern/patches/cfitsio-4.8.0-ricecomp-word-decode`` decodes the bit
     stream a 64-bit word at a time (GCC and Clang). The probe runs it against
     a copy of CFITSIO's byte-wise decoders on valid, truncated, padded,
     corrupt and random streams of 8-, 16- and 32-bit pixels and requires the
@@ -524,7 +524,7 @@ def test_rice_decoders_match_cfitsio(tmp_path: Path) -> None:
 def test_cfitsio_never_uses_a_record_that_did_not_load(tmp_path: Path) -> None:
     """A record whose read failed is not served, copied through or written back.
 
-    ``extern/patches/cfitsio-4.7.0-read-error-record`` leaves the buffer of a
+    ``extern/patches/cfitsio-4.8.0-read-error-record`` leaves the buffer of a
     record that did not load holding no record, as ``fits_flush_buffer(f, 1)``
     leaves every buffer. The probe calls CFITSIO's byte routines straight
     after either state (they worked out a negative length from the record

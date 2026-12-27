@@ -17,8 +17,9 @@ and new features wait for 2.0 (direct-to-GPU reads). There is no 1.5.
 **CFITSIO updates.** Each local patch is dropped once the new upstream
 release carries it; `extern/patches/UPSTREAM.md` lists the drafted upstream
 reports. `src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO
-4.7.0's `imcomp_compress_tile()` and re-declares CFITSIO internals, so
-re-check it against the new release too.
+4.8.0's `imcomp_compress_tile()` and re-declares CFITSIO internals, so
+re-check it against the new release too, and only then raise the version it
+asks for: with any other CFITSIO, compressed writes run on one thread.
 
 ## 0. Supported PyTorch range
 

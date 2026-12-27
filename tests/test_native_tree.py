@@ -53,7 +53,7 @@ def test_vendored_cfitsio_has_niobuf_mindirect_guards():
 
     They come from a vendor.sh patch, so a re-vendor keeps them; a configure
     step editing extern/cfitsio is lost on the next vendor run."""
-    patch = ROOT / "extern/patches/cfitsio-4.7.0-niobuf-guards.patch"
+    patch = ROOT / "extern/patches/cfitsio-4.8.0-niobuf-guards.patch"
     assert "+#ifndef NIOBUF" in patch.read_text()
     assert "+#ifndef MINDIRECT" in patch.read_text()
     cmake = (ROOT / "src/torchfits/cpp_src/CMakeLists.txt").read_text()

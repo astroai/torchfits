@@ -8,7 +8,7 @@ on every read path. See GitHub #296.
 Before 1.4.1:
 - small and scaled images and cutouts failed with ``status=108``, because
   CFITSIO loads its I/O buffer a whole record at a time
-  (extern/patches/cfitsio-4.7.0-partial-final-record.patch);
+  (extern/patches/cfitsio-4.8.0-partial-final-record.patch);
 - the table readers raised a bare RuntimeError for a cut data unit;
 - a compressed cutout of a file cut inside its tiles returned the pixels
   of the tiles that were whole.
@@ -303,10 +303,10 @@ def test_random_groups_cut_inside_their_fill(tmp_path: Path) -> None:
 # An edit made in place opens the file for writing through CFITSIO, and the
 # close pads the last record of a data unit with its fill, as it always did.
 # Once a record whose read failed stopped counting as loaded
-# (extern/patches/cfitsio-4.7.0-read-error-record), that last record, cut
+# (extern/patches/cfitsio-4.8.0-read-error-record), that last record, cut
 # short, no longer loaded for a write: the close failed with ``status=108``,
 # and a header growing over a stray end-of-file byte failed. It now loads as
-# it does for a read (extern/patches/cfitsio-4.7.0-write-partial-final-record).
+# it does for a read (extern/patches/cfitsio-4.8.0-write-partial-final-record).
 
 
 @pytest.mark.parametrize("cut", ["fill", "unfilled"])

@@ -244,7 +244,7 @@ def test_architecture_md_names_every_vendored_cfitsio_patch() -> None:
     assert section, "docs/architecture.md has no 'Vendored CFITSIO patches' section"
     text = section.group(1)
     tags = sorted(
-        p.name.removeprefix("cfitsio-4.7.0-").removesuffix(".patch")
+        p.name.removeprefix("cfitsio-4.8.0-").removesuffix(".patch")
         for p in (ROOT / "extern" / "patches").glob("cfitsio-*.patch")
     )
     count = re.search(r"applies the (\d+) `extern/patches/", text)

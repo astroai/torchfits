@@ -12,9 +12,9 @@ CFITSIO-driver URLs (``http``/``https``/``ftp``) — CFITSIO resolves internally
 and its connections re-resolve after the check (residual TOCTOU). Public
 http(s)/ftp still go to CFITSIO; private/loopback stays blocked at the guard.
 The vendored CFITSIO http driver refuses redirects that leave the original
-host (``extern/patches/cfitsio-4.7.0-http-redirect-host.patch``) and only
+host (``extern/patches/cfitsio-4.8.0-http-redirect-host.patch``) and only
 treats an ``@`` inside the authority as a credentials separator
-(``cfitsio-4.7.0-http-userinfo-authority.patch``); libcurl
+(``cfitsio-4.8.0-http-userinfo-authority.patch``); libcurl
 (https/ftps) is not configured to follow redirects at all.
 """
 

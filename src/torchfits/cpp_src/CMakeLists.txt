@@ -471,7 +471,7 @@ else()
         # NIOBUF (fitsio.h) sizes arrays inside CFITSIO's FITSfile struct and
         # MINDIRECT (fitsio2.h) is the direct-I/O threshold. The vendored
         # headers take both from the command line through #ifndef guards
-        # (extern/patches/cfitsio-4.7.0-niobuf-guards.patch), and every target
+        # (extern/patches/cfitsio-4.8.0-niobuf-guards.patch), and every target
         # that includes them must see the same values -- a NIOBUF that only
         # CFITSIO saw gave torchfits a different FITSfile layout from the one
         # CFITSIO built. Applied to the torchfits targets below as well.
@@ -590,12 +590,12 @@ if(TARGET cfitsio)
         target_include_directories(torchfits_core PRIVATE ${_core_cfitsio_iface_inc})
     endif()
     target_link_libraries(torchfits_core PRIVATE cfitsio)
-    # fits_get_diskfile_fd() comes from extern/patches/cfitsio-4.7.0-diskfile-fd
+    # fits_get_diskfile_fd() comes from extern/patches/cfitsio-4.8.0-diskfile-fd
     # .patch; an environment CFITSIO does not have it (fits_core.cpp then falls
     # back to stat()ing the path around each open).
     target_compile_definitions(torchfits_core PRIVATE TORCHFITS_CFITSIO_HAS_DISKFILE_FD=1)
     # fits_set_read_block_policy() and fits_set_diskfile_read_ranges() come from
-    # cfitsio-4.7.0-readonly-read-ahead.patch; with an environment CFITSIO
+    # cfitsio-4.8.0-readonly-read-ahead.patch; with an environment CFITSIO
     # every file reads through stdio.
     target_compile_definitions(torchfits_core PRIVATE TORCHFITS_CFITSIO_HAS_READ_AHEAD=1)
     # A static archive only contributes the members something references, so

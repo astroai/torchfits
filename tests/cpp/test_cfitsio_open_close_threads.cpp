@@ -9,13 +9,13 @@
 // macro wrote the global Fitsio_Pthread_Status from every thread, and
 // drvrfile.c file_close() released its handleTable slot outside FFLOCK while
 // a concurrent open scanned the table under it
-// (extern/patches/cfitsio-4.7.0-pthread-status, -file-close-lock). The
+// (extern/patches/cfitsio-4.8.0-pthread-status, -file-close-lock). The
 // dither table used to be published before it was filled
-// (cfitsio-4.7.0-randoms-publish): here every thread's first read is of a
+// (cfitsio-4.8.0-randoms-publish): here every thread's first read is of a
 // dithered image, released at once, so the table is first used concurrently.
 // The memory driver's memTable had the same close-side race as handleTable,
 // and mem_close_comp() read the slot's fileptr after releasing the slot
-// (cfitsio-4.7.0-mem-close-lock): every round also creates and reads back a
+// (cfitsio-4.8.0-mem-close-lock): every round also creates and reads back a
 // memory file in a caller buffer, a "mem://" file and a gzip file, which
 // close through mem_close_keep(), mem_close_free() and mem_close_comp().
 //

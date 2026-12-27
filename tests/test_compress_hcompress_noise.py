@@ -4,7 +4,7 @@ CFITSIO sized the compressed-tile buffer for at most ~10% growth
 (``nx * 2.2 + 26`` bytes for 8/16-bit, ``nx * 4.4 + 26`` for 32-bit pixels).
 Full-range noise needs more -- up to ~2.3 / ~4.5 bytes per pixel on 16x16
 tiles and several times that on 4x4 tiles -- so such images failed with
-status 413 ("error compressing image"). cfitsio-4.7.0-hcompress-bufsize
+status 413 ("error compressing image"). cfitsio-4.8.0-hcompress-bufsize
 sizes the buffer for them.
 """
 

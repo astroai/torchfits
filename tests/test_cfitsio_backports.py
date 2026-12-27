@@ -1,4 +1,4 @@
-"""Crafted inputs for the CFITSIO fixes carried in extern/patches/.
+"""Crafted inputs for CFITSIO fixes that extern/patches/ carries or carried.
 
 Each case below is a file that crashed or read out of bounds in the vendored
 cfitsio-4.7.0 (SIGFPE, SIGSEGV, stack smashing, or an AddressSanitizer
@@ -8,7 +8,8 @@ failed test with the child's signal instead of killing the test session.
 Under the sanitizer workflow the child inherits LD_PRELOAD, so an
 out-of-bounds read that happens to return garbage still fails there.
 
-Each test names the extern/patches/ file whose fix it covers.
+Each test names the extern/patches/ file whose fix it covers. CFITSIO 4.8.0 has
+the fixes of some of them, whose patches are gone.
 """
 
 from __future__ import annotations
@@ -347,7 +348,7 @@ def test_ascii_table_with_too_many_fields_raises(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("mmap", [True, False])
 def test_ascii_string_column_ignores_narrower_tdisp(tmp_path: Path, mmap: bool) -> None:
-    """getcols-vla-strings: upstream 113781d cuts ffgcls2 strings to the
+    """getcols-fixed-string-width: upstream 113781d cuts ffgcls2 strings to the
     TDISPn width; the vendored patch keeps whole fields (a display hint must
     not truncate data)."""
     cards = [
@@ -571,7 +572,7 @@ def test_outfile_copy_request_is_not_consumed_by_another_thread(
 
 
 # --------------------------------------------------------------------------
-# cfitsio-4.7.0-flush-write-error.patch: a write that fails at the stdio
+# cfitsio-4.8.0-flush-write-error.patch: a write that fails at the stdio
 # flush (here EFBIG from RLIMIT_FSIZE) used to be dropped by ffflsh(), so
 # closing the file reported success with its last block never written.
 
@@ -613,6 +614,16 @@ def test_write_error_at_flush_is_reported(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Failed to close" in result.stdout
+
+
+def test_float_image_with_the_default_dither_seed(tmp_path: Path) -> None:
+    """zdither0-range: stock CFITSIO 4.8.0 refuses the ZDITHER0 = 0 it writes
+    itself until the first tile is compressed."""
+    path = tmp_path / "f.fits"
+    image = torch.arange(4096.0).reshape(64, 64) / 7 + torch.randn(64, 64)
+    torchfits.write(path, image, compress="rice", quantize_level=16)
+    assert 1 <= torchfits.read_header(path, 1, decompress=False)["ZDITHER0"] <= 10000
+    assert (torchfits.read(path, hdu=1) - image).abs().max() < 0.1
 
 
 @pytest.mark.parametrize(

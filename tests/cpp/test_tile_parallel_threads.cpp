@@ -12,9 +12,9 @@
 // FFLOCK macro wrote the global Fitsio_Pthread_Status without the lock, and
 // drvrfile.c file_close() cleared its handleTable slot outside FFLOCK while a
 // concurrent open scanned the table under it (fixed by
-// extern/patches/cfitsio-4.7.0-pthread-status and -file-close-lock;
+// extern/patches/cfitsio-4.8.0-pthread-status and -file-close-lock;
 // test_cfitsio_open_close_threads.cpp stresses those paths directly). HCOMPRESS
-// tiles now run concurrently too (cfitsio-4.7.0-h{,de}compress-reentrant).
+// tiles now run concurrently too (cfitsio-4.8.0-h{,de}compress-reentrant).
 //
 //   g++ -std=c++20 -O1 -g -fsanitize=thread -I src/torchfits/cpp_src -I extern/cfitsio \
 //       -DTORCHFITS_CFITSIO_HAS_DISKFILE_FD=1 tests/cpp/test_tile_parallel_threads.cpp \

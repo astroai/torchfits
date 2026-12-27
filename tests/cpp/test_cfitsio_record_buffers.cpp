@@ -6,7 +6,7 @@
 // an offset worked out from the record that buffer holds. A buffer can hold no
 // record (record number -1): fits_flush_buffer(f, 1) leaves every buffer so,
 // and a record whose read fails leaves its buffer so
-// (extern/patches/cfitsio-4.7.0-read-error-record). The four routines reloaded
+// (extern/patches/cfitsio-4.8.0-read-error-record). The four routines reloaded
 // the current buffer only when there was none, so a copy made from either
 // state without a move (ffmbyt) first worked out a negative length from the
 // record -1. Every CFITSIO caller moves first, and so does torchfits; the
