@@ -39,7 +39,7 @@ def _stress(tmp_path, write, read):
     for v, file in enumerate(files):
         write(file, v)
     path = str(tmp_path / "now.fits")
-    os.symlink(files[0], path)
+    os.link(files[0], path)
     failures = []
     stop = threading.Event()
 
@@ -51,7 +51,10 @@ def _stress(tmp_path, write, read):
             failures.append(error)
             stop.set()
 
-    replacer = subprocess.Popen([sys.executable, "-I", "-c", REPLACE, path, *files])
+    # Not files[0] first: the name is a hard link to it, and renaming one hard link
+    # of a file over another does nothing.
+    order = [*files[1:], files[0]]
+    replacer = subprocess.Popen([sys.executable, "-I", "-c", REPLACE, path, *order])
     threads = [threading.Thread(target=loop) for _ in range(2)]
     try:
         while os.path.samefile(path, files[0]):
