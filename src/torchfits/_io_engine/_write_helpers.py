@@ -1291,10 +1291,10 @@ def _host_tensor_for_fits_write(tensor: Tensor) -> Tensor:
         import numpy as np
 
         return np.ascontiguousarray(tensor)  # type: ignore[return-value]
-    tensor = plain_tensor(tensor)
-    if tensor.device.type != "cpu":
-        tensor = tensor.cpu()
-    return tensor.contiguous()
+    plain: Tensor = plain_tensor(tensor)
+    if plain.device.type != "cpu":
+        plain = plain.cpu()
+    return plain.contiguous()
 
 
 def _element_nulls(pa: Any, column: Any) -> bool:
