@@ -7,33 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.4.2rc1] — 2026-12-28
+
+1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
+unchanged. It bundles CFITSIO 4.8.0 with 41 local patches (1.4.1: 4.7.0 with
+43); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
+The [upgrade guide](compatibility.md#upgrading-from-141) describes the results
+that change.
+
 ### Fixed
-- cache: Keep pinned and offline entries in cleanup_downloaded_file
-- cache: Remove the older of two entries first within one clock step
-- errors: Say where the image is when a cutout or a dataset gets no image
-- table: Name the column that cannot be written
-- cfitsio: Keep reads apart in the cache of decompressed tiles
-- io: Keep open files, datasets and commands to one version of a file
-- cfitsio: Compare the pixels in a tile with the size of the tile
-- cfitsio: Refuse an HCOMPRESS tile with too many bit planes
-- io: Read one version of a file that another program replaces
-- ztable: Refuse a compressed table whose heap size overflows
-- cfitsio: Stop the size of a data unit from overflowing
-- cfitsio: Do not write past the buffer of an HCOMPRESS tile with one row
-- io: Write tensors with the signs PyTorch keeps in a flag
-- data: Read a FitsTableDataset subclass and keep its table unchanged
-- header: Continue a text that a HIERARCH card cannot hold
+
 - io: Let threads that change one file wait for each other
+
+  Appending rows from several threads could end the process or lose rows, and
+  inserting HDUs could lose HDUs or fail. This holds for every edit of a file
+  by its path (`append_rows` and the other table edits, `update_header`,
+  `insert_hdu`, `replace_hdu`, `delete_hdu`, `write_subset`, checksums).
+  Changes of different files still run side by side.
 - core: Let forked children read while the threads of the parent did
-- io: Move more than 2 GiB at once on macOS
-- table: Write cells of many numbers without taking each one in Python
-- warnings: Name the line of the program in every warning about a value
-- table: Read tables that have a column without elements
+
+  The workers of a `DataLoader` could wait for ever for a lock that a thread
+  of the parent held when they were forked, or for a download it had begun.
+- header: Continue a text that a HIERARCH card cannot hold
+
+  A text too long for its card, because the keyword is a long one or the text
+  has quotes, was cut without an error. It goes on in `CONTINUE` cards now. A
+  keyword so long that its card has no room for a text raises `ValueError`.
+- io: Write tensors with the signs PyTorch keeps in a flag
+
+  Images and columns made with `x.conj()` or `x.conj().imag` were written with
+  the other sign, or refused.
+- data: Read a FitsTableDataset subclass and keep its table unchanged
+
+  A loader calls the `__getitem__` of a subclass, and a `transform` that
+  changes its row in place no longer changes the table in memory.
+- cfitsio: Compare the pixels in a tile with the size of the tile
+
+  A damaged compressed image could write past the buffer of a tile, crash the
+  read, or return memory that was never set as pixels. It raises
+  `RuntimeError` now. A gzip-compressed `int64` image with a `BSCALE` or
+  `BZERO` returned such memory, too, and has its values now.
+- cfitsio: Do not write past the buffer of an HCOMPRESS tile with one row
+- cfitsio: Refuse an HCOMPRESS tile with too many bit planes
+
+  It gave wrong pixels without an error.
+- cfitsio: Stop the size of a data unit from overflowing
+- cfitsio: Keep reads apart in the cache of decompressed tiles
+
+  Only users of the C++ library could get the null value or the scaling of the
+  read before.
 - cfitsio: Read valid compressed images that it refused or misread
+
+  Images of 4 or 5 dimensions, `int64` tiles, tiles stored without
+  compression, and float images with a `BSCALE` or with integer tiles. An
+  image of 6 dimensions raises an error; it gave memory that was never set.
 - cfitsio: Keep the message about a too large number in its buffer
 
+  Only users of the C++ library could get there: a keyword above 2^64 read as
+  an unsigned 64-bit integer wrote up to 10 bytes past a buffer.
+- ztable: Refuse a compressed table whose heap size overflows
+- io: Read one version of a file that another program replaces
+
+  A read of several HDUs, of an HDU by name, of data with their header or with
+  `where=` could join the header of one version with the data of the other.
+- io: Keep open files, datasets and commands to one version of a file
+- errors: Say where the image is when a cutout or a dataset gets no image
+
+  An image dataset returned empty tensors for the first HDU of a `.fits.fz`
+  file. It raises `HDUTypeError` now, which names the HDU with the image.
+- table: Name the column that cannot be written
+- table: Write cells of many numbers without taking each one in Python
+
+  A variable-length column given as NumPy arrays took seconds: 11 s for 8
+  cells of a million integers. It takes 0.1 s now.
+- table: Read tables that have a column without elements
+
+  None of the columns could be read when one of them had a width of 0, as in
+  `TFORM3 = '0E'`.
+- warnings: Name the line of the program in every warning about a value
+
+  Python shows a warning once for each line. Warnings about texts that were
+  cut and about a dropped `BLANK` named a line of torchfits, so that a program
+  saw the first one only.
+- cache: Remove the older of two entries first within one clock step
+- cache: Keep pinned and offline entries in cleanup_downloaded_file
+- io: Move more than 2 GiB at once on macOS
+
+  Reads and writes of table rows, compressed tables and cached files failed
+  there. On Linux, a range of more than 2 GiB of a cached remote file came
+  back short.
+
 ### Dependencies
+
 - cfitsio: Bundle CFITSIO 4.8.0
+
+  4.8.0 has the fixes of nine patches that torchfits carried. By itself it
+  cannot write a quantized float image with the default dither seed; the
+  bundled one can. A build against your own CFITSIO 4.8.0 has that fault.
 
 ## [1.4.1] — 2026-12-15
 
@@ -3114,7 +3184,8 @@ README, API reference, roadmap, and parity matrix for supported behavior.
 [0.2.1]: https://github.com/astroai/torchfits/releases/tag/v0.2.1
 [0.3.0]: https://github.com/astroai/torchfits/releases/tag/v0.3.0
 [0.3.1]: https://github.com/astroai/torchfits/releases/tag/v0.3.1
-[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.2rc1...HEAD
+[1.4.2rc1]: https://github.com/astroai/torchfits/compare/v1.4.1...v1.4.2rc1
 [1.4.1]: https://github.com/astroai/torchfits/compare/v1.4.0...v1.4.1
 [1.4.1rc1]: https://github.com/astroai/torchfits/compare/v1.4.0...v1.4.1rc1
 [1.4.0]: https://github.com/astroai/torchfits/compare/v1.3.3...v1.4.0
