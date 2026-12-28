@@ -2605,6 +2605,11 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
         return carried.astype(np.uint8).ravel(), item.shape, bool(mask.any()), True
     if isinstance(item, np.ndarray) and item.dtype == np.bool_:
         return item.astype(np.uint8).ravel(), item.shape, False, item.size > 0
+    if type(item) is np.ndarray and item.dtype.kind in "iuf" and item.size:
+        # An array of numbers can have millions: do not walk through them.
+        if item.dtype.kind != "f" or not np.isnan(item).all():
+            return None
+        return np.full(item.size, 2, dtype=np.uint8), item.shape, True, False
     codes: list[int] = []
     has_null = has_bool = False
 
@@ -2614,10 +2619,13 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
             # An element of an array cell: a masked one is a null.
             node = None if node is np.ma.masked else node[()]
         if isinstance(node, (list, tuple, np.ndarray)):
-            shapes = {walk(child) for child in node}
-            if len(shapes) > 1 or None in shapes:
-                return None
-            inner = shapes.pop() if shapes else ()
+            inner: tuple[int, ...] | None = None
+            for child in node:
+                shape = walk(child)
+                # Stop at the first number: an array can have millions.
+                if shape is None or (inner is not None and shape != inner):
+                    return None
+                inner = shape
             return (len(node), *(inner or ()))
         if isinstance(node, (bool, np.bool_)):
             codes.append(int(node))
