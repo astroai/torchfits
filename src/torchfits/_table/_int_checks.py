@@ -34,7 +34,6 @@ def _check_numeric_coercion(
     scaling: tuple[float, float] | None = None,
     *,
     ascii_table: bool = False,
-    stacklevel: int = 3,
 ) -> Any:
     """Check *arr* against an integer-TFORM column before anything is written.
 
@@ -140,12 +139,14 @@ def _check_numeric_coercion(
     if parts:
         import warnings
 
+        from .._io_engine.quantize import _caller_stacklevel
+
         warnings.warn(
             f"Column '{col_name}' has integer FITS format '{tform}': "
             + " and ".join(parts)
             + ". Cast explicitly to silence this warning.",
             RuntimeWarning,
-            stacklevel=stacklevel,
+            stacklevel=_caller_stacklevel(),
         )
     return None
 

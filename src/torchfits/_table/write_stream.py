@@ -1157,6 +1157,7 @@ class _StreamTableWriter(TableWriter):
 
         from .._io_engine._write_helpers import QuantizeError, _unsigned_table_tform
         from .._io_engine.quantize import (
+            _caller_stacklevel,
             BLANK_CODE,
             _pack_codes,
             parse_table_quantize_spec,
@@ -1205,7 +1206,7 @@ class _StreamTableWriter(TableWriter):
                         "representative batch, or leave the column out of "
                         "quantize=",
                         UserWarning,
-                        stacklevel=4,
+                        stacklevel=_caller_stacklevel(),
                     )
                 params[name] = (
                     packed.scale,
@@ -1307,7 +1308,7 @@ class _StreamTableWriter(TableWriter):
         ):
             raise unwritable_columns_error(prepared)
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
-        _warn_clipped_string_columns(data, schema, stacklevel=5)
+        _warn_clipped_string_columns(data, schema)
         header = self._header
         if self._qparams:
             from .._io_engine.quantize import without_quantized_column_cards

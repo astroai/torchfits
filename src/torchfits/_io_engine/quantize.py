@@ -11,6 +11,7 @@ as a default — it is the failure mode this helper avoids. Torch-only (no numpy
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import sys
@@ -498,7 +499,11 @@ def _caller_stacklevel() -> int:
     frame: Optional[FrameType] = sys._getframe(1)
     level = 1
     prefix = _PACKAGE_DIR + os.sep
-    while frame is not None and frame.f_code.co_filename.startswith(prefix):
+    # contextlib: a generator of torchfits that a "with" statement runs.
+    while frame is not None and (
+        frame.f_code.co_filename.startswith(prefix)
+        or frame.f_code.co_filename == contextlib.__file__
+    ):
         frame = frame.f_back
         level += 1
     return level

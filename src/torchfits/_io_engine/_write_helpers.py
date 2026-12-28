@@ -78,6 +78,7 @@ from ._caller_offset import (
 from ._blank_code import blank_as_stored_code
 from .._errors import TorchFitsError, _ColumnKindError
 from .quantize import (
+    _caller_stacklevel,
     parse_image_quantize_spec,
     parse_table_quantize_spec,
     quantize_int16_robust,
@@ -1844,7 +1845,7 @@ def _without_float_blank(header: Any) -> Any:
             "dropped BLANK from the header of a floating-point image: FITS "
             "allows BLANK only on integer images (NaN marks undefined pixels)",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
     return _without_cards(header, ("BLANK",))
 
@@ -3375,7 +3376,7 @@ def _string_column_width(value: Any) -> Optional[int]:
 
 
 def _warn_clipped_string_columns(
-    data: Dict[str, Any], schema: Optional[Dict[str, Any]], *, stacklevel: int = 3
+    data: Dict[str, Any], schema: Optional[Dict[str, Any]]
 ) -> None:
     """Warn when a string value is longer than its column's schema width.
 
@@ -3416,7 +3417,7 @@ def _warn_clipped_string_columns(
                 f"{clipped} value(s) were silently clipped to fit. "
                 "Shorten values or widen the column to silence.",
                 RuntimeWarning,
-                stacklevel=stacklevel,
+                stacklevel=_caller_stacklevel(),
             )
 
 
@@ -4500,7 +4501,6 @@ def _check_integer_payload(
 
     from ..fits_schema import parse_tform
     from .._table._int_checks import _check_numeric_coercion, _check_vla_integers
-    from .quantize import _caller_stacklevel
 
     info = parse_tform(str(tform))
     code = (info.code or "").upper()
@@ -4550,7 +4550,6 @@ def _check_integer_payload(
             arr,
             str(tform),
             ascii_table=ascii_table,
-            stacklevel=_caller_stacklevel() + 1,
         )
     except ValueError as exc:
         if shifted is None:
@@ -4900,7 +4899,7 @@ def _ascii_table_header(header: Any) -> Any:
         f"dropped {', '.join(str(k) for k in stale)} from the header: ASCII "
         "tables have no TDIM (cell shape) keywords",
         UserWarning,
-        stacklevel=3,
+        stacklevel=_caller_stacklevel(),
     )
     out = Header(header)
     for key in stale:
