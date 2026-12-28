@@ -1,0 +1,278 @@
+# torchfits: fix in imcompress.c, not (yet) upstream.
+#
+# Compressed images that are valid, and that CFITSIO refused or misread: 64-bit
+# integers read as such, ZCMPTYPE = 'NOCOMPRESS', and 4 or 5 dimensions, read or
+# written in one go. Of 6 dimensions most pixels were left out without an error;
+# that is an error now. In float images, the integers of a RICE_1, HCOMPRESS_1 or
+# PLIO_1 tile without ZSCALE were taken for float values, and BSCALE and BZERO were
+# not applied to the tiles that are not quantized, to the zeros of
+# SUBTRACTIVE_DITHER_2, and with ZSCALE and ZZERO keywords. PLIO_1 images other than
+# unsigned 16-bit ones lost 32768 when that is their BZERO.
+#
+# Report draft: extern/patches/UPSTREAM.md §39.
+#
+--- a/imcompress.c
++++ b/imcompress.c
+@@ -3971,8 +3971,24 @@
+     }
+     else
+     {
+-        ffpmsg("only 1D, 2D, or 3D images are currently supported");
+-        return(*status = DATA_COMPRESSION_ERR);
++        /* torchfits: write a complete image in one go, whatever its dimensions */
++        for (ii = 0; ii < naxis; ii++)
++        {
++            if (firstcoord[ii] != 0 || lastcoord[ii] != naxes[ii] - 1)
++            {
++                ffpmsg("only 1D, 2D, or 3D images can be written in part");
++                return(*status = DATA_COMPRESSION_ERR);
++            }
++        }
++
++        for (ii = 0; ii < MAX_COMPRESS_DIM; ii++)
++        {
++            (firstcoord[ii])++;
++            (lastcoord[ii])++;
++        }
++
++        fits_write_compressed_img(fptr, datatype, firstcoord, lastcoord,
++            nullcheck, array, nullval, status);
+     }
+ 
+     return(*status);
+@@ -4501,6 +4517,14 @@
+     if (*status > 0) 
+         return(*status);
+ 
++    /* torchfits: read 64-bit integers as long, where that has the same size */
++    if (sizeof(long) == sizeof(LONGLONG)) {
++        if (datatype == TLONGLONG)
++            datatype = TLONG;
++        else if (datatype == TULONGLONG)
++            datatype = TULONG;
++    }
++
+     if (!fits_is_compressed_image(fptr, status) )
+     {
+         ffpmsg("CHDU is not a compressed image (fits_read_compressed_img)");
+@@ -5185,8 +5209,24 @@
+     }
+     else
+     {
+-        ffpmsg("only 1D, 2D, or 3D images are currently supported");
+-        return(*status = DATA_DECOMPRESSION_ERR);
++        /* torchfits: read a complete image in one go, whatever its dimensions */
++        for (ii = 0; ii < naxis; ii++)
++        {
++            if (firstcoord[ii] != 0 || lastcoord[ii] != naxes[ii] - 1)
++            {
++                ffpmsg("only 1D, 2D, or 3D images can be read in part");
++                return(*status = DATA_DECOMPRESSION_ERR);
++            }
++        }
++
++        for (ii = 0; ii < MAX_COMPRESS_DIM; ii++)
++        {
++            (firstcoord[ii])++;
++            (lastcoord[ii])++;
++        }
++
++        fits_read_compressed_img(fptr, datatype, firstcoord, lastcoord, inc,
++            nullcheck, nullval, array, nullarray, anynul, status);
+     }
+ 
+     return(*status);
+@@ -5330,7 +5370,8 @@
+ {
+     char keyword[FLEN_KEYWORD];
+     char value[FLEN_VALUE];
+-    int ii, tstatus, tstatus2, doffset, oldFormat=0, colNum=0;
++    int ii, tstatus, tstatus2, tstatus3, doffset, oldFormat=0, colNum=0;
++    double zscale;
+     long expect_nrows, maxtilelen, rowFactor;
+ 
+     if (*status > 0)
+@@ -5378,9 +5419,12 @@
+     /* If ZZERO and ZSCALE columns don't exist for floating-point types,
+      assume there is NO quantization.  Treat exactly as if it had ZQUANTIZ='NONE'.
+      This is true regardless of whether or not file has a ZQUANTIZ keyword. */
++    /* torchfits: unless ZSCALE is a keyword, which holds for all the tiles */
+     tstatus=0;
+     tstatus2=0;
++    tstatus3=0;
+     if ((infptr->Fptr->zbitpix < 0) &&
++       (ffgky(infptr, TDOUBLE, "ZSCALE", &zscale, NULL, &tstatus3) > 0) &&
+        (fits_get_colnum(infptr,CASEINSEN,"ZZERO",&colNum,&tstatus)
+ 	      == COL_NOT_FOUND) &&
+        (fits_get_colnum(infptr,CASEINSEN,"ZSCALE",&colNum,&tstatus2)
+@@ -5421,6 +5465,15 @@
+        }
+     }
+ 
++    /* torchfits: these algorithms compress integers, also those of a float image */
++    if ((infptr->Fptr)->quantize_level == NO_QUANTIZE &&
++        ((infptr->Fptr)->compress_type == RICE_1 ||
++         (infptr->Fptr)->compress_type == HCOMPRESS_1 ||
++         (infptr->Fptr)->compress_type == PLIO_1)) {
++        (infptr->Fptr)->quantize_method = NO_DITHER;
++        (infptr->Fptr)->quantize_level = 0;
++    }
++
+     /* get the floating point quantization dithering offset, if present. */
+     /* FITS files produced before October 2009 will not have this keyword */
+     tstatus = 0;
+@@ -6242,6 +6295,7 @@
+             free(cbuf);
+ 
+             /* do byte swapping and null value substitution for the tile of pixels */
++            /* torchfits: BSCALE and BZERO are for all the tiles, quantized or not */
+             /* torchfits: ZBITPIX has decided which of the buffers has the pixels */
+             if (tilebytesize == 4 * tilelen &&
+                 (infptr->Fptr)->zbitpix == FLOAT_IMG) {  /* float pixels */
+@@ -6257,7 +6311,8 @@
+ 		    fnulval = *(float *) nulval;
+   		  }
+ 
+-                  fffr4r4((float *) buffer, (long) tilelen, 1., 0., nullcheck,   
++                  fffr4r4((float *) buffer, (long) tilelen,
++                        (infptr->Fptr)->cn_bscale, (infptr->Fptr)->cn_bzero, nullcheck,   
+                         fnulval, bnullarray, anynul,
+                         (float *) buffer, status);
+                 } else if (datatype == TDOUBLE) {
+@@ -6266,7 +6321,8 @@
+ 		  }
+ 
+                   /* note that the R*4 data are in the tempfloat array in this case */
+-                  fffr4r8((float *) tempfloat, (long) tilelen, 1., 0., nullcheck,   
++                  fffr4r8((float *) tempfloat, (long) tilelen,
++                        (infptr->Fptr)->cn_bscale, (infptr->Fptr)->cn_bzero, nullcheck,   
+                    dnulval, bnullarray, anynul,
+                     (double *) buffer, status);            
+                   free(tempfloat);
+@@ -6288,7 +6344,8 @@
+ 		    fnulval = *(float *) nulval;
+   		  }
+ 
+-                  fffr8r4((double *) tempdouble, (long) tilelen, 1., 0., nullcheck,   
++                  fffr8r4((double *) tempdouble, (long) tilelen,
++                        (infptr->Fptr)->cn_bscale, (infptr->Fptr)->cn_bzero, nullcheck,   
+                         fnulval, bnullarray, anynul,
+                         (float *) buffer, status);
+                   free(tempdouble);
+@@ -6298,7 +6355,8 @@
+ 		    dnulval = *(double *) nulval;
+ 		  }
+ 
+-                  fffr8r8((double *) buffer, (long) tilelen, 1., 0., nullcheck,   
++                  fffr8r8((double *) buffer, (long) tilelen,
++                        (infptr->Fptr)->cn_bscale, (infptr->Fptr)->cn_bzero, nullcheck,   
+                    dnulval, bnullarray, anynul,
+                     (double *) buffer, status);            
+                 } else {
+@@ -6337,7 +6395,10 @@
+     }
+ 
+     /* get linear scaling and offset values, if they exist */
+-    actual_bzero = (infptr->Fptr)->cn_actual_bzero;
++    /* torchfits: only unsigned 16-bit integers are offset, see fffi4i2 below */
++    actual_bzero = (infptr->Fptr)->zbitpix == SHORT_IMG &&
++                   (infptr->Fptr)->cn_bscale == 1. ?
++                   (infptr->Fptr)->cn_actual_bzero : 0.;
+     if ((infptr->Fptr)->cn_zscale == 0) {
+          /* set default scaling, if scaling is not defined */
+          bscale = 1.;
+@@ -6357,6 +6418,10 @@
+           return (*status);
+         }
+ 
++    }
++
++    /* torchfits: also with ZSCALE and ZZERO keywords */
++    if ((infptr->Fptr)->cn_zscale != 0) {
+         /* test if floating-point FITS image also has non-default BSCALE and  */
+ 	/* BZERO keywords.  If so, we have to combine the 2 linear scaling factors. */
+ 	
+@@ -6532,7 +6597,16 @@
+ 
+     /* ************************************************************* */
+     } else if ( ((infptr->Fptr)->compress_type == GZIP_1) ||
+-                ((infptr->Fptr)->compress_type == GZIP_2) ) {
++                ((infptr->Fptr)->compress_type == GZIP_2) ||
++                ((infptr->Fptr)->compress_type == NOCOMPRESS) ) {
++
++        if ((infptr->Fptr)->compress_type == NOCOMPRESS) {
++            /* torchfits: the bytes are the pixels */
++            int *noidata = idata;
++            idata = (int *) cbuf;
++            cbuf = (unsigned char *) noidata;
++            tilebytesize = (size_t) nelemll;
++        } else
+ 
+         /* torchfits: tilebytesize is not set when this fails */
+         if (uncompress2mem_from_mem ((char *)cbuf, (long) nelemll,
+@@ -6803,11 +6877,17 @@
+ 
+          /* use the new dithering algorithm (introduced in July 2009) */
+ 
+-         if (tiledatatype == TINT)
++         if (tiledatatype == TINT) {
+           unquantize_i4r4((long) nrow + (infptr->Fptr)->dither_seed - 1, idata, 
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, tnull,
+            fnulval, bnullarray, anynul,
+             (float *) buffer, status);
++          /* torchfits: a pixel that is exactly 0 in the file has the value BZERO */
++          if ((infptr->Fptr)->quantize_method == SUBTRACTIVE_DITHER_2 && (infptr->Fptr)->cn_bzero != 0.)
++             for (ii = 0; ii < tilelen; ii++)
++                if (idata[ii] == ZERO_VALUE)
++                   ((float *) buffer)[ii] = (float) (infptr->Fptr)->cn_bzero;
++         }
+          else if (tiledatatype == TSHORT)
+           unquantize_i2r4((long) nrow + (infptr->Fptr)->dither_seed - 1, (short *)idata, 
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, (short) tnull,
+@@ -6872,11 +6952,17 @@
+ 	           (infptr->Fptr)->quantize_method == SUBTRACTIVE_DITHER_2) {
+ 
+          /* use the new dithering algorithm (introduced in July 2009) */
+-         if (tiledatatype == TINT)
++         if (tiledatatype == TINT) {
+           unquantize_i4r8((long) nrow + (infptr->Fptr)->dither_seed - 1, idata,
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, tnull,
+            dnulval, bnullarray, anynul,
+             (double *) buffer, status);
++          /* torchfits: a pixel that is exactly 0 in the file has the value BZERO */
++          if ((infptr->Fptr)->quantize_method == SUBTRACTIVE_DITHER_2 && (infptr->Fptr)->cn_bzero != 0.)
++             for (ii = 0; ii < tilelen; ii++)
++                if (idata[ii] == ZERO_VALUE)
++                   ((double *) buffer)[ii] = (double) (infptr->Fptr)->cn_bzero;
++         }
+          else if (tiledatatype == TSHORT)
+           unquantize_i2r8((long) nrow + (infptr->Fptr)->dither_seed - 1, (short *)idata,
+ 	   tilelen, bscale, bzero, (infptr->Fptr)->quantize_method, nullcheck, (short) tnull,
+@@ -7245,6 +7331,13 @@
+     if (*status > 0)
+         return(*status);
+ 
++    /* torchfits: the loops below would leave out most of the pixels */
++    if (ndim > 5)
++    {
++        ffpmsg("compressed images can have at most 5 dimensions (imcomp_copy_overlap)");
++        return(*status = BAD_DIMEN);
++    }
++
+     for (ii = 0; ii < MAX_COMPRESS_DIM; ii++)
+     {
+         /* set default values for higher dimensions */
+@@ -7482,6 +7575,13 @@
+     if (*status > 0)
+         return(*status);
+ 
++    /* torchfits: the loops below would leave out most of the pixels */
++    if (ndim > 5)
++    {
++        ffpmsg("compressed images can have at most 5 dimensions (imcomp_merge_overlap)");
++        return(*status = BAD_DIMEN);
++    }
++
+     for (ii = 0; ii < MAX_COMPRESS_DIM; ii++)
+     {
+         /* set default values for higher dimensions */

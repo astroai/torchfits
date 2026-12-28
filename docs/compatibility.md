@@ -80,6 +80,13 @@ results differ:
   never set.
 - A gzip-compressed `int64` image with a `BSCALE` or `BZERO` has its values.
   1.4.1 returned pixels that were never set.
+- Compressed images of 64-bit integers, of 4 or 5 dimensions, and with
+  `ZCMPTYPE = 'NOCOMPRESS'` can be read, and 4 or 5 dimensions can be written. 1.4.1
+  raised an error for them.
+- Some compressed float images have other values, because 1.4.1 read them wrongly:
+  those that astropy wrote with `RICE_1` and `quantize_level=0`, which came back as
+  values near 1e-43, and those with a `BSCALE` or `BZERO`, which was not applied to
+  every tile.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

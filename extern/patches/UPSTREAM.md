@@ -67,6 +67,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 36 | HCOMPRESS: a tile with more bit planes than a value has bits | `cfitsio-4.8.0-hdecompress-too-many-planes.patch` | undefined behaviour, wrong pixels without an error |
 | 37 | The size of a tile's pixels is not compared with the size of the tile | `cfitsio-4.8.0-ztile-size.patch` | heap overflow, crash, uninitialised pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 38 | The tile cache ignores the null value, the scaling and the null flags | `cfitsio-4.8.0-ztiles-cached.patch` | wrong pixels without an error, crash |
+| 39 | Valid compressed images that are refused or misread | `cfitsio-4.8.0-zvalid-tiles.patch` | wrong pixels without an error, uninitialised pixels, errors |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1909,3 +1910,38 @@ patched: all checks passed
 
 **Suggested fix.** Keep the null check, the null value and `cn_bscale` and
 `cn_bzero` with the cached tiles, and drop them when a read has others.
+
+## 39. Valid compressed images that are refused or misread
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zvalid-tiles.patch`.
+
+**Symptom.** Found by comparing reads of images that astropy 7 compressed. Refused:
+
+- `ZBITPIX = 64`, read as `TLONGLONG` or `TULONGLONG`: `BAD_DATATYPE` (410). `TLONG`
+  works where `long` has 64 bits.
+- `ZCMPTYPE = 'NOCOMPRESS'` with the pixels in `COMPRESSED_DATA`:
+  `DATA_DECOMPRESSION_ERR` (414). `imcomp_write_nocompress_tile()` puts them in
+  `UNCOMPRESSED_DATA`, and those are read.
+- `fits_read_img()` and `fits_write_img()` of an image of 4 or more dimensions: 414
+  and 413. `fits_read_subset()` reads the same image.
+
+Wrong pixels without an error:
+
+- 6 dimensions: `imcomp_copy_overlap()` and `imcomp_merge_overlap()` loop over 5, so
+  `fits_read_subset()` leaves the other pixels of its array as they were.
+- A float image without `ZSCALE` and `ZZERO`, compressed with `RICE_1`, `HCOMPRESS_1` or
+  `PLIO_1`: the integers of the tile pass for `float` values (87 reads as 1.2e-43).
+  astropy writes such files for `quantize_level=0`.
+- A float image with `ZSCALE` and `ZZERO` keywords instead of columns: the same.
+- A float image with `BSCALE` or `BZERO`: not applied to the tiles in
+  `GZIP_COMPRESSED_DATA`, which are those that could not be quantized, nor with `ZSCALE` and
+  `ZZERO` keywords. In `SUBTRACTIVE_DITHER_2`, a pixel that is exactly 0 in the file reads
+  as 0 and not as `BZERO`.
+- `PLIO_1` with `BZERO = 32768`: 32768 is taken off for every type and `BSCALE`, and not
+  only for unsigned 16-bit integers.
+
+**Reproducer.** The tests from `test_compressed_int64_image` to
+`test_scaled_plio_image` in `tests/test_cfitsio_backports.py`.
+
+**Suggested fix.** As in the patch. For 6 dimensions it returns `BAD_DIMEN`; a sixth
+loop would read them.

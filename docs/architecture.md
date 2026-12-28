@@ -777,7 +777,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 39 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 40 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes, and
 `extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
@@ -828,6 +828,9 @@ it as loaded, so a read retried after the error returned whatever the buffer
 held without an error, and a write into the record wrote those bytes over it.
 `ztiles-cached` keeps the cache of decompressed tiles from giving a read the
 null value or the scaling of the read before it.
+`zvalid-tiles` reads the compressed images that CFITSIO refused or misread:
+64-bit integers, 4 or 5 dimensions, tiles stored as they are, and float images
+that have a `BSCALE` or tiles of plain integers.
 
 **Writes:** `flush-write-error` makes `ffflsh()` report a failed system
 flush. The disk driver writes through `fwrite()`, so a full disk or a

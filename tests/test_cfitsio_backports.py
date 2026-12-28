@@ -394,6 +394,142 @@ def test_compressed_int64_image_with_a_scale(tmp_path: Path) -> None:
     assert image.tolist() == [[3 + i / 2 for i in range(40)]]
 
 
+def _read_tile(tmp_path: Path, content: bytes) -> torch.Tensor:
+    path = tmp_path / "tile.fits"
+    path.write_bytes(content)
+    return torchfits.read(str(path), hdu=1)
+
+
+@pytest.mark.parametrize("bzero", [0, 2**63])
+def test_compressed_int64_image(tmp_path: Path, bzero: int) -> None:
+    """zvalid-tiles: "illegal datatype code value"."""
+    pixels = (np.arange(40) - 20 + 2**60).astype(">i8")
+    content = _image_of_one_tile("COMPRESSED_DATA", 64, *_gzipped(pixels), BZERO=bzero)
+    image = _read_tile(tmp_path, content)
+    assert image.dtype == (torch.uint64 if bzero else torch.int64)
+    assert image.tolist() == [[bzero + 2**60 + i - 20 for i in range(40)]]
+
+
+@pytest.mark.parametrize("dtype", [">i1", ">i2", ">i4", ">i8", ">f4", ">f8"])
+def test_nocompress_tile(tmp_path: Path, dtype: str) -> None:
+    """zvalid-tiles: "error uncompressing image"."""
+    data = _PIXELS[:40].astype(dtype).tobytes()
+    bitpix = np.dtype(dtype).itemsize * (-8 if "f" in dtype else 8)
+    content = _image_of_one_tile(
+        "COMPRESSED_DATA", bitpix, len(data), data, ZCMPTYPE="'NOCOMPRESS'"
+    )
+    assert _read_tile(tmp_path, content).tolist() == [list(range(40))]
+
+
+@pytest.mark.parametrize("compress", ["RICE_1", "GZIP_2", "HCOMPRESS_1"])
+@pytest.mark.parametrize("shape", [(3, 2, 9, 10), (2, 3, 2, 9, 10)])
+def test_compressed_image_of_many_dimensions(
+    tmp_path: Path, compress: str, shape: tuple[int, ...]
+) -> None:
+    """zvalid-tiles: "only 1D, 2D, or 3D images are currently supported"."""
+    path = tmp_path / "cube.fits"
+    image = torch.arange(int(np.prod(shape)), dtype=torch.int32).reshape(shape)
+    tile = (
+        (*[1] * (len(shape) - 2), 5, 7) if compress != "GZIP_2" else (2,) * len(shape)
+    )
+    torchfits.write(path, image, compress=compress, tile_shape=tile)
+    assert torch.equal(torchfits.read(path, hdu=1), image)
+
+
+def test_compressed_image_of_six_dimensions_raises(tmp_path: Path) -> None:
+    """zvalid-tiles: only the first pixel of each tile along the last axis was
+    read or written."""
+    path = tmp_path / "cube.fits"
+    with pytest.raises(RuntimeError, match="illegal number of dimensions"):
+        torchfits.write(path, torch.zeros(2, 2, 2, 2, 2, 3), compress="GZIP_1")
+    axes = {f"ZNAXIS{i}": 2 for i in range(1, 6)} | {"ZNAXIS6": 3}
+    tiles = {f"ZTILE{i}": 2 for i in range(1, 6)} | {"ZTILE6": 3}
+    data = _gzipped(_PIXELS[:96])
+    path.write_bytes(
+        _image_of_one_tile("COMPRESSED_DATA", -32, *data, ZNAXIS=6, **axes, **tiles)
+    )
+    with pytest.raises(RuntimeError, match="illegal number of dimensions"):
+        torchfits.read(path, hdu=1)
+
+
+@pytest.mark.parametrize("compress", ["RICE_1", "HCOMPRESS_1", "PLIO_1"])
+def test_integer_tiles_of_a_float_image(tmp_path: Path, compress: str) -> None:
+    """zvalid-tiles: astropy writes these for ``quantize_level=0``. The integers
+    were read as the bytes of float32 values."""
+    path = tmp_path / "integers.fits"
+    image = torch.arange(100, dtype=torch.int32).reshape(10, 10)
+    torchfits.write(path, image, compress=compress)
+    content = path.read_bytes()
+    card = b"ZBITPIX =                   32"
+    assert content.count(card) == 1
+    read = _read_tile(tmp_path, content.replace(card, card.replace(b" 32", b"-32")))
+    assert read.dtype == torch.float32
+    assert torch.equal(read, image.float())
+
+
+_ZEROS = np.array([-2147483646, 7] * 20, dtype=">i4")  # 0 in SUBTRACTIVE_DITHER_2
+
+
+@pytest.mark.parametrize(
+    ("column", "data", "keywords", "first", "second"),
+    [
+        # A tile that could not be quantized, next to others that were:
+        ("GZIP_COMPRESSED_DATA", _PIXELS[:40], {"BSCALE": 2, "BZERO": 5}, 5, 7),
+        ("GZIP_COMPRESSED_DATA", _PIXELS[:40].astype(">f8"), {"BSCALE": 2}, 0, 2),
+        # One scale for all the tiles:
+        (
+            "COMPRESSED_DATA",
+            _PIXELS[:40].astype(">i4"),
+            {"ZSCALE": 0.5, "ZZERO": 3},
+            3,
+            3.5,
+        ),
+        # Pixels that are exactly 0 in the file:
+        (
+            "COMPRESSED_DATA",
+            _ZEROS,
+            {
+                "ZSCALE": 1e-9,
+                "ZZERO": 1,
+                "ZQUANTIZ": "'SUBTRACTIVE_DITHER_2'",
+                "ZDITHER0": 1,
+                "BZERO": 5,
+            },
+            5,
+            6,
+        ),
+    ],
+    ids=["float32", "float64", "keywords", "zeros"],
+)
+def test_scale_of_compressed_float_tiles(
+    tmp_path: Path,
+    column: str,
+    data: np.ndarray,
+    keywords: dict,
+    first: float,
+    second: float,
+) -> None:
+    """zvalid-tiles: the scale was not applied to some of the pixels."""
+    bitpix = -64 if data.itemsize == 8 else -32
+    image = _read_tile(
+        tmp_path, _image_of_one_tile(column, bitpix, *_gzipped(data), **keywords)
+    )
+    assert image[0, :2].tolist() == pytest.approx([first, second])
+
+
+def test_scaled_plio_image(tmp_path: Path) -> None:
+    """zvalid-tiles: 32768 was taken off, as for unsigned 16-bit integers."""
+    path = tmp_path / "plio.fits"
+    image = torch.arange(100, dtype=torch.uint8).reshape(10, 10)
+    header = {"QSCALE": 2.0, "QZERO": 32768.0}
+    torchfits.write(path, image, header=header, compress="PLIO_1")
+    content = path.read_bytes()
+    content = content.replace(b"QSCALE  ", b"BSCALE  ").replace(
+        b"QZERO   ", b"BZERO   "
+    )
+    assert torch.equal(_read_tile(tmp_path, content), 2.0 * image + 32768)
+
+
 @pytest.mark.parametrize(
     "content",
     [
