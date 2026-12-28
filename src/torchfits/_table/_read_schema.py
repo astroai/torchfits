@@ -385,7 +385,7 @@ def _arrow_type_from_tform(
         # TFORM 'rA' is one r-character string per row: the repeat is the
         # character width, not a vector length, so this is always a scalar
         # string/bytes value (the data path decodes each row to one string).
-        return pa.utf8() if decode_bytes else pa.binary(max(int(repeat), 1))
+        return pa.utf8() if decode_bytes else pa.binary(int(repeat) or -1)
     if code in ("C", "M"):
         # Complex columns (C/M) have no scalar Arrow equivalent that matches
         # the data path (complex64/complex128); returning a float type here
@@ -397,7 +397,7 @@ def _arrow_type_from_tform(
         return None
     if repeat == 1:
         return base
-    return pa.list_(base, repeat)
+    return pa.list_(base, repeat or -1)  # no fixed-size list has 0 values
 
 
 def _ascii_field_code(tform: str) -> str | None:
@@ -461,7 +461,7 @@ def _column_arrow_type(
     if ascii_table:
         # The native reader's test (ensure_column_scale), exact.
         return pa.float64() if tscal != 1.0 or tzero != 0.0 else arrow_type
-    is_list = pa.types.is_fixed_size_list(arrow_type)
+    is_list = pa.types.is_fixed_size_list(arrow_type) or pa.types.is_list(arrow_type)
     if tscal != 1.0:
         # The native reader's test, exact as CFITSIO's: a TSCAL near 1 scales
         # (uint16 under TSCAL = 1.000001 cast its float64 values).
@@ -472,7 +472,8 @@ def _column_arrow_type(
         new_elem = pa.float64()
     else:
         return arrow_type
-    return pa.list_(new_elem, arrow_type.list_size) if is_list else new_elem
+    size = getattr(arrow_type, "list_size", -1)
+    return pa.list_(new_elem, size) if is_list else new_elem
 
 
 def _reader_column_list(header: Any) -> list[str]:

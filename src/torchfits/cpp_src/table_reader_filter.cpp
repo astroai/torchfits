@@ -303,6 +303,10 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
             throw std::runtime_error(
                 "VLA columns not supported for mmap filtered reads: " + col.name);
         }
+        if (col.repeat == 0) {
+            throw std::runtime_error(
+                "Zero-width columns not supported for mmap filtered reads: " + col.name);
+        }
     }
 
     // Hints: sequential access pattern for kernel prefetch

@@ -247,20 +247,17 @@ void TableReader::analyze_table() {
              throw std::runtime_error(
                  "Invalid table geometry for column " + std::string(ttype) +
                  ": " + std::string(err_msg));
-        }              // A repeat of 0 is legal in a TFORM and astropy reads such a column
-          // as zero-width (shape (nrows, 0)). It must not reach the read
-          // paths: col.repeat drives the element count, so a zero-repeat
-          // column reads a cell count of 0 from a row that does contain
-          // neighbouring columns' bytes, and torchfits then returns another
-          // column's data under this column's name. extract_column_data
-          // already rejects repeat <= 0; rejecting it here too makes the
-          // two agree and fails at open time rather than mid-read.
-          if (repeat_long <= 0 ||
-              repeat_long > static_cast<long>(std::numeric_limits<int>::max())) {
-              throw std::runtime_error(
-                  std::string("TFORM repeat count must be positive for column ") +
-                  ttype + " (got " + std::to_string(repeat_long) + ")");
-          }
+        }
+        // A repeat of 0 is legal: a column without bytes in the row, such as
+        // the '0A' of an empty string. read_columns() gives it as (nrows, 0);
+        // no other path may read its cell, which is that of the next column.
+        const bool zero_width = repeat_long == 0 && typecode > 0 && !is_ascii_;
+        if ((repeat_long <= 0 && !zero_width) ||
+            repeat_long > static_cast<long>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error(
+                std::string("TFORM repeat count must be positive for column ") +
+                ttype + " (got " + std::to_string(repeat_long) + ")");
+        }
         col.repeat = static_cast<int>(repeat_long);
         col.name = std::string(ttype);
         col.width = 1;  // Will be set based on type
@@ -455,6 +452,9 @@ void TableReader::analyze_table() {
             }
             const std::string geometry =
                 "Invalid table geometry for column " + col.name;
+            if (zero_width) {
+                col.repeat = 0;  // CFITSIO gives a '0A' column a width of 1
+            }
             if (is_ascii_) {
                 col.storage_bytes = internal::checked_nonnegative_cast<long>(
                     width_long, geometry + " width");
@@ -466,7 +466,8 @@ void TableReader::analyze_table() {
                     static_cast<long>(col.width), static_cast<long>(col.repeat),
                     geometry + " storage");
             }
-            if (col.width <= 0 || col.repeat <= 0 || col.storage_bytes <= 0) {
+            if (!zero_width &&
+                (col.width <= 0 || col.repeat <= 0 || col.storage_bytes <= 0)) {
                 throw std::runtime_error(geometry + ": non-positive width or repeat");
             }
         }

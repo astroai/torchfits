@@ -143,6 +143,9 @@ std::vector<std::pair<std::string, native::Tensor>> TableReader::read_columns_mm
         if (col.type == FITSColumnType::VARIABLE) {
             throw TableReaderUnsupported("VLA columns not supported for mmap");
         }
+        if (col.repeat == 0) {
+            throw TableReaderUnsupported("Zero-width columns not supported for mmap");
+        }
         if (col.type == FITSColumnType::BIT) {
             // BIT columns are read as uint8 from mmap; converted to bool below.
         }
@@ -465,6 +468,9 @@ void TableReader::update_rows_mmap(nb::dict tensor_dict, long start_row, long nu
         ensure_column_scale(static_cast<int>(col - columns_.data()));
         if (col->type == FITSColumnType::VARIABLE) {
             throw std::runtime_error("VLA columns not supported for mmap updates");
+        }
+        if (col->repeat == 0) {
+            throw std::runtime_error("Column " + name + " has zero elements per row");
         }
         if (col->scaled) {
             throw std::runtime_error("Scaled columns not supported for mmap updates");

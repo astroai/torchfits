@@ -87,6 +87,9 @@ results differ:
   those that astropy wrote with `RICE_1` and `quantize_level=0`, which came back as
   values near 1e-43, and those with a `BSCALE` or `BZERO`, which was not applied to
   every tile.
+- A table that has a column without elements (`TFORMn = '0A'`) can be read. That
+  column is an `(n, 0)` tensor, or empty strings or lists in Arrow. 1.4.1 raised an
+  error for every read of the table, also for its other columns.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

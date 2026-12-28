@@ -304,7 +304,7 @@ def _uint8_matrix_to_fixed_bool_list(pa: Any, value: "np.ndarray") -> Any:
         return _pa_array(pa, arr.astype(np.bool_, copy=False))
     width = int(arr.shape[1])
     if width <= 0:
-        return _pa_array(pa, [[] for _ in range(int(arr.shape[0]))])
+        return _pa_array(pa, [[]] * len(arr), type=pa.list_(pa.bool_()))
     values = _pa_array(pa, arr.astype(np.bool_, copy=False).reshape(-1))
     if width == 1:
         # Repeat-1 bit columns map to scalar booleans.
@@ -444,6 +444,9 @@ def _numpy_to_arrow_array(
                 values = _numpy_buffer_to_arrow(pa, flat)
                 if values is None:
                     values = _pa_array(pa, flat)
+        if arr.shape[1] == 0:
+            # A column of repeat 0; Arrow has no fixed-size list of 0 values.
+            return _pa_array(pa, [[]] * len(arr), type=pa.list_(values.type))
         return pa.FixedSizeListArray.from_arrays(values, int(arr.shape[1]))
     return _pa_array(pa, arr.tolist())
 
