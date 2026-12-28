@@ -90,7 +90,7 @@ def evaluate_where(ast: tuple[Any, ...], data: Mapping[str, Any]) -> np.ndarray:
             if operator == "!=":
                 return np.asarray([value is not None for value in values], dtype=bool)
             raise ValueError("NULL comparisons only support == and !=")
-        operators = {
+        operators: dict[str, np.ufunc] = {
             "==": np.equal,
             "!=": np.not_equal,
             ">": np.greater,
