@@ -296,8 +296,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip wheel setuptools
           pip install "torch$TORCH_TESTED_PIN" --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy pytest nanobind scikit-build-core psutil pyarrow
-          pip install "pyarrow>=26" "polars>=1.43.2" "duckdb>=1.5.5" "mypy>=2.4.1"
+          # mypy and the types of NumPy are fixed here: a new release of either
+          # can fail the type check of code that has not changed.
+          pip install "numpy==2.6.*" "mypy==2.5.*"
+          pip install pytest nanobind scikit-build-core psutil pyarrow
+          pip install "pyarrow>=26" "polars>=1.43.2" "duckdb>=1.5.5"
           pip install -e . --no-build-isolation
       - name: Mypy type check
         run: mypy src/torchfits
