@@ -977,9 +977,10 @@ bool sync_meta_to_version(const std::shared_ptr<SharedReadMeta>& meta, const Fil
     // Re-validate now; only a path that names exactly the opened version may
     // take it over.
     if (meta->stat_base.empty()) return false;
+    // The stat is done under the lock: an older answer must not replace a newer one.
+    std::unique_lock<std::shared_mutex> lock(meta->mutex);
     struct stat st {};
     if (::stat(meta->stat_base.c_str(), &st) != 0 || file_version_of(st) != opened) return false;
-    std::unique_lock<std::shared_mutex> lock(meta->mutex);
     if (!(meta->has_stat && meta->version == opened)) {
         reset_cached_metadata(meta);
         meta->has_stat = true;
@@ -1476,6 +1477,12 @@ void invalidate_shared_meta_for_path(const std::string& filename) {
 }
 
 void forget_other_versions(const std::string& path, const FileVersion& version) {
+    {
+        // A thread that resolved the name before `version` got it, and has not
+        // stored the answer yet, must not store it over the one checked below.
+        std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
+        ++g_resolved_names_generation;
+    }
     {
         const auto meta = get_shared_meta_for_path(path);
         std::shared_lock<std::shared_mutex> lock(meta->mutex);

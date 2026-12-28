@@ -70,6 +70,10 @@ that change.
 
   A read of several HDUs, of an HDU by name, of data with their header or with
   `where=` could join the header of one version with the data of the other.
+- io: Keep a scan to its file when a link goes to another one
+
+  With a symbolic link that another program kept changing, a scan could go on
+  with rows of the file that the link had named before.
 - io: Keep open files, datasets and commands to one version of a file
 - errors: Say where the image is when a cutout or a dataset gets no image
 

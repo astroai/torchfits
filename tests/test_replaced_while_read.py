@@ -21,11 +21,11 @@ SECONDS = 0.5
 # Gives one name to different files every few milliseconds. A file has the name
 # again after more than 10 ms, so that its times or those of a link to it differ.
 REPLACE = """
-import itertools, os, random, sys, time
+import itertools, os, random, shutil, sys, time
 name, *files = sys.argv[1:]
 # macOS can answer "Invalid argument" to a program that opens a symbolic link at
 # the moment when it is replaced.
-link = os.link if sys.platform == "darwin" else os.symlink
+link = shutil.copyfile if sys.platform == "darwin" else os.symlink
 for file in itertools.cycle(files):
     link(file, name + ".new")
     os.replace(name + ".new", name)
@@ -170,6 +170,47 @@ def test_a_scan_of_a_file_that_is_replaced(tmp_path, scan, where):
     )
     os.replace(path + ".new", path)
     assert [int(v) for batch in batches for v in batch["a"].tolist()] == [3] * 115
+
+
+@pytest.mark.parametrize(
+    "scan, function",
+    [
+        ("scan", "read_fits_table_filtered_raw"),
+        ("scan_torch", "read_fits_table_filtered"),
+    ],
+)
+def test_a_link_that_names_another_file_during_one_batch(
+    tmp_path, monkeypatch, scan, function
+):
+    """The link names the file of the scan again when the batch has been read."""
+    import torchfits._C as cpp
+
+    path = str(tmp_path / "now.fits")
+    for v in (1, 3):
+        _write_table(str(tmp_path / f"{v}.fits"), v)
+    os.symlink("1.fits", path)
+
+    def name(v):
+        time.sleep(0.02)  # the time of a link can have steps of 10 ms
+        os.symlink(f"{v}.fits", path + ".new")
+        os.replace(path + ".new", path)
+
+    batches = getattr(torchfits.table, scan)(
+        path, hdu=1, columns=["a"], batch_size=10, where="a >= 0"
+    )
+    assert set(next(batches)["a"].tolist()) == {1}
+    read = getattr(cpp, function)
+
+    def read_the_other(*args, **kwargs):
+        name(3)
+        try:
+            return read(*args, **kwargs)
+        finally:
+            name(1)
+
+    monkeypatch.setattr(cpp, function, read_the_other)
+    with pytest.raises(RuntimeError, match="replaced on disk"):
+        next(batches)
 
 
 # ---- images ----------------------------------------------------------------

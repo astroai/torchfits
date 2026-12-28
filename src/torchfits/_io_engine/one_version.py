@@ -40,6 +40,12 @@ class File(NamedTuple):
     link: tuple[int, ...]
 
 
+def _link(found: os.stat_result) -> tuple[int, ...]:
+    if stat.S_ISLNK(found.st_mode):
+        return (found.st_ino, found.st_ctime_ns)
+    return ()
+
+
 def file_of(path: Any) -> File | None:
     """The file that *path* names now, or None (a URL, no file)."""
     if not isinstance(path, (str, os.PathLike)):
@@ -49,9 +55,8 @@ def file_of(path: Any) -> File | None:
         return None
     try:
         found = os.lstat(target)
-        link: tuple[int, ...] = ()
-        if stat.S_ISLNK(found.st_mode):
-            link = (found.st_ino, found.st_ctime_ns)
+        link = _link(found)
+        if link:
             found = os.stat(target)
     except (OSError, ValueError):
         return None
@@ -131,7 +136,8 @@ def of_one_version_by_name(read: Callable[P, T]) -> Callable[P, T]:
 def kept_file(path: str) -> Iterator[Callable[[], None]]:
     """Yield a check for reads that open *path* again for every batch.
 
-    It raises when *path* names another file than at the start. The file is held
+    It raises when *path* names another file than at the start, or is another link:
+    a batch between two links to the file can be of a third one. The file is held
     open, so that no new one gets its inode. Changes in place are allowed.
     """
     target = _stat_target(path)
@@ -141,9 +147,13 @@ def kept_file(path: str) -> Iterator[Callable[[], None]]:
     descriptor = _posix.open(target, os.O_RDONLY)
     try:
         file = os.fstat(descriptor)
+        link = _link(os.lstat(target))
 
         def check() -> None:
-            if not os.path.samestat(file, os.stat(target)):
+            if (
+                not os.path.samestat(file, os.stat(target))
+                or _link(os.lstat(target)) != link
+            ):
                 raise RuntimeError(
                     f"{path}: the file was replaced on disk after the scan "
                     "started; scan it again to read the current file"
