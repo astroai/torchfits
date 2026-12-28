@@ -332,6 +332,31 @@ def test_parameters_before_the_pixels_whose_size_overflows(tmp_path: Path) -> No
         torchfits.read(str(path), hdu=1)
 
 
+def test_unsigned_keyword_value_out_of_range() -> None:
+    """unsigned-range-message: the message about the value was longer than its
+    buffer. torchfits does not call the function, so this calls the library."""
+    script = """
+import ctypes, pathlib, torchfits._C
+(library,) = pathlib.Path(torchfits._C.__file__).parent.glob("*torchfits_core.*")
+cfitsio = ctypes.CDLL(str(library))
+value, status = ctypes.c_ulonglong(), ctypes.c_int()
+cfitsio.ffc2ujj(b"1234567890" * 3, ctypes.byref(value), ctypes.byref(status))
+message = ctypes.create_string_buffer(81)
+print(status.value)
+while cfitsio.ffgmsg(message):
+    print(message.value.decode())
+"""
+    run = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines() == [
+        "412",
+        "Range Error in ffc2ujj converting string to unsigned longlong int: "
+        "1234567890123",
+    ]
+
+
 def _image_of_one_tile(
     column: str, bitpix: int, count: int, data: bytes, **keywords: object
 ) -> bytes:

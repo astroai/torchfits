@@ -777,7 +777,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 40 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 41 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes, and
 `extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
@@ -804,7 +804,9 @@ re-vendored (git checkout) or refused by the build.
   of huge or all-null tiles, and the good-pixel count those depend on);
 - headers: `image-naxis-cache` (`NAXIS` above 99), `getkey-naxes-status` (a
   non-integer `NAXIS1`/`NAXIS2` left `TFIELDS` uninitialised),
-  `unit-size-overflow` (the size of a data unit did not fit in 64 bits);
+  `unit-size-overflow` (the size of a data unit did not fit in 64 bits),
+  `unsigned-range-message` (the error for a value too large for 64 bits was longer
+  than its buffer; torchfits does not call this function);
 - the IRAF `.imh` converter CFITSIO runs for names such as `x.imh[0]`:
   `iraffits-header-limits` (long paths, long headers) and
   `iraffits-terminate-card` (an unterminated card copy);

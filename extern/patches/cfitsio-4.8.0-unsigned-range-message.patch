@@ -1,0 +1,20 @@
+# torchfits: fix in fitscore.c, not (yet) upstream.
+#
+# ffc2ujj() puts a message of 67 characters and up to 23 characters of the
+# keyword value into a buffer of 81 bytes when the value does not fit in an
+# unsigned 64-bit integer: up to 10 bytes from the file were written past the
+# end of the buffer. 13 characters of the value fit.
+#
+# Report draft: extern/patches/UPSTREAM.md §40.
+#
+--- a/fitscore.c
++++ b/fitscore.c
+@@ -9649,7 +9649,7 @@
+     if (errno == ERANGE)
+     {
+         strcpy(msg,"Range Error in ffc2ujj converting string to unsigned longlong int: ");
+-        strncat(msg,cval,23);
++        strncat(msg,cval,13);
+         ffpmsg(msg);
+ 
+         *status = NUM_OVERFLOW;

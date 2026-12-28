@@ -68,6 +68,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 37 | The size of a tile's pixels is not compared with the size of the tile | `cfitsio-4.8.0-ztile-size.patch` | heap overflow, crash, uninitialised pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 38 | The tile cache ignores the null value, the scaling and the null flags | `cfitsio-4.8.0-ztiles-cached.patch` | wrong pixels without an error, crash |
 | 39 | Valid compressed images that are refused or misread | `cfitsio-4.8.0-zvalid-tiles.patch` | wrong pixels without an error, uninitialised pixels, errors |
+| 40 | The message about a keyword value too large for an unsigned 64-bit integer | `cfitsio-4.8.0-unsigned-range-message.patch` | stack overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1945,3 +1946,20 @@ Wrong pixels without an error:
 
 **Suggested fix.** As in the patch. For 6 dimensions it returns `BAD_DIMEN`; a sixth
 loop would read them.
+
+## 40. The message about a value too large for an unsigned 64-bit integer
+
+**Patch:** `extern/patches/cfitsio-4.8.0-unsigned-range-message.patch`
+
+**Symptom.** `ffc2ujj()` puts 67 characters of text and `strncat(msg, cval, 23)`
+into `char msg[81]`. A value that does not fit has at least 20 digits, so 7 to 10
+bytes of the header are written past the end of the buffer. `ffgkyujj()` and
+`fits_read_key()` with `TULONG` or `TULONGLONG` get there. torchfits reads no
+keyword that way, but `libtorchfits_core` exports the function.
+
+**Reproducer.** `test_unsigned_keyword_value_out_of_range` in
+`tests/test_cfitsio_backports.py`. A build with `-D_FORTIFY_SOURCE=2` stops with
+"buffer overflow detected".
+
+**Suggested fix.** Copy 13 characters of the value. `ffc2ii()` and `ffc2jj()` have
+shorter texts, and the 25 and 23 characters they copy fit.
