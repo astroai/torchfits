@@ -100,6 +100,12 @@ that change.
   string column with several texts in each cell. A masked text was written with
   what the mask hides, or blanked the others of its row, and `replace_column`
   cut texts that are wider than those before.
+- table: Keep the places of shorter texts in a later batch
+
+  `table.writer` laid out each batch of a column with several texts in each cell
+  by its own longest text, so that `['x', 'y', 'zz']` after wider texts read as
+  `['x y ', 'zz', '']`. A batch with another number of texts raises
+  `ValueError`.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

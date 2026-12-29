@@ -468,13 +468,14 @@ def shape_cells_for_write(
 
 def _string_cells_dim(name: str, value: Any, meta: Mapping[str, Any]) -> Optional[str]:
     """The ``dim`` that fits string cells *value* (``(nrows, *cell)``) to
-    the ``rA`` format of schema entry *meta* when the elements at their
-    declared width do not fit it: ``r // prod(cell)`` characters each, the
-    width every element then gets; None when they fit, or without such a
+    the ``rA`` format of schema entry *meta* when it does not have as many
+    characters as the elements at their declared width: ``r // prod(cell)``
+    characters each, the width every element then gets; None without such a
     format. Elements longer than that raise ``ValueError``, as numeric cells
     the format's repeat does not hold do: the cells were written with a
     TDIM wider than the format (``(4,2)`` under ``4A``), so every element
-    past the first was lost."""
+    past the first was lost. Under a TDIM of less than the format, a later
+    batch (``table.writer``) had no room for its longer texts."""
     import numpy as np
 
     fmt = meta.get("format", meta.get("tform"))
@@ -486,7 +487,7 @@ def _string_cells_dim(name: str, value: Any, meta: Mapping[str, Any]) -> Optiona
     arr = np.asarray(value)
     shape = tuple(int(d) for d in arr.shape[1:])
     count = math.prod(shape)
-    if count == 0 or info.repeat >= count * _string_width(arr):
+    if count == 0 or info.repeat == count * _string_width(arr):
         return None
     each = info.repeat // count
     if arr.dtype.kind == "O":

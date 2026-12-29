@@ -1458,9 +1458,7 @@ class _StreamTableWriter(TableWriter):
                             )
                     cols[name] = _cast_vla_cells(value, want[1])
 
-        from ._cell_shape import flatten_cells
-
-        cols = {name: flatten_cells(name, value)[0] for name, value in cols.items()}
+        cols = {name: self._flat_cells(name, value) for name, value in cols.items()}
         # The first batch's schema and the header's TZEROn: a caller's TZERO
         # stores every batch alike. Looked up again per batch, a header of
         # many cards was searched for every batch.
@@ -1476,6 +1474,21 @@ class _StreamTableWriter(TableWriter):
         for name, width in self._widths.items():
             self._check_strings(name, data[name], width)
         self._native.write_rows(data, nulls)
+
+    def _flat_cells(self, name: str, value: Any) -> Any:
+        """The cells of *value* under the ``TDIM`` that the first batch gave the
+        column. Cells of another shape, or shorter texts, were stored by their
+        own: their elements came to be in other places of the cell."""
+        from ._cell_shape import flatten_cells
+
+        meta = (self._schema or {}).get(name) or {}
+        try:
+            return flatten_cells(name, value, meta.get("dim", meta.get("tdim")))[0]
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}. The first batch fixed the layout: pass "
+                f"schema={{{name!r}: {{'format': ..., 'dim': ...}}}} for another"
+            ) from None
 
     def _check_strings(self, name: str, values: list[str], width: int) -> None:
         longest = 0

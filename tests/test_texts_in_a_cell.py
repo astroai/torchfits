@@ -256,3 +256,49 @@ def test_what_a_mask_hides_is_not_written(path, tmp_path, write):
         name = "z"
         table.insert_column(path, "z", MASKED, hdu=1)
     assert texts_of(path, name) == [["m", "", "oooo"], ["p", "", "q"]]
+
+
+# --- tables written in batches -----------------------------------------------
+
+
+def _write_batches(path, *batches, schema=None):
+    with table.writer(path, overwrite=True, schema=schema) as writer:
+        for batch in batches:
+            writer.write({"t": batch})
+
+
+SHORT = [["x", "y", "zz"]]
+
+
+@pytest.mark.parametrize("kind", ["numpy", "arrow"])
+def test_shorter_texts_of_a_later_batch_keep_their_places(tmp_path, kind):
+    path = str(tmp_path / "batches.fits")
+    first, second = np.array(TEXTS), np.array(SHORT)
+    if kind == "arrow":
+        pa = pytest.importorskip("pyarrow")
+        typ = pa.list_(pa.string(), 3)
+        first, second = pa.array(TEXTS, typ), pa.array(SHORT, typ)
+    _write_batches(path, first, second)
+    assert texts_of(path) == TEXTS + SHORT
+
+
+def test_a_format_makes_room_for_longer_texts_of_a_later_batch(tmp_path):
+    path = str(tmp_path / "batches.fits")
+    schema = {"t": {"format": "12A"}}
+    _write_batches(path, np.array(SHORT), np.array(TEXTS), schema=schema)
+    assert texts_of(path) == SHORT + TEXTS
+    assert layout(path) == ("12A", "(4,3)")
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (np.array(SHORT), np.array(TEXTS)),
+        (np.array(TEXTS), np.array([["a", "b"]])),
+    ],
+    ids=["longer texts", "fewer texts"],
+)
+def test_a_batch_that_does_not_fit_the_layout_is_refused(tmp_path, first, second):
+    path = str(tmp_path / "batches.fits")
+    with pytest.raises(ValueError, match="The first batch fixed the layout"):
+        _write_batches(path, first, second)
