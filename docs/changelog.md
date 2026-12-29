@@ -116,6 +116,10 @@ that change.
   Rows or header cards that needed more space moved the HDUs behind them. When
   the last of these ended early, as after an interrupted copy, its missing data
   became zeros and the file read as whole. It raises `TruncatedFITSError` now.
+- table: Refuse astropy values in another unit than their column
+
+  `append_rows`, `insert_rows`, `update_rows` and `replace_column` stored 5000 m/s
+  in a column in km/s as 5000.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

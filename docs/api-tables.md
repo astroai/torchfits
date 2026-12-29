@@ -1364,6 +1364,8 @@ ASCII table an omitted numeric column that has a `TNULLn` gets null fields
 (its `TNULLn` text), and a NaN written to an ASCII column is a null field
 too (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Other
 omitted columns get zeros (blank strings, empty variable-length arrays).
+Astropy values in another unit than the `TUNITn` of their column raise
+`ValueError`, also in `replace_column` without `unit=`: convert them first.
 
 **Null cells** in `append_rows`, `insert_rows` and `update_rows` -- masked
 elements, `None` or `pandas.NA` among numbers, `None`, `pandas.NA` or NaN

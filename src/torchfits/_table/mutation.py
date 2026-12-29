@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from typing import Any, Callable, Optional
 
 from .._compression import sniff
@@ -37,6 +38,7 @@ from .._table.utils import (
 )
 from .._table.write import (
     _scaled_columns_as_stored,
+    _column_name_index_map,
     _extract_table_schema_from_header,
     _ordered_dict_for_columns,
     _resolve_table_hdu_index_and_columns,
@@ -118,6 +120,27 @@ def _reject_unknown_columns(
         raise UnknownColumnError.for_names(
             unknown, columns, path=path, hdu=hdu, prefix=f"{action}: "
         )
+
+
+def _refuse_other_units(rows: dict[str, Any], header_map: dict[str, Any]) -> None:
+    """``ValueError`` for astropy values (a ``Quantity``, a ``Column``) in another
+    unit than the ``TUNITn`` of their column: they were stored as they are."""
+    index = {name: idx for idx, name in _column_name_index_map(header_map).items()}
+    for name, value in rows.items():
+        unit = getattr(value, "unit", None)
+        stored = str(header_map.get(f"TUNIT{index.get(str(name))}") or "").strip()
+        if not stored or not type(unit).__module__.startswith("astropy.units"):
+            continue
+        units = sys.modules["astropy.units"]  # loaded: the values have a unit
+        known = units.Unit(stored, parse_strict="silent")
+        if units.UnrecognizedUnit in (type(known), type(unit)):
+            continue  # nothing says how the two compare
+        if unit != known:
+            raise ValueError(
+                f"Column {name!r} is in {stored}, and its new values are in "
+                f"{str(unit) or 'no unit'}: give them in {stored} "
+                f"(.to({stored!r})); nothing was written"
+            )
 
 
 def _is_binary_table(header_map: dict[str, Any]) -> bool:
@@ -323,6 +346,8 @@ def replace_column(
         raise UnknownColumnError.for_names(
             [name], columns, path=path, hdu=target_hdu, prefix="replace_column: "
         )
+    if unit is None:
+        _refuse_other_units({name: values}, header_map)
 
     num_rows = _naxis2_row_count(header_map, path)
     existing_schema = _extract_table_schema_from_header(header_map, columns)
@@ -551,6 +576,7 @@ def append_rows(
 
     target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
     _reject_unknown_columns(rows, columns, path, target_hdu, "append_rows")
+    _refuse_other_units(rows, header_map)
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
     scaling = _column_scaling_map(header_map, unsigned)
@@ -604,6 +630,7 @@ def insert_rows(
         )
 
     _reject_unknown_columns(rows, columns, path, target_hdu, "insert_rows")
+    _refuse_other_units(rows, header_map)
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
     scaling = _column_scaling_map(header_map, unsigned)
@@ -695,6 +722,7 @@ def update_rows(
 
     target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
     _reject_unknown_columns(rows, columns, path, target_hdu, "update_rows")
+    _refuse_other_units(rows, header_map)
     from ..fits_schema import unsigned_column_dtype_names_from_header
 
     unsigned_names = unsigned_column_dtype_names_from_header(header_map)

@@ -99,6 +99,9 @@ results differ:
 - A function that reads or changes a table raises `ValueError` for a file name such
   as `cat.fits[T2]` when `hdu=`, which is 1 by default, is not that HDU. 1.4.1 took
   HDU 1. Pass the plain name and `hdu="T2"`.
+- `append_rows`, `insert_rows`, `update_rows` and `replace_column` raise `ValueError`
+  for astropy values in another unit than their column. 1.4.1 stored the numbers as
+  they were.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
