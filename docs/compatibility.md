@@ -102,6 +102,9 @@ results differ:
 - `append_rows`, `insert_rows`, `update_rows` and `replace_column` raise `ValueError`
   for astropy values in another unit than their column. 1.4.1 stored the numbers as
   they were.
+- A column of lists of integers with a null, for which torchfits writes floats,
+  raises `ValueError` when an integer is too large for them. 1.4.1 rounded it.
+  Give cells of one length as a NumPy masked array, which is stored exactly.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

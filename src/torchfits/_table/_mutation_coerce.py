@@ -306,8 +306,9 @@ def column_write_cells(name: str, value: Any) -> Any:
     value unchanged."""
     module = type(value).__module__
     if module.startswith(("pandas", "polars")):
-        from .._io_engine._write_helpers import _frame_column
+        from .._io_engine._write_helpers import _frame_column, refuse_rounded_lists
 
+        refuse_rounded_lists(name, value)
         return _frame_column(value)
     if not module.startswith("pyarrow"):
         return value
@@ -1577,8 +1578,9 @@ def _vla_items(name: str, value: Any) -> list[Any]:
     value per row, a masked value an empty cell -- or a 2-D one, a cell
     per row (``vla_value_cells``), as ``table.write`` takes them (the row
     mutations and column writes refused both)."""
-    from .._io_engine._write_helpers import vla_value_cells
+    from .._io_engine._write_helpers import refuse_rounded_lists, vla_value_cells
 
+    refuse_rounded_lists(name, value)
     items = vla_value_cells(value)
     if items is None:
         items = _cell_list(value)

@@ -1336,6 +1336,49 @@ def _element_nulls(pa: Any, column: Any) -> bool:
     return False
 
 
+def refuse_rounded_lists(name: Any, column: Any) -> None:
+    """``ValueError`` for a list column of Arrow, polars or pandas (Arrow
+    types) whose integers its nulls would round: ``to_numpy`` gives float64
+    for a list with a null, NaN for the null. Any other *column* is left."""
+    dtype = getattr(column, "dtype", None)
+    if type(dtype).__name__ in ("List", "Array") and hasattr(column, "to_arrow"):
+        try:
+            column = column.to_arrow()  # polars
+        except ImportError:
+            return  # no pyarrow
+    elif getattr(dtype, "pyarrow_dtype", None) is not None:
+        column = column.array.__arrow_array__()  # pandas
+    if type(column).__module__.split(".")[0] != "pyarrow":
+        return
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    values, nulls = column, False
+    while pa.types.is_fixed_size_list(values.type) or (
+        pa.types.is_list(values.type) or pa.types.is_large_list(values.type)
+    ):
+        # A null list of any length has no values; one of a fixed length has NaN.
+        fixed = pa.types.is_fixed_size_list(values.type)
+        nulls = nulls or (fixed and values.null_count > 0)
+        values = pc.list_flatten(values)
+    if values is column or not pa.types.is_integer(values.type):
+        return
+    if (nulls or values.null_count) and values.type.bit_width == 64:
+        found = pc.min_max(values).as_py()
+        for wide in (found["max"], found["min"]):
+            if wide is not None and abs(wide) > 2**53:
+                raise _rounded_cells_error(name, wide)
+
+
+def _rounded_cells_error(name: Any, wide: int) -> ValueError:
+    return ValueError(
+        f"column {name!r}: an integer variable-length cell with a null "
+        f"is written as float64, the null as NaN, and float64 does not "
+        f"hold {wide}; write the cell without its null, or cells of one "
+        "length as a NumPy masked array"
+    )
+
+
 def _arrow_column_values(column: Any, field: Any = None, name: Any = None) -> Any:
     """One Arrow column as the writer's column value.
 
@@ -1399,6 +1442,7 @@ def _arrow_column_values(column: Any, field: Any = None, name: Any = None) -> An
             return _masked_arrow_integers(pa, column)
     except ImportError:
         pass
+    refuse_rounded_lists(field.name if field is not None else name, column)
     return arrow_metadata_cells(_arrow_flat_column_values(column), field)
 
 
@@ -1626,6 +1670,8 @@ def _normalize_table_input(data: Any) -> Any:
         }
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         _refuse_duplicate_names(list(data.columns))
+        for col in data.columns:
+            refuse_rounded_lists(col, data[col])
     # Polars DataFrame
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         try:
@@ -1668,6 +1714,7 @@ def _dict_column(value: Any, name: Any = None) -> Any:
             return _arrow_column_values(value, name=name)
         return value
     if package in ("pandas", "polars") and type(value).__name__ == "Series":
+        refuse_rounded_lists(name, value)
         return _frame_column(value)
     if package == "pandas":
         import pandas as pd
@@ -2608,11 +2655,7 @@ def _nan_cell(name: str, data: Any, mask: Any) -> Any:
         values = data[~mask]
         if values.size and (int(values.max()) > 2**53 or int(values.min()) < -(2**53)):
             wide = next(int(v) for v in values if abs(int(v)) > 2**53)
-            raise ValueError(
-                f"column {name!r}: an integer variable-length cell with a null "
-                f"is written as float64, the null as NaN, and float64 does not "
-                f"hold {wide}; write the cell without its null"
-            )
+            raise _rounded_cells_error(name, wide)
         out = data.astype(np.float64)
     else:
         out = data.astype(data.dtype, copy=True)
@@ -3000,7 +3043,7 @@ def _typed_cells(name: str, value: Any) -> Any:
     items = list(value)
     if _uniform_numpy_cells(items) is not None:
         return value  # the common case, kept to one cheap pass
-    filled = null_element_cells(name, items)
+    given, filled = items, null_element_cells(name, items)
     if filled is not items:
         value = items = filled
     numbers: List[Any] = []
@@ -3063,6 +3106,13 @@ def _typed_cells(name: str, value: Any) -> Any:
         if arr.ndim > 1:
             raise cell_shape_error(name, index, arr.shape)
         cells.append(arr.reshape(-1))
+    if filled is not given and common == np.float64:
+        # The nulls of other cells make float64 of the integers of this one.
+        for cell in cells:
+            if cell is not None and cell.dtype.kind in "iu" and cell.size:
+                for wide in (int(cell.max()), int(cell.min())):
+                    if abs(wide) > 2**53:
+                        raise _rounded_cells_error(name, wide)
     if common.kind in "fc" and all(dtype.kind in "biu" for dtype in dtypes):
         common = _exact_cells_dtype(name, [c for c in cells if c is not None])
     try:
