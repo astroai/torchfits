@@ -196,6 +196,12 @@ results differ:
 - A streaming writer (`table.writer`, `image.writer`) belongs to the process
   that made it. In a forked child, `write()` and `close()` raise
   `RuntimeError`, and `abort()` leaves the unfinished file to the parent.
+- An iterable dataset takes the rank and the number of processes from the process
+  group of `torch.distributed` first, and then from the environment. Slurm counts
+  for processes of `srun` only, and `mpirun` counts, too. 1.4.1 asked the
+  environment first: a script under `sbatch --ntasks=4` without `srun` read a
+  quarter of the data. DataLoader workers of the start methods `spawn` and
+  `forkserver` read the part of their rank, and no longer all of the data.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

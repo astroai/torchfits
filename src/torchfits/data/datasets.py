@@ -6,6 +6,7 @@ import contextlib
 import functools
 import glob as _glob
 import hashlib
+import multiprocessing.context
 import os
 import random
 import shutil
@@ -39,44 +40,46 @@ HduRef = int | str
 HduSpec = HduRef | Sequence[HduRef]
 
 
+# The number of a process and how many there are, as whoever starts them says it.
+_RANK_VARIABLES = (
+    ("RANK", "WORLD_SIZE"),  # torchrun, DeepSpeed, Accelerate
+    ("OMPI_COMM_WORLD_RANK", "OMPI_COMM_WORLD_SIZE"),  # mpirun of Open MPI
+    ("PMI_RANK", "PMI_SIZE"),  # and that of MPICH
+    # srun. SLURM_NTASKS is also there in the script of a job and in the shell of
+    # salloc, which are one process, whatever the job has asked for.
+    ("SLURM_PROCID", "SLURM_STEP_NUM_TASKS"),
+    ("LOCAL_RANK", "WORLD_SIZE"),
+)
+
+
+def _process_group() -> tuple[int, int] | None:
+    """Rank and size of the initialized process group of ``torch.distributed``."""
+    group = torch.distributed
+    if not (group.is_available() and group.is_initialized()):
+        return None
+    return group.get_rank(), group.get_world_size()
+
+
+def _group_of_environment() -> tuple[int, int] | None:
+    for names in _RANK_VARIABLES:
+        rank, world_size = (os.environ.get(name, "") for name in names)
+        if rank.isdigit() and world_size.isdigit():
+            return int(rank), int(world_size)
+    # An error if it is not 0: nobody says how many there are.
+    rank = os.environ.get("RANK", "")
+    return (int(rank), 1) if rank.isdigit() else None
+
+
 def _resolve_rank_and_world_size(
-    rank: int | None = None, world_size: int | None = None
+    rank: int | None, world_size: int | None, of_parent: tuple[int, int] | None = None
 ) -> tuple[int, int]:
-    """Resolve distributed rank and world size across explicit inputs, env vars, and torch.distributed."""
-    if rank is not None and world_size is not None:
-        return _checked_rank_and_world_size(int(rank), int(world_size))
-
-    r = rank
-    w = world_size
-
-    # 1. Standard distributed cluster env vars (torchrun / DeepSpeed / FSDP / SLURM)
-    if r is None:
-        for env_var in ("RANK", "SLURM_PROCID", "LOCAL_RANK"):
-            val = os.environ.get(env_var)
-            if val is not None and val.isdigit():
-                r = int(val)
-                break
-    if w is None:
-        for env_var in ("WORLD_SIZE", "SLURM_NTASKS", "SLURM_NPROCS"):
-            val = os.environ.get(env_var)
-            if val is not None and val.isdigit():
-                w = int(val)
-                break
-
-    # 2. torch.distributed if initialized
-    if (
-        (r is None or w is None)
-        and torch.distributed.is_available()
-        and torch.distributed.is_initialized()
-    ):
-        if r is None:
-            r = torch.distributed.get_rank()
-        if w is None:
-            w = torch.distributed.get_world_size()
-
-    return _checked_rank_and_world_size(
-        0 if r is None else int(r), 1 if w is None else int(w)
-    )
+    """The part of this process: what the user says, the process group, that of the
+    process which has started this one (*of_parent*), or the environment."""
+    if rank is None or world_size is None:
+        found = _process_group() or of_parent or _group_of_environment() or (0, 1)
+        rank = found[0] if rank is None else rank
+        world_size = found[1] if world_size is None else world_size
+    return _checked_rank_and_world_size(int(rank), int(world_size))
 
 
 def _checked_rank_and_world_size(rank: int, world_size: int) -> tuple[int, int]:
@@ -125,8 +128,8 @@ def _worker_shard(
 
 def _shard_work_plan(
     seq: list[Any],
-    rank: int | None,
-    world_size: int | None,
+    rank: int,
+    world_size: int,
     seed: int,
     shuffle: bool,
 ) -> tuple[list[Any], list[int], int, int, int]:
@@ -137,7 +140,6 @@ def _shard_work_plan(
     first workers), permuted when *shuffle*, and ``worker_seed`` is
     ``seed + worker_id`` so shuffles are deterministic per worker and epoch.
     """
-    rank, world_size = _resolve_rank_and_world_size(rank, world_size)
     sharded, indices, worker_seed = _worker_shard(seq, rank, world_size, seed)
     if shuffle:
         g = torch.Generator()
@@ -181,11 +183,24 @@ class _EpochSeed:
     process has no other to differ from, and keeps the seeds that it always had.
     """
 
-    __slots__ = ("_base", "_epoch")
+    __slots__ = ("_base", "_epoch", "group")
 
     def __init__(self, base: int) -> None:
         self._base = int(base)
         self._epoch = 0
+        # Rank and size of the process group of the process that has started this one.
+        self.group: tuple[int, int] | None = None
+
+    def __getstate__(self) -> tuple[Any, ...]:
+        # A worker that starts fresh has no process group, and only the environment
+        # would tell it the rank. A copy for later, as in a file, may not have this one.
+        group = self.group
+        if multiprocessing.context.get_spawning_popen() is not None:
+            group = _process_group() or group
+        return self._base, self._epoch, group
+
+    def __setstate__(self, state: tuple[Any, ...]) -> None:
+        self._base, self._epoch, self.group = state
 
     def next(self, rank: int = 0) -> int:
         """Return this epoch's seed and advance the counter."""
@@ -245,6 +260,12 @@ class _EpochStream:
     _epoch_seed: _EpochSeed
     _epoch: int
 
+    def _part(self) -> tuple[int, int]:
+        """The rank of this process, and the size of the world."""
+        return _resolve_rank_and_world_size(
+            self.rank, self.world_size, self._epoch_seed.group
+        )
+
     def _generate(self) -> Iterator[Any]:
         raise NotImplementedError
 
@@ -258,8 +279,7 @@ class _EpochStream:
 
     def __iter__(self) -> Iterator[Any]:
         share_cpus_in_worker()
-        rank, _ = _resolve_rank_and_world_size(self.rank, self.world_size)
-        self._epoch = self._epoch_seed.next(rank)
+        self._epoch = self._epoch_seed.next(self._part()[0])
         stream = self._items(self._generate())
         size = self.shuffle_buffer_size
         if size is not None and size > 1:
@@ -1624,7 +1644,7 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
 
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
-            self.files, self.rank, self.world_size, self._epoch, self.shuffle
+            self.files, *self._part(), self._epoch, self.shuffle
         )
         # Positional shard of the label list (same split as the files) so a
         # label follows its file through rank/worker sharding and shuffling.
@@ -2055,7 +2075,7 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
 
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
-            self.files, self.rank, self.world_size, self._epoch, self.shuffle
+            self.files, *self._part(), self._epoch, self.shuffle
         )
         # Positional shard of the label list (same split as the files) so
         # duplicate paths keep their own labels.
@@ -2245,7 +2265,7 @@ class FitsStagedCutoutIterableDataset(_EpochStream, IterableDataset[Any]):
         from torchfits.io import open_subset_reader
 
         sharded_files, indices, worker_seed, _, _ = _shard_work_plan(
-            self.files, self.rank, self.world_size, self._epoch, self.shuffle_files
+            self.files, *self._part(), self._epoch, self.shuffle_files
         )
 
         rng = random.Random(worker_seed)

@@ -469,6 +469,13 @@ that change.
   and what it wrote went into the file of the parent. Its `write()` and
   `close()` raise `RuntimeError` now. A child that ended removed the files that
   `stage(cleanup=True)` had fetched for the parent.
+- data: Give each rank its own part however it and its workers start
+
+  Without a rank in the environment, DataLoader workers of the start methods
+  `spawn` (macOS) and `forkserver` (Python 3.14) did not know the process group,
+  so each rank read all samples of an iterable dataset. A script under
+  `sbatch --ntasks=4` without `srun` read a quarter of them, and all processes
+  of `mpirun` in such a job read the same quarter.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

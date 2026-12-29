@@ -45,7 +45,6 @@ from .datasets import (
     _EpochSeed,
     _label_tensor,
     _EpochStream,
-    _resolve_rank_and_world_size,
     discover_bands,
 )
 from .._worker_threads import share_cpus_in_worker
@@ -1357,7 +1356,7 @@ class FitsTableIterableDataset(_LazyLocalPath, _EpochStream, IterableDataset[Any
 
     def _row_window(self) -> tuple[int, int] | None:
         """This slot's ``(start, stop)`` row window, or None for the whole table."""
-        rank, world_size = _resolve_rank_and_world_size(self.rank, self.world_size)
+        rank, world_size = self._part()
         worker_info = torch.utils.data.get_worker_info()
         worker_id = 0 if worker_info is None else worker_info.id
         num_workers = 1 if worker_info is None else worker_info.num_workers
