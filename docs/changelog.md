@@ -434,6 +434,12 @@ that change.
   A column with the format `PA` or `QA` became one of bytes (`PB`) when an open table, or
   one with the header that it was read with, was written. Without rows, such columns
   and lists of numbers became `D`.
+- table: Refuse values that a column in memory cannot hold in append_rows
+
+  `TableHDU.append_rows()` stored 40000 in a 16-bit column as -25536, NaN and 1.9 in an
+  integer column as other numbers, 1e300 in `float32` as infinity, and cut the texts of
+  NumPy to the width of the first ones. The first of these is a `ValueError` now, and
+  texts are kept.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

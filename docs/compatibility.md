@@ -184,6 +184,8 @@ results differ:
   and no `PSCALn`) raise `ValueError`. 1.4.1 wrote 0 or rounded.
 - An `Ew.d` field of an ASCII table is always `float64`, as in astropy. 1.4.1 read one with up to 6
   decimals as `float32`, in which `1.2E+45` is infinite and `2455197.12345` is 2455197.
+- `TableHDU.append_rows()` raises for values that the column cannot hold. 1.4.1 stored
+  40000 in a 16-bit column as -25536 and 1.9 in an integer column as 1.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

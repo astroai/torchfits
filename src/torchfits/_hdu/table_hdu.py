@@ -88,6 +88,59 @@ def _predicate_array(
     return arr
 
 
+def _that_fit(name: str, values: Any, kind: str) -> Any:
+    """``values`` as an array of the type ``kind``. A ValueError if the column with this
+    type cannot hold one of them. Floating-point numbers are rounded."""
+    import numpy as np
+
+    from .._int_codes import CODE_DTYPE, OFFSET_CONVENTION, shifted_range
+    from .._table._mutation_coerce import _exact_int_list
+
+    if isinstance(values, np.ma.MaskedArray) and np.ma.getmaskarray(values).any():
+        raise TypeError(
+            f"Column '{name}' holds {kind}; got a masked array, in which a value is "
+            "missing"
+        )
+    # NumPy alone makes float64 of [2**63, 1].
+    given = np.asarray(_exact_int_list(values))
+    if given.dtype.name == kind:
+        return given.astype(kind)  # torch does not take NumPy's "longlong"
+    if given.dtype.kind not in "biufc":
+        raise TypeError(
+            f"Column '{name}' holds {kind}; got {given.dtype.name} values, or a "
+            "missing one"
+        )
+    fits: Any
+    if kind == "bool":
+        fits = (given == 0) | (given == 1)
+    elif given.dtype.kind == "c" and not kind.startswith("complex"):
+        fits = np.zeros(given.shape, dtype=bool)
+    elif kind.startswith(("float", "complex")):
+        with np.errstate(over="ignore"):
+            rounded = given.astype(kind)
+        fits = np.isfinite(rounded) | ~np.isfinite(given)
+    else:
+        code_of = {name: code for code, name in CODE_DTYPE.items()}
+        code, offset = OFFSET_CONVENTION.get(kind) or (code_of[kind], 0)
+        low, high = shifted_range(code, offset)
+        if given.dtype.kind == "f":
+            # Both limits are exact: the higher one is a power of two.
+            exact = given.astype(np.float64)
+            fits = (exact >= low) & (exact < float(high + 1))
+            fits &= exact == np.trunc(exact)
+        elif not given.size or low <= int(given.min()) and int(given.max()) <= high:
+            fits = np.ones(given.shape, dtype=bool)
+        else:
+            fits = (given.astype(np.float64) >= low) & (given <= high)
+    if not bool(fits.all()):
+        wrong = given.reshape(-1)[~fits.reshape(-1)]
+        raise ValueError(
+            f"Column '{name}' holds {kind}: {len(wrong)} of the new values do not fit, "
+            f"such as {wrong[:1].tolist()[0]!r}"
+        )
+    return given.astype(kind)
+
+
 class TableDataAccessor:
     def __init__(self, table_hdu: Any) -> None:
         self._table = table_hdu
@@ -549,10 +602,19 @@ class TableHDU:
         import numpy as np
 
         if isinstance(old_value, torch.Tensor):
-            if not isinstance(new_value, torch.Tensor):
-                new_value = torch.as_tensor(
-                    np.asarray(new_value), dtype=old_value.dtype
-                )
+            kind = str(old_value.dtype).removeprefix("torch.")
+            if not isinstance(new_value, torch.Tensor) or (
+                new_value.dtype != old_value.dtype
+            ):
+                if isinstance(new_value, torch.Tensor):
+                    if new_value.dtype == torch.bfloat16:
+                        new_value = new_value.float()  # NumPy does not know the type
+                    new_value = (
+                        new_value.detach().cpu().resolve_conj().resolve_neg().numpy()
+                    )
+                if kind == "bfloat16":
+                    kind = "float32"
+                new_value = torch.as_tensor(_that_fit(name, new_value, kind))
             if old_value.device.type != new_value.device.type:
                 new_value = new_value.to(old_value.device)
 
@@ -581,7 +643,17 @@ class TableHDU:
             return torch.cat([old_value, new_value.to(dtype=old_value.dtype)], dim=0)
 
         if isinstance(old_value, np.ndarray):
-            new_arr = np.asarray(new_value, dtype=old_value.dtype)
+            if isinstance(new_value, torch.Tensor):
+                new_value = (
+                    new_value.detach().cpu().resolve_conj().resolve_neg().numpy()
+                )
+            if old_value.dtype.kind in "biufc":
+                new_arr = _that_fit(name, new_value, old_value.dtype.name)
+            elif old_value.dtype.kind in "SU":
+                # As wide as the longest of all.
+                new_arr = np.asarray(new_value, dtype=old_value.dtype.kind)
+            else:
+                new_arr = np.asarray(new_value, dtype=old_value.dtype)
             old_arr = old_value
             if old_arr.ndim == 0:
                 old_arr = old_arr.reshape(1)
