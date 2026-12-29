@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import torchfits
+from torchfits._io_engine.paths import has_bz2_support
 
 _HEADER = {"ZSCALE": 2.0, "HIERARCH ZZERO": 100.0, "ZNOTHING": 3}
 _PIXELS = (np.arange(2000).reshape(40, 50) % 100).astype("int16")
@@ -25,8 +26,16 @@ def _check(path: str) -> None:
     assert header["ZNOTHING"] == 3
 
 
+_BZIP2 = pytest.param(
+    "BZIP2_1",
+    marks=pytest.mark.skipif(
+        not has_bz2_support(), reason="this build has no BZIP2 support (HAVE_BZIP2)"
+    ),
+)
+
+
 @pytest.mark.parametrize(
-    "codec", ["RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "PLIO_1", "BZIP2_1"]
+    "codec", ["RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "PLIO_1", _BZIP2]
 )
 def test_compressed_images_keep_their_pixels(tmp_path, codec):
     path = str(tmp_path / "scale.fits")
