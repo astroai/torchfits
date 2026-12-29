@@ -27,11 +27,19 @@
 # them): a window opened inside one stops at its end. Reads still return
 # every byte asked for, inside the ranges or not.
 #
+# fits_flush_buffer() and fits_flush_file() on such a handle drop the windows, so
+# that the next read gets the bytes that the file has then.
+#
 # fits_set_read_block_policy(n) sets the policy for files opened afterwards
 # (0: from st_blksize, the default; > 0: force n bytes, rounded down to a
 # power of two; < 0: stdio for every file) and returns the previous one;
-# fits_get_read_block_policy() reads it. Local file systems (st_blksize
-# <= 8 KiB) and Windows keep stdio.
+# fits_get_read_block_policy() reads it. Windows keeps stdio.
+#
+# Local file systems (st_blksize <= 8 KiB) get blocks of 8 KiB, the size of
+# stdio's buffer. They kept stdio before, whose fseek() moves the one offset
+# that a process and its children share after fork(): both got bytes of other
+# places, and so wrong pixels, from a file that was open at the fork. pread()
+# does not use this offset.
 #
 --- a/cfileio.c
 +++ b/cfileio.c
@@ -142,10 +150,10 @@
 +   byte ranges it reads next says so (file_set_read_ranges); a window opened
 +   inside one of them stops at its end.
 +
-+   Local file systems (ext4, XFS, APFS, tmpfs: 4 KiB) report st_blksize
-+   <= 8 KiB and keep stdio. The policy is process-wide and applies to files
-+   opened afterwards: 0 picks the block from st_blksize, a positive value
-+   forces that size (tests, benchmarks), a negative one keeps stdio. */
++   Local file systems (ext4, XFS, APFS, tmpfs: 4 KiB) get 8 KiB, as stdio.
++   A process and its children after fork() share the offset of a descriptor,
++   which pread() leaves alone. The policy is for files opened afterwards: 0
++   takes st_blksize, n > 0 forces n (tests, benchmarks), n < 0 keeps stdio. */
 +#define TF_STDIO_BUFFER 8192L          /* glibc's stdio buffer ceiling (BUFSIZ) */
 +#define TF_MAX_READ_BLOCK (4L << 20)   /* Lustre's and CephFS's preferred block */
 +#define TF_MIN_READ_BLOCK 512L
@@ -185,9 +193,9 @@
 +    if (policy > 0) {
 +        size = policy;
 +    } else {
-+        if ((long) st.st_blksize <= TF_STDIO_BUFFER)
-+            return 0;
 +        size = (long) st.st_blksize;
++        if (size < TF_STDIO_BUFFER)
++            size = TF_STDIO_BUFFER;
 +        if (size > TF_MAX_READ_BLOCK)
 +            size = TF_MAX_READ_BLOCK;
 +    }
@@ -411,7 +419,7 @@
      }
      return(0);
  }
-@@ -188,6 +503,11 @@ int file_open(char *filename, int rwmode, int *handle)
+@@ -188,6 +503,11 @@ int file_open(char *filename, int rwmode
      handleTable[*handle].fileptr = diskfile;
      handleTable[*handle].currentpos = 0;
      handleTable[*handle].last_io_op = IO_SEEK;
@@ -431,7 +439,7 @@
  
      return(0);
  }
-@@ -657,6 +978,19 @@ int file_size(int handle, LONGLONG *filesize)
+@@ -657,6 +978,19 @@ int file_size(int handle, LONGLONG *file
  
      diskfile = handleTable[handle].fileptr;
  
@@ -459,7 +467,24 @@
      FFUNLOCK;
      return(0);
  }
-@@ -783,6 +1118,15 @@ int file_seek(int handle, LONGLONG offset)
+@@ -760,6 +1095,16 @@ int file_flush(int handle)
+   flush the file
+ */
+ {
++#if !defined(_WIN32)
++    /* torchfits: a read-only file has nothing to write. The caller wants to read
++       it as it is now, so forget what was read ahead. */
++    if (handleTable[handle].fd >= 0) {
++        int i;
++        for (i = 0; i < TF_WINDOWS; i++)
++            handleTable[handle].win[i].len = 0;
++        return(0);
++    }
++#endif
+     if (fflush(handleTable[handle].fileptr) )
+         return(WRITE_ERROR);
+ 
+@@ -783,6 +1128,15 @@ int file_seek(int handle, LONGLONG offse
    seek to position relative to start of the file
  */
  {
@@ -475,7 +500,7 @@
  
  #if defined(_MSC_VER) && (_MSC_VER >= 1400)
      
-@@ -816,6 +1160,16 @@ int file_read(int hdl, void *buffer, long nbytes)
+@@ -816,6 +1170,16 @@ int file_read(int hdl, void *buffer, lon
      long nread;
      char *cptr;
  
@@ -492,7 +517,7 @@
      if (handleTable[hdl].last_io_op == IO_WRITE)
      {
          if (file_seek(hdl, handleTable[hdl].currentpos))
-@@ -823,6 +1177,7 @@ int file_read(int hdl, void *buffer, long nbytes)
+@@ -823,6 +1187,7 @@ int file_read(int hdl, void *buffer, lon
      }
    
      nread = (long) fread(buffer, 1, nbytes, handleTable[hdl].fileptr);

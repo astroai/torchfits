@@ -907,9 +907,11 @@ lets the build set `NIOBUF` and `MINDIRECT`, and `diskfile-fd` adds
 version.
 
 **Performance:** `readonly-read-ahead` (torchfits-only) reads read-only disk
-files on file systems that prefer large I/O (`st_blksize` above 8 KiB) with
-`pread` through four read-ahead windows per handle, instead of through stdio,
-whose buffer glibc caps at 8 KiB. Each window follows one sequential stream,
+files with `pread` through four read-ahead windows per handle, instead of
+through stdio, whose buffer glibc caps at 8 KiB. It is for file systems that
+prefer large I/O (`st_blksize` above 8 KiB). Local ones get windows of 8 KiB,
+because stdio moves the position that a process and its forked children share
+in an open file, and `pread` does not. Each window follows one sequential stream,
 sized as the kernel's on-demand read-ahead sizes its own (`mm/readahead.c`):
 a miss opens four times the request (16 KiB for a FITS record) and a stream
 read on past its end grows four-fold, then two-fold, up to the file system's
@@ -922,8 +924,8 @@ next and a window stops at their end: `tile_parallel.cpp` gives each band of
 a parallel decode its rows of the tile table and its tiles' heap bytes, and
 each serial image read its HDU's data, so the windows read no more bytes
 than stdio. `fits_set_read_block_policy()` (and `TORCHFITS_READ_BLOCK`)
-choose stdio or force a block; local file systems keep stdio, and a build
-against an environment CFITSIO has no windows.
+choose stdio or force a block; a build against an environment CFITSIO has no
+windows.
 
 `src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO 4.8.0's
 `imcomp_compress_tile()` and re-declares CFITSIO internals, so a CFITSIO
@@ -986,7 +988,7 @@ logging to diagnose scaling.
 | `TORCHFITS_BLOCK_CACHE_BYTES` | `67108864` (64 MiB) | Bytes of freed tensor storage the extension keeps for reuse. Storage of 1 MiB and more is mapped directly; when its last tensor dies it is kept, oldest dropped first, and the next tensor of about its size (at most a quarter smaller) reuses it, already faulted in. `0` unmaps every block when its tensor dies. Per process: a forked worker starts with none |
 | `TORCHFITS_NETWORK_FS` | detected (`statfs`, once per device) | `1` (or `true`, `yes`, `on`): read cutouts (`read_subset`, `open_subset_reader`) with concurrent preads, as on a network file system (CephFS, NFS, SMB, Lustre, GPFS, BeeGFS, PanFS, AFS, 9p, FUSE), on every file system; `0` (or `false`, `no`, `off`): through a memory mapping everywhere |
 | `TORCHFITS_NUM_THREADS` | CPUs the process may use: affinity mask and cgroup CPU quota on Linux (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe. Read once per process: in a worker forked after the parent read, use `torchfits.set_num_threads` |
-| `TORCHFITS_READ_BLOCK` | from `st_blksize` (read-ahead windows when it exceeds 8 KiB, at most 4 MiB) | How read-only disk files are read, for files opened afterwards. On a file system that prefers large I/O (Lustre, CephFS, NFS) CFITSIO's reads go through `pread` read-ahead windows that grow from 16 KiB to that block instead of stdio's 8 KiB buffer (vendored patch `cfitsio-4.8.0-readonly-read-ahead`). Each open read-only handle holds up to four windows, each at most that block. `0` or `off`: stdio for every file; a byte count: force that block (rounded down to a power of two) on every file system |
+| `TORCHFITS_READ_BLOCK` | from `st_blksize` (at least 8 KiB, at most 4 MiB) | How read-only disk files are read, for files opened afterwards. On a file system that prefers large I/O (Lustre, CephFS, NFS) CFITSIO's reads go through `pread` read-ahead windows that grow from 16 KiB to that block instead of stdio's 8 KiB buffer (vendored patch `cfitsio-4.8.0-readonly-read-ahead`). Each open read-only handle holds up to four windows, each at most that block. `0` or `off`: stdio for every file; a byte count: force that block (rounded down to a power of two) on every file system |
 
 ### Debug / bench-only
 

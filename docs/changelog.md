@@ -450,6 +450,13 @@ that change.
 
   A `403` in the id of a request or in a time (`in 403.2ms`) turned "503 Service
   Unavailable" into a refusal, which nobody asks again.
+- cfitsio: Read the right pixels from a file that was open at a fork
+
+  A process and its forked children, such as the workers of a `DataLoader` on
+  Linux, shared one position in a file that was open before the fork, if it is
+  on a local disk. Cutouts from `hdul[n].data`, and from `open_subset_reader`
+  of a compressed image, then had pixels of other places, without an error, or
+  failed to decompress.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

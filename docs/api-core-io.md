@@ -1525,8 +1525,9 @@ read-ahead does, from 16 KiB to that block, instead of through stdio's 8 KiB
 buffer. A tile-compressed image then takes tens of read calls instead of
 about one per tile, and no more bytes: a parallel decode keeps each
 thread's windows to its own band of tiles, and every window stops at the
-end of the image's data. Local file systems keep stdio, and so does a build
-against an environment CFITSIO. `TORCHFITS_READ_BLOCK` overrides it for
+end of the image's data. Local file systems get windows of 8 KiB, so that a
+process and its forked children can read one open file. A build against an
+environment CFITSIO keeps stdio. `TORCHFITS_READ_BLOCK` overrides it for
 files opened afterwards: `0` or `off` keeps stdio everywhere, a byte count
 forces that block
 ([Environment variables](architecture.md#environment-variables)).

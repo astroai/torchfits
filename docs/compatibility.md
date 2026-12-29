@@ -190,6 +190,9 @@ results differ:
   HDUs or has written the file again. One that is gone, or whose place an HDU with
   another name or shape has taken, raises `RuntimeError`. 1.4.1 gave the data of
   another HDU.
+- A file that was open when the process forked gives each process its own bytes
+  now: cutouts from `hdul[n].data`, and from `open_subset_reader` of a
+  compressed image, had pixels of other places after a fork.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
