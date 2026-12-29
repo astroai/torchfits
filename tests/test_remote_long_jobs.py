@@ -76,6 +76,29 @@ def test_a_scan_goes_on_in_a_new_local_copy(
     assert torch.equal(torch.cat(numbers), torch.arange(1, rows + 1))
 
 
+@pytest.mark.parametrize("number", range(1, 9))
+def test_a_read_in_several_steps_has_all_of_them(web, tmp_path, monkeypatch, number):
+    """When the local copy is evicted between two steps, the next ones go into a new
+    one. What the first had put into the old one once read as zeros."""
+    path = tmp_path / "many.fits"
+    torchfits.write(str(path), torch.full((300, 300), 1.0))
+    for hdu in range(1, 4):
+        torchfits.insert_hdu(str(path), torch.full((300, 300), hdu + 1.0), hdu)
+    web.files["many.fits"] = path.read_bytes()
+    ensure, calls = range_cache.RangeEntry.ensure, []
+
+    def ensure_and_evict(self, *args, **options):
+        fetched = ensure(self, *args, **options)
+        calls.append(fetched)
+        if len(calls) == number:
+            _remove_ranges(tmp_path)
+        return fetched
+
+    monkeypatch.setattr(range_cache.RangeEntry, "ensure", ensure_and_evict)
+    images = torchfits.read(web.url("many.fits"), hdu=[0, 1, 2, 3])
+    assert [t.unique().tolist() for t in images] == [[1], [2], [3], [4]]
+
+
 def test_a_table_that_changes_on_the_server_ends_the_scan(web, tmp_path, monkeypatch):
     web.files["t.fits"] = _table(tmp_path / "t.fits")
     monkeypatch.setattr(remote_partial, "SCAN_WINDOW_BYTES", 12 * 2000)

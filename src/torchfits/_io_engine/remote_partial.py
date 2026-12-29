@@ -29,6 +29,7 @@ VOSpace: see :func:`whole_file`).
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -715,15 +716,16 @@ class Localized:
         self._check_version()
         self.entry.ensure(ranges, defer=defer)
 
-    def into_one_file(self, fetch: Callable[[], None]) -> None:
+    def into_one_file(self, fetch: Callable[[], _T]) -> _T:
         """*fetch()*, and once more if the local copy was another file in the end:
         when somebody has evicted it, a new one begins without what earlier
         requests of the same read have put into the old one."""
         for _ in range(MOST_NEW_COPIES):
             before = self.entry.data_path
-            fetch()
+            fetched = fetch()
             if self.entry.data_path == before:
-                return
+                return fetched
+        raise PartialUnsupported("somebody removes the local copy again and again")
 
 
 def _run(
@@ -743,7 +745,7 @@ def _run(
             entry = open_entry(url, stream=stream, head_bytes=head_bytes)
             local = Localized(url, entry)
             local.get(0)  # a plain FITS file at all? (gzip etc. fall back)
-            return plan(local)
+            return local.into_one_file(functools.partial(plan, local))
         except RangeSourceChanged:
             if attempt == 0:
                 continue

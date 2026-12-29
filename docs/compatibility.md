@@ -134,6 +134,9 @@ results differ:
   shuffles gets its files sooner with `num_workers`, or with `stage()` before.
 - Files of your own in the folder that `TORCHFITS_RANGE_CACHE` names stay there.
   1.4.1 removed FITS files from it when the cache was over its budget.
+- A read of a URL in several steps (several HDUs, or variable-length columns) has
+  all of its data when another program evicts parts of the range cache meanwhile.
+  1.4.1 could return zeros for the first steps on a slow connection.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

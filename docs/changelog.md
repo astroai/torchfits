@@ -222,6 +222,12 @@ that change.
   open FITS file" when another program, or a read of other files in the same
   one, had removed the parts that were here. A long scan now also keeps them
   from eviction while it uses them.
+- remote: Read a URL again when its local copy was evicted between two steps
+
+  A read of several HDUs, or of a table with variable-length columns, fetches
+  its parts in steps. If another program evicted the parts of the first step
+  meanwhile, which takes a step of more than 30 seconds, their pixels or rows
+  could be zeros, without an error.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

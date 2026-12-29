@@ -52,7 +52,7 @@ import re
 import secrets
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence, TypeVar
@@ -1073,6 +1073,8 @@ class RangeEntry:
             else:
                 futures = [_pool().submit(fetch, job) for job in jobs]
                 for future in futures:
+                    while wait([future], timeout=TOUCH_AGAIN_S).not_done:
+                        self._touch()  # in use, however slow the server is
                     try:
                         done.append(future.result())
                     except BaseException as exc:  # noqa: BLE001 - re-raised below
