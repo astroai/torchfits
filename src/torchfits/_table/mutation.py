@@ -969,8 +969,11 @@ def drop_columns(
         )
 
     import torchfits._C as cpp
+    from ..fits_schema import cards_left_by_cfitsio
 
+    kept = [n for n, name in enumerate(existing_columns, 1) if name not in normalized]
+    left = cards_left_by_cfitsio(header_map, {n: at for at, n in enumerate(kept, 1)})
     _mutation_cache_barrier(path)
-    cpp.drop_fits_table_columns(path, target_hdu, normalized)
+    cpp.drop_fits_table_columns(path, target_hdu, normalized, left)
     _mutation_cache_barrier(path)
     _restamp_checksums(path, target_hdu, header_map)

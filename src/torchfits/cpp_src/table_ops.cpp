@@ -1,4 +1,5 @@
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 #include <cstdint>
@@ -1508,50 +1509,22 @@ void rename_columns(const char* filename, int hdu_num,
     }
 }
 
-// The number of the column that a header card is about, for the cards that
-// fits_delete_col leaves alone (0 for any other card): it renumbers TUNITn, TCRPXn
-// and most others, but not these, and none with the letter of a second coordinate
-// system (TCTYPnA). The names are those of fits_schema._COLUMN_CARD_RE.
-static int left_column_card(const char* card, std::string& stem, std::string& letter) {
-    static const char* const kLeft[] = {"TCRDE", "TCSYE", "TCNAM", "TRPOS",
-                                        "TCOMM", "TUCD",  "TUTYP"};
-    static const char* const kRenumbered[] = {
-        "TTYPE", "TFORM", "TUNIT", "TNULL", "TSCAL", "TZERO", "TDISP", "TDIM",  "TBCOL",
-        "TLMIN", "TLMAX", "TDMIN", "TDMAX", "TCTYP", "TCUNI", "TCRPX", "TCRVL", "TCDLT",
-        "TCROT"};
-    std::string name(card, strnlen(card, 8));
-    name.erase(name.find_last_not_of(' ') + 1);
-    size_t digits = name.find_first_of("0123456789");
-    if (name.empty() || name[0] != 'T' || digits == std::string::npos) return 0;
-    size_t end = name.find_first_not_of("0123456789", digits);
-    letter = end == std::string::npos ? std::string() : name.substr(end);
-    if (letter.size() > 1 || (!letter.empty() && (letter[0] < 'A' || letter[0] > 'Z')) ||
-        name.size() - letter.size() - digits > 3) {
-        return 0;
-    }
-    stem = name.substr(0, digits);
-    bool known = std::find(std::begin(kLeft), std::end(kLeft), stem) != std::end(kLeft);
-    if (!known && !letter.empty()) {
-        known = std::find(std::begin(kRenumbered), std::end(kRenumbered), stem) !=
-                std::end(kRenumbered);
-    }
-    return known ? std::stoi(name.substr(digits)) : 0;
-}
-
-// What fits_delete_col(colnum) does with the cards it knows, for the others: those of
-// the column go, and those of the later ones get the number that their column has now.
-static void renumber_left_cards(fitsfile* fptr, int colnum, int* status) {
+// Cards of columns that fits_delete_col leaves alone, such as TPCn_k: *cards* has the
+// new name for each of them, or an empty one if it goes away with its column.
+static void rename_left_cards(fitsfile* fptr,
+                              const std::unordered_map<std::string, std::string>& cards,
+                              int* status) {
     int count = 0;
     fits_get_hdrspace(fptr, &count, nullptr, status);
     for (int at = 1; at <= count && *status == 0; ++at) {
         char card[FLEN_CARD] = {0};
-        std::string stem;
-        std::string letter;
         fits_read_record(fptr, at, card, status);
-        const int number = *status == 0 ? left_column_card(card, stem, letter) : 0;
-        if (number < colnum || number == 0) continue;
-        if (number > colnum) {
-            std::string name = stem + std::to_string(number - 1) + letter;
+        std::string name(card, strnlen(card, 8));
+        name.erase(name.find_last_not_of(' ') + 1);
+        const auto found = cards.find(name);
+        if (*status != 0 || found == cards.end() || found->second == name) continue;
+        if (!found->second.empty()) {
+            name = found->second;
             name.resize(8, ' ');
             std::memcpy(card, name.data(), 8);
             fits_modify_record(fptr, at, card, status);
@@ -1567,7 +1540,8 @@ static void renumber_left_cards(fitsfile* fptr, int colnum, int* status) {
     }
 }
 
-void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns) {
+void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns,
+                  const std::unordered_map<std::string, std::string>& cards) {
     // Takes plain strings (converted by the binding), so the column deletes --
     // CFITSIO rewrites every row -- run without the GIL.
     fitsfile* fptr;
@@ -1610,11 +1584,15 @@ void drop_columns(const char* filename, int hdu_num, const std::vector<std::stri
 
     for (int colnum : colnums) {
         fits_delete_col(fptr, colnum, &status);
-        renumber_left_cards(fptr, colnum, &status);
         if (status != 0) {
             close_file_ignore_status(fptr);
             throw std::runtime_error("Failed to delete column");
         }
+    }
+    rename_left_cards(fptr, cards, &status);
+    if (status != 0) {
+        close_file_ignore_status(fptr);
+        throw std::runtime_error("Failed to renumber the cards of the columns");
     }
 
     fits_close_file(fptr, &status);

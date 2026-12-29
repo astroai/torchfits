@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <nanobind/nanobind.h>
@@ -38,7 +39,8 @@ void update_rows_mmap(const char* filename, int hdu_num, nb::dict tensor_dict,
 // be called with the GIL already released.
 void rename_columns(const char* filename, int hdu_num,
                     const std::vector<std::pair<std::string, std::string>>& mapping);
-void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns);
+void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns,
+                  const std::unordered_map<std::string, std::string>& cards);
 
 // Incremental table writer: appends row batches to an existing table HDU on
 // one open handle. Batches are planned with the GIL held and written without

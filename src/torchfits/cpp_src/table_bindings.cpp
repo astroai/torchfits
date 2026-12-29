@@ -1127,17 +1127,24 @@ void bind_table(nb::module_& m) {
         rename_columns(filename.c_str(), hdu_num, renames);
     });
 
-    m.def("drop_fits_table_columns", [](const std::string& filename, int hdu_num, nb::list columns) {
+    m.def("drop_fits_table_columns", [](const std::string& filename, int hdu_num, nb::list columns,
+                                         nb::dict cards) {
         std::vector<std::string> names;
         names.reserve(columns.size());
         for (auto name : columns) {
             names.push_back(nb::cast<std::string>(name));
         }
+        std::unordered_map<std::string, std::string> left;
+        for (auto item : cards) {
+            left.emplace(nb::cast<std::string>(item.first),
+                         nb::cast<std::string>(item.second));
+        }
         // CFITSIO rewrites every row per dropped column: no GIL for that.
         nb::gil_scoped_release release;
         InvalidateAround invalidate_around(filename);
-        drop_columns(filename.c_str(), hdu_num, names);
-    });
+        drop_columns(filename.c_str(), hdu_num, names, left);
+    }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("columns"),
+       nb::arg("cards") = nb::dict());
 
     m.def("delete_fits_table_rows", [](const std::string& filename, int hdu_num, long start_row,
                                        long num_rows) {

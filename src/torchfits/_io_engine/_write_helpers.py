@@ -50,8 +50,10 @@ from ..fits_schema import (
     text_width,
     tform_of_texts,
     _ASCII_INTEGER_TNULL_RE,
-    _COLUMN_CARD_RE,
+    ColumnCard,
     _free_column_name,
+    column_card,
+    columns_with_axes,
     _tfields_count,
     ascii_field_range,
     parse_tform,
@@ -413,12 +415,13 @@ def _without_unfit_column_cards(
     # keyword, the later one's (written_values).
     tnulls: Dict[int, Any] = {}
     dropped = set()
+    with_axes = columns_with_axes(header.keys())
     for key, value in header.items():
-        card = _column_annotation(key)
+        card = _column_annotation(key, with_axes)
         if card is None:
             continue
-        key_u, _, index = card
-        if index > ncols:
+        key_u, (index, *_) = card
+        if max(card[1]) > ncols:
             dropped.add(key_u)
         elif key_u == f"TDIM{index}":
             tdims[key_u] = value
@@ -813,17 +816,17 @@ _DERIVED_COLUMN_STEMS = frozenset(("TTYPE", "TFORM", "TSCAL", "TZERO", "TBCOL"))
 
 
 @functools.lru_cache(maxsize=4096)
-def _column_annotation(key: Any) -> Optional[tuple[str, str, int]]:
-    """``(KEY, stem, n)`` of a card that annotates table column *n*, else
-    None (``fits_schema._COLUMN_CARD_RE``, the derived stems left out).
+def _column_annotation(
+    key: Any, with_axes: frozenset[int]
+) -> Optional[tuple[str, tuple[int, ...]]]:
+    """``(KEY, (n,))`` of a card that annotates table column *n*, ``(KEY, (n, k))`` if
+    two of them, else None (``fits_schema.column_card``, the derived stems left out).
     Cached: every table write with a header asks for each of its keys."""
     key_u = written_key_name(key)
-    if key_u[:1] != "T":
+    about = column_card(key_u, with_axes)
+    if about is None or about.stem in _DERIVED_COLUMN_STEMS:
         return None
-    match = _COLUMN_CARD_RE.match(key_u)
-    if match is None or match.group(1) in _DERIVED_COLUMN_STEMS:
-        return None
-    return key_u, match.group(1), int(match.group(2))
+    return key_u, about.columns
 
 
 def _parse_binary_tform(tform: Any) -> Optional[tuple[int, str, str]]:
@@ -931,14 +934,16 @@ def _preserved_table_tform_cards(
     # ZFORMn: its TFORMn ('1QB(36)') described no column's cells.
     form = _column_form_key(given)
     by_index: Dict[int, list[str]] = {}
+    with_axes = columns_with_axes(src.keys())
     for key in src.keys():
-        card = _column_annotation(key)
+        card = _column_annotation(key, with_axes)
         if card is None:
             continue
-        if card[2] > ncols:
+        if max(card[1]) > ncols:
             stale.add(card[0])
         else:
-            by_index.setdefault(card[2], []).append(card[0])
+            for index in card[1]:
+                by_index.setdefault(index, []).append(card[0])
 
     for i, (name, value) in enumerate(prepared_data.items(), start=1):
         source_name = given.get(f"TTYPE{i}")
@@ -5239,6 +5244,17 @@ _NAMING_KEY_PARTS = ("TTYPE", "TFORM", "TDIM", "TFIELDS")
 _NAMING_CARD_RE = re.compile(r"(TTYPE|TFORM|TDIM)([0-9]{1,3})\Z")
 
 
+@functools.lru_cache(maxsize=4096)
+def _columns_of_card(
+    key: str, with_axes: frozenset[int]
+) -> tuple[tuple[int, ...], bool]:
+    """The columns that a card of this name is about, and whether the name has
+    one of ``_NAMING_KEY_PARTS`` in it."""
+    about = column_card(written_key_name(key), with_axes)
+    numbers = () if about is None else about.columns
+    return numbers, any(part in key.upper() for part in _NAMING_KEY_PARTS)
+
+
 def _header_column_positions(
     header: Any, columns: List[str]
 ) -> Optional[tuple[Dict[int, int], Dict[int, Any], set[int]]]:
@@ -5274,11 +5290,11 @@ def _header_column_positions(
         return None
     named: List[Any] = []
     carded: set[int] = set()
+    with_axes = columns_with_axes(keys)
     for key in keys:
-        match = _COLUMN_CARD_RE.match(written_key_name(key))
-        if match is not None:
-            carded.add(int(match.group(2)))
-        if any(part in key.upper() for part in _NAMING_KEY_PARTS):
+        numbers, is_naming = _columns_of_card(key, with_axes)
+        carded.update(numbers)
+        if is_naming:
             named.append(Card(key, header[key], ""))
     naming = Header(written_cards(named))
     ttypes: Dict[int, Any] = {}
@@ -5344,9 +5360,19 @@ def _header_column_positions(
 # compares each written column with (the write drops them afterwards).
 # Left in place, a reordered or subset table's TNULLn was checked against
 # another column's ZFORMn.
-_ALIGNED_CARD_RE = re.compile(
-    _COLUMN_CARD_RE.pattern.replace("(TTYPE|", "(ZFORM|ZCTYP|TTYPE|", 1)
-)
+_ZTABLE_CARD_RE = re.compile(r"(ZFORM|ZCTYP)([0-9]{1,3})\Z")
+
+
+def _aligned_card(name: str, with_axes: frozenset[int]) -> Optional[ColumnCard]:
+    match = _ZTABLE_CARD_RE.match(name)
+    if match is not None:
+        return ColumnCard(match.group(1), int(match.group(2)), "")
+    return column_card(name, with_axes)
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_aligned_card(key: str, with_axes: frozenset[int]) -> bool:
+    return _aligned_card(written_key_name(key), with_axes) is not None
 
 
 def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
@@ -5393,10 +5419,11 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
     # Only the column cards move: every other card stays as given, for the
     # writers to write as they write a header returned above. Rebuilding
     # the whole header cost about 80 ms for 100k HISTORY cards.
+    with_axes = columns_with_axes(source.keys())
     column_keys = {
         key
         for key in source
-        if isinstance(key, str) and _ALIGNED_CARD_RE.match(written_key_name(key))
+        if isinstance(key, str) and _is_aligned_card(key, with_axes)
     }
     slots = [at for at, card in enumerate(cards) if card[0] in column_keys]
     # Of two spellings of TUNIT1, the later gives its value to the first
@@ -5406,18 +5433,19 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
         first.setdefault(written_key_name(cards[at][0]), at)
     moved = []
     for name, card in named_written_cards([cards[at] for at in slots]):
-        match = _ALIGNED_CARD_RE.match(name)
-        if match is None:
+        about = _aligned_card(name, with_axes)
+        if about is None:
             continue
-        stem, index, alt = match.groups()
-        target = positions.get(int(index))
-        if target is None:
+        targets = [positions[n] for n in about.columns if n in positions]
+        if len(targets) < len(about.columns):
             continue
+        target = targets[0]
         # The column's own name: the writer writes TTYPEn from the data,
         # and the rewrites match a source card to its column by it.
-        value = columns[target - 1] if stem == "TTYPE" and not alt else card[1]
+        named = about.stem == "TTYPE" and not about.rest
+        value = columns[target - 1] if named else card[1]
         moved.append(
-            (target, first[name], Card(f"{stem}{target}{alt}", value, card[2]))
+            (target, first[name], Card(about.for_columns(targets), value, card[2]))
         )
     # The cards kept take the places of the cards kept, in the order of the
     # written columns: renumbered in place, TUNIT2 came before TUNIT1.
@@ -5559,9 +5587,9 @@ def _prepare_unsigned_table_data_for_write(
         _check_ascii_table_columns(table_dict, prepared_schema)
     else:
         table_dict, complexed = _complex_format_values(table_dict, prepared_schema)
-        table_dict, changed = _binary_null_cells(table_dict, prepared_schema)
+        table_dict, marked = _binary_null_cells(table_dict, prepared_schema)
         table_dict, converted = _integer_format_nulls(table_dict, prepared_schema)
-        changed = changed or converted or complexed
+        changed = changed or marked or converted or complexed
     if zeros is None:
         zeros = _caller_zeros(header, list(table_dict))
 
