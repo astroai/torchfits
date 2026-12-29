@@ -809,6 +809,9 @@ def _arrow_column_to_astropy(
         filled = chunked_arr.fill_null(0)
     elif pa.types.is_boolean(arr_type):
         filled = chunked_arr.fill_null(False)
+    elif pa.types.is_timestamp(arr_type):
+        # The smallest number is NumPy's "not a time".
+        filled = chunked_arr.fill_null(pa.scalar(-(2**63), pa.int64()).cast(arr_type))
     elif pa.types.is_string(arr_type) or pa.types.is_large_string(arr_type):
         filled = chunked_arr.fill_null("")
     else:
@@ -876,7 +879,14 @@ def to_astropy(
             raw_unit = field_metadata.get(b"fits_tunit")
             if raw_unit:
                 meta.setdefault("unit", raw_unit.decode("utf-8").strip())
+        if pa.types.is_timestamp(schema_field.type):
+            # Dates, whatever unit the numbers of the file have. NumPy knows no scale.
+            meta = {key: value for key, value in meta.items() if key != "unit"}
         cols[name] = _arrow_column_to_astropy(pa, pa_table[name], name, meta)
+        if pa.types.is_timestamp(schema_field.type):
+            for key, note in (field_metadata or {}).items():
+                if key in (b"fits_timesys", b"fits_trefpos", b"fits_trefdir"):
+                    cols[name].meta[key.decode()] = note.decode("utf-8", "replace")
     return Table(cols)
 
 

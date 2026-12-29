@@ -361,6 +361,12 @@ that change.
   pandas makes `float64` of an integer column with nulls, which rounds integers
   beyond 2^53, such as identifiers of Gaia. Such a column is `Int64` or `UInt64`
   in the frame of `to_pandas` now. `self_destruct=True` ended the process.
+- table: Tell the scale of the dates in a VOTable and in astropy
+
+  With `time_columns=`, a VOTable had dates in TT or TDB without their scale, and
+  its readers take such dates for UTC, 69 seconds off. It has a `TIMESYS` element
+  now. In an astropy table, the dates had the unit `s` and were Python objects when
+  one was missing; they are dates with their scale in `meta` now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
