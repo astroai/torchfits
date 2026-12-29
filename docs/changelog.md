@@ -314,6 +314,11 @@ that change.
   image of 2049. `image.writer` wrote such tiles in two parts, which quantized
   the pixels of float images twice and wasted space in the file. `tile_rows`
   gives the height of the tiles in the file now.
+- io: Keep undefined pixels of images quantized with huge steps
+
+  In a compressed `float32` image of astropy whose steps are 1.6e29 or more,
+  such as one with values around 1e30, the undefined pixels came back as
+  minus infinity. They are NaN now, as in astropy.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

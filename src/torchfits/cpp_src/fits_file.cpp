@@ -563,9 +563,9 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
     const detail::SiblingOpener siblings = sibling_opener_for(*this);
     detail::read_float_image_pixels(
         fptr_, bitpix, datatype, tensor.data_ptr(), nelements,
-        [&](void* nulval, void* out, int* st) {
+        [&](int type, void* nulval, void* out, int* st) {
             int anynul = 0;
-            detail::read_image_pixels(fptr_, datatype, 1, nelements, nulval, out, &anynul, st,
+            detail::read_image_pixels(fptr_, type, 1, nelements, nulval, out, &anynul, st,
                                       siblings);
         },
         &status);
@@ -842,9 +842,9 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     const detail::SiblingOpener siblings = sibling_opener_for(*this);
     detail::read_float_image_pixels(
         fptr_, bitpix, datatype, tensor.data_ptr(), tensor.numel(),
-        [&](void* nulval, void* out, int* st) {
+        [&](int type, void* nulval, void* out, int* st) {
             int anynul = 0;
-            detail::read_image_subset(fptr_, datatype, naxis, fpixel.data(), lpixel.data(),
+            detail::read_image_subset(fptr_, type, naxis, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
         &status, scale.blank);
@@ -1850,9 +1850,9 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
     const detail::SiblingOpener siblings = sibling_opener_for(file_);
     detail::read_float_image_pixels(
         fptr, bitpix_, datatype_, tensor.data_ptr(), tensor.numel(),
-        [&](void* nulval, void* out, int* st) {
+        [&](int type, void* nulval, void* out, int* st) {
             int anynul = 0;
-            detail::read_image_subset(fptr, datatype_, naxis_, fpixel.data(), lpixel.data(),
+            detail::read_image_subset(fptr, type, naxis_, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
         &status, blank_);

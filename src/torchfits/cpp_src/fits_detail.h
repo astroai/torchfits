@@ -390,13 +390,14 @@ inline void drop_compressed_tile_cache(fitsfile* fptr) {
     for (long k = 0; k < ntilebins; ++k) f->tilerow[k] = 0;
 }
 
-// Read `n` image pixels of `datatype` into `dst` through `read(nulval, out,
-// &status)` (one fits_read_img / fits_read_subset call), with the nulval
+// Read `n` image pixels of `datatype` into `dst` through `read(type, nulval,
+// out, &status)` (one fits_read_img / fits_read_subset call), with the nulval
 // cfitsio_float_nulval_ptr chooses (`blank`: see there). For a float HDU that mixes quantized
 // ZBLANK tiles with lossless ones, read twice -- with the NaN nulval and
 // without one -- and keep the exact pixel unless only the null-checked read
 // marks it undefined: a ZBLANK code decodes to a finite number without a
-// nulval, while a raw tile's NaN / Inf are non-finite in both reads.
+// nulval, while a raw tile's NaN / Inf are non-finite in both reads. With steps
+// of 1.6e29 and more, that number is infinite as a float, but not as a double.
 template <typename ReadFn>
 inline void read_float_image_pixels(
     fitsfile* fptr, int bitpix, int datatype, void* dst, LONGLONG n,
@@ -410,21 +411,31 @@ inline void read_float_image_pixels(
         (bitpix == FLOAT_IMG || bitpix == DOUBLE_IMG) &&
         compressed_float_mixes_lossless_tiles(fptr);
     if (!two_pass) {
-        read(nulval, dst, status);
+        read(datatype, nulval, dst, status);
         return;
     }
     auto merge = [&](auto* out) {
         using T = std::remove_pointer_t<decltype(out)>;
         std::vector<T> exact(static_cast<size_t>(n));
         drop_compressed_tile_cache(fptr);
-        read(nulval, dst, status);
+        read(datatype, nulval, dst, status);
         drop_compressed_tile_cache(fptr);
         if (*status != 0) return;
-        read(nullptr, exact.data(), status);
+        read(datatype, nullptr, exact.data(), status);
+        drop_compressed_tile_cache(fptr);
+        if (*status != 0) return;
+        bool any_infinite = false;
+        for (size_t i = 0; i < exact.size(); ++i) {
+            if (std::isnan(out[i]) && std::isinf(exact[i])) any_infinite = true;
+            else if (!(std::isnan(out[i]) && std::isfinite(exact[i]))) out[i] = exact[i];
+        }
+        if (!any_infinite) return;
+        std::vector<double> wide(static_cast<size_t>(n));
+        read(TDOUBLE, nullptr, wide.data(), status);
         drop_compressed_tile_cache(fptr);
         if (*status != 0) return;
         for (size_t i = 0; i < exact.size(); ++i) {
-            if (!(std::isnan(out[i]) && std::isfinite(exact[i]))) out[i] = exact[i];
+            if (std::isinf(exact[i]) && std::isinf(wide[i])) out[i] = exact[i];
         }
     };
     if (datatype == TFLOAT) {
@@ -480,9 +491,9 @@ inline native::Tensor read_float_image_via_cfitsio(
     int status = 0;
     read_float_image_pixels(
         fptr, bitpix, datatype, tensor.data_ptr(), nelements,
-        [&](void* nulval, void* out, int* st) {
+        [&](int type, void* nulval, void* out, int* st) {
             int anynul = 0;
-            read_image_pixels(fptr, datatype, 1, nelements, nulval, out, &anynul, st);
+            read_image_pixels(fptr, type, 1, nelements, nulval, out, &anynul, st);
         },
         &status);
     if (status != 0) {
@@ -676,9 +687,9 @@ inline native::Tensor read_tensor_canonical(
     auto read_pixels = [&](LONGLONG first, LONGLONG count, void* dst, int* st) {
         read_float_image_pixels(
             fptr, bitpix, datatype, dst, count,
-            [&](void* nulval, void* out, int* s) {
+            [&](int type, void* nulval, void* out, int* s) {
                 int anynul = 0;
-                read_image_pixels(fptr, datatype, first, count, nulval, out, &anynul, s);
+                read_image_pixels(fptr, type, first, count, nulval, out, &anynul, s);
             },
             st, meta.scale.blank);
     };
