@@ -484,12 +484,13 @@ def _stored_integer_codes(
         return _round_half_away(stored).astype(np.int64)
     if unsigned_dtype is not None:
         offset = CONVENTION_OFFSET[code]
-        if arr.dtype.kind == "f":
-            if code == "K":
-                return (np.trunc(arr) - float(offset)).astype(np.int64)
-            return _round_half_away(arr - float(offset)).astype(np.int64)
         if code == "K":
-            return (arr.astype(np.uint64) ^ np.uint64(1 << 63)).view(np.int64)
+            # In integers: float64 has no 9 - 2**63 (9.0 was stored as 0).
+            whole = np.trunc(arr) if arr.dtype.kind == "f" else arr
+            return (whole.astype(np.uint64) ^ np.uint64(1 << 63)).view(np.int64)
+        if arr.dtype.kind == "f":
+            shifted = arr.astype(np.float64) - float(offset)
+            return _round_half_away(shifted).astype(np.int64)
         return arr.astype(np.int64) - offset
     if arr.dtype.kind == "f":
         return np.trunc(arr).astype(np.int64)

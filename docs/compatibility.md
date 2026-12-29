@@ -105,6 +105,9 @@ results differ:
 - A column of lists of integers with a null, for which torchfits writes floats,
   raises `ValueError` when an integer is too large for them. 1.4.1 rounded it.
   Give cells of one length as a NumPy masked array, which is stored exactly.
+- `update_rows` with a null in a `uint64` column stores the right values, and floats
+  with a NaN go into unsigned columns as they are. 1.4.1 stored other numbers, such
+  as 0 for 9.0. Tables changed this way with 1.4.1 are worth a check.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

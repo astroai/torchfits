@@ -795,6 +795,7 @@ def update_rows(
         mmap=mmap,
         vla_names=set(codes.vla),
         stored=stored,
+        uint64_names={n for n, dtype in unsigned_names.items() if dtype == "uint64"},
     )
 
 
@@ -809,12 +810,15 @@ def _write_row_update(
     mmap: bool | str,
     vla_names: set[str],
     stored: list[str] | None = None,
+    uint64_names: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Write a validated, normalized update window (mmap writer, then CFITSIO).
 
     ``stored`` names columns that already hold stored codes (see
     ``_check_numeric_coercion``).
     """
+    import numpy as np
+
     import torchfits._C as cpp
 
     _mutation_cache_barrier(path)
@@ -831,9 +835,20 @@ def _write_row_update(
     if use_mmap:
         has_string = any(isinstance(v, (list, tuple)) for v in normalized.values())
         if not has_string:
+            # This writer takes a uint64 column's int64 cells as values, and
+            # shifted the stored codes of cells with nulls by 2**63 once more.
+            values = {
+                name: np.asarray(normalized[name]).view(np.uint64) ^ np.uint64(2**63)
+                for name in uint64_names & set(stored or ())
+            }
             try:
                 cpp.update_fits_table_rows_mmap(
-                    path, target_hdu, normalized, start_row, num_rows, nulls
+                    path,
+                    target_hdu,
+                    {**normalized, **values},
+                    start_row,
+                    num_rows,
+                    nulls,
                 )
                 _mutation_cache_barrier(path)
                 _restamp_checksums(path, target_hdu, header_map)
