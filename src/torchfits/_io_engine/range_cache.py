@@ -142,7 +142,13 @@ def range_cache_root() -> Path:
         return Path(override).expanduser()
     from torchfits.cache import cache_root
 
-    return cache_root() / "ranges"
+    folder = cache_root() / "ranges"
+    try:
+        is_of_other = _posix.owned_by_other_user(os.stat(folder))
+    except OSError:
+        is_of_other = False
+    # The files here change all the time, so they are for the one who has made them.
+    return folder.with_name(f"ranges-{os.getuid()}") if is_of_other else folder
 
 
 # Consecutive "replaced" refusals a handle reader of a range-cache data file

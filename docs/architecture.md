@@ -955,7 +955,7 @@ Set them before starting workers, so every process inherits the same policy.
 | `TORCHFITS_CACHE_DIR` | `$XDG_CACHE_HOME/torchfits` or `~/.cache/torchfits` | Disk cache root (remotes + samples) |
 | `TORCHFITS_REMOTE_CACHE` | `{CACHE_DIR}/remote` | HTTP/vos Dataset prefetch directory |
 | `TORCHFITS_SAMPLE_CACHE` | `{CACHE_DIR}/samples` | Example/gallery sample downloads |
-| `TORCHFITS_RANGE_CACHE` | `{CACHE_DIR}/ranges` | Byte-range cache of partial HTTP(S) reads: one sparse file per remote file and version, plus an index of the fetched ranges. Needs a filesystem with sparse files (otherwise reads download whole files) |
+| `TORCHFITS_RANGE_CACHE` | `{CACHE_DIR}/ranges` (`ranges-<uid>` if that is of another user) | Byte-range cache of partial HTTP(S) reads: one sparse file per remote file and version, plus an index of the fetched ranges. Needs a filesystem with sparse files (otherwise reads download whole files) |
 | `TORCHFITS_RANGE_CACHE_BYTES` | `268435456` (256 MiB) | Disk budget of the range cache; least-recently used entries are evicted after a read (never one in use). A single read larger than the budget still completes |
 | `TORCHFITS_RANGE_CACHE_TTL` | `60` | Seconds a cached remote file's version (size, `ETag`, `Last-Modified`) is trusted before the next read re-validates it with one small request; `0` re-validates on every read. Every ranged fetch also carries `If-Range` |
 | `TORCHFITS_HTTP_PARTIAL` | `1` | `0` turns partial HTTP(S) reads off: reads of an `http(s)://` URL download the whole file again (CFITSIO's driver, or the remote cache for cutouts) |

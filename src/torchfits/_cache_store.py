@@ -515,6 +515,29 @@ class HeldLock:
             lock.release()
 
 
+def _open_lock(entry: Path) -> int:
+    """The file of the lock of *entry*, for all whom the umask lets write.
+
+    A user who may only read it can take the lock, too, except on NFS."""
+    path = lock_path(entry)
+    try:
+        return _posix.open(path, _LOCK_FLAGS, 0o666)
+    except PermissionError:
+        try:
+            fd = _posix.open(path, _LOCK_FLAGS & ~(os.O_CREAT | os.O_RDWR))
+        except OSError:
+            pass
+        else:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                return fd
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    return fd  # someone has it: the caller waits
+            os.close(fd)
+        raise
+
+
 def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock:
     """Take :func:`entry_lock` without a ``with`` block (see :class:`HeldLock`)."""
     with _thread_locks_guard:
@@ -524,10 +547,9 @@ def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock
         if _lockless(entry):
             return HeldLock(lock, None)
         _ensure_dir(entry.parent, make_dir)
-        path = lock_path(entry)
-        fd = _posix.open(path, _LOCK_FLAGS, 0o644)
+        fd = _open_lock(entry)
         try:
-            locked = _base.flock_exclusive(_fcntl, fd, path)
+            locked = _base.flock_exclusive(_fcntl, fd, lock_path(entry))
         except BaseException:
             os.close(fd)
             raise
@@ -578,7 +600,7 @@ def _try_entry_lock(entry: Path) -> int | None:
     if _lockless(entry):
         return -1
     try:
-        fd = _posix.open(lock_path(entry), _LOCK_FLAGS, 0o644)
+        fd = _open_lock(entry)
     except OSError:
         return None
     try:
@@ -1380,6 +1402,8 @@ def fetch_once(
         # Elsewhere the caller's entry lock already made the directory.
         _ensure_dir(dest.parent, make_dir)
     tmp = partial_path(dest)
+    if tmp.exists() and not os.access(tmp, os.W_OK):
+        _cleanup_partial(tmp)  # of another user, who may be able to go on with it
     try:
         if prefetched is not None and prefetched.payload is not None:
             _write_file(tmp, prefetched.payload)
@@ -1765,6 +1789,10 @@ def fill(
             progress=progress,
             attempt_fn=attempt_fn,
         )
+    if not refresh and upstream.is_file() and entry_is_complete_for(source, upstream):
+        # Without its lock, which only the user who has fetched it may be able to take.
+        touch(upstream)
+        return copy_between_tiers(upstream, dest, check=check, make_dir=make_dir)
     with entry_lock(upstream):
         usable = upstream.is_file()
         if usable and not entry_is_complete_for(source, upstream):

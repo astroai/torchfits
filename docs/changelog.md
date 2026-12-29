@@ -483,6 +483,12 @@ that change.
   keeps locks to one computer, and what came of it could be taken for whole. Such a
   file has the name of the computer now, as in the shared cache, and a file must
   have the size that the server has named.
+- cache: Let several users share a cache folder
+
+  Where a node has its own disk, the second user got `PermissionError` for each file
+  that another one had fetched, and also when they read a part of such a file from
+  the web. Their job can copy the file now, take the lock of another user, and
+  begin a download again that a killed job of another user has left.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -254,7 +254,9 @@ Cloud instance NVMe has no portable marker: set
 `TORCHFITS_LOCAL_CACHE=/mnt/nvme/torchfits-cache` (or wherever the instance
 disk is mounted). With a local tier, a miss is fetched once into the shared
 tier and copied to the local one; a shared-tier hit is only copied. Without
-one, the shared tier is read directly. A dataset's explicit `cache_dir=` is a
+one, the shared tier is read directly. Several users can share it, and need write
+access to the folder only to fetch what it lacks. The byte ranges of
+[partial reads](#partial-reads-and-whole-downloads) are kept for each user. A dataset's explicit `cache_dir=` is a
 single directory with neither tiers nor budget.
 
 Each tier holds flat entries named `<sha256(uri)[:32]><suffix>`, keyed by the
