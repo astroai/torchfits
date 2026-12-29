@@ -1723,6 +1723,8 @@ def _dict_column(value: Any, name: Any = None) -> Any:
             # pd.array(..., dtype="Int64") and the like: as a Series of it
             # (every writer but table.writer refused one).
             return _frame_column(pd.Series(value, copy=False))
+    if isinstance(value, list):
+        return _without_masked_constants(value)
     return value
 
 
@@ -2448,9 +2450,9 @@ def _decode_col_string(x: Any) -> str:
 
 
 def _is_null(value: Any) -> bool:
-    """A null cell or element: ``None``, ``pandas.NA``, or a float NaN (how
-    pandas marks a missing value in an object column)."""
-    if value is None or type(value).__name__ == "NAType":
+    """A null cell or element: ``None``, ``pandas.NA``, ``numpy.ma.masked``, or
+    a float NaN (how pandas marks a missing value in an object column)."""
+    if value is None or type(value).__name__ in ("NAType", "MaskedConstant"):
         return True
     return isinstance(value, float) and value != value  # np.float64 too
 
@@ -3795,6 +3797,8 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
         items = list(value)
     else:
         return value
+    if (rest := _without_masked_constants(items)) is not items:
+        items = value = rest
     if not _may_mark_nulls(items) or _has_array_cells(items):
         return value
     text = _null_marked_text(items)
@@ -3824,6 +3828,16 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     if data.dtype.kind not in "iufc":
         return value
     return np.ma.MaskedArray(data, mask=np.asarray(nulls, dtype=bool))
+
+
+def _without_masked_constants(items: list[Any]) -> list[Any]:
+    """*items* with None for each ``numpy.ma.masked``, which ``list()`` of a
+    masked array has: NumPy makes NaN of it, and rounds the integers beside it."""
+    import numpy as np
+
+    if np.ma.core.MaskedConstant not in set(map(type, items)):
+        return items
+    return [None if x is np.ma.masked else x for x in items]
 
 
 def _may_mark_nulls(items: list[Any]) -> bool:

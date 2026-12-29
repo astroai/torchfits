@@ -252,6 +252,12 @@ that change.
   second coordinate system (`TCTYPnA`), and `TUCDn`, `TCOMMn` and `TUTYPn` of
   VizieR and STILTS kept their number, and were then about the next column.
   `insert_column` left the last three behind, too.
+- table: Keep the masks of masked arrays in a list
+
+  `append_rows`, `insert_rows`, `update_rows`, `insert_column` and
+  `replace_column` wrote the numbers below the masks. In every function that
+  writes, `numpy.ma.masked` in a list, as `list()` of a masked array has it,
+  rounded integers above 2**53 beside it, and `table.write` stored 0 for it.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

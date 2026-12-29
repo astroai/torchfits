@@ -341,6 +341,52 @@ def column_write_cells(name: str, value: Any) -> Any:
     return value
 
 
+def _one_masked_array(value: Any) -> Any:
+    """*value* as one masked array if its cells are numbers of the same shape and
+    some of them are masked: a list of masked arrays, or lists with
+    ``numpy.ma.masked`` among numbers. NumPy forgets such masks, and writes what is
+    below them, or NaN. Any other value comes back as given."""
+    import itertools
+
+    import numpy as np
+
+    if isinstance(value, np.ndarray) and value.dtype == np.object_ and value.ndim == 1:
+        cells = value.tolist()
+    elif isinstance(value, (list, tuple)):
+        cells = list(value)
+    else:
+        return value
+    kinds = set(map(type, cells))
+    if any(issubclass(kind, (list, tuple)) for kind in kinds):
+        lists = (cell for cell in cells if isinstance(cell, (list, tuple)))
+        kinds.update(map(type, itertools.chain.from_iterable(lists)))
+    if not any(issubclass(kind, np.ma.MaskedArray) for kind in kinds):
+        return value
+    parts = []
+    for cell in cells:
+        if isinstance(cell, (list, tuple)):
+            gaps = [x is None or x is np.ma.masked for x in cell]
+            filled = [0 if gap else x for x, gap in zip(cell, gaps)]
+            cell = np.ma.MaskedArray(np.asarray(_exact_int_list(filled)), mask=gaps)
+        if cell is not None:
+            parts.append(np.ma.asanyarray(cell))
+    if len({part.shape for part in parts}) != 1 or not parts[0].ndim:
+        return value
+    if len({part.dtype for part in parts}) == 1:
+        numbers = np.stack([np.ma.getdata(part) for part in parts])
+    else:
+        flat = [x for part in parts for x in part.filled(0).ravel().tolist()]
+        numbers = np.asarray(_exact_int_list(flat)).reshape(-1, *parts[0].shape)
+    if numbers.dtype.kind not in "biufc":
+        return value
+    is_there = np.array([cell is not None for cell in cells])
+    nulls = np.ones((len(cells), *parts[0].shape), dtype=bool)
+    nulls[is_there] = np.stack([np.ma.getmaskarray(part) for part in parts])
+    data = np.zeros(nulls.shape, dtype=numbers.dtype)
+    data[is_there] = numbers
+    return np.ma.MaskedArray(data, mask=nulls)
+
+
 def _split_null_cells(
     name: str, value: Any, logical: int, *, booleans: bool = False
 ) -> tuple[Any, Any]:
@@ -363,7 +409,7 @@ def _split_null_cells(
 
     if is_logical_nulls(value):
         return value, None
-    value = column_write_cells(name, value)
+    value = _one_masked_array(column_write_cells(name, value))
     if is_logical_nulls(value):
         return value, None
     marked = null_marked_column(value, name)
