@@ -130,6 +130,17 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
     return None
 
 
+def refuse_cut_file(path: Any) -> None:
+    """Raise :class:`TruncatedFITSError` when any data unit of the local *path*
+    runs past the end of the file.
+
+    For an edit that moves the HDUs behind the one it changes: CFITSIO writes
+    what a cut one of them lacks as zeros, and the file then reads as whole."""
+    error = format_error(path)
+    if isinstance(error, TruncatedFITSError):
+        raise error
+
+
 def require_existing_file(path: Any) -> None:
     """Raise ``FileNotFoundError`` when a local ``path`` does not exist."""
     error = missing_file_error(path)

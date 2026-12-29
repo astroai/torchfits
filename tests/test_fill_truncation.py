@@ -430,3 +430,59 @@ def test_edit_of_the_hdu_before_a_cut_one_is_made(table_cuts: dict[str, str]) ->
     assert path.stat().st_size == size
     with pytest.raises(TruncatedFITSError):
         table.read(str(path), hdu=1)
+
+
+# An edit that needs more blocks moves the HDUs behind the one it changes, and
+# CFITSIO completes each data unit it passes: what a cut one lacked came back as
+# zeros, and the file read as whole.
+
+
+@pytest.fixture
+def cut_behind(tmp_path: Path) -> Path:
+    """Two tables, the second cut inside its data."""
+    path = tmp_path / "two.fits"
+    cells = [np.arange(3, dtype=np.int32), np.arange(2)]
+    first = {"A": np.arange(2, dtype=np.int32), "V": cells}
+    table.write(str(path), {"A": first["A"]})
+    torchfits.insert_hdu(str(path), {"A": np.arange(2000, dtype=np.int32)}, 2)
+    table.insert_column(str(path), "V", cells, hdu=1, format="1PJ")
+    path.write_bytes(path.read_bytes()[:-4000])
+    return path
+
+
+MOVES: dict[str, Callable[[str], Any]] = {
+    "append_rows": lambda p: table.append_rows(
+        p, {"A": np.arange(900, dtype=np.int32)}
+    ),
+    "insert_rows": lambda p: table.insert_rows(
+        p, {"A": np.arange(900, dtype=np.int32)}, row=0
+    ),
+    "update_rows": lambda p: table.update_rows(
+        p, {"V": [np.arange(2000, dtype=np.int32)]}, slice(0, 1)
+    ),
+    "update_header": lambda p: torchfits.update_header(
+        p, {f"K{i:03d}": i for i in range(80)}, hdu=0
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", MOVES.values(), ids=MOVES)
+def test_an_edit_that_moves_a_cut_hdu_is_refused(
+    cut_behind: Path, edit: Callable[[str], Any]
+) -> None:
+    before = cut_behind.read_bytes()
+    with pytest.raises(TruncatedFITSError, match="HDU 2: data truncated") as info:
+        edit(str(cut_behind))
+    assert info.value.hdu == 2
+    assert cut_behind.read_bytes() == before
+
+
+def test_rows_that_have_room_go_before_a_cut_hdu(tmp_path: Path) -> None:
+    path = tmp_path / "two.fits"
+    table.write(str(path), {"A": np.arange(2, dtype=np.int32)})
+    torchfits.insert_hdu(str(path), {"A": np.arange(2000, dtype=np.int32)}, 2)
+    path.write_bytes(path.read_bytes()[:-4000])
+    size = path.stat().st_size
+    table.append_rows(str(path), {"A": np.array([7], np.int32)})
+    assert table.read(str(path), hdu=1)["A"].to_pylist() == [0, 1, 7]
+    assert path.stat().st_size == size

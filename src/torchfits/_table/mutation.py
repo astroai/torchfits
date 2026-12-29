@@ -11,7 +11,7 @@ from .._errors import ColumnExistsError, UnknownColumnError
 from .._native_arrays import plain_cells
 from ._cell_shape import flatten_cells, replacement_texts
 from .._io_engine._file_ops import one_change_at_a_time
-from .._io_engine._hdu_lookup import table_path
+from .._io_engine._hdu_lookup import refuse_cut_file, table_path
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
     check_column_kind,
@@ -496,6 +496,18 @@ def _restamp_checksums(path: str, hdu: int, header_map: dict[str, Any]) -> None:
         write_checksums(path, hdu=hdu)
 
 
+def _refuse_moving_a_cut_hdu(
+    path: str, header_map: dict[str, Any], tform_map: dict[str, str], rows: int
+) -> None:
+    """:func:`refuse_cut_file` when *rows* more rows, or cells in the heap, may
+    need 2880-byte blocks that move the HDUs behind the table."""
+    width = int(header_map.get("NAXIS1", 0))
+    size = width * int(header_map.get("NAXIS2", 0)) + int(header_map.get("PCOUNT", 0))
+    heap = any(parse_tform(tform).vla for tform in tform_map.values() if tform)
+    if heap or rows * width > -size % 2880:
+        refuse_cut_file(path)
+
+
 def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
     """Run a native row mutator (``write(target, widen_in_place)``) on ``path``.
 
@@ -554,6 +566,7 @@ def append_rows(
     )
     if expected_rows <= 0:
         return
+    _refuse_moving_a_cut_hdu(path, header_map, tform_map, expected_rows)
     data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
     _commit_rows(
@@ -606,6 +619,7 @@ def insert_rows(
     )
     if expected_rows <= 0:
         return
+    _refuse_moving_a_cut_hdu(path, header_map, tform_map, expected_rows)
     start_row = row + 1
     data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
@@ -741,6 +755,8 @@ def update_rows(
             "use append_rows to add rows"
         )
 
+    if set(codes.vla) & set(normalized):
+        refuse_cut_file(path)
     _write_row_update(
         path,
         target_hdu,

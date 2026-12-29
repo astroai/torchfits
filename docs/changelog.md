@@ -111,6 +111,11 @@ that change.
   `delete_rows("cat.fits[T2]", 0)` deleted a row of HDU 1, and the reads and other
   edits of tables took HDU 1, too. They raise `ValueError`, which says what to
   pass. Threads that edit a file under several such names wait for each other.
+- io: Refuse an edit that would fill up a file that was cut off
+
+  Rows or header cards that needed more space moved the HDUs behind them. When
+  the last of these ended early, as after an interrupted copy, its missing data
+  became zeros and the file read as whole. It raises `TruncatedFITSError` now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
