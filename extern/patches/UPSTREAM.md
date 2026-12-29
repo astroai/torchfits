@@ -5,7 +5,7 @@ Draft bug reports for HEASARC's CFITSIO issue tracker
 directory fixes and upstream `develop` does not (§5 and §20 are fixed since
 CFITSIO 4.8.0 and kept for the record), plus three `fpack -table` /
 `funpack` defects torchfits works around without a patch. The CFITSIO help
-desk was told of §1 to §40 by e-mail on 2026-12-28, but not yet of §41 to §43;
+desk was told of §1 to §40 by e-mail on 2026-12-28, but not yet of §41 to §44;
 no issue or pull request is open yet. Each torchfits-only patch header names its report (`§N`). When an
 upstream release carries a fix, the 1.4.x release that vendors it drops the
 patch ([`docs/release.md`](../../docs/release.md)).
@@ -73,6 +73,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 41 | The HCOMPRESS encoder reads outside a table for coefficients of 2^28 and more | `cfitsio-4.8.0-hcompress-top-bits.patch` | out-of-bounds read, crash, wrong pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 42 | HCOMPRESS: 32 bits are not enough for 16-bit integers in tiles with a long side | `cfitsio-4.8.0-zwide-tiles.patch` | wrong pixels without an error |
 | 43 | Quantization: the lowest pixels of a tile get reserved integers, or come back infinite | `cfitsio-4.8.0-zquantize-range.patch` | wrong pixels without an error |
+| 44 | Image sections: `PCi_j`, SIP and missing `CRPIXn` or `CDELTn` are not changed, infinite pixels become NaN, and pixel 0 is the last one | `cfitsio-4.8.0-zsection-places.patch` | wrong coordinates and pixels without an error |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -2038,3 +2039,29 @@ it is read, and `zeropt` itself can be infinite, which makes all pixels of the t
 `(minval - zeropt) / delta - 1 > ZERO_VALUE`, `(maxval - zeropt) / delta + 1 <= INT_MAX`,
 `zeropt` and `delta * 2^31` are finite, and the largest absolute value plus `delta` is
 below `FLT_MAX` or `DBL_MAX`.
+
+## 44. Image sections: some world coordinates and pixels are not those of the image
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zsection-places.patch`
+
+**Symptom.** `fits_copy_image_section()`, for names such as `image.fits[1:200:2,-*]`:
+
+- It changes `CRPIXj`, `CDELTj` and `CDi_j`, and only if there is a `CRPIXj`. With a step
+  or a reversed axis, the off-diagonal elements of a matrix `PCi_j` and the coefficients of
+  SIP depend on the step too, and stay as they were. A `CRPIXj` that does not exist means
+  0 and a `CDELTj` means 1, so that a section of such an image has other coordinates, also
+  without a step.
+- It reads the pixels of floating-point images with a check for null values, and writes
+  them again. That makes NaN of infinite pixels and 0 of subnormal ones.
+- `fits_get_section_range()` returns 0 for the last pixel if the range is `*` or `-*`, and
+  the same for a 0 in the text. `[0:3,*]` is then most of the image with a reversed first
+  axis, without an error.
+
+**Reproducer.** `tests/test_image_section_places.py` compares the coordinates of all pixels
+with those of astropy (wcslib).
+
+**Suggested fix.** For an axis `j` with the step `s` (negative if it is reversed): multiply
+`PCi_j` by `s` and `PCj_i` by `1/s` for `i != j`, and `A_p_q` by `s^(p-1)` and `B_p_q` by
+`s^p` for the first axis, or `s^q` and `s^(q-1)` for the second one (the same for `AP` and
+`BP`). Write `CRPIXj` and `CDELTj` if an image with coordinates lacks them. Read the pixels
+of an uncompressed image without a check for nulls. Refuse a 0 in a range.

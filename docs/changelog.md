@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.4.2rc1] — 2026-12-28
 
 1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
-unchanged. It bundles CFITSIO 4.8.0 with 44 local patches (1.4.1: 4.7.0 with
+unchanged. It bundles CFITSIO 4.8.0 with 45 local patches (1.4.1: 4.7.0 with
 43); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
 The [upgrade guide](compatibility.md#upgrading-from-141) describes the results
 that change.
@@ -331,6 +331,12 @@ that change.
 - transforms: Leave a pixel that lacks a band without a color
 
   `lupton_rgb` gave such a pixel the values 0, NaN and 0. All three are NaN now.
+- image: Keep the place on the sky of every cutout and section
+
+  A section with steps or a reversed axis had the wrong coordinates if the header
+  has `PCi_j` or SIP, and every cutout if `CRPIXn` or `CDELTn` is missing. A
+  section made NaN of infinite pixels, and `[0:3,*]` was most of the image in
+  reverse; it is an error now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

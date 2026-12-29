@@ -418,6 +418,8 @@ users expect from `imcopy` / CFITSIO, e.g.
 `torchfits cutout 'mosaic.fits[1:256,1:256]' out.fits`. For Python /
 NumPy-style windows use `read_subset` or CLI `--box` (0-based half-open).
 Do not stack a path section with `read_subset` / `--box` on the same call.
+The first pixel is 1, and a 0 is an error. In a compressed image, a section has
+NaN for infinite pixels; `read_subset` and `--box` keep them.
 Binspec and other CFITSIO filters are unsupported; use `where=`.
 
 A section is recognised only when it ends the file name. A `[` elsewhere, for

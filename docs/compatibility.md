@@ -157,6 +157,11 @@ results differ:
   give 0, NaN or infinity for some of its pixels.
 - A compressed image whose tiles can need more than 2 GiB has the column format
   `1QB` instead of `1PB`. CFITSIO, fitsio and astropy read both.
+- A cutout or image section keeps its place on the sky when the header has no
+  `CRPIXn`, and a section with a step or a reversed axis also when it has `PCi_j` or
+  SIP. 1.4.1 left these cards as they were. A section keeps infinite pixels, which
+  were NaN, and a pixel 0, as in `[0:3,*]`, is an error: 1.4.1 took it for the last
+  pixel and returned the rest of the axis in reverse.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
