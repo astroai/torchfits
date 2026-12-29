@@ -367,6 +367,9 @@ that change.
   its readers take such dates for UTC, 69 seconds off. It has a `TIMESYS` element
   now. In an astropy table, the dates had the unit `s` and were Python objects when
   one was missing; they are dates with their scale in `meta` now.
+- table: Find the members of a group whose location has escapes
+
+  `group_members` took `raw%20data/a.fits` for the name of the file.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
