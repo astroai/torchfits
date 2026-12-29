@@ -192,3 +192,45 @@ def test_files_that_are_not_of_the_cache_stay(web, tmp_path, monkeypatch):
     range_cache.default_range_cache().clear()
     assert not list(tmp_path.glob("*-*-*.fits"))
     assert torchfits.read(str(mine))[0, 0] == 5
+
+
+def _open_files() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_files_on_servers_do_not_stay_open(web, monkeypatch):
+    monkeypatch.setattr(range_cache, "MOST_OPEN", 5)
+    for number in range(40):
+        web.files[f"{number}.fits"] = image(number)
+    torchfits.read(web.url("0.fits"))
+    before = _open_files()
+    for _ in range(2):
+        for number in range(40):
+            assert torchfits.read(web.url(f"{number}.fits"))[0, 0] == number
+    assert _open_files() < before + 12
+    assert all(web.asked(f"{number}.fits") <= 2 for number in range(40))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_removed_files_take_no_room(web, tmp_path, monkeypatch):
+    """A file that is removed takes room on the disk until everybody has closed it."""
+
+    def removed() -> list[str]:
+        fds = Path("/proc/self/fd").iterdir()
+        names = [os.readlink(fd) for fd in fds if os.path.islink(fd)]
+        return [name for name in names if str(ranges) in name and "(del" in name]
+
+    ranges = tmp_path / "cache" / "ranges"
+    for number in range(4):
+        web.files[f"{number}.fits"] = image(number)
+        torchfits.read(web.url(f"{number}.fits"))
+    assert len(list(ranges.glob("*-*.fits"))) == 4
+    monkeypatch.setattr(range_cache, "EVICT_GRACE_S", -1.0)
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE_BYTES", "1")
+    web.files["last.fits"] = image(5)
+    torchfits.read(web.url("last.fits"))
+    assert len(list(ranges.glob("*-*.fits"))) == 1
+    assert not removed()
+    torchfits.clear_all_caches()
+    assert not removed() and not ranges.exists()

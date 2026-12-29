@@ -210,6 +210,12 @@ that change.
 
   When that folder also held FITS files of its owner, the budget of the cache
   removed them, as entries that nobody had used for longest.
+- remote: Close the files of the range cache, and keep it to its budget
+
+  Every URL that was read in parts kept a file open until the process ended, so
+  about 1000 URLs ended in "Too many open files". Files that had been evicted
+  still took room on the disk. The cache also passed its budget
+  (`TORCHFITS_RANGE_CACHE_BYTES`) after reads of many small files.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
