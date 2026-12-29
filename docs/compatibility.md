@@ -121,6 +121,8 @@ results differ:
 - `append_rows`, `insert_rows` and `update_rows` store negative `int8` values as they
   are in a column of another type. 1.4.1 stored -1 as 255. Tables changed this way
   with 1.4.1 are worth a check.
+- A list column of an Arrow or polars table in which every row is null or empty keeps
+  its type. 1.4.1 wrote `1PE`, or blank strings.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

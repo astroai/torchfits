@@ -141,3 +141,35 @@ def test_large_unsigned_integers_beside_small_ones(tmp_path, change):
     with pytest.raises(ValueError, match="integers run from -1 to"):
         table.append_rows(path, {"v": [[2**64 - 1, -1]]})
     assert table.read(path)["v"].to_pylist() == wanted
+
+
+@pytest.mark.parametrize("empty", [[None], [None, None], [None, []], [[], None]])
+@pytest.mark.parametrize("form", ["arrow", "polars"])
+@pytest.mark.parametrize(
+    "typ, rows",
+    [
+        (pa.uint32(), [[2**32 - 1], [0, 1]]),
+        (pa.uint64(), [[2**64 - 1, 3], [0]]),
+        (pa.int64(), [[2**60 + 1], [-(2**60) - 1, 3]]),
+        (pa.int8(), [[-1], [127, -128]]),
+    ],
+)
+def test_a_column_without_a_value_keeps_its_type(tmp_path, empty, form, typ, rows):
+    """It became ``1PE`` or a column of texts, and rows added to it were rounded."""
+    path = str(tmp_path / "t.fits")
+
+    def made(cells):
+        data = pa.table({"v": pa.array(cells, pa.list_(typ))})
+        if form == "arrow":
+            return data
+        return pytest.importorskip("polars").from_arrow(data)
+
+    nothing = [[] for _ in empty]
+    table.write(path, made(empty))
+    assert table.read(path)["v"].type == pa.list_(typ)
+    table.append_rows(path, made(rows))
+    assert table.read(path)["v"].to_pylist() == nothing + rows
+    with table.writer(path, overwrite=True) as out:
+        out.write(made(empty))
+        out.write(made(rows))
+    assert table.read(path)["v"].to_pylist() == nothing + rows

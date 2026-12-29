@@ -1739,8 +1739,10 @@ def _frame_column(series: Any) -> Any:
     if no_rows is not None:
         return no_rows
     dtype = getattr(series, "dtype", None)
-    if type(dtype).__name__ == "Array" and "Boolean" in str(dtype):
-        # polars cells of booleans: with nulls only they became texts.
+    if (type(dtype).__name__ == "Array" and "Boolean" in str(dtype)) or (
+        type(dtype).__name__ == "List" and series.null_count() == len(series)
+    ):
+        # polars cells of booleans, and lists: with nulls only they became texts.
         try:
             return _dict_column(series.to_arrow(), series.name)
         except ImportError:
@@ -3047,6 +3049,23 @@ def _uniform_numpy_cells(cells: Any) -> Any:
     return np.dtype(object) if shared is None else shared
 
 
+def _typed_by_empty_cells(value: Any, cells: List[Any]) -> Any:
+    """*value*, whose *cells* are arrays or tensors of one dtype or None: when
+    no cell has a value and the first is None, an empty array for each. The
+    native writer lays such a column out by its first cell, and None gives
+    ``1PE``: a uint64 column of Arrow lost its type, and rows appended to it
+    were rounded."""
+    import numpy as np
+
+    if not cells or cells[0] is not None:
+        return value
+    typed = [cell for cell in cells if cell is not None]
+    if not typed or any(numel(cell) for cell in typed):
+        return value
+    dtype = _cell_dtype(typed[0])
+    return [np.empty(0, dtype=dtype) for _ in cells]
+
+
 def _typed_cells(name: str, value: Any) -> Any:
     """The cells of variable-length column *value* (a list, tuple or 1-D
     object array with an array, tensor, list or tuple cell) as 1-D arrays of
@@ -3069,7 +3088,8 @@ def _typed_cells(name: str, value: Any) -> Any:
 
     items = list(value)
     if _uniform_numpy_cells(items) is not None:
-        return value  # the common case, kept to one cheap pass
+        # the common case, kept to one cheap pass
+        return _typed_by_empty_cells(value, items)
     given, filled = items, null_element_cells(name, items)
     if filled is not items:
         value = items = filled
@@ -3096,7 +3116,7 @@ def _typed_cells(name: str, value: Any) -> Any:
             flat = False
         dtypes.append(dtype)
     if flat:
-        return value
+        return _typed_by_empty_cells(value, items)
     number_dtype = None  # the dtype the Python numbers are typed to
     if numbers:
         try:

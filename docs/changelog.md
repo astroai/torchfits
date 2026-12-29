@@ -160,6 +160,9 @@ that change.
   `append_rows` and its relatives rounded `[2**63 + 1, 3]` in a variable-length
   column.
 - table: Write missing complex numbers in lists as NaN in both parts
+- table: Keep the type of an Arrow or polars list column without a value
+
+  It became `float32` or text, and `uint32` rows that were appended were rounded.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
