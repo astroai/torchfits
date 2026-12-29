@@ -561,10 +561,11 @@ def _reset_thread_locks_in_child() -> None:
     # state the parent's threads held them, e.g. mid-prefetch: a held one
     # would block the child forever. The child has no such threads; start
     # with fresh locks (the cross-process flock still serialises writers).
-    global _thread_locks_guard, _stats_lock
+    global _thread_locks_guard, _stats_lock, _verified_lock
     _thread_locks_guard = threading.Lock()
     _thread_locks.clear()
     _stats_lock = threading.Lock()
+    _verified_lock = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):

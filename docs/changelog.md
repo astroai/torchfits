@@ -168,6 +168,11 @@ that change.
   A download that was cut and went on later could have the first part of one
   version and the rest of another, if the server ignores `If-Range`. The copy
   went into the cache as good.
+- data: Let forked workers begin without the locks and slots of their parent
+
+  A worker of a `DataLoader` could wait for ever when a thread of the parent
+  marked a file as complete, or when 64 downloads ran there, at the moment of
+  the fork.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

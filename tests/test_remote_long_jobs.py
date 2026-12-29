@@ -3,10 +3,15 @@ connections that the server has closed, thousands of files, and forked workers."
 
 from __future__ import annotations
 
+import os
+import signal
+
 import pytest
 
 import torchfits
 from _web import image
+from torchfits import _cache_store
+from torchfits.data import remote
 
 
 # --- downloads that begin again ------------------------------------------------------
@@ -35,3 +40,32 @@ def test_a_download_has_one_version(web, monkeypatch, has_conditions, is_longer)
     [name] = torchfits.stage(web.url("b.fits"))
     assert torchfits.read(name).unique().tolist() == [3]
     assert web.log[-1] == ("b.fits", 206, 1_300_000)
+
+
+# --- forked workers ------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_a_child_has_no_lock_of_its_parent(web):
+    """A thread can have any of them in the moment of the fork."""
+    web.files["a.fits"] = image(3)
+    held = [remote._prefetch_lock, remote._commit_guard]
+    held += [_cache_store._verified_lock, _cache_store._stats_lock]
+    held += [remote._prefetch_slots] * remote.PREFETCH_CONCURRENCY
+    for lock in held:
+        lock.acquire()
+    try:
+        child = os.fork()
+        if child == 0:
+            signal.alarm(20)
+            try:
+                remote.prefetch_urls([web.url("a.fits")])
+                name = remote.resolve_local_path(web.url("a.fits"))
+                os._exit(0 if torchfits.read(name)[0, 0] == 3 else 1)
+            finally:
+                os._exit(2)
+    finally:
+        for lock in held:
+            lock.release()
+    assert os.waitpid(child, 0)[1] == 0
