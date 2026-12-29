@@ -1,0 +1,82 @@
+# torchfits: fix in fits_hcompress.c, not (yet) upstream.
+#
+# qtree_onebit() takes one bit of 2x2 values and shifts it up by as many as
+# three places in an int before it shifts all of them down. For bit 28 of the
+# first value, bit 29 of the second and bit 30 of the third, the result was not
+# a number from 0 to 15: it was 0xF8 and more, which output_huffman() and
+# bufcopy() use as an index into code[16] and ncode[16]. They read outside of
+# these tables, and the tile got other pixels or the process crashed. The
+# H-transform of 16-bit integers has such values in tiles with a side of more
+# than 8192 pixels, where the two halves of the tile differ by enough.
+# qtree_onebit64() is right for these values. The bit is now shifted down first.
+#
+# Report draft: extern/patches/UPSTREAM.md §41.
+#
+--- a/fits_hcompress.c
++++ b/fits_hcompress.c
+@@ -1585,16 +1585,13 @@
+ qtree_onebit(int a[], int n, int nx, int ny, unsigned char b[], int bit)
+ {
+ int i, j, k;
+-int b0, b1, b2, b3;
+ int s10, s00;
+ 
+ 	/*
+-	 * use selected bit to get amount to shift
++	 * torchfits: shift the selected bit down, never up. From bit 28 on, the
++	 * masks b0<<1 to b0<<3 were negative or 0, and the results were no
++	 * numbers from 0 to 15.
+ 	 */
+-	b0 = 1<<bit;
+-	b1 = b0<<1;
+-	b2 = b0<<2;
+-	b3 = b0<<3;
+ 	k = 0;							/* k is index of b[i/2,j/2]	*/
+ 	for (i = 0; i<nx-1; i += 2) {
+ 		s00 = n*i;					/* s00 is index of a[i,j]	*/
+@@ -1675,10 +1672,10 @@
+ 			
+ 
+ 
+-			b[k] = ( ( a[s10+1]     & b0)
+-				   | ((a[s10  ]<<1) & b1)
+-				   | ((a[s00+1]<<2) & b2)
+-				   | ((a[s00  ]<<3) & b3) ) >> bit;
++			b[k] = ((a[s10+1]>>bit) & 1)
++				   | (((a[s10  ]>>bit) & 1)<<1)
++				   | (((a[s00+1]>>bit) & 1)<<2)
++				   | (((a[s00  ]>>bit) & 1)<<3);
+ 
+ 			k += 1;
+ 			s00 += 2;
+@@ -1689,8 +1686,8 @@
+ 			 * row size is odd, do last element in row
+ 			 * s00+1,s10+1 are off edge
+ 			 */
+-			b[k] = ( ((a[s10  ]<<1) & b1)
+-				   | ((a[s00  ]<<3) & b3) ) >> bit;
++			b[k] = (((a[s10  ]>>bit) & 1)<<1)
++				   | (((a[s00  ]>>bit) & 1)<<3);
+ 			k += 1;
+ 		}
+ 	}
+@@ -1701,8 +1698,8 @@
+ 		 */
+ 		s00 = n*i;
+ 		for (j = 0; j<ny-1; j += 2) {
+-			b[k] = ( ((a[s00+1]<<2) & b2)
+-				   | ((a[s00  ]<<3) & b3) ) >> bit;
++			b[k] = (((a[s00+1]>>bit) & 1)<<2)
++				   | (((a[s00  ]>>bit) & 1)<<3);
+ 			k += 1;
+ 			s00 += 2;
+ 		}
+@@ -1711,7 +1708,7 @@
+ 			 * both row and column size are odd, do corner element
+ 			 * s00+1, s10, s10+1 are off edge
+ 			 */
+-			b[k] = ( ((a[s00  ]<<3) & b3) ) >> bit;
++			b[k] = ((a[s00  ]>>bit) & 1)<<3;
+ 			k += 1;
+ 		}
+ 	}

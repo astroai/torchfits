@@ -70,6 +70,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 38 | The tile cache ignores the null value, the scaling and the null flags | `cfitsio-4.8.0-ztiles-cached.patch` | wrong pixels without an error, crash |
 | 39 | Valid compressed images that are refused or misread | `cfitsio-4.8.0-zvalid-tiles.patch` | wrong pixels without an error, uninitialised pixels, errors |
 | 40 | The message about a keyword value too large for an unsigned 64-bit integer | `cfitsio-4.8.0-unsigned-range-message.patch` | stack overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 41 | The HCOMPRESS encoder reads outside a table for coefficients of 2^28 and more | `cfitsio-4.8.0-hcompress-top-bits.patch` | out-of-bounds read, crash, wrong pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1964,3 +1965,32 @@ keyword that way, but `libtorchfits_core` exports the function.
 
 **Suggested fix.** Copy 13 characters of the value. `ffc2ii()` and `ffc2jj()` have
 shorter texts, and the 25 and 23 characters they copy fit.
+
+## 41. The HCOMPRESS encoder reads outside a table for coefficients of 2^28 and more
+
+**Patch:** `extern/patches/cfitsio-4.8.0-hcompress-top-bits.patch`. CFITSIO's
+`SECURITY.md` asks for an e-mail to the HEASARC help desk about such reports, not
+for an issue.
+
+**Symptom.** `qtree_onebit()` takes bit `bit` of four values and shifts it up by 3,
+2, 1 and 0 places in an `int`, with the masks `b3 = 1<<(bit+3)` and so on, before it
+shifts all of them down. For bit 28 of the first value, `b3` is `INT_MIN`, and the
+shift down gives `0xF8` where 8 is meant. The same holds for bit 29 of the second
+value and bit 30 of the third; one bit higher, the mask is 0. `output_huffman()` and
+`bufcopy()` use the result as an index into `code[16]` and `ncode[16]`, so they read
+outside of these tables. The tile then has other pixels, without an error, or the
+process ends with SIGSEGV.
+
+The H-transform of a tile multiplies the difference of its halves by up to its longer
+side. In 16-bit images with 16 whole rows per tile, as `fpack -h` makes them, the
+coefficients are large enough from 8193 columns on (halves at -32768 and 32767), and
+from 16385 on with values of 0 to 32767.
+
+**Reproducer.** `tests/test_compress_hcompress_top_bits.py`. With AddressSanitizer,
+4.8.0: `global-buffer-overflow ... READ of size 4` in `bufcopy()`, called by
+`qtree_encode()`, for an image of 16384x16 pixels whose halves are -32768 and 32767.
+
+**Suggested fix.** Shift the bit down first: `((a[s00]>>bit) & 1)<<3`, and so on.
+`qtree_onebit64()` has masks of 64 bits and is right for these values. With the
+change, the two encoders give the same bytes for all tiles of 16-bit integers with a
+longer side of up to 32768 and a shorter one of up to 16384 pixels (§42).

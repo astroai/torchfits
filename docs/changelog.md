@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.4.2rc1] — 2026-12-28
 
 1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
-unchanged. It bundles CFITSIO 4.8.0 with 41 local patches (1.4.1: 4.7.0 with
+unchanged. It bundles CFITSIO 4.8.0 with 42 local patches (1.4.1: 4.7.0 with
 43); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
 The [upgrade guide](compatibility.md#upgrading-from-141) describes the results
 that change.
@@ -270,6 +270,12 @@ that change.
 
   `stage()` and the reads of `s3://`, `gs://` and `az://` objects ended with
   "request or response body error".
+- cfitsio: Keep the pixels of wide 16-bit images in HCOMPRESS_1
+
+  In tiles of more than 8192 columns whose two halves differ by much (-32768
+  and 32767, or 0 and 32767 beyond 16384 columns), CFITSIO's encoder read
+  outside of a table. Pixels came back as others, without an error, or the
+  process crashed. The default tiles are 16 whole rows.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

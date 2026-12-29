@@ -777,7 +777,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 41 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 42 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes, and
 `extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
@@ -798,7 +798,8 @@ re-vendored (git checkout) or refused by the build.
   of it also refused to write quantized float images with the default dither
   seed);
 - tile encoding: `hcompress-bounds` (the `HCOMPRESS_1` encoder wrote past its
-  tile buffer), `hcompress-bufsize` (a buffer large enough for lossless
+  tile buffer), `hcompress-top-bits` (it read outside of a table for some 16-bit
+  images of more than 8192 columns), `hcompress-bufsize` (a buffer large enough for lossless
   `HCOMPRESS_1` of full-range noise),
   `quantize-tile-extrema` and `quantize-tile-ngood` (absolute quantization
   of huge or all-null tiles, and the good-pixel count those depend on);
