@@ -82,6 +82,7 @@ from ._write_helpers import (
     _header_only_hdu_dict,
     _image_hdu_dict_for_fits_write,
     _is_header_only_image_hdu,
+    _reads_as_no_axes,
     _is_skippable_empty_primary,
     _native_byte_order,
     _merge_fits_write_header,
@@ -272,6 +273,8 @@ def _image_write_payload(
     if data is None:
         with numpy_export():
             data = hdu._read_native(raw_scale=True)
+        if native and _reads_as_no_axes(hdu, data):
+            return _header_only_hdu_dict(header, native=native)
         header = _image_write_header(header)
     elif hasattr(data, "dtype") and not is_tensor(data):
         # A numpy image, written as given (see _write_coerce) once in native

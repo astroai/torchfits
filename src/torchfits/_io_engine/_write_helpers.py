@@ -2060,6 +2060,13 @@ def _is_header_only_image_hdu(hdu: Any, header: Any = None) -> bool:
     return True
 
 
+def _reads_as_no_axes(hdu: Any, data: Any) -> bool:
+    """True for *data* read from a file-backed HDU with ``NAXIS = 0``, the
+    usual primary of a file with extensions: the empty array it reads as was
+    written as ``NAXIS = 1``, ``NAXIS1 = 0``."""
+    return hdu._data is None and 0 in data.shape and hdu.header.get("NAXIS") == 0
+
+
 def _header_only_hdu_dict(header: Any, *, native: bool = False) -> Dict[str, Any]:
     """The payload dict for an image HDU with no data (``NAXIS = 0``)."""
     full = _write_boundary_header(header or {})
@@ -5580,7 +5587,10 @@ def _hdu_with_header(hdu: Any, header: Any) -> Any:
             # raised "No file handle available". Written as NAXIS = 0, as
             # without header=, unless the new header declares axes.
             return TensorHDU(header=header)
-        return TensorHDU(data=hdu.to_tensor("cpu"), header=header)
+        data = hdu.to_tensor("cpu")
+        if _reads_as_no_axes(hdu, data):
+            return TensorHDU(header=header)
+        return TensorHDU(data=data, header=header)
     if isinstance(hdu, TableHDU):
         return TableHDU(dict(getattr(hdu, "_raw_data", {})), header=header)
     if isinstance(hdu, TableHDURef):

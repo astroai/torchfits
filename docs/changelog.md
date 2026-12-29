@@ -121,6 +121,9 @@ that change.
   `append_rows`, `insert_rows`, `update_rows` and `replace_column` stored 5000 m/s
   in a column in km/s as 5000.
 - header: Keep every blank card in Header.update
+- hdu: Write the empty primary of an opened file with NAXIS = 0
+
+  A file opened and written again had NAXIS = 1 and NAXIS1 = 0 there.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

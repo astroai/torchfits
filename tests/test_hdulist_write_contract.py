@@ -151,3 +151,41 @@ def test_header_only_hdu_declaring_axes_is_refused(tmp_path):
     with pytest.raises(ValueError, match="no data but its header declares NAXIS"):
         torchfits.write(str(target), hdul)
     assert not target.exists()
+
+
+def _axes(path):
+    with torchfits.open(path) as hdul:
+        return [(h.header["NAXIS"], h.header.get("NAXIS1")) for h in hdul]
+
+
+@pytest.mark.parametrize("header", [None, {"OBSERVER": "x"}])
+def test_an_hdu_without_axes_of_a_file_is_written_without_axes(tmp_path, header):
+    """The usual primary was written as NAXIS = 1, NAXIS1 = 0."""
+    source, target = str(tmp_path / "in.fits"), str(tmp_path / "out.fits")
+    torchfits.HDUList(
+        [
+            _header_only(OBJECT="M31"),
+            torchfits.TensorHDU(torch.ones(2, 3)),
+            _header_only(EXTNAME="NOTES"),
+            torchfits.TensorHDU(torch.empty(0), header={"EXTNAME": "NONE"}),
+        ]
+    ).write(source)
+    axes = [(0, None), (2, 3), (0, None), (1, 0)]
+    assert _axes(source) == axes
+    with torchfits.open(source) as hdul:
+        torchfits.write(target, hdul, header=header)
+        assert _axes(target) == axes
+        torchfits.insert_hdu(target, hdul[2], 1)
+    assert _axes(target) == [axes[0], axes[2], *axes[1:]]
+    assert torchfits.read_header(target, 0)["OBJECT"] == "M31"
+    assert torchfits.read_header(target, "NOTES")["NAXIS"] == 0
+
+
+def test_an_extension_without_axes_beside_a_compressed_image(tmp_path):
+    source, target = str(tmp_path / "in.fits"), str(tmp_path / "out.fits")
+    torchfits.HDUList(
+        [_header_only(OBJECT="M31"), _header_only(EXTNAME="NOTES")]
+    ).write(source)
+    with torchfits.open(source) as hdul:
+        torchfits.write(target, hdul, compress=True)
+    assert torchfits.read_header(target, "NOTES")["EXTNAME"] == "NOTES"
