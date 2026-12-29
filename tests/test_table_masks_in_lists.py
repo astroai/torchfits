@@ -127,3 +127,19 @@ def test_a_list_of_a_masked_array(tmp_path, way):
     value = list(_masked([None, LARGE, 3]))
     found = _rows(way, tmp_path, [1, 2, 3], value, format="K", tnull=-1)
     assert found == [None, LARGE, 3]
+
+
+def test_a_missing_row_that_the_column_of_a_stream_cannot_store(tmp_path):
+    """It was -2**63, twice, which only a TNULL makes a missing number."""
+    path = tmp_path / "a.fits"
+    schema = {"V": {"format": "2K"}}
+    with pytest.raises(ValueError, match="has null values but no TNULL"):
+        with table.writer(path, schema=schema) as out:
+            out.write({"V": [[1, 2]]})
+            out.write({"V": [None, [3, 4]]})
+    with table.writer(path, schema=schema, overwrite=True) as out:
+        out.write({"V": [None, [3, 4]]})
+        out.write({"V": [[1, 2]]})
+        out.write({"V": [None, [5, 6]]})
+    rows = [[None, None], [3, 4], [1, 2], [None, None], [5, 6]]
+    assert table.read(path, 1)["V"].to_pylist() == rows

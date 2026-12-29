@@ -258,6 +258,10 @@ that change.
   `replace_column` wrote the numbers below the masks. In every function that
   writes, `numpy.ma.masked` in a list, as `list()` of a masked array has it,
   rounded integers above 2**53 beside it, and `table.write` stored 0 for it.
+- table: Refuse a missing row in a stream whose column has no `TNULL`
+
+  `None` for a row of `table.writer`, in a column with several integers in each
+  row whose first batch had no such row, was stored as `-2**63`.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

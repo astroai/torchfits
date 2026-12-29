@@ -141,6 +141,11 @@ results differ:
   `AZURE_STORAGE_ACCOUNT_NAME` and the like) has its own entries in the cache, so
   such objects are fetched once more. 1.4.1 returned the copy from the first server
   after a change of these variables.
+- Masked arrays in the list of a column, and `None` for a row of `table.writer`,
+  need a `TNULL` if the column has integers: `append_rows`, `insert_rows`,
+  `update_rows`, `insert_column`, `replace_column` and the later batches of a
+  stream raise `ValueError` without one. 1.4.1 wrote the numbers below the
+  masks, and `-2**63` for the row.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

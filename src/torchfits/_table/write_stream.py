@@ -526,6 +526,8 @@ class _StreamTableWriter(TableWriter):
         )
         # Integer columns whose nulls are stored as a TNULL this writer chose.
         self._auto_tnull: dict[str, int] = {}
+        # The TNULL each column was laid out with, whoever chose it.
+        self._stored_tnull: dict[str, Any] = {}
         # Integer columns stored as floats under a floating-point schema
         # format (their nulls are NaN): integers to quantize=, which skips them.
         self._float_integers: set[str] = set()
@@ -1334,6 +1336,9 @@ class _StreamTableWriter(TableWriter):
             header=self._caller_header if self._ascii else None,
         )
         self._keep_picked_tnulls(flat, schema)
+        self._stored_tnull = {
+            k: (v or {}).get("tnull") for k, v in (schema or {}).items()
+        }
         # A schema (the caller's, or the TDIM of N-D cells) may lay out what
         # the native writer would not infer on its own.
         if (
@@ -1511,7 +1516,7 @@ class _StreamTableWriter(TableWriter):
         # The first batch's schema and the header's TZEROn: a caller's TZERO
         # stores every batch alike. Looked up again per batch, a header of
         # many cards was searched for every batch.
-        prepared, _, _ = _prepare_unsigned_table_data_for_write(
+        prepared, schema, _ = _prepare_unsigned_table_data_for_write(
             cols,
             self._schema,
             ascii_table=self._ascii,
@@ -1519,6 +1524,17 @@ class _StreamTableWriter(TableWriter):
             header=self._caller_header if self._ascii else None,
             laid_out=True,
         )
+        for name, meta in ({} if self._ascii else schema or {}).items():
+            # A cell that is None got a TNULL here, which the column has only if the
+            # first batch had such a cell: its elements read as -2**63 otherwise.
+            tnull = (meta or {}).get("tnull")
+            if tnull is not None and tnull != self._stored_tnull.get(name):
+                if self._known_tnull(name) != tnull:
+                    raise ValueError(
+                        f"column {name!r} has cells that are None, for which this "
+                        "stream needs to know the column's TNULL; pass "
+                        f"schema={{{name!r}: {{'tnull': <sentinel>}}}}"
+                    )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():
             self._check_strings(name, data[name], width)
