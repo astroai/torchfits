@@ -299,7 +299,7 @@ def ensure_derived(
             store.touch(dest)
             store.count("decoded_hits")
             if pin:
-                store.set_pinned(dest, True)
+                store.set_pinned_locked(dest, True)
             return dest, False
         if origin.local is None or not origin.local.is_file():
             raise FileNotFoundError(

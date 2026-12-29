@@ -189,6 +189,10 @@ that change.
   With more files than the budget of the cache, a file could be evicted between
   its arrival and its pin. `stage` then returned names of files that did not
   exist.
+- cache: Pin a decoded entry that another process has just made
+
+  `stage(decode=..., pin=True)` waited for ever when it had waited for another
+  process that made the same entry.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -151,3 +151,22 @@ def test_a_refresh_keeps_the_copy_until_a_new_one_is_here(
     assert torchfits.stage(web.url("a.fits"), refresh=True)[0] == name
     assert torchfits.read(name)[0, 0] == 2
     assert _cache_store.is_pinned(Path(name))
+
+
+def test_an_entry_that_another_process_has_decoded_can_be_pinned(web, monkeypatch):
+    """Who waited for it had its lock, and waited for that once more to pin it."""
+    from torchfits import _decoded
+
+    web.files["a.fits"] = image(1)
+    [name] = torchfits.stage(web.url("a.fits"), decode="blocks")
+    looks = iter([False, True])
+    is_current = _decoded.is_current
+    monkeypatch.setattr(
+        _decoded, "is_current", lambda *args: next(looks, True) and is_current(*args)
+    )
+    signal.alarm(20)
+    try:
+        staged = torchfits.stage(web.url("a.fits"), decode="blocks", pin=True)
+    finally:
+        signal.alarm(0)
+    assert all(_cache_store.is_pinned(Path(path)) for path in staged.decoded.values())

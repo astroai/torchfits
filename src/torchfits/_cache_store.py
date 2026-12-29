@@ -1246,9 +1246,14 @@ def set_pinned(entry: Path, pinned: bool) -> None:
     """Say whether the budget may evict *entry*. This can come before the entry
     itself, which keeps what is said here when it arrives."""
     with entry_lock(entry):
-        meta = read_sidecar(entry)
-        meta["pinned"] = bool(pinned)
-        write_sidecar(entry, meta)
+        set_pinned_locked(entry, pinned)
+
+
+def set_pinned_locked(entry: Path, pinned: bool) -> None:
+    """:func:`set_pinned` for a caller that holds the lock of *entry*."""
+    meta = read_sidecar(entry)
+    meta["pinned"] = bool(pinned)
+    write_sidecar(entry, meta)
 
 
 # --------------------------------------------------------------------------
