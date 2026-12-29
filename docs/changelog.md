@@ -347,6 +347,11 @@ that change.
 
   An array of objects with integers beyond `int64` became a rounded `float64`
   column.
+- cli: Refuse to convert tables into one whose columns mean other things
+
+  `torchfits convert a.fits b.fits all.fits` put fluxes in mJy behind fluxes in
+  Jy, and times behind those of another reference date. It names the column now.
+  An HDU without a table, as with `-e 0`, is an error and no longer an empty file.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

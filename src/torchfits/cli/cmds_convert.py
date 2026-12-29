@@ -675,6 +675,35 @@ def _convert_table_to_fits_materialized(
         _write_header_cards_if_supported(temp_path, 1, header)
 
 
+def _header_of_table(name: str, path: str, hdu: Any) -> Any:
+    """The header, or an error if this HDU is no table: a primary HDU without data
+    has no rows either, and became an empty file."""
+    header = torchfits.read_header(path, hdu)
+    if "TFIELDS" not in header:
+        raise IoError(f"{name}: HDU {hdu} is not a table; name one with -e")
+    return header
+
+
+def _check_same_meaning(
+    paths: list[str], headers: list[Any], columns: list[str] | None
+) -> None:
+    """Refuse to append rows whose numbers mean something else than those of the first
+    table: another unit, another time scale or reference date, other places."""
+    from torchfits import fits_schema
+    from torchfits._table.same_meaning import difference
+
+    first = headers[0]
+    names = columns or [column.name for column in fits_schema.iter_table_columns(first)]
+    for path, header in zip(paths[1:], headers[1:]):
+        for name in names:
+            found = difference(header, first, name)
+            if found is not None:
+                raise UsageError(
+                    f"{path}: column {name} {found} in {paths[0]}; bring the "
+                    "tables to the same first, or leave the column out with --columns"
+                )
+
+
 def _convert_table(args: argparse.Namespace, fmt: str) -> int:
     from torchfits import table as tf_table
 
@@ -709,6 +738,10 @@ def _convert_table(args: argparse.Namespace, fmt: str) -> int:
             # before the output is touched; an unreadable file or HDU stays
             # exit 3.
             _validate_selection(src, src_hdu, columns, where)
+    headers = [
+        _header_of_table(name, *table) for name, table in zip(args.inputs, tables)
+    ]
+    _check_same_meaning(args.inputs, headers, columns)
     path, hdu = tables[0]
     if fmt == "fits":
         _convert_table_to_fits(

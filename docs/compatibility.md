@@ -165,6 +165,10 @@ results differ:
 - A null in an Arrow dictionary column is a blank text or a null. 1.4.1 wrote the last
   category in its place, such as `GALAXY` for an object without a class. Tables that
   1.4.1 wrote from such columns are worth a check.
+- `torchfits convert` of several tables stops with an error when a column has another
+  unit, time scale, reference date or place on the sky than in the first table. 1.4.1
+  put mJy behind Jy without a word. `convert -e 0` of a file whose primary HDU has no
+  data is an error, too, and no longer an empty table.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
