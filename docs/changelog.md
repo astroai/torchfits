@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.4.2rc1] — 2026-12-28
 
 1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
-unchanged. It bundles CFITSIO 4.8.0 with 43 local patches (1.4.1: 4.7.0 with
+unchanged. It bundles CFITSIO 4.8.0 with 44 local patches (1.4.1: 4.7.0 with
 43); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
 The [upgrade guide](compatibility.md#upgrading-from-141) describes the results
 that change.
@@ -289,6 +289,12 @@ that change.
   These cards hold for the pixels of all tiles. A header that had them, such
   as `header={"ZSCALE": 2.0}`, made every reader multiply all pixels of the
   compressed image by the value. Other images keep them.
+- cfitsio: Keep the pixels of tiles that cannot be quantized
+
+  With steps finer than the floats themselves (values of 1e13 and
+  `quantize_level=1e5`), the lowest pixels of a tile came back as NaN or 0.
+  In a tile with values close to the largest float, pixels came back as
+  infinity or NaN. Such tiles are stored without loss now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

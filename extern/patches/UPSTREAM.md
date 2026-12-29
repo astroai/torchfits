@@ -72,6 +72,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 40 | The message about a keyword value too large for an unsigned 64-bit integer | `cfitsio-4.8.0-unsigned-range-message.patch` | stack overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 41 | The HCOMPRESS encoder reads outside a table for coefficients of 2^28 and more | `cfitsio-4.8.0-hcompress-top-bits.patch` | out-of-bounds read, crash, wrong pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 42 | HCOMPRESS: 32 bits are not enough for 16-bit integers in tiles with a long side | `cfitsio-4.8.0-zwide-tiles.patch` | wrong pixels without an error |
+| 43 | Quantization: the lowest pixels of a tile get reserved integers, or come back infinite | `cfitsio-4.8.0-zquantize-range.patch` | wrong pixels without an error |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -2015,3 +2016,25 @@ status 412.
 **Suggested fix.** Choose shorter tiles in `imcomp_init_table()`, so that every reader can
 read them, and refuse a request for longer ones. Read long tiles with
 `fits_hdecompress64()`; for `ZBITPIX` 16, the buffer needs 8 bytes per pixel then.
+
+## 43. Quantization: the lowest pixels of a tile get reserved integers, or come back infinite
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zquantize-range.patch`
+
+**Symptom.** `fits_quantize_float()` and `fits_quantize_double()` put the lowest pixel of
+a tile 10 steps above `NULL_VALUE`, if the tile has undefined pixels or
+`SUBTRACTIVE_DITHER_2` is used: `zeropt = minval - delta * (NULL_VALUE + 10)`. `zeropt` is
+a double, and where `delta` is much smaller than the spacing of doubles around it, it is
+rounded by many steps. The lowest pixels then get `NULL_VALUE` or `ZERO_VALUE` and are read
+as NaN or 0, or as other values. With pixels of 1e13 and a noise of 1, a `qlevel` of 1e5 is
+enough.
+
+Close to the largest number of the type, `minval + n * delta` is rounded to infinity when
+it is read, and `zeropt` itself can be infinite, which makes all pixels of the tile NaN.
+
+**Reproducer.** `tests/test_compress_fine_steps.py`.
+
+**Suggested fix.** Return 0 (do not quantize, so the tile is stored without loss) unless
+`(minval - zeropt) / delta - 1 > ZERO_VALUE`, `(maxval - zeropt) / delta + 1 <= INT_MAX`,
+`zeropt` and `delta * 2^31` are finite, and the largest absolute value plus `delta` is
+below `FLT_MAX` or `DBL_MAX`.

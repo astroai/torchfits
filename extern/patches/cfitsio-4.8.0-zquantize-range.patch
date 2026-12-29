@@ -1,0 +1,72 @@
+# torchfits: fix in quantize.c, not (yet) upstream.
+#
+# fits_quantize_float/double derive the zero point of a tile from its lowest
+# pixel and the step. Where the step is finer than the spacing of the pixels'
+# floating-point numbers around the zero point (values of 1e13 with steps of
+# 1e-5), it is rounded by many steps, and the lowest pixels got the integer of
+# an undefined pixel or of an exact zero: they were read as NaN or 0. Close to
+# the largest number of the type, a pixel was read as infinite, or the zero
+# point was and all pixels of the tile were NaN. Such tiles are now left
+# unquantized (stored losslessly).
+#
+# Report draft: extern/patches/UPSTREAM.md §43.
+#
+--- a/quantize.c
++++ b/quantize.c
+@@ -81,6 +81,20 @@
+ static double quick_select_double(double arr[], int n);
+ 
+ /*---------------------------------------------------------------------------*/
++/* torchfits: can all pixels of a tile be quantized with this scale and zero point? */
++/* Each needs an integer that does not stand for something else, after the dither has */
++/* moved it by up to half a step, and a value below 'highest' when it is read again. */
++static int levels_fit(double minval, double maxval, double delta, double zeropt,
++	double highest)
++{
++	double largest = fabs(minval) > fabs(maxval) ? fabs(minval) : fabs(maxval);
++
++	return (minval - zeropt) / delta - 1. > ZERO_VALUE &&
++	       (maxval - zeropt) / delta + 1. <= 2147483647. &&
++	       isfinite(zeropt) && isfinite(delta * 2147483648.) &&
++	       largest + delta < highest;
++}
++/*---------------------------------------------------------------------------*/
+ int fits_quantize_float (long row, float fdata[], long nxpix, long nypix, int nullcheck, 
+ 	float in_null_value, float qlevel, int dither_method, int idata[], double *bscale,
+ 	double *bzero, int *iminval, int *imaxval) {
+@@ -210,6 +224,8 @@
+                 /* center the quantized levels around zero */
+                 zeropt = (minval + maxval) / 2.;
+             }
++            if (!levels_fit(minval, maxval, delta, zeropt, FLT_MAX))
++                return (0);
+ 
+             if (row > 0) {  /* dither the values when quantizing */
+               for (i = 0;  i < nx;  i++) {
+@@ -238,6 +254,8 @@
+             /* data contains null values; shift the range to be */
+             /* close to the value used to represent null values */
+             zeropt = minval - delta * (NULL_VALUE + N_RESERVED_VALUES);
++            if (!levels_fit(minval, maxval, delta, zeropt, FLT_MAX))
++                return (0);
+ 
+             if (row > 0) {  /* dither the values */
+ 	      for (i = 0;  i < nx;  i++) {
+@@ -411,6 +429,8 @@
+                 /* center the quantized levels around zero */
+                 zeropt = (minval + maxval) / 2.;
+             }
++            if (!levels_fit(minval, maxval, delta, zeropt, DBL_MAX))
++                return (0);
+ 
+             if (row > 0) {  /* dither the values when quantizing */
+        	      for (i = 0;  i < nx;  i++) {
+@@ -439,6 +459,8 @@
+             /* data contains null values; shift the range to be */
+             /* close to the value used to represent null values */
+             zeropt = minval - delta * (NULL_VALUE + N_RESERVED_VALUES);
++            if (!levels_fit(minval, maxval, delta, zeropt, DBL_MAX))
++                return (0);
+ 
+             if (row > 0) {  /* dither the values */
+ 	      for (i = 0;  i < nx;  i++) {

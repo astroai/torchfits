@@ -152,6 +152,9 @@ results differ:
   8192 columns whose two halves differ by much: write them again from their source.
 - `ZSCALE` and `ZZERO` in the header of a compressed image are left out, as `ZBLANK`
   and the other cards that describe the tiles are.
+- A tile of a compressed float image is stored without loss if its steps would be
+  finer than its floats, or if it has values close to the largest float. 1.4.1 could
+  give 0, NaN or infinity for some of its pixels.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

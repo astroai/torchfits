@@ -777,7 +777,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 43 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 44 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes, and
 `extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
@@ -802,7 +802,9 @@ re-vendored (git checkout) or refused by the build.
   images of more than 8192 columns), `hcompress-bufsize` (a buffer large enough for lossless
   `HCOMPRESS_1` of full-range noise),
   `quantize-tile-extrema` and `quantize-tile-ngood` (absolute quantization
-  of huge or all-null tiles, and the good-pixel count those depend on);
+  of huge or all-null tiles, and the good-pixel count those depend on),
+  `zquantize-range` (tiles whose steps are finer than their floats, or whose
+  values are close to the largest float, came back with NaN, 0 or infinity);
 - headers: `image-naxis-cache` (`NAXIS` above 99), `getkey-naxes-status` (a
   non-integer `NAXIS1`/`NAXIS2` left `TFIELDS` uninitialised),
   `unit-size-overflow` (the size of a data unit did not fit in 64 bits),
