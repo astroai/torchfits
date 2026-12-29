@@ -19,7 +19,9 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import torch
 
+import torchfits
 from torchfits import _cache_store as store
 from torchfits._sources import FileSource, open_source
 from torchfits._sources import base as source_base
@@ -608,6 +610,102 @@ def test_cli_prune_cleans_stale_partials_and_orphan_sidecars(shared):
     orphan.write_text("{}")
     assert _cli("cache", "prune") == 0
     assert not partial.exists() and not orphan.exists() and paths[0].exists()
+
+
+def test_cli_prune_leaves_the_files_of_others(tmp_path, capsys):
+    """The folder can be one of the user (``stage --to``)."""
+    folder = tmp_path / "mine"
+    folder.mkdir()
+    source = tmp_path / "f.fits"
+    torchfits.write(source, torch.arange(12.0).view(3, 4))
+    assert _cli("cache", "stage", str(source), "--to", str(folder)) == 0
+    entries = {item.name for item in folder.iterdir()}
+    mine = [
+        ".settings.json",
+        ".vscode.json.1.tmp",
+        "notes.partial",
+        "a.partial.fits",
+        "a.partial.meta",
+        "0123.partial",
+        "0123456789abcdef0123456789abcdeg.partial",
+        ".0123456789abcdef0123456789abcde.json",
+        ".0123456789abcdef0123456789abcdef",
+    ]
+    digest = "0123456789abcdef0123456789abcde"
+    left = [
+        f"{digest}0.fits.partial",
+        f"{digest}0.fits.partial.meta",
+        f"{digest}1.fits.host-1.partial",
+        f"{digest}2.decoded.fits.partial",
+        f".{digest}3.fits.json",
+        f".{digest}4.fits.json.77.tmp",
+    ]
+    days = time.time() - 2 * 86400
+    for name in mine + left:
+        (folder / name).write_text("{}")
+        os.utime(folder / name, (days, days))
+    fresh = f"{digest}6.fits.partial"
+    (folder / fresh).touch()
+    # What a download needs to go on is as old as its beginning.
+    old_meta = f"{fresh}.meta"
+    (folder / old_meta).write_text("{}")
+    os.utime(folder / old_meta, (days, days))
+
+    capsys.readouterr()
+    assert _cli("cache", "prune", "--dir", str(folder), "--dry-run") == 0
+    # A ``.meta`` goes with its partial.
+    assert capsys.readouterr().out.count("would remove") == len(left) - 1
+    mine += [fresh, old_meta]
+    assert entries | {*mine, *left} <= {i.name for i in folder.iterdir()}
+    assert _cli("cache", "prune", "--dir", str(folder)) == 0
+    assert capsys.readouterr().out.count("removed") >= len(left) - 1
+    there = {i.name for i in folder.iterdir() if not i.name.endswith(".lock")}
+    assert there == {n for n in entries if not n.endswith(".lock")} | {*mine}
+
+
+def test_cli_prune_in_any_order_of_the_files(tmp_path, monkeypatch):
+    """The ``.meta`` of a partial went with it, and stopped the command when it came
+    later in the folder, as on macOS. Another process can remove files, too."""
+    folder = tmp_path / "mine"
+    folder.mkdir()
+    digest = "0123456789abcdef0123456789abcdef"
+    names = [f"{digest}.fits.partial", f"{digest}.fits.partial.meta", f"{digest}.gz"]
+    days = time.time() - 2 * 86400
+    scandir = os.scandir
+
+    def gone(path):
+        items = sorted(
+            scandir(path), key=lambda item: (item.name != names[-1], item.name)
+        )
+        for item in items:
+            if item.name == names[-1]:
+                os.unlink(item.path)
+        return items
+
+    for reverse in (False, True):
+        for name in names:
+            (folder / name).write_text("{}")
+            os.utime(folder / name, (days, days))
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "torchfits.cli.cmds_cache.os.scandir",
+                lambda path: gone(path)[:: -1 if reverse else 1],
+            )
+            assert _cli("cache", "prune", "--dir", str(folder)) == 0
+        assert not [i for i in folder.iterdir() if not i.name.endswith(".lock")]
+
+
+def test_cli_prune_leaves_what_another_process_is_making(shared):
+    """Whoever fills an entry has its lock, and can write the sidecar first."""
+    entry = shared / "0123456789abcdef0123456789abcdef.fits"
+    shared.mkdir(parents=True, exist_ok=True)
+    sidecar = store.sidecar_path(entry)
+    with store.entry_lock(entry):
+        sidecar.write_text("{}")
+        assert _cli("cache", "prune") == 0
+        assert sidecar.exists()
+    assert _cli("cache", "prune") == 0
+    assert not sidecar.exists()
 
 
 def test_cli_verify_reports_and_removes_bad_entries(shared, capsys):
