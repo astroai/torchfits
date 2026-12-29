@@ -14,6 +14,7 @@ Torch-free and import-free, like :mod:`torchfits._errors`.
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import threading
@@ -125,6 +126,26 @@ def hold_over_fork(lock: Any) -> Any:
     return lock
 
 
+#: CephFS does not know which parts of a file nobody has written. They take no room, and
+#: it counts them in ``st_blocks`` nevertheless.
+_CEPH = ("ceph", "fuse.ceph", "fuse.ceph-fuse")
+
+
+def counts_holes(device: int, mounts: str = "/proc/self/mountinfo") -> bool:
+    """Whether ``st_blocks`` is the size of a file and not the room that it takes, on the
+    file system with this ``st_dev``."""
+    try:
+        wanted = f"{os.major(device)}:{os.minor(device)}"
+        with io.open(mounts, encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                about, _, source = line.partition(" - ")
+                if about.split(" ", 3)[2:3] == [wanted]:
+                    return source.split(" ", 1)[0] in _CEPH
+    except (OSError, AttributeError):  # there is no such list on other systems
+        pass
+    return False
+
+
 def owned_by_other_user(st: os.stat_result) -> bool:
     """*st* belongs to another user (always False where there are no uids)."""
     getuid = getattr(os, "getuid", None)
@@ -133,6 +154,7 @@ def owned_by_other_user(st: os.stat_result) -> bool:
 
 __all__ = [
     "O_BINARY",
+    "counts_holes",
     "hold_over_fork",
     "open",
     "owned_by_other_user",

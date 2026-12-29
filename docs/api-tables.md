@@ -343,7 +343,9 @@ only (no WCS); the default `None` leaves every column as stored.
 - Each converted field keeps its scale in the Arrow field metadata
   (`fits_timesys`, plus `fits_time_kind`, `fits_time_reference`,
   `fits_timeunit` and `TREFPOS` / `TREFDIR` / `PLEPHEM` when present);
-  `to_pandas` puts the scales in `DataFrame.attrs["fits_time_scales"]`.
+  `to_pandas` puts the scales in `DataFrame.attrs["fits_time_scales"]`,
+  `to_astropy` in the `meta` of the column, and `write_votable` in a `TIMESYS`
+  element.
 - Nulls and NaN read as null. A time outside 1677-2262 (the nanosecond
   range) raises `ValueError`.
 

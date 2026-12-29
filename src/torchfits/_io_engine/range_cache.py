@@ -269,6 +269,11 @@ def _read_exactly(body: Any, n: int) -> bytes:
     return b"".join(parts)
 
 
+def _room(st: os.stat_result) -> int:
+    """How many bytes a file takes on the disk."""
+    return int(getattr(st, "st_blocks", 0)) * 512
+
+
 def total_bytes(ranges: Iterable[Range]) -> int:
     return sum(e - s for s, e in ranges)
 
@@ -562,8 +567,8 @@ class RangeEntry:
             if os.fstat(fd).st_size != size:
                 os.ftruncate(fd, size)
             st = os.fstat(fd)
-            allocated = getattr(st, "st_blocks", 0) * 512
-            if size > (4 << 20) and allocated >= min(size, 4 << 20):
+            is_full = size > (4 << 20) and _room(st) >= min(size, 4 << 20)
+            if is_full and not _posix.counts_holes(st.st_dev):
                 raise PartialUnsupported(
                     f"{path.parent}: filesystem does not keep sparse files; "
                     "partial remote reads need one (set TORCHFITS_RANGE_CACHE)"
@@ -1254,20 +1259,7 @@ class RangeCache:
         """Evict least-recently used entries until the cache fits its budget."""
         budget = self.budget
         self._unchecked = 0
-        try:
-            names = os.listdir(self.root)
-        except OSError:
-            return
-        usage: dict[str, int] = {}
-        for name in names:
-            if not (name.endswith(".fits") and _OWN_NAME.fullmatch(name)):
-                continue
-            digest = name.split("-", 1)[0]
-            try:
-                st = os.stat(self.root / name)
-            except OSError:
-                continue
-            usage[digest] = usage.get(digest, 0) + getattr(st, "st_blocks", 0) * 512
+        usage = self._usage()
         total = sum(usage.values())
         if total <= budget:
             return
@@ -1288,6 +1280,37 @@ class RangeCache:
                 break
             self._evict(digest)
             total -= usage[digest]
+
+    def _usage(self) -> dict[str, int]:
+        """The bytes on disk of each entry, by its digest."""
+        try:
+            names = os.listdir(self.root)
+            counts_holes = _posix.counts_holes(os.stat(self.root).st_dev)
+        except OSError:
+            return {}
+        usage: dict[str, int] = {}
+        for name in names:
+            if not (name.endswith(".fits") and _OWN_NAME.fullmatch(name)):
+                continue
+            digest = name.split("-", 1)[0]
+            try:
+                size = _room(os.stat(self.root / name))
+            except OSError:
+                continue
+            if counts_holes:
+                size = min(size, self._fetched(digest, name, size))
+            usage[digest] = usage.get(digest, 0) + size
+        return usage
+
+    def _fetched(self, digest: str, data: str, size: int) -> int:
+        """The bytes that the index says are in this data file of *size* bytes."""
+        try:
+            raw = json.loads((self.root / f"{digest}.json").read_text("utf-8"))
+            if raw["data"] == data:
+                return total_bytes((int(a), int(b)) for a, b in raw["ranges"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return size
 
     def _evict(self, digest: str) -> None:
         lock = self.root / f"{digest}.lock"
