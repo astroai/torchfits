@@ -319,6 +319,11 @@ that change.
   In a compressed `float32` image of astropy whose steps are 1.6e29 or more,
   such as one with values around 1e30, the undefined pixels came back as
   minus infinity. They are NaN now, as in astropy.
+- transforms: Keep the gradients beside a missing pixel
+
+  One NaN or masked pixel could make the gradients of a whole network NaN,
+  with `SigmaNormalize(stat="std")`, `ArcsinhStretch` and the inverses of the
+  stretches. The gradient of `LogStretch.inverse()` was an error.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

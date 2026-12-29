@@ -6,7 +6,7 @@ from typing import cast
 import torch
 
 from .base import FITSTransform
-from .helpers import _stretch_dtype, _upcast_for_precision
+from .helpers import _for_gradients, _stretch_dtype, _upcast_for_precision
 
 
 class ArcsinhStretch(FITSTransform):
@@ -46,7 +46,7 @@ class ArcsinhStretch(FITSTransform):
     ) -> torch.Tensor:
         view = self.view(x, mask=mask)
         # In float64: a * x overflows float32 for large |x| (-1e38 * 10).
-        wide = _upcast_for_precision(view.flux, precision="float64")
+        wide = _upcast_for_precision(_for_gradients(view.flux), precision="float64")
         out = torch.arcsinh(wide * self.a).div_(self._norm)
         out = out.to(_stretch_dtype(view.flux))
         if view.ivar is None:
@@ -67,14 +67,10 @@ class ArcsinhStretch(FITSTransform):
     ) -> torch.Tensor:
         view = self.view(x, mask=mask)
         flux = view.flux
-        return cast(
-            torch.Tensor,
-            view.replace(
-                torch.sinh(_upcast_for_precision(flux) * self._norm)
-                .div_(self.a)
-                .to(_stretch_dtype(flux))
-            ),
-        )
+        wide = _upcast_for_precision(_for_gradients(flux)) * self._norm
+        out = torch.sinh(wide).div_(self.a)
+        out = out.to(_stretch_dtype(flux))
+        return cast(torch.Tensor, view.replace(out))
 
     def __repr__(self) -> str:
         return f"ArcsinhStretch(a={self.a})"
@@ -155,15 +151,16 @@ class LogStretch(FITSTransform):
         view = self.view(x, mask=mask)
         flux = view.flux
         orig_dtype = _stretch_dtype(flux)
-        x_up = _upcast_for_precision(flux, precision="float64")
+        x_up = _upcast_for_precision(_for_gradients(flux), precision="float64")
         # In float64 (float32 on MPS), then clamped at the output dtype's
         # largest finite value: float32 holds 1e35, which an exponent cap of
         # 37.9 turned into 7.943e34.
         max_safe_exp = math.log10(torch.finfo(x_up.dtype).max)
         exponent = (x_up * self._norm).clamp_max(max_safe_exp)
-        val = torch.pow(10.0, exponent).sub_(1.0).div_(self.a)
-        val = val.clamp_max(torch.finfo(orig_dtype).max)
-        return cast(torch.Tensor, view.replace(val.to(orig_dtype)))
+        # (Not in place: the gradient of pow needs its result.)
+        val = (torch.pow(10.0, exponent) - 1.0) / self.a
+        val = val.clamp_max(torch.finfo(orig_dtype).max).to(orig_dtype)
+        return cast(torch.Tensor, view.replace(val))
 
     def __repr__(self) -> str:
         return f"LogStretch(a={self.a}, eps={self.eps})"
@@ -226,8 +223,9 @@ class SqrtStretch(FITSTransform):
     ) -> torch.Tensor:
         view = self.view(x, mask=mask)
         flux = view.flux
-        val = torch.square(_upcast_for_precision(flux))
-        return cast(torch.Tensor, view.replace(val.to(_stretch_dtype(flux))))
+        wide = _upcast_for_precision(_for_gradients(flux))
+        val = torch.square(wide).to(_stretch_dtype(flux))
+        return cast(torch.Tensor, view.replace(val))
 
     def __repr__(self) -> str:
         return "SqrtStretch()"

@@ -10,6 +10,7 @@ from .helpers import (
     _ThreadedAttr,
     _amax,
     _amin_amax,
+    _for_gradients,
     _max_samples,
     _median,
     _quantile,
@@ -665,7 +666,9 @@ class SigmaNormalize(FITSTransform):
         offset = None if self.zero_preserving else med
         self._last_scale = scale
         self._last_offset = offset
-        numer = flux if offset is None else (flux - offset)
+        numer = _for_gradients(flux)
+        if offset is not None:
+            numer = numer - offset
         return view.replace(numer / scale, ivar=self.divide_ivar(view.ivar, scale))
 
     def inverse(self, x: Any, mask: torch.Tensor | None = None) -> Any:
@@ -675,7 +678,7 @@ class SigmaNormalize(FITSTransform):
             )
         view = self.view(x, mask=mask)
         scale = self._last_scale.to(dtype=view.flux.dtype, device=view.flux.device)
-        out = view.flux * scale
+        out = _for_gradients(view.flux) * scale
         if self._last_offset is not None:
             out = out + self._last_offset.to(
                 dtype=view.flux.dtype, device=view.flux.device
