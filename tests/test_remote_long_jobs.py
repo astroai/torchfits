@@ -3,8 +3,10 @@ connections that the server has closed, thousands of files, and forked workers."
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
+import socket
 import time
 from pathlib import Path
 
@@ -16,6 +18,7 @@ import torchfits
 from _web import Web, image
 from torchfits import _cache_store, http_util, table
 from torchfits._io_engine import range_cache, range_fetch, remote_partial
+from torchfits._sources import base as source_base
 from torchfits.data import FitsImageDataset, remote
 
 
@@ -192,6 +195,41 @@ def test_a_child_has_no_lock_of_its_parent(web):
 
 
 # --- connections that the server has closed ------------------------------------------
+
+
+@pytest.mark.parametrize("number", [errno.ECONNRESET, errno.ECONNREFUSED])
+@pytest.mark.parametrize(
+    "value_of",
+    [
+        lambda url: torchfits.read(url),
+        lambda url: torchfits.read(remote.resolve_local_path(url)),
+        lambda url: FitsImageDataset([url], return_label=False)[0],
+    ],
+)
+def test_a_server_that_refuses_a_connection_is_asked_again(
+    web, monkeypatch, value_of, number
+):
+    """A server does so when too many clients come at the same time, or it restarts."""
+    web.files["a.fits"] = image(7)
+    connect, asked = socket.create_connection, []
+
+    def refuse_twice(*args, **options):
+        asked.append(args)
+        if len(asked) <= 2:
+            raise OSError(number, os.strerror(number))
+        return connect(*args, **options)
+
+    monkeypatch.setattr(socket, "create_connection", refuse_twice)
+    monkeypatch.setattr(source_base, "_BACKOFF_BASE", 0.001)
+    assert value_of(web.url("a.fits")).unique() == 7
+
+    def never(*args, **options):
+        raise OSError(number, os.strerror(number))
+
+    range_fetch.close_connection_pools()
+    monkeypatch.setattr(socket, "create_connection", never)
+    with pytest.raises(OSError, match="failed to connect to 127.0.0.1"):
+        value_of(web.url("b.fits"))
 
 
 def test_connections_that_are_closed_by_now(web, monkeypatch):

@@ -340,7 +340,16 @@ def _connect_pinned(conn: Any) -> None:
         except OSError as exc:
             last = exc
     else:
-        raise OSError(f"failed to connect to {conn.host}: {last}") from last
+        message = f"failed to connect to {conn.host}: "
+        # The number of a refused or reset connection says that a retry can help. The
+        # system has tried a connection that timed out for long enough.
+        if (
+            last is not None
+            and last.errno is not None
+            and not isinstance(last, (TimeoutError, socket.gaierror))
+        ):
+            raise OSError(last.errno, f"{message}{last.strerror}") from last
+        raise OSError(f"{message}{last}") from last
     sys.audit("http.client.connect", conn, conn.host, conn.port)
     try:
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
