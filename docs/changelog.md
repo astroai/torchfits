@@ -135,6 +135,7 @@ that change.
 
   `update_rows` stored 5 as 2^63 + 5 in a `uint64` column, and floats with a NaN
   became 0 or were rounded in `uint32` and `uint64` columns.
+- table: Replace a signed-byte or unsigned column by nulls only
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -733,6 +733,10 @@ def _with_null_placeholders(values: Any, nulls: Any, fill: float) -> Any:
         values = plain_tensor(values).cpu().numpy()
     arr = np.array(_exact_int_list(values), copy=True)
     valid = arr[~nulls.reshape(arr.shape)]
+    if not valid.size and arr.dtype.kind in "iu" and fill == int(fill):
+        # In a dtype that holds it: 32768 is no int16, the dtype of a column
+        # of nulls only for a format I.
+        return np.full(arr.shape, int(fill))
     arr[nulls.reshape(arr.shape)] = valid.reshape(-1)[0] if valid.size else fill
     return arr
 

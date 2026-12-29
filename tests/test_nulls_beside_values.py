@@ -49,3 +49,15 @@ def test_floats_with_a_nan_in_an_integer_column(tmp_path, how, dtype, given):
     schema = {"v": {"tnull": 77}}
     table.write(path, {"v": np.array([1, 2], dtype)}, schema=schema)
     assert _change(path, how, np.array([9, NAN], given)) == [9, None]
+
+
+@pytest.mark.parametrize("dtype", ["u1", "i1", "i2", "u2", "u4", "i8", "u8", "f4"])
+def test_a_column_replaced_by_nulls_only(tmp_path, dtype):
+    """OverflowError for the columns with an offset, also with tnull=."""
+    path = str(tmp_path / "t.fits")
+    table.write(path, {"v": np.array([1, 2], dtype)})
+    tnull = {} if dtype == "f4" else {"tnull": 77}
+    table.replace_column(path, "v", [None, None], **tnull)
+    column = table.read(path)["v"]
+    assert [x is None or x != x for x in column.to_pylist()] == [True, True]
+    assert str(column.type) == {"f4": "float"}.get(dtype, np.dtype(dtype).name)
