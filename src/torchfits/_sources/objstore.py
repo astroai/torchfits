@@ -32,6 +32,7 @@ from typing import Any
 from torchfits import _posix
 from torchfits._io_engine.paths import cfitsio_open_name
 from .base import (
+    _URL_IN_TEXT,
     O_CLOEXEC,
     O_NOFOLLOW,
     SECRET_ENV_VARS,
@@ -230,6 +231,13 @@ def _has_status(text: str, codes: tuple[str, ...]) -> bool:
     )
 
 
+def _without_names(text: str) -> str:
+    """*text* without the names in it: an object can be called ``timeout-403.fits``."""
+    text = _URL_IN_TEXT.sub("", text)
+    text = re.sub(r"(?s)<(Key|Resource|BucketName)>.*?</\1>", "", text)
+    return re.sub(r"Object at location .*? not found", "Object not found", text)
+
+
 def _map_error(exc: BaseException, shown: str) -> OSError:
     """Typed, secret-free error for an obstore failure."""
     obx: Any
@@ -257,7 +265,7 @@ def _map_error(exc: BaseException, shown: str) -> OSError:
         if isinstance(exc, obx.PreconditionError):
             # The object changed between parts (ETag no longer matches).
             return TransientFetchError(message + " (object changed during fetch)")
-    text = detail.lower()
+    text = _without_names(detail).lower()
     if any(
         marker in text
         for marker in (

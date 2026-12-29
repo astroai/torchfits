@@ -228,6 +228,11 @@ that change.
   its parts in steps. If another program evicted the parts of the first step
   meanwhile, which takes a step of more than 30 seconds, their pixels or rows
   could be zeros, without an error.
+- remote: Try again after a server error, whatever the object is called
+
+  A "503" from an object store counted as a refused key when the name of the
+  object had a "403" in it, or a word such as "forbidden", and was not tried
+  again.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
