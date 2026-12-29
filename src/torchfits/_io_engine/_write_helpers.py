@@ -5041,6 +5041,39 @@ def _schema_scaled(meta: Dict[str, Any], zero: Optional[int]) -> bool:
     return meta.get("bzero") is not None and zero is None
 
 
+def _floating_storage(
+    name: str, value: Any, tform: Any, zero: Optional[int]
+) -> Optional[_Storage]:
+    """int8 / uint16 / uint32 / uint64 values, or variable-length cells of
+    those, under a floating-point TFORM: the values themselves, as those of
+    any other integer dtype (:func:`scaled_storage`). An offset costs their
+    last digits: of uint64 values stored as ``value - 2**63``, 3 read back as
+    0. Under a schema's own *zero*, ``value - zero`` is stored if that gives
+    every value back. None for a column of another dtype."""
+    import numpy as np
+
+    plain = scaled_storage(name, value, tform)
+    if plain is None or zero is None:
+        return None if plain is None else _Storage(plain[0])
+    stored = _convention_storage(value) or _convention_vla_storage(value)
+    if stored is None or stored[2] != zero:
+        caller_offset_storage(name, value, tform, zero)  # refuses this offset
+        return _Storage(plain[0])
+    held = "float32" if parse_tform(str(tform)).code == "E" else "float64"
+    pairs = [(stored[0], plain[0])]
+    if isinstance(plain[0], list):
+        pairs = list(zip(stored[0], plain[0], strict=True))
+    codes: Any
+    for codes, number in pairs:
+        codes = codes.cpu().numpy() if is_tensor(codes) else np.asarray(codes)
+        if not (codes.astype(held).astype(np.float64) + zero == number).all():
+            raise ValueError(
+                f"column {name!r}: its values less TZERO = {zero} do not fit "
+                f"{held}, the type of its format {tform!r}; leave out bzero"
+            )
+    return _Storage(stored[0], stored[1], zero)
+
+
 def _column_storage(
     name: str,
     value: Any,
@@ -5049,19 +5082,22 @@ def _column_storage(
     ascii_table: bool,
     zero: Optional[int],
     scaled: bool = False,
+    schema_zero: bool = False,
 ) -> Optional[_Storage]:
     """How ``_prepare_unsigned_table_data_for_write`` writes a column, or
     None to write it as given. *tform* is the caller's TFORM, *zero* the
-    caller's integral TZERO (``caller_zero``), or None, and *scaled* whether
-    the caller scales the column (:func:`_schema_scaled`).
+    caller's integral TZERO (``caller_zero``), or None, *scaled* whether
+    the caller scales the column (:func:`_schema_scaled`), and *schema_zero*
+    whether *zero* is the schema's ``bzero`` and not a header's card.
 
     The first strategy that applies wins: a numpy string dtype's width; in
     an ASCII table, int8 and unsigned values in a signed dtype that holds
     them (an ``Iw`` field is text, with no offset convention) and nothing
     else; in a scaled column, int8 and unsigned values as the stored
-    integers they are (:func:`scaled_storage`); the caller's TZERO on an
-    int8 / uint16 / uint32 / uint64 column or variable-length cells of those
-    dtypes; that dtype's offset convention, for the column or for its
+    integers they are (:func:`scaled_storage`); under a floating-point TFORM,
+    those values as they are (:func:`_floating_storage`); the caller's TZERO
+    on an int8 / uint16 / uint32 / uint64 column or variable-length cells of
+    those dtypes; that dtype's offset convention, for the column or for its
     variable-length cells.
     """
     if is_empty_cells(value):
@@ -5097,6 +5133,8 @@ def _column_storage(
         if isinstance(stored, list) or code is None:
             return _Storage(stored)
         return _Storage(stored, infer_format=_unsigned_table_tform(value, code))
+    if tform is not None and parse_tform(str(tform)).code in ("E", "D"):
+        return _floating_storage(name, value, tform, zero if schema_zero else None)
     if zero is not None:
         caller = caller_offset_storage(name, value, tform, zero)
         if caller is not None:
@@ -5467,6 +5505,7 @@ def _prepare_unsigned_table_data_for_write(
             ascii_table=ascii_table,
             zero=zero,
             scaled=_schema_scaled(meta, zero),
+            schema_zero=meta.get("bzero") is not None,
         )
         payload = value if storage is None else storage.value
         if check_payloads:

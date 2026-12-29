@@ -143,6 +143,10 @@ that change.
 - table: Take booleans in the lists of an object column for changes of rows
 
   `update_rows` raised RuntimeError after it had changed a part of the file.
+- table: Store unsigned integers under a floating-point format as they are
+
+  `schema={"v": {"format": "D"}}` with `uint64` values, or `"E"` with `uint32`
+  ones, read back 100 as 0.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

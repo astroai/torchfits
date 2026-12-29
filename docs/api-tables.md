@@ -695,7 +695,8 @@ the row mutations; so does a value of variable-length cells (`1PJ`). The
 values are the stored integers, under `bscale` / `bzero` too, except `int8`
 and unsigned data stored under its offset convention, and the error says
 so: `uint32` `[5, 7]` under `format="I"` is stored as `value - 2**31`,
-which `I` cannot hold (`bzero=0` stores the values as they are). A fraction
+which `I` cannot hold (`bzero=0` stores the values as they are). A
+floating-point `format` stores them as they are, with no `TZERO`. A fraction
 the format drops warns (`RuntimeWarning`): a binary column truncates it
 toward zero, and an ASCII `Iw` field rounds it (CFITSIO prints the value
 with no decimals, ties to even: `1.5` and `2.5` as `2`). `table.writer`

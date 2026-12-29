@@ -111,6 +111,10 @@ results differ:
 - A `None` among the lists of a column with a format such as `3E` or `3J` is written
   as nulls. 1.4.1 wrote zeros, and for a `None` in another list of that column 0 or
   the lowest integer.
+- `uint16`, `uint32`, `uint64` and `int8` values with a floating-point `format` in
+  `schema=` are stored as they are, without a `TZEROn`. 1.4.1 took the offset of
+  their type from them, so that small numbers in `uint64` and `uint32` columns read
+  back as 0. Files written this way with 1.4.1 have lost those numbers.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
