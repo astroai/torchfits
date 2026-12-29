@@ -376,10 +376,27 @@ that change.
   a server fetched the whole file: CephFS counts the parts of a sparse file that
   nobody has written. The limit of the cache counts the fetched parts there.
 - transforms: Keep weight maps of integers
+
+  The `ivar` that a transform scales was cut to integers, mostly to 0, which means
+  that there is no data. `ivar_from()` and `sigma_from()` squared integers in their
+  own type, so that 20 became 144 in `uint8`.
 - data: Give each worker and rank its own random numbers
+
+  Two of four DataLoader workers of `FitsStagedCutoutIterableDataset` had the same
+  seed in every epoch, and all ranks had it. They drew the same cutouts.
 - cli: Remove only files of the cache with cache prune
+
+  In a folder of `stage --to`, it removed files such as `.settings.json`, and every
+  old file with `.partial` in its name.
+  The command stopped halfway where a folder lists a partial before its `.meta`, as
+  on macOS.
 - remote: Ask a busy server again before stage(refresh=True) gives up
+
+  One 503 for the version of one file made the call fail.
 - io: Write the parameters of random groups exactly, or not at all
+
+  `PSCALn` and `PZEROn` lost their last digits. A parameter that integers cannot
+  hold became 0, or was rounded.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
