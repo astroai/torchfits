@@ -13,15 +13,22 @@ Objects of :data:`PARALLEL_MIN_BYTES` or more are fetched as concurrent Range
 GETs pinned to the object's ETag (``If-Match``), written in place with
 ``pwrite``; smaller ones stream, resuming a partial with an offset GET pinned
 to the same ETag.
+
+obstore works with threads of its own, which a forked child does not have: there, a
+copy of it is loaded that starts anew (:func:`_load_anew`).
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
+import sys
+import tempfile
 import threading
 import urllib.parse
 from datetime import timedelta
@@ -72,10 +79,26 @@ _REQUEST_TIMEOUT = timedelta(seconds=600)
 
 #: Ranged parts in flight per process, across objects (bounds memory:
 #: each holds up to PART_BYTES).
-_part_slots = threading.BoundedSemaphore(32)
+_PARTS_AT_ONCE = 32
+_part_slots = threading.BoundedSemaphore(_PARTS_AT_ONCE)
 
 _stores: dict[tuple[str, str, str], Any] = {}
 _stores_lock = _posix.hold_over_fork(threading.Lock())
+_loading = threading.Lock()
+_is_of_parent = False  # obstore is loaded, but its threads are those of the parent
+
+
+def _start_child() -> None:
+    # A forked worker must not wait for what threads of its parent have.
+    global _part_slots, _loading, _is_of_parent
+    _part_slots = threading.BoundedSemaphore(_PARTS_AT_ONCE)
+    _loading = threading.Lock()
+    _stores.clear()
+    _is_of_parent = "obstore" in sys.modules
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_start_child)
 
 
 def is_object_store_url(path: str) -> bool:
@@ -85,7 +108,72 @@ def is_object_store_url(path: str) -> bool:
     return bool(sep) and bool(rest) and scheme.lower() in OBJECT_STORE_SCHEMES
 
 
+def _library_of(package: Any) -> str | None:
+    """The file with the compiled code of obstore."""
+    for folder in getattr(package, "__path__", ()):
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES:
+            path = os.path.join(folder, "_obstore" + suffix)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def _load_anew() -> None:
+    """Load obstore once more in a forked child of a process that has loaded it.
+
+    Its requests run on threads that it starts once in a process. In a child, they seem
+    to be there and are not, so that the first request would never end. The compiled code
+    keeps that in its memory, and the system loads a file only once. So the child loads a
+    copy of the file, which takes some 6 ms.
+    """
+    parents = {
+        name: sys.modules[name]
+        for name in list(sys.modules)
+        if name.partition(".")[0] == "obstore"
+    }
+    library = _library_of(parents["obstore"])
+    if library is None:
+        return
+    full_name = "obstore._obstore"
+    descriptor, path = -1, ""
+    try:
+        if hasattr(os, "memfd_create"):  # no folder has to allow programs in it
+            descriptor = os.memfd_create("obstore", os.MFD_CLOEXEC)
+            path = f"/proc/self/fd/{descriptor}"
+        else:
+            descriptor, path = tempfile.mkstemp(suffix=os.path.basename(library))
+        with open(library, "rb") as file:
+            _posix.pwrite_all(descriptor, file.read(), 0)
+        for name in parents:
+            del sys.modules[name]
+        loader = importlib.machinery.ExtensionFileLoader(full_name, path)
+        spec = importlib.util.spec_from_file_location(full_name, path, loader=loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        sys.modules[full_name] = module
+        importlib.import_module("obstore")
+    except (OSError, ImportError) as exc:
+        sys.modules.update(parents)
+        raise RuntimeError(
+            "obstore cannot be used in a process that was forked from one that has "
+            "used it. Start the workers with multiprocessing_context='forkserver' "
+            f"or 'spawn' ({exc})"
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if path and not path.startswith("/proc/"):
+            os.unlink(path)
+
+
 def obstore_module() -> Any:
+    global _is_of_parent
+    if _is_of_parent:
+        with _loading:
+            if _is_of_parent:
+                _load_anew()
+                _is_of_parent = False
     try:
         return importlib.import_module("obstore")
     except ImportError as exc:

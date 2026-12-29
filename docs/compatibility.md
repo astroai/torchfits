@@ -940,7 +940,10 @@ lock the file yourself.
 A process may fork while its threads read, as a `DataLoader` with
 `num_workers` does on Linux: the workers can read and write files. A handle
 that a thread uses at that moment (an open `HDUList`, a cutout reader) is
-not for the workers; let each open its own.
+not for the workers; let each open its own. On macOS, keep the default of
+Python for new processes, `spawn`: forked workers that read URLs crash
+there in the libraries of the system, which Python asks for the proxies. If
+you need them, set `no_proxy` or `http_proxy` before they start.
 
 ---
 

@@ -3,15 +3,19 @@ A small web server is the store, which obstore asks without a key."""
 
 from __future__ import annotations
 
+import os
+import sys
+import threading
+
 import pytest
 
 import torchfits
 from _web import image, serve
 from torchfits._cache_store import entry_name
-from torchfits._sources import open_source, redact_uri
+from torchfits._sources import ObjectStoreSource, open_source, redact_uri
 from torchfits._sources.base import SourceAuthError, TransientFetchError
 from torchfits._sources.objstore import _SERVER_ENV, _map_error
-from torchfits.data import FitsImageDataset, remote
+from torchfits.data import FitsImageDataset, make_loader, remote
 
 
 @pytest.fixture(autouse=True)
@@ -118,3 +122,111 @@ def test_a_status_in_the_name_of_an_object_is_none():
     assert kind(503) is TransientFetchError
     assert kind(400) is OSError
     assert kind(401) is SourceAuthError
+
+
+needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+forks = pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+
+
+@needs_fork
+@forks
+@pytest.mark.parametrize("before", ["nothing", "a file", "all files"])
+def test_workers_that_are_forked(sky, tmp_path, before):
+    """They have none of the threads that obstore has started in their parent, and once
+    waited for them for ever."""
+    for number in range(8):
+        sky.files[f"sky/{number}.fits"] = image(number)
+    urls = [f"s3://sky/{number}.fits" for number in range(8)]
+    images = FitsImageDataset(urls, return_label=False, cache_dir=tmp_path / "c")
+    if before == "a file":
+        assert images[5].unique() == 5
+    elif before == "all files":
+        assert [int(images[number].unique()) for number in range(8)] == list(range(8))
+        for number in range(8):
+            sky.files[f"sky/{number}.fits"] = image(10 + number)
+        images = FitsImageDataset(urls, return_label=False, cache_dir=tmp_path / "d")
+    for _epoch in range(2):
+        loader = make_loader(
+            images,
+            batch_size=2,
+            num_workers=2,
+            shuffle=False,
+            timeout=30,
+            multiprocessing_context="fork",
+        )
+        values = [int(one.unique()) for batch in loader for one in batch]
+        assert values == [number + 10 * (before == "all files") for number in range(8)]
+    sky.files["sky/new.fits"] = image(3)
+    assert value_of("s3://sky/new.fits") == [3]  # and so does the parent, still
+
+
+def in_a_child(work):
+    """Whether *work* returns true in a child process."""
+    child = os.fork()
+    if child == 0:
+        done = 1
+        try:
+            done = 0 if work() else 1
+        except BaseException as error:  # noqa: BLE001 - the parent shows it
+            print(type(error).__name__, error, file=sys.stderr, flush=True)
+        finally:
+            os._exit(done)
+    timer = threading.Timer(30, os.kill, (child, 9))
+    timer.start()
+    _child, status = os.waitpid(child, 0)
+    timer.cancel()
+    return os.waitstatus_to_exitcode(status) == 0
+
+
+@needs_fork
+@forks
+def test_a_child_of_a_child(sky):
+    for number in range(4):
+        sky.files[f"sky/{number}.fits"] = image(number)
+    assert value_of("s3://sky/0.fits") == [0]
+
+    def child():
+        first = value_of("s3://sky/1.fits") == [1]
+        return first and in_a_child(lambda: value_of("s3://sky/2.fits") == [2])
+
+    assert in_a_child(child)
+    # Errors have the types of the copy of obstore that the child has loaded.
+    with pytest.raises(FileNotFoundError):
+        torchfits.read("s3://sky/none.fits")
+
+    def none():
+        try:
+            torchfits.read("s3://sky/none.fits")
+        except FileNotFoundError:
+            return True
+        return False
+
+    assert in_a_child(none)
+    assert value_of("s3://sky/3.fits") == [3]
+
+
+@needs_fork
+@forks
+@pytest.mark.parametrize("has_memfd", [True, False])
+def test_a_child_that_cannot_load_a_copy_says_what_to_do(sky, monkeypatch, has_memfd):
+    from torchfits._sources import objstore
+
+    sky.files["sky/a.fits"] = image(4)
+    assert value_of("s3://sky/a.fits") == [4]
+    if not has_memfd:
+        monkeypatch.delattr(os, "memfd_create", raising=False)
+        sky.files["sky/b.fits"] = image(5)
+        assert in_a_child(lambda: value_of("s3://sky/b.fits") == [5])
+
+    def refuse(*_args):
+        raise OSError("no space for it")
+
+    def child():
+        objstore._posix.pwrite_all = refuse
+        try:
+            ObjectStoreSource("s3://sky/c.fits").stat()
+        except RuntimeError as error:
+            return "forkserver" in str(error) and "obstore" in sys.modules
+        return False
+
+    assert in_a_child(child)

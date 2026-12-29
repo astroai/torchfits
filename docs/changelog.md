@@ -237,6 +237,11 @@ that change.
 
   After a change of `AWS_ENDPOINT_URL`, or of the endpoint or account for `gs://`
   and `az://`, a read returned the copy that the cache had from the first server.
+- remote: Read from object stores in workers that were forked
+
+  When the parent process had read an `s3://`, `gs://` or `az://` object, forked
+  workers of a `DataLoader` waited for ever on their first one: the threads of
+  `obstore` do not exist in a child. The child now loads a copy of the library.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
