@@ -22,6 +22,7 @@ from ._hdu_rewrite import (
 from ._file_ops import (
     _invalidate_path_caches,
     _invalidate_written_target,
+    hdus_written_again,
 )
 
 # Re-exported: _table/write.py imports the atomic publish helper from here.
@@ -164,7 +165,10 @@ def write(
     target = (
         path if not path_exists and not os.path.islink(path) else os.path.realpath(path)
     )
-    with atomic_write_target(path, overwrite, target=target) as temp_path:
+    with (
+        hdus_written_again(path, data),
+        atomic_write_target(path, overwrite, target=target) as temp_path,
+    ):
         try:
             _write_new_file(
                 temp_path,

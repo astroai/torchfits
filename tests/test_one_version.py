@@ -246,14 +246,22 @@ def test_an_open_file_that_is_replaced_by_the_same_one(versions, tmp_path):
         assert torch.equal(hdul["SCI"].data[:, :], image)
 
 
+NAMED = {"EXTNAME": "SCI"}
+
+
 def test_an_open_file_that_this_process_replaces(versions, tmp_path):
     """A write by this process is no surprise: the list goes on, as ever."""
     path = tmp_path / "file.fits"
     path.write_bytes(versions["images"][0])
     with torchfits.open(str(path)) as hdul:
-        image = _image((3, 3), 7, torch.float32)
-        torchfits.write(str(path), [image, image], overwrite=True)
+        image = _image((30, 40), 7, torch.float32)
+        hdus = [torchfits.TensorHDU(), torchfits.TensorHDU(image, header=NAMED)]
+        torchfits.write(str(path), torchfits.HDUList(hdus), overwrite=True)
         assert torch.equal(hdul["SCI"].to_tensor(), image)
+        # It has no HDU that would belong to the header in the list.
+        torchfits.write(str(path), [image, image], overwrite=True)
+        with pytest.raises(RuntimeError, match="open it again"):
+            hdul["SCI"].to_tensor()
 
 
 def test_an_open_file_that_another_program_edits(versions, tmp_path):

@@ -793,10 +793,11 @@ def test_cache_invalidation_skips_realpath_with_no_open_hdulist(tmp_path, monkey
     monkeypatch.setattr(caches.os.path, "realpath", real)
 
     hdul = torchfits.open(str(path))
-    _ = hdul[0].to_tensor()  # opens the shared native handle
+    _ = hdul[0].data[0:1, 0:1]  # opens the shared native handle
+    assert hdul._lazy_handle._handle is not None
     assert caches._open_hdulist_registry
     torchfits.write(str(path), torch.ones(2, 2), overwrite=True)
-    assert hdul._lazy_handle is None  # closed and unregistered by the write
+    assert hdul._lazy_handle._handle is None  # closed by the write
     hdul.close()
     assert torch.equal(torchfits.read_tensor(str(path)), torch.ones(2, 2))
 
@@ -813,7 +814,7 @@ def test_collected_unclosed_hdulists_do_not_keep_the_slow_path(tmp_path, monkeyp
         return None
 
     monkeypatch.setattr(
-        caches, "_open_hdulist_registry", {str(tmp_path / "gone.fits"): [(dead, dead)]}
+        caches, "_open_hdulist_registry", {str(tmp_path / "gone.fits"): [dead]}
     )
     torchfits.write(str(path), torch.ones(2, 2), overwrite=True)
     assert not caches._open_hdulist_registry

@@ -585,6 +585,11 @@ existence checks use the base path before `[`. Use `hdu=` instead of
 `file.fits[1]`. A function that reads or changes a table raises `ValueError` when
 the name selects another HDU than `hdu=`.
 
+The list stays right when the same process changes its file: an HDU is found
+again after `insert_hdu()`, `delete_hdu()` or a write of the list over its own
+file. One that is gone raises `RuntimeError`, and so does one that another
+program has given another header.
+
 !!! warning "The open model is read-oriented"
     `TensorHDU.data` is a read-oriented `DataView`; `HDUList` has no
     `flush()` method or in-place write protocol (`mode="update"` is refused).

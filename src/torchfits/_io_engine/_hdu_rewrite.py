@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 else:
     # Torch-free at import: rewriting file-backed images moves numpy arrays.
     torch = LazyModule("torch")
-from ._file_ops import one_change_at_a_time
+from ._file_ops import another_file, hdus_moved, one_change_at_a_time
 from ._hdu_edit import (
     _CHECKSUM_KEYS,
     _file_hdus,
@@ -788,17 +788,17 @@ def insert_hdu(
                 _nonempty([new_piece, converted, (path, old_data, end)]),
                 restamp=restamp,
             )
-        return
-
-    cut = hdus[index - 1][2]
-    with _scratch_hdu(
-        new_hdu, primary=False, compress=compress, options=options
-    ) as new_piece:
-        publish_spliced(
-            path,
-            _nonempty([(path, 0, cut), new_piece, (path, cut, end)]),
-            restamp=[index] if stamp else [],
-        )
+    else:
+        cut = hdus[index - 1][2]
+        with _scratch_hdu(
+            new_hdu, primary=False, compress=compress, options=options
+        ) as new_piece:
+            publish_spliced(
+                path,
+                _nonempty([(path, 0, cut), new_piece, (path, cut, end)]),
+                restamp=[index] if stamp else [],
+            )
+    hdus_moved(path, lambda at: at + (at >= index))
 
 
 @one_change_at_a_time
@@ -855,9 +855,12 @@ def replace_hdu(
     if primary:
         _require_primary_capable(new_hdu, compress)
     start, _data, stop, _raw = hdus[target]
-    with _scratch_hdu(
-        new_hdu, primary=primary, compress=compress, options=options
-    ) as new_piece:
+    with (
+        _scratch_hdu(
+            new_hdu, primary=primary, compress=compress, options=options
+        ) as new_piece,
+        another_file(path),
+    ):
         publish_spliced(
             path,
             _nonempty([(path, 0, start), new_piece, (path, stop, None)]),

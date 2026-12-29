@@ -440,6 +440,12 @@ that change.
   integer column as other numbers, 1e300 in `float32` as infinity, and cut the texts of
   NumPy to the width of the first ones. The first of these is a `ValueError` now, and
   texts are kept.
+- hdu: Keep the HDUs of open lists right when this process changes the file
+
+  An open `HDUList` found its data by the numbers that the HDUs had at first. After
+  `insert_hdu` or `delete_hdu` it gave the pixels of another HDU, and a list in
+  another order that was written twice over its own file swapped two of them.
+  `hdul[1].data[...]` failed with "FITSFile is closed" after any change of the file.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

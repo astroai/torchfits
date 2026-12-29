@@ -65,7 +65,7 @@ class _HDUInfo:
 
 
 class _LazyFileHandle:
-    """Open the tensor-backed reader on first data access.
+    """The file of a list of HDUs, whose tensor-backed reader opens on first use.
 
     ``torchfits.open`` reads headers through ``torchfits._core``, so a
     header-only open never imports the data extension ``torchfits._C``.  The
@@ -74,33 +74,74 @@ class _LazyFileHandle:
     the HDUList closes it if it was ever opened.
 
     *file* is the one that the headers of the list, *headers*, came from.
+
+    An HDU has the number that it had then. Changes by this process say where it
+    is now (:meth:`move`), and each reader asks (:meth:`place`).
     """
 
     def __init__(self, path: str, file: Optional[File], headers: list[tuple[str, str]]):
         self._path = path
         self._handle: Any = None
         self._lock = threading.Lock()
-        # None for a URL, and once this process has changed the file.
-        self.file = file
-        self._headers = [hash(header) for header in headers]
+        self._is_closed = False
+        self.file = file  # None for a URL
+        # Of the HDUs in the file. None once this process has changed it, until
+        # the next read.
+        self._headers: Optional[list[int]] = [hash(header) for header in headers]
+        # Where each HDU of the list is now. None if it is gone.
+        self._places: list[Optional[int]] = list(range(len(headers)))
+        self._changes = 0  # one more at the start and the end of each: odd in between
 
     def get(self) -> Any:
+        """The open file. Only for the work of :meth:`read`."""
+        handle = self._handle
+        if handle is not None:
+            return handle
         with self._lock:
+            if self._is_closed:
+                raise RuntimeError("the list of HDUs is closed; open it again")
             if self._handle is None:
                 import torchfits._C as cpp
 
-                self._handle = self.read(
+                self._handle = self._of_one_file(
                     None, partial(cpp.open_fits_file, self._path, "r")
                 )
             return self._handle
 
-    def read(self, hdu: Optional[int], work: Callable[[], T]) -> T:
-        """The result of *work*, which reads *hdu* (None: any HDU) by the path.
+    def place(self, hdu: int) -> int:
+        """The number that this HDU has in the file now."""
+        found = self._places[hdu]
+        if found is None:
+            raise RuntimeError(
+                f"{self._path}: HDU {hdu} is no longer in the file, or another one is "
+                "in its place, since the file was opened; open it again"
+            )
+        return found
+
+    def read(self, hdu: int, work: Callable[[], T], *, by_name: bool = True) -> T:
+        """The result of *work*, which reads *hdu* by the path, or else from :meth:`get`.
 
         Another program can have replaced the file since the list was opened.
         The data of the new one belong to the header in the list only if they
-        still have the same header.
+        still have the same header. Another thread can change the file meanwhile:
+        *work* asks for the :meth:`place` each time that it is called.
         """
+        before = self._changes
+        if before % 2 == 0:
+            try:
+                result = self._of_one_file(hdu, work) if by_name else work()
+            except Exception:
+                if self._changes == before:
+                    raise
+            else:
+                if self._changes == before:
+                    return result
+        from .._io_engine._file_ops import no_change_of
+
+        with no_change_of(self._path):
+            return self._of_one_file(hdu, work) if by_name else work()
+
+    def _of_one_file(self, hdu: Optional[int], work: Callable[[], T]) -> T:
         if self.file is None:
             return work()
 
@@ -112,24 +153,75 @@ class _LazyFileHandle:
 
     def _check(self, hdu: Optional[int]) -> None:
         opened, now = self.file, file_of(self._path)
-        if opened is None or now is None or now[:2] == opened[:2]:
-            return  # the same file, perhaps changed in place, or no file
-        from torchfits import _core_api as core
-
-        headers = [hash(header) for header in core.read_hdu_listing(self._path)]
+        if opened is None or now is None:
+            return  # no file
+        if now[:2] == opened[:2]:  # the same file, perhaps changed in place
+            if self._headers is None:
+                self._headers = self._headers_now()
+            return
+        headers = self._headers_now()
         if headers == self._headers:
             self.file = now
-        elif hdu is None or headers[hdu : hdu + 1] != self._headers[hdu : hdu + 1]:
+        elif hdu is None or not self._is_in(headers, hdu):
             raise RuntimeError(
                 f"{self._path}: the file was replaced on disk after it was opened, "
                 "and the new one has other headers; open it again"
             )
 
-    def close(self) -> None:
+    def _headers_now(self) -> list[int]:
+        from torchfits import _core_api as core
+
+        return [hash(header) for header in core.read_hdu_listing(self._path)]
+
+    def _is_in(self, headers: list[int], hdu: int) -> bool:
+        """Whether the HDU is at its place in a file with these *headers*."""
+        place, known = self._places[hdu], self._headers
+        if place is None:
+            return True  # its reader hears of that from place()
+        if known is None or headers[place : place + 1] != known[place : place + 1]:
+            return False
+        # With an HDU more or less, one with the same header may have its place.
+        return len(headers) == len(known) or headers.count(known[place]) == 1
+
+    def begin_change(self) -> None:
+        """This process is about to change the file. Nobody could tell afterwards
+        what another program had changed before."""
+        self._changes += 1
+        opened, now = self.file, file_of(self._path)
+        if opened is None or now is None or now[:2] == opened[:2]:
+            return
+        try:
+            headers = self._headers_now()
+        except Exception:
+            headers = []
+        for hdu in range(len(self._places)):
+            if not self._is_in(headers, hdu):
+                self._places[hdu] = None
+
+    def move(self, to: Callable[[int], Optional[int]]) -> None:
+        """The HDUs have other places now: *to* has the new one of each, or None."""
+        self._places = [None if at is None else to(at) for at in self._places]
+
+    def end_change(self) -> None:
+        if self.file is not None:
+            self.file, self._headers = file_of(self._path) or self.file, None
+        self.close_handle()
+        self._changes += 1
+
+    def close_handle(self) -> None:
+        """Close the file. The next read opens it again."""
         with self._lock:
             handle, self._handle = self._handle, None
         if handle is not None:
             handle.close()
+
+    def close(self) -> None:
+        self._is_closed = True
+        self.close_handle()
+
+    def in_child(self) -> None:
+        """After a fork: a thread of the parent may have had the lock."""
+        self._lock = threading.Lock()
 
 
 def _image_format(hdu: Any) -> str:
@@ -157,7 +249,6 @@ class HDUList:
         self._file_handle: Any = None
         self._lazy_handle: Any = None
         self._source_path: Optional[str] = None
-        self._registry_key: Optional[str] = None
 
     @classmethod
     def fromfile(
@@ -219,9 +310,9 @@ class HDUList:
                 for i, (hdu_type, header_text) in enumerate(listing)
             ]
 
-            from .._io_engine.caches import _register_open_hdulist
+            from .._io_engine.caches import _register_open_file
 
-            _register_open_hdulist(path, lazy, hdul)
+            _register_open_file(path, lazy)
 
             primary_header: Header | None = None
             for info in hdu_infos:
@@ -342,16 +433,6 @@ class HDUList:
     def close(self) -> None:
         target = self._file_handle or self._lazy_handle
         if target:
-            # Unregister before closing so the registry doesn't hold a stale
-            # entry. The removal itself runs under the registry lock:
-            # an unlocked read-modify-write here lost concurrent registrations.
-            try:
-                from .._io_engine.caches import _unregister_open_hdulist
-
-                _unregister_open_hdulist(self._registry_key, target)
-                self._registry_key = None
-            except Exception:
-                pass  # cleanup only: the handle must still be closed below
             try:
                 target.close()
             finally:

@@ -22,16 +22,157 @@ from torchfits import _posix
 from torchfits._compression import STREAMED, open_wrapped, sniff
 from torchfits._env import durable
 from .caches import invalidate_path_caches as _invalidate_io_path_caches
+from .caches import open_files_of
 from .paths import local_read_path, refuse_clobber_prefix
 
 
 _Change = TypeVar("_Change", bound=Callable[..., Any])
 
-# Files that threads change now or want to change: a lock, and how many they are.
-_files_in_change: dict[str, list[Any]] = {}
+
+class _InChange:
+    """A file that threads change now, or want to change or to read after it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.threads = 0
+        self.depth = 0  # of the calls that change it, one in the other
+        self.lists: list[Any] = []  # the files of open lists, when it began
+        # Where HDUs go that the new file has from the old one, if that is known.
+        self.places: Optional[dict[int, int]] = None
+
+
+_files_in_change: dict[str, _InChange] = {}
 _files_lock = _posix.hold_over_fork(threading.Lock())
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_files_in_change.clear)
+
+
+# How many files this thread is changing.
+_changes_here = threading.local()
+# Seconds. Two threads that each change a file and read that of the other would
+# wait for ever.
+_LONGEST_WAIT = 60.0
+
+
+@contextlib.contextmanager
+def no_change_of(path: str) -> Iterator[_InChange]:
+    """Keep the other threads from changing the file."""
+    name = os.path.realpath(local_read_path(path))
+    with _files_lock:
+        entry = _files_in_change.setdefault(name, _InChange())
+        entry.threads += 1
+    try:
+        is_changing = getattr(_changes_here, "count", 0) > 0
+        if not entry.lock.acquire(timeout=_LONGEST_WAIT if is_changing else -1):
+            raise RuntimeError(f"{path}: another thread does not stop changing it")
+        try:
+            yield entry
+        finally:
+            entry.lock.release()
+    finally:
+        with _files_lock:
+            entry.threads -= 1
+            if entry.threads == 0:
+                _files_in_change.pop(name, None)
+
+
+@contextlib.contextmanager
+def our_change_of(path: str) -> Iterator[_InChange]:
+    """A change of the file, or a part of one. Open lists of its HDUs hear of it."""
+    with no_change_of(path) as entry:
+        if entry.depth == 0:
+            entry.lists = open_files_of(local_read_path(path))
+            for file in entry.lists:
+                file.begin_change()
+        entry.depth += 1
+        _changes_here.count = getattr(_changes_here, "count", 0) + 1
+        try:
+            yield entry
+        finally:
+            _changes_here.count -= 1
+            entry.depth -= 1
+            if entry.depth == 0:
+                for file in entry.lists:
+                    file.end_change()
+                entry.lists = []
+
+
+def hdus_moved(path: str, to: Callable[[int], Optional[int]]) -> None:
+    """After a change that gives HDUs other numbers: *to* has the new one of each, or
+    None. HDUs of open lists go with it."""
+    with our_change_of(path) as entry:
+        for file in entry.lists:
+            file.move(to)
+
+
+@contextlib.contextmanager
+def hdus_written_again(path: str, hdus: Any) -> Iterator[None]:
+    """Around the writing of a file that can have HDUs of its own among *hdus*: they
+    are in the new file, too, at other places."""
+    hdus = getattr(hdus, "_hdus", hdus)  # those of an HDUList
+    files = open_files_of(path) if isinstance(hdus, (list, tuple)) else []
+    found = {
+        at: place
+        for at, hdu in enumerate(hdus if files else ())
+        if (place := getattr(hdu, "_place_in", lambda: None)()) is not None
+        and place[0] in files
+    }
+    if not found:
+        yield
+        return
+    with our_change_of(path) as entry:
+        entry.places = {
+            file.place(hdu): at - len(hdus) for at, (file, hdu) in found.items()
+        }
+        try:
+            yield
+        finally:
+            entry.places = None
+
+
+@contextlib.contextmanager
+def another_file(path: str) -> Iterator[None]:
+    """Around the moment in which another file takes this name. An HDU of an open list
+    goes on with the one that has its place if both have the same name and shape."""
+    if not open_files_of(path):
+        yield
+        return
+    with our_change_of(path) as entry:
+        before = _kinds_of_hdus(path)
+        yield
+        after = _kinds_of_hdus(path)
+        # From the end, as an empty primary HDU can have come in front.
+        known = {old: at + len(after) for old, at in (entry.places or {}).items()}
+
+        def to(at: int) -> Optional[int]:
+            if at in known or at in known.values():
+                return known.get(at)
+            return at if before[at : at + 1] == after[at : at + 1] else None
+
+        hdus_moved(path, to)
+
+
+def _kinds_of_hdus(path: str) -> list[Any]:
+    """The name and the shape of each HDU, or its columns."""
+    from torchfits import _core_api
+
+    from ..header_parser import fast_parse_header_cards
+
+    kinds: list[Any] = []
+    try:
+        listing = _core_api.read_hdu_listing(path)
+    except Exception:
+        return kinds
+    for kind, text in listing:
+        header = {key: value for key, value, _ in fast_parse_header_cards(text)}
+        is_image = kind == "IMAGE" or header.get("ZIMAGE") is True
+        axes = "ZNAXIS" if "ZIMAGE" in header else "NAXIS"
+        about = (axes, "EXTNAME", "EXTVER") if is_image else ("EXTNAME", "EXTVER")
+        many = axes if is_image else "TTYPE"
+        said = {key: header.get(key) for key in about}
+        said |= {key: header[key] for key in header if key.startswith(many)}
+        kinds.append((is_image, said))
+    return kinds
 
 
 def one_change_at_a_time(change: _Change) -> _Change:
@@ -45,20 +186,12 @@ def one_change_at_a_time(change: _Change) -> _Change:
     @functools.wraps(change)
     def wait_and_change(path: Any, *args: Any, **kwargs: Any) -> Any:
         try:
-            name = os.path.realpath(local_read_path(os.fspath(path)))
+            name = os.fspath(path)
+            os.path.realpath(local_read_path(name))
         except (TypeError, ValueError):
             return change(path, *args, **kwargs)  # which says what is wrong
-        with _files_lock:
-            entry = _files_in_change.setdefault(name, [threading.RLock(), 0])
-            entry[1] += 1
-        try:
-            with entry[0]:
-                return change(path, *args, **kwargs)
-        finally:
-            with _files_lock:
-                entry[1] -= 1
-                if entry[1] == 0:
-                    del _files_in_change[name]
+        with our_change_of(name):
+            return change(path, *args, **kwargs)
 
     return cast(_Change, wait_and_change)
 
@@ -125,7 +258,9 @@ def _atomic_replace_target(
         )
         os.chmod(publish, original_mode)
         durable = _sync_before_publish(publish)
-        _publish_over(publish, target)
+        is_edit = keep_gzip_body
+        with contextlib.nullcontext() if is_edit else another_file(target):
+            _publish_over(publish, target)
         _after_publish(target, durable)
     finally:
         for leftover in {temp_path, publish}:
@@ -339,24 +474,25 @@ def _atomic_create_target(
         yield temp_path
         publish = _publishable_temp(temp_path, target) if gzip_gz else temp_path
         durable = _sync_before_publish(publish)
-        if replace:
-            os.replace(publish, target)
-        else:
-            try:
-                os.link(publish, target)
-            except FileExistsError:
-                raise FileExistsError(
-                    f"File '{path}' already exists. Use overwrite=True to overwrite."
-                ) from None
-            except OSError:
-                # No hard links on this filesystem: best effort, still never
-                # replacing a file that is already there.
-                if os.path.lexists(target):
+        with another_file(target):
+            if replace:
+                os.replace(publish, target)
+            else:
+                try:
+                    os.link(publish, target)
+                except FileExistsError:
                     raise FileExistsError(
-                        f"File '{path}' already exists. "
-                        "Use overwrite=True to overwrite."
+                        f"File '{path}' already exists. Use overwrite=True to overwrite."
                     ) from None
-                os.rename(publish, target)
+                except OSError:
+                    # No hard links on this filesystem: best effort, still never
+                    # replacing a file that is already there.
+                    if os.path.lexists(target):
+                        raise FileExistsError(
+                            f"File '{path}' already exists. "
+                            "Use overwrite=True to overwrite."
+                        ) from None
+                    os.rename(publish, target)
         _after_publish(target, durable)
     finally:
         for leftover in {temp_path, publish}:

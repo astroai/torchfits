@@ -58,7 +58,7 @@ class TableHDURef:
         # len()/columns describe the same table read() returns.
         self._header: Optional[Header] = header
         self._source_path = source_path
-        self._source_hdu = source_hdu
+        self._first_hdu = source_hdu
         # ``columns=[]`` is a request for *no* columns, not for every column:
         # the read path treats an empty projection as unset
         # (_read_schema._validate_projection_columns), so accepting one here
@@ -76,23 +76,41 @@ class TableHDURef:
         self._opened: Optional[_LazyFileHandle] = None
 
     def __getstate__(self) -> dict[str, Any]:
-        return {**self.__dict__, "_opened": None}  # another process has no such list
+        # Another process has no such list.
+        return {**self.__dict__, "_opened": None, "_first_hdu": self._source_hdu}
 
-    def _of_the_opened_file(self, read: Callable[[], Any]) -> Any:
-        """The result of *read*, for the file that this header came from."""
-        if self._opened is None:
-            return read()
-        return self._opened.read(self._source_hdu, read)
+    @property
+    def _source_hdu(self) -> Optional[int]:
+        """The number that this HDU has in its file now."""
+        opened, first = self._opened, self._first_hdu
+        return first if opened is None or first is None else opened.place(first)
 
-    def _batches(self, scan: Callable[[], Iterator[Any]]) -> Iterator[Any]:
+    def _place_in(self) -> Optional[tuple[Any, int]]:
+        """The file of the list, and the number of this HDU when it was opened."""
+        if self._opened is None or self._first_hdu is None:
+            return None
+        return self._opened, self._first_hdu
+
+    def _of_the_opened_file(self, read: Callable[[str, int], Any]) -> Any:
+        """The result of *read* with the path and the number of the HDU, for the file
+        that this header came from."""
+
+        def work() -> Any:
+            return read(*self._require_source())
+
+        if self._opened is None or self._first_hdu is None:
+            return work()
+        return self._opened.read(self._first_hdu, work)
+
+    def _batches(self, scan: Callable[[str, int], Iterator[Any]]) -> Iterator[Any]:
         """The batches of *scan*, for the file that this header came from.
 
         A scan looks after its file itself, but only from its first batch on.
         """
         begun = [self._of_the_opened_file(scan)]
 
-        def first_batch() -> tuple[list[Any], Iterator[Any]]:
-            batches = begun.pop() if begun else scan()
+        def first_batch(path: str, hdu: int) -> tuple[list[Any], Iterator[Any]]:
+            batches = begun.pop() if begun else scan(path, hdu)
             return list(islice(batches, 1)), batches
 
         def all_batches() -> Iterator[Any]:
@@ -111,7 +129,7 @@ class TableHDURef:
         ref = TableHDURef(
             header=self.header,
             source_path=self._source_path,
-            source_hdu=self._source_hdu,
+            source_hdu=self._first_hdu,
             columns=columns,
             row_slice=row_slice,
         )
@@ -265,7 +283,6 @@ class TableHDURef:
     ) -> Dict[str, Any]:
         import torchfits
 
-        path, hdu = self._require_source()
         if columns is None:
             columns = list(self._columns) if self._columns is not None else None
         if row_slice is None:
@@ -280,8 +297,6 @@ class TableHDURef:
             effective_mmap = False
         read = partial(
             torchfits.read,
-            path,
-            hdu=hdu,
             columns=columns,
             start_row=start_row,
             num_rows=num_rows,
@@ -309,7 +324,6 @@ class TableHDURef:
     ) -> Iterator[dict[str, Any]]:
         import torchfits
 
-        path, hdu = self._require_source()
         # Shared row-window normalization (r5c-15 dedupe); lazy import as in
         # read() (see note there).
         from .._table.utils import _normalize_row_slice
@@ -325,8 +339,6 @@ class TableHDURef:
         stream = partial(
             _engine_stream_table,
             torchfits.read_header,
-            path,
-            hdu=hdu,
             columns=list(self._columns) if self._columns is not None else None,
             start_row=start_row,
             num_rows=num_rows,
@@ -424,11 +436,8 @@ class TableHDURef:
         _reject_forwarded_kwargs("to_arrow", kwargs)
         import torchfits
 
-        path, hdu = self._require_source()
         read = partial(
             torchfits.table.read,
-            path,
-            hdu=hdu,
             columns=list(self._columns) if self._columns is not None else None,
             row_slice=self._row_slice,
             **kwargs,
@@ -446,11 +455,8 @@ class TableHDURef:
         _reject_forwarded_kwargs("scan_arrow", kwargs)
         import torchfits
 
-        path, hdu = self._require_source()
         scan = partial(
             torchfits.table.scan,
-            path,
-            hdu=hdu,
             columns=list(self._columns) if self._columns is not None else None,
             row_slice=self._row_slice,
             **kwargs,
@@ -468,11 +474,8 @@ class TableHDURef:
         _reject_forwarded_kwargs("reader_arrow", kwargs)
         import torchfits
 
-        path, hdu = self._require_source()
         reader = partial(
             torchfits.table.reader,
-            path,
-            hdu=hdu,
             columns=list(self._columns) if self._columns is not None else None,
             row_slice=self._row_slice,
             **kwargs,
@@ -494,9 +497,11 @@ class TableHDURef:
         # Typed cards with LONGSTRN chains reassembled; cpp.read_header gives
         # raw value strings (TFIELDS = '4').
         header = torchfits.read_header(path, hdu)
-        return TableHDURef(
-            header=header, source_path=path, source_hdu=hdu, columns=columns
+        ref = TableHDURef(
+            header=header, source_path=path, source_hdu=self._first_hdu, columns=columns
         )
+        ref._opened = self._opened
+        return ref
 
     def append_rows_file(self, rows: Dict[str, Any]) -> "TableHDURef":
         import torchfits

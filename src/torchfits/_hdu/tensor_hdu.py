@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import threading
-from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterator, Optional, Tuple
 
 from .._fits_structure import axis_count
 from .._io_engine.device import to_device
@@ -51,7 +50,7 @@ class TensorHDU:
             header = Header(header or None)
         self._header = header or Header()
         self._file_handle = file_handle
-        self._hdu_index = hdu_index
+        self._first_index = hdu_index
         self._source_path = source_path
         self._lazy_handle = lazy_handle
         self._data_view = (
@@ -62,8 +61,20 @@ class TensorHDU:
         self._closed = False
         self._io_lock = threading.RLock()
 
+    @property
+    def _hdu_index(self) -> int:
+        """The number that this HDU has in its file now."""
+        opened, first = self._lazy_handle, self._first_index
+        return first if opened is None else opened.place(first)
+
+    def _place_in(self) -> Optional[tuple[Any, int]]:
+        """The file of the list, and the number of this HDU when it was opened."""
+        if self._lazy_handle is None or self._data is not None:
+            return None
+        return self._lazy_handle, self._first_index
+
     def _ensure_data_view(self) -> DataView:
-        """Open the shared file handle on first data access.
+        """The pixels in the shared file, which opens on first data access.
 
         ``torchfits.open`` reads headers through the torch-free core, so a
         file-backed HDU starts with no native handle; ``torchfits._C`` (and
@@ -75,14 +86,14 @@ class TensorHDU:
                     "TensorHDU file handle is closed; cannot read image data"
                 )
             if self._data_view is None:
-                if self._lazy_handle is not None:
-                    handle = self._lazy_handle.get()
-                    self._file_handle = handle
-                else:
-                    handle = self._file_handle
-                if handle is None:
+                if self._lazy_handle is None and self._file_handle is None:
                     raise ValueError("No file handle available")
-                self._data_view = DataView(handle, self._hdu_index, header=self._header)
+                self._data_view = DataView(
+                    self._file_handle,
+                    self._first_index,
+                    header=self._header,
+                    opened=self._lazy_handle,
+                )
             return self._data_view
 
     @property
@@ -119,37 +130,34 @@ class TensorHDU:
             import torchfits._C as cpp
 
             read_full = cpp.read_full_raw if raw_scale else cpp.read_full
-            # Prefer a private per-call handle: the HDUList's shared FITSFile
-            # keeps CFITSIO cursor state that is not safe under concurrent
-            # access (H1). Fall back to the shared handle only when the HDU
-            # was constructed without a source path.
             source = self._source_path
-            if isinstance(source, str) and source:
-                # Re-validate immediately before the CFITSIO reopen: the URL
-                # was guarded at HDUList open, but this connection re-resolves
-                # (cfitsio-http-ssrf / residual DNS rebinding).
-                from .._io_engine.paths import guard_fits_path
+            opened, first = self._lazy_handle, self._first_index
+            if not (isinstance(source, str) and source):
+                return read_full(self._file_handle, first)
+        # Without the lock: this can wait for a thread that changes the file, and
+        # that one can need these pixels.
+        #
+        # Prefer a private per-call handle: the HDUList's shared FITSFile
+        # keeps CFITSIO cursor state that is not safe under concurrent
+        # access (H1). Fall back to the shared handle only when the HDU
+        # was constructed without a source path.
+        #
+        # Re-validate immediately before the CFITSIO reopen: the URL
+        # was guarded at HDUList open, but this connection re-resolves
+        # (cfitsio-http-ssrf / residual DNS rebinding).
+        from .._io_engine.paths import guard_fits_path
 
-                guard_fits_path(source)
+        guard_fits_path(source)
 
-                def read() -> Any:
-                    handle = cpp.open_fits_file(source, "r")
-                    try:
-                        return read_full(handle, self._hdu_index)
-                    finally:
-                        handle.close()
+        def read() -> Any:
+            index = first if opened is None else opened.place(first)
+            handle = cpp.open_fits_file(source, "r")
+            try:
+                return read_full(handle, index)
+            finally:
+                handle.close()
 
-                return self._of_the_opened_file(read)
-
-            handle = self._file_handle
-            hdu_index = self._hdu_index
-            return read_full(handle, hdu_index)
-
-    def _of_the_opened_file(self, read: Callable[[], Any]) -> Any:
-        """The result of *read*, for the file that this header came from."""
-        if self._lazy_handle is None:
-            return read()
-        return self._lazy_handle.read(self._hdu_index, read)
+        return read() if opened is None else opened.read(first, read)
 
     def chunks(self, chunk_size: Tuple[int, ...]) -> Iterator[Tensor]:
         """Yield row-band slabs of the image lazily (bounded memory).
@@ -207,13 +215,16 @@ class TensorHDU:
                 raise RuntimeError(
                     "TensorHDU file handle is closed; cannot iterate chunks"
                 )
-            import torchfits._C as cpp
+            opened, first = self._lazy_handle, self._first_index
+        import torchfits._C as cpp
 
+        def begin() -> Any:
+            index = first if opened is None else opened.place(first)
             # Private reader per iteration protocol: never shares the
             # HDUList's underlying fitsfile* across threads (H1).
-            reader = self._of_the_opened_file(
-                partial(cpp.SubsetReader, source, int(self._hdu_index))
-            )
+            return cpp.SubsetReader(source, int(index))
+
+        reader = begin() if opened is None else opened.read(first, begin)
         try:
             height = int(reader.height)
             step = max(1, int(chunk_size[0])) if chunk_size else 64
