@@ -5,8 +5,8 @@ Draft bug reports for HEASARC's CFITSIO issue tracker
 directory fixes and upstream `develop` does not (§5 and §20 are fixed since
 CFITSIO 4.8.0 and kept for the record), plus three `fpack -table` /
 `funpack` defects torchfits works around without a patch. The CFITSIO help
-desk was told of them by e-mail on 2026-12-28; no issue or pull request is
-open yet. Each torchfits-only patch header names its report (`§N`). When an
+desk was told of §1 to §40 by e-mail on 2026-12-28, but not yet of §41 to §43;
+no issue or pull request is open yet. Each torchfits-only patch header names its report (`§N`). When an
 upstream release carries a fix, the 1.4.x release that vendors it drops the
 patch ([`docs/release.md`](../../docs/release.md)).
 
