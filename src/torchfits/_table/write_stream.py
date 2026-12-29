@@ -336,8 +336,17 @@ def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
     for cell in cells:
         if is_tensor(cell):
             cell = plain_tensor(cell).cpu().numpy()
-        out.append(None if cell is None else np.asarray(cell).astype(dtype))
+        out.append(None if cell is None else _cast_values(np.asarray(cell), dtype))
     return out
+
+
+def _cast_values(values: Any, dtype: Any) -> Any:
+    """Array *values* in *dtype*, the NaN of real ones a complex null."""
+    if dtype.kind != "c" or values.dtype.kind == "c":
+        return values.astype(dtype)
+    from .._io_engine._write_helpers import real_as_complex
+
+    return real_as_complex(values, dtype)
 
 
 def _all_null_logical(name: str, value: Any, cell: tuple[int, ...]) -> Any:
@@ -1466,7 +1475,7 @@ class _StreamTableWriter(TableWriter):
                             f"in the column's {want[1]} (fixed by the first "
                             "batch or schema) without loss"
                         )
-                    cols[name] = value.astype(want[1])
+                    cols[name] = _cast_values(value, want[1])
             elif got[0] != want[0] and not (
                 want[0] == "vla" and _column_len(value) == 0
             ):

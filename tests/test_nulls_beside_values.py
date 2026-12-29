@@ -120,3 +120,22 @@ def test_booleans_in_cells_of_objects(tmp_path, how):
     assert _change(path, how, given) == want
     given[:] = [np.array(cell) for cell in want]
     assert _change(path, how, given) == want
+
+
+@pytest.mark.parametrize("batches", [False, True])
+def test_missing_complex_numbers_in_lists(tmp_path, batches):
+    """NaN in both parts, also in a cell without a complex number."""
+    path = str(tmp_path / "t.fits")
+    cells = [[1j, 2.0], [None, None], [None, 1 + 2j], [None, -2.5]]
+    schema = {"v": {"format": "2M"}}
+    if batches:
+        with table.writer(path, schema=schema) as out:
+            out.write({"v": cells[:1]})
+            out.write({"v": cells[1:]})
+    else:
+        table.write(path, {"v": cells}, schema=schema)
+    got = torchfits.read(path, hdu=1)["v"].numpy()
+    missing = np.array([[one is None for one in cell] for cell in cells])
+    assert (np.isnan(got.real) == missing).all()
+    assert (np.isnan(got.imag) == missing).all()
+    assert got[~missing].tolist() == [1j, 2.0, 1 + 2j, -2.5]

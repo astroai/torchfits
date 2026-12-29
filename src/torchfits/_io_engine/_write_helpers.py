@@ -2581,11 +2581,32 @@ def null_element_cells(name: str, cells: Any, *, booleans: bool = False) -> Any:
         raise _variable_logical_nulls_error(name)
     if out is None:
         return cells
+    if any(map(_has_complex, out)):
+        # Among complex cells a null is NaN in both parts, also in a cell of
+        # nulls only or of real numbers.
+        for index, cell in enumerate(cells):
+            filled = out[index]
+            if filled is not cell and filled.dtype.kind == "f":
+                dtype = np.result_type(filled.dtype, np.complex64)
+                out[index] = real_as_complex(filled, dtype)
     if isinstance(cells, np.ndarray):
         array = np.empty(len(out), dtype=object)
         array[:] = out
         return array
     return out
+
+
+def _has_complex(cell: Any) -> bool:
+    """Whether a cell (a list, tuple, array or tensor) has complex numbers."""
+    import numpy as np
+
+    if is_tensor(cell):
+        return bool(cell.is_complex())
+    if isinstance(cell, np.ndarray) and cell.dtype != np.object_:
+        return bool(cell.dtype.kind == "c")
+    if not isinstance(cell, (list, tuple, np.ndarray)):
+        return False
+    return any(isinstance(x, (complex, np.complexfloating)) for x in cell)
 
 
 _LOGICAL_CELL = object()  # a cell of booleans with a null (null_element_cells)
@@ -4254,6 +4275,17 @@ def vla_value_cells(value: Any, *, rows: bool = True) -> Optional[List[Any]]:
     return [None if null else data[i : i + 1] for i, null in enumerate(mask)]
 
 
+def real_as_complex(values: Any, dtype: Any) -> Any:
+    """Real array *values* in complex *dtype*, its NaN the complex null
+    (:func:`null_float`)."""
+    import numpy as np
+
+    out = values.astype(dtype)
+    if values.dtype.kind == "f":
+        out[np.isnan(values)] = null_float(dtype)
+    return out
+
+
 def _complex_cells(value: Any, code: str) -> Any:
     """The cells of a complex variable-length column (*code* ``C`` or
     ``M``) in its complex dtype: a real cell's values with a zero imaginary
@@ -4274,10 +4306,7 @@ def _complex_cells(value: Any, code: str) -> Any:
         arr = np.asarray(cell)
         if arr.dtype.kind not in "iufc" or arr.dtype == dtype:
             return cell
-        out = arr.astype(dtype)
-        if arr.dtype.kind == "f":
-            out[np.isnan(arr)] = null_float(dtype)
-        return out
+        return real_as_complex(arr, dtype)
 
     if is_tensor(value) or (
         isinstance(value, np.ndarray) and value.dtype != np.object_
