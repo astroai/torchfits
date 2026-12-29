@@ -88,3 +88,35 @@ def test_a_fixed_length_with_a_null_is_exact_as_a_masked_array(tmp_path):
     for write in WAYS.values():
         write(path, {"v": rows})
         assert table.read(path)["v"].to_pylist() == [[BIG, None], [1, 2]]
+
+
+@pytest.mark.parametrize("change", ["append", "insert", "update"])
+def test_lists_of_uint64_go_into_a_column_as_they_are(tmp_path, change):
+    path = str(tmp_path / "t.fits")
+    rows = [[2**63 + 1, 0], [2**64 - 1, 9]]
+    for form, value in _forms(rows, pa.uint64()):
+        table.write(path, {"v": np.array([[1, 2], [3, 4]], "u8")}, overwrite=True)
+        if change == "append":
+            table.append_rows(path, value)
+            got = table.read(path)["v"].to_pylist()[2:]
+        elif change == "insert":
+            table.insert_rows(path, value, row=0)
+            got = table.read(path)["v"].to_pylist()[:2]
+        else:
+            table.update_rows(path, value, slice(0, 2))
+            got = table.read(path)["v"].to_pylist()
+        assert got == rows, form
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_cells_of_several_axes_with_a_null(tmp_path, dtype):
+    path = str(tmp_path / "t.fits")
+    cells = np.arange(4, dtype=dtype).reshape(1, 2, 2)
+    table.write(path, {"v": cells}, schema={"v": {"tnull": 77}})
+    typ = pa.list_(pa.list_(pa.from_numpy_dtype(dtype), 2), 2)
+    rows = [[[BIG, None], [3, BIG + 1]], None]
+    # The rows before a slice are not its rows.
+    given = pa.table({"v": pa.array([rows[0], *rows], typ)}).slice(1)
+    table.append_rows(path, given)
+    got = table.read(path, shape_cells=True)["v"].to_pylist()
+    assert got == [[[0, 1], [2, 3]], rows[0], [[None, None], [None, None]]]

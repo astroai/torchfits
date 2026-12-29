@@ -118,6 +118,27 @@ def _arrow_column_to_python(pa: Any, column: Any, name: str) -> Any:
     if pa.types.is_binary(typ) or pa.types.is_large_binary(typ):
         return column.to_pylist()
 
+    leaf = typ
+    shape = [len(column)]
+    while pa.types.is_fixed_size_list(leaf):
+        shape.append(leaf.list_size)
+        leaf = leaf.value_type
+    if leaf is not typ and (
+        pa.types.is_integer(leaf)
+        or pa.types.is_floating(leaf)
+        or pa.types.is_boolean(leaf)
+    ):
+        # Cells of any number of axes: with a null in one of several axes, the
+        # integers beside it went through float64, which rounds them.
+        from ._cell_shape import flat_slots
+
+        slots, missing = flat_slots(pa, column)
+        fill = False if pa.types.is_boolean(leaf) else 0
+        data = slots.fill_null(fill).to_numpy(zero_copy_only=False).reshape(shape)
+        if not missing.any():
+            return data
+        return np.ma.MaskedArray(data, mask=missing.reshape(shape))
+
     # A null cell element counts too: a fixed-size int32 cell [1, None] went
     # through float64 NaN and was stored as -2147483648 with no TNULL. Nulls
     # of numbers and booleans come back as a masked array, the null cells
@@ -136,18 +157,19 @@ def _arrow_column_to_python(pa: Any, column: Any, name: str) -> Any:
             )
         return masked
 
-    if pa.types.is_fixed_size_list(column.type):
-        values = column.values.to_numpy(zero_copy_only=False)
-        size = column.type.list_size
-        return values.reshape((len(column), size))
     if pa.types.is_list(column.type) or pa.types.is_large_list(column.type):
         pylist_values: list[Any] = column.to_pylist()
+        # Integers in their own type: [2**63 + 1, 0] made float64, rounded.
+        leaf = typ.value_type
+        while hasattr(leaf, "value_type"):
+            leaf = leaf.value_type
+        dtype = np.dtype(leaf.to_pandas_dtype()) if pa.types.is_integer(leaf) else None
         out: list[Any] = []
         for item in pylist_values:
             if item is None:
                 out.append([])
             else:
-                out.append(np.asarray(item))
+                out.append(np.asarray(item, dtype=dtype))
         return out
 
     return column.to_numpy(zero_copy_only=False)

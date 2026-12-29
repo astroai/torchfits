@@ -130,6 +130,7 @@ that change.
 - table: Refuse integers that a null in their list would round
 
   2^60 + 1 became 2^60 in Arrow, pandas and polars columns of lists.
+- table: Keep 64-bit integers of Arrow lists exact in added rows
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
