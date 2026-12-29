@@ -295,6 +295,12 @@ that change.
   `quantize_level=1e5`), the lowest pixels of a tile came back as NaN or 0.
   In a tile with values close to the largest float, pixels came back as
   infinity or NaN. Such tiles are stored without loss now.
+- compress: Write compressed images with more than 4 GiB of tiles
+
+  They failed with "datatype conversion overflow" at 4 GiB, because the
+  offsets of the tiles had 32 bits. astropy crashed for the tiles after the
+  first 2 GiB of a file. An image that can need more than 2 GiB has offsets
+  of 64 bits now (`1QB`).
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

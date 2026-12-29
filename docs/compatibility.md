@@ -155,6 +155,8 @@ results differ:
 - A tile of a compressed float image is stored without loss if its steps would be
   finer than its floats, or if it has values close to the largest float. 1.4.1 could
   give 0, NaN or infinity for some of its pixels.
+- A compressed image whose tiles can need more than 2 GiB has the column format
+  `1QB` instead of `1PB`. CFITSIO, fitsio and astropy read both.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

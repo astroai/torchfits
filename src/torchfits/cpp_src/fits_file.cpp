@@ -1135,6 +1135,17 @@ float configure_image_compression(fitsfile* fptr, int compression_type,
         tilesize[1] = naxes[1] < 16 ? naxes[1] : 16;
     }
     if (!empty_image) {
+        // Offsets of 32 bits into the tiles hold up to 2 GiB (astropy reads them
+        // as signed), or 4 GiB here. Use 64 bits (1QB) where the tiles may need
+        // more: noise grows, and small tiles have a header each.
+        double bytes = compression_type == PLIO_1 ? 4.0 : pixel.bits / 8.0;
+        if (compression_type == HCOMPRESS_1) bytes *= 2.0;
+        double tiles = 1.0;
+        for (int i = 0; i < naxis; ++i) {
+            bytes *= static_cast<double>(naxes[i]);
+            tiles *= static_cast<double>((naxes[i] - 1) / tilesize[i] + 1);
+        }
+        fits_set_huge_hdu(fptr, bytes * 1.125 + tiles * 64.0 > 2147483647.0, &status);
         fits_set_tile_dim(fptr, naxis, tilesize.data(), &status);
         if (status != 0) throw std::runtime_error("Failed to set tile dimensions");
     }
