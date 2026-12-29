@@ -415,6 +415,10 @@ that change.
   `append_rows` and `insert_rows` wrote the default of a column that the rows leave
   out over the value of the column that has its bytes, in ASCII tables such as those
   with a date and its month.
+- table: Read all numbers of Ew.d fields in ASCII tables
+
+  With up to 6 decimals they were `float32`, as CFITSIO has it. Luminosities such as
+  `1.2E+45` were infinite, numbers below 1e-45 were 0, and dates lost their digits.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

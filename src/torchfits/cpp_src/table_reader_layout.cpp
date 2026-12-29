@@ -248,6 +248,12 @@ void TableReader::analyze_table() {
                  "Invalid table geometry for column " + std::string(ttype) +
                  ": " + std::string(err_msg));
         }
+        if (is_ascii_ && typecode == TFLOAT &&
+            tform[strspn(tform, " ")] != 'F' && tform[strspn(tform, " ")] != 'f') {
+            // CFITSIO takes an 'Ew.d' field of up to 6 decimals for a float32,
+            // which has no room for 1E+45, nor for the digits of 2455197.12345.
+            typecode = TDOUBLE;
+        }
         // A repeat of 0 is legal: a column without bytes in the row, such as
         // the '0A' of an empty string. read_columns() gives it as (nrows, 0);
         // no other path may read its cell, which is that of the next column.

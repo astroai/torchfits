@@ -406,26 +406,21 @@ def _ascii_field_code(tform: str) -> str | None:
 
     CFITSIO types an ASCII field by its width (``ffasfm``): ``Iw`` is 16-bit
     up to ``I4`` and 32-bit up to ``I9`` (the reader takes ``I10`` and wider as
-    int64), ``Fw.d`` is double past 7 characters, ``Ew.d`` past 6 decimals.
+    int64), ``Fw.d`` is double past 7 characters. An ``Ew.d`` is always double here,
+    because its exponent can lead out of float32.
     """
     import re
 
-    match = re.fullmatch(r"\s*([AIFED])\s*(\d+)(?:\.(\d+))?\s*", str(tform).upper())
+    match = re.fullmatch(r"\s*([AIFED])\s*(\d+)(?:\.\d+)?\s*", str(tform).upper())
     if match is None:
         return None
-    letter, width, decimals = (
-        match.group(1),
-        int(match.group(2)),
-        int(match.group(3) or 0),
-    )
+    letter, width = match.group(1), int(match.group(2))
     if letter == "A":
         return "A"
     if letter == "I":
         return "I" if width <= 4 else "J" if width < 10 else "K"
     if letter == "F":
         return "D" if width > 7 else "E"
-    if letter == "E":
-        return "D" if decimals > 6 else "E"
     return "D"
 
 
