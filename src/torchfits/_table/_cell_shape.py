@@ -344,6 +344,8 @@ def flatten_string_cells(
 
     if _ndim(value) < 2:
         return value, None
+    if isinstance(value, np.ma.MaskedArray):
+        value = value.filled("")  # a null text is blank, not what the mask hides
     arr = np.asarray(value)
     if arr.dtype.kind == "O":
         # A missing (None) element is a blank one, not the text 'None'.
@@ -385,6 +387,28 @@ def flatten_string_cells(
     joined = padded.view(f"{kind}{width * count}").reshape(nrows)
     tdim = "(" + ",".join(str(d) for d in (width, *reversed(shape))) + ")"
     return joined, tdim
+
+
+def replacement_texts(
+    name: str, value: Any, tform: str, tdim: Any
+) -> tuple[Any, Optional[str], str]:
+    """``(values, TDIM, TFORM)`` for string cells that replace those of a
+    character column: the column's own ``TFORM`` and ``TDIM`` when the array
+    has as many texts in a cell and they fit, else those it is written with.
+    ``(value, None, tform)`` for any other value or column.
+
+    The new ``TDIM`` was stored under the old ``TFORM``, which cut wider
+    texts, and readers ignored a ``TDIM`` of more than it."""
+    info = fits_schema.parse_tform(tform)
+    if _ndim(value) < 2 or not _is_string_array(value) or info.code != "A" or info.vla:
+        return value, None, tform
+    if tdim is not None:
+        try:
+            return (*flatten_string_cells(name, value, tdim), tform)
+        except ValueError:
+            pass  # another number of texts, or wider ones
+    joined, own = flatten_string_cells(name, value)
+    return joined, own, f"{_string_width(joined)}A"
 
 
 def flatten_cells(name: str, value: Any, dim: Any = None) -> tuple[Any, Optional[str]]:

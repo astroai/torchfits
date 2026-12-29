@@ -417,8 +417,11 @@ of fewer characters gives each element its share (`'4A'` for an `(N, 2)`
 array: `TDIM = '(2,2)'`) when every element fits it, and raises
 `ValueError` otherwise. A string column read back
 flat with `fits_tdim` metadata keeps its `TFORM` and `TDIM` when written.
-Row updates (`append_rows`, ...) of a string-array column take the joined
-row strings.
+`append_rows`, `insert_rows` and `update_rows` take such an array for a
+string-array column, too, or the joined row strings. A null element is blank,
+one that is too long is cut with a `RuntimeWarning`, and another number of
+elements in a row raises `ValueError`. `replace_column` keeps the layout of the
+column when the array fits it, and gives it that of the array otherwise.
 
 ```python
 import numpy as np

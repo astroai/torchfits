@@ -94,6 +94,12 @@ that change.
   only the first text of each cell, also to `where=`. It gives all of them in
   one string now, each filled up with blanks. Such a column was copied as
   bytes, and a change of any column of its table failed.
+- table: Store the texts of an array, not how Python prints it
+
+  `append_rows`, `insert_rows` and `update_rows` wrote `['m', 'nn'` into a
+  string column with several texts in each cell. A masked text was written with
+  what the mask hides, or blanked the others of its row, and `replace_column`
+  cut texts that are wider than those before.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -27,7 +27,7 @@ from .._int_codes import (
 from .._native_arrays import plain_tensor
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
 from .._table.utils import _arrow_column_to_python
-from ..fits_schema import parse_tform
+from ..fits_schema import parse_tform, text_width
 from ._scaled_int import count_outside_int64, exact_stored_codes
 from ._int_checks import (
     _ascii_integer_field_bounds,
@@ -910,6 +910,7 @@ def _normalize_mutation_rows(
 
         # A string column as read_torch returns it, bytes, is text.
         value = text_bytes_for_format(rows_by_name[col_name], tform_map.get(col_name))
+        value = _texts_as_rows(col_name, value, tform_map.get(col_name))
         check_column_kind(
             col_name, value, tform_map.get(col_name), ascii_table=not binary_table
         )
@@ -1080,6 +1081,7 @@ def _normalize_update_rows(
     for name, value in rows.items():
         col_name = str(name)
         value = text_bytes_for_format(value, tform_map.get(col_name))
+        value = _texts_as_rows(col_name, value, tform_map.get(col_name))
         check_column_kind(
             col_name, value, tform_map.get(col_name), ascii_table=ascii_table
         )
@@ -1475,6 +1477,56 @@ def _coerce_table_string_values(
             f"Column '{name}' has {len(out)} rows, expected {expected_rows}"
         )
     return out
+
+
+def _texts_as_rows(name: str, value: Any, tform: Any) -> Any:
+    """*value* for a character column with the texts of each row, an array or
+    a list of them, as the one string that the column stores: each filled up
+    with blanks to its width, a null one blank. Any other value unchanged.
+
+    The spelling of the array was stored ("['a', 'b']").
+    """
+    import numpy as np
+
+    from .._io_engine._write_helpers import _column_kind_error, _is_null, value_kind
+
+    info = parse_tform(str(tform or ""))
+    if info.code != "A" or info.vla:
+        return value
+    if isinstance(value, np.ndarray) and value.ndim > 1:
+        if value.dtype.kind not in "USO":
+            return value
+        shape = (len(value), math.prod(value.shape[1:]))
+        array = np.ma.MaskedArray(value, dtype=object, subok=False)
+        rows = array.reshape(shape).tolist()
+    else:
+        rows = _cell_list(value) or []
+        if not any(isinstance(row, (list, tuple, np.ndarray)) for row in rows):
+            return value
+        rows = [
+            row
+            if _is_null(row)
+            else np.ma.MaskedArray(row, dtype=object, ndmin=1).ravel().tolist()
+            for row in rows
+        ]
+    each = text_width(tform) or info.repeat
+    count = info.repeat // each if each else 1
+    texts: list[Any] = []
+    for row in rows:
+        cells = row if isinstance(row, list) else [None] * count
+        if len(cells) != count and count == 1:
+            raise _column_kind_error(name, "cells", tform)
+        if len(cells) != count:
+            raise ValueError(
+                f"Column '{name}' stores {count} texts in each row, got "
+                f"{len(cells)}; nothing was written"
+            )
+        texts += cells
+    if value_kind(texts) not in (None, "text"):
+        return value
+    texts = _clip_strings_to_width(name, _coerce_table_string_values(name, texts), each)
+    filled = [text.ljust(each) for text in texts]
+    return ["".join(filled[i : i + count]) for i in range(0, len(filled), count)]
 
 
 def _clip_strings_to_width(name: str, values: list[str], width: int) -> list[str]:

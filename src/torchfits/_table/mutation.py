@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional
 from .._compression import sniff
 from .._errors import ColumnExistsError, UnknownColumnError
 from .._native_arrays import plain_cells
-from ._cell_shape import flatten_cells
+from ._cell_shape import flatten_cells, replacement_texts
 from .._io_engine._file_ops import one_change_at_a_time
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
@@ -349,6 +349,10 @@ def replace_column(
     values, nulls = _vla_column_nulls(name, values, fmt) or _split_null_cells(
         name, values, _is_logical_tform(fmt), booleans=not fmt
     )
+    if format is None and dim is None and not ascii_table:
+        values, dim, fmt = replacement_texts(
+            name, values, fmt, existing_meta.get("dim")
+        )
     values, cell_tdim = flatten_cells(name, values, dim)
     if dim is None:
         dim = cell_tdim

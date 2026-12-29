@@ -93,7 +93,9 @@ results differ:
 - A string column with several texts in each cell (`TFORMn = '12A'` with
   `TDIMn = '(4,3)'`), as astropy and fitsio write it, reads as all its texts in
   one string, each filled up with blanks: `'ab  cdefg'`. 1.4.1 returned only the
-  first text, `'ab'`, also to `where=`.
+  first text, `'ab'`, also to `where=`. An array of texts given to `append_rows`,
+  `insert_rows` or `update_rows` is stored as its texts; 1.4.1 stored how Python
+  prints the array.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

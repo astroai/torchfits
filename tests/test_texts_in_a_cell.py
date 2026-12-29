@@ -1,8 +1,11 @@
 """Character columns with several texts in each cell (``12A``, ``TDIM (4,3)``).
 
 Astropy and fitsio fill a short text up with NULs. The first of them ended the
-whole cell, so a read returned only the first text.
+whole cell, so a read returned only the first text, and the row edits stored
+the spelling of an array ("['m', 'nn'") in place of its texts.
 """
+
+import warnings
 
 import numpy as np
 import pytest
@@ -12,6 +15,8 @@ from torchfits import table
 
 TEXTS = [["ab", "cdef", "g"], ["h", "", "ijk"]]
 ROWS = ["ab  cdefg", "h       ijk"]
+NEW = [["m", "nn", "oooo"], ["p", "", "q"]]
+MASKED = np.ma.array(NEW, mask=[[False, True, False], [False] * 3])
 
 
 @pytest.fixture(params=["tdim", "tform"])
@@ -138,3 +143,116 @@ def test_a_copy_keeps_the_texts(path, tmp_path, write):
     assert form in ("12A", "12A4")
     assert dim == layout(path)[1]
     assert table.read(out, hdu=1)["t"].to_pylist() == ROWS
+
+
+# --- edits of rows -----------------------------------------------------------
+
+
+PAYLOADS = {
+    "str": np.array(NEW),
+    "bytes": np.array(NEW, "S4"),
+    "object": np.array(NEW, object),
+    "lists": NEW,
+    "arrays": [np.array(row) for row in NEW],
+    "one text for a row": ["m   nn  oooo", "p       q"],
+}
+
+
+@pytest.mark.parametrize("values", PAYLOADS.values(), ids=PAYLOADS)
+def test_row_edits_store_the_texts(path, values):
+    rows = {"t": values, "n": np.array([7, 8], "i4")}
+    table.append_rows(path, rows, hdu=1)
+    assert texts_of(path) == TEXTS + NEW
+    table.insert_rows(path, rows, row=1, hdu=1)
+    assert texts_of(path) == [TEXTS[0], *NEW, TEXTS[1], *NEW]
+    table.update_rows(path, rows, slice(3, 5), hdu=1)
+    assert texts_of(path) == [TEXTS[0], *NEW, *NEW, NEW[1]]
+
+
+def test_a_null_text_is_blank_and_the_others_stay(path):
+    want = [["m", "", "oooo"], ["p", "", "q"]]
+    table.append_rows(path, {"t": MASKED}, hdu=1)
+    table.append_rows(path, {"t": [["m", None, "oooo"], None]}, hdu=1)
+    assert texts_of(path)[2:] == [*want, want[0], ["", "", ""]]
+
+
+def test_rows_of_an_arrow_table_with_shaped_cells(path):
+    rows = table.read(path, hdu=1, shape_cells=True)
+    table.append_rows(path, rows, hdu=1)
+    assert texts_of(path) == TEXTS + TEXTS
+
+
+def test_a_text_that_is_too_long_is_cut_with_a_warning(path):
+    with pytest.warns(RuntimeWarning, match="width 4: 1 value"):
+        table.append_rows(path, {"t": np.array([["12345", "a", "b"]])}, hdu=1)
+    assert texts_of(path)[2] == ["1234", "a", "b"]
+
+
+@pytest.mark.parametrize("values", [np.array([["a", "b"]]), [["a", "b", "c", "d"]]])
+def test_another_number_of_texts_is_refused(path, values):
+    before = open(path, "rb").read()
+    with pytest.raises(ValueError, match="stores 3 texts in each row"):
+        table.append_rows(path, {"t": values}, hdu=1)
+    with pytest.raises(ValueError, match="stores 3 texts in each row"):
+        table.update_rows(path, {"t": values}, slice(0, 1), hdu=1)
+    assert open(path, "rb").read() == before
+
+
+def test_an_array_of_texts_does_not_go_into_a_column_of_one(tmp_path):
+    path = str(tmp_path / "one.fits")
+    table.write(path, {"t": np.array(["abcdefgh"])})
+    with pytest.raises(ValueError, match="holds cells"):
+        table.append_rows(path, {"t": np.array([["a", "b"]])}, hdu=1)
+    table.append_rows(path, {"t": np.array([["a"]])}, hdu=1)
+    assert table.read(path, hdu=1)["t"].to_pylist() == ["abcdefgh", "a"]
+
+
+# --- edits of columns --------------------------------------------------------
+
+
+@pytest.mark.parametrize("edit", ["insert", "replace"])
+def test_an_edit_of_another_column_keeps_the_texts(path, edit):
+    values = np.array([5, 6], "i4")
+    if edit == "insert":
+        table.insert_column(path, "z", values, hdu=1)
+    else:
+        table.replace_column(path, "n", values, hdu=1)
+    assert texts_of(path) == TEXTS
+    assert table.read(path, hdu=1)["t"].to_pylist() == ROWS
+
+
+def test_replace_column_keeps_a_layout_that_fits(path):
+    table.replace_column(path, "t", np.array(NEW), hdu=1)
+    assert texts_of(path) == NEW
+    assert layout(path) == ("12A", "(4,3)")
+
+
+@pytest.mark.parametrize(
+    "texts, form, dim, width",
+    [
+        ([["m", "nn"], ["a", "b"]], "4A", "(2,2)", 2),
+        ([["m", "nn", "123456"], ["a", "b", "c"]], "18A", "(6,3)", 6),
+    ],
+    ids=["fewer", "wider"],
+)
+def test_replace_column_with_another_layout(path, texts, form, dim, width):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        table.replace_column(path, "t", np.array(texts), hdu=1)
+    assert layout(path) == (form, dim)
+    assert texts_of(path, width=width) == texts
+
+
+@pytest.mark.parametrize("write", ["write", "torchfits.write", "replace", "insert"])
+def test_what_a_mask_hides_is_not_written(path, tmp_path, write):
+    name = "t"
+    if write == "write":
+        table.write(path, {"t": MASKED}, overwrite=True)
+    elif write == "torchfits.write":
+        torchfits.write(path, {"t": MASKED}, overwrite=True)
+    elif write == "replace":
+        table.replace_column(path, "t", MASKED, hdu=1)
+    else:
+        name = "z"
+        table.insert_column(path, "z", MASKED, hdu=1)
+    assert texts_of(path, name) == [["m", "", "oooo"], ["p", "", "q"]]
