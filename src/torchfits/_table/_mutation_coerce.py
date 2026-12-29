@@ -1324,6 +1324,16 @@ def _coerce_rows_from_arrow(rows: Any) -> Any:
 # -- column value coercion helpers ----------------------------------------------
 
 
+def _nested_lists(cells: Any) -> Any:
+    """An object array as a list, and so are the object arrays in it (what
+    polars makes of a list of lists)."""
+    import numpy as np
+
+    if isinstance(cells, np.ndarray) and cells.dtype == np.object_:
+        return [_nested_lists(cell) for cell in cells]
+    return cells
+
+
 def _coerce_table_column_array(
     name: str,
     value: Any,
@@ -1385,6 +1395,10 @@ def _coerce_table_column_array(
             tensor = tensor.contiguous()
         arr = tensor.numpy()
     else:
+        if isinstance(value, np.ndarray) and value.dtype == np.object_:
+            # As the list of its cells: those of booleans (a pandas column)
+            # were taken for integers, which failed in the middle of a write.
+            value = _nested_lists(value)
         # Python ints past int64 stay exact uint64, not float64.
         arr = np.asarray(_exact_int_list(value))
         if arr.ndim == 0:

@@ -107,3 +107,16 @@ def test_polars_booleans_that_are_all_missing(tmp_path):
     for write in (table.write, torchfits.write):
         write(path, pl.DataFrame({"v": cells}), overwrite=True)
         assert torchfits.read_header(path, 1)["TFORM1"] == "2L"
+
+
+@pytest.mark.parametrize("how", ["append", "insert", "update", "replace"])
+def test_booleans_in_cells_of_objects(tmp_path, how):
+    """The write failed in the middle, and update_rows left the file changed."""
+    path = str(tmp_path / "t.fits")
+    table.write(path, {"v": np.array([[True, False], [True, True]])})
+    want = [[False, True], [False, False]]
+    given = np.empty(2, dtype=object)
+    given[:] = want
+    assert _change(path, how, given) == want
+    given[:] = [np.array(cell) for cell in want]
+    assert _change(path, how, given) == want
