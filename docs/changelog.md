@@ -501,6 +501,11 @@ that change.
   fetched it again a moment later, that was a `RuntimeError` and the end of the
   training. Only a file that stayed away was read again.
 - cli: Keep files in cache prune that were pinned after it had looked
+- cli: Read long headers with torchfits probe
+
+  It fetched two header blocks, which have room for 72 cards, and gave up on any
+  longer header, as most files of archives have. The default of `--header-bytes`
+  is 115,200 now, for 1,440 cards.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

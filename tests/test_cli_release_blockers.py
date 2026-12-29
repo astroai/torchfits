@@ -20,6 +20,7 @@ from torchfits.cli.cmds_probe import (
 )
 from torchfits.cli.cmds_transform import CLI_TRANSFORM_NAMES, _build_transform
 from torchfits.cli.common import IoError
+from torchfits.cli.main import main
 from torchfits.hdu import Header
 
 
@@ -263,6 +264,22 @@ def test_http_probe_parses_multi_block_header(monkeypatch) -> None:
     )
     assert record["bitpix"] == 16
     assert record["naxis2"] == 13
+
+
+def test_probe_reads_a_header_of_an_archive(monkeypatch) -> None:
+    """The default was two blocks, which have room for 72 cards."""
+    cards = ["SIMPLE  =                    T", "BITPIX  =                   16"]
+    cards += ["NAXIS   =                    0"]
+    cards += [f"KEY{i:05d}= {i:20d}" for i in range(1000)]
+    text = "".join(card.ljust(80) for card in [*cards, "END"])
+    data = text.ljust(-(-len(text) // 2880) * 2880).encode("ascii")
+    monkeypatch.setattr(http_util, "http_open", lambda *args, **kwargs: BytesIO(data))
+    monkeypatch.setattr(
+        probe_module,
+        "_call_with_deadline",
+        lambda operation, *args, deadline_seconds, **kw: operation(*args, **kw),
+    )
+    assert main(["probe", "https://public.example/a.fits", "--json"]) == 0
 
 
 def test_vos_probe_parses_multi_block_header(monkeypatch) -> None:

@@ -43,7 +43,7 @@ torchfits setkey science.fits -k OBJECT --value "NGC 1234"
 torchfits setkey science.fits --rename OLDNAME=NEWNAME
 
 # Remote peeking (HTTP/HTTPS/VOSpace)
-torchfits probe https://example.edu/survey/image.fits --header-bytes 5760
+torchfits probe https://example.edu/survey/image.fits
 ```
 
 ---
@@ -907,7 +907,7 @@ A local probe is the same as [`info`](#info). A remote probe reads the primary
 header only and reports one record per URL: `SIMPLE`, `BITPIX`, `NAXIS`,
 `NAXIS1` / `NAXIS2` and the source (`http` or `vos`). Local paths and URLs
 cannot be mixed in one command (exit `2`).
-`--hdu` is local-only. `--header-bytes` (default `5760`, two header blocks)
+`--hdu` is local-only. `--header-bytes` (default `115200`, room for 1,440 cards)
 and `--timeout` (default 30 seconds) are remote-only;
 `--header-bytes` must be between 2880 and 16777216. A remote response that does
 not contain a complete FITS header ending in an `END` card within that limit is
@@ -917,8 +917,8 @@ an I/O error rather than a partial result.
 # Probe local file
 torchfits probe science.fits
 
-# Peek at remote HTTP header (fetches only 5760 header bytes)
-torchfits probe https://example.edu/survey/galaxy.fits --header-bytes 5760 --timeout 15 -f json
+# Peek at a remote HTTP header (fetches at most 115,200 bytes)
+torchfits probe https://example.edu/survey/galaxy.fits --timeout 15 -f json
 
 # Probe CADC VOSpace URI
 torchfits probe vos:username/data/sample.fits
