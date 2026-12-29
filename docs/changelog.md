@@ -324,6 +324,10 @@ that change.
   One NaN or masked pixel could make the gradients of a whole network NaN,
   with `SigmaNormalize(stat="std")`, `ArcsinhStretch` and the inverses of the
   stretches. The gradient of `LogStretch.inverse()` was an error.
+- transforms: Take the ivar back in the inverse of a stretch
+
+  With `propagate_ivar=True`, `inverse()` left the `ivar` of the stretched
+  pixels, which can be thousands of times off.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
