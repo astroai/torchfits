@@ -446,6 +446,10 @@ that change.
   `insert_hdu` or `delete_hdu` it gave the pixels of another HDU, and a list in
   another order that was written twice over its own file swapped two of them.
   `hdul[1].data[...]` failed with "FITSFile is closed" after any change of the file.
+- remote: Ask a busy object store again whatever numbers are in its answer
+
+  A `403` in the id of a request or in a time (`in 403.2ms`) turned "503 Service
+  Unavailable" into a refusal, which nobody asks again.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -340,12 +340,17 @@ _AUTH_STATUSES = ("401", "403")
 _TRANSIENT_STATUSES = ("429", "500", "502", "503", "504")
 
 
+# "status code: 503", "HTTP status server error (503 ...)", "HTTP/1.1 503".
+_STATUS_IN_TEXT = re.compile(
+    r"\b(?:status|code|http(?:/[0-9.]+)?)"
+    r"(?:[\s:=(\">]|status|code|client|server|error)*([0-9]{3})(?![0-9a-z])"
+)
+
+
 def _has_status(text: str, codes: tuple[str, ...]) -> bool:
-    """*text* names one of the HTTP status *codes* as a number of its own:
-    "offset 4012" or "got 1500 bytes" name none."""
-    return any(
-        re.search(rf"(?<![0-9]){code}(?![0-9])", text) is not None for code in codes
-    )
+    """*text*, in small letters, names one of the HTTP status *codes*. A number in
+    the id of a request, a size or a time such as "in 403.2ms" is none."""
+    return any(match[1] in codes for match in _STATUS_IN_TEXT.finditer(text))
 
 
 def _without_names(text: str) -> str:

@@ -124,6 +124,31 @@ def test_a_status_in_the_name_of_an_object_is_none():
     assert kind(401) is SourceAuthError
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("status code: 503 Slow: <RequestId>403</RequestId>", TransientFetchError),
+        ("status code: 503: HostId a/401 <Time>12:00:403</Time>", TransientFetchError),
+        (
+            "Error after 3 retries in 403.2ms, source: status code: 502",
+            TransientFetchError,
+        ),
+        ("status code: 400: <RequestId>7F 503 A</RequestId>", OSError),
+        ("Error in 503 ms: status code: 403", SourceAuthError),
+        ("HTTP status client error (403 Forbidden)", SourceAuthError),
+        ("HTTP status server error (503 Service Unavailable)", TransientFetchError),
+        ("HTTP/1.1 504 Gateway", TransientFetchError),
+        ("<Code>401</Code>", SourceAuthError),
+        ("status=429", TransientFetchError),
+        ("code 4031", OSError),
+        ("offset 403 of 503", OSError),
+    ],
+)
+def test_a_status_in_an_id_or_a_time_is_none(text, expected):
+    """A busy server was a refusal, which nobody asks again."""
+    assert type(_map_error(RuntimeError(text), "s3://sky/a.fits")) is expected
+
+
 def test_an_object_that_changes_while_its_transfer_breaks(sky, monkeypatch):
     """The rest of the old version does not come, and the new one is fetched."""
     monkeypatch.setattr("torchfits._sources.base._BACKOFF_BASE", 0.001)
