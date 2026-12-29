@@ -25,6 +25,7 @@ from .._errors import HDUNotFoundError
 from .._io_engine.one_version import one_version
 from .datasets import (
     _decoded_item,
+    _fetch_batch,
     _item_read_path,
     _label_tensor,
     _local_read_path,
@@ -558,6 +559,22 @@ class FitsMultiBandDataset(Dataset[Any]):
                     f"{source}{ext} (band {self.bands[b].name!r} dq): {exc}"
                 ) from exc
         return valid
+
+    def _sources(self, idx: int) -> list[str]:
+        """The files that sample *idx* is read from."""
+        sample = self.samples[idx]
+        if isinstance(sample, str):
+            return [str(self.files[idx]) if self._single_file else sample]
+        keys = {ext.file for planes in self._planes for _, ext in planes}
+        return [
+            sample[key] if key is not None else next(iter(sample.values()))
+            for key in keys
+        ]
+
+    def __getitems__(self, indices: Sequence[int]) -> list[Any]:
+        """``[self[i] for i in indices]``. Remote files are fetched together."""
+        _fetch_batch(self, [source for i in indices for source in self._sources(i)])
+        return [self[i] for i in indices]
 
     def __getitem__(self, idx: int) -> Any:
         share_cpus_in_worker()

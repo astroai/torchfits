@@ -350,7 +350,9 @@ def _local_read_path(
 
 
 def _item_read_path(dataset: Any, idx: int, *, quiet: bool = False) -> str:
-    """Local path of map-style item *idx*, prefetching the next remote files.
+    """Local path of map-style item *idx*. While items are read one after the
+    other, this prefetches the next remote files, more of them the longer it
+    goes on; any other order is known only with each batch (_fetch_batch).
 
     Whether *this* item is remote is checked on every call (a prefix test),
     so an entry edited in place (``ds.files[i] = "vos:..."``) is still
@@ -368,21 +370,39 @@ def _item_read_path(dataset: Any, idx: int, *, quiet: bool = False) -> str:
             dataset.__dict__["_all_local_files"] = cached
         if cached[2]:
             return path  # type: ignore[no-any-return]
-    # Sequential reads (the common DataLoader order) only add the files that
-    # entered the look-ahead window since the previous item, instead of
-    # re-checking the whole window on every item.
-    end = idx + 1 + prefetch_window()
-    start = idx + 1
+    # Sequential reads only add the files that entered the look-ahead window
+    # since the previous item, instead of re-checking the whole window on
+    # every item. A sampler gives neighbours by chance now and then, which
+    # must not cost many files that nobody asked for.
+    start, run = idx + 1, 0
     mark = dataset.__dict__.get("_prefetch_mark")
     if mark is not None and mark[0] is files and mark[1] == idx - 1:
-        start = max(start, min(mark[2], end))
-    dataset.__dict__["_prefetch_mark"] = (files, idx, max(start, end))
+        start, run = max(start, mark[2]), mark[3] + 1
+    end = idx + 1 + min(prefetch_window(), 2 * run)
+    dataset.__dict__["_prefetch_mark"] = (files, idx, max(start, end), run)
     return _local_read_path(
         path,
         prefetch_ahead=files[start:end],
         cache_dir=dataset.cache_dir,
         quiet=quiet,
     )
+
+
+def _fetch_batch(dataset: Any, sources: Sequence[str]) -> None:
+    """Begin to fetch the remote files of a batch, all at the same time: a loader
+    that shuffles, or that has a sampler, tells the next files only by batch."""
+    remote = [source for source in sources if is_remote_url(source)]
+    layout = dataset.__dict__.get("cache_layout")
+    if len(remote) > 1 and layout is not None:
+        from torchfits._decoded import probably_derived
+
+        remote = [
+            source
+            for source in remote
+            if not probably_derived(source, layout, cache_dir=dataset.cache_dir)
+        ]
+    if len(remote) > 1:
+        prefetch_urls(remote, cache_dir=dataset.cache_dir)
 
 
 _R = TypeVar("_R")
@@ -1203,6 +1223,7 @@ class FitsTensorDataset(Dataset[Any]):
         ``__getitem__``. The items are the same.
         """
         share_cpus_in_worker()
+        _fetch_batch(self, [self.files[i] for i in indices])
         if (
             self.__dict__.get("cache_layout") is not None
             or self.ivar_hdus is not None
@@ -1876,6 +1897,11 @@ class FitsSpectrumDataset(Dataset[Any]):
         if self.labels is None:
             return payload
         return payload, _label_tensor(self.labels[idx])
+
+    def __getitems__(self, indices: Sequence[int]) -> list[Any]:
+        """``[self[i] for i in indices]``. Remote files are fetched together."""
+        _fetch_batch(self, [self.files[i] for i in indices])
+        return [self[i] for i in indices]
 
     def __repr__(self) -> str:
         return (

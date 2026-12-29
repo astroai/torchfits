@@ -128,6 +128,10 @@ results differ:
   of two versions together.
 - `stage(refresh=True)` fetches a file again when its server sends neither `ETag`
   nor `Last-Modified`. In 1.4.1, a new version of equal size was not noticed.
+- A map-style dataset over URLs fetches the files of a batch together, and looks
+  ahead only while items are read in order. In 1.4.1 every item also fetched the
+  next 16 to 64 files of the list, whatever the sampler picked. A loader that
+  shuffles gets its files sooner with `num_workers`, or with `stage()` before.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
@@ -967,7 +971,7 @@ variables are listed with their effect under
 | `make_loader(prefetch_factor=)` | `2` | PyTorch's own default: two batches per worker in flight. |
 | `make_loader(prefetch_depth=)` | `1` | One batch copied to the device ahead of the one in use is enough to overlap the copy with a training step; more only holds more pinned memory. |
 | `FitsTableDataset(lazy=True)` `block_rows=` / `cache_blocks=` | `256` / `64` | 16,384 rows cached per process (per worker): ~9 MB on a 2M-row, 8-column table, with sequential access near eager speed. Uniformly random access misses on most rows whatever the block size, so the small block keeps each miss cheap; raise `block_rows` for windowed shuffles (see [lazy tables](api-data.md)). |
-| Remote dataset look-ahead | 16 files, 64 once files are small | Per-file latency dominates small files; large files are bandwidth-bound and need fewer in flight. |
+| Remote dataset look-ahead | Up to 16 files, 64 once files are small | Per-file latency dominates small files; large files are bandwidth-bound and need fewer in flight. |
 | `TORCHFITS_HTTP_RANGE_WORKERS` | `8` | Concurrent ranged GETs per partial read: enough to fill a high-latency link without opening more keep-alive connections per host than servers usually allow. |
 | `TORCHFITS_RANGE_CACHE_BYTES` / `_TTL` | 256 MiB / 60 s | Partial-read bytes kept on disk, LRU-evicted; a cached file's version is trusted for a minute before one small request re-validates it. |
 | `TORCHFITS_CACHE_MAX_BYTES` | unset (no limit) | The managed cache never evicts unless a budget is set: a silent eviction mid-job would refetch a training set. |

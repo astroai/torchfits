@@ -1273,6 +1273,17 @@ def resolve(
     return dest
 
 
+def probably_derived(
+    item: str, layout: str, *, cache_dir: Path | None = None, values: str = "physical"
+) -> bool:
+    """Cheap hint that *item* has a derived entry, for what to fetch ahead."""
+    memo_key = (item, layout, values, None if cache_dir is None else str(cache_dir))
+    if memo_key in _resolve_memo:
+        return True
+    origin = origin_of(item, cache_dir=cache_dir)
+    return derived_path(origin, layout, values, cache_dir).is_file()
+
+
 # item -> (entry, watched file, its stamp, entry stamp): a warm read re-checks
 # the two stamps (two ``stat`` calls) instead of re-deriving the identity.
 _resolve_memo: dict[tuple[Any, ...], tuple[Path, str, Any, Any]] = {}

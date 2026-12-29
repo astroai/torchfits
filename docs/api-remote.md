@@ -44,9 +44,11 @@ From the shell: `torchfits cache stage @files.txt -j 16 --pin` (see
 [`torchfits cache`](cli.md#cache)).
 
 Without staging, a dataset over remote URLs fetches each file on first
-access and prefetches the next ones in the background: 16 ahead, or 64 once
-the files turn out to be small (1 MiB or less, where the link's latency
-rather than its bandwidth sets the pace), at most 64 transfers per process.
+access. The files of a batch are fetched at the same time, whatever the sampler
+picks. While items are read one after the other, the next ones are prefetched
+in the background: up to 16 ahead, or 64 once the files turn out to be small
+(1 MiB or less, where the link's latency rather than its bandwidth sets the
+pace), at most 64 transfers per process.
 HTTP(S) files reuse keep-alive connections (no TCP/TLS handshake per file),
 each still dialled at the addresses the SSRF guard checked.
 
