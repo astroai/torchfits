@@ -328,6 +328,9 @@ that change.
 
   With `propagate_ivar=True`, `inverse()` left the `ivar` of the stretched
   pixels, which can be thousands of times off.
+- transforms: Leave a pixel that lacks a band without a color
+
+  `lupton_rgb` gave such a pixel the values 0, NaN and 0. All three are NaN now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

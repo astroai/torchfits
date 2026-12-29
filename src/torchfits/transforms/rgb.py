@@ -144,7 +144,8 @@ def _lupton_map(
     """Lupton asinh colour mapping, elementwise: ``(..., 3)`` in ``[0, 1]``.
 
     *stretch* may be a tensor broadcastable against the bands (one stretch
-    per image of a batch).
+    per image of a batch). A pixel that lacks a band (NaN or infinite) has no
+    colour: its three channels are NaN.
     """
     intensity = (red + green + blue) / 3.0
 
@@ -158,6 +159,7 @@ def _lupton_map(
         f_intensity / intensity,
         torch.zeros_like(intensity),
     )
+    fac = torch.where(torch.isfinite(intensity), fac, math.nan)
     channels = torch.stack((red * fac, green * fac, blue * fac), dim=-1)
     channels = torch.clamp(channels, min=0.0)
 

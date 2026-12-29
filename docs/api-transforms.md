@@ -1045,7 +1045,8 @@ Lupton asinh RGB from three single-band tensors (same shape). Returns a
 `[H, W, 3]` tensor in `[0, 1]` (channel last; accepts any tensor-convertible
 inputs). `float32` and `float64` inputs keep their dtype (mixed bands promote);
 integer, `float16` and list inputs return `float64`. `dtype=` casts the result
-to another floating dtype (integer dtypes raise `TypeError`). Matches Astropy's
+to another floating dtype (integer dtypes raise `TypeError`). A pixel that is NaN
+or infinite in a band is NaN in all three channels. Matches Astropy's
 `make_lupton_rgb` / `LuptonAsinhStretch` mapping. See
 `examples/example_lupton_rgb_sdss.py`.
 
