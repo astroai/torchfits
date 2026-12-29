@@ -707,7 +707,14 @@ class _ConnectionPool:
         self.addrs = addrs
         self._idle: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue()
 
-    def get(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    def get(
+        self, timeout: float, *, fresh: bool = False
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        """A connection, and whether it was idle. With *fresh*, after the server
+        had closed an idle one, it is new, and the other idle ones are dropped:
+        they are likely to be as old."""
+        if fresh:
+            self.close()
         try:
             idle = self._idle.get_nowait()
             idle.timeout = timeout
@@ -897,7 +904,7 @@ def http_open_keepalive(
         merged.update(headers)
     merged.setdefault("User-Agent", "torchfits")
     for attempt in (0, 1):
-        conn, reused = pool.get(wait)
+        conn, reused = pool.get(wait, fresh=attempt > 0)
         try:
             conn.request("GET", target, headers=merged)
             _quickack(conn)

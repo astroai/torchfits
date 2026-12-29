@@ -173,6 +173,11 @@ that change.
   A worker of a `DataLoader` could wait for ever when a thread of the parent
   marked a file as complete, or when 64 downloads ran there, at the moment of
   the fork.
+- remote: Open a new connection when the server has closed the idle ones
+
+  After a pause of some seconds, a download or a read of a URL could fail with
+  "Remote end closed connection without response", because every try took the
+  next old connection.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

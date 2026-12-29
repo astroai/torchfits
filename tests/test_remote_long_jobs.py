@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import os
 import signal
+import time
 
 import pytest
 
 import torchfits
 from _web import image
-from torchfits import _cache_store
+from torchfits import _cache_store, http_util
 from torchfits.data import remote
 
 
@@ -69,3 +70,25 @@ def test_a_child_has_no_lock_of_its_parent(web):
         for lock in held:
             lock.release()
     assert os.waitpid(child, 0)[1] == 0
+
+
+# --- connections that the server has closed ------------------------------------------
+
+
+def test_connections_that_are_closed_by_now(web, monkeypatch):
+    """A server closes them after some seconds. Several old ones once used up all tries."""
+    monkeypatch.setenv("TORCHFITS_FETCH_RETRIES", "0")
+    for number in range(34):
+        web.files[f"{number}.fits"] = image(number)
+    web.idle = 0.5
+    web.wait = lambda path: 0.05  # so that each of them needs a connection
+    urls = [web.url(f"{number}.fits") for number in range(34)]
+    torchfits.stage(urls[:16])
+    pools = [pool for pool in http_util._pools.values() if pool.port == web.port]
+    assert sum(pool._idle.qsize() for pool in pools) > 4
+    time.sleep(1.2)
+    [name] = torchfits.stage(urls[16])
+    assert torchfits.read(name)[0, 0] == 16
+    torchfits.stage(urls[17:33])
+    time.sleep(1.2)
+    assert torchfits.read_header(urls[33])["NAXIS1"] == 40
