@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 import torch
 
-from .helpers import _finite, _ThreadedAttr
+from .helpers import _as_float, _finite, _ThreadedAttr
 from .state import (
     DataState,
     check_state,
@@ -524,7 +524,9 @@ class FITSTransform:
         op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         """``op(ivar, factor**2)`` squared and applied in float64 (float32 on
-        MPS), then narrowed back: float16 256 * 256 overflows to inf."""
+        MPS), then narrowed back: float16 256 * 256 overflows to inf. Integers become
+        floating-point numbers, as those of the flux do."""
+        ivar = _as_float(ivar)
         wide = cls._wide_dtype(ivar)
         f = cls._as_factor(ivar, factor, dtype=wide)
         if wide is None:
@@ -571,6 +573,7 @@ class FITSTransform:
         """
         if ivar is None:
             return None
+        ivar = _as_float(ivar)
         s = cls._as_factor(ivar, slope, dtype=cls._wide_dtype(ivar))
         good = torch.isfinite(s) & (s > 0)
         safe = torch.where(good, s, torch.ones_like(s))

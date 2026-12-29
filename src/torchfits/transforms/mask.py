@@ -17,7 +17,7 @@ from typing import Iterable
 
 import torch
 
-from .helpers import _finite
+from .helpers import _as_float, _finite
 
 __all__ = [
     "mask_from_dq",
@@ -163,11 +163,13 @@ def ivar_from(x: torch.Tensor, kind: str) -> torch.Tensor:
     A variance (a sigma squared) that is not finite and positive gives ``0``,
     "no data", as :func:`mask_from_ivar` reads it. This is the rule
     ``FitsMultiBandDataset`` applies to a band's ``variance`` / ``sigma``
-    plane. Differentiable: invalid pixels get no gradient.
+    plane. Integers give ``float32``, and ``int64`` ``float64``. Differentiable: invalid
+    pixels get no gradient.
     """
     _check_kind(kind)
     if kind == "ivar":
         return x
+    x = _as_float(x)
     var = x * x if kind == "sigma" else x
     good = torch.isfinite(var) & (var > 0)
     safe = torch.where(good, var, torch.ones_like(var))
@@ -183,11 +185,13 @@ def sigma_from(x: torch.Tensor, kind: str) -> torch.Tensor:
     information" (the sigma of ``ivar = 0``), so ``torch.isfinite`` of the
     result is its validity mask. Computed in the input dtype (a float64
     variance cast to float32 afterwards gives the correctly rounded float32
-    square root). Differentiable: invalid pixels get no gradient.
+    square root), and integers as :func:`ivar_from` does. Differentiable: invalid pixels
+    get no gradient.
     """
     _check_kind(kind)
     if kind == "sigma":
         return x
+    x = _as_float(x)
     good = torch.isfinite(x) & (x > 0)
     root = torch.sqrt(torch.where(good, x, torch.ones_like(x)))
     out = root if kind == "variance" else 1.0 / root

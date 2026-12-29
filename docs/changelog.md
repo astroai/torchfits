@@ -375,6 +375,7 @@ that change.
   With the cache on CephFS, such as CANFAR's `/arc`, each partial read of a file on
   a server fetched the whole file: CephFS counts the parts of a sparse file that
   nobody has written. The limit of the cache counts the fetched parts there.
+- transforms: Keep weight maps of integers
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
