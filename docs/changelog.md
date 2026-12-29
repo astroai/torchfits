@@ -356,6 +356,11 @@ that change.
 
   `torchfits transform image.fits.fz` took the empty primary HDU and wrote an image
   without pixels.
+- table: Keep the value of large integers beside nulls in pandas
+
+  pandas makes `float64` of an integer column with nulls, which rounds integers
+  beyond 2^53, such as identifiers of Gaia. Such a column is `Int64` or `UInt64`
+  in the frame of `to_pandas` now. `self_destruct=True` ended the process.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

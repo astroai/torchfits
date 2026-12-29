@@ -172,6 +172,9 @@ results differ:
 - `torchfits transform` without `-e` takes the first image of the file, as a compressed
   file has nothing in HDU 0. An image without pixels is an error. 1.4.1 wrote an empty
   image.
+- An integer column with nulls and values beyond 2^53 is a nullable `Int64` or
+  `UInt64` column in pandas. 1.4.1 gave `float64`, which rounds such values. Other
+  integer columns with nulls are `float64` as before.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

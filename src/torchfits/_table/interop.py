@@ -462,13 +462,43 @@ def _stream_ipc(dest: Any, data: Any, ipc: Any, write_options: Any) -> None:
             writer.close()
 
 
+def _large_integers_with_nulls(table: Any) -> list[str]:
+    """The integer columns with nulls that ``float64``, which pandas takes for them,
+    cannot hold: beyond 2**53 it has not every integer."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    found = []
+    for about, column in zip(table.schema, table.columns):
+        if column.null_count and about.type in (pa.int64(), pa.uint64()):
+            ends = pc.min_max(column).as_py()
+            if ends["max"] is not None and (
+                ends["max"] > 2**53 or ends["min"] < -(2**53)
+            ):
+                found.append(about.name)
+    return found
+
+
 def _pandas_with_time_scales(table: Any, pandas_kwargs: dict[str, Any]) -> Any:
     """``table.to_pandas()``; converted time columns' scales (which pandas
-    drops with the Arrow field metadata) go to ``DataFrame.attrs``."""
+    drops with the Arrow field metadata) go to ``DataFrame.attrs``. Large integers
+    with nulls get a nullable type of pandas, and keep their values."""
     from .time_columns import time_scales
 
+    large = {}
+    if not {"types_mapper", "integer_object_nulls"} & pandas_kwargs.keys():
+        for name in _large_integers_with_nulls(table):
+            import pandas as pd
+            import pyarrow as pa
+
+            nullable = {pa.int64(): pd.Int64Dtype(), pa.uint64(): pd.UInt64Dtype()}
+            large[name] = table.column(name).to_pandas(types_mapper=nullable.get)
+    scales = time_scales(table)  # first: self_destruct=True leaves no table
     frame = table.to_pandas(**pandas_kwargs)
-    scales = time_scales(table)
+    for name, column in large.items():
+        if name in frame.columns:  # and not in the index
+            column.index = frame.index
+            frame[name] = column
     if scales:
         frame.attrs["fits_time_scales"] = scales
     return frame
