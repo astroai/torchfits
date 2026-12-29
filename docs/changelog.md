@@ -401,6 +401,11 @@ that change.
 
   `to_numpy` of pandas makes `float64` of them, which rounds integers beyond 2^53,
   also in `append_rows`, `update_rows`, `replace_column` and `insert_column`.
+- table: Keep large integers of scans and of cells with several in pandas
+
+  `to_pandas` of a scan or of a list of batches chose the type of a column for each
+  batch alone, and rounded integers beyond 2^53. In cells with several integers
+  (`2K`, `PK`) and in an index they were rounded beside nulls.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -173,7 +173,8 @@ results differ:
   file has nothing in HDU 0. An image without pixels is an error. 1.4.1 wrote an empty
   image.
 - An integer column with nulls and values beyond 2^53 is a nullable `Int64` or
-  `UInt64` column in pandas. 1.4.1 gave `float64`, which rounds such values. Other
+  `UInt64` column in pandas, and cells with several such values have Python's
+  integers. 1.4.1 gave `float64`, which rounds them. Other
   integer columns with nulls are `float64` as before.
 - Transforms return the `ivar` of integer weight maps as `float32` (`float64` for `int64`), and
   `ivar_from()` and `sigma_from()` do the same with integers. The results had been cut to integers.
