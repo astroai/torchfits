@@ -1289,8 +1289,10 @@ def _memo_key(
 ) -> tuple[Any, ...]:
     from torchfits._sources.objstore import server_env
 
-    server = server_env(item) if "://" in item else None
-    return item, layout, values, None if cache_dir is None else str(cache_dir), server
+    # An object is on the server that the environment names, and a relative path in
+    # the current folder.
+    where = server_env(item) if "://" in item else os.path.abspath(item)
+    return item, layout, values, None if cache_dir is None else str(cache_dir), where
 
 
 # item -> (entry, watched file, its stamp, entry stamp): a warm read re-checks

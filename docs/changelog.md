@@ -262,6 +262,10 @@ that change.
 
   `None` for a row of `table.writer`, in a column with several integers in each
   row whose first batch had no such row, was stored as `-2**63`.
+- data: Look for a relative path in the current folder
+
+  After `os.chdir()`, a dataset with `cache_layout="fits"` or `"blocks"` gave
+  the image of the folder in which it had read this name before.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
