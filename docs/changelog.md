@@ -379,6 +379,7 @@ that change.
 - data: Give each worker and rank its own random numbers
 - cli: Remove only files of the cache with cache prune
 - remote: Ask a busy server again before stage(refresh=True) gives up
+- io: Write the parameters of random groups exactly, or not at all
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

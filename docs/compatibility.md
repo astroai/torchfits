@@ -179,6 +179,8 @@ results differ:
   `ivar_from()` and `sigma_from()` do the same with integers. The results had been cut to integers.
 - Iterable datasets shuffle and cut in another order for the same seed if they have DataLoader workers
   or a `rank` above 0. Two workers could draw the same random numbers. One process keeps its order.
+- Random groups of integers with a parameter that they cannot hold (NaN, infinite, or with fractions
+  and no `PSCALn`) raise `ValueError`. 1.4.1 wrote 0 or rounded.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
