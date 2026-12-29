@@ -1039,7 +1039,9 @@ with torchfits.table.writer(
   the same column names in the same order (`ValueError`), values (and
   variable-length cells) whose dtype casts safely to the first batch's
   (`TypeError`; e.g. `int16` into an `int64` column is accepted, `float64`
-  into it is not) and the same cell shape. String widths are fixed too: a longer string raises `ValueError`
+  into it is not, and 64-bit integers go into a `float64` one if it holds them
+  exactly, or rounded if `schema=` gives it a floating-point `format`) and the
+  same cell shape. String widths are fixed too: a longer string raises `ValueError`
   naming the column -- pass `schema={"NAME": {"format": "32A"}}` to size it
   up front.
 - **Nulls.** The null cells of `table.write()` (masked elements, `None`

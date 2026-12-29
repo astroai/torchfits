@@ -304,6 +304,30 @@ def _vla_element_dtypes(cells: Any) -> set[Any]:
     return found
 
 
+def _keeps_values(dtype: Any, want: Any, arrays: Any) -> bool:
+    """Whether values of *dtype* can be stored as *want* without loss. NumPy
+    calls it safe to make float64 of 64-bit integers, which rounds many past
+    2**53: for those, whether it gives back the values of each of *arrays*
+    that has this dtype."""
+    import numpy as np
+
+    if not np.can_cast(dtype, want, "safe"):
+        return False
+    if dtype.kind not in "iu" or dtype.itemsize < 8 or want.kind not in "fc":
+        return True
+    limit = 2.0 ** (63 if dtype.kind == "i" else 64)
+    for values in arrays:
+        if is_tensor(values):
+            values = plain_tensor(values).cpu().numpy()
+        values = np.asarray(values)
+        if values.dtype != dtype:
+            continue
+        floats = values.astype(np.float64)
+        if not (floats < limit).all() or (floats.astype(dtype) != values).any():
+            return False
+    return True
+
+
 def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
     """Every cell of a VLA column as a numpy array of *dtype* (None kept)."""
     import numpy as np
@@ -1357,12 +1381,16 @@ class _StreamTableWriter(TableWriter):
         self._tforms = {name: tforms[name] for name in cols if name in tforms}
         for name, value in cols.items():
             kind = _column_kind(value)
-            if kind[0] == "vla" and kind[1] is None:
-                # Only None cells: no cell typed the column, which holds what
-                # the writer laid out (1PE, or the schema's format). Unchecked,
-                # later int8 cells went in as their convention codes (-1 read
-                # 127) and complex ones lost their imaginary part.
-                kind = ("vla", _laid_out_vla_dtype(header_map, name, tforms))
+            if kind[0] == "vla" and not _vla_element_dtypes(value):
+                # Only None or empty cells: none typed the column, which holds
+                # what the writer laid out (1PE, or the schema's format).
+                # Unchecked, later int8 cells went in as their convention codes
+                # (-1 read 127) and complex ones lost their imaginary part; and
+                # an empty list is float64 to NumPy, which rounded the int64
+                # cells of the next batch.
+                laid_out = _laid_out_vla_dtype(header_map, name, tforms)
+                if laid_out is not None:
+                    kind = ("vla", laid_out)
             self._kinds[name] = kind
             if kind[0] == "str":
                 self._widths[name] = _string_width(tforms.get(name, ""), self._ascii)
@@ -1426,7 +1454,13 @@ class _StreamTableWriter(TableWriter):
                             f"stored in the column's {want[1]} (laid out by "
                             "the first batch or schema); fill the nulls"
                         )
-                    if not np.can_cast(got[1], want[1], "safe"):
+                    # A floating-point format of the schema takes integers
+                    # rounded, as table.write does.
+                    if not (
+                        np.can_cast(got[1], want[1], "safe")
+                        if self._takes_rounded(name)
+                        else _keeps_values(got[1], want[1], [value])
+                    ):
                         raise TypeError(
                             f"column {name!r}: dtype {got[1]} cannot be stored "
                             f"in the column's {want[1]} (fixed by the first "
@@ -1451,7 +1485,11 @@ class _StreamTableWriter(TableWriter):
                 found = _vla_element_dtypes(value)
                 if found - {want[1]}:
                     for dtype in sorted(found, key=str):
-                        if not np.can_cast(dtype, want[1], "safe"):
+                        if not (
+                            np.can_cast(dtype, want[1], "safe")
+                            if self._takes_rounded(name)
+                            else _keeps_values(dtype, want[1], value)
+                        ):
                             raise TypeError(
                                 f"column {name!r}: variable-length cells of "
                                 f"dtype {dtype} cannot be stored in the "
@@ -1476,6 +1514,18 @@ class _StreamTableWriter(TableWriter):
         for name, width in self._widths.items():
             self._check_strings(name, data[name], width)
         self._native.write_rows(data, nulls)
+
+    def _takes_rounded(self, name: str) -> bool:
+        """Column *name* has a floating-point format in ``schema=``."""
+        from .._io_engine._write_helpers import _schema_format
+        from ..fits_schema import parse_tform
+
+        tform = _schema_format((self._schema or {}).get(name))
+        if tform is None:
+            return False
+        if self._ascii:
+            return str(tform).strip().upper()[:1] in ("E", "D", "F")
+        return parse_tform(str(tform)).code in ("E", "D", "C", "M")
 
     def _flat_cells(self, name: str, value: Any) -> Any:
         """The cells of *value* under the ``TDIM`` that the first batch gave the

@@ -147,6 +147,10 @@ that change.
 
   `schema={"v": {"format": "D"}}` with `uint64` values, or `"E"` with `uint32`
   ones, read back 100 as 0.
+- table: Keep or refuse 64-bit integers in later batches of a stream
+
+  `table.writer` rounded 2^60 + 1 to 2^60 after a first batch of empty lists or of
+  floating-point numbers.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
