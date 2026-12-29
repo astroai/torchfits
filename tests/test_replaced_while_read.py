@@ -5,6 +5,7 @@ with the rows of another, or the HDU of another name.
 """
 
 import os
+import statistics
 import subprocess
 import sys
 import threading
@@ -18,19 +19,26 @@ import torchfits
 N_VERSIONS = 4
 SECONDS = 0.5
 
-# Gives one name to different files every few milliseconds. A file has the name
+# Gives one name to different files every few milliseconds, or slower where a read
+# takes longer: no read could find one file otherwise. A file has the name
 # again after more than 10 ms, so that its times or those of a link to it differ.
 REPLACE = """
 import itertools, os, random, shutil, sys, time
-name, *files = sys.argv[1:]
+name, pause, *files = sys.argv[1:]
 # macOS can answer "Invalid argument" to a program that opens a symbolic link at
 # the moment when it is replaced.
 link = shutil.copyfile if sys.platform == "darwin" else os.symlink
 for file in itertools.cycle(files):
     link(file, name + ".new")
     os.replace(name + ".new", name)
-    time.sleep(0.003 + random.expovariate(1000))
+    time.sleep(float(pause) * (1 + random.expovariate(3)))
 """
+
+
+def _link(file, name):
+    if os.path.lexists(name):
+        os.unlink(name)
+    os.symlink(file, name)
 
 
 def _stress(tmp_path, write, read):
@@ -39,7 +47,14 @@ def _stress(tmp_path, write, read):
     for v, file in enumerate(files):
         write(file, v)
     path = str(tmp_path / "now.fits")
-    os.link(files[0], path)
+    seconds = []
+    for file in [files[0], *files[::-1]]:
+        _link(file, path)
+        start = time.monotonic()
+        read(path)
+        seconds.append(time.monotonic() - start)
+    # Without the first read, which also imports modules.
+    pause = max(0.003, 3 * statistics.median(seconds[1:]))
     failures = []
     stop = threading.Event()
 
@@ -51,10 +66,9 @@ def _stress(tmp_path, write, read):
             failures.append(error)
             stop.set()
 
-    # Not files[0] first: the name is a hard link to it, and renaming one hard link
-    # of a file over another does nothing.
-    order = [*files[1:], files[0]]
-    replacer = subprocess.Popen([sys.executable, "-I", "-c", REPLACE, path, *order])
+    order = [*files[1:], files[0]]  # now it names files[0]
+    command = [sys.executable, "-I", "-c", REPLACE, path, str(pause), *order]
+    replacer = subprocess.Popen(command)
     threads = [threading.Thread(target=loop) for _ in range(2)]
     try:
         while os.path.samefile(path, files[0]):
@@ -72,8 +86,7 @@ def _stress(tmp_path, write, read):
     assert not failures, failures[0]
     # What is remembered about a version has to be about that version.
     for file in files:
-        os.unlink(path)
-        os.symlink(file, path)
+        _link(file, path)
         read(path)
 
 
