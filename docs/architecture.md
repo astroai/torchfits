@@ -777,7 +777,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 45 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 46 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes, and
 `extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
@@ -853,6 +853,8 @@ loaded that record with a read that failed, and appended records after it
 out of place. `insert-block-failure` leaves a header's layout alone when it
 cannot grow: CFITSIO moved the data unit's address even when moving the
 blocks failed, and the close wrote the end of the header over the data.
+`ascii-delete-column` deletes a column of an ASCII table without bytes of other
+columns, when the `TBCOLn` are in another order or two fields share bytes.
 
 **Threads.** These make CFITSIO safe to call from several threads at once,
 which the tile-parallel paths and multi-threaded data loaders do:

@@ -74,6 +74,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 42 | HCOMPRESS: 32 bits are not enough for 16-bit integers in tiles with a long side | `cfitsio-4.8.0-zwide-tiles.patch` | wrong pixels without an error |
 | 43 | Quantization: the lowest pixels of a tile get reserved integers, or come back infinite | `cfitsio-4.8.0-zquantize-range.patch` | wrong pixels without an error |
 | 44 | Image sections: `PCi_j`, SIP and missing `CRPIXn` or `CDELTn` are not changed, infinite pixels become NaN, and pixel 0 is the last one | `cfitsio-4.8.0-zsection-places.patch` | wrong coordinates and pixels without an error |
+| 45 | `fits_delete_col()` takes bytes of another column of an ASCII table if the `TBCOLn` are not in order, or if fields share bytes | `cfitsio-4.8.0-ascii-delete-column.patch` | wrong values without an error, an invalid table |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -2065,3 +2066,20 @@ with those of astropy (wcslib).
 `s^p` for the first axis, or `s^q` and `s^(q-1)` for the second one (the same for `AP` and
 `BP`). Write `CRPIXj` and `CDELTj` if an image with coordinates lacks them. Read the pixels
 of an uncompressed image without a check for nulls. Refuse a 0 in a range.
+
+## 45. ASCII tables: `fits_delete_col()` damages other columns
+
+**Patch:** `extern/patches/cfitsio-4.8.0-ascii-delete-column.patch`
+
+**Symptom.** `ffdcol()` takes the column with the next number for the one that follows in
+the row, and deletes one byte more if that one begins further away. In an ASCII table,
+the `TBCOLn` can have any order, and fields can share bytes or leave bytes without a field
+(FITS 4.0, section 7.2.5). For `FLUX` (`F6.1`) in the bytes 4 to 9 and `ID` (`I2`) in the
+bytes 2 and 3, in this order in the header, to delete `ID` removes three bytes, and
+` 17-123.4` becomes ` 123.4`. A column inside of another one, such as a month in a date
+`2026-12-29`, takes its bytes away from the date.
+
+**Reproducer.** `tests/test_ascii_columns_side_by_side.py`.
+
+**Suggested fix.** Delete the bytes of a field only if no other field has any of them, and
+otherwise only its keywords. Delete the space after it only if no field has that byte.

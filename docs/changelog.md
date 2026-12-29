@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.4.2rc1] — 2026-12-28
 
 1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
-unchanged. It bundles CFITSIO 4.8.0 with 45 local patches (1.4.1: 4.7.0 with
+unchanged. It bundles CFITSIO 4.8.0 with 46 local patches (1.4.1: 4.7.0 with
 43); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
 The [upgrade guide](compatibility.md#upgrading-from-141) describes the results
 that change.
@@ -406,6 +406,10 @@ that change.
   `to_pandas` of a scan or of a list of batches chose the type of a column for each
   batch alone, and rounded integers beyond 2^53. In cells with several integers
   (`2K`, `PK`) and in an index they were rounded beside nulls.
+- table: Drop a column of an ASCII table without bytes of other columns
+
+  The columns can have any order in the rows and share bytes, such as a date and its
+  month. `drop_columns` could take a sign, a letter or more of another column.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

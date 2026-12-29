@@ -1,0 +1,84 @@
+Delete a column of an ASCII table without bytes of other columns.
+
+fits_delete_col() took the next column by number for the one that follows in the row,
+and removed one byte more if that begins further away. The TBCOLn of an ASCII table can
+have any order, and fields can share bytes, so this byte, or all of them, could belong
+to another column. Bytes that another field has stay now.
+See UPSTREAM.md, section 45.
+
+--- a/editcol.c
++++ b/editcol.c
+@@ -2634,6 +2634,24 @@
+     return(*status);
+ }
+ /*--------------------------------------------------------------------------*/
++static int ascii_field_count(fitsfile *fptr, int colnum, LONGLONG first, LONGLONG end)
++/*
++  How many fields of an ASCII table other than column colnum have one of the
++  bytes from first up to, but not including, end of a row.
++*/
++{
++    int ii, count = 0;
++    tcolumn *colptr = (fptr->Fptr)->tableptr;
++
++    for (ii = 1; ii <= (fptr->Fptr)->tfield; ii++, colptr++)
++    {
++        if (ii != colnum && colptr->tbcol < end &&
++            colptr->tbcol + colptr->twidth > first)
++            count++;
++    }
++    return(count);
++}
++/*--------------------------------------------------------------------------*/
+ int ffdcol(fitsfile *fptr,  /* I - FITS file pointer                        */
+            int colnum,      /* I - column to delete (1 = 1st)               */
+            int *status)     /* IO - error status                            */
+@@ -2644,7 +2662,7 @@
+     int ii, tstatus;
+     LONGLONG firstbyte, size, ndelete, nbytes, naxis1, naxis2, firstcol, delbyte, freespace;
+     LONGLONG tbcol;
+-    long nblock, nspace;
++    long nblock;
+     char keyname[FLEN_KEYWORD], comm[FLEN_COMMENT];
+     tcolumn *colptr, *nextcol;
+ 
+@@ -2677,24 +2695,27 @@
+     /* use column width to determine how many bytes to delete in each row */
+     if ((fptr->Fptr)->hdutype == ASCII_TBL)
+     {
++      /* take only bytes that no other field has: the TBCOLn can have any order */
+       delbyte = colptr->twidth;  /* width of ASCII column */
+ 
+-      if (colnum < (fptr->Fptr)->tfield) /* check for space between next column */
++      if (firstcol < 0 || firstcol + delbyte > (fptr->Fptr)->rowlength ||
++          ascii_field_count(fptr, colnum, firstcol, firstcol + delbyte) > 0)
++      {
++        delbyte = 0;    /* a part of another field: only the keywords go */
++      }
++      else if (ascii_field_count(fptr, colnum, firstcol + delbyte,
++                                 (fptr->Fptr)->rowlength) > 0)
+       {
+-        nextcol = colptr + 1;
+-        nspace = (long) ((nextcol->tbcol) - (colptr->tbcol) - delbyte);
+-        if (nspace > 0)
++        /* also the space in front of the next field, if there is one */
++        if (ascii_field_count(fptr, colnum, firstcol + delbyte,
++                              firstcol + delbyte + 1) == 0)
+             delbyte++;
+       }
+-      else if (colnum > 1)   /* check for space between last 2 columns */
++      else if (firstcol > 0 &&
++               ascii_field_count(fptr, colnum, firstcol - 1, firstcol) == 0)
+       {
+-        nextcol = colptr - 1;
+-        nspace = (long) ((colptr->tbcol) - (nextcol->tbcol) - (nextcol->twidth));
+-        if (nspace > 0)
+-        {
+-           delbyte++;
+-           firstcol--;  /* delete the leading space */
+-        }
++        delbyte++;
++        firstcol--;  /* delete the leading space */
+       }
+     }
+     else   /* a binary table */
