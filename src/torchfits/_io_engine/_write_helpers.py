@@ -1739,6 +1739,12 @@ def _frame_column(series: Any) -> Any:
     if no_rows is not None:
         return no_rows
     dtype = getattr(series, "dtype", None)
+    if type(dtype).__name__ == "Array" and "Boolean" in str(dtype):
+        # polars cells of booleans: with nulls only they became texts.
+        try:
+            return _dict_column(series.to_arrow(), series.name)
+        except ImportError:
+            pass  # no pyarrow
     if str(dtype) == "Null":
         # A polars column of nulls only: None cells, as an Arrow null
         # column's (to_numpy gave float32 NaN, a '1E' column, where
@@ -4289,13 +4295,24 @@ def _complex_cells(value: Any, code: str) -> Any:
 
 
 def _stacked_cells(value: Any) -> Any:
-    """Cells of one shape, none of them null, as one ``(rows, ...)`` array;
-    None when *value* is not such cells."""
+    """Cells of one shape as one ``(rows, ...)`` array, masked where a cell
+    of numbers is null; None when *value* is not such cells."""
     import numpy as np
 
     items = _kind_items(value)
     if not items:
         return None
+    # The native writer wrote a null cell as zeros.
+    nulls = [cell is None or type(cell).__name__ == "NAType" for cell in items]
+    if any(nulls):
+        valid = _stacked_cells([c for c, null in zip(items, nulls) if not null])
+        if valid is None or valid.dtype.kind not in "iufc":
+            return None
+        mask = np.asarray(nulls)
+        stacked = np.zeros((len(items), *valid.shape[1:]), valid.dtype)
+        stacked[~mask] = valid
+        rows = np.broadcast_to(mask.reshape(-1, *[1] * (valid.ndim - 1)), stacked.shape)
+        return np.ma.MaskedArray(stacked, mask=rows)
     cells = []
     for cell in items:
         if is_tensor(cell):

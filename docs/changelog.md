@@ -136,6 +136,10 @@ that change.
   `update_rows` stored 5 as 2^63 + 5 in a `uint64` column, and floats with a NaN
   became 0 or were rounded in `uint32` and `uint64` columns.
 - table: Replace a signed-byte or unsigned column by nulls only
+- table: Write a missing cell of a vector column as nulls, not as zeros
+
+  This is for lists with `None` under a format such as `3E`. A masked value in a
+  later batch of `table.writer` was written as the value under the mask.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

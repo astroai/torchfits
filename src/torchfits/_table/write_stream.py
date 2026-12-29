@@ -136,7 +136,9 @@ def _vla_batch_cells(name: str, value: Any) -> Any:
             None if x is None or type(x).__name__ == "NAType" else x for x in value
         ]
         return list(_typed_cells(name, items))
-    return vla_value_cells(value)
+    cells = vla_value_cells(value)
+    # Typed too: the masked values of a row were written as if they were none.
+    return None if cells is None else list(_typed_cells(name, cells))
 
 
 def _arrow_of_frame_column(value: Any) -> Any:

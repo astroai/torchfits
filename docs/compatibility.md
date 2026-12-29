@@ -108,6 +108,9 @@ results differ:
 - `update_rows` with a null in a `uint64` column stores the right values, and floats
   with a NaN go into unsigned columns as they are. 1.4.1 stored other numbers, such
   as 0 for 9.0. Tables changed this way with 1.4.1 are worth a check.
+- A `None` among the lists of a column with a format such as `3E` or `3J` is written
+  as nulls. 1.4.1 wrote zeros, and for a `None` in another list of that column 0 or
+  the lowest integer.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

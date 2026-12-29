@@ -61,3 +61,49 @@ def test_a_column_replaced_by_nulls_only(tmp_path, dtype):
     column = table.read(path)["v"]
     assert [x is None or x != x for x in column.to_pylist()] == [True, True]
     assert str(column.type) == {"f4": "float"}.get(dtype, np.dtype(dtype).name)
+
+
+@pytest.mark.parametrize("code", "BIJKED")
+def test_a_null_cell_among_lists_for_a_fixed_length(tmp_path, code):
+    """It was written as zeros, and a null in another cell as 0 or -2**31."""
+    path = str(tmp_path / "t.fits")
+    tnull = {} if code in "ED" else {"tnull": 99}
+    schema = {"v": {"format": f"3{code}", **tnull}}
+    rows = [[1, 2, 3], None, [4, None, 6]]
+    wanted = [[1, 2, 3], [None] * 3, [4, None, 6]]
+
+    def cells():
+        found = table.read(path)["v"].to_pylist()
+        return [[None if x != x else x for x in cell] for cell in found]
+
+    table.write(path, {"v": rows}, schema=schema)
+    assert cells() == wanted
+    with table.writer(path, schema=schema, overwrite=True) as out:
+        out.write({"v": rows})
+        out.write({"v": rows})
+    assert cells() == wanted * 2
+
+
+def test_masked_values_in_a_later_batch(tmp_path):
+    """What lies under the mask was written for a variable-length column."""
+    path = str(tmp_path / "t.fits")
+    rows = np.ma.MaskedArray([[1, 2], [3, 4]], mask=[[0, 1], [0, 0]])
+    with table.writer(path) as out:
+        out.write({"v": [[0.5], [1.5, 2.5]]})
+        out.write({"v": rows})
+    cells = table.read(path)["v"].to_pylist()
+    assert cells[2][0] == 1 and np.isnan(cells[2][1]) and cells[3] == [3, 4]
+    with pytest.raises(TypeError, match="cannot be stored"):
+        with table.writer(path, overwrite=True) as out:
+            out.write({"v": [[1], [2, 3]]})
+            out.write({"v": rows})
+
+
+def test_polars_booleans_that_are_all_missing(tmp_path):
+    """They became a column of texts."""
+    pl = pytest.importorskip("polars")
+    path = str(tmp_path / "t.fits")
+    cells = pl.Series([[None, None], None], dtype=pl.Array(pl.Boolean, 2))
+    for write in (table.write, torchfits.write):
+        write(path, pl.DataFrame({"v": cells}), overwrite=True)
+        assert torchfits.read_header(path, 1)["TFORM1"] == "2L"
