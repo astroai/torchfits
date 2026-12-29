@@ -857,7 +857,13 @@ def _validate_compression_inputs(
                     has_float = has_float or int_to_float or bitpix < 0
                     if tile_shape is not None:
                         try:
-                            resolve_tile_dims(tile_shape, shape, algorithm, index)
+                            resolve_tile_dims(
+                                tile_shape,
+                                shape,
+                                algorithm,
+                                index,
+                                4 if int_to_float else abs(bitpix) // 8,
+                            )
                         except ValueError as exc:
                             raise UsageError(f"--tile: {path}: {exc}") from None
         except UsageError:

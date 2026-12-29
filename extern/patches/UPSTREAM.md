@@ -71,6 +71,7 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 | 39 | Valid compressed images that are refused or misread | `cfitsio-4.8.0-zvalid-tiles.patch` | wrong pixels without an error, uninitialised pixels, errors |
 | 40 | The message about a keyword value too large for an unsigned 64-bit integer | `cfitsio-4.8.0-unsigned-range-message.patch` | stack overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
 | 41 | The HCOMPRESS encoder reads outside a table for coefficients of 2^28 and more | `cfitsio-4.8.0-hcompress-top-bits.patch` | out-of-bounds read, crash, wrong pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 42 | HCOMPRESS: 32 bits are not enough for 16-bit integers in tiles with a long side | `cfitsio-4.8.0-zwide-tiles.patch` | wrong pixels without an error |
 
 Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
 where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
@@ -1994,3 +1995,23 @@ from 16385 on with values of 0 to 32767.
 `qtree_onebit64()` has masks of 64 bits and is right for these values. With the
 change, the two encoders give the same bytes for all tiles of 16-bit integers with a
 longer side of up to 32768 and a shorter one of up to 16384 pixels (§42).
+
+## 42. HCOMPRESS: 32 bits are not enough for 16-bit integers in tiles with a long side
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zwide-tiles.patch` (the reader; torchfits asks
+the writer for shorter tiles).
+
+**Symptom.** `imcomp_compress_tile()` and `imcomp_decompress_tile()` use the coder with
+32 bits for `ZBITPIX` 8 and 16. The sums of the H-transform double with every level, so
+they overflow in tiles with a side of more than 2^15 pixels of 16 bits (2^22 of 8 bits),
+or with two sides of more than half of that. With 16 whole rows per tile, as `fpack -h`
+makes them, all pixels of an image of 70001x32 pixels with values from 9000 to 16000 come
+back as others, without an error. A file that Astropy writes with such tiles is right,
+since Astropy uses 64 bits, but CFITSIO misreads it in the same way, or stops with
+status 412.
+
+**Reproducer.** `tests/test_compress_wide_hcompress.py`.
+
+**Suggested fix.** Choose shorter tiles in `imcomp_init_table()`, so that every reader can
+read them, and refuse a request for longer ones. Read long tiles with
+`fits_hdecompress64()`; for `ZBITPIX` 16, the buffer needs 8 bytes per pixel then.

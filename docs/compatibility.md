@@ -146,6 +146,10 @@ results differ:
   `update_rows`, `insert_column`, `replace_column` and the later batches of a
   stream raise `ValueError` without one. 1.4.1 wrote the numbers below the
   masks, and `-2**63` for the row.
+- With `HCOMPRESS_1`, images of 16-bit integers with more than 32768 columns have
+  narrower tiles, and a `tile_shape=` with a longer side raises `ValueError`. Files
+  that 1.4.1 wrote from such images can have wrong pixels, as can those of more than
+  8192 columns whose two halves differ by much: write them again from their source.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

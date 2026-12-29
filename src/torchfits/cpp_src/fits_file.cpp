@@ -1080,8 +1080,10 @@ void compressed_image_type(const nb::dlpack::dtype& dt, int* bitpix, int* dataty
 // `fptr` uses; returns the quantize level in effect. CFITSIO work only (no
 // GIL needed).
 float configure_image_compression(fitsfile* fptr, int compression_type,
-                                  const ImageCompressionRequest& req, bool float_pixels,
+                                  const ImageCompressionRequest& req,
+                                  const nb::dlpack::dtype& pixel,
                                   const std::vector<long>& naxes, bool empty_image) {
+    const bool float_pixels = pixel.code == (uint8_t)nb::dlpack::dtype_code::Float;
     const int naxis = static_cast<int>(naxes.size());
     int status = 0;
     fits_set_compression_type(fptr, empty_image ? 0 : compression_type, &status);
@@ -1124,7 +1126,12 @@ float configure_image_compression(fitsfile* fptr, int compression_type,
         if (naxis < 2)
             throw std::runtime_error(
                 "HCOMPRESS compression requires a 2D or higher-dimensional image");
-        tilesize[0] = naxes[0];
+        // CFITSIO adds up pixels of 8 and 16 bits in 32 bits, which are enough
+        // for tiles with sides of at most 2^22 and 2^15 pixels (as
+        // _HCOMPRESS_MOST_SIDE in _tile_compression.py): split longer rows.
+        const long most = pixel.bits == 8 ? 1L << 22 : pixel.bits == 16 ? 1L << 15 : naxes[0];
+        const long parts = naxes[0] > most ? (naxes[0] - 1) / (most / 2) + 1 : 1;
+        tilesize[0] = (naxes[0] - 1) / parts + 1;
         tilesize[1] = naxes[1] < 16 ? naxes[1] : 16;
     }
     if (!empty_image) {
@@ -1237,7 +1244,6 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
             if (d.contains("_compression")) request = parse_image_compression(d["_compression"], naxis);
         }
         const nb::dlpack::dtype dt = tensor.dtype();
-        const bool float_pixels = dt.code == (uint8_t)nb::dlpack::dtype_code::Float;
         // CFITSIO cannot tile an image with a zero-length axis: it divides by
         // the tile count and the process dies of SIGFPE. Like fpack, store
         // such an HDU uncompressed (it has no pixels to compress). 0 clears
@@ -1251,7 +1257,7 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
         std::optional<nb::gil_scoped_release> release;
         release.emplace();
         const float quantize_level = configure_image_compression(
-            fptr, compression_type, request, float_pixels, naxes, empty_image);
+            fptr, compression_type, request, dt, naxes, empty_image);
         int bitpix = FLOAT_IMG, datatype = TFLOAT;
         compressed_image_type(dt, &bitpix, &datatype);
         status = 0;
@@ -1319,7 +1325,6 @@ ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<
     for (int i = 0; i < naxis; ++i) naxes[i] = static_cast<long>(shape_[naxis - 1 - i]);
     const ImageCompressionRequest request = parse_image_compression(options, naxis);
     if (header.is_valid() && !header.is_none()) validate_header_values(nb::cast<nb::dict>(header));
-    const bool float_pixels = dtype_.code == (uint8_t)nb::dlpack::dtype_code::Float;
     compressed_image_type(dtype_, &bitpix_, &datatype_);
     row_pixels_ = 1;
     for (int i = 1; i < naxis; ++i) row_pixels_ *= shape_[i];
@@ -1345,7 +1350,7 @@ ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<
         }
         try {
             quantize_level_ = configure_image_compression(fptr_, compression_type, request,
-                                                          float_pixels, naxes, false);
+                                                          dtype_, naxes, false);
         } catch (...) {
             abandon();
             throw;

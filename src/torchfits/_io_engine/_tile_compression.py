@@ -46,6 +46,10 @@ _CODECS = ("RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "PLIO_1", "BZIP2_1", "NO
 
 # HCOMPRESS works on 2-D tiles of at least this many pixels per side.
 _HCOMPRESS_MIN_TILE = 4
+# CFITSIO adds up pixels of 1 and 2 bytes in 32 bits. They are enough for tiles
+# whose longer side has at most this many pixels, and whose shorter side has at
+# most half as many: in larger ones, pixels came back as others.
+_HCOMPRESS_MOST_SIDE = {1: 1 << 22, 2: 1 << 15}
 
 # quantize_method= names -> CFITSIO codes (fits_set_quantize_method).
 QUANTIZE_METHODS = {
@@ -106,7 +110,11 @@ class CompressionOptions:
         out: Dict[str, Any] = {}
         if self.tile_shape is not None:
             out["tile_dims"] = resolve_tile_dims(
-                self.tile_shape, tuple(data.shape), self.algorithm, idx
+                self.tile_shape,
+                tuple(data.shape),
+                self.algorithm,
+                idx,
+                data.dtype.itemsize,
             )
         from .._native_arrays import is_floating
 
@@ -167,12 +175,13 @@ def resolve_tile_dims(
     shape: Tuple[int, ...],
     algorithm: str,
     idx: int,
+    pixel_bytes: int,
 ) -> list[int]:
     """Tile sizes for an image of ``shape``, in FITS axis order (ZTILE1 first).
 
     ``tile_shape`` is in tensor axis order and covers the trailing axes:
     leading axes it leaves out get tile size 1. ``-1`` and sizes past the axis
-    length mean the whole axis.
+    length mean the whole axis. ``pixel_bytes`` is the size of a stored pixel.
     """
     ndim = len(shape)
     if len(tile_shape) > ndim:
@@ -193,12 +202,14 @@ def resolve_tile_dims(
                 f"{tile_shape!r} gives {tuple(dims)} on image HDU {idx} "
                 f"(shape {tuple(shape)})"
             )
+        sides = []
         for size, axis in zip(dims, shape):
             # CFITSIO grows a tile whose last partial tile along an axis
             # would be under 4 pixels, once, and fails mid-write with a bare
             # "error compressing image" (status 413) when that is not enough
             # (imcompress.c, imcomp_init_table). Refuse those up front.
             remain = axis % size
+            grown = size
             if size > 1 and 0 < remain < _HCOMPRESS_MIN_TILE:
                 grown = size + -(-remain // (axis // size))
                 if 0 < axis % grown < _HCOMPRESS_MIN_TILE:
@@ -210,6 +221,16 @@ def resolve_tile_dims(
                         f"{tuple(shape)}): pick a size that divides {axis} or "
                         f"leaves {_HCOMPRESS_MIN_TILE} or more pixels over"
                     )
+            sides.append(grown)
+        most = _HCOMPRESS_MOST_SIDE.get(pixel_bytes)
+        shorter, longer = sorted(sides)[-2:]
+        if most is not None and (longer > most or shorter > most // 2):
+            raise ValueError(
+                f"HCOMPRESS_1 cannot keep {8 * pixel_bytes}-bit integers in tiles "
+                f"with a side of more than {most} pixels, or two of more than "
+                f"{most // 2}; tile_shape {tile_shape!r} gives {tuple(sides)} on "
+                f"image HDU {idx} (shape {tuple(shape)})"
+            )
     return list(reversed(dims))
 
 

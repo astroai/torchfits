@@ -777,7 +777,7 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 42 `extern/patches/<tag>-*.patch` files to the
+`extern/vendor.sh` applies the 43 `extern/patches/<tag>-*.patch` files to the
 pinned CFITSIO in file-name order. Each header says what the patch fixes, and
 `extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
@@ -834,6 +834,8 @@ null value or the scaling of the read before it.
 `zvalid-tiles` reads the compressed images that CFITSIO refused or misread:
 64-bit integers, 4 or 5 dimensions, tiles stored as they are, and float images
 that have a `BSCALE` or tiles of plain integers.
+`zwide-tiles` decodes `HCOMPRESS_1` tiles of 8- and 16-bit integers with 64 bits
+where their sides are so long that 32 bits overflow, as astropy writes them.
 
 **Writes:** `flush-write-error` makes `ffflsh()` report a failed system
 flush. The disk driver writes through `fwrite()`, so a full disk or a

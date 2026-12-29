@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.4.2rc1] — 2026-12-28
 
 1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
-unchanged. It bundles CFITSIO 4.8.0 with 42 local patches (1.4.1: 4.7.0 with
+unchanged. It bundles CFITSIO 4.8.0 with 43 local patches (1.4.1: 4.7.0 with
 43); `extern/patches/UPSTREAM.md` lists the reports drafted for upstream.
 The [upgrade guide](compatibility.md#upgrading-from-141) describes the results
 that change.
@@ -276,6 +276,14 @@ that change.
   and 32767, or 0 and 32767 beyond 16384 columns), CFITSIO's encoder read
   outside of a table. Pixels came back as others, without an error, or the
   process crashed. The default tiles are 16 whole rows.
+- compress: Keep the 16-bit pixels of very wide images in HCOMPRESS_1
+
+  CFITSIO adds up such pixels in 32 bits, which are not enough for tiles with
+  a side of more than 32768 pixels. In an image of 70,000 columns, all pixels
+  with values around 10,000 came back as others, without an error. The default
+  tiles of such images are narrower now, and a longer `tile_shape=` raises
+  `ValueError`. Files of astropy with long tiles, which are right, are read
+  right.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
