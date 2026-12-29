@@ -307,6 +307,13 @@ that change.
   rows, failed with "error compressing image": tiles of 16 rows, or of 17,
   left fewer than the 4 rows that HCOMPRESS_1 needs for the last tile. Such
   images have tiles of up to 30 rows now.
+- image: Quantize the pixels of a compressed stream once
+
+  CFITSIO makes some HCOMPRESS_1 tiles longer than the 16 rows of the default,
+  or than `tile_shape=`, so that the last one is not too short: 17 rows for an
+  image of 2049. `image.writer` wrote such tiles in two parts, which quantized
+  the pixels of float images twice and wasted space in the file. `tile_rows`
+  gives the height of the tiles in the file now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

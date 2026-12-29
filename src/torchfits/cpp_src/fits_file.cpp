@@ -1356,13 +1356,6 @@ ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<
     compressed_image_type(dtype_, &bitpix_, &datatype_);
     row_pixels_ = 1;
     for (int i = 1; i < naxis; ++i) row_pixels_ *= shape_[i];
-    const long slow_tile = request.tile.empty()
-        ? (naxis == 1 ? naxes[0] : 1)
-        : request.tile[naxis - 1];
-    long tile_rows = slow_tile;
-    if (request.tile.empty() && compression_type == HCOMPRESS_1 && naxis == 2)
-        tile_rows = naxes[1] < 16 ? naxes[1] : 16;
-    tile_rows_ = std::min<int64_t>(tile_rows, shape_[0]);
     {
         nb::gil_scoped_release release;
         int status = create_fits_file(&fptr_, path_);
@@ -1384,10 +1377,16 @@ ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<
             throw;
         }
         fits_create_img(fptr_, bitpix_, naxis, naxes.data(), &status);
+        // The tile height in the file: CFITSIO makes some HCOMPRESS tiles longer.
+        char key[FLEN_KEYWORD];
+        long tile_rows = 1;
+        fits_make_keyn("ZTILE", naxis, key, &status);
+        fits_read_key(fptr_, TLONG, key, &tile_rows, nullptr, &status);
         if (status != 0) {
             abandon();
             throw_compressed_status("Error creating compressed image", status);
         }
+        tile_rows_ = std::min<int64_t>(tile_rows, shape_[0]);
     }
     try {
         write_compressed_header_mapping(fptr_, header);
