@@ -462,6 +462,13 @@ that change.
   A child waited for ever for an open file (an `HDUList`, a cutout reader or a
   table reader) that a thread of the parent was reading at the moment of the
   fork. The fork waits for these reads now.
+- io: Leave the unfinished files of a process to it alone
+
+  A forked child that dropped, left or closed a `table.writer()` or an
+  `image.writer()` of its parent removed the unfinished file, or published it,
+  and what it wrote went into the file of the parent. Its `write()` and
+  `close()` raise `RuntimeError` now. A child that ended removed the files that
+  `stage(cleanup=True)` had fetched for the parent.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

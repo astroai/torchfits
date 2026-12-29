@@ -80,6 +80,89 @@ def test_a_child_and_its_parent_read_the_same_file(tmp_path, what):
     run(READS, tmp_path, what)
 
 
+WRITES = """
+    import gc, os, sys
+    import torch, torchfits
+    from torchfits import image, table
+
+    folder, kind = sys.argv[1:]
+    pixels = torch.arange(90 * 50, dtype=torch.int32).reshape(90, 50)
+
+    def begin(path):
+        if kind in ("append", "overwrite"):
+            torchfits.write(path, torch.zeros(4, 4))
+            return table.writer(path, **{kind: True})
+        if kind == "compressed table":
+            return table.writer(path, compress=True)
+        if kind == "table":
+            return table.writer(path)
+        tiles = {"compress": "RICE_1", "tile_shape": (10, 50)}
+        return image.writer(path, (90, 50), "int32", **("comp" in kind and tiles or {}))
+
+    def rows(i):
+        part = pixels[10 * i : 10 * i + 10]
+        return part if "image" in kind else {"a": part.flatten()}
+
+    def refused(call, *args):
+        try:
+            call(*args)
+        except RuntimeError as error:
+            assert "is being written by process" in str(error), error
+        else:
+            raise AssertionError("the child went on with the file of its parent")
+
+    def child(way, writers):
+        if way == "drops it":
+            writers.clear()
+            gc.collect()
+        elif way == "aborts it":
+            writers[0].abort()
+        elif way == "writes":
+            refused(writers[0].write, rows(0))
+        elif way == "closes it":
+            refused(writers[0].close)
+        elif way == "leaves with":
+            try:
+                with writers[0]:
+                    raise KeyError
+            except KeyError:
+                pass
+
+    for way in ("ends", "drops it", "aborts it", "writes", "closes it", "leaves with"):
+        path = os.path.join(folder, way + ".fits")
+        writers = [begin(path)]
+        for i in range(3):
+            writers[0].write(rows(i))
+        pid = os.fork()
+        if pid == 0:
+            child(way, writers)
+            sys.exit(0)  # with all that Python and C do at the end of a program
+        assert os.waitpid(pid, 0)[1] == 0, way
+        for i in range(3, 9):
+            writers[0].write(rows(i))
+        writers[0].close()
+        if "image" in kind:
+            found = torchfits.read(path, hdu=int("comp" in kind))
+        else:
+            found = table.read_torch(path, hdu=writers[0].hdu)["a"].reshape(90, 50)
+        assert torch.equal(found, pixels), way
+    left = [name for name in os.listdir(folder) if name.startswith(".")]
+    assert not left, left
+"""
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        *("table", "append", "overwrite", "compressed table"),
+        *("image", "compressed image"),
+    ],
+)
+def test_the_unfinished_file_is_that_of_the_parent(tmp_path, kind):
+    """A child removed it, published it, or wrote into it."""
+    run(WRITES, tmp_path, kind)
+
+
 def test_an_hdu_that_a_thread_asks_for_its_pixels(tmp_path):
     """The lock of the HDU stayed locked in the child."""
     run(
@@ -110,6 +193,32 @@ def test_an_hdu_that_a_thread_asks_for_its_pixels(tmp_path):
             os._exit(int(hdu.data[0:4, 0:4].sum()) != 16)
         go_on.set()
         assert os.waitpid(pid, 0)[1] == 0
+        """,
+        tmp_path,
+    )
+
+
+def test_the_staged_files_are_those_of_the_parent(tmp_path):
+    """A child that ended removed them."""
+    run(
+        """
+        import os, sys
+        import torch, torchfits
+        from torchfits.staging import StageResult
+
+        path = os.path.join(sys.argv[1], "a.fits")
+        torchfits.write(path, torch.ones(4, 4))
+        what = dict(root=sys.argv[1], fetched=[path], bytes_fetched=0, seconds=0.0)
+        staged = StageResult(
+            {"a": path}, manifest=None, cleanup=True, created=[path], **what
+        )
+        with staged:
+            pid = os.fork()
+            if pid == 0:
+                sys.exit(0)
+            assert os.waitpid(pid, 0)[1] == 0
+            assert torchfits.read(path).sum() == 16
+        assert not os.path.exists(path)
         """,
         tmp_path,
     )

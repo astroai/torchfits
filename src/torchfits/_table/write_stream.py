@@ -28,6 +28,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NoReturn, Optional, Self
 
+from .._io_engine._file_ops import require_process
 from .._native_arrays import dtype_name, is_tensor, plain_cells, plain_tensor
 
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
@@ -457,6 +458,7 @@ class _StreamTableWriter(TableWriter):
         from .._io_engine.paths import edit_path, guard_edit_path, guard_write_path
 
         self._closed = True  # until the temp target is set up
+        self._process = os.getpid()
         path = os.fspath(path)
         # Appending to an existing file edits it, and an edit opens "!x.fits"
         # as a file of that name; anything else creates the file.
@@ -595,6 +597,7 @@ class _StreamTableWriter(TableWriter):
         """Finish the table (NAXIS2, checksums) and publish it at ``path``."""
         if self._closed:
             return
+        self._check_open()
         from .._io_engine._file_ops import (
             _invalidate_path_caches,
             _invalidate_written_target,
@@ -648,6 +651,8 @@ class _StreamTableWriter(TableWriter):
         self._hdu = len(existing)
 
     def _remove_scratch(self) -> None:
+        if os.getpid() != self._process:
+            return  # the parent of this process goes on with it
         try:
             os.unlink(self._temp)
         except FileNotFoundError:
@@ -680,6 +685,7 @@ class _StreamTableWriter(TableWriter):
     def _check_open(self) -> None:
         if self._closed:
             raise ValueError("TableWriter is closed")
+        require_process(self._process, self._path)
 
     def _user_tnull(self, name: str) -> Any:
         meta = (self._schema or {}).get(name) or {}

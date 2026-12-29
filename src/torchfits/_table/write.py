@@ -564,6 +564,7 @@ class _CompressingTableWriter(TableWriter):
         self._overwrite = overwrite
         self._compress = compress
         self._tile_rows = tile_rows
+        self._process = os.getpid()
         self._plain = _plain_temp_path(path)
         self._inner = _StreamTableWriter(self._plain, overwrite=True, **kwargs)
 
@@ -611,6 +612,8 @@ class _CompressingTableWriter(TableWriter):
 
     def _cleanup(self) -> None:
         _invalidate_path_caches(self._plain)
+        if os.getpid() != self._process:
+            return  # the parent of this process goes on with it
         try:
             os.unlink(self._plain)
         except OSError:

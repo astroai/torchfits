@@ -2219,6 +2219,7 @@ class FitsStagedCutoutIterableDataset(_EpochStream, IterableDataset[Any]):
     def _generate(self) -> Iterator[Any]:
         root, stage_root = self._stage_root()
         scope = PrefetchScope()
+        process = os.getpid()
         try:
             yield from self._cutout_stream(stage_root, scope)
         finally:
@@ -2226,7 +2227,8 @@ class FitsStagedCutoutIterableDataset(_EpochStream, IterableDataset[Any]):
             # they neither recreate the removed stage directory nor leave
             # their (staging-gone) errors behind for the next iterator.
             still_running = retire_prefetches(scope)
-            if self.cleanup and stage_root != root:
+            # A forked child has a copy of this iterator, but not of its files.
+            if self.cleanup and stage_root != root and os.getpid() == process:
                 shutil.rmtree(stage_root, ignore_errors=True)
                 if still_running:
                     # A transfer blocked in a network read stops at its next

@@ -8,6 +8,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <fitsio.h>
+#include <unistd.h>
 
 // `cards` (a card list, or None) is written to the table HDU after its
 // mapping `header`; `checksum` stamps DATASUM/CHECKSUM on both HDUs. Both run
@@ -70,5 +71,12 @@ private:
     fitsfile* fptr_ = nullptr;
     long num_rows_ = 0;
     long row_bytes_ = 0;
+    // Leave nothing in memory between two batches: a child of fork() that ends with
+    // exit() writes what stdio has, at a position that it shares with this process.
+    void flush();
+
     bool busy_ = false;
+    // A child of fork() must not close the file: CFITSIO would write the blocks it
+    // still holds, and the end of the table, into the file of the parent.
+    const pid_t process_ = ::getpid();
 };

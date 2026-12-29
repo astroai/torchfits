@@ -73,6 +73,7 @@ class StageResult(list[str]):
         self.manifest = manifest
         self._cleanup = cleanup
         self._created = created
+        self._process = os.getpid()
 
     @property
     def paths(self) -> list[str]:
@@ -86,12 +87,17 @@ class StageResult(list[str]):
             store.remove_entry(Path(path))
         self._created.clear()
 
+    def _leave(self) -> None:
+        # A child of fork() leaves the files to its parent.
+        if os.getpid() == self._process:
+            self.cleanup()
+
     def __enter__(self) -> "StageResult":
         return self
 
     def __exit__(self, *exc: Any) -> None:
         if self._cleanup:
-            self.cleanup()
+            self._leave()
 
 
 def _files_under(directory: str, sizes: dict[str, int]) -> list[str]:
@@ -629,7 +635,7 @@ def stage(
         decoded={item: decoded[item] for item in unique if item in decoded},
     )
     if cleanup and created:
-        atexit.register(result.cleanup)
+        atexit.register(result._leave)
     if failures:
         first_source, first = next(iter(failures.items()))
         if len(failures) > 1:

@@ -1643,7 +1643,7 @@ TableStreamWriter::TableStreamWriter(const std::string& filename, int hdu_num)
 TableStreamWriter::~TableStreamWriter() {
     // An unclosed writer is an abandoned stream: its file is discarded by the
     // caller, so the close status does not matter.
-    close_file_ignore_status(fptr_);
+    if (::getpid() == process_) close_file_ignore_status(fptr_);
     fptr_ = nullptr;
 }
 
@@ -1717,6 +1717,7 @@ void TableStreamWriter::write_rows(nb::dict tensor_dict) {
                 throw;
             }
         }
+        flush();
     }
     num_rows_ += nrows;
     // A batch that widened 'P' descriptors to 'Q' changed the row length.
@@ -1742,13 +1743,20 @@ void TableStreamWriter::write_raw_rows(const uint8_t* data, long nrows) {
     if (status != 0) {
         throw std::runtime_error("Failed to write raw table rows");
     }
+    flush();
     num_rows_ += nrows;
+}
+
+void TableStreamWriter::flush() {
+    int status = 0;
+    fits_flush_buffer(fptr_, 0, &status);
+    if (status != 0) throw std::runtime_error("Failed to write the rows to the file");
 }
 
 void TableStreamWriter::close() {
     // Called with the GIL released. The close writes the final NAXIS2 (and
     // PCOUNT/TFORM maxima for variable-length columns) and flushes.
-    if (fptr_ == nullptr) {
+    if (fptr_ == nullptr || ::getpid() != process_) {
         return;
     }
     int status = 0;

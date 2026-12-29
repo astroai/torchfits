@@ -1410,7 +1410,7 @@ ImageStreamWriter::~ImageStreamWriter() { abandon(); }
 void ImageStreamWriter::abandon() {
     if (fptr_ == nullptr) return;
     int status = 0;
-    fits_close_file(fptr_, &status);
+    if (::getpid() == process_) fits_close_file(fptr_, &status);
     fptr_ = nullptr;
 }
 
@@ -1448,6 +1448,7 @@ void ImageStreamWriter::write_rows(nb::ndarray<> block, int64_t first_row) {
     {
         nb::gil_scoped_release release;
         write_compressed_pixels(fptr_, datatype_, first, nelements, data, quantize_level_, &status);
+        fits_flush_buffer(fptr_, 0, &status);  // see TableStreamWriter::flush
     }
     if (status != 0) throw_compressed_status("Error writing compressed image band", status);
     rows_written_ += nrows;
@@ -1456,7 +1457,7 @@ void ImageStreamWriter::write_rows(nb::ndarray<> block, int64_t first_row) {
 void ImageStreamWriter::close() {
     std::unique_lock<std::mutex> guard(mutex_, std::try_to_lock);
     if (!guard.owns_lock()) throw std::runtime_error("ImageStreamWriter is in use by another thread");
-    if (fptr_ == nullptr) return;
+    if (fptr_ == nullptr || ::getpid() != process_) return;
     int status = 0;
     {
         nb::gil_scoped_release release;

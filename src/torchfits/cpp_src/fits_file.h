@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <fitsio.h>
@@ -247,6 +248,7 @@ private:
     int64_t tile_rows_ = 1;
     int64_t rows_written_ = 0;
     std::mutex mutex_;
+    const pid_t process_ = ::getpid();  // see TableStreamWriter
 };
 
 class SubsetReader {

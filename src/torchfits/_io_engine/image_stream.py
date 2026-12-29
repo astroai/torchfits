@@ -32,6 +32,7 @@ from typing import Any, Optional
 from torchfits import _posix
 from torchfits._int_codes import OFFSET_CONVENTION
 from torchfits._native_arrays import plain_tensor
+from ._file_ops import require_process
 
 __all__ = ["ImageWriter", "box_runs", "writer"]
 
@@ -247,6 +248,7 @@ class ImageWriter:
         from .paths import guard_write_path
 
         self._closed = True  # until the temp target is set up
+        self._process = os.getpid()
         self._lock = threading.Lock()
         self._fd: Optional[int] = None
         self._native: Any = None
@@ -363,6 +365,7 @@ class ImageWriter:
 
         A block that cannot be written raises and abandons the whole image.
         """
+        require_process(self._process, self._path)
         with self._lock:
             self._check_open()
             try:
@@ -375,6 +378,9 @@ class ImageWriter:
         """Finish the image (header cards, checksums) and publish it at ``path``."""
         from ._file_ops import _invalidate_path_caches, _invalidate_written_target
 
+        if self._closed:
+            return
+        require_process(self._process, self._path)
         with self._lock:
             if self._closed:
                 return
@@ -411,6 +417,9 @@ class ImageWriter:
 
     def abort(self) -> None:
         """Discard the image: nothing is published and ``path`` is untouched."""
+        if os.getpid() != self._process:
+            # A forked child may have inherited the lock held mid-write.
+            self._lock = threading.Lock()
         with self._lock:
             self._abort_locked()
 

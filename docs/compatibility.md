@@ -193,6 +193,9 @@ results differ:
 - A file that was open when the process forked gives each process its own bytes
   now: cutouts from `hdul[n].data`, and from `open_subset_reader` of a
   compressed image, had pixels of other places after a fork.
+- A streaming writer (`table.writer`, `image.writer`) belongs to the process
+  that made it. In a forked child, `write()` and `close()` raise
+  `RuntimeError`, and `abort()` leaves the unfinished file to the parent.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

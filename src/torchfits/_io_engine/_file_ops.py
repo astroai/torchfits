@@ -204,6 +204,19 @@ def _invalidate_path_caches(path: str) -> None:
     cpp.invalidate_path_caches(path)
 
 
+def require_process(process: int, path: str) -> None:
+    """Raise in a child process of the one that began to write the file.
+
+    The child has a copy of the writer, but the unfinished file is that of its
+    parent, which goes on with it: the child must not write, publish or remove it.
+    """
+    if os.getpid() != process:
+        raise RuntimeError(
+            f"{path} is being written by process {process}; its child process "
+            f"{os.getpid()} cannot go on with it"
+        )
+
+
 @contextlib.contextmanager
 def _atomic_replace_target(
     path: str,
@@ -251,8 +264,10 @@ def _atomic_replace_target(
     wrapper = _body_wrapper(target) if gzip_gz and keep_gzip_body else None
     temp_path = _sibling_temp_path(target)
     publish = temp_path
+    process = os.getpid()
     try:
         yield temp_path
+        require_process(process, path)
         publish = (
             _publishable_temp(temp_path, target, wrapper) if gzip_gz else temp_path
         )
@@ -264,7 +279,7 @@ def _atomic_replace_target(
         _after_publish(target, durable)
     finally:
         for leftover in {temp_path, publish}:
-            if os.path.exists(leftover):
+            if os.getpid() == process and os.path.exists(leftover):
                 os.unlink(leftover)
 
 
@@ -470,8 +485,10 @@ def _atomic_create_target(
     target = os.path.realpath(path) if target is None else target
     temp_path = _sibling_temp_path(target)
     publish = temp_path
+    process = os.getpid()
     try:
         yield temp_path
+        require_process(process, path)
         publish = _publishable_temp(temp_path, target) if gzip_gz else temp_path
         durable = _sync_before_publish(publish)
         with another_file(target):
@@ -496,7 +513,7 @@ def _atomic_create_target(
         _after_publish(target, durable)
     finally:
         for leftover in {temp_path, publish}:
-            if os.path.exists(leftover):
+            if os.getpid() == process and os.path.exists(leftover):
                 os.unlink(leftover)
 
 
