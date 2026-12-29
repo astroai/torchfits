@@ -337,6 +337,12 @@ that change.
   has `PCi_j` or SIP, and every cutout if `CRPIXn` or `CDELTn` is missing. A
   section made NaN of infinite pixels, and `[0:3,*]` was most of the image in
   reverse; it is an error now.
+- table: Write a missing category as a null and not as the last one
+
+  A null in an Arrow dictionary column (`pyarrow` makes them of categories in
+  Parquet files) became the last category of the table with `table.write` and
+  `table.writer`, in columns of texts and of numbers. Columns of runs, string
+  views and binary values of a fixed size can be written, too.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

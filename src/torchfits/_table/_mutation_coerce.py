@@ -315,8 +315,11 @@ def column_write_cells(name: str, value: Any) -> Any:
         return value
     import pyarrow as pa
 
+    from ._cell_shape import plain_arrow
     from .utils import _masked_arrow_cells
 
+    if isinstance(value, (pa.Array, pa.ChunkedArray)):
+        value = plain_arrow(pa, value)
     if isinstance(value, pa.ChunkedArray):
         value = value.combine_chunks()
     if not isinstance(value, pa.Array):
@@ -1365,6 +1368,15 @@ def _coerce_rows_from_arrow(rows: Any) -> Any:
             name = field.name
             out[name] = _arrow_column_to_python(pa, rows[name], name)
         return out
+    if isinstance(rows, dict):
+        from ._cell_shape import plain_arrow
+
+        return {
+            name: plain_arrow(pa, value)
+            if isinstance(value, (pa.Array, pa.ChunkedArray))
+            else value
+            for name, value in rows.items()
+        }
     return rows
 
 

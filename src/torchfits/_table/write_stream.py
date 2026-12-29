@@ -1037,6 +1037,7 @@ class _StreamTableWriter(TableWriter):
             null_float,
         )
         from ..fits_schema import _ASCII_INTEGER_TNULL_RE
+        from ._cell_shape import plain_arrow
 
         names = [str(n) for n in batch.column_names]
         if len(set(names)) != len(names):
@@ -1046,7 +1047,7 @@ class _StreamTableWriter(TableWriter):
         header_names = all_names if all_names is not None else names
         out: dict[str, Any] = {}
         for i, name in enumerate(names):
-            col = batch.column(i)
+            col = plain_arrow(pa, batch.column(i))
             typ = col.type
             if (
                 self._is_vla_column(name)

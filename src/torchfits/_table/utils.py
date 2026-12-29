@@ -109,6 +109,9 @@ def _masked_arrow_cells(pa: Any, column: Any) -> Any:
 def _arrow_column_to_python(pa: Any, column: Any, name: str) -> Any:
     import numpy as np
 
+    from ._cell_shape import plain_arrow
+
+    column = plain_arrow(pa, column)
     if isinstance(column, pa.ChunkedArray):
         column = column.combine_chunks()
 

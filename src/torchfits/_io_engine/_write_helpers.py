@@ -1399,11 +1399,13 @@ def _arrow_column_values(column: Any, field: Any = None, name: Any = None) -> An
         arrow_metadata_cells,
         arrow_unnest,
         flat_slots,
+        plain_arrow,
     )
 
     try:
         import pyarrow as pa
 
+        column = plain_arrow(pa, column)
         inner = column.type
         levels = []
         while pa.types.is_fixed_size_list(inner) or pa.types.is_list(inner):

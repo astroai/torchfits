@@ -25,6 +25,46 @@ from .. import fits_schema
 from ..fits_schema import parse_tdim
 
 
+def _plain_type(pa: Any, typ: Any) -> Any:
+    """The Arrow type of the values that *typ* stands for: *typ* itself if it is
+    no dictionary, run, view or binary value of a fixed size, also in its lists."""
+    of = pa.types
+    if of.is_dictionary(typ) or of.is_run_end_encoded(typ):
+        return _plain_type(pa, typ.value_type)
+    if of.is_string_view(typ):
+        return pa.large_string()
+    if of.is_binary_view(typ):
+        return pa.large_binary()
+    if of.is_fixed_size_binary(typ):
+        return pa.binary()
+    if not (of.is_list(typ) or of.is_large_list(typ) or of.is_fixed_size_list(typ)):
+        return typ
+    inner = _plain_type(pa, typ.value_type)
+    if inner == typ.value_type:
+        return typ
+    if of.is_fixed_size_list(typ):
+        return pa.list_(inner, typ.list_size)
+    return pa.large_list(inner) if of.is_large_list(typ) else pa.list_(inner)
+
+
+def plain_arrow(pa: Any, column: Any) -> Any:
+    """An Arrow array or chunked array as the values it stands for.
+
+    ``to_numpy`` of categories (a dictionary) gives the last one for a null, and
+    the writers knew no runs and no views."""
+    wanted = _plain_type(pa, column.type)
+    if wanted == column.type:
+        return column
+    if pa.types.is_dictionary(column.type) or not pa.types.is_nested(column.type):
+        if not pa.types.is_run_end_encoded(column.type):
+            return column.cast(wanted)
+    chunks = getattr(column, "chunks", [column])
+    plain = [pa.array(chunk.to_pylist(), type=wanted) for chunk in chunks]
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array(plain, type=wanted)
+    return plain[0]
+
+
 def tdim_for_cell_shape(shape: tuple[int, ...]) -> str:
     """C-order cell shape ``(c, b, a)`` -> ``'(a,b,c)'``."""
     return "(" + ",".join(str(int(dim)) for dim in reversed(shape)) + ")"

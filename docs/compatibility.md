@@ -162,6 +162,9 @@ results differ:
   SIP. 1.4.1 left these cards as they were. A section keeps infinite pixels, which
   were NaN, and a pixel 0, as in `[0:3,*]`, is an error: 1.4.1 took it for the last
   pixel and returned the rest of the axis in reverse.
+- A null in an Arrow dictionary column is a blank text or a null. 1.4.1 wrote the last
+  category in its place, such as `GALAXY` for an object without a class. Tables that
+  1.4.1 wrote from such columns are worth a check.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
