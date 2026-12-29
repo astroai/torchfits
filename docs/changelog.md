@@ -151,6 +151,10 @@ that change.
 
   `table.writer` rounded 2^60 + 1 to 2^60 after a first batch of empty lists or of
   floating-point numbers.
+- table: Keep the sign of int8 values in rows added to other columns
+
+  `append_rows`, `insert_rows` and `update_rows` stored -1 as 255 in columns of
+  larger integers and of floating-point numbers, and in ASCII tables.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

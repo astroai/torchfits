@@ -118,6 +118,9 @@ results differ:
 - `table.writer` keeps 64-bit integers in a variable-length column whose first batch
   has only empty cells, and raises `TypeError` for those that a `float64` column does
   not hold. 1.4.1 rounded both.
+- `append_rows`, `insert_rows` and `update_rows` store negative `int8` values as they
+  are in a column of another type. 1.4.1 stored -1 as 255. Tables changed this way
+  with 1.4.1 are worth a check.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

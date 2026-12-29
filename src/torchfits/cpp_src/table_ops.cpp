@@ -899,9 +899,12 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
             fits_type = TBYTE;
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 8) {
-            // Int8 payloads keep their bit pattern on a plain 'B' column; on a
-            // signed-byte column (TZERO = -128) CFITSIO must apply the offset.
-            fits_type = column_is_signed_byte(fptr, colnum) ? TSBYTE : TBYTE;
+            // Int8 payloads keep their bit pattern on a plain 'B' column only:
+            // on a signed-byte column (TZERO = -128) CFITSIO must apply the
+            // offset, and on any other one convert by value (as TBYTE, -1 was
+            // stored as 255 in an integer or floating-point column).
+            fits_type = typecode == TBYTE && !column_is_signed_byte(fptr, colnum)
+                            ? TBYTE : TSBYTE;
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 16) {
             fits_type = TSHORT;
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt &&
