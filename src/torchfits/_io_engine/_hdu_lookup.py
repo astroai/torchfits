@@ -26,7 +26,13 @@ from .._errors import (
     TruncatedFITSError,
     UnknownColumnError,
 )
-from .paths import cfitsio_open_name, has_url_scheme, local_read_path
+from .paths import (
+    cfitsio_base_path,
+    cfitsio_open_name,
+    has_cfitsio_filter,
+    has_url_scheme,
+    local_read_path,
+)
 
 _T = TypeVar("_T")
 
@@ -143,6 +149,47 @@ def count_hdus(path: str) -> int | None:
         # Diagnostic only (it sizes an error message): an unreadable file
         # has no count, and the caller's own error is the one raised.
         return None
+
+
+def table_path(path: Any, hdu: Any) -> Any:
+    """*path* for a function that takes a table by *hdu*, HDU 1 by default.
+
+    An extended name that selects the same HDU, ``cat.fits[1]``, is the plain
+    file, and one that selects another raises ``ValueError``: the HDU of the
+    name was ignored, so that ``delete_rows("cat.fits[T2]", 0)`` changed HDU 1.
+    Any other ``[...]`` is a filter, and left to CFITSIO.
+    """
+    if not isinstance(path, str) or not has_cfitsio_filter(path):
+        return path
+    plain = cfitsio_base_path(path)
+    section, _, filters = path[len(plain) + 1 :].rstrip(" ").partition("]")
+    found: dict[Any, int] = {}
+    if not section.strip().isdigit() or isinstance(hdu, str):
+        import torchfits
+
+        try:
+            with torchfits.open(plain) as hdus:
+                for index, each in enumerate(hdus):
+                    name = str(each.header.get("EXTNAME", "")).strip().upper()
+                    found.setdefault(name, index)
+                    version = str(each.header.get("EXTVER", 1)).strip()
+                    found.setdefault((name, version), index)
+        except OSError:
+            return path  # the call itself says what is wrong with the file
+    name, _, version = (part.strip().upper() for part in section.partition(","))
+    if section.strip().isdigit():
+        named: int | None = int(section)
+    else:
+        named = found.get((name, version) if version else name) if name else None
+    wanted = found.get(hdu.strip().upper()) if isinstance(hdu, str) else hdu
+    if named is None or wanted in (None, 0):
+        return path  # a filter; or HDU 0, which is no table: the HDU of the name
+    if named != wanted:
+        raise ValueError(
+            f"{path}: the name selects HDU {named}, and hdu={hdu!r} is another; "
+            f"pass the plain file path with hdu={named}"
+        )
+    return path if filters else plain
 
 
 def raise_hdu_index_error(path: str, hdu: int) -> NoReturn:

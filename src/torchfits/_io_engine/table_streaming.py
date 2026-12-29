@@ -45,12 +45,13 @@ def stream_table(
         is_cfitsio_network_url,
         local_read_path,
     )
+    from ._hdu_lookup import table_path
     from .one_version import kept_file
     from .table_api import _squeeze_scalar_columns
 
     if chunk_rows <= 0:
         raise ValueError("batch_size must be > 0")
-    file_path = guard_fits_path(file_path)
+    file_path = table_path(guard_fits_path(file_path), hdu)
     # Network URLs are opened by CFITSIO; local paths may use ``file.fits[HDU]``.
     if not is_cfitsio_network_url(file_path):
         check_path = local_read_path(file_path)

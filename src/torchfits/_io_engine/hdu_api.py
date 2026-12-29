@@ -31,6 +31,7 @@ from ._hdu_lookup import (
     call_with_lookup,
     raise_hdu_index_error,
     require_existing_file,
+    table_path,
 )
 from .one_version import file_of
 from .paths import (
@@ -318,7 +319,7 @@ def read_nrows(path: str, hdu: Union[int, str, None] = 1) -> int:
     """
     from .. import _core_api
 
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     nrows = call_with_lookup(
@@ -479,7 +480,7 @@ def read_table_info(path: str, hdu: Union[int, str, None] = 1) -> dict[str, Any]
     """One-open table metadata: ``nrows``, ``colnames``, ``tforms``."""
     from .. import _core_api
 
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     path, hdu = localize_metadata(path, hdu)
     hdu_index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
     info = call_with_lookup(

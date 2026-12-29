@@ -11,6 +11,7 @@ from .._errors import ColumnExistsError, UnknownColumnError
 from .._native_arrays import plain_cells
 from ._cell_shape import flatten_cells, replacement_texts
 from .._io_engine._file_ops import one_change_at_a_time
+from .._io_engine._hdu_lookup import table_path
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
     check_column_kind,
@@ -138,7 +139,7 @@ def insert_column(
     tscal: Optional[float] = None,
     tzero: Optional[float] = None,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
 
@@ -306,7 +307,7 @@ def replace_column(
     tscal: Optional[float] = None,
     tzero: Optional[float] = None,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
 
@@ -530,7 +531,7 @@ def append_rows(
     rows: dict[str, Any],
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -573,7 +574,7 @@ def insert_rows(
     row: int,
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -625,7 +626,7 @@ def delete_rows(
     *,
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if row_slice is None:
         # None used to mean "every row"; deleting a whole table must be asked
         # for explicitly, e.g. slice(0, None).
@@ -671,7 +672,7 @@ def update_rows(
     *,
     mmap: bool | str = "auto",
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -833,7 +834,7 @@ def rename_columns(
     mapping: dict[str, str],
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError("mapping must be a non-empty dictionary")
 
@@ -880,7 +881,7 @@ def drop_columns(
     columns: list[str] | tuple[str, ...],
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(columns, (list, tuple)) or not columns:
         raise ValueError("columns must be a non-empty list of column names")
 

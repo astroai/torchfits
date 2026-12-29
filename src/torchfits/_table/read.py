@@ -6,6 +6,7 @@ import itertools
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
+from .._io_engine._hdu_lookup import table_path
 from .._io_engine.one_version import batches_of_one_version, of_one_version
 from .._io_engine.paths import (
     coerce_fits_path,
@@ -304,7 +305,7 @@ def scan(
 ) -> Iterator[Any]:
     # Eager guard: a generator body would defer this until first next().
     share_cpus_in_worker()
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     time_columns = _time_spec(time_columns)
     if time_columns is not None:
@@ -429,7 +430,7 @@ def read(
     time_columns: TimeColumnsSpec = None,
 ) -> Any:
     share_cpus_in_worker()
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     time_columns = _time_spec(time_columns)
     if time_columns is not None:
@@ -607,7 +608,7 @@ def read_torch(
         from .utils import _normalize_row_slice
 
         start_row, num_rows = _normalize_row_slice(row_slice)
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     path, hdu = _localize_remote_table(
         path,
@@ -681,7 +682,7 @@ def scan_torch(
 ) -> Iterator[dict[str, Any]]:
     # Eager guard: a generator body would defer this until first next().
     share_cpus_in_worker()
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     _validate_scan_request(row_slice=row_slice, batch_size=batch_size, device=device)
     if where is not None:
@@ -754,7 +755,7 @@ def reader(
     share_cpus_in_worker()
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     time_columns = _time_spec(time_columns)
     time_header = _time_header(path, hdu) if time_columns is not None else None
     # A compressed table is decoded here, so the empty-result fallback below

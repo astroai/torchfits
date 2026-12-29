@@ -682,8 +682,10 @@ def schema(
     shape_cells: bool = False,
     time_columns: TimeColumnsSpec = None,
 ) -> Any:
+    from .._io_engine._hdu_lookup import table_path
     from .time_columns import check_spec
 
+    path = table_path(path, hdu)
     if check_spec(time_columns):
         # The schema table.read(..., time_columns=) returns: convert an
         # empty table of the stored schema with the HDU's time keywords.

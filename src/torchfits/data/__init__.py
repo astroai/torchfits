@@ -183,9 +183,11 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
     ) -> None:
         from .._decoded import check_layout
 
+        from .._io_engine._hdu_lookup import table_path
+
         self._return_label = _check_return_label(return_label, labels)
         self.cache_layout = check_layout(cache_layout)
-        self._source = str(path)
+        self._source = str(table_path(str(path), hdu))
         self._path, blocks = _table_cache_source(self._source, self.cache_layout)
         self.hdu = hdu
         if blocks is not None and not _blocks_cover(blocks, hdu, columns, where):

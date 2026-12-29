@@ -22,7 +22,7 @@ from torchfits import _posix
 from torchfits._compression import STREAMED, open_wrapped, sniff
 from torchfits._env import durable
 from .caches import invalidate_path_caches as _invalidate_io_path_caches
-from .paths import refuse_clobber_prefix
+from .paths import local_read_path, refuse_clobber_prefix
 
 
 _Change = TypeVar("_Change", bound=Callable[..., Any])
@@ -45,7 +45,7 @@ def one_change_at_a_time(change: _Change) -> _Change:
     @functools.wraps(change)
     def wait_and_change(path: Any, *args: Any, **kwargs: Any) -> Any:
         try:
-            name = os.path.realpath(path)
+            name = os.path.realpath(local_read_path(os.fspath(path)))
         except (TypeError, ValueError):
             return change(path, *args, **kwargs)  # which says what is wrong
         with _files_lock:

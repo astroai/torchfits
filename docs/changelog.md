@@ -106,6 +106,11 @@ that change.
   by its own longest text, so that `['x', 'y', 'zz']` after wider texts read as
   `['x y ', 'zz', '']`. A batch with another number of texts raises
   `ValueError`.
+- table: Refuse a file name that selects another HDU than hdu=
+
+  `delete_rows("cat.fits[T2]", 0)` deleted a row of HDU 1, and the reads and other
+  edits of tables took HDU 1, too. They raise `ValueError`, which says what to
+  pass. Threads that edit a file under several such names wait for each other.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

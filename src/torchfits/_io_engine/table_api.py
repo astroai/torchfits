@@ -8,7 +8,7 @@ from typing import Any, Callable, NamedTuple, Optional, Union
 import torch
 
 from .._posix import hold_over_fork
-from ._hdu_lookup import raise_hdu_index_error
+from ._hdu_lookup import raise_hdu_index_error, table_path
 from .paths import coerce_fits_path
 from .hdu_api import _resolve_hdu_index, autodetect_hdu
 from .device import move_table_columns
@@ -656,6 +656,7 @@ def read_table(
             "hdu must be a non-negative integer or EXTNAME string "
             "(not None/'auto'); pass an explicit table HDU"
         )
+    path = table_path(coerce_fits_path(path), hdu)
     if isinstance(hdu, int):
         if hdu < 0:
             raise_hdu_index_error(coerce_fits_path(path), hdu)

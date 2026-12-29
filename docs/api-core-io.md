@@ -580,7 +580,8 @@ TableHDURef(name='CAT', rows=3, cols=2)
 
 Paths may include a CFITSIO **image section** (`file.fits[10:100,20:200]`);
 existence checks use the base path before `[`. Use `hdu=` instead of
-`file.fits[1]`.
+`file.fits[1]`. A function that reads or changes a table raises `ValueError` when
+the name selects another HDU than `hdu=`.
 
 !!! warning "The open model is read-oriented"
     `TensorHDU.data` is a read-oriented `DataView`; `HDUList` has no
