@@ -200,6 +200,12 @@ that change.
   `DistributedSampler` downloaded files that nobody asked for, and with a cache
   smaller than the set the same file many times. Now the files of a batch are
   fetched together, and those after it only while items are read in order.
+- data: Fetch a file again that left the cache before a dataset read it
+
+  Iterable datasets, `FitsMultiBandDataset` and datasets with `cache_layout`
+  stopped with `FITSFileNotFoundError` when another worker or job had evicted
+  the file in between. Map-style image datasets already did this. A table
+  dataset also fetches its file again between two epochs.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

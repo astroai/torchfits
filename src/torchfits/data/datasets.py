@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import glob as _glob
 import os
 import random
@@ -426,8 +427,40 @@ def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
         if path == source or not is_remote_url(source):
             raise
         _store_forget(path)
-        dataset.__dict__.pop("_prefetch_mark", None)  # prefetch the window again
+        # What was fetched ahead can be gone as well: begin again, with few files.
+        dataset.__dict__.pop("_prefetch_mark", None)
         return load(_item_read_path(dataset, idx))
+
+
+def _read_again(
+    source: str,
+    read: Callable[[Callable[[], str]], _R],
+    find: Callable[[], str],
+    find_again: Callable[[], Callable[[], str]] | None = None,
+) -> _R:
+    """``read(find)``, where ``find()`` gives the local path of *source*, as
+    :func:`_read_item` does it: once more if the cached copy that it found
+    vanished or was cut short. ``find_again()`` is for a *find* that keeps its
+    answer."""
+    found: list[str | None] = []
+
+    def found_by() -> str:
+        found.append(None)
+        path = find()
+        found[-1] = path
+        return path
+
+    try:
+        return read(found_by)
+    except (FileNotFoundError, TruncatedFITSError):
+        if not is_remote_url(source):
+            raise
+        if found:
+            path = found[-1]
+            if path is None:
+                raise  # the server has no such file
+            _store_forget(path)
+        return read(find if find_again is None else find_again())
 
 
 def _label_tensor(value: Any) -> torch.Tensor:
@@ -563,8 +596,14 @@ def _decoded_entry(
     from torchfits import _decoded
     from torchfits._sources import redact_uri
 
+    def derive(find: Callable[[], str]) -> str:
+        entry = _decoded.resolve(
+            item, layout, cache_dir=cache_dir, fetch=lambda _item: find()
+        )
+        return str(entry)
+
     try:
-        return str(_decoded.resolve(item, layout, cache_dir=cache_dir, fetch=fetch))
+        return _read_again(item, derive, lambda: fetch(item))
     except (FileNotFoundError, PermissionError):
         raise
     except Exception as exc:
@@ -1555,6 +1594,22 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
         """The item from its read payload: ``transform`` applied, if any."""
         return payload if self.transform is None else self.transform(payload)
 
+    def _read(self, decoded: tuple[str, str] | None, find: Callable[[], str]) -> Any:
+        """One item, from its decoded cache entry or from the copy *find* gives."""
+        return _load_image_payload(
+            decoded[0] if decoded is not None else find(),
+            layout=decoded[1] if decoded is not None else None,
+            fallback=find if decoded is not None else None,
+            hdus=self.hdus,
+            ivar_hdus=self.ivar_hdus,
+            mask_hdus=self.mask_hdus,
+            device=self.device,
+            mmap=self.mmap,
+            add_channel_dim=self.add_channel_dim,
+            mask_is_dq=self.mask_is_dq,
+            bad_bits=self.bad_bits,
+        )
+
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
             self.files, self.rank, self.world_size, self._epoch, self.shuffle
@@ -1580,20 +1635,9 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
                 )
 
             decoded = _decoded_item(self, item, local)
-            payload = _load_image_payload(
-                decoded[0] if decoded is not None else local(),
-                layout=decoded[1] if decoded is not None else None,
-                fallback=local if decoded is not None else None,
-                hdus=self.hdus,
-                ivar_hdus=self.ivar_hdus,
-                mask_hdus=self.mask_hdus,
-                device=self.device,
-                mmap=self.mmap,
-                add_channel_dim=self.add_channel_dim,
-                mask_is_dq=self.mask_is_dq,
-                bad_bits=self.bad_bits,
+            payload = self._finish(
+                _read_again(item, functools.partial(self._read, decoded), local)
             )
-            payload = self._finish(payload)
             if sharded_labels is None:
                 yield payload
             else:
@@ -1990,6 +2034,13 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
             bad_bits=bad_bits,
         )
 
+    def _read(self, find: Callable[[], str]) -> Any:
+        """One item, from the local copy that *find* gives."""
+        reader, path = self._spec_reader, find()
+        if self.column is not None:
+            return reader._read_table_arm(path)
+        return reader._layout_arms(reader._read_image_arms(path))
+
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
             self.files, self.rank, self.world_size, self._epoch, self.shuffle
@@ -2007,15 +2058,11 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
             end = min(i + 1 + prefetch_window(), len(indices))
             ahead = [sharded_files[indices[j]] for j in range(max(i + 1, mark), end)]
             mark = max(mark, end)
-            path = _local_read_path(
-                sharded_files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
+            item = sharded_files[idx]
+            find = functools.partial(
+                _local_read_path, item, prefetch_ahead=ahead, cache_dir=self.cache_dir
             )
-            if self.column is not None:
-                payload = self._spec_reader._read_table_arm(path)
-            else:
-                payload = self._spec_reader._layout_arms(
-                    self._spec_reader._read_image_arms(path)
-                )
+            payload = _read_again(item, self._read, find)
             if self.transform is not None:
                 payload = self.transform(payload)
             if sharded_labels is None:

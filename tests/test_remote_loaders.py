@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import random
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,7 @@ from torch.utils.data import DistributedSampler, Subset
 
 import torchfits
 from _web import Web, image
+from torchfits import table
 from torchfits.data import (
     Band,
     FitsCubeDataset,
@@ -21,9 +24,12 @@ from torchfits.data import (
     FitsMultiBandDataset,
     FitsSpectrumDataset,
     FitsSpectrumIterableDataset,
+    FitsTableDataset,
+    FitsTableIterableDataset,
     make_loader,
     remote,
 )
+from torchfits.data import datasets, multiband
 
 
 @pytest.fixture
@@ -139,6 +145,22 @@ def test_the_files_of_every_kind_of_batch(web, kind):
     assert not web.log
 
 
+@pytest.mark.parametrize("together", [True, False])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_cache_that_is_too_small_for_a_batch(web, monkeypatch, kind, together):
+    """Another program can clean the cache at any time, too."""
+    web.files = _files_for(kind)
+    size = len(web.files["0.fits"])
+    monkeypatch.setenv("TORCHFITS_CACHE_MAX_BYTES", str(5 * size))
+    dataset = KINDS[kind]([web.url(f"{number}.fits") for number in range(60)])
+    if "streamed" in kind:
+        loader = make_loader(dataset, batch_size=12 if together else 1)
+    else:
+        loader = make_loader(dataset, batch_size=12 if together else 1, shuffle=False)
+    for _epoch in range(2):
+        assert sorted(_values(loader)) == list(range(60))
+
+
 def test_a_loader_in_order_fetches_the_next_files_ahead(web, urls):
     dataset = FitsImageDataset(urls, return_label=False)
     batches = iter(make_loader(dataset, batch_size=8, shuffle=False))
@@ -147,3 +169,54 @@ def test_a_loader_in_order_fetches_the_next_files_ahead(web, urls):
     assert {8, 9, 10, 11, 12} <= _files_of(web)
     assert _values(batches) == list(range(8, 60))
     assert all(web.asked(f"{number}.fits") == 1 for number in range(60))
+
+
+@pytest.mark.parametrize("together", [True, False])
+@pytest.mark.parametrize("damage", ["gone", "cut short"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_file_that_vanishes_before_it_is_read(
+    web, monkeypatch, kind, together, damage
+):
+    """As when another program, whose budget is used up, cleans the same cache."""
+    web.files = _files_for(kind)
+    find, seen = datasets._local_read_path, Counter()
+
+    def find_and_damage(url: str, **options: object) -> str:
+        path = find(url, **options)
+        number = int(url.split("/")[-1].removesuffix(".fits"))
+        if not seen[url] and number % 7 == 3:
+            seen[url] += 1
+            if damage == "gone":
+                Path(path).unlink(missing_ok=True)
+            else:
+                os.truncate(path, 2880)
+        return path
+
+    monkeypatch.setattr(datasets, "_local_read_path", find_and_damage)
+    monkeypatch.setattr(multiband, "_local_read_path", find_and_damage)
+    dataset = KINDS[kind]([web.url(f"{number}.fits") for number in range(30)])
+    options = {} if "streamed" in kind else {"shuffle": False}
+    loader = make_loader(dataset, batch_size=6 if together else 1, **options)
+    assert _values(loader) == list(range(30))
+    # What a file is decoded from can be here without a search for it.
+    assert kind == "blocks" or set(seen.values()) == {1}
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda url: FitsTableDataset(url, lazy=True, return_label=False),
+        lambda url: FitsTableIterableDataset(url, batch_size=50),
+    ],
+    ids=["rows", "stream"],
+)
+def test_a_table_that_vanishes_between_two_epochs(web, tmp_path, make):
+    table.write(str(tmp_path / "t.fits"), {"A": torch.arange(200)})
+    web.files["t.fits"] = (tmp_path / "t.fits").read_bytes()
+    dataset = make(web.url("t.fits"))
+    options = {"shuffle": False} if isinstance(dataset, FitsTableDataset) else {}
+    for _epoch in range(3):
+        batches = list(make_loader(dataset, batch_size=20, **options))
+        assert torch.cat([batch["A"] for batch in batches]).tolist() == [*range(200)]
+        for path in (tmp_path / "cache" / "remote").iterdir():
+            path.unlink()
