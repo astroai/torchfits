@@ -1153,12 +1153,14 @@ def tier_usage(tier: Tier) -> int:
     return total
 
 
-def remove_entry(entry: Path) -> bool:
+def remove_entry(entry: Path, *, unless_pinned: bool = False) -> bool:
     """Unlink *entry* and its sidecar if nobody holds its lock."""
     fd = _try_entry_lock(entry)
     if fd is None:
         return False
     try:
+        if unless_pinned and is_pinned(entry):
+            return False
         entry.unlink(missing_ok=True)
         sidecar_path(entry).unlink(missing_ok=True)
         with _verified_lock:
@@ -1194,7 +1196,8 @@ def evict(
             break
         if info.pinned or (keep is not None and info.path == keep):
             continue
-        if remove_entry(info.path):
+        # Somebody may have pinned it since the list was made.
+        if remove_entry(info.path, unless_pinned=True):
             count("remote_evictions")
             usage -= info.size
             freed += info.size
@@ -1240,6 +1243,8 @@ def is_pinned(entry: Path) -> bool:
 
 
 def set_pinned(entry: Path, pinned: bool) -> None:
+    """Say whether the budget may evict *entry*. This can come before the entry
+    itself, which keeps what is said here when it arrives."""
     with entry_lock(entry):
         meta = read_sidecar(entry)
         meta["pinned"] = bool(pinned)
@@ -1248,6 +1253,13 @@ def set_pinned(entry: Path, pinned: bool) -> None:
 
 # --------------------------------------------------------------------------
 # Fetch, validate, promote.
+
+
+def forget_missing(entry: Path) -> None:
+    """Remove the sidecar of an *entry* that is not there."""
+    with entry_lock(entry):
+        if not entry.is_file():
+            sidecar_path(entry).unlink(missing_ok=True)
 
 
 def _cleanup_partial(tmp: Path) -> None:

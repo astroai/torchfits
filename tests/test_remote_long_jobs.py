@@ -98,6 +98,29 @@ def test_connections_that_are_closed_by_now(web, monkeypatch):
 # --- the budget of the cache, and new versions ---------------------------------------
 
 
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("some_are_there", [False, True])
+def test_pinned_files_stay(web, monkeypatch, workers, some_are_there):
+    """They were pinned after they had arrived, and the next one evicted them."""
+    for number in range(24):
+        web.files[f"{number}.fits"] = image(number, 100)
+    urls = [web.url(f"{number}.fits") for number in range(24)]
+    if some_are_there:
+        torchfits.stage(urls[::3])
+    monkeypatch.setenv("TORCHFITS_CACHE_MAX_BYTES", "100000")  # two of them
+    names = torchfits.stage(urls, pin=True, workers=workers)
+    values = [int(torchfits.read(name)[0, 0]) for name in names]
+    assert values == list(range(24))
+    assert all(_cache_store.is_pinned(Path(name)) for name in names)
+
+
+def test_nothing_stays_of_a_pinned_file_that_does_not_arrive(web):
+    with pytest.raises(FileNotFoundError):
+        torchfits.stage(web.url("no.fits"), pin=True)
+    [folder] = [tier.root for tier in _cache_store.tiers()]
+    assert [name for name in os.listdir(folder) if not name.endswith(".lock")] == []
+
+
 def test_a_refresh_sees_every_change(web):
     """Also of a server that says nothing about versions."""
     web.has_etag = False

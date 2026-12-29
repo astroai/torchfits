@@ -417,6 +417,19 @@ def stage(
         if progress is not None:
             progress(event)
 
+    def pin_ahead(source: Any) -> None:
+        """Pin the entry before it is there: once it is, the budget could evict
+        it at any time, also for other files of this call."""
+        if pin:
+            entry = store.entry_path(source.cache_key, fast_root)
+            if not store.is_pinned(entry):
+                store.set_pinned(entry, True)
+
+    def unpin(source: Any) -> None:
+        """Nothing is pinned for a file that did not arrive."""
+        if pin and source is not None:
+            store.forget_missing(store.entry_path(source.cache_key, fast_root))
+
     def transfer(item: str) -> tuple[Path | None, bool, BaseException | None]:
         """The regular transfer (any thread): lock, fetch (with retries),
         promote; ``(path, fetched, error)`` for :func:`finish`."""
@@ -426,11 +439,13 @@ def stage(
         source: Any = None
         try:
             source = open_source(item)
+            pin_ahead(source)
             path, fetched = store.ensure(
                 source, cache_dir=root, refresh=refresh, progress=add_bytes
             )
         except Exception as exc:  # collected; raised after all transfers
             error = exc
+            unpin(source)
         finally:
             if source is not None:
                 source.release()
@@ -442,6 +457,7 @@ def stage(
         source: Any = None
         try:
             source = open_source(item)
+            pin_ahead(source)
             dest = store.entry_path(source.cache_key, fast_root)
             return source, store.fetch_small_locked(
                 source,
@@ -450,6 +466,7 @@ def stage(
                 fallback=lambda: store.fill(source, dest, progress=add_bytes),
             )
         except Exception as exc:  # collected; raised after all transfers
+            unpin(source)
             return source, exc
         finally:
             if source is not None:

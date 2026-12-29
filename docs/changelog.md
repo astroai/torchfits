@@ -184,6 +184,11 @@ that change.
   copy, and after a download that worked the file was no longer pinned. A file
   from a server that sends neither `ETag` nor `Last-Modified` is fetched again
   now: one of equal size counted as unchanged.
+- cache: Keep every file that `stage(pin=True)` fetches
+
+  With more files than the budget of the cache, a file could be evicted between
+  its arrival and its pin. `stage` then returned names of files that did not
+  exist.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
