@@ -246,6 +246,12 @@ that change.
 
   Only connections that broke later were tried again (`TORCHFITS_FETCH_RETRIES`),
   so one refusal by a busy server ended a read, a download or an epoch.
+- table: Keep all keywords of a column with it when `drop_columns` removes others
+
+  `TCNAMn`, `TRPOSn`, `TCRDEn`, `TCSYEn`, every keyword with the letter of a
+  second coordinate system (`TCTYPnA`), and `TUCDn`, `TCOMMn` and `TUTYPn` of
+  VizieR and STILTS kept their number, and were then about the next column.
+  `insert_column` left the last three behind, too.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
