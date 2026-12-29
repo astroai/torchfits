@@ -6,13 +6,14 @@ from __future__ import annotations
 import os
 import signal
 import time
+from pathlib import Path
 
 import pytest
 
 import torchfits
 from _web import image
 from torchfits import _cache_store, http_util
-from torchfits.data import remote
+from torchfits.data import FitsImageDataset, remote
 
 
 # --- downloads that begin again ------------------------------------------------------
@@ -92,3 +93,38 @@ def test_connections_that_are_closed_by_now(web, monkeypatch):
     torchfits.stage(urls[17:33])
     time.sleep(1.2)
     assert torchfits.read_header(urls[33])["NAXIS1"] == 40
+
+
+# --- the budget of the cache, and new versions ---------------------------------------
+
+
+def test_a_refresh_sees_every_change(web):
+    """Also of a server that says nothing about versions."""
+    web.has_etag = False
+    web.files["a.fits"] = image(1)
+    torchfits.stage(web.url("a.fits"))
+    web.files["a.fits"] = image(2)
+    [name] = torchfits.stage(web.url("a.fits"), refresh=True)
+    assert torchfits.read(name)[0, 0] == 2
+
+
+@pytest.mark.parametrize("has_tiers", [False, True])
+def test_a_refresh_keeps_the_copy_until_a_new_one_is_here(
+    web, tmp_path, monkeypatch, has_tiers
+):
+    """A server that fails in the middle once took the good copy, and the pin."""
+    if has_tiers:
+        monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", str(tmp_path / "local"))
+    monkeypatch.setenv("TORCHFITS_FETCH_RETRIES", "0")
+    web.files["a.fits"] = image(1)
+    [name] = torchfits.stage(web.url("a.fits"), pin=True)
+    web.files["a.fits"] = image(2)
+    web.cut = lambda path: 100
+    with pytest.raises(OSError, match="short download"):
+        torchfits.stage(web.url("a.fits"), refresh=True)
+    assert torchfits.read(name)[0, 0] == 1
+    assert FitsImageDataset(web.url("a.fits"), return_label=False)[0].flatten()[0] == 1
+    web.cut = lambda path: None
+    assert torchfits.stage(web.url("a.fits"), refresh=True)[0] == name
+    assert torchfits.read(name)[0, 0] == 2
+    assert _cache_store.is_pinned(Path(name))

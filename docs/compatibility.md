@@ -126,6 +126,8 @@ results differ:
 - A download that was cut begins again when the server has another version of the
   file by then. With a server that ignores `If-Range`, 1.4.1 could put the parts
   of two versions together.
+- `stage(refresh=True)` fetches a file again when its server sends neither `ETag`
+  nor `Last-Modified`. In 1.4.1, a new version of equal size was not noticed.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

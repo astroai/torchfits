@@ -178,6 +178,12 @@ that change.
   After a pause of some seconds, a download or a read of a URL could fail with
   "Remote end closed connection without response", because every try took the
   next old connection.
+- cache: Keep the copy and the pin of a file while a refresh fetches it
+
+  When the download failed, `stage(refresh=True)` had already removed the good
+  copy, and after a download that worked the file was no longer pinned. A file
+  from a server that sends neither `ETag` nor `Last-Modified` is fetched again
+  now: one of equal size counted as unchanged.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
