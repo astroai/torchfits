@@ -150,6 +150,8 @@ results differ:
   narrower tiles, and a `tile_shape=` with a longer side raises `ValueError`. Files
   that 1.4.1 wrote from such images can have wrong pixels, as can those of more than
   8192 columns whose two halves differ by much: write them again from their source.
+- `ZSCALE` and `ZZERO` in the header of a compressed image are left out, as `ZBLANK`
+  and the other cards that describe the tiles are.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

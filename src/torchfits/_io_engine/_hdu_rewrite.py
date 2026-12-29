@@ -426,6 +426,13 @@ def _strip_compression_cards(header: Header) -> Header:
     )
 
 
+def _without_tile_scale(header: Header) -> Header:
+    """*header* for a tile-compressed image: every reader multiplies all pixels
+    of one by its ZSCALE card and adds ZZERO. In other images they mean
+    nothing, and stay."""
+    return _filter_header_cards(header, frozenset({"ZSCALE", "ZZERO"}))
+
+
 # Cards that describe how the original pixels were stored (scaling, null
 # code, value range, checksums), stale once the data is replaced.
 _STORAGE_CARDS = (
@@ -561,6 +568,8 @@ def _write_hdus_with_optional_compression(
         )
         replay_header = _payload_replay_header(hdu_dict)
         if replay_header is not None:
+            replay_header = _without_tile_scale(replay_header)
+            hdu_dict["_replay"] = replay_header
             hdu_dict["header"] = _sanitize_header_for_compressed_write(replay_header)
         if algorithm and algorithm.upper() in {"P", "PLIO", "PLIO_1"}:
             d: Any = hdu_dict.get("data")

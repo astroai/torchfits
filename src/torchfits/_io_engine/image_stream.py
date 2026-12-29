@@ -497,6 +497,7 @@ class ImageWriter:
             _reject_plio_float,
             _reject_small_default_hcompress_tile,
             _sanitize_header_for_compressed_write,
+            _without_tile_scale,
         )
         from ..hdu import Header
         from ._tile_compression import integer_image_as_float, require_quantizable_image
@@ -548,6 +549,7 @@ class ImageWriter:
             integer_image_as_float(hdu_dict)
             proto = torch.empty((), dtype=torch.float32).expand(self._shape)
         replay = hdu_dict.get("_replay")
+        replay = _without_tile_scale(replay) if replay is not None else None
         replay = replay if replay is not None and replay.cards else None
         mapping = _sanitize_header_for_compressed_write(replay) if replay else None
         self._replay = replay

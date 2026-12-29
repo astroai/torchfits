@@ -284,6 +284,11 @@ that change.
   tiles of such images are narrower now, and a longer `tile_shape=` raises
   `ValueError`. Files of astropy with long tiles, which are right, are read
   right.
+- compress: Leave ZSCALE and ZZERO out of a compressed image
+
+  These cards hold for the pixels of all tiles. A header that had them, such
+  as `header={"ZSCALE": 2.0}`, made every reader multiply all pixels of the
+  compressed image by the value. Other images keep them.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
