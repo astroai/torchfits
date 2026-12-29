@@ -25,7 +25,7 @@ only. ``TORCHFITS_LOCAL_CACHE=off`` disables it.
 
 Safety. A transfer writes a partial file under an exclusive ``flock`` on the
 entry, so one process per node fetches and every other waits and then reuses
-the result; on the shared tier partial names carry the host name, so nodes
+the result; except in the local tier, partial names carry the host name, so nodes
 whose filesystem does not propagate ``flock`` never write one partial. A
 payload is promoted with an atomic rename only after it is proven complete
 (framing, FITS structure walk, ``DATASUM`` when present); a kill at any point
@@ -443,14 +443,14 @@ def partial_path(entry: Path) -> Path:
     """In-flight download file for *entry*.
 
     Shared canonical name under the cross-process lock so later processes
-    can resume an interrupted transfer (host-qualified on the shared tier,
-    whose filesystem may not carry ``flock`` between nodes); unique
-    per-attempt names where no lock primitive exists (no ``fcntl``, or a
-    filesystem that refuses ``flock``).
+    can resume an interrupted transfer. It has the name of the host, as the
+    filesystem may not carry ``flock`` between nodes, except in the node-local
+    tier. Unique per-attempt names where no lock primitive exists (no
+    ``fcntl``, or a filesystem that refuses ``flock``).
     """
     if _fcntl is not None and str(entry.parent) not in _lockless_dirs:
         tier = tier_of(entry)
-        if tier is not None and tier.kind == "shared" and _HOST_TOKEN:
+        if _HOST_TOKEN and (tier is None or tier.kind != "local"):
             return entry.with_suffix(entry.suffix + f".{_HOST_TOKEN}.partial")
         return entry.with_suffix(entry.suffix + ".partial")
     token = f"{os.getpid()}.{threading.get_ident():x}"
@@ -1304,6 +1304,16 @@ def _validate_payload(
     except FileNotFoundError:
         raise OSError(f"{shown}: download produced no file") from None
     with handle:
+        size = (
+            len(payload) if payload is not None else os.fstat(handle.fileno()).st_size
+        )
+        announced = result.version.size if result.version is not None else None
+        if result.framed and announced is not None and size != announced:
+            # Somebody else has written to it, too.
+            _cleanup_partial(tmp)
+            raise _base.TransientFetchError(
+                errno.EIO, f"{shown}: {size} bytes arrived instead of {announced}"
+            )
         head = handle.read(9)
         magic = head.startswith(FITS_PAYLOAD_MAGIC)
         plain = head.startswith(b"SIMPLE  =")
@@ -1315,9 +1325,6 @@ def _validate_payload(
                 f"{shown}: response is not a FITS file (no 'SIMPLE  =' "
                 "header or gzip/bzip2 signature); not cached"
             )
-        size = (
-            len(payload) if payload is not None else os.fstat(handle.fileno()).st_size
-        )
         try:
             if plain:
                 # One handle for the completeness walk and the DATASUMs.

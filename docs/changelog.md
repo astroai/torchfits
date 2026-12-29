@@ -476,6 +476,13 @@ that change.
   so each rank read all samples of an iterable dataset. A script under
   `sbatch --ntasks=4` without `srun` read a quarter of them, and all processes
   of `mpirun` in such a job read the same quarter.
+- cache: Write one download from two computers into two files
+
+  Two computers that staged the same file into one folder, with `stage(to=)` or a
+  dataset's `cache_dir=`, wrote into the same unfinished file if the file system
+  keeps locks to one computer, and what came of it could be taken for whole. Such a
+  file has the name of the computer now, as in the shared cache, and a file must
+  have the size that the server has named.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

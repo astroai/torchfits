@@ -125,7 +125,10 @@ with torchfits.stage(urls, to="/tmp/job", cleanup=True, progress=report) as stag
 
 In a multi-rank job every rank may call `stage()` on the same list: ranks on
 one node start at different offsets (`LOCAL_RANK`, `SLURM_LOCALID`), each
-file is fetched once per node, and the others wait for it and reuse it.
+file is fetched once per node, and the others wait for it and reuse it. With
+`cleanup=True`, the rank that has fetched a file removes it when its `with` block
+ends. Let all ranks come to that end together, so that none still reads the file:
+make `torch.distributed.barrier()` the last line of the block.
 
 `make_loader(ds, stage=True)` stages `ds.files` (pinned) before the first
 epoch and points the dataset at the local copies: remote URLs go to the cache
@@ -360,7 +363,7 @@ logging.getLogger("torchfits.cache").setLevel(logging.DEBUG)
 
 ## Integrity and failures
 
-A transfer writes `<entry>.partial` (host-qualified on the shared tier) under
+A transfer writes `<entry>.<host>.partial` (without the host in the local tier) under
 an exclusive `flock` on the entry, then promotes it with an atomic rename only
 once it is proven complete: the transfer length matched (Content-Length,
 Content-Range, object size, file size), every HDU its headers declare is
