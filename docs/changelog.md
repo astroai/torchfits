@@ -495,6 +495,11 @@ that change.
   computer that made room for its own files could remove a file from the shared
   folder before it had been copied. That was a `FileNotFoundError`, and in a
   DataLoader worker the end of the training.
+- data: Read an item again that another process has just fetched again
+
+  If a cached file was gone when a dataset opened it, and another process had
+  fetched it again a moment later, that was a `RuntimeError` and the end of the
+  training. Only a file that stayed away was read again.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

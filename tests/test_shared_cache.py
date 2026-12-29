@@ -17,9 +17,11 @@ import torchfits
 from _web import image, serve
 from torchfits import _cache_store as store
 from torchfits import _posix
+from torchfits._io_engine import _read_pipeline
 from torchfits._sources import base as source_base
 from torchfits._sources import fs
 from torchfits._sources.http import HttpSource
+from torchfits.data import FitsImageDataset, FitsImageIterableDataset, datasets
 from torchfits.data.remote import resolve_local_path
 
 NAME = "0" * 32 + ".fits"
@@ -205,3 +207,32 @@ def test_the_shared_file_goes_before_it_has_been_copied(
     assert path.parent == tmp_path / "local"
     assert path.read_bytes() == web.files["3.fits"]
     assert len(copies) == web.asked("3.fits") == 1 + is_there
+
+
+@pytest.mark.parametrize("kind", [FitsImageDataset, FitsImageIterableDataset])
+def test_a_file_that_is_back_when_the_error_is_explained(
+    web, shared, monkeypatch, kind
+):
+    """It was gone when it was to be opened, and another process fetched it again a moment
+    later. That was a RuntimeError, which ended the training."""
+    explain, reads = _read_pipeline.raise_lookup_failure, []
+    find = datasets._local_read_path
+
+    def goes(path, **options):
+        found = find(path, **options)
+        reads.append(found)
+        if len(reads) == 1:
+            os.rename(found, found + ".away")
+        return found
+
+    def comes_back(path, *args, **options):
+        if os.path.exists(f"{path}.away"):
+            os.rename(f"{path}.away", path)
+        return explain(path, *args, **options)
+
+    monkeypatch.setattr(datasets, "_local_read_path", goes)
+    monkeypatch.setattr(_read_pipeline, "raise_lookup_failure", comes_back)
+    items = kind([web.url("3.fits")])
+    item = items[0] if kind is FitsImageDataset else next(iter(items))
+    image = item[0] if isinstance(item, tuple) else item
+    assert float(image[0, 0, 0]) == 3.0 and len(reads) == 2

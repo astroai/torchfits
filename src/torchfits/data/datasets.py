@@ -441,6 +441,14 @@ def _fetch_batch(dataset: Any, sources: Sequence[str]) -> None:
 _R = TypeVar("_R")
 
 
+def _was_gone(exc: Exception) -> bool:
+    """Whether a file was not there, or was cut short. If another process had written it
+    again before the error was explained, it still is the one of CFITSIO."""
+    return isinstance(exc, (FileNotFoundError, TruncatedFITSError)) or (
+        "failed to find or open the following file" in str(exc)
+    )
+
+
 def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
     """``load(local path of item idx)``, resolving a remote item once more if
     its cached copy vanished in between (evicted or removed by another
@@ -454,9 +462,9 @@ def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
     path = _item_read_path(dataset, idx, quiet=True)
     try:
         return load(path)
-    except (FileNotFoundError, TruncatedFITSError):
+    except (OSError, RuntimeError) as exc:
         source = dataset.files[idx]
-        if path == source or not is_remote_url(source):
+        if path == source or not (_was_gone(exc) and is_remote_url(source)):
             raise
         _store_forget(path)
         # What was fetched ahead can be gone as well: begin again, with few files.
@@ -484,8 +492,8 @@ def _read_again(
 
     try:
         return read(found_by)
-    except (FileNotFoundError, TruncatedFITSError):
-        if not is_remote_url(source):
+    except (OSError, RuntimeError) as exc:
+        if not (_was_gone(exc) and is_remote_url(source)):
             raise
         if found:
             path = found[-1]
