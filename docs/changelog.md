@@ -155,6 +155,10 @@ that change.
 
   `append_rows`, `insert_rows` and `update_rows` stored -1 as 255 in columns of
   larger integers and of floating-point numbers, and in ASCII tables.
+- table: Keep large unsigned integers beside small ones in added lists
+
+  `append_rows` and its relatives rounded `[2**63 + 1, 3]` in a variable-length
+  column.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

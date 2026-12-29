@@ -120,3 +120,24 @@ def test_cells_of_several_axes_with_a_null(tmp_path, dtype):
     table.append_rows(path, given)
     got = table.read(path, shape_cells=True)["v"].to_pylist()
     assert got == [[[0, 1], [2, 3]], rows[0], [[None, None], [None, None]]]
+
+
+@pytest.mark.parametrize("change", ["append", "insert", "update"])
+def test_large_unsigned_integers_beside_small_ones(tmp_path, change):
+    """NumPy makes floating-point numbers of ``[2**63 + 1, 3]``."""
+    path = str(tmp_path / "t.fits")
+    old, rows = [[1], [2, 3]], [[2**63 + 1, 3], [3]]
+    table.write(path, {"v": [np.array(cell, "u8") for cell in old]})
+    if change == "append":
+        table.append_rows(path, {"v": rows})
+        wanted = old + rows
+    elif change == "insert":
+        table.insert_rows(path, {"v": rows}, row=1)
+        wanted = [old[0], *rows, old[1]]
+    else:
+        table.update_rows(path, {"v": rows}, slice(0, 2))
+        wanted = rows
+    assert table.read(path)["v"].to_pylist() == wanted
+    with pytest.raises(ValueError, match="integers run from -1 to"):
+        table.append_rows(path, {"v": [[2**64 - 1, -1]]})
+    assert table.read(path)["v"].to_pylist() == wanted

@@ -23,6 +23,7 @@ from .._int_codes import (
     OFFSET_CONVENTION,
     ascii_integer_storage,
     exact_integer_dtype,
+    exact_integers,
 )
 from .._native_arrays import plain_tensor
 from .._io_engine.caches import invalidate_path_caches as _invalidate_path_caches
@@ -1673,6 +1674,9 @@ def _coerce_table_vla_values(
                     arr = np.asarray(item, dtype=dtype)
             except ValueError:  # a ragged nested cell
                 raise cell_shape_error(name, index, None) from None
+            if isinstance(item, (list, tuple)):
+                # ([2**63 + 1, 3] is float64 to NumPy, and was rounded.)
+                arr = exact_integers(item, arr, name)
             if arr.dtype == np.object_ and arr.ndim:
                 raise cell_shape_error(name, index, None)
         if arr.ndim > 1:
