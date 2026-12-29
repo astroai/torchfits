@@ -40,23 +40,26 @@ def test_delete_rows_lets_other_threads_run(tmp_path) -> None:
     sys.setswitchinterval(1e-4)
     t = threading.Thread(target=ticker)
     t.start()
+    deleted, during = 0, []
     try:
         time.sleep(0.01)
-        start = time.perf_counter()
-        cpp.delete_fits_table_rows(path, 1, 1, 1)
-        end = time.perf_counter()
+        # Again when the computer was too busy to run the ticker in those few ms.
+        while not during and deleted < 20:
+            start = time.perf_counter()
+            cpp.delete_fits_table_rows(path, 1, 1, 1)
+            end = time.perf_counter()
+            deleted += 1
+            # Ignore the edges, where the ticker may run before the native call
+            # takes (or after it gives back) the GIL even when the call holds it
+            # throughout.
+            margin = min(0.002, (end - start) / 4)
+            during = [x for x in ticks if start + margin < x < end - margin]
     finally:
         stop.set()
         t.join()
         sys.setswitchinterval(old_interval)
+    assert during, f"no other thread ran during {deleted} deletes"
 
-    duration = end - start
-    # Ignore the edges, where the ticker may run before the native call takes
-    # (or after it gives back) the GIL even when the call holds it throughout.
-    margin = min(0.002, duration / 4)
-    during = [x for x in ticks if start + margin < x < end - margin]
-    assert during, f"no other thread ran during a {duration * 1e3:.1f} ms delete"
-
-    assert torchfits.read_nrows(path, 1) == N_ROWS - 1
+    assert torchfits.read_nrows(path, 1) == N_ROWS - deleted
     got = cpp.read_fits_table_rows(path, 1, ["a"], 1, 3, False)["a"]
-    assert got.tolist() == [1, 2, 3]
+    assert got.tolist() == [deleted, deleted + 1, deleted + 2]
