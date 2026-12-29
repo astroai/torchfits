@@ -298,6 +298,20 @@ _VLA_NULL_CELL_DTYPES = {
 }
 
 
+def _integer_objects(value: Any) -> Any:
+    """An array of Python integers as a list, which gets the type that holds them
+    (NumPy makes float64 of those beyond ``int64``). Any other value unchanged."""
+    import numpy as np
+
+    if not isinstance(value, np.ndarray) or value.dtype != np.object_:
+        return value
+    if value.ndim != 1 or not len(value):
+        return value
+    if not all(isinstance(cell, (int, np.integer)) for cell in value):
+        return value
+    return value.tolist()
+
+
 def column_write_cells(name: str, value: Any) -> Any:
     """A column write's *value* as the cells the writes take: a pandas or
     polars Series as NumPy (nulls masked, booleans with nulls logical
@@ -312,7 +326,7 @@ def column_write_cells(name: str, value: Any) -> Any:
         refuse_rounded_lists(name, value)
         return _frame_column(value)
     if not module.startswith("pyarrow"):
-        return value
+        return _integer_objects(value)
     import pyarrow as pa
 
     from ._cell_shape import plain_arrow

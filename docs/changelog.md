@@ -343,6 +343,10 @@ that change.
   Parquet files) became the last category of the table with `table.write` and
   `table.writer`, in columns of texts and of numbers. Columns of runs, string
   views and binary values of a fixed size can be written, too.
+- table: Keep large integers that insert_column gets as Python objects
+
+  An array of objects with integers beyond `int64` became a rounded `float64`
+  column.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
