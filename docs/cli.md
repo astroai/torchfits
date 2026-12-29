@@ -766,6 +766,8 @@ from the shell. Supported names are `AffineTransform`, `ArcsinhStretch`,
 `MinMaxNormalize`, `PercentileClipNormalize`, `RobustNormalize`, `SigmaClip`,
 `SigmaNormalize`, `SqrtStretch`, and `ZScaleNormalize`. Constructor values after `:` are parsed as booleans,
 integers, floats, or strings; duplicate and unknown names are usage errors.
+Without `-e`, the first image of the file is taken; an image without pixels is an
+error.
 
 ```bash
 # Apply Arcsinh stretch

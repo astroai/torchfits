@@ -169,6 +169,9 @@ results differ:
   unit, time scale, reference date or place on the sky than in the first table. 1.4.1
   put mJy behind Jy without a word. `convert -e 0` of a file whose primary HDU has no
   data is an error, too, and no longer an empty table.
+- `torchfits transform` without `-e` takes the first image of the file, as a compressed
+  file has nothing in HDU 0. An image without pixels is an error. 1.4.1 wrote an empty
+  image.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

@@ -352,6 +352,10 @@ that change.
   `torchfits convert a.fits b.fits all.fits` put fluxes in mJy behind fluxes in
   Jy, and times behind those of another reference date. It names the column now.
   An HDU without a table, as with `-e 0`, is an error and no longer an empty file.
+- cli: Transform the first image of a file
+
+  `torchfits transform image.fits.fz` took the empty primary HDU and wrote an image
+  without pixels.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
