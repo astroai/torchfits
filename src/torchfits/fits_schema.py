@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 import functools
+import math
 import re
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -92,6 +93,59 @@ def _parse_tform_text(raw: str) -> TformInfo:
         return TformInfo(tform=text, repeat=repeat, vla=False, code=code)
 
     return TformInfo(tform=text, repeat=1, vla=False, code=None)
+
+
+_TDIM_RE = re.compile(r"^\s*\(\s*(\d+(?:\s*,\s*\d+)*)\s*\)\s*$")
+_TEXTS_TFORM_RE = re.compile(r"^\d+\s*A\s*(\d+)$")
+
+
+def parse_tdim(tdim: Any) -> tuple[int, ...] | None:
+    """``'(a,b,c)'`` -> ``(a, b, c)`` (FITS order), or None when malformed."""
+    if tdim is None:
+        return None
+    match = _TDIM_RE.match(str(tdim))
+    if match is None:
+        return None
+    dims = tuple(int(part) for part in match.group(1).split(","))
+    if any(dim <= 0 for dim in dims):
+        return None
+    return dims
+
+
+def text_width(tform: Any, tdim: Any = None) -> int | None:
+    """The width of each text in a character column with several of them in a
+    cell: the first axis of its ``TDIM``, or the 4 of a ``TFORM`` such as
+    ``12A4``. None for a column of one text per cell, and any other.
+
+    A ``TDIM`` of less than the whole cell leaves its last characters
+    undefined (FITS 4.0, 7.3.2)."""
+    info = parse_tform(tform)
+    if info.code != "A" or info.vla:
+        return None
+    dims = parse_tdim(tdim)
+    match = _TEXTS_TFORM_RE.match(info.tform)
+    width = int(match.group(1)) if match else 0
+    if dims is not None and len(dims) > 1 and math.prod(dims) <= info.repeat:
+        width = dims[0]
+    return width if 0 < width < info.repeat and info.repeat % width == 0 else None
+
+
+def tform_of_texts(tform: str, tdim: Any = None) -> str:
+    """*tform*, as ``12A4`` for a character column with texts of 4 characters
+    in a cell (:func:`text_width`)."""
+    width = text_width(tform, tdim)
+    return tform if width is None else f"{parse_tform(tform).repeat}A{width}"
+
+
+def text_widths(
+    header: Mapping[str, Any] | None, selected: set[str] | None = None
+) -> dict[str, int]:
+    """``{column: text_width}`` of the columns that have one."""
+    widths = {
+        col.name: text_width(col.tform, col.tdim)
+        for col in iter_table_columns(header or {}, selected=selected)
+    }
+    return {name: width for name, width in widths.items() if width is not None}
 
 
 def tform_code_and_repeat(tform: Any) -> tuple[str, int] | None:

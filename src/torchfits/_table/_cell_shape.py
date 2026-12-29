@@ -12,31 +12,17 @@ A string (``A``) column's ``TDIM = '(w,a,b)'`` describes an ``(b, a)``
 array of strings of ``w`` characters each: with ``shape_cells=True`` it reads
 as nested lists of strings (Arrow) or a ``(nrows, b, a, w)`` ``uint8`` tensor,
 and an ``(nrows, b, a)`` array of strings is written as ``TFORM = 'n A'`` with
-that ``TDIM``. Without ``shape_cells`` it stays one string per row.
+that ``TDIM``. Without ``shape_cells`` it stays one string per row, with each
+of the strings filled up with blanks to its ``w`` characters.
 """
 
 from __future__ import annotations
 
 import math
-import re
 from typing import Any, Mapping, Optional
 
 from .. import fits_schema
-
-_TDIM_RE = re.compile(r"^\s*\(\s*(\d+(?:\s*,\s*\d+)*)\s*\)\s*$")
-
-
-def parse_tdim(tdim: Any) -> Optional[tuple[int, ...]]:
-    """``'(a,b,c)'`` -> ``(a, b, c)`` (FITS order), or None when malformed."""
-    if tdim is None:
-        return None
-    match = _TDIM_RE.match(str(tdim))
-    if match is None:
-        return None
-    dims = tuple(int(part) for part in match.group(1).split(","))
-    if any(dim <= 0 for dim in dims):
-        return None
-    return dims
+from ..fits_schema import parse_tdim
 
 
 def tdim_for_cell_shape(shape: tuple[int, ...]) -> str:
@@ -158,6 +144,22 @@ def _decode_binary_array(pa: Any, arr: Any, encoding: str, strip: bool) -> Any:
     return _decode_uint8_matrix_to_arrow(
         pa, _uint8_rows(pa, arr, width), encoding, strip
     )
+
+
+def fill_texts(matrix: Any, width: int) -> Any:
+    """*matrix*, a row of bytes for each cell, with every text of *width* bytes
+    filled up with blanks from its first NUL on.
+
+    A NUL ends a text (FITS 4.0, 7.3.3.1). Astropy and fitsio pad with it, and
+    the first one ended the whole cell.
+    """
+    import numpy as np
+
+    texts = matrix.reshape(-1, width)
+    ended = np.logical_or.accumulate(texts == 0, axis=1)
+    if not ended.any():
+        return matrix
+    return np.where(ended, np.uint8(32), texts).reshape(matrix.shape)
 
 
 def _nested_type(pa: Any, value_type: Any, shape: tuple[int, ...]) -> Any:

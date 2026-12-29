@@ -367,12 +367,14 @@ class TableHDURef:
                 f"Column '{name}' is not a uint8 (rows,width) encoded string column"
             )
         from .._string_decode import DecodeSpec, decode_byte_tensor
+        from ..fits_schema import text_widths
 
         return decode_byte_tensor(
             value,
             encoding=DecodeSpec(encoding, decode_errors),
             strip=strip,
             column=name,
+            width_of_texts=text_widths(self.header, {name}).get(name),
         )
 
     def get_vla_column(self, name: str) -> List[Tensor]:

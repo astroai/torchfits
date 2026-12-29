@@ -225,7 +225,8 @@ def _column_tforms_for_decode(
     selected_columns: Optional[set[str]],
     header: Any = None,
 ) -> dict[str, str]:
-    """Delegates to fits_schema for TFORM lookup."""
+    """``{name: TFORM}``, as ``12A4`` for texts of 4 characters
+    (``tform_of_texts``)."""
     if header is None:
         import torchfits
 
@@ -237,7 +238,7 @@ def _column_tforms_for_decode(
             return {}
     out: dict[str, str] = {}
     for col in fits_schema.iter_table_columns(header, selected=selected_columns):
-        out[col.name] = col.tform
+        out[col.name] = fits_schema.tform_of_texts(col.tform, col.tdim)
     return out
 
 

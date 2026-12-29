@@ -39,7 +39,9 @@ def _is_sequence_cell(value: Any) -> bool:
     return isinstance(value, (list, tuple)) or hasattr(value, "ndim")
 
 
-def _predicate_array(value: Any, text: bool = True) -> Any:
+def _predicate_array(
+    value: Any, text: bool = True, width_of_texts: Optional[int] = None
+) -> Any:
     """The array a ``where`` predicate may compare a column against.
 
     Returns ``None`` when the grammar has nothing to compare: a vector (TDIM)
@@ -47,7 +49,8 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
     scalars. A packed FITS string column is a ``(rows, width)`` uint8 tensor,
     which ``pyarrow.array`` rejects, so it is decoded to text and a predicate
     sees the same strings the file holds. ``text=False`` (the header says the
-    column is not a string, e.g. ``2B``) keeps a uint8 column as bytes.
+    column is not a string, e.g. ``2B``) keeps a uint8 column as bytes;
+    *width_of_texts* is its ``fits_schema.text_width``.
     """
     import numpy as np
 
@@ -63,7 +66,7 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
             from .._string_decode import decode_byte_tensor
 
             return np.asarray(
-                decode_byte_tensor(tensor, encoding="ascii", strip=True),
+                decode_byte_tensor(tensor, strip=True, width_of_texts=width_of_texts),
                 dtype=object,
             )
         arr: Any = tensor.numpy()
@@ -73,7 +76,9 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
             from .._string_decode import decode_byte_tensor
 
             return np.asarray(
-                decode_byte_tensor(torch.as_tensor(arr), encoding="ascii", strip=True),
+                decode_byte_tensor(
+                    torch.as_tensor(arr), strip=True, width_of_texts=width_of_texts
+                ),
                 dtype=object,
             )
     if arr.ndim == 2 and arr.shape[1] == 1:
@@ -301,12 +306,14 @@ class TableHDU:
 
         # Numpy-free decode via shared helper.
         from .._string_decode import DecodeSpec, decode_byte_tensor
+        from ..fits_schema import text_widths
 
         return decode_byte_tensor(
             value,
             encoding=DecodeSpec(encoding, decode_errors),
             strip=strip,
             column=name,
+            width_of_texts=text_widths(self.header, {name}).get(name),
         )
 
     # ⚡ Bolt: Cache row count extraction to prevent scanning all column tensors
@@ -400,7 +407,11 @@ class TableHDU:
             return self
 
         from .._where import parse_where_expression, where_columns_from_ast
-        from ..fits_schema import column_null_sentinel_map, iter_table_columns
+        from ..fits_schema import (
+            column_null_sentinel_map,
+            iter_table_columns,
+            text_width,
+        )
 
         # Compare what table.read(where=...) compares: only the named
         # columns (a complex column elsewhere has no Arrow type), a uint8
@@ -428,7 +439,8 @@ class TableHDU:
                 continue
             col = described.get(str(name))
             text = col is None or col.tform_info.is_string
-            comparable = _predicate_array(value, text=text)
+            width = None if col is None else text_width(col.tform, col.tdim)
+            comparable = _predicate_array(value, text=text, width_of_texts=width)
             if comparable is not None:
                 eval_locals[str(name)] = comparable
 
@@ -846,6 +858,9 @@ class TableHDU:
             if hasattr(self, "_raw_data")
             else self.to_tensor_dict()
         )
+        from ..fits_schema import text_widths
+
+        widths = text_widths(self.header)
         for name in self.string_columns:
             value = payload.get(name)
             if (
@@ -855,8 +870,14 @@ class TableHDU:
             ):
                 from .._string_decode import decode_byte_tensor
 
+                # (The blanks at the end belong to the last of several texts:
+                # without them the column got too narrow for its TDIM.)
                 payload[name] = decode_byte_tensor(
-                    value, encoding="ascii", strip=True, column=name
+                    value,
+                    encoding="ascii",
+                    strip=name not in widths,
+                    column=name,
+                    width_of_texts=widths.get(name),
                 )
 
         from .._io_engine._write_helpers import _fold_key_comments

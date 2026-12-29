@@ -47,6 +47,8 @@ else:
     torch = LazyModule("torch")
 
 from ..fits_schema import (
+    text_width,
+    tform_of_texts,
     _ASCII_INTEGER_TNULL_RE,
     _COLUMN_CARD_RE,
     _free_column_name,
@@ -433,7 +435,7 @@ def _without_unfit_column_cards(
             dropped |= unfit
     if not tdims and not dropped and not integers:
         return header
-    from .._table._cell_shape import parse_tdim
+    from ..fits_schema import parse_tdim
 
     for index, (name, value) in enumerate(data.items(), start=1):
         key = f"TDIM{index}"
@@ -920,6 +922,7 @@ def _preserved_table_tform_cards(
                 *(f"TTYPE{i}" for i in range(1, ncols + 1)),
                 *(f"TFORM{i}" for i in range(1, ncols + 1)),
                 *(f"ZFORM{i}" for i in range(1, ncols + 1)),
+                *(f"TDIM{i}" for i in range(1, ncols + 1)),
             }
         ),
     )
@@ -966,8 +969,9 @@ def _preserved_table_tform_cards(
                     # relabels a layout, so the caller lays them down as
                     # fixed-width strings (_char_matrices_as_strings).
                     keep = True
-                    if not s_rest and s_repeat > 0:
-                        formats[str(name)] = str(tform).strip()
+                    layout = _character_format(tform, given.get(f"TDIM{i}"))
+                    if layout is not None and s_repeat > 0:
+                        formats[str(name)] = layout
                 elif (
                     ascii_source
                     and s_code == "A"
@@ -1027,8 +1031,13 @@ def _char_matrices_as_strings(
     file stored its strings as byte vectors. The writer takes printable
     ASCII only (NUL padding ends a cell): a matrix holding other bytes stays
     one and loses its format (it is laid down as 'wB', its bytes kept).
+    A format such as '12A4' (``fits_schema.tform_of_texts``) is a cell of
+    several texts, each with its own padding: they are filled up with blanks,
+    and the format comes back as '12A'.
     """
     import numpy as np
+
+    from .._table._cell_shape import fill_texts
 
     data = dict(prepared_data)
     kept = dict(formats)
@@ -1047,6 +1056,11 @@ def _char_matrices_as_strings(
         )
         if arr.dtype != np.uint8:
             continue
+        each = text_width(tform)
+        if each is not None:
+            kept[name] = f"{parsed[0]}A"
+            if arr.shape[1] % each == 0:
+                arr = fill_texts(arr, each)
         # A cell ends at its last non-NUL byte; the NULs after it are padding.
         text = np.flip(
             np.logical_or.accumulate(np.flip(arr != 0, axis=1), axis=1), axis=1
@@ -1063,13 +1077,16 @@ def _char_matrices_as_strings(
 _CHARACTER_TFORM_RE = re.compile(r"\s*(\d*)\s*[Aa](\d*)\s*")
 
 
-def _character_width(tform: Any) -> Optional[int]:
-    """The width of a fixed character format, a binary ``wA`` or an ASCII
-    ``Aw``; None for any other format."""
+def _character_format(tform: Any, tdim: Any = None) -> Optional[str]:
+    """A fixed character format, a binary ``wA`` or an ASCII ``Aw``, as ``wA``,
+    or as ``12A4`` for texts of 4 characters (``fits_schema.tform_of_texts``);
+    None for any other format."""
     match = None if tform is None else _CHARACTER_TFORM_RE.fullmatch(str(tform))
-    if match is None or (match.group(1) and match.group(2)):
+    if match is None:
         return None
-    return int(match.group(1) or match.group(2) or 1)
+    if match.group(1) and match.group(2):
+        return None if text_width(tform, tdim) is None else tform_of_texts(tform, tdim)
+    return tform_of_texts(f"{int(match.group(1) or match.group(2) or 1)}A", tdim)
 
 
 def text_bytes_for_format(value: Any, tform: Any) -> Any:
@@ -1078,10 +1095,10 @@ def text_bytes_for_format(value: Any, tform: Any) -> Any:
     writes and row mutations take it; else *value*."""
     if getattr(value, "ndim", 0) != 2 or dtype_name(value) != "uint8":
         return value
-    width = _character_width(tform)
-    if width is None:
+    layout = _character_format(tform)
+    if layout is None:
         return value
-    return _char_matrices_as_strings({"v": value}, {"v": f"{width}A"})[0]["v"]
+    return _char_matrices_as_strings({"v": value}, {"v": layout})[0]["v"]
 
 
 def text_byte_formats(
@@ -1103,14 +1120,21 @@ def text_byte_formats(
             candidates[index] = str(name)
     if not candidates:
         return {}
-    keys = frozenset(f"TFORM{index}" for index in candidates)
+    keys = frozenset(
+        f"{key}{index}" for key in ("TFORM", "TDIM") for index in candidates
+    )
     cards = written_values(_as_card_header(header), keys) if header else {}
     formats: Dict[str, str] = {}
     for index, name in candidates.items():
-        fmt = _schema_format((schema or {}).get(name))
-        width = _character_width(cards.get(f"TFORM{index}") if fmt is None else fmt)
-        if width is not None:
-            formats[names[index - 1]] = f"{width}A"
+        meta = (schema or {}).get(name)
+        fmt = _schema_format(meta)
+        dim = (meta.get("dim") or meta.get("tdim")) if isinstance(meta, dict) else None
+        layout = _character_format(
+            cards.get(f"TFORM{index}") if fmt is None else fmt,
+            dim or cards.get(f"TDIM{index}"),
+        )
+        if layout is not None:
+            formats[names[index - 1]] = layout
     return formats
 
 

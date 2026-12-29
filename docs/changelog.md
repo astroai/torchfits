@@ -88,6 +88,12 @@ that change.
 
   None of the columns could be read when one of them had a width of 0, as in
   `TFORM3 = '0E'`.
+- table: Read and copy every text of a cell that holds several
+
+  A string column with `TDIMn = '(4,3)'`, as Astropy and fitsio write it, gave
+  only the first text of each cell, also to `where=`. It gives all of them in
+  one string now, each filled up with blanks. Such a column was copied as
+  bytes, and a change of any column of its table failed.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

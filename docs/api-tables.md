@@ -384,18 +384,18 @@ is the column's repeat count.
 
 **String arrays.** On a string (`A`) column, `TDIM = '(w,a,b)'` describes a
 `(b, a)` array of strings of `w` characters each. By default the column
-reads as one string per row (the elements back to back, blank padded). With
-`shape_cells=True`:
+reads as one string per row: the elements back to back, each filled up with
+blanks to its `w` characters (`['ab', 'cdef']` of width 4 is `'ab  cdef'`). A
+`where=` compares this string. With `shape_cells=True`:
 
 | Call | `TDIM = '(5,2)'`, `TFORM = '10A'` |
 |---|---|
 | `read_torch`, `scan_torch` | `uint8` tensor of shape `(N, 2, 5)` (the raw bytes) |
 | `read`, `scan`, `reader`, `schema` | `FixedSizeList<string>[2]`; each element decoded and stripped like a string cell (`FixedSizeList<fixed_size_binary[5]>[2]` with `decode_bytes=False`) |
 
-Elements are cut from the raw bytes, so NUL-padded elements (astropy writes
-them) read whole. A `where=` that compares a string column decodes the rows
-first; then an element after an ASCII NUL inside the row is lost, as in a
-plain string read.
+An ASCII NUL ends its element, not the row: astropy and fitsio fill short
+elements up with NULs. The same holds for a format such as `TFORM = '10A5'`
+without a `TDIM`, which `shape_cells=True` leaves as one string per row.
 
 Writing works the other way round, with no option: a column of shape
 `(N, d1, d2, ...)` -- numpy or torch, a nested Arrow `FixedSizeList`, an

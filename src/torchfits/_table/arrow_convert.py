@@ -12,7 +12,8 @@ if TYPE_CHECKING:
 
 from .._native_arrays import plain_tensor  # noqa: E402
 from .._table.utils import _fits_tform_is_bit, _require_pyarrow  # noqa: E402
-from ..fits_schema import parse_tform  # noqa: E402
+from ..fits_schema import parse_tform, text_width  # noqa: E402
+from ._cell_shape import fill_texts  # noqa: E402
 
 # Dtypes supported by the torch buffer-protocol fast path. Tensor values keep
 # their explicit torch boundary; raw native columns use the string map below.
@@ -423,6 +424,9 @@ def _numpy_to_arrow_array(
                 # strings/bytes contract; numeric byte ('B') vectors fall
                 # through to the generic vector mapping below so the data
                 # path agrees with the schema (FixedSizeList<uint8>[w]).
+                width = text_width(fits_tform) if decode_bytes else None
+                if width is not None and arr.shape[1] % width == 0:
+                    arr = fill_texts(arr, width)
                 return (
                     _decode_uint8_matrix_to_arrow(pa, arr, encoding, strip)
                     if decode_bytes

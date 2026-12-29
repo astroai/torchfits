@@ -90,6 +90,10 @@ results differ:
 - A table that has a column without elements (`TFORMn = '0A'`) can be read. That
   column is an `(n, 0)` tensor, or empty strings or lists in Arrow. 1.4.1 raised an
   error for every read of the table, also for its other columns.
+- A string column with several texts in each cell (`TFORMn = '12A'` with
+  `TDIMn = '(4,3)'`), as astropy and fitsio write it, reads as all its texts in
+  one string, each filled up with blanks: `'ab  cdefg'`. 1.4.1 returned only the
+  first text, `'ab'`, also to `where=`.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
