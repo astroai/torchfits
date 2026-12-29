@@ -424,6 +424,11 @@ that change.
   Cards such as `TPCn_k`, `TCDn_k`, `TPVn_m`, `1CTYPn`, `LONPn` and `RADEn` stayed at the
   number that they had when columns were dropped, inserted or written in another
   order, so that an event list had other places on the sky.
+- table: Keep texts of any length when a table is written again
+
+  A column with the format `PA` or `QA` became one of bytes (`PB`) when an open table, or
+  one with the header that it was read with, was written. Without rows, such columns
+  and lists of numbers became `D`.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

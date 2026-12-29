@@ -1139,20 +1139,26 @@ class _StreamTableWriter(TableWriter):
         if self._text_formats is None:
             self._text_formats = {}
             if any(
-                getattr(value, "ndim", 0) == 2 and dtype_name(value) == "uint8"
+                isinstance(value, list)
+                or (getattr(value, "ndim", 0) == 2 and dtype_name(value) == "uint8")
                 for value in cols.values()
             ):
                 # (Only then: _begin names the header's columns once.)
                 from .._io_engine._write_helpers import (
                     _aligned_table_header,
+                    long_texts,
                     text_byte_formats,
                 )
 
-                self._text_formats = text_byte_formats(
-                    cols,
-                    self._schema,
-                    _aligned_table_header(self._caller_header, names),
-                )
+                header = _aligned_table_header(self._caller_header, names)
+                self._text_formats = text_byte_formats(cols, self._schema, header)
+                cols, of_long_texts = long_texts(cols, self._schema, header)
+                for name, form in of_long_texts.items():
+                    meta = (self._schema or {}).get(name) or {}
+                    self._schema = {
+                        **(self._schema or {}),
+                        name: {**meta, "format": form},
+                    }
         if self._text_formats:
             from .._io_engine._write_helpers import _char_matrices_as_strings
 
@@ -1168,6 +1174,8 @@ class _StreamTableWriter(TableWriter):
         if len(lengths) != 1:
             raise ValueError("batch columns have different lengths")
         nrows = lengths.pop()
+        if not nrows:
+            self._text_formats = None  # the first batch with rows says it
         if self._quantize is not None and nrows:
             cols = self._quantize_columns(cols)
         if self._native is None:

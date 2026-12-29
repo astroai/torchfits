@@ -994,7 +994,12 @@ def _preserved_table_tform_cards(
                     formats[str(name)] = str(tform).strip()
             elif kind == "vla":
                 rest = s_rest.strip().upper()
-                if s_code in ("P", "Q") and s_repeat in (0, 1) and rest[:1] == d_code:
+                if (text := _text_of_any_length(tform)) and d_code == "B":
+                    # They are read as lists of bytes. The writer decides between 'P'
+                    # and 'Q', and says how long the longest one is.
+                    formats[str(name)] = text
+                    same_cells = True
+                elif s_code in ("P", "Q") and s_repeat in (0, 1) and rest[:1] == d_code:
                     bound = rest[1:].strip()
                     if bound == "" or bound == f"({d_repeat})":
                         # The same cells. A 'Q' TFORM is the writer's to
@@ -1104,6 +1109,67 @@ def text_bytes_for_format(value: Any, tform: Any) -> Any:
     if layout is None:
         return value
     return _char_matrices_as_strings({"v": value}, {"v": layout})[0]["v"]
+
+
+_LONG_TEXT_TFORM_RE = re.compile(r"\s*[01]?\s*([PQ])\s*A\s*(\(.*)?", re.IGNORECASE)
+
+
+def _text_of_any_length(tform: Any) -> str | None:
+    """``PA`` or ``QA`` for the TFORM of a column whose texts lie in the heap."""
+    match = None if tform is None else _LONG_TEXT_TFORM_RE.fullmatch(str(tform))
+    return None if match is None else f"{match.group(1).upper()}A"
+
+
+def _cells_of_any_length(tform: Any) -> str | None:
+    """``PE`` or ``QJ`` for the TFORM of a column whose cells lie in the heap."""
+    if tform is None:
+        return None
+    match = re.match(r"\s*[01]?([PQ][A-Z])", str(tform), re.IGNORECASE)
+    return None if match is None else match[1].upper()
+
+
+def is_character_codes(cell: Any) -> bool:
+    """Whether a cell has the bytes of a text. One without any has any type."""
+    import numpy as np
+
+    if isinstance(cell, np.ndarray) or is_tensor(cell):
+        return cell.ndim == 1 and (len(cell) == 0 or dtype_name(cell) == "uint8")
+    return False
+
+
+def long_texts(
+    table_dict: Dict[str, Any], schema: Any, header: Any
+) -> tuple[Dict[str, Any], Dict[str, str]]:
+    """``(data, {name: "PA"})`` for the columns with a list of bytes in each row, as text
+    of any length is read, that have no format in the *schema* and are text by their
+    ``TFORMn`` in *header* (aligned to the columns). In a table without rows, only the
+    header knows what the cells of a list would be, also if they are numbers."""
+    numbers = {
+        number: str(name)
+        for number, (name, value) in enumerate(table_dict.items(), 1)
+        if isinstance(value, (list, tuple))
+        or getattr(getattr(value, "dtype", None), "kind", "") == "O"
+    }
+    if not numbers or not header:
+        return table_dict, {}
+    keys = frozenset(f"TFORM{number}" for number in numbers)
+    cards = written_values(_as_card_header(header), keys)
+    data, formats = table_dict, {}
+    for number, name in numbers.items():
+        value, tform = table_dict.get(name), cards.get(f"TFORM{number}")
+        text = _text_of_any_length(tform)
+        if value is None:
+            continue
+        if text is None and not len(value):
+            text = _cells_of_any_length(tform)
+        if text is None or _schema_format((schema or {}).get(name)) is not None:
+            continue
+        if not len(value):
+            value = []
+        if all(map(is_character_codes, value)):
+            data = {**data, name: value}
+            formats[name] = text
+    return data, formats
 
 
 def text_byte_formats(
@@ -5549,6 +5615,9 @@ def _prepare_unsigned_table_data_for_write(
     # as the native writer takes them (values_for_format). A byte matrix
     # under a character format is text (text_byte_columns).
     table_dict = text_byte_columns(table_dict, prepared_schema, header)
+    table_dict, of_long_texts = long_texts(table_dict, prepared_schema, header)
+    for name, form in of_long_texts.items():
+        prepared_schema.setdefault(name, {})["format"] = form
     table_dict = {
         name: values_for_format(
             str(name),
@@ -5568,7 +5637,7 @@ def _prepare_unsigned_table_data_for_write(
         )
         for name, value in table_dict.items()
     }
-    changed = False
+    changed = bool(of_long_texts)
     if ascii_table:
         table_dict = {
             name: null_marked_column(value, str(name))
