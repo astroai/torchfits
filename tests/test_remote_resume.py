@@ -748,6 +748,8 @@ def test_make_loader_workers_fetch_each_remote_once(tmp_path, monkeypatch):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(hu, "_is_blocked_ip", lambda ip: False)
+    # Python then does not ask macOS for its proxies, which can crash a forked child.
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     urls = [f"http://127.0.0.1:{server.server_port}/f{i}.fits" for i in range(4)]
     try:
         datasets = [
