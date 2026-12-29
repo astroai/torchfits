@@ -500,6 +500,7 @@ that change.
   If a cached file was gone when a dataset opened it, and another process had
   fetched it again a moment later, that was a `RuntimeError` and the end of the
   training. Only a file that stayed away was read again.
+- cli: Keep files in cache prune that were pinned after it had looked
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

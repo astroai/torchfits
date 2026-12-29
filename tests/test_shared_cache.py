@@ -21,6 +21,7 @@ from torchfits._io_engine import _read_pipeline
 from torchfits._sources import base as source_base
 from torchfits._sources import fs
 from torchfits._sources.http import HttpSource
+from torchfits.cli.main import main
 from torchfits.data import FitsImageDataset, FitsImageIterableDataset, datasets
 from torchfits.data.remote import resolve_local_path
 
@@ -236,3 +237,17 @@ def test_a_file_that_is_back_when_the_error_is_explained(
     item = items[0] if kind is FitsImageDataset else next(iter(items))
     image = item[0] if isinstance(item, tuple) else item
     assert float(image[0, 0, 0]) == 3.0 and len(reads) == 2
+
+
+def test_prune_keeps_what_is_pinned_meanwhile(web, shared, monkeypatch, capsys):
+    path = Path(resolve_local_path(web.url("3.fits")))
+    match = store.match_entries
+
+    def then_pin(entries, patterns):
+        found = match(entries, patterns)
+        store.set_pinned(path, True)
+        return found
+
+    monkeypatch.setattr(store, "match_entries", then_pin)
+    assert main(["cache", "prune", "--all"]) == 0
+    assert path.exists() and "or pinned by now" in capsys.readouterr().out
