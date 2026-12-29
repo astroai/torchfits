@@ -89,6 +89,28 @@ def test_a_column_inside_of_another_one(dates: str, gone: str):
     assert before["MONTH"] == [12, 1]
 
 
+def test_new_rows_that_say_nothing_about_a_column_inside_of_another_one(dates: str):
+    """The 0 for the month was written over the date."""
+    table.append_rows(dates, {"DATE": ["2024-07-15"], "MAG": [19.0]})
+    table.insert_rows(dates, {"DATE": ["2023-08-16"], "MAG": [16.0]}, row=0)
+    found = in_file(dates)
+    assert found["DATE"] == ["2023-08-16", "2026-12-29", "2025-01-31", "2024-07-15"]
+    assert found["MONTH"] == [8, 12, 1, 7]
+    assert found["MAG"] == [16.0, 17.25, 18.5, 19.0]
+    # Without a date, the month stands alone, and without both there are only blanks.
+    table.append_rows(dates, {"MONTH": [4]})
+    table.append_rows(dates, {"MAG": [3.0]})
+    found = in_file(dates)
+    assert found["DATE"][-2:] == ["      4", ""] and found["MONTH"][-2] == 4
+    assert table.read(dates)["MONTH"].to_pylist()[-1] in (0, None)
+
+
+def test_a_null_of_a_column_inside_of_another_one(tmp_path: Path):
+    path = write(tmp_path / "n.fits", ["2026-12-29 17.25"], DATES, TNULL2="**")
+    table.append_rows(path, {"DATE": ["2024-07-15"], "MAG": [19.0]})
+    assert in_file(path)["DATE"] == ["2026-12-29", "2024-07-15"]
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_any_order_and_any_gap(tmp_path: Path, seed: int):
     """Columns go one by one, and the others keep each of their bytes."""

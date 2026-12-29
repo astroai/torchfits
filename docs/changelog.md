@@ -410,6 +410,11 @@ that change.
 
   The columns can have any order in the rows and share bytes, such as a date and its
   month. `drop_columns` could take a sign, a letter or more of another column.
+- table: Keep the texts of new rows where another column has the same bytes
+
+  `append_rows` and `insert_rows` wrote the default of a column that the rows leave
+  out over the value of the column that has its bytes, in ASCII tables such as those
+  with a date and its month.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
