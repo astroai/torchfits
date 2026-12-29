@@ -1076,6 +1076,23 @@ void compressed_image_type(const nb::dlpack::dtype& dt, int* bitpix, int* dataty
     else throw std::runtime_error("Unsupported tensor dtype for compressed write");
 }
 
+// Rows of a default HCOMPRESS tile: 16, as fpack. CFITSIO makes a tile longer,
+// once, when it leaves fewer than 4 rows for the last one, and fails when that
+// is not enough (imcomp_init_table). Then take the first of its own defaults
+// that is.
+long default_hcompress_rows(long height) {
+    if (height <= 16) return height;
+    for (long rows : {16L, 24L, 20L, 30L, 28L, 26L, 22L, 18L, 14L}) {
+        long rest = height % rows;
+        if (rest > 0 && rest < 4) {
+            rows += (rest - 1) / (height / rows) + 1;
+            rest = height % rows;
+        }
+        if (rest == 0 || rest >= 4) return rows;
+    }
+    return 17;
+}
+
 // Set the codec, quantization and tile geometry the next fits_create_img on
 // `fptr` uses; returns the quantize level in effect. CFITSIO work only (no
 // GIL needed).
@@ -1132,7 +1149,7 @@ float configure_image_compression(fitsfile* fptr, int compression_type,
         const long most = pixel.bits == 8 ? 1L << 22 : pixel.bits == 16 ? 1L << 15 : naxes[0];
         const long parts = naxes[0] > most ? (naxes[0] - 1) / (most / 2) + 1 : 1;
         tilesize[0] = (naxes[0] - 1) / parts + 1;
-        tilesize[1] = naxes[1] < 16 ? naxes[1] : 16;
+        tilesize[1] = default_hcompress_rows(naxes[1]);
     }
     if (!empty_image) {
         // Offsets of 32 bits into the tiles hold up to 2 GiB (astropy reads them

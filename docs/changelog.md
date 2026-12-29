@@ -301,6 +301,12 @@ that change.
   offsets of the tiles had 32 bits. astropy crashed for the tiles after the
   first 2 GiB of a file. An image that can need more than 2 GiB has offsets
   of 64 bits now (`1QB`).
+- compress: Take images of any height in HCOMPRESS_1
+
+  With the default tiles, images of some heights, such as 257, 513 or 2721
+  rows, failed with "error compressing image": tiles of 16 rows, or of 17,
+  left fewer than the 4 rows that HCOMPRESS_1 needs for the last tile. Such
+  images have tiles of up to 30 rows now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
