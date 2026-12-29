@@ -489,6 +489,12 @@ that change.
   that another one had fetched, and also when they read a part of such a file from
   the web. Their job can copy the file now, take the lock of another user, and
   begin a download again that a killed job of another user has left.
+- cache: Keep the shared copy of a file until a node has copied it
+
+  With a shared cache folder and a disk of its own in each computer, another
+  computer that made room for its own files could remove a file from the shared
+  folder before it had been copied. That was a `FileNotFoundError`, and in a
+  DataLoader worker the end of the training.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

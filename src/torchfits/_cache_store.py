@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -1789,26 +1790,42 @@ def fill(
             progress=progress,
             attempt_fn=attempt_fn,
         )
-    if not refresh and upstream.is_file() and entry_is_complete_for(source, upstream):
-        # Without its lock, which only the user who has fetched it may be able to take.
-        touch(upstream)
-        return copy_between_tiers(upstream, dest, check=check, make_dir=make_dir)
-    with entry_lock(upstream):
-        usable = upstream.is_file()
-        if usable and not entry_is_complete_for(source, upstream):
-            remove_entry_locked(upstream)
-            usable = False
-        if not usable or refresh and not revalidate(source, upstream):
-            fetch_with_retries(
-                source,
-                upstream,
-                check=check,
-                progress=progress,
-                attempt_fn=attempt_fn,
-            )
-        else:
+    copy = functools.partial(
+        copy_between_tiers, upstream, dest, check=check, make_dir=make_dir
+    )
+    left = 3
+    while True:
+        if (
+            left
+            and not refresh
+            and upstream.is_file()
+            and entry_is_complete_for(source, upstream)
+        ):
+            # Without its lock, which only the user who has fetched it may be able to take.
             touch(upstream)
-    return copy_between_tiers(upstream, dest, check=check, make_dir=make_dir)
+        else:
+            with entry_lock(upstream):
+                usable = upstream.is_file()
+                if usable and not entry_is_complete_for(source, upstream):
+                    remove_entry_locked(upstream)
+                    usable = False
+                if not usable or refresh and not revalidate(source, upstream):
+                    fetch_with_retries(
+                        source,
+                        upstream,
+                        check=check,
+                        progress=progress,
+                        attempt_fn=attempt_fn,
+                    )
+                    return copy()
+                touch(upstream)
+                if not left:
+                    return copy()
+        try:
+            return copy()
+        except FileNotFoundError:
+            # Another computer has evicted it, which it cannot do while it is locked.
+            left -= 1
 
 
 def entry_is_complete_for(source: Source, entry: Path) -> bool:

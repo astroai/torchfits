@@ -18,6 +18,7 @@ from _web import image, serve
 from torchfits import _cache_store as store
 from torchfits import _posix
 from torchfits._sources import base as source_base
+from torchfits._sources import fs
 from torchfits._sources.http import HttpSource
 from torchfits.data.remote import resolve_local_path
 
@@ -178,3 +179,29 @@ def test_byte_ranges_of_another_user(web, tmp_path, monkeypatch):
         assert int(reader.read_subset(0, 0, 2, 2)[0, 0]) == 3
     assert not list(theirs.iterdir())
     assert list((tmp_path / f"ranges-{os.getuid()}").iterdir())
+
+
+@needs_flock
+@pytest.mark.parametrize("times", [1, 100])
+@pytest.mark.parametrize("is_there", [True, False])
+def test_the_shared_file_goes_before_it_has_been_copied(
+    web, shared, tmp_path, monkeypatch, is_there, times
+):
+    """Another computer makes room for its own files, and that ended a training."""
+    url = web.url("3.fits")
+    if is_there:
+        resolve_local_path(url)
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", str(tmp_path / "local"))
+    real_copy, copies = fs.copy_file, []
+
+    def copy_file(source, target):
+        copies.append(source)
+        if len(copies) <= times:
+            store.remove_entry(Path(source))  # which leaves alone what is locked
+        real_copy(source, target)
+
+    monkeypatch.setattr(fs, "copy_file", copy_file)
+    path = Path(resolve_local_path(url))
+    assert path.parent == tmp_path / "local"
+    assert path.read_bytes() == web.files["3.fits"]
+    assert len(copies) == web.asked("3.fits") == 1 + is_there
