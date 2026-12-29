@@ -350,8 +350,13 @@ that change.
 - cli: Refuse to convert tables into one whose columns mean other things
 
   `torchfits convert a.fits b.fits all.fits` put fluxes in mJy behind fluxes in
-  Jy, and times behind those of another reference date. It names the column now.
+  Jy, times behind those of another reference date, and pixels of an event list or
+  spectra behind those of other places or wavelengths. It names the column now.
   An HDU without a table, as with `-e 0`, is an error and no longer an empty file.
+- cli: Compare each table of convert with all before it
+
+  Two tables in Jy and mJy were joined behind a first one without a unit. The same
+  unit in other words, such as `sec` and `s`, is no longer refused.
 - cli: Transform the first image of a file
 
   `torchfits transform image.fits.fz` took the empty primary HDU and wrote an image

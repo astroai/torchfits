@@ -182,3 +182,181 @@ def test_a_primary_hdu_without_data_is_no_table(tmp_path, capsys):
         )
         assert "HDU 0 is not a table" in capsys.readouterr().err
         assert not out.exists()
+
+
+KEPLER = {"TUNIT1": "BJD - 2454833", "TIMESYS": "TDB", "BJDREFI": 2454833}
+TESS = {"TUNIT1": "BJD - 2457000, days", "TIMESYS": "TDB", "BJDREFI": 2457000}
+
+
+@pytest.mark.parametrize("form", FORMATS)
+@pytest.mark.parametrize(
+    "header", [KEPLER, TESS, {"TUNIT1": "ticks", "MJDREF": 58849.0}]
+)
+def test_light_curves_with_a_date_in_their_unit(tmp_path, capsys, form, header):
+    """Two of one mission were refused, as their unit is no unit of FITS."""
+    for name in ("a.fits", "b.fits"):
+        table(tmp_path / name, header, unit=None, TIME=np.arange(3.0))
+    assert join(tmp_path, form) == 0, capsys.readouterr().err
+
+
+def test_light_curves_of_two_missions(tmp_path, capsys):
+    table(tmp_path / "a.fits", KEPLER, unit=None, TIME=np.arange(3.0))
+    table(tmp_path / "b.fits", TESS, unit=None, TIME=np.arange(3.0))
+    assert join(tmp_path, "fits") == 2
+    said = "column TIME is in BJD - 2457000, days, but in BJD - 2454833"
+    assert said in capsys.readouterr().err
+
+
+def three(tmp_path: Path, *headers: dict[str, Any], **columns: Any) -> int:
+    paths = [
+        table(tmp_path / f"{n}.fits", header, unit=None, **columns)
+        for n, header in enumerate(headers)
+    ]
+    (tmp_path / "out.csv").unlink(missing_ok=True)
+    return main(["convert", *paths, str(tmp_path / "out.csv")])
+
+
+def test_a_table_without_a_unit_does_not_join_two_others(tmp_path, capsys):
+    """Each table agreed with the first one, and Jy came behind mJy."""
+    unit = [{}, {"TUNIT1": "Jy"}, {"TUNIT1": "mJy"}]
+    for order in ([0, 1, 2], [1, 0, 2], [1, 2, 0]):
+        assert three(tmp_path, *(unit[n] for n in order)) == 2, order
+        assert "column FLUX is in mJy, but in Jy in" in capsys.readouterr().err
+    assert three(tmp_path, {}, unit[1], {}, unit[1], {"TUNIT1": " Jy"}) == 0
+
+
+@pytest.mark.parametrize(
+    "one, other",
+    [
+        ("BJD - 2454833", "BJD - 2454833, days"),
+        ("d", "day"),
+        ("s", "sec"),
+        ("hr", "h"),
+        ("yr", "a"),
+    ],
+)
+def test_the_same_times_in_other_words(tmp_path, one, other):
+    times = {"TIME": np.arange(3.0)}
+    assert three(tmp_path, {"TUNIT1": one}, {"TUNIT1": other}, **times) == 0
+
+
+SKY = {
+    **{"TCTYP1": "RA---TAN", "TCTYP2": "DEC--TAN", "TCRPX1": 5.0, "TCRPX2": 5.0},
+    **{"TCRVL1": 10.0, "TCRVL2": 20.0, "TCDLT1": -0.1, "TCDLT2": 0.1},
+}
+
+
+@pytest.mark.parametrize(
+    "header, other, said",
+    [
+        ({"TCROT2": 0.0}, {"TCROT2": 45.0}, "column Y has TCROT2 = 45.0, but TCROT2 ="),
+        ({}, {"TCROT2": 45.0}, "column Y has TCROT2 = 45.0, but TCROT2 = 0.0"),
+        ({}, {"TP1_2": 0.5}, "column X has pixels of the size -0.1 for X, -0.05 for Y"),
+        ({}, {"TPC1_2": 0.5}, "column X has pixels of the size"),
+        ({"TC1_1": 1.0, "TC1_2": 0.1}, {"TC1_1": 1.0}, "column X has pixels"),
+        ({"RADESYS": "ICRS"}, {"RADESYS": "FK4"}, "places in FK4 1950.0, but in ICRS"),
+        ({"RADESYS": "FK5"}, {"EQUINOX": 1950.0}, "places in FK4 1950.0, but in FK5"),
+        ({"EQUINOX": 2000.0}, {"EQUINOX": 1975.0}, "places in FK4 1975.0, but in FK5"),
+    ],
+)
+def test_planes_that_are_turned(tmp_path, capsys, header, other, said):
+    """With another angle, the same X and Y are another place on the sky."""
+    rows = {"X": np.arange(3.0), "Y": np.arange(3.0)}
+    assert three(tmp_path, SKY | header, SKY | header, **rows) == 0
+    assert three(tmp_path, SKY | header, SKY | other, **rows) == 2
+    assert said in capsys.readouterr().err
+
+
+def test_planes_that_are_the_same_in_other_words(tmp_path):
+    rows = {"X": np.arange(3.0), "Y": np.arange(3.0)}
+    for header in (
+        {"TCROT2": 0.0},
+        {"TP1_1": 1.0, "TPC2_2": 1.0, "TP1_2": 0.0},
+        {"TC1_1": -0.1, "TC2_2": 0.1},
+        {"RADESYS": "FK5"},
+    ):
+        assert three(tmp_path, SKY, SKY | header, **rows) == 0, header
+    fk5 = [{"RADESYS": "FK5"}, {"RADECSYS": "FK5", "EQUINOX": 2000.0}]
+    assert three(tmp_path, SKY | fk5[0], SKY | fk5[1], **rows) == 0
+    # Of places in the galaxy, the frame says nothing.
+    galaxy = SKY | {"TCTYP1": "GLON-TAN", "TCTYP2": "GLAT-TAN"}
+    assert three(tmp_path, galaxy | {"RADESYS": "FK4"}, galaxy | fk5[0], **rows) == 0
+
+
+def places(**cards: Any) -> dict[str, Any]:
+    plane = {"TCTYP1": "RA---TAN", "TCTYP2": "DEC--TAN", "TCRVL1": 10.0, "TCRVL2": 5.0}
+    return {**plane, "TCDLT1": -0.1, "TCDLT2": 0.1, **cards}
+
+
+@pytest.mark.parametrize(
+    ("header", "other", "said"),
+    [
+        ({"RADE1": "FK4"}, {"RADE1": "FK5"}, "places in FK4 1950.0"),
+        ({"RADE1": "FK5"}, {"RADESYS": "FK4"}, "places in FK5 2000.0"),
+        ({"RADE1": "FK5", "EQUI1": 1975.0}, {"RADE1": "FK5"}, "places in FK5 1975.0"),
+        ({"LONP1": 90.0}, {"LONP1": 180.0}, "LONP1 = 90.0, but LONP1 = 180.0"),
+    ],
+)
+def test_frames_of_columns(tmp_path, capsys, header, other, said):
+    rows = {"X": np.arange(3.0), "Y": np.arange(3.0)}
+    table(tmp_path / "a.fits", places(**other), unit=None, **rows)
+    table(tmp_path / "b.fits", places(**header), unit=None, **rows)
+    assert join(tmp_path, "fits") == 2
+    assert said in capsys.readouterr().err
+    table(tmp_path / "a.fits", places(**header), unit=None, **rows)
+    assert join(tmp_path, "fits") == 0
+
+
+def test_spectra_with_other_wavelengths(tmp_path, capsys):
+    """The wavelength of each number in a cell is in cards for the whole column."""
+    rows = {"S": np.arange(12.0).reshape(3, 4), "N": np.arange(3.0)}
+    cards = {"1CTYP1": "WAVE", "1CRVL1": 400.0, "1CDLT1": 0.5, "1CRPX1": 1.0}
+    table(tmp_path / "a.fits", cards, **rows)
+    table(tmp_path / "b.fits", {**cards, "1CRVL1": 500.0}, **rows)
+    assert join(tmp_path, "fits") == 2
+    assert "1CRVLn = 500.0, but with 1CRVLn = 400.0" in capsys.readouterr().err
+    assert join(tmp_path, "fits", "-c", "N") == 0
+    table(tmp_path / "b.fits", cards, **rows)
+    assert join(tmp_path, "fits") == 0
+
+
+def test_days_at_the_sun_and_at_the_barycenter(tmp_path, capsys):
+    """HJD and BJD differ by up to four seconds."""
+    rows = {"TIME": np.arange(3.0)}
+    table(tmp_path / "a.fits", {}, unit="BJD - 2457000, days", **rows)
+    table(tmp_path / "b.fits", {}, unit="HJD - 2457000, days", **rows)
+    assert join(tmp_path, "fits") == 2
+    assert "in HJD - 2457000, days, but in BJD - 2457000" in capsys.readouterr().err
+
+
+def test_the_same_places_with_other_columns_in_between(tmp_path):
+    """``TPC1_2`` and ``TPC1_3`` are the same if the second column has the same name."""
+    from torchfits._table.same_meaning import Meanings
+
+    plane = places(TPC1_1=0.8, TPC1_2=-0.6, TPC2_1=0.6, TPC2_2=0.8, TDMIN1=1)
+    rows = {"X": np.arange(3.0), "Y": np.arange(3.0)}
+    first = table(tmp_path / "a.fits", plane, unit=None, **rows)
+    second = table(tmp_path / "b.fits", {**plane, "TDMIN1": 2}, unit=None, **rows)
+    torchfits.table.insert_column(second, "N", np.arange(3), index=1)
+    assert torchfits.read_header(second, 1)["TPC1_3"] == -0.6
+    one, other = (Meanings(torchfits.read_header(path, 1)) for path in (first, second))
+    # Limits say nothing of what the numbers are, and nor does the place of a column.
+    assert one.of("X") == other.of("X") and one.of("Y") == other.of("Y")
+    third = table(tmp_path / "c.fits", {**plane, "TPC1_2": 0.6}, unit=None, **rows)
+    assert Meanings(torchfits.read_header(third, 1)).of("X") != one.of("X")
+
+
+def test_many_tables_are_compared_once_for_each_meaning(tmp_path, monkeypatch):
+    """Each was compared with every other one that differed in any card."""
+    from torchfits._table import same_meaning
+
+    calls, difference = [], same_meaning.difference
+    monkeypatch.setattr(
+        same_meaning, "difference", lambda *of: calls.append(of) or difference(*of)
+    )
+    paths = [
+        table(tmp_path / f"{n}.fits", {"TDMIN1": n, "TDMAX1": n + 5, "TUNIT2": "s"})
+        for n in range(12)
+    ]
+    assert main(["convert", *paths, str(tmp_path / "out.fits")]) == 0
+    assert not calls

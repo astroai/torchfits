@@ -687,21 +687,27 @@ def _header_of_table(name: str, path: str, hdu: Any) -> Any:
 def _check_same_meaning(
     paths: list[str], headers: list[Any], columns: list[str] | None
 ) -> None:
-    """Refuse to append rows whose numbers mean something else than those of the first
-    table: another unit, another time scale or reference date, other places."""
-    from torchfits import fits_schema
-    from torchfits._table.same_meaning import difference
+    """Refuse to append rows whose numbers mean something else than those of a table
+    before: another unit, another time scale or reference date, other places."""
+    from torchfits._table.same_meaning import Meanings, difference
 
-    first = headers[0]
-    names = columns or [column.name for column in fits_schema.iter_table_columns(first)]
-    for path, header in zip(paths[1:], headers[1:]):
-        for name in names:
-            found = difference(header, first, name)
-            if found is not None:
-                raise UsageError(
-                    f"{path}: column {name} {found} in {paths[0]}; bring the "
-                    "tables to the same first, or leave the column out with --columns"
-                )
+    # All that differ in any card. A table that says nothing about a column agrees with
+    # every other, and these need not agree with each other.
+    known: dict[str, dict[Any, tuple[str, Meanings]]] = {}
+    for path, header in zip(paths, headers):
+        meanings = Meanings(header)
+        for name in columns or list(meanings.columns):
+            others, said = known.setdefault(name, {}), meanings.of(name)
+            if said is None or said in others:
+                continue
+            for other, there in others.values():
+                found = difference(meanings, there, name)
+                if found is not None:
+                    raise UsageError(
+                        f"{path}: column {name} {found} in {other}; bring the tables "
+                        "to the same first, or leave the column out with --columns"
+                    )
+            others[said] = path, meanings
 
 
 def _convert_table(args: argparse.Namespace, fmt: str) -> int:

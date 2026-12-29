@@ -166,9 +166,9 @@ results differ:
   category in its place, such as `GALAXY` for an object without a class. Tables that
   1.4.1 wrote from such columns are worth a check.
 - `torchfits convert` of several tables stops with an error when a column has another
-  unit, time scale, reference date or place on the sky than in the first table. 1.4.1
-  put mJy behind Jy without a word. `convert -e 0` of a file whose primary HDU has no
-  data is an error, too, and no longer an empty table.
+  unit, time scale, reference date, place on the sky or wavelength than in one before
+  it. 1.4.1 put mJy behind Jy without a word. `convert -e 0` of a file whose primary
+  HDU has no data is an error, too, and no longer an empty table.
 - `torchfits transform` without `-e` takes the first image of the file, as a compressed
   file has nothing in HDU 0. An image without pixels is an error. 1.4.1 wrote an empty
   image.

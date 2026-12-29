@@ -450,8 +450,9 @@ stored rows like a single-input convert; it does not accept variable-length
 (`P`/`Q`) columns from several inputs (convert to Parquet or Arrow instead).
 The columns must mean the same in all inputs. Another unit (`TUNITn`), another
 time scale or reference date, or another place on the sky of the pixels of an
-event list is a usage error (exit 2) that names the column: bring the tables to
-the same first, or leave the column out with `--columns`.
+event list (also by a rotation, a matrix or `RADESYS`), or of the pixels in its
+cells, is a usage error (exit 2) that names the column: bring the tables to the
+same first, or leave the column out with `--columns`.
 `--row-slice` takes a single input.
 
 `--to fits` (or a `.fits` OUTPUT) copies the table HDU in its stored form:
