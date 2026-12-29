@@ -1737,6 +1737,8 @@ def _frame_column(series: Any) -> Any:
     import numpy as np
 
     masked = _masked_frame_column(series)
+    if masked is None and str(getattr(series, "dtype", "")) == "category":
+        masked = _masked_categories(series)
     if masked is not None:
         return masked
     no_rows = _frame_empty_list_cells(series)
@@ -1773,6 +1775,20 @@ def _frame_column(series: Any) -> Any:
         return values  # no nulls: a plain bool array
     nulls = [_is_null(v) for v in values]
     return logical_nulls([not m and bool(v) for v, m in zip(values, nulls)], nulls)
+
+
+def _masked_categories(series: Any) -> Any:
+    """A pandas column of categories that are integers, with missing cells, as a NumPy
+    masked array, None for any other. ``to_numpy`` gives ``float64``, which has not
+    every integer beyond 2**53."""
+    import numpy as np
+
+    kinds, codes = series.cat.categories, np.asarray(series.cat.codes)
+    dtype = getattr(kinds.dtype, "numpy_dtype", kinds.dtype)
+    missing = codes < 0
+    if not len(kinds) or getattr(dtype, "kind", "") not in "iu" or not missing.any():
+        return None
+    return np.ma.MaskedArray(kinds.to_numpy(dtype=dtype)[codes], mask=missing)
 
 
 def _masked_frame_column(series: Any) -> Any:

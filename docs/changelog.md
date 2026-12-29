@@ -397,6 +397,10 @@ that change.
 
   `PSCALn` and `PZEROn` lost their last digits. A parameter that integers cannot
   hold became 0, or was rounded.
+- table: Keep large integers in categories of pandas with missing cells
+
+  `to_numpy` of pandas makes `float64` of them, which rounds integers beyond 2^53,
+  also in `append_rows`, `update_rows`, `replace_column` and `insert_column`.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
