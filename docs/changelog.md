@@ -163,6 +163,11 @@ that change.
 - table: Keep the type of an Arrow or polars list column without a value
 
   It became `float32` or text, and `uint32` rows that were appended were rounded.
+- remote: Begin a download again when the server has another version of the file
+
+  A download that was cut and went on later could have the first part of one
+  version and the rest of another, if the server ignores `If-Range`. The copy
+  went into the cache as good.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
