@@ -206,6 +206,10 @@ that change.
   stopped with `FITSFileNotFoundError` when another worker or job had evicted
   the file in between. Map-style image datasets already did this. A table
   dataset also fetches its file again between two epochs.
+- remote: Leave other files in the folder of `TORCHFITS_RANGE_CACHE` alone
+
+  When that folder also held FITS files of its owner, the budget of the cache
+  removed them, as entries that nobody had used for longest.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

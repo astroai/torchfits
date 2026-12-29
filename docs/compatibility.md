@@ -132,6 +132,8 @@ results differ:
   ahead only while items are read in order. In 1.4.1 every item also fetched the
   next 16 to 64 files of the list, whatever the sampler picked. A loader that
   shuffles gets its files sooner with `num_workers`, or with `stage()` before.
+- Files of your own in the folder that `TORCHFITS_RANGE_CACHE` names stay there.
+  1.4.1 removed FITS files from it when the cache was over its budget.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as

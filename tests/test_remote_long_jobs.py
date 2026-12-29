@@ -13,6 +13,7 @@ import pytest
 import torchfits
 from _web import image
 from torchfits import _cache_store, http_util
+from torchfits._io_engine import range_cache
 from torchfits.data import FitsImageDataset, remote
 
 
@@ -170,3 +171,24 @@ def test_an_entry_that_another_process_has_decoded_can_be_pinned(web, monkeypatc
     finally:
         signal.alarm(0)
     assert all(_cache_store.is_pinned(Path(path)) for path in staged.decoded.values())
+
+
+# --- the cache for parts of files ----------------------------------------------------
+
+
+def test_files_that_are_not_of_the_cache_stay(web, tmp_path, monkeypatch):
+    """TORCHFITS_RANGE_CACHE can name a folder with files of its owner. The budget
+    once took a FITS file there, as the entry that nobody had used for longest."""
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE", str(tmp_path))
+    monkeypatch.setenv("TORCHFITS_RANGE_CACHE_BYTES", "1")
+    monkeypatch.setattr(range_cache, "EVICT_GRACE_S", -1.0)
+    mine = tmp_path / "my-galaxy.fits"
+    mine.write_bytes(image(5, 300))
+    for number in range(2):
+        web.files[f"{number}.fits"] = image(number, 900)
+        torchfits.read(web.url(f"{number}.fits"))
+    assert len(list(tmp_path.glob("*-*-*.fits"))) == 1  # the other one was evicted
+    assert torchfits.read(str(mine))[0, 0] == 5
+    range_cache.default_range_cache().clear()
+    assert not list(tmp_path.glob("*-*-*.fits"))
+    assert torchfits.read(str(mine))[0, 0] == 5

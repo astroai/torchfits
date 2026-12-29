@@ -409,6 +409,13 @@ def _file_ident(path: Path) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
+# The files of an entry: its bytes, its index (also a new one that is not complete
+# yet) and its lock. TORCHFITS_RANGE_CACHE can name a folder with other files.
+_OWN_NAME = re.compile(
+    r"[0-9a-f]{32}(?:(?:-[0-9a-f]+)+\.fits|\.json(?:\.[0-9a-f]+\.tmp)?|\.lock)"
+)
+
+
 def _version_tag(stat: SourceStat) -> str:
     return hashlib.sha256(stat.version.encode("utf-8")).hexdigest()[:12]
 
@@ -1186,7 +1193,7 @@ class RangeCache:
             return
         usage: dict[str, int] = {}
         for name in names:
-            if not name.endswith(".fits"):
+            if not (name.endswith(".fits") and _OWN_NAME.fullmatch(name)):
                 continue
             digest = name.split("-", 1)[0]
             try:
@@ -1232,7 +1239,7 @@ class RangeCache:
                     del self._entries[key]
 
     def clear(self) -> None:
-        """Remove every entry (tests; ``torchfits cache`` will build on it)."""
+        """Remove every entry, and nothing else that somebody has in this folder."""
         with self._lock:
             self._entries.clear()
         try:
@@ -1240,7 +1247,8 @@ class RangeCache:
         except OSError:
             return
         for name in names:
-            (self.root / name).unlink(missing_ok=True)
+            if _OWN_NAME.fullmatch(name):
+                (self.root / name).unlink(missing_ok=True)
 
 
 _default_lock = threading.Lock()
