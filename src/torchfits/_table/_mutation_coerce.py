@@ -70,6 +70,7 @@ def _ensure_dtype_maps() -> None:
     import numpy as np
 
     _VLA_DTYPE_MAP = {
+        "A": np.uint8,
         "L": np.bool_,
         "B": np.uint8,
         "I": np.int16,
@@ -1624,6 +1625,9 @@ def _coerce_table_vla_values(
     for index, item in enumerate(items):
         if item is None or type(item).__name__ == "NAType":
             arr = np.asarray([], dtype=dtype)
+        elif code == "A" and isinstance(item, (str, bytes)):
+            text = item.encode("ascii") if isinstance(item, str) else item
+            arr = np.frombuffer(text, dtype=dtype)
         elif isinstance(item, torch.Tensor):
             t = plain_tensor(item)
             if t.device.type != "cpu":

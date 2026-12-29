@@ -124,6 +124,9 @@ that change.
 - hdu: Write the empty primary of an opened file with NAXIS = 0
 
   A file opened and written again had NAXIS = 1 and NAXIS1 = 0 there.
+- table: Add and change rows of a table with a PA column
+
+  This raised TypeError, also for rows without a value for that column.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
