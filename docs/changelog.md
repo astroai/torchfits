@@ -120,6 +120,7 @@ that change.
 
   `append_rows`, `insert_rows`, `update_rows` and `replace_column` stored 5000 m/s
   in a column in km/s as 5000.
+- header: Keep every blank card in Header.update
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -264,7 +264,8 @@ class Header(dict[str, Any]):
     def _update_from_cards(self, cards: Any) -> None:
         """Apply an ordered card sequence through the card path.
 
-        Commentary keywords append (so a multi-line HISTORY block survives);
+        Commentary keywords append (so a multi-line HISTORY block survives), and
+        so do cards without a keyword;
         value keywords are applied once each, keeping the source's FIRST
         occurrence so the mapping agrees with ``dict(source)`` (see
         :meth:`_set_mapping_for_card`).
@@ -272,6 +273,10 @@ class Header(dict[str, Any]):
         seen: set[str] = set()
         for card in cards:
             key = str(card.key)
+            if not key:
+                # A card without a keyword is a line of text or a blank one.
+                self._append_card(card, update_mapping=True, bump=False)
+                continue
             if key not in _COMMENTARY_KEYS:
                 if key in seen:
                     continue
