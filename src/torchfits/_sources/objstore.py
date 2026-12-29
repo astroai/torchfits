@@ -95,12 +95,44 @@ def obstore_module() -> Any:
         ) from exc
 
 
+# What says on which server a bucket is. If there are several, the first one counts.
+_ENDPOINT_ENV = {
+    "s3": ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"),
+    "gs": ("GOOGLE_BASE_URL",),
+    "az": ("AZURE_STORAGE_ENDPOINT", "AZURE_ENDPOINT"),
+}
+_SERVER_ENV = (
+    *_ENDPOINT_ENV["s3"],
+    *_ENDPOINT_ENV["gs"],
+    *_ENDPOINT_ENV["az"],
+    "AZURE_STORAGE_ACCOUNT_NAME",
+    "AZURE_STORAGE_USE_EMULATOR",
+)
+
+
+def _provider(scheme: str) -> str:
+    return scheme[:2] if scheme in ("s3", "s3a", "gs") else "az"
+
+
+def _endpoint(scheme: str) -> str | None:
+    """The server that the environment names, or None for the usual one."""
+    for name in _ENDPOINT_ENV[_provider(scheme)]:
+        value = os.environ.get(name, "").strip().rstrip("/")
+        if value:
+            return value
+    return None
+
+
+def server_env(url: str) -> tuple[Any, ...] | None:
+    """The variables that say on which server the object *url* is, or None if *url*
+    is not in an object store."""
+    return env_snapshot(_SERVER_ENV) if is_object_store_url(url) else None
+
+
 # The environment a store's configuration and credentials come from.
 _STORE_ENV = (
     *SECRET_ENV_VARS,
-    "AWS_ENDPOINT",
-    "AWS_ENDPOINT_URL",
-    "AWS_ENDPOINT_URL_S3",
+    *_SERVER_ENV,
     "AWS_REGION",
     "AWS_DEFAULT_REGION",
     "AWS_ALLOW_HTTP",
@@ -115,14 +147,11 @@ _STORE_ENV = (
     "GOOGLE_SERVICE_ACCOUNT",
     "GOOGLE_SERVICE_ACCOUNT_PATH",
     "GOOGLE_ALLOW_HTTP",
-    "AZURE_STORAGE_ACCOUNT_NAME",
     "AZURE_STORAGE_ACCOUNT",
     "AZURE_CLIENT_ID",
     "AZURE_TENANT_ID",
     "AZURE_FEDERATED_TOKEN_FILE",
     "AZURE_ALLOW_HTTP",
-    "AZURE_STORAGE_USE_EMULATOR",
-    "AZURE_ENDPOINT",
 )
 
 
@@ -321,15 +350,30 @@ class ObjectStoreSource(Source):
 
     @property
     def cache_key(self) -> str:
-        scheme = "s3" if self.scheme == "s3a" else self.scheme
-        key = f"{scheme}://{self.bucket}/{self.key}"
-        if self.version is not None:
-            key += "?versionId=" + urllib.parse.quote(self.version, safe="")
-        return key
+        """The name of the object, and of the server if the environment names one: on
+        another server, or for another account, the same name is another object."""
+        endpoint, owner = _endpoint(self.scheme), ""
+        if _provider(self.scheme) == "az":
+            account = os.environ.get("AZURE_STORAGE_ACCOUNT_NAME", "").strip()
+            owner = f"+{account}" if account else ""
+            if os.environ.get("AZURE_STORAGE_USE_EMULATOR", "").strip():
+                endpoint = endpoint or "http://emulator"
+        if endpoint is None:
+            return self._named(f"{owner}://{self.bucket}")
+        scheme, mark, address = endpoint.rpartition("://")
+        address = address.rpartition("@")[2]
+        return self._named(f"{owner}+{scheme}{mark}{address}/{self.bucket}")
 
     @property
     def display(self) -> str:
-        return self.cache_key
+        return self._named(f"://{self.bucket}")
+
+    def _named(self, bucket: str) -> str:
+        scheme = "s3" if self.scheme == "s3a" else self.scheme
+        name = f"{scheme}{bucket}/{self.key}"
+        if self.version is not None:
+            name += "?versionId=" + urllib.parse.quote(self.version, safe="")
+        return name
 
     # The first ranged response fetch_small opened for a large object.
     _primed: Any = None

@@ -1244,7 +1244,7 @@ def resolve(
     *fetch(item)* returns a local path for a remote *item* whose raw entry is
     not cached (the dataset's own resolve, with its prefetch bookkeeping).
     """
-    memo_key = (item, layout, values, None if cache_dir is None else str(cache_dir))
+    memo_key = _memo_key(item, layout, values, cache_dir)
     hit = _resolve_memo.get(memo_key)
     if hit is not None:
         dest, watch, watch_stamp, dest_stamp = hit
@@ -1277,11 +1277,20 @@ def probably_derived(
     item: str, layout: str, *, cache_dir: Path | None = None, values: str = "physical"
 ) -> bool:
     """Cheap hint that *item* has a derived entry, for what to fetch ahead."""
-    memo_key = (item, layout, values, None if cache_dir is None else str(cache_dir))
+    memo_key = _memo_key(item, layout, values, cache_dir)
     if memo_key in _resolve_memo:
         return True
     origin = origin_of(item, cache_dir=cache_dir)
     return derived_path(origin, layout, values, cache_dir).is_file()
+
+
+def _memo_key(
+    item: str, layout: str, values: str, cache_dir: Path | None
+) -> tuple[Any, ...]:
+    from torchfits._sources.objstore import server_env
+
+    server = server_env(item) if "://" in item else None
+    return item, layout, values, None if cache_dir is None else str(cache_dir), server
 
 
 # item -> (entry, watched file, its stamp, entry stamp): a warm read re-checks

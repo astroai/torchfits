@@ -143,9 +143,9 @@ def _expand_directories(items: list[str], sizes: dict[str, int]) -> list[str]:
     return out
 
 
-# (source, cache root) -> its cache entry path, for warm calls; see
+# (source, cache root, its object store) -> its cache entry path, for warm calls; see
 # _verified_hits. Bounded: cleared past 65536 sources.
-_entries: dict[tuple[str, str], Path] = {}
+_entries: dict[tuple[str, str, Any], Path] = {}
 
 
 def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
@@ -160,13 +160,15 @@ def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
     """
     from torchfits import _cache_store as store
     from torchfits._sources import is_fetchable_url, open_source
+    from torchfits._sources.objstore import server_env
 
     key_root = os.fspath(root)
     hits: dict[str, Path] = {}
     for item in items:
         if not is_fetchable_url(item):
             return None
-        dest = _entries.get((item, key_root))
+        key = (item, key_root, server_env(item))
+        dest = _entries.get(key)
         if dest is None:
             try:
                 source = open_source(item)
@@ -180,7 +182,7 @@ def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
                 source.release()
             if len(_entries) > 65536:
                 _entries.clear()
-            _entries[(item, key_root)] = dest
+            _entries[key] = dest
         if not store.is_verified(dest):
             return None
         hits[item] = dest

@@ -233,6 +233,10 @@ that change.
   A "503" from an object store counted as a refused key when the name of the
   object had a "403" in it, or a word such as "forbidden", and was not tried
   again.
+- remote: Keep objects of the same name on other servers apart in the cache
+
+  After a change of `AWS_ENDPOINT_URL`, or of the endpoint or account for `gs://`
+  and `az://`, a read returned the copy that the cache had from the first server.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

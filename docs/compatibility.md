@@ -137,6 +137,10 @@ results differ:
 - A read of a URL in several steps (several HDUs, or variable-length columns) has
   all of its data when another program evicts parts of the range cache meanwhile.
   1.4.1 could return zeros for the first steps on a slow connection.
+- An object store that the environment names (`AWS_ENDPOINT_URL`, `GOOGLE_BASE_URL`,
+  `AZURE_STORAGE_ACCOUNT_NAME` and the like) has its own entries in the cache, so
+  such objects are fetched once more. 1.4.1 returned the copy from the first server
+  after a change of these variables.
 - An image dataset raises `HDUTypeError` for an HDU without pixels, such as the
   first one of a `.fits.fz` file, and the message says which HDU has the image.
   1.4.1 returned empty tensors. Cutouts raise it, too; it is a `RuntimeError`, as
