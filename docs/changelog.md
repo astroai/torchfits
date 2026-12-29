@@ -216,6 +216,12 @@ that change.
   about 1000 URLs ended in "Too many open files". Files that had been evicted
   still took room on the disk. The cache also passed its budget
   (`TORCHFITS_RANGE_CACHE_BYTES`) after reads of many small files.
+- remote: Go on with a scan of a URL when its local copy is evicted
+
+  `table.scan(url)`, `scan_torch` and `table.reader` stopped with "Could not
+  open FITS file" when another program, or a read of other files in the same
+  one, had removed the parts that were here. A long scan now also keeps them
+  from eviction while it uses them.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

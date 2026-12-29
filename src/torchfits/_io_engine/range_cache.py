@@ -99,6 +99,8 @@ MAX_REQUESTS = 256
 OPEN_HEAD_BYTES = 64 * 1024
 # Entries used this recently are never evicted (another reader may be on them).
 EVICT_GRACE_S = 30.0
+# An entry in use says so again after so many seconds, which keeps it from eviction.
+TOUCH_AGAIN_S = 5.0
 # So many entries keep their file open for the next read.
 MOST_OPEN = 64
 _INDEX_VERSION = 1  # bump when the index layout changes
@@ -347,7 +349,12 @@ def _flock(path: Path) -> Iterator[None]:
     if _fcntl is None:
         yield
         return
-    fd = _posix.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    flags = os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC
+    try:
+        fd = _posix.open(path, flags, 0o600)
+    except FileNotFoundError:  # somebody has removed the whole folder meanwhile
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = _posix.open(path, flags, 0o600)
     locked = False
     try:
         # False: no flock on this filesystem. Index updates are still atomic
@@ -451,6 +458,8 @@ class RangeEntry:
         self._staged: list[tuple[int, bytes]] = []
         # When open() last found the entry current (monotonic seconds).
         self._checked_at = float("-inf")
+        # When the index last got a new time (monotonic seconds).
+        self._touched_at = float("-inf")
         #: Bumped whenever new bytes land in the data file (readers holding
         #: buffered handles on it reopen when it changes).
         self.generation = 0
@@ -831,6 +840,7 @@ class RangeEntry:
         )
 
     def _touch(self) -> None:
+        self._touched_at = time.monotonic()
         try:
             os.utime(self.index_path)
         except OSError:
@@ -906,8 +916,14 @@ class RangeEntry:
 
     def _ensure_once(self, wanted: list[Range], gap: int, defer: bool) -> int:
         with self._lock:
-            assert self.stat is not None and self.data_path is not None
+            if self.stat is None or self.data_path is None:
+                # Another reader of the same URL has seen the change.
+                raise RangeSourceChanged(
+                    f"{_shown(self.source)}: remote file changed during the read"
+                )
             _count(ensure_calls=1)
+            if time.monotonic() - self._touched_at > TOUCH_AGAIN_S:
+                self._touch()  # a long scan may find all of its rows here
             if not defer and self._staged:
                 # missing() counts staged bytes as cached, but the caller
                 # reads the data file next: a background prefetch may have

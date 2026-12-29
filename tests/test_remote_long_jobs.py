@@ -8,13 +8,107 @@ import signal
 import time
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
+import torch
 
 import torchfits
-from _web import image
-from torchfits import _cache_store, http_util
-from torchfits._io_engine import range_cache
+from _web import Web, image
+from torchfits import _cache_store, http_util, table
+from torchfits._io_engine import range_cache, range_fetch, remote_partial
 from torchfits.data import FitsImageDataset, remote
+
+
+ROWS = 60_000
+
+
+def _table(path: Path, rows: int = ROWS) -> bytes:
+    """A table with the numbers of its rows, and with some for each of them in the heap."""
+    numbers = torch.arange(1, rows + 1, dtype=torch.int32)
+    lists = [numbers[i : i + i % 3] for i in range(rows)] if rows < 5000 else None
+    columns = {"A": numbers, "B": numbers.to(torch.float64) / 4}
+    if lists is not None:
+        columns["L"] = lists
+    table.write(str(path), columns, overwrite=True)
+    return path.read_bytes()
+
+
+def _remove_ranges(tmp_path: Path) -> None:
+    """What another program does when its budget is used up."""
+    for name in (tmp_path / "cache" / "ranges").iterdir():
+        if name.suffix != ".lock":
+            name.unlink()
+
+
+def _evict_here(tmp_path: Path) -> None:
+    """The same, but done by this process."""
+    cache = range_cache.default_range_cache()
+    for name in cache.root.glob("*.json"):
+        cache._evict(name.stem)
+
+
+# --- a cache that somebody cleans while a scan runs ----------------------------------
+
+
+@pytest.mark.parametrize("rows", [ROWS, 3000])
+@pytest.mark.parametrize("clean", [_remove_ranges, _evict_here])
+def test_a_scan_goes_on_in_a_new_local_copy(
+    web: Web, tmp_path, monkeypatch, clean, rows
+):
+    """It once read the holes of the old one, so the rows were zeros."""
+    web.files["t.fits"] = _table(tmp_path / "t.fits", rows)
+    size = rows // 30
+    monkeypatch.setattr(remote_partial, "SCAN_WINDOW_BYTES", 12 * size * 2)
+    want = table.read(str(tmp_path / "t.fits"))
+    got = []
+    for number, batch in enumerate(table.scan(web.url("t.fits"), 1, batch_size=size)):
+        got.append(batch)
+        if number % 7 == 3:
+            clean(tmp_path)
+    assert pa.Table.from_batches(got).to_pydict() == want.to_pydict()
+    numbers = []
+    for number, part in enumerate(
+        table.scan_torch(web.url("t.fits"), 1, columns=["A"], batch_size=size)
+    ):
+        numbers.append(part["A"])
+        if number % 5 == 2:
+            clean(tmp_path)
+    assert torch.equal(torch.cat(numbers), torch.arange(1, rows + 1))
+
+
+def test_a_table_that_changes_on_the_server_ends_the_scan(web, tmp_path, monkeypatch):
+    web.files["t.fits"] = _table(tmp_path / "t.fits")
+    monkeypatch.setattr(remote_partial, "SCAN_WINDOW_BYTES", 12 * 2000)
+    batches = table.scan(web.url("t.fits"), 1, batch_size=2000)
+    next(batches)
+    web.files["t.fits"] = _table(tmp_path / "t.fits", ROWS + 1)
+    with pytest.raises(range_fetch.RangeSourceChanged, match="remote file changed"):
+        for _ in batches:
+            pass
+    # Somebody else can read the new one.
+    assert table.read(web.url("t.fits")).num_rows == ROWS + 1
+
+
+def test_a_long_scan_keeps_its_local_copy(web, tmp_path, monkeypatch):
+    """Who finds everything here has to say, too, that the copy is in use."""
+    web.files["t.fits"] = _table(tmp_path / "t.fits")
+    entry = remote_partial.open_entry(web.url("t.fits"))
+    entry.ensure([(0, entry.size)])
+    os.utime(entry.index_path, (1, 1))
+    entry.ensure([(0, 100)])
+    assert entry.index_path.stat().st_mtime == 1  # it said so just now
+    monkeypatch.setattr(range_cache, "TOUCH_AGAIN_S", -1.0)
+    entry.ensure([(0, 100)])
+    assert entry.index_path.stat().st_mtime > 1
+
+
+def test_a_folder_that_is_gone_is_made_again(web, tmp_path):
+    web.files["a.fits"] = image(3.0)
+    entry = remote_partial.open_entry(web.url("a.fits"))
+    torchfits.clear_all_caches()
+    assert not (tmp_path / "cache").exists()
+    entry.ensure([(0, entry.size)])
+    assert torchfits.read(web.url("a.fits"))[2, 2] == 3.0
 
 
 # --- downloads that begin again ------------------------------------------------------

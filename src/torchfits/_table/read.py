@@ -387,7 +387,7 @@ def scan(
 
     def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[Any]:
         return _scan_iter(
-            path,
+            path if windows is None else windows.path,
             hdu=hdu,
             columns=columns,
             row_slice=rows,
@@ -711,7 +711,7 @@ def scan_torch(
 
     def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[dict[str, Any]]:
         return _scan_torch_iter(
-            path,
+            path if windows is None else windows.path,
             hdu=hdu,
             columns=columns,
             row_slice=rows,
