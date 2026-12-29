@@ -287,6 +287,33 @@ def test_a_refresh_sees_every_change(web):
     assert torchfits.read(name)[0, 0] == 2
 
 
+def test_a_busy_server_is_asked_again_for_the_version(web, monkeypatch):
+    """One 503 made ``stage(refresh=True)`` give up."""
+    there, waits = web.url("a.fits"), []
+    web.files["a.fits"] = image(1)
+    [name] = torchfits.stage(there)
+    monkeypatch.setattr(source_base, "sleep", waits.append)
+    before = web.asked("a.fits")
+    tries = source_base.fetch_retries()
+    web.status = lambda path: 503 if web.asked(path) - before < tries else None
+    torchfits.stage(there, refresh=True)
+    assert len(waits) == tries
+    web.files["a.fits"] = image(2)
+    torchfits.stage(there, refresh=True)
+    assert torchfits.read(name)[0, 0] == 2
+    # Not for ever, and not after an answer that stays the same.
+    waits.clear()
+    web.status = lambda path: 503
+    with pytest.raises(torchfits.TransientFetchError):
+        torchfits.stage(there, refresh=True)
+    assert len(waits) == tries
+    waits.clear()
+    web.status = lambda path: 404
+    with pytest.raises(OSError):
+        torchfits.stage(there, refresh=True)
+    assert not waits
+
+
 @pytest.mark.parametrize("has_tiers", [False, True])
 def test_a_refresh_keeps_the_copy_until_a_new_one_is_here(
     web, tmp_path, monkeypatch, has_tiers
