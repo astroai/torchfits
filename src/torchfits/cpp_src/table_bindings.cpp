@@ -262,6 +262,7 @@ static ThreadLocalReaderCache* g_forking_cache = nullptr;
 [[maybe_unused]] static const int g_reader_fork_handlers = pthread_atfork(
     [] {
         ThreadLocalReaderCache* mine = &g_reader_cache;
+        torchfits::core::hold_open_files();
         ThreadLocalReaderCache::hold_for_fork();
         g_forking_cache = mine;
     },
@@ -1368,10 +1369,12 @@ void bind_table(nb::module_& m) {
                                                       long start_row, long num_rows) -> nb::object {
         auto* reader = table_reader_from_capsule(reader_cap);
         nb::gil_scoped_release release;
-        // A persistent capsule reader can be shared across threads (e.g.
-        // DataLoader workers); serialize access to its CFITSIO cursor.
-        std::lock_guard<std::mutex> io_lock(reader->io_mutex_);
-        auto result = reader->read_columns_mmap(column_names, start_row, num_rows);
+        auto result = [&] {
+            // A persistent capsule reader can be shared across threads (e.g.
+            // DataLoader workers); serialize access to its CFITSIO cursor.
+            std::lock_guard<torchfits::core::OpenFileMutex> io_lock(reader->io_mutex_);
+            return reader->read_columns_mmap(column_names, start_row, num_rows);
+        }();
         nb::gil_scoped_acquire acquire;
         return tensor_map_to_python(result);
     }, nb::arg("reader"), nb::arg("column_names") = std::vector<std::string>(),
@@ -1382,8 +1385,10 @@ void bind_table(nb::module_& m) {
                                                           long start_row, long num_rows) -> nb::dict {
         auto* reader = table_reader_from_capsule(reader_cap);
         nb::gil_scoped_release release;
-        std::lock_guard<std::mutex> io_lock(reader->io_mutex_);
-        auto result = reader->read_columns_mmap(column_names, start_row, num_rows);
+        auto result = [&] {
+            std::lock_guard<torchfits::core::OpenFileMutex> io_lock(reader->io_mutex_);
+            return reader->read_columns_mmap(column_names, start_row, num_rows);
+        }();
         nb::gil_scoped_acquire acquire;
         return tensor_map_to_raw_python(result);
     }, nb::arg("reader"), nb::arg("column_names") = std::vector<std::string>(),

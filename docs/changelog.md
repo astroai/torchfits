@@ -457,6 +457,11 @@ that change.
   on a local disk. Cutouts from `hdul[n].data`, and from `open_subset_reader`
   of a compressed image, then had pixels of other places, without an error, or
   failed to decompress.
+- core: Let a forked child read files that a thread of its parent was reading
+
+  A child waited for ever for an open file (an `HDUList`, a cutout reader or a
+  table reader) that a thread of the parent was reading at the moment of the
+  fork. The fork waits for these reads now.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -647,8 +647,11 @@ thread held at that moment would stay locked there. `pthread_atfork` handlers
 (`ForkLocks` in `core/fits_core.cpp`, the reader cache in
 `table_bindings.cpp`) hold the native locks and CFITSIO's over the fork, and
 the child makes them anew; `_posix.hold_over_fork` does the same for the
-locks of the Python modules. An object that a thread of the parent was using
-at the moment of the fork, such as an open `HDUList`, is not for the child.
+locks of the Python modules. The lock of an open file, such as that of an
+`HDUList` or a cutout reader, is a `core::OpenFileMutex`: the fork waits
+until no thread is inside one that reads (`core::hold_open_files`), so the
+child gets each file between two reads and can go on with it. The fork has
+the GIL meanwhile, so nothing may wait for the GIL inside such a file.
 
 ---
 

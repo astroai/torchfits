@@ -93,7 +93,8 @@ struct BScaleGuard {
 // ===========================================================================
 // FITSFile implementation
 // ===========================================================================
-FITSFile::FITSFile(const char* filename, int mode) : filename_(filename), mode_(mode) {
+FITSFile::FITSFile(const char* filename, int mode)
+    : filename_(filename), mode_(mode), io_mutex_(mode == 0) {
     check_fits_filename_security(filename_);
     int status = 0;
     if (mode == 0) {
@@ -227,7 +228,7 @@ void FITSFile::publish_compressed(int hdu_num, bool compressed) const {
 }
 
 void FITSFile::close() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     const bool was_open = fptr_ != nullptr && fptr_owner_ != nullptr;
     const bool borrowed = was_open && fptr_owner_.use_count() > 1;
     // A write handle that never got an HDU: CFITSIO reports closing it as
@@ -264,7 +265,7 @@ void FITSFile::close() {
 }
 
 void FITSFile::ensure_hdu(int hdu_num, int* status) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!fptr_) throw std::runtime_error("FITSFile is closed");
     int target_hdu = hdu_num + start_hdu_;
     // Ask CFITSIO where the cursor is instead of trusting current_hdu_:
@@ -292,7 +293,7 @@ void FITSFile::ensure_hdu_checked(int hdu_num, const char* what) {
 }
 
 const FITSFile::ScaleInfo& FITSFile::get_scale_info(int hdu_num, int bitpix) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     auto it = scale_cache_.find(hdu_num);
     if (it != scale_cache_.end()) return it->second;
     if (shared_meta_) {
@@ -313,13 +314,13 @@ const FITSFile::ScaleInfo& FITSFile::get_scale_info(int hdu_num, int bitpix) {
 }
 
 FITSFile::ScaleInfo FITSFile::get_scale_info_for_hdu(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     const auto& info = get_image_info(hdu_num);
     return get_scale_info(hdu_num, std::get<0>(info));
 }
 
 bool FITSFile::is_compressed_image_cached(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     auto it = compressed_cache_.find(hdu_num);
     if (it != compressed_cache_.end()) return it->second;
     if (shared_meta_) {
@@ -340,7 +341,7 @@ bool FITSFile::is_compressed_image_cached(int hdu_num) {
 }
 
 const std::tuple<int, int, std::array<LONGLONG, 9>>& FITSFile::get_image_info(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     auto it = image_info_cache_.find(hdu_num);
     if (it != image_info_cache_.end()) return it->second;
     if (shared_meta_) {
@@ -365,7 +366,7 @@ const std::tuple<int, int, std::array<LONGLONG, 9>>& FITSFile::get_image_info(in
 }
 
 native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -454,7 +455,7 @@ std::string normalize_hdu_name_key(const std::string& s) {
 }  // namespace
 
 int FITSFile::resolve_hdu_name(const std::string& name) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!fptr_) throw std::runtime_error("FITSFile is closed");
     if (name.empty()) throw std::runtime_error("HDU name cannot be empty");
     // Same key and same answer as resolve_hdu_name_cached(path, name); an
@@ -494,7 +495,7 @@ int FITSFile::resolve_hdu_name(const std::string& name) {
 }
 
 native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -750,7 +751,7 @@ void FITSFile::write_image_hdu(nb::ndarray<> tensor, nb::handle header_obj,
 }
 
 std::vector<std::tuple<std::string, std::string, std::string>> FITSFile::get_header(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -758,7 +759,7 @@ std::vector<std::tuple<std::string, std::string, std::string>> FITSFile::get_hea
 }
 
 std::vector<long> FITSFile::get_shape(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -766,7 +767,7 @@ std::vector<long> FITSFile::get_shape(int hdu_num) {
 }
 
 int FITSFile::get_dtype(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -774,7 +775,7 @@ int FITSFile::get_dtype(int hdu_num) {
 }
 
 native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, long y2) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -855,7 +856,7 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
 }
 
 int FITSFile::get_num_hdus() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!fptr_) throw std::runtime_error("FITSFile is closed");
     int status = 0, nhdus = 0;
     fits_get_num_hdus(fptr_, &nhdus, &status);
@@ -864,7 +865,7 @@ int FITSFile::get_num_hdus() {
 }
 
 std::string FITSFile::get_hdu_type(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -1466,7 +1467,7 @@ void ImageStreamWriter::close() {
 }
 
 std::string FITSFile::read_header_to_string(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -1811,7 +1812,7 @@ bool SubsetReader::try_read_via_pread(
 }
 
 native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
-    std::lock_guard<std::mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (closed_) throw std::runtime_error("SubsetReader is closed");
     if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
     if (x2 > max_x_) x2 = max_x_; if (y2 > max_y_) y2 = max_y_;
@@ -1863,7 +1864,7 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
 }
 
 void SubsetReader::close() {
-    std::lock_guard<std::mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!closed_) {
         release_data_mmap();
         file_.close();

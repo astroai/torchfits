@@ -120,7 +120,7 @@ def test_every_capsule_reader_binding_holds_the_reader_mutex() -> None:
     table_bindings = (cpp_src / "table_bindings.cpp").read_text()
     table_reader = (cpp_src / "table_reader.h").read_text()
 
-    assert "mutable std::mutex io_mutex_;" in table_reader, (
+    assert "mutable core::OpenFileMutex io_mutex_;" in table_reader, (
         "TableReader must keep a mutex for the shared-capsule path"
     )
 

@@ -27,11 +27,17 @@ SCRIPT = textwrap.dedent(
         torchfits.insert_hdu(image, torch.ones(4, 4), header={"EXTNAME": "SCI"})
         torchfits.table.write(table, {"a": torch.arange(9)})
 
+    opened = torchfits.open(images[0])
+    cutouts = torchfits.open_subset_reader(images[0], hdu=1)
+    rows = torchfits.open_table_reader(tables[0], hdu=1)
     READS = {
         "headers": lambda i: torchfits.read_header(images[i], 0),
         "tables": lambda i: torchfits.table.read_torch(tables[i], hdu=1),
         "where": lambda i: torchfits.table.read_torch(tables[i], hdu=1, where="a > 3"),
         "names": lambda i: torchfits.read(images[i], "SCI"),
+        "open list": lambda i: opened[1].data[0:3, 0:3],
+        "open cutouts": lambda i: cutouts(0, 0, 3, 3),
+        "open table": lambda i: rows.read_torch(["a"], 1, 9),
         "writes": lambda i: torchfits.write(images[i] + ".new", torch.zeros(4, 4), overwrite=True),
     }
     for read in READS.values():
@@ -76,7 +82,13 @@ SCRIPT = textwrap.dedent(
 )
 
 
-@pytest.mark.parametrize("what", ["headers", "tables", "where", "names", "writes"])
+@pytest.mark.parametrize(
+    "what",
+    [
+        *("headers", "tables", "where", "names", "writes"),
+        *("open list", "open cutouts", "open table"),
+    ],
+)
 def test_a_child_can_read_and_write(tmp_path, what):
     done = subprocess.run(
         [sys.executable, "-c", SCRIPT, str(tmp_path), what],

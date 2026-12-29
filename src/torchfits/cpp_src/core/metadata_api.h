@@ -24,6 +24,7 @@
 
 #include "core/core_export.h"
 #include "core/fits_core.h"
+#include "core/parallel.h"
 
 namespace torchfits {
 namespace core {
@@ -148,7 +149,7 @@ private:
     // ``closed()`` and ``fptr()`` are the deliberate exception: they read the
     // pointer without locking, which is a benign race against close() and worth
     // avoiding a lock in a hot trivial accessor.
-    mutable std::recursive_mutex io_mutex_;
+    mutable core::OpenFileMutex io_mutex_;
 };
 
 }  // namespace core

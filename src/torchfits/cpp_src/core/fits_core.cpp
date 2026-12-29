@@ -1355,6 +1355,7 @@ struct ForkLocks {
     std::vector<std::shared_ptr<SharedReadMeta>> metas;
 
     void acquire() {
+        core::hold_open_files();
         g_shared_meta_mutex.lock();
         raw_fd_lru_mutex().lock();
         metas.reserve(g_shared_meta.size());
@@ -1375,9 +1376,11 @@ struct ForkLocks {
         metas.clear();
         raw_fd_lru_mutex().unlock();
         g_shared_meta_mutex.unlock();
+        core::release_open_files(false);
     }
 
     void remake() {
+        core::release_open_files(true);
         pthread_mutexattr_t recursive;
         pthread_mutexattr_init(&recursive);
         pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);

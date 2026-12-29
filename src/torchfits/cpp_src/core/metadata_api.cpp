@@ -1147,7 +1147,7 @@ FitsReader::FitsReader(const std::string& path) : path_(path) {
 FitsReader::~FitsReader() { close(); }
 
 void FitsReader::close() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (fptr_ != nullptr) {
         d::remember_hdu_offsets(fptr_, path_);
         int status = 0;
@@ -1157,7 +1157,7 @@ void FitsReader::close() {
 }
 
 void FitsReader::move_to(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (fptr_ == nullptr) throw std::runtime_error("FitsReader is closed");
     const int target_hdu = hdu + start_hdu_;
     if (current_hdu_ == target_hdu) return;
@@ -1168,7 +1168,7 @@ void FitsReader::move_to(int hdu) {
 }
 
 int FitsReader::num_hdus() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (fptr_ == nullptr) throw std::runtime_error("FitsReader is closed");
     // checked_num_hdus() moves the CFITSIO cursor to the last HDU as part of
     // its truncation check, but this is a query: the caller asked how many
@@ -1208,49 +1208,49 @@ int FitsReader::num_hdus() {
 // segfault. The lock is recursive because move_to() and image_info() take it
 // again on the way through.
 std::string FitsReader::hdu_type(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::hdu_type_name(fptr_);
 }
 std::vector<long> FitsReader::shape(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::image_shape(fptr_);
 }
 int FitsReader::bitpix(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::image_bitpix(fptr_);
 }
 std::vector<HeaderCard> FitsReader::header(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::header_cards(fptr_);
 }
 std::string FitsReader::header_text(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return d::blank_non_ascii_bytes(core::header_text(fptr_));
 }
 long FitsReader::nrows(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::table_nrows(fptr_);
 }
 std::vector<std::string> FitsReader::colnames(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::table_colnames(fptr_);
 }
 TableInfo FitsReader::table_info(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::table_info(fptr_);
 }
 
 std::vector<KeyValue> FitsReader::keywords(
     int hdu, const std::vector<std::string>& keys) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     return core::read_keywords(fptr_, keys);
 }
@@ -1259,7 +1259,7 @@ std::tuple<bool, bool, double, double> FitsReader::scale_info(int hdu) {
     // Held across both halves: the BSCALE/BZERO query reads the same cursor the
     // image-parameter read just positioned, so letting go in between would let
     // a concurrent call move it out from under detect_scale_info_fast().
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     const auto info = image_info(hdu);
     const int bitpix = std::get<0>(info);
     const d::ScaleDetectionResult detected = d::detect_scale_info_fast(fptr_, bitpix);
@@ -1267,7 +1267,7 @@ std::tuple<bool, bool, double, double> FitsReader::scale_info(int hdu) {
 }
 
 std::tuple<int, int, std::array<LONGLONG, 9>> FitsReader::image_info(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     int status = 0;
     int bitpix = 0;
@@ -1280,7 +1280,7 @@ std::tuple<int, int, std::array<LONGLONG, 9>> FitsReader::image_info(int hdu) {
 }
 
 bool FitsReader::is_compressed_image(int hdu) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     move_to(hdu);
     int status = 0;
     const int is_compressed = fits_is_compressed_image(fptr_, &status);

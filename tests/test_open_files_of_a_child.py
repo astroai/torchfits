@@ -78,3 +78,38 @@ READS = """
 def test_a_child_and_its_parent_read_the_same_file(tmp_path, what):
     """They had one position in the file: each got the bytes of the other's place."""
     run(READS, tmp_path, what)
+
+
+def test_an_hdu_that_a_thread_asks_for_its_pixels(tmp_path):
+    """The lock of the HDU stayed locked in the child."""
+    run(
+        """
+        import os, signal, sys, threading
+        import torch, torchfits
+        from torchfits._hdu import tensor_hdu
+
+        path = os.path.join(sys.argv[1], "a.fits")
+        torchfits.write(path, torch.ones(4, 4))
+        hdu = torchfits.open(path)[0]
+        inside, go_on = threading.Event(), threading.Event()
+
+        class SlowView(tensor_hdu.DataView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                if threading.current_thread() is not threading.main_thread():
+                    inside.set()
+                    go_on.wait()
+
+        tensor_hdu.DataView = SlowView
+        thread = threading.Thread(target=lambda: hdu.data)
+        thread.start()
+        inside.wait()
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(20)
+            os._exit(int(hdu.data[0:4, 0:4].sum()) != 16)
+        go_on.set()
+        assert os.waitpid(pid, 0)[1] == 0
+        """,
+        tmp_path,
+    )

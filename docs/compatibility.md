@@ -990,9 +990,9 @@ so none of the changes is lost. Processes do not: let one of them write, or
 lock the file yourself.
 
 A process may fork while its threads read, as a `DataLoader` with
-`num_workers` does on Linux: the workers can read and write files. A handle
-that a thread uses at that moment (an open `HDUList`, a cutout reader) is
-not for the workers; let each open its own. On macOS, keep the default of
+`num_workers` does on Linux: the workers can read and write files, and read
+those that the process has open (an `HDUList`, a cutout reader). The fork
+waits for the reads that threads have begun. On macOS, keep the default of
 Python for new processes, `spawn`: forked workers that read URLs crash
 there in the libraries of the system, which Python asks for the proxies. If
 you need them, set `no_proxy` or `http_proxy` before they start.
