@@ -376,6 +376,7 @@ that change.
   a server fetched the whole file: CephFS counts the parts of a sparse file that
   nobody has written. The limit of the cache counts the fetched parts there.
 - transforms: Keep weight maps of integers
+- data: Give each worker and rank its own random numbers
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
