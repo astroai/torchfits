@@ -266,6 +266,10 @@ that change.
 
   After `os.chdir()`, a dataset with `cache_layout="fits"` or `"blocks"` gave
   the image of the folder in which it had read this name before.
+- remote: Try again when an object changes while its transfer breaks
+
+  `stage()` and the reads of `s3://`, `gs://` and `az://` objects ended with
+  "request or response body error".
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were

@@ -124,6 +124,23 @@ def test_a_status_in_the_name_of_an_object_is_none():
     assert kind(401) is SourceAuthError
 
 
+def test_an_object_that_changes_while_its_transfer_breaks(sky, monkeypatch):
+    """The rest of the old version does not come, and the new one is fetched."""
+    monkeypatch.setattr("torchfits._sources.base._BACKOFF_BASE", 0.001)
+    name = "sky/a.fits"
+    new = image(2, side=900)
+
+    def cut(path):
+        if sky.files[name] == new:
+            return None
+        sky.files[name] = new
+        return 2_000_000
+
+    sky.files[name] = image(1, side=900)
+    sky.cut = cut
+    assert value_of(torchfits.stage("s3://sky/a.fits").paths[0]) == [2]
+
+
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 forks = pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
 
