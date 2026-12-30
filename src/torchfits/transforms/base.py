@@ -95,6 +95,20 @@ def _to_input_dtype(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return t.to(dtype)
 
 
+_SIGNED = {
+    torch.uint16: torch.int16,
+    torch.uint32: torch.int32,
+    torch.uint64: torch.int64,
+}
+
+
+def _same_bits(t: torch.Tensor) -> torch.Tensor:
+    """*t*, or its memory as signed integers, for operations that only move values:
+    PyTorch 2.12 has no ``where`` and ``gather`` for unsigned ones."""
+    signed = _SIGNED.get(t.dtype)
+    return t if signed is None else t.view(signed)
+
+
 def _blank_ivar(
     ivar: torch.Tensor | None, invalid: torch.Tensor | None
 ) -> torch.Tensor | None:
@@ -102,7 +116,9 @@ def _blank_ivar(
     if ivar is None or invalid is None:
         return ivar
     keep = invalid.to(device=ivar.device, dtype=torch.bool)
-    return torch.where(keep, ivar, torch.zeros_like(ivar))
+    bits = _same_bits(ivar)
+    out = torch.where(keep, bits, torch.zeros_like(bits))
+    return out if bits is ivar else out.view(ivar.dtype)
 
 
 @dataclass

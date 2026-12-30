@@ -506,6 +506,11 @@ that change.
   It fetched two header blocks, which have room for 72 cards, and gave up on any
   longer header, as most files of archives have. The default of `--header-bytes`
   is 115,200 now, for 1,440 cards.
+- transforms: Move and blank unsigned integers with PyTorch 2.12
+
+  Crops, flips, turns and cutouts of `uint16`, `uint32` and `uint64` images raised
+  `NotImplementedError` with PyTorch 2.12, the oldest supported one, and so did
+  most transforms with a weight map of these types.
 - warnings: Name the line of the program in every warning about a value
 
   Python shows a warning once for each line. Warnings about texts that were
