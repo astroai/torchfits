@@ -67,11 +67,14 @@ def _stress(tmp_path, write, read):
             stop.set()
 
     order = [*files[1:], files[0]]  # now it names files[0]
+    first = os.lstat(path)
     command = [sys.executable, "-I", "-c", REPLACE, path, str(pause), *order]
     replacer = subprocess.Popen(command)
     threads = [threading.Thread(target=loop) for _ in range(2)]
     try:
-        while os.path.samefile(path, files[0]):
+        # Not samefile(), which opens the link: see REPLACE for macOS.
+        while os.path.samestat(os.lstat(path), first):
+            assert replacer.poll() is None
             time.sleep(0.001)
         for thread in threads:
             thread.start()
@@ -79,10 +82,11 @@ def _stress(tmp_path, write, read):
         assert replacer.poll() is None
     finally:
         stop.set()
-        for thread in threads:
-            thread.join()
         replacer.kill()
         replacer.wait()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join()
     assert not failures, failures[0]
     # What is remembered about a version has to be about that version.
     for file in files:
