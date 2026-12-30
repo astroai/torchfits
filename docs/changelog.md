@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-## [1.4.2rc1] — 2026-12-28
+## [1.4.2rc1] — 2026-12-30
 
 1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
 unchanged. It bundles CFITSIO 4.8.0 with 46 local patches (1.4.1: 4.7.0 with
