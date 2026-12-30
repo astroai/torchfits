@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 import torch
 
-from .helpers import _finite, _ThreadedAttr
+from .helpers import _as_float, _finite, _ThreadedAttr
 from .state import (
     DataState,
     check_state,
@@ -95,6 +95,20 @@ def _to_input_dtype(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return t.to(dtype)
 
 
+_SIGNED = {
+    torch.uint16: torch.int16,
+    torch.uint32: torch.int32,
+    torch.uint64: torch.int64,
+}
+
+
+def _same_bits(t: torch.Tensor) -> torch.Tensor:
+    """*t*, or its memory as signed integers, for operations that only move values:
+    PyTorch 2.12 has no ``where`` and ``gather`` for unsigned ones."""
+    signed = _SIGNED.get(t.dtype)
+    return t if signed is None else t.view(signed)
+
+
 def _blank_ivar(
     ivar: torch.Tensor | None, invalid: torch.Tensor | None
 ) -> torch.Tensor | None:
@@ -102,7 +116,9 @@ def _blank_ivar(
     if ivar is None or invalid is None:
         return ivar
     keep = invalid.to(device=ivar.device, dtype=torch.bool)
-    return torch.where(keep, ivar, torch.zeros_like(ivar))
+    bits = _same_bits(ivar)
+    out = torch.where(keep, bits, torch.zeros_like(bits))
+    return out if bits is ivar else out.view(ivar.dtype)
 
 
 @dataclass
@@ -524,7 +540,9 @@ class FITSTransform:
         op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         """``op(ivar, factor**2)`` squared and applied in float64 (float32 on
-        MPS), then narrowed back: float16 256 * 256 overflows to inf."""
+        MPS), then narrowed back: float16 256 * 256 overflows to inf. Integers become
+        floating-point numbers, as those of the flux do."""
+        ivar = _as_float(ivar)
         wide = cls._wide_dtype(ivar)
         f = cls._as_factor(ivar, factor, dtype=wide)
         if wide is None:
@@ -571,6 +589,7 @@ class FITSTransform:
         """
         if ivar is None:
             return None
+        ivar = _as_float(ivar)
         s = cls._as_factor(ivar, slope, dtype=cls._wide_dtype(ivar))
         good = torch.isfinite(s) & (s > 0)
         safe = torch.where(good, s, torch.ones_like(s))

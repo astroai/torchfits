@@ -14,6 +14,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from ._native_arrays import plain_tensor
+
 if TYPE_CHECKING:  # torch-free at runtime: the Arrow read paths import this
     import torch
 
@@ -83,6 +85,7 @@ def decode_byte_tensor(
     errors: str | None = None,
     *,
     column: Any = None,
+    width_of_texts: int | None = None,
 ) -> list[str]:
     """Decode a 2-D uint8 tensor ``(N, width)`` into a list of strings.
 
@@ -99,12 +102,15 @@ def decode_byte_tensor(
             policy *encoding* carries (see :class:`DecodeSpec`), else strict.
             Bytes used to be dropped silently (``errors="ignore"``).
         column: Column name for the error message.
+        width_of_texts: The width of each text in a cell of several
+            (``fits_schema.text_width``). A NUL ends one of them, which is
+            filled up with blanks.
 
     Returns:
         List of ``N`` decoded strings.
     """
     # detach so we never keep an autograd graph alive for raw byte access
-    tensor = tensor.detach()
+    tensor = plain_tensor(tensor)
     if tensor.device.type != "cpu":
         tensor = tensor.cpu()
     if not tensor.is_contiguous():
@@ -123,10 +129,15 @@ def decode_byte_tensor(
     if errors is None:
         errors = decode_errors_of(encoding)
     encoding = str(encoding)
+    each = width_of_texts
     result: list[str] = []
     for i in range(n_rows):
+        row = raw[i * width : (i + 1) * width]
+        if each is not None and b"\0" in row:
+            texts = (row[start : start + each] for start in range(0, width, each))
+            row = b"".join(text.partition(b"\0")[0].ljust(each) for text in texts)
         try:
-            s = raw[i * width : (i + 1) * width].decode(encoding, errors=errors)
+            s = row.decode(encoding, errors=errors)
         except UnicodeDecodeError as exc:
             raise _named_decode_error(exc, column, i) from exc
         if strip:

@@ -15,6 +15,9 @@ from typing import Any, Optional, Union
 
 from torchfits import _posix
 from torchfits._int_codes import CODE_BITPIX, CODE_RANGE, CONVENTION_OFFSET, INT64_MIN
+from torchfits._native_arrays import plain_tensor
+
+from ._file_ops import one_change_at_a_time
 
 __all__ = ["write_subset"]
 
@@ -75,10 +78,10 @@ def _as_array(data: Any) -> Any:
 
     torch = sys.modules.get("torch")  # a tensor argument means torch is loaded
     if torch is not None and isinstance(data, torch.Tensor):
-        data = data.detach()
+        data = plain_tensor(data)
         if data.device.type != "cpu":
             data = data.cpu()
-        return data.resolve_conj().numpy()
+        return data.numpy()
     return np.asarray(data)
 
 
@@ -301,7 +304,7 @@ def _apply(path: str, target: _Target, stored: Any, begin: tuple[int, ...]) -> N
             # are word-aligned exactly where the checksum's words are.
             lo = offset - offset % 4
             hi = -(-(offset + len(run)) // 4) * 4
-            old = _posix.pread(fd, hi - lo, lo)
+            old = _posix.pread_all(fd, hi - lo, lo)
             if len(old) != hi - lo:
                 raise OSError(f"short read of the image data unit in {path!r}")
             new = bytearray(old)
@@ -356,6 +359,7 @@ def _drop_cached_copies(path: str) -> None:
             decoded._valid_memo.pop(str(hit[0]), None)
 
 
+@one_change_at_a_time
 def write_subset(
     path: str | os.PathLike[str],
     data: Any,

@@ -1,0 +1,19 @@
+# torchfits: fix in drvrnet.c, not (yet) upstream; report draft in
+# extern/patches/UPSTREAM.md §12.
+#
+# When an HTTP server closed before sending a status line, the error message
+# formatted recbuf without it ever being written (uninitialised read).
+# recbuf is now cleared before the fgets().
+#
+--- a/drvrnet.c
++++ b/drvrnet.c
+@@ -936,6 +936,9 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
+   status = NET_SendRaw(sock,tmpstr,strlen(tmpstr),NET_DEFAULT);
+ 
+   /* read the header */
++  /* torchfits: a server that closes without a status line leaves recbuf
++     untouched, and it is formatted into the error message below. */
++  recbuf[0] = '\0';
+   if (!(fgets(recbuf,MAXLEN,*httpfile))) {
+     snprintf (errorstr,MAXLEN,"http header short (http_open_network) %s",recbuf);
+     ffpmsg(errorstr);

@@ -44,6 +44,7 @@ from torchfits._sources import (
     redact_uri,
 )
 from torchfits._sources.base import env_snapshot
+from torchfits._sources.objstore import server_env
 from torchfits._sources.http import (  # noqa: F401
     _read_resume_validators as _read_resume_validators,
 )
@@ -198,9 +199,15 @@ def ephemeral_scratch_dir() -> Path:
 
 
 def cleanup_downloaded_file(path: str | Path) -> bool:
-    """Safely unlink a staged/downloaded temporary file."""
+    """Unlink a downloaded copy; ``True`` if it was removed.
+
+    A pinned cache entry is kept, and so is one that ``TORCHFITS_OFFLINE``
+    would not let anyone fetch again.
+    """
+    p = Path(path)
+    if _store.read_sidecar(p).get("pinned") or not _store.can_refill(p):
+        return False
     try:
-        p = Path(path)
         if p.is_file():
             p.unlink(missing_ok=True)
             return True
@@ -260,6 +267,8 @@ def _placement(url: str, cache_dir: Path | None) -> tuple[str, Path, str]:
         if cache_dir is not None
         else (url, None, env_snapshot(_CACHE_ENV), str(_store._CANFAR_ARC))
     )
+    if url[:4].lower() != "http":  # an object is on the server that is named there
+        memo_key = (*memo_key, server_env(url))
     hit = _placements.get(memo_key)
     if hit is not None:
         return hit
@@ -657,15 +666,21 @@ _commit_pid = -1
 _commit_guard = threading.Lock()
 
 
-def _reset_commit_guard_in_child() -> None:
-    # A forked DataLoader worker must not inherit the guard mid-acquire; its
-    # pool and committer are rebuilt on first use (they are keyed by pid).
-    global _commit_guard
+def _reset_locks_in_child() -> None:
+    # A forked DataLoader worker must not inherit a lock mid-acquire, nor wait
+    # for a transfer whose thread the parent has, nor for the slot that one of
+    # those has. Its pool and committer are rebuilt on first use (they are keyed
+    # by pid).
+    global _commit_guard, _prefetch_lock, _prefetch_slots
     _commit_guard = threading.Lock()
+    _prefetch_lock = threading.Lock()
+    _prefetch_slots = threading.BoundedSemaphore(PREFETCH_CONCURRENCY)
+    _download_locks.clear()
+    _prefetch_threads.clear()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_commit_guard_in_child)
+    os.register_at_fork(after_in_child=_reset_locks_in_child)
 
 
 def _commit_queued(source: Source, dest: Path, pending: Any) -> None:

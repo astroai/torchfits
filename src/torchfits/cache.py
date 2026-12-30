@@ -191,6 +191,11 @@ def clear_cache(*, disk: bool = False) -> None:
         )
     if disk:
         root = cache_root()
+        range_cache = sys.modules.get("torchfits._io_engine.range_cache")
+        if range_cache is not None:
+            ranges = range_cache.default_range_cache()
+            if _is_within(ranges.root, root):
+                ranges.clear()  # closes its files, too
         _remove_tree(root)
         # TORCHFITS_REMOTE_CACHE / TORCHFITS_SAMPLE_CACHE are user-configured
         # and may be shared (even $HOME): never delete them wholesale. Only

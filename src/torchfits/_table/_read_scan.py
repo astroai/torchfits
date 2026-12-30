@@ -6,6 +6,7 @@ import logging
 from typing import Any, Callable, Iterator, Optional
 
 from .._io_engine.device import validate_device
+from .._io_engine.one_version import kept_file
 from .._table.utils import _normalize_row_slice, _require_pyarrow
 from .._table.arrow_convert import _chunk_to_record_batch
 from .._table_engine import validate_table_backend
@@ -334,43 +335,46 @@ def _scan_where_iter(
     row, end_row = row_range
     empty_batch = None
     yielded = False
-    while row <= end_row:
-        size = min(batch_size, end_row - row + 1)
-        try:
-            chunk = cpp.read_fits_table_filtered_raw(
-                path, hdu, out_cols, filters, row, size
-            )
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
-            _native_read_failed(exc)
-            for batch in _scan_where_evaluator(
-                path,
-                hdu=hdu,
-                columns=columns,
-                row_slice=(row - 1, end_row),
-                where=where,
-                batch_size=batch_size,
-                mmap=mmap,
-                decode_bytes=decode_bytes,
-                encoding=encoding,
-                strip=strip,
-                include_fits_metadata=include_fits_metadata,
-                apply_fits_nulls=apply_fits_nulls,
-                backend=backend,
-                header=hdr,
-            ):
-                if batch.num_rows:
-                    yielded = True
-                    yield batch
-                elif empty_batch is None:
-                    empty_batch = batch
-            break
-        row += size
-        batch = convert(chunk)
-        if batch.num_rows:
-            yielded = True
-            yield batch
-        elif empty_batch is None:
-            empty_batch = batch
+    with kept_file(path) as check_file:
+        while row <= end_row:
+            size = min(batch_size, end_row - row + 1)
+            try:
+                chunk = cpp.read_fits_table_filtered_raw(
+                    path, hdu, out_cols, filters, row, size
+                )
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                check_file()
+                _native_read_failed(exc)
+                for batch in _scan_where_evaluator(
+                    path,
+                    hdu=hdu,
+                    columns=columns,
+                    row_slice=(row - 1, end_row),
+                    where=where,
+                    batch_size=batch_size,
+                    mmap=mmap,
+                    decode_bytes=decode_bytes,
+                    encoding=encoding,
+                    strip=strip,
+                    include_fits_metadata=include_fits_metadata,
+                    apply_fits_nulls=apply_fits_nulls,
+                    backend=backend,
+                    header=hdr,
+                ):
+                    if batch.num_rows:
+                        yielded = True
+                        yield batch
+                    elif empty_batch is None:
+                        empty_batch = batch
+                break
+            check_file()
+            row += size
+            batch = convert(chunk)
+            if batch.num_rows:
+                yielded = True
+                yield batch
+            elif empty_batch is None:
+                empty_batch = batch
     if not yielded and empty_batch is not None:
         yield empty_batch
 
@@ -1064,29 +1068,32 @@ def _scan_torch_where_chunks(
     import torchfits._C as cpp
 
     row, end_row = row_range
-    while row <= end_row:
-        size = min(batch_size, end_row - row + 1)
-        try:
-            chunk = cpp.read_fits_table_filtered(
-                path, hdu, out_cols, filters, row, size
-            )
-        except (RuntimeError, OSError, ValueError, TypeError) as exc:
-            _native_read_failed(exc)
-            yield from _scan_torch_where_evaluator(
-                path,
-                hdu=hdu,
-                columns=columns,
-                row_slice=(row - 1, end_row),
-                where=where,
-                batch_size=batch_size,
-                mmap=mmap,
-                header=hdr,
-            )
-            return
-        row += size
-        chunk = _squeeze_scalar_columns(dict(chunk))
-        if _chunk_num_rows(chunk):
-            yield chunk
+    with kept_file(path) as check_file:
+        while row <= end_row:
+            size = min(batch_size, end_row - row + 1)
+            try:
+                chunk = cpp.read_fits_table_filtered(
+                    path, hdu, out_cols, filters, row, size
+                )
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                check_file()
+                _native_read_failed(exc)
+                yield from _scan_torch_where_evaluator(
+                    path,
+                    hdu=hdu,
+                    columns=columns,
+                    row_slice=(row - 1, end_row),
+                    where=where,
+                    batch_size=batch_size,
+                    mmap=mmap,
+                    header=hdr,
+                )
+                return
+            check_file()
+            row += size
+            chunk = _squeeze_scalar_columns(dict(chunk))
+            if _chunk_num_rows(chunk):
+                yield chunk
 
 
 def _scan_torch_where_evaluator(

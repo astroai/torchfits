@@ -1,0 +1,43 @@
+# torchfits: fix in fits_hdecompress.c, not (yet) upstream.
+#
+# An HCOMPRESS_1 tile is decoded as four quadrants of nx/2 and ny/2 pixels,
+# rounded up or down, so a tile with one row or one column has quadrants
+# without pixels. qtree_decode allocated its scratch array for the size of the
+# quadrant, 0 bytes, and still wrote the codes of each bit plane through it: a
+# file could write past the end of a heap buffer. CFITSIO writes no tile with
+# fewer than 4 rows or columns, but reads any shape. The array now has at least
+# one byte per row and column, which is as far as those codes go, and tiles
+# with one row or column read back exactly what the encoder was given.
+#
+# Report draft: extern/patches/UPSTREAM.md §34.
+#
+--- a/fits_hdecompress.c
++++ b/fits_hdecompress.c
+@@ -1398,11 +1398,11 @@
+ 		log2n += 1;
+ 	}
+ 	/*
+-	 * allocate scratch array for working space
++	 * allocate scratch array: at least a byte, for codes of a quadrant without pixels
+ 	 */
+ 	nqx2=(nqx+1)/2;
+ 	nqy2=(nqy+1)/2;
+-	scratch = (unsigned char *) malloc((size_t)nqx2*nqy2);
++	scratch = (unsigned char *) malloc((size_t)maxvalue(nqx2,1)*maxvalue(nqy2,1));
+ 	if (scratch == (unsigned char *) NULL) {
+ 		ffpmsg("qtree_decode: insufficient memory");
+ 		return(DATA_DECOMPRESSION_ERR);
+@@ -1514,11 +1514,11 @@
+ 		log2n += 1;
+ 	}
+ 	/*
+-	 * allocate scratch array for working space
++	 * allocate scratch array: at least a byte, for codes of a quadrant without pixels
+ 	 */
+ 	nqx2=(nqx+1)/2;
+ 	nqy2=(nqy+1)/2;
+-	scratch = (unsigned char *) malloc((size_t)nqx2*nqy2);
++	scratch = (unsigned char *) malloc((size_t)maxvalue(nqx2,1)*maxvalue(nqy2,1));
+ 	if (scratch == (unsigned char *) NULL) {
+ 		ffpmsg("qtree_decode64: insufficient memory");
+ 		return(DATA_DECOMPRESSION_ERR);

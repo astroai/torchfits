@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 #include "core_export.h"
@@ -83,6 +84,30 @@ inline void parallel_for(std::int64_t begin, std::int64_t end, std::int64_t grai
     };
     detail::run_chunks(begin, end, grain_size, thunk, &body);
 }
+
+// The lock of an open file that threads share. A child process has the files that
+// its parent has open, but not the threads: a lock that one of them held would stay
+// locked there, over a file in the middle of a read. So a fork waits until no
+// thread is inside a file that is open for reading (hold_open_files). It has the
+// GIL then: nobody may wait for the GIL inside one.
+class TORCHFITS_CORE_API OpenFileMutex {
+public:
+    // The writers do wait for the GIL, and no child may go on with their file.
+    explicit OpenFileMutex(bool reads = true) : reads_(reads) {}
+    void lock();
+    bool try_lock();
+    void unlock();
+
+private:
+    std::recursive_mutex mutex_;
+    const bool reads_;
+};
+
+// Before a fork: wait until no thread is inside a file that is open for reading, and
+// let none in until release_open_files(). Each handler of pthread_atfork() that takes
+// a lock calls this first, because such a thread may need that lock to get out.
+TORCHFITS_CORE_API void hold_open_files();
+TORCHFITS_CORE_API void release_open_files(bool in_child);
 
 }  // namespace core
 }  // namespace torchfits

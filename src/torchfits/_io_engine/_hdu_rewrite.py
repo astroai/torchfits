@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 else:
     # Torch-free at import: rewriting file-backed images moves numpy arrays.
     torch = LazyModule("torch")
+from ._file_ops import another_file, hdus_moved, one_change_at_a_time
 from ._hdu_edit import (
     _CHECKSUM_KEYS,
     _file_hdus,
@@ -81,6 +82,7 @@ from ._write_helpers import (
     _header_only_hdu_dict,
     _image_hdu_dict_for_fits_write,
     _is_header_only_image_hdu,
+    _reads_as_no_axes,
     _is_skippable_empty_primary,
     _native_byte_order,
     _merge_fits_write_header,
@@ -271,6 +273,8 @@ def _image_write_payload(
     if data is None:
         with numpy_export():
             data = hdu._read_native(raw_scale=True)
+        if native and _reads_as_no_axes(hdu, data):
+            return _header_only_hdu_dict(header, native=native)
         header = _image_write_header(header)
     elif hasattr(data, "dtype") and not is_tensor(data):
         # A numpy image, written as given (see _write_coerce) once in native
@@ -422,6 +426,13 @@ def _strip_compression_cards(header: Header) -> Header:
     )
 
 
+def _without_tile_scale(header: Header) -> Header:
+    """*header* for a tile-compressed image: every reader multiplies all pixels
+    of one by its ZSCALE card and adds ZZERO. In other images they mean
+    nothing, and stay."""
+    return _filter_header_cards(header, frozenset({"ZSCALE", "ZZERO"}))
+
+
 # Cards that describe how the original pixels were stored (scaling, null
 # code, value range, checksums), stale once the data is replaced.
 _STORAGE_CARDS = (
@@ -557,6 +568,8 @@ def _write_hdus_with_optional_compression(
         )
         replay_header = _payload_replay_header(hdu_dict)
         if replay_header is not None:
+            replay_header = _without_tile_scale(replay_header)
+            hdu_dict["_replay"] = replay_header
             hdu_dict["header"] = _sanitize_header_for_compressed_write(replay_header)
         if algorithm and algorithm.upper() in {"P", "PLIO", "PLIO_1"}:
             d: Any = hdu_dict.get("data")
@@ -721,6 +734,7 @@ def _scratch_hdu(
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
+@one_change_at_a_time
 def insert_hdu(
     path: str,
     data: Any,
@@ -774,19 +788,20 @@ def insert_hdu(
                 _nonempty([new_piece, converted, (path, old_data, end)]),
                 restamp=restamp,
             )
-        return
+    else:
+        cut = hdus[index - 1][2]
+        with _scratch_hdu(
+            new_hdu, primary=False, compress=compress, options=options
+        ) as new_piece:
+            publish_spliced(
+                path,
+                _nonempty([(path, 0, cut), new_piece, (path, cut, end)]),
+                restamp=[index] if stamp else [],
+            )
+    hdus_moved(path, lambda at: at + (at >= index))
 
-    cut = hdus[index - 1][2]
-    with _scratch_hdu(
-        new_hdu, primary=False, compress=compress, options=options
-    ) as new_piece:
-        publish_spliced(
-            path,
-            _nonempty([(path, 0, cut), new_piece, (path, cut, end)]),
-            restamp=[index] if stamp else [],
-        )
 
-
+@one_change_at_a_time
 def replace_hdu(
     path: str,
     hdu: Union[int, str],
@@ -840,9 +855,12 @@ def replace_hdu(
     if primary:
         _require_primary_capable(new_hdu, compress)
     start, _data, stop, _raw = hdus[target]
-    with _scratch_hdu(
-        new_hdu, primary=primary, compress=compress, options=options
-    ) as new_piece:
+    with (
+        _scratch_hdu(
+            new_hdu, primary=primary, compress=compress, options=options
+        ) as new_piece,
+        another_file(path),
+    ):
         publish_spliced(
             path,
             _nonempty([(path, 0, start), new_piece, (path, stop, None)]),

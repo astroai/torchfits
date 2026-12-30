@@ -26,7 +26,13 @@ from .._errors import (
     TruncatedFITSError,
     UnknownColumnError,
 )
-from .paths import cfitsio_open_name, has_url_scheme, local_read_path
+from .paths import (
+    cfitsio_base_path,
+    cfitsio_open_name,
+    has_cfitsio_filter,
+    has_url_scheme,
+    local_read_path,
+)
 
 _T = TypeVar("_T")
 
@@ -73,6 +79,8 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
     from .._fits_structure import FitsStructureError, iter_fits_hdus
 
     base = local_read_path(path)
+    if os.path.isdir(base):
+        return FITSFormatError.for_path(base, "is a directory, not a FITS file")
     try:
         with open(base, "rb") as handle:
             size = os.fstat(handle.fileno()).st_size
@@ -122,6 +130,17 @@ def format_error(path: Any, hdu: Any = None) -> FITSFormatError | None:
     return None
 
 
+def refuse_cut_file(path: Any) -> None:
+    """Raise :class:`TruncatedFITSError` when any data unit of the local *path*
+    runs past the end of the file.
+
+    For an edit that moves the HDUs behind the one it changes: CFITSIO writes
+    what a cut one of them lacks as zeros, and the file then reads as whole."""
+    error = format_error(path)
+    if isinstance(error, TruncatedFITSError):
+        raise error
+
+
 def require_existing_file(path: Any) -> None:
     """Raise ``FileNotFoundError`` when a local ``path`` does not exist."""
     error = missing_file_error(path)
@@ -141,6 +160,47 @@ def count_hdus(path: str) -> int | None:
         # Diagnostic only (it sizes an error message): an unreadable file
         # has no count, and the caller's own error is the one raised.
         return None
+
+
+def table_path(path: Any, hdu: Any) -> Any:
+    """*path* for a function that takes a table by *hdu*, HDU 1 by default.
+
+    An extended name that selects the same HDU, ``cat.fits[1]``, is the plain
+    file, and one that selects another raises ``ValueError``: the HDU of the
+    name was ignored, so that ``delete_rows("cat.fits[T2]", 0)`` changed HDU 1.
+    Any other ``[...]`` is a filter, and left to CFITSIO.
+    """
+    if not isinstance(path, str) or not has_cfitsio_filter(path):
+        return path
+    plain = cfitsio_base_path(path)
+    section, _, filters = path[len(plain) + 1 :].rstrip(" ").partition("]")
+    found: dict[Any, int] = {}
+    if not section.strip().isdigit() or isinstance(hdu, str):
+        import torchfits
+
+        try:
+            with torchfits.open(plain) as hdus:
+                for index, each in enumerate(hdus):
+                    name = str(each.header.get("EXTNAME", "")).strip().upper()
+                    found.setdefault(name, index)
+                    version = str(each.header.get("EXTVER", 1)).strip()
+                    found.setdefault((name, version), index)
+        except OSError:
+            return path  # the call itself says what is wrong with the file
+    name, _, version = (part.strip().upper() for part in section.partition(","))
+    if section.strip().isdigit():
+        named: int | None = int(section)
+    else:
+        named = found.get((name, version) if version else name) if name else None
+    wanted = found.get(hdu.strip().upper()) if isinstance(hdu, str) else hdu
+    if named is None or wanted in (None, 0):
+        return path  # a filter; or HDU 0, which is no table: the HDU of the name
+    if named != wanted:
+        raise ValueError(
+            f"{path}: the name selects HDU {named}, and hdu={hdu!r} is another; "
+            f"pass the plain file path with hdu={named}"
+        )
+    return path if filters else plain
 
 
 def raise_hdu_index_error(path: str, hdu: int) -> NoReturn:
@@ -195,6 +255,36 @@ def hdu_kind_error(path: Any, hdu: Any, expected: str) -> HDUTypeError | None:
         return None
     label: Any = hdu if isinstance(hdu, int) else f"{index} ({hdu!r})"
     return HDUTypeError.for_hdu(path, label, actual, expected, hint=hint)
+
+
+def no_image_error(path: str, hdu: Any, axes: int) -> HDUTypeError | None:
+    """:class:`HDUTypeError` when the array of ``hdu`` has fewer than ``axes`` axes.
+
+    A ``.fits.fz`` file begins with an empty HDU, so the message says where the
+    first image is. ``None`` when the HDU has enough axes or cannot be read.
+    """
+    from .. import _core_api
+    from .hdu_api import _resolve_hdu_index, autodetect_hdu
+
+    try:
+        index = _resolve_hdu_index(path, hdu, autodetect_hdu=autodetect_hdu)
+        found = len(_core_api.read_shape(path, index)[1])
+    except Exception:
+        return None
+    if found >= axes:
+        return None
+    hint = ""
+    try:
+        image = autodetect_hdu(path)
+        if len(_core_api.read_shape(path, image)[1]) >= axes:
+            hint = f"the first image is in HDU {image}: pass hdu={image}"
+    except Exception:
+        pass  # no image in this file
+    if found == 0:
+        return HDUTypeError.for_hdu(path, hdu, "empty", "image", hint=hint)
+    return HDUTypeError.for_hdu(
+        path, hdu, "an array with one axis", "an image with two axes", hint=hint
+    )
 
 
 def unknown_columns_error(

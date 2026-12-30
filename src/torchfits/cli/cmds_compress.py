@@ -20,10 +20,12 @@ from torchfits._io_engine._tile_compression import (
     compression_options,
     resolve_tile_dims,
 )
+from torchfits._io_engine.one_version import one_version
 from torchfits._io_engine.paths import cfitsio_base_path, has_bz2_support
 from torchfits._table import ztable
 
 from .common import (
+    Inputs,
     EXIT_OK,
     IoError,
     UsageError,
@@ -331,6 +333,7 @@ def _compress_file(
     # Write and post-edit a temp file; publish only once it is complete.
     tables = tables or {}
     mode = tables.get("mode")
+    inputs = Inputs(input_path)
     with staged_output(output_path) as temp_path:
         stage = temp_path + ".stage.fits"
         plain = temp_path + ".plain.fits"
@@ -338,6 +341,7 @@ def _compress_file(
             if mode == "table-only":
                 source = _plain_fits(input_path, plain)
                 ztable.compress_file(source, temp_path, tile_rows=tables.get("rows"))
+                inputs.check()
                 return
             # Every table keeps its input bytes (a tile-compressed one stays
             # compressed, as fpack copies it); --table then compresses every
@@ -346,8 +350,10 @@ def _compress_file(
                 _compress_to(
                     input_path, temp_path, algorithm=algorithm, options=options
                 )
+                inputs.check()
                 return
             _compress_to(input_path, stage, algorithm=algorithm, options=options)
+            inputs.check()
             ztable.compress_file(stage, temp_path, tile_rows=tables.get("rows"))
         finally:
             for leftover in (stage, plain):
@@ -560,9 +566,11 @@ def _move_card_before(path: str, hdu: int, key: str, anchor: str) -> None:
 
 def _decompress_file(input_path: str, output_path: str) -> None:
     # Write and post-edit a temp file; publish only once it is complete.
+    inputs = Inputs(input_path)
     with staged_output(output_path) as temp_path:
         if not _compressed_table_indices(input_path):
             _decompress_to(input_path, temp_path)
+            inputs.check()
             return
         # Compressed tables expand byte for byte as funpack restores them;
         # compressed images (if any) then expand as before.
@@ -570,6 +578,7 @@ def _decompress_file(input_path: str, output_path: str) -> None:
         plain = temp_path + ".plain.fits"
         try:
             ztable.decompress_file(_plain_fits(input_path, plain), stage)
+            inputs.check()
             with torchfits.open(stage) as hdul:
                 images = any(
                     is_compressed_image_header(hdul[i].header) for i in range(len(hdul))
@@ -746,8 +755,14 @@ def _rewrite_one_input_split_hdu(
         try:
             # The pixels only move between files: numpy, no torch import.
             with numpy_export():
-                tensor = torchfits.io.read_tensor(input_path, hdu=index, raw_scale=True)
-            header = _image_write_header(torchfits.read_header(input_path, index))
+                tensor, header = one_version(
+                    input_path,
+                    lambda: (
+                        torchfits.io.read_tensor(input_path, hdu=index, raw_scale=True),
+                        torchfits.read_header(input_path, index),
+                    ),
+                )
+            header = _image_write_header(header)
             output_path = _hdu_output_path(out_dir, input_path, index, width=width)
             # A generated split name may coincide with another input of the
             # batch (re-splitting into the same directory): refuse instead of
@@ -842,7 +857,13 @@ def _validate_compression_inputs(
                     has_float = has_float or int_to_float or bitpix < 0
                     if tile_shape is not None:
                         try:
-                            resolve_tile_dims(tile_shape, shape, algorithm, index)
+                            resolve_tile_dims(
+                                tile_shape,
+                                shape,
+                                algorithm,
+                                index,
+                                4 if int_to_float else abs(bitpix) // 8,
+                            )
                         except ValueError as exc:
                             raise UsageError(f"--tile: {path}: {exc}") from None
         except UsageError:

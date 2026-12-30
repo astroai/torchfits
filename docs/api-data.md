@@ -507,8 +507,9 @@ if __name__ == "__main__":
       `shuffle_buffer_size=` is set: the shuffle mixes a per-dataset epoch
       counter with `torch.initial_seed()`.
 
-    `seed=` makes a run reproducible: two datasets built with the same
-    `seed` in the same process replay the same sequence of epochs. If you need
+    Two datasets built with the same `seed` in the same process replay the
+    same sequence of epochs. To repeat a run in a new process, also call
+    `torch.manual_seed()` before you build the loader. If you need
     one *fixed* order — a fixture, a golden-output test — leave `shuffle=False`
     and set no `shuffle_buffer_size`.
 
@@ -1014,13 +1015,26 @@ iterator early cancels its look-ahead downloads.
 
 torchfits iterable datasets partition their work across both **multi-process DataLoader workers** and **multi-GPU / multi-node distributed training** (`rank` and `world_size`).
 
+A map-style dataset (`FitsImageDataset`, `FitsCutoutDataset`, `FitsTableDataset`) does
+not: as in PyTorch, each rank gets all samples unless the loader has a sampler for it.
+
+```python
+from torch.utils.data import DistributedSampler
+
+sampler = DistributedSampler(ds, shuffle=True)
+loader = make_loader(ds, batch_size=64, sampler=sampler, shuffle=False)
+for epoch in range(epochs):
+    sampler.set_epoch(epoch)  # another order in each epoch
+    ...
+```
+
 ### Resolving `rank` and `world_size`
 
 When `rank` and `world_size` are omitted, torchfits checks, in order:
 
-1. Cluster environment variables, first present wins. Rank: `RANK` (`torchrun`, DeepSpeed, FSDP), `SLURM_PROCID` (SLURM), then `LOCAL_RANK`. World size: `WORLD_SIZE`, `SLURM_NTASKS`, then `SLURM_NPROCS`.
-2. The `torch.distributed` process group, if initialized.
-3. The single-process fallback (`rank=0, world_size=1`).
+1. The `torch.distributed` process group, if initialized. DataLoader workers have the one of the process that started them.
+2. The environment variables of whoever started the process, the first pair that is there: `RANK` and `WORLD_SIZE` (`torchrun`, DeepSpeed), those of `mpirun` (`OMPI_COMM_WORLD_RANK` and `OMPI_COMM_WORLD_SIZE`, `PMI_RANK` and `PMI_SIZE`), `SLURM_PROCID` and `SLURM_STEP_NUM_TASKS` (`srun`), then `LOCAL_RANK` and `WORLD_SIZE`.
+3. The single-process fallback (`rank=0, world_size=1`). A Slurm batch script that starts Python without `srun` is one process, whatever `--ntasks` says.
 
 A pair outside `0 <= rank < world_size` raises `ValueError`.
 

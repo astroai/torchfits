@@ -2,6 +2,7 @@
  * Table read/write/mutation bindings for the _C module.
  */
 
+#include <pthread.h>
 #include <string>
 #include <cmath>
 #include <climits>
@@ -210,7 +211,41 @@ struct ThreadLocalReaderCache {
         }
     }
 
+    // Around fork(), like ForkLocks in core/fits_core.cpp and before it. The
+    // child keeps the idle readers of the parent's other threads, whose open
+    // handles a write must still be able to close, but not their caches: the
+    // memory of those threads is used again for new ones.
+    static void hold_for_fork() {
+        g_registry_mu.lock();
+        for (ThreadLocalReaderCache* cache : g_registry) cache->mu_.lock();
+    }
+
+    static void release_in_parent() {
+        for (ThreadLocalReaderCache* cache : g_registry) cache->mu_.unlock();
+        g_registry_mu.unlock();
+    }
+
+    static void release_in_child(ThreadLocalReaderCache* mine) {
+        std::vector<ThreadLocalReaderCache*> others;
+        others.swap(g_registry);
+        for (ThreadLocalReaderCache* cache : others) {
+            if (cache == mine) {
+                torchfits::detail::remake_after_fork(cache->mu_);
+                g_registry.push_back(cache);
+            } else if (!cache->map_.empty()) {
+                auto* kept = new ThreadLocalReaderCache(Unregistered{});
+                kept->map_.swap(cache->map_);
+                kept->lru_.swap(cache->lru_);
+                g_registry.push_back(kept);
+            }
+        }
+        torchfits::detail::remake_after_fork(g_registry_mu);
+    }
+
 private:
+    struct Unregistered {};
+    explicit ThreadLocalReaderCache(Unregistered) {}
+
     static std::mutex g_registry_mu;
     static std::vector<ThreadLocalReaderCache*> g_registry;
 };
@@ -219,6 +254,20 @@ std::mutex ThreadLocalReaderCache::g_registry_mu;
 std::vector<ThreadLocalReaderCache*> ThreadLocalReaderCache::g_registry;
 
 static thread_local ThreadLocalReaderCache g_reader_cache;
+
+// The cache of the thread that forks; made before the locks are taken, because
+// making one takes them.
+static ThreadLocalReaderCache* g_forking_cache = nullptr;
+
+[[maybe_unused]] static const int g_reader_fork_handlers = pthread_atfork(
+    [] {
+        ThreadLocalReaderCache* mine = &g_reader_cache;
+        torchfits::core::hold_open_files();
+        ThreadLocalReaderCache::hold_for_fork();
+        g_forking_cache = mine;
+    },
+    [] { ThreadLocalReaderCache::release_in_parent(); },
+    [] { ThreadLocalReaderCache::release_in_child(g_forking_cache); });
 
 nb::dict tensor_map_to_python(
     const std::vector<std::pair<std::string, native::Tensor>>& result_map
@@ -1079,17 +1128,24 @@ void bind_table(nb::module_& m) {
         rename_columns(filename.c_str(), hdu_num, renames);
     });
 
-    m.def("drop_fits_table_columns", [](const std::string& filename, int hdu_num, nb::list columns) {
+    m.def("drop_fits_table_columns", [](const std::string& filename, int hdu_num, nb::list columns,
+                                         nb::dict cards) {
         std::vector<std::string> names;
         names.reserve(columns.size());
         for (auto name : columns) {
             names.push_back(nb::cast<std::string>(name));
         }
+        std::unordered_map<std::string, std::string> left;
+        for (auto item : cards) {
+            left.emplace(nb::cast<std::string>(item.first),
+                         nb::cast<std::string>(item.second));
+        }
         // CFITSIO rewrites every row per dropped column: no GIL for that.
         nb::gil_scoped_release release;
         InvalidateAround invalidate_around(filename);
-        drop_columns(filename.c_str(), hdu_num, names);
-    });
+        drop_columns(filename.c_str(), hdu_num, names, left);
+    }, nb::arg("filename"), nb::arg("hdu_num"), nb::arg("columns"),
+       nb::arg("cards") = nb::dict());
 
     m.def("delete_fits_table_rows", [](const std::string& filename, int hdu_num, long start_row,
                                        long num_rows) {
@@ -1313,10 +1369,12 @@ void bind_table(nb::module_& m) {
                                                       long start_row, long num_rows) -> nb::object {
         auto* reader = table_reader_from_capsule(reader_cap);
         nb::gil_scoped_release release;
-        // A persistent capsule reader can be shared across threads (e.g.
-        // DataLoader workers); serialize access to its CFITSIO cursor.
-        std::lock_guard<std::mutex> io_lock(reader->io_mutex_);
-        auto result = reader->read_columns_mmap(column_names, start_row, num_rows);
+        auto result = [&] {
+            // A persistent capsule reader can be shared across threads (e.g.
+            // DataLoader workers); serialize access to its CFITSIO cursor.
+            std::lock_guard<torchfits::core::OpenFileMutex> io_lock(reader->io_mutex_);
+            return reader->read_columns_mmap(column_names, start_row, num_rows);
+        }();
         nb::gil_scoped_acquire acquire;
         return tensor_map_to_python(result);
     }, nb::arg("reader"), nb::arg("column_names") = std::vector<std::string>(),
@@ -1327,8 +1385,10 @@ void bind_table(nb::module_& m) {
                                                           long start_row, long num_rows) -> nb::dict {
         auto* reader = table_reader_from_capsule(reader_cap);
         nb::gil_scoped_release release;
-        std::lock_guard<std::mutex> io_lock(reader->io_mutex_);
-        auto result = reader->read_columns_mmap(column_names, start_row, num_rows);
+        auto result = [&] {
+            std::lock_guard<torchfits::core::OpenFileMutex> io_lock(reader->io_mutex_);
+            return reader->read_columns_mmap(column_names, start_row, num_rows);
+        }();
         nb::gil_scoped_acquire acquire;
         return tensor_map_to_raw_python(result);
     }, nb::arg("reader"), nb::arg("column_names") = std::vector<std::string>(),

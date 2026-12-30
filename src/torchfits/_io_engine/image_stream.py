@@ -31,6 +31,8 @@ from typing import Any, Optional
 
 from torchfits import _posix
 from torchfits._int_codes import OFFSET_CONVENTION
+from torchfits._native_arrays import plain_tensor
+from ._file_ops import require_process
 
 __all__ = ["ImageWriter", "box_runs", "writer"]
 
@@ -157,10 +159,10 @@ def _block_array(block: Any, np_dtype: Any) -> Any:
     import torch
 
     if isinstance(block, torch.Tensor):
-        block = block.detach()
+        block = plain_tensor(block)
         if block.device.type != "cpu":
             block = block.cpu()
-        arr = block.numpy() if not block.is_conj() else block.resolve_conj().numpy()
+        arr = block.numpy()
     else:
         arr = np.asarray(block)
     if arr.dtype == np_dtype:
@@ -246,6 +248,7 @@ class ImageWriter:
         from .paths import guard_write_path
 
         self._closed = True  # until the temp target is set up
+        self._process = os.getpid()
         self._lock = threading.Lock()
         self._fd: Optional[int] = None
         self._native: Any = None
@@ -292,6 +295,8 @@ class ImageWriter:
         self._next_row = 0
         self._replay: Any = None
         self._plio_check = False
+        # Rows of a compressed image that do not fill their tile yet.
+        self._held: Any = None
         # int_to_float on an integer image: each band is converted to float32
         # physical values (fpack -i2f), exactly as write(int_to_float=True).
         self._i2f_cards: Any = None
@@ -360,6 +365,7 @@ class ImageWriter:
 
         A block that cannot be written raises and abandons the whole image.
         """
+        require_process(self._process, self._path)
         with self._lock:
             self._check_open()
             try:
@@ -372,6 +378,9 @@ class ImageWriter:
         """Finish the image (header cards, checksums) and publish it at ``path``."""
         from ._file_ops import _invalidate_path_caches, _invalidate_written_target
 
+        if self._closed:
+            return
+        require_process(self._process, self._path)
         with self._lock:
             if self._closed:
                 return
@@ -408,6 +417,9 @@ class ImageWriter:
 
     def abort(self) -> None:
         """Discard the image: nothing is published and ``path`` is untouched."""
+        if os.getpid() != self._process:
+            # A forked child may have inherited the lock held mid-write.
+            self._lock = threading.Lock()
         with self._lock:
             self._abort_locked()
 
@@ -496,6 +508,7 @@ class ImageWriter:
             _reject_plio_float,
             _reject_small_default_hcompress_tile,
             _sanitize_header_for_compressed_write,
+            _without_tile_scale,
         )
         from ..hdu import Header
         from ._tile_compression import integer_image_as_float, require_quantizable_image
@@ -547,6 +560,7 @@ class ImageWriter:
             integer_image_as_float(hdu_dict)
             proto = torch.empty((), dtype=torch.float32).expand(self._shape)
         replay = hdu_dict.get("_replay")
+        replay = _without_tile_scale(replay) if replay is not None else None
         replay = replay if replay is not None and replay.cards else None
         mapping = _sanitize_header_for_compressed_write(replay) if replay else None
         self._replay = replay
@@ -565,6 +579,12 @@ class ImageWriter:
             mapping,
             reserve,
         )
+        # CFITSIO makes some HCOMPRESS tiles longer than asked. Bands of the
+        # height asked for (16 rows by default) are taken, too.
+        self._asked_rows = int(self._native.tile_rows)
+        if algorithm == "HCOMPRESS_1":
+            asked = (compression or {}).get("tile_dims")
+            self._asked_rows = 16 if asked is None else int(asked[-1])
 
     def _band_as_float(self, arr: Any) -> Any:
         """One integer band as float32 physical values (``int_to_float``)."""
@@ -659,7 +679,8 @@ class ImageWriter:
             )
         rows = arr.shape[0]
         tile = int(self._native.tile_rows)
-        if first + rows != self._shape[0] and rows % tile:
+        is_last = first + rows == self._shape[0]
+        if not is_last and rows % tile and rows % self._asked_rows:
             raise ValueError(
                 f"a tile-compressed band must hold whole tile rows: {rows} rows is "
                 f"not a multiple of the tile height {tile} (only the last band "
@@ -680,7 +701,17 @@ class ImageWriter:
                     "PLIO_1 can only store pixel values 0..2**24-1, but this band "
                     f"holds stored values {lo}..{hi}; use RICE_1 or GZIP_1"
                 )
-        self._native.write_rows(arr, first)
+        if self._held is not None:
+            first -= len(self._held)
+            arr = np.concatenate([self._held, arr])
+            self._held = None
+        rest = 0 if is_last else len(arr) % tile
+        if rest:
+            # A tile written in two parts is quantized twice.
+            self._held = arr[-rest:].copy()
+            arr = arr[:-rest]
+        if len(arr):
+            self._native.write_rows(arr, first)
 
 
 # CFITSIO compression type codes (fitsio.h).

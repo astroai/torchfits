@@ -407,7 +407,7 @@ repeated header probing for hot files without sharing CFITSIO CHDU state.
 
 | Env var | Default | Description |
 |---|---|---|
-| `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | Validation interval |
+| `TORCHFITS_SHARED_META_VALIDATE_INTERVAL_MS` | `1000` | Validation interval; a read that looks at its file more than once (an HDU by name, data with their header) validates each time |
 | `TORCHFITS_MAX_CACHED_FDS` | `32` | Raw descriptors kept open across reads (LRU); `0` keeps one per path, which is unbounded |
 | `TORCHFITS_HDU_OFFSET_CACHE_MAX_BYTES` | `67108864` | Process-wide budget for learned HDU offsets (8 bytes per HDU); `0` disables the offset cache |
 
@@ -568,7 +568,7 @@ spreads both directions over the core pool without changing a pixel or a byte:
   serial write. Tile 1 runs first on the live handle, where a clock- or
   data-derived `ZDITHER0` is chosen and recorded as in a serial write; the other
   tiles read a private copy of the settled compression parameters. This path
-  mirrors CFITSIO 4.7.0 and is compiled only against the vendored CFITSIO;
+  mirrors CFITSIO 4.8.0 and is compiled only against the vendored CFITSIO;
   BZIP2 and NOCOMPRESS stay serial.
 
 A request fans out only when it decodes or encodes at least 64 Ki pixels and
@@ -633,6 +633,25 @@ On a 4-core host a 1 M-row, 59 MB catalog compresses in about 0.35 s
 Each concurrent read owns a private `fitsfile*`. `SharedReadMeta` uses a
 per-entry `std::shared_mutex`. Thread-local `LocalHduMeta` avoids cross-thread
 contention on hot image metadata.
+
+Handles that write to one file share its state inside CFITSIO, so every
+function that changes a file by its path holds a lock of that file
+(`one_change_at_a_time` in `_io_engine/_file_ops.py`): threads that change
+the same file wait for each other, and changes of other files run side by
+side. The lock is one of threads. Processes that change one file have to
+arrange that themselves.
+
+A process may fork while its threads read, as a `DataLoader` with workers
+does. The child has only the thread that forked, so a lock that another
+thread held at that moment would stay locked there. `pthread_atfork` handlers
+(`ForkLocks` in `core/fits_core.cpp`, the reader cache in
+`table_bindings.cpp`) hold the native locks and CFITSIO's over the fork, and
+the child makes them anew; `_posix.hold_over_fork` does the same for the
+locks of the Python modules. The lock of an open file, such as that of an
+`HDUList` or a cutout reader, is a `core::OpenFileMutex`: the fork waits
+until no thread is inside one that reads (`core::hold_open_files`), so the
+child gets each file between two reads and can go on with it. The fork has
+the GIL meanwhile, so nothing may wait for the GIL inside such a file.
 
 ---
 
@@ -711,7 +730,7 @@ scaled / nD).
 torchfits implements its own `where=` grammar and filtering so projection +
 gather land directly in tensors/Arrow buffers.
 
-Vendored CFITSIO is pinned in `extern/VERSIONS.txt` (**4.7.0**); wheels,
+Vendored CFITSIO is pinned in `extern/VERSIONS.txt` (**4.8.0**); wheels,
 source builds, and conda packages all compile the same sha256-pinned,
 patched CFITSIO, so behavior is identical across install channels.
 
@@ -761,35 +780,39 @@ file to edit, where `!` has no meaning: `"!x.fits"` edits the file named
 
 ### Vendored CFITSIO patches
 
-`extern/vendor.sh` applies the 43 `extern/patches/<tag>-*.patch` files to the
-pinned CFITSIO in file-name order. Each header says what the patch fixes and
-either names the upstream `develop` commit it backports or says it is a
-torchfits fix, with its drafted report in `extern/patches/UPSTREAM.md`. The
-vendor stamp hashes every patch, so a tree vendored before a patch changed is
+`extern/vendor.sh` applies the 46 `extern/patches/<tag>-*.patch` files to the
+pinned CFITSIO in file-name order. Each header says what the patch fixes, and
+`extern/patches/UPSTREAM.md` holds the drafted reports to CFITSIO. The vendor stamp hashes every patch, so a tree vendored before a patch changed is
 re-vendored (git checkout) or refused by the build.
-
-**Backports of upstream commits** (dropped with the first CFITSIO release
-that carries them): `copy-image-section-naxis` and `getcol-ndim` (images with
-more than 9 axes), `getcols-vla-strings` (variable-length string bounds),
-`getkey-tfields` (ASCII tables with `TFIELDS` above 999), `group-grplc-length`
-(`GRPLCn` length), `hdecompress-input-bounds` and `ricecomp-input-bounds`
-(truncated or corrupt `HCOMPRESS_1` and `RICE_1` tiles), and `iraffits-bounds`
-(IRAF `.imh` header and pixel-size bounds).
 
 **torchfits fixes for untrusted files**, which now raise `RuntimeError` (or
 `OSError` from header-only calls) instead of crashing or hanging the process:
 
-- tile decoding: `zcompress-truncated-input` (a truncated `GZIP_1`/`GZIP_2`
-  tile looped forever), `znaxis-zero-tiles` (`ZNAXISn = 0` divided by zero on
-  open), `zdither0-range` (a `ZDITHER0` near `INT32_MAX` read before the
-  dither table);
+- tile decoding: `hdecompress-empty-quadrant` (an `HCOMPRESS_1` tile with one
+  row or column wrote past an empty buffer), `hdecompress-too-many-planes` (a
+  tile with more bit planes than a value has bits gave wrong pixels),
+  `ztile-size` (a tile with more pixels than it should have was written past its
+  buffer, one with fewer returned unset memory, and one longer than the file
+  filled up to 4 GB; a gzipped `int64` image with a `BSCALE` or `BZERO` returned
+  unset memory, too),
+  `zcompress-truncated-input` (a truncated `GZIP_1`/`GZIP_2` tile looped
+  forever), `zdither0-range` (a
+  `ZDITHER0` near `INT32_MAX` read before the dither table; 4.8.0's own check
+  of it also refused to write quantized float images with the default dither
+  seed);
 - tile encoding: `hcompress-bounds` (the `HCOMPRESS_1` encoder wrote past its
-  tile buffer), `hcompress-bufsize` (a buffer large enough for lossless
-  `HCOMPRESS_1` of full-range noise), `plio-cbuf` (the `PLIO_1` buffer),
+  tile buffer), `hcompress-top-bits` (it read outside of a table for some 16-bit
+  images of more than 8192 columns), `hcompress-bufsize` (a buffer large enough for lossless
+  `HCOMPRESS_1` of full-range noise),
   `quantize-tile-extrema` and `quantize-tile-ngood` (absolute quantization
-  of huge or all-null tiles, and the good-pixel count those depend on);
+  of huge or all-null tiles, and the good-pixel count those depend on),
+  `zquantize-range` (tiles whose steps are finer than their floats, or whose
+  values are close to the largest float, came back with NaN, 0 or infinity);
 - headers: `image-naxis-cache` (`NAXIS` above 99), `getkey-naxes-status` (a
-  non-integer `NAXIS1`/`NAXIS2` left `TFIELDS` uninitialised);
+  non-integer `NAXIS1`/`NAXIS2` left `TFIELDS` uninitialised),
+  `unit-size-overflow` (the size of a data unit did not fit in 64 bits),
+  `unsigned-range-message` (the error for a value too large for 64 bits was longer
+  than its buffer; torchfits does not call this function);
 - the IRAF `.imh` converter CFITSIO runs for names such as `x.imh[0]`:
   `iraffits-header-limits` (long paths, long headers) and
   `iraffits-terminate-card` (an unterminated card copy);
@@ -800,7 +823,9 @@ more than 9 axes), `getcols-vla-strings` (variable-length string bounds),
 `tests/test_cfitsio_backports.py` holds the crafted inputs, and
 `tests/data/fuzz_regressions/` the fuzz finds.
 
-**Reads:** `partial-final-record` reads a read-only file that ends inside a
+**Reads:** `getcols-fixed-string-width` returns the whole field of a
+fixed-width string column, which 4.8.0 cuts to its `TDISPn` display width.
+`partial-final-record` reads a read-only file that ends inside a
 2880-byte record, such as a copy cut inside the fill after its last data
 unit. CFITSIO's I/O buffers load whole records, so a read of fewer than
 three records near the end of such a file failed with `READ_ERROR`, while a
@@ -809,6 +834,15 @@ end of the file still fails.
 `read-error-record` stops serving a record whose read failed: CFITSIO kept
 it as loaded, so a read retried after the error returned whatever the buffer
 held without an error, and a write into the record wrote those bytes over it.
+`ztiles-cached` keeps the cache of decompressed tiles from giving a read the
+null value or the scaling of the read before it.
+`zvalid-tiles` reads the compressed images that CFITSIO refused or misread:
+64-bit integers, 4 or 5 dimensions, tiles stored as they are, and float images
+that have a `BSCALE` or tiles of plain integers.
+`zwide-tiles` decodes `HCOMPRESS_1` tiles of 8- and 16-bit integers with 64 bits
+where their sides are so long that 32 bits overflow, as astropy writes them.
+`zsection-places` keeps the coordinates of an image section with steps, a reversed
+axis or no `CRPIXn`, and its infinite pixels, and refuses a pixel 0.
 
 **Writes:** `flush-write-error` makes `ffflsh()` report a failed system
 flush. The disk driver writes through `fwrite()`, so a full disk or a
@@ -822,6 +856,8 @@ loaded that record with a read that failed, and appended records after it
 out of place. `insert-block-failure` leaves a header's layout alone when it
 cannot grow: CFITSIO moved the data unit's address even when moving the
 blocks failed, and the close wrote the end of the header over the data.
+`ascii-delete-column` deletes a column of an ASCII table without bytes of other
+columns, when the `TBCOLn` are in another order or two fields share bytes.
 
 **Threads.** These make CFITSIO safe to call from several threads at once,
 which the tile-parallel paths and multi-threaded data loaders do:
@@ -874,9 +910,11 @@ lets the build set `NIOBUF` and `MINDIRECT`, and `diskfile-fd` adds
 version.
 
 **Performance:** `readonly-read-ahead` (torchfits-only) reads read-only disk
-files on file systems that prefer large I/O (`st_blksize` above 8 KiB) with
-`pread` through four read-ahead windows per handle, instead of through stdio,
-whose buffer glibc caps at 8 KiB. Each window follows one sequential stream,
+files with `pread` through four read-ahead windows per handle, instead of
+through stdio, whose buffer glibc caps at 8 KiB. It is for file systems that
+prefer large I/O (`st_blksize` above 8 KiB). Local ones get windows of 8 KiB,
+because stdio moves the position that a process and its forked children share
+in an open file, and `pread` does not. Each window follows one sequential stream,
 sized as the kernel's on-demand read-ahead sizes its own (`mm/readahead.c`):
 a miss opens four times the request (16 KiB for a FITS record) and a stream
 read on past its end grows four-fold, then two-fold, up to the file system's
@@ -889,10 +927,10 @@ next and a window stops at their end: `tile_parallel.cpp` gives each band of
 a parallel decode its rows of the tile table and its tiles' heap bytes, and
 each serial image read its HDU's data, so the windows read no more bytes
 than stdio. `fits_set_read_block_policy()` (and `TORCHFITS_READ_BLOCK`)
-choose stdio or force a block; local file systems keep stdio, and a build
-against an environment CFITSIO has no windows.
+choose stdio or force a block; a build against an environment CFITSIO has no
+windows.
 
-`src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO 4.7.0's
+`src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO 4.8.0's
 `imcomp_compress_tile()` and re-declares CFITSIO internals, so a CFITSIO
 update re-checks it along with the patch set.
 
@@ -917,7 +955,7 @@ Set them before starting workers, so every process inherits the same policy.
 | `TORCHFITS_CACHE_DIR` | `$XDG_CACHE_HOME/torchfits` or `~/.cache/torchfits` | Disk cache root (remotes + samples) |
 | `TORCHFITS_REMOTE_CACHE` | `{CACHE_DIR}/remote` | HTTP/vos Dataset prefetch directory |
 | `TORCHFITS_SAMPLE_CACHE` | `{CACHE_DIR}/samples` | Example/gallery sample downloads |
-| `TORCHFITS_RANGE_CACHE` | `{CACHE_DIR}/ranges` | Byte-range cache of partial HTTP(S) reads: one sparse file per remote file and version, plus an index of the fetched ranges. Needs a filesystem with sparse files (otherwise reads download whole files) |
+| `TORCHFITS_RANGE_CACHE` | `{CACHE_DIR}/ranges` (`ranges-<uid>` if that is of another user) | Byte-range cache of partial HTTP(S) reads: one sparse file per remote file and version, plus an index of the fetched ranges. Needs a filesystem with sparse files (otherwise reads download whole files) |
 | `TORCHFITS_RANGE_CACHE_BYTES` | `268435456` (256 MiB) | Disk budget of the range cache; least-recently used entries are evicted after a read (never one in use). A single read larger than the budget still completes |
 | `TORCHFITS_RANGE_CACHE_TTL` | `60` | Seconds a cached remote file's version (size, `ETag`, `Last-Modified`) is trusted before the next read re-validates it with one small request; `0` re-validates on every read. Every ranged fetch also carries `If-Range` |
 | `TORCHFITS_HTTP_PARTIAL` | `1` | `0` turns partial HTTP(S) reads off: reads of an `http(s)://` URL download the whole file again (CFITSIO's driver, or the remote cache for cutouts) |
@@ -953,7 +991,7 @@ logging to diagnose scaling.
 | `TORCHFITS_BLOCK_CACHE_BYTES` | `67108864` (64 MiB) | Bytes of freed tensor storage the extension keeps for reuse. Storage of 1 MiB and more is mapped directly; when its last tensor dies it is kept, oldest dropped first, and the next tensor of about its size (at most a quarter smaller) reuses it, already faulted in. `0` unmaps every block when its tensor dies. Per process: a forked worker starts with none |
 | `TORCHFITS_NETWORK_FS` | detected (`statfs`, once per device) | `1` (or `true`, `yes`, `on`): read cutouts (`read_subset`, `open_subset_reader`) with concurrent preads, as on a network file system (CephFS, NFS, SMB, Lustre, GPFS, BeeGFS, PanFS, AFS, 9p, FUSE), on every file system; `0` (or `false`, `no`, `off`): through a memory mapping everywhere |
 | `TORCHFITS_NUM_THREADS` | CPUs the process may use: affinity mask and cgroup CPU quota on Linux (capped at 64) | Worker threads for `libtorchfits_core`'s pool, which runs every native parallel decode (table columns, row filters, sign-bit XOR) and the tile decode/encode of compressed images. `torch.set_num_threads` does not size it; set this when the pool and PyTorch's intra-op threads would otherwise oversubscribe. Read once per process: in a worker forked after the parent read, use `torchfits.set_num_threads` |
-| `TORCHFITS_READ_BLOCK` | from `st_blksize` (read-ahead windows when it exceeds 8 KiB, at most 4 MiB) | How read-only disk files are read, for files opened afterwards. On a file system that prefers large I/O (Lustre, CephFS, NFS) CFITSIO's reads go through `pread` read-ahead windows that grow from 16 KiB to that block instead of stdio's 8 KiB buffer (vendored patch `cfitsio-4.7.0-readonly-read-ahead`). Each open read-only handle holds up to four windows, each at most that block. `0` or `off`: stdio for every file; a byte count: force that block (rounded down to a power of two) on every file system |
+| `TORCHFITS_READ_BLOCK` | from `st_blksize` (at least 8 KiB, at most 4 MiB) | How read-only disk files are read, for files opened afterwards. On a file system that prefers large I/O (Lustre, CephFS, NFS) CFITSIO's reads go through `pread` read-ahead windows that grow from 16 KiB to that block instead of stdio's 8 KiB buffer (vendored patch `cfitsio-4.8.0-readonly-read-ahead`). Each open read-only handle holds up to four windows, each at most that block. `0` or `off`: stdio for every file; a byte count: force that block (rounded down to a power of two) on every file system |
 
 ### Debug / bench-only
 

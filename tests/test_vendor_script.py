@@ -172,15 +172,14 @@ def test_patches_for_another_tag_are_announced(tree: Path) -> None:
 
     The patch loop globs `"${CFITSIO_VERSION}"-*.patch`, so vendoring any tag
     other than the one the patches were written against silently builds an
-    unpatched CFITSIO. Today the only patches are `cfitsio-4.7.0-bzip2.patch`
-    and `cfitsio-4.7.0-plio-cbuf.patch`, and plio-cbuf is a heap-overflow fix;
-    losing it is a security regression that leaves no trace in the build log.
+    unpatched CFITSIO. `cfitsio-4.8.0-hcompress-bounds.patch`, for one, is a
+    heap-overflow fix; losing it is a security regression that leaves no trace in the build log.
     """
     patches = tree / "extern" / "patches"
     patches.mkdir()
     shutil.copy(
-        ROOT / "extern" / "patches" / "cfitsio-4.7.0-plio-cbuf.patch",
-        patches / "cfitsio-4.7.0-plio-cbuf.patch",
+        ROOT / "extern" / "patches" / "cfitsio-4.8.0-hcompress-bounds.patch",
+        patches / "cfitsio-4.8.0-hcompress-bounds.patch",
     )
     archive, _ = _archive_for(tree, "cfitsio-9.9.9")
 
@@ -188,7 +187,7 @@ def test_patches_for_another_tag_are_announced(tree: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     output = result.stdout + result.stderr
-    assert "plio-cbuf" in output, (
+    assert "hcompress-bounds" in output, (
         "vendor.sh skipped a patch written for a different CFITSIO tag without "
         f"saying so. Output:\n{output}"
     )

@@ -73,6 +73,7 @@ class StageResult(list[str]):
         self.manifest = manifest
         self._cleanup = cleanup
         self._created = created
+        self._process = os.getpid()
 
     @property
     def paths(self) -> list[str]:
@@ -86,12 +87,17 @@ class StageResult(list[str]):
             store.remove_entry(Path(path))
         self._created.clear()
 
+    def _leave(self) -> None:
+        # A child of fork() leaves the files to its parent.
+        if os.getpid() == self._process:
+            self.cleanup()
+
     def __enter__(self) -> "StageResult":
         return self
 
     def __exit__(self, *exc: Any) -> None:
         if self._cleanup:
-            self.cleanup()
+            self._leave()
 
 
 def _files_under(directory: str, sizes: dict[str, int]) -> list[str]:
@@ -143,9 +149,9 @@ def _expand_directories(items: list[str], sizes: dict[str, int]) -> list[str]:
     return out
 
 
-# (source, cache root) -> its cache entry path, for warm calls; see
+# (source, cache root, its object store) -> its cache entry path, for warm calls; see
 # _verified_hits. Bounded: cleared past 65536 sources.
-_entries: dict[tuple[str, str], Path] = {}
+_entries: dict[tuple[str, str, Any], Path] = {}
 
 
 def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
@@ -160,13 +166,15 @@ def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
     """
     from torchfits import _cache_store as store
     from torchfits._sources import is_fetchable_url, open_source
+    from torchfits._sources.objstore import server_env
 
     key_root = os.fspath(root)
     hits: dict[str, Path] = {}
     for item in items:
         if not is_fetchable_url(item):
             return None
-        dest = _entries.get((item, key_root))
+        key = (item, key_root, server_env(item))
+        dest = _entries.get(key)
         if dest is None:
             try:
                 source = open_source(item)
@@ -180,7 +188,7 @@ def _verified_hits(items: list[str], root: Path) -> dict[str, str] | None:
                 source.release()
             if len(_entries) > 65536:
                 _entries.clear()
-            _entries[(item, key_root)] = dest
+            _entries[key] = dest
         if not store.is_verified(dest):
             return None
         hits[item] = dest
@@ -417,6 +425,19 @@ def stage(
         if progress is not None:
             progress(event)
 
+    def pin_ahead(source: Any) -> None:
+        """Pin the entry before it is there: once it is, the budget could evict
+        it at any time, also for other files of this call."""
+        if pin:
+            entry = store.entry_path(source.cache_key, fast_root)
+            if not store.is_pinned(entry):
+                store.set_pinned(entry, True)
+
+    def unpin(source: Any) -> None:
+        """Nothing is pinned for a file that did not arrive."""
+        if pin and source is not None:
+            store.forget_missing(store.entry_path(source.cache_key, fast_root))
+
     def transfer(item: str) -> tuple[Path | None, bool, BaseException | None]:
         """The regular transfer (any thread): lock, fetch (with retries),
         promote; ``(path, fetched, error)`` for :func:`finish`."""
@@ -426,11 +447,13 @@ def stage(
         source: Any = None
         try:
             source = open_source(item)
+            pin_ahead(source)
             path, fetched = store.ensure(
                 source, cache_dir=root, refresh=refresh, progress=add_bytes
             )
         except Exception as exc:  # collected; raised after all transfers
             error = exc
+            unpin(source)
         finally:
             if source is not None:
                 source.release()
@@ -442,6 +465,7 @@ def stage(
         source: Any = None
         try:
             source = open_source(item)
+            pin_ahead(source)
             dest = store.entry_path(source.cache_key, fast_root)
             return source, store.fetch_small_locked(
                 source,
@@ -450,6 +474,7 @@ def stage(
                 fallback=lambda: store.fill(source, dest, progress=add_bytes),
             )
         except Exception as exc:  # collected; raised after all transfers
+            unpin(source)
             return source, exc
         finally:
             if source is not None:
@@ -610,7 +635,7 @@ def stage(
         decoded={item: decoded[item] for item in unique if item in decoded},
     )
     if cleanup and created:
-        atexit.register(result.cleanup)
+        atexit.register(result._leave)
     if failures:
         first_source, first = next(iter(failures.items()))
         if len(failures) > 1:

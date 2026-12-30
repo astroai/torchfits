@@ -2,9 +2,11 @@
 
 Draft bug reports for HEASARC's CFITSIO issue tracker
 (github.com/HEASARC/cfitsio): one per CFITSIO defect that a patch in this
-directory fixes and upstream `develop` does not, plus three `fpack -table` /
-`funpack` defects torchfits works around without a patch. None has been
-sent yet. Each torchfits-only patch header names its report (`§N`). When an
+directory fixes and upstream `develop` does not (§5 and §20 are fixed since
+CFITSIO 4.8.0 and kept for the record), plus three `fpack -table` /
+`funpack` defects torchfits works around without a patch. The CFITSIO help
+desk was told of §1 to §40 by e-mail on 2026-12-28, but not yet of §41 to §44;
+no issue or pull request is open yet. Each torchfits-only patch header names its report (`§N`). When an
 upstream release carries a fix, the 1.4.x release that vendors it drops the
 patch ([`docs/release.md`](../../docs/release.md)).
 
@@ -13,7 +15,9 @@ cfitsio-4.7.0** (the tarball `extern/VERSIONS.txt` pins, built with
 `-fsanitize=address,undefined`, or `-fsanitize=thread` for section 13) and
 against torchfits' patched tree; the "4.7.0" and "patched" lines quote those
 runs. Upstream `develop` was checked at 6b69524 (2026-11-23) by reading the
-code. The three `fpack`/`funpack` reports were also run with conda-forge
+code. The patched lines are the same in 4.8.0 (2026-12-10) and in `develop`
+at 96aaed6 (2026-12-19), except where a report says otherwise. The three
+`fpack`/`funpack` reports were also run with conda-forge
 cfitsio 4.6.4.
 
 Build a reproducer with, for example:
@@ -26,51 +30,61 @@ cc -g repro.c -I<cfitsio> -L<cfitsio> -lcfitsio -lz -lm -lpthread -o repro
 
 | # | Report | torchfits patch | Kind |
 |---|---|---|---|
-| 1 | NAXIS >= 100 overflows `imgnaxis[]` in `ffpinit` | `cfitsio-4.7.0-image-naxis-cache.patch` | heap overflow |
-| 2 | Truncated gzip tile: `uncompress2mem_from_mem` loops forever | `cfitsio-4.7.0-zcompress-truncated-input.patch` | hang |
-| 3 | HCOMPRESS encoder writes past its output buffer | `cfitsio-4.7.0-hcompress-bounds.patch` | heap overflow |
-| 4 | HCOMPRESS tile buffer too small for noisy data | `cfitsio-4.7.0-hcompress-bufsize.patch` | spurious error 413 |
-| 5 | PLIO tile buffer too small for incompressible data | `cfitsio-4.7.0-plio-cbuf.patch` | heap overflow |
-| 6 | BZIP2_1: negative buffer size for float images; unchecked tile length | `cfitsio-4.7.0-bzip2.patch` | bug + feature |
-| 7 | IRAF `.imh` path of 66+ characters crashes `iraftofits` | `cfitsio-4.7.0-iraffits-header-limits.patch` | crash |
-| 8 | `ffflsh` drops the error of the final flush | `cfitsio-4.7.0-flush-write-error.patch` | silent data loss |
-| 9 | `in.fits(out.fits)` output name races with other opens | `cfitsio-4.7.0-drvrfile-outfile-tls.patch` | wrong output file |
-| 10 | `http://` URL with `@` in the path or query goes to another host | `cfitsio-4.7.0-http-userinfo-authority.patch` | wrong host |
-| 11 | HTTP redirect: `strstr` finds a URL inside a relative `Location` | `cfitsio-4.7.0-http-redirect-host.patch` | wrong host |
-| 12 | HTTP error message formats an uninitialised buffer | `cfitsio-4.7.0-http-header-recbuf.patch` | uninitialised read |
+| 1 | NAXIS >= 100 overflows `imgnaxis[]` in `ffpinit` | `cfitsio-4.8.0-image-naxis-cache.patch` | heap overflow |
+| 2 | Truncated gzip tile: `uncompress2mem_from_mem` loops forever | `cfitsio-4.8.0-zcompress-truncated-input.patch` | hang |
+| 3 | HCOMPRESS encoder writes past its output buffer | `cfitsio-4.8.0-hcompress-bounds.patch` | heap overflow |
+| 4 | HCOMPRESS tile buffer too small for noisy data | `cfitsio-4.8.0-hcompress-bufsize.patch` | spurious error 413 |
+| 5 | PLIO tile buffer too small for incompressible data | none: fixed in 4.8.0 | heap overflow |
+| 6 | BZIP2_1: negative buffer size for float images; unchecked tile length | `cfitsio-4.8.0-bzip2.patch` | bug + feature |
+| 7 | IRAF `.imh` path of 66+ characters crashes `iraftofits` | `cfitsio-4.8.0-iraffits-header-limits.patch` | crash |
+| 8 | `ffflsh` drops the error of the final flush | `cfitsio-4.8.0-flush-write-error.patch` | silent data loss |
+| 9 | `in.fits(out.fits)` output name races with other opens | `cfitsio-4.8.0-drvrfile-outfile-tls.patch` | wrong output file |
+| 10 | `http://` URL with `@` in the path or query goes to another host | `cfitsio-4.8.0-http-userinfo-authority.patch` | wrong host |
+| 11 | HTTP redirect: `strstr` finds a URL inside a relative `Location` | `cfitsio-4.8.0-http-redirect-host.patch` | wrong host |
+| 12 | HTTP error message formats an uninitialised buffer | `cfitsio-4.8.0-http-header-recbuf.patch` | uninitialised read |
 | 13 | Data races in the reentrant build (five patches) | `-pthread-status`, `-file-close-lock`, `-mem-close-lock`, `-randoms-publish`, `-thread-safe-lazy-init` | data races |
-| 14 | HCOMPRESS coder serialised by the global lock | `cfitsio-4.7.0-hcompress-reentrant.patch`, `-hdecompress-reentrant.patch` | performance |
-| 15 | Build: `NIOBUF` / `MINDIRECT` cannot be overridden | `cfitsio-4.7.0-niobuf-guards.patch` | build |
-| 16 | API: file descriptor of a disk-file handle | `cfitsio-4.7.0-diskfile-fd.patch` | feature request |
+| 14 | HCOMPRESS coder serialised by the global lock | `cfitsio-4.8.0-hcompress-reentrant.patch`, `-hdecompress-reentrant.patch` | performance |
+| 15 | Build: `NIOBUF` / `MINDIRECT` cannot be overridden | `cfitsio-4.8.0-niobuf-guards.patch` | build |
+| 16 | API: file descriptor of a disk-file handle | `cfitsio-4.8.0-diskfile-fd.patch` | feature request |
 | 17 | `funpack` corrupts the heap on a compressed `PA` column | none (documented limit) | heap overflow |
 | 18 | PCOUNT does not count a `THEAP` gap (writer and `fpack -table`) | none (reader tolerates it) | invalid output |
 | 19 | `fpack -table` labels complex columns `GZIP_2` without shuffling | none (documented limit) | unreadable output |
-| 20 | `ZNAXISn = 0` with `ZTILEn = 1` divides by zero on open | `cfitsio-4.7.0-znaxis-zero-tiles.patch` | crash (SIGFPE) |
+| 20 | `ZNAXISn = 0` with `ZTILEn = 1` divides by zero on open | none: fixed in 4.8.0 | crash (SIGFPE) |
 | 21 | Undefined behaviour in the RICE and HCOMPRESS coders (UBSan) | none (suppressed in the sanitizer lane) | undefined behaviour |
-| 22 | `ffgttb` returns 0 for a non-integer NAXIS1/NAXIS2: `ffbinit` uses uninitialised TFIELDS | `cfitsio-4.7.0-getkey-naxes-status.patch` | huge allocation, uninitialised read |
-| 23 | `ZDITHER0` near `INT32_MAX` (or negative) reads before the dither table | `cfitsio-4.7.0-zdither0-range.patch` | heap out-of-bounds read (SIGSEGV) |
-| 24 | Absolute quantization: out-of-range casts for large values and all-null tiles; `FnNoise3` miscounts good pixels | `cfitsio-4.7.0-quantize-tile-extrema.patch`, `-quantize-tile-ngood.patch` | wrong pixel values, undefined behaviour |
-| 25 | `hputcom()` parses an unterminated copy of an IRAF header card | `cfitsio-4.7.0-iraffits-terminate-card.patch` | stack out-of-bounds read |
-| 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.7.0-net-address-alignment.patch` | not thread-safe |
-| 27 | RICE_1 decoders read the bit stream one byte at a time | `cfitsio-4.7.0-ricecomp-word-decode.patch` | performance |
-| 28 | A read-only file that ends inside a record: buffered reads fail where direct reads succeed | `cfitsio-4.7.0-partial-final-record.patch` | spurious read error |
-| 29 | A record whose read failed stays loaded, and the next read skips its seek | `cfitsio-4.7.0-read-error-record.patch` | wrong values without an error; a write rewrites the record |
-| 30 | The byte routines copy through a buffer that holds no record | `cfitsio-4.7.0-read-error-record.patch` | crash, file corruption |
-| 31 | A failed write of a buffer counts its record as written, and the next access skips its seek | `cfitsio-4.7.0-write-failure-position.patch` | file corruption |
-| 32 | A file open for writing that ends inside a record: its last record loads with a failed read, and records appended after it land out of place | `cfitsio-4.7.0-write-partial-final-record.patch` | file corruption |
-| 33 | `ffiblk` moves the HDU addresses when moving the blocks failed | `cfitsio-4.7.0-insert-block-failure.patch` | file corruption, data loss |
+| 22 | `ffgttb` returns 0 for a non-integer NAXIS1/NAXIS2: `ffbinit` uses uninitialised TFIELDS | `cfitsio-4.8.0-getkey-naxes-status.patch` | huge allocation, uninitialised read |
+| 23 | `ZDITHER0` near `INT32_MAX` (or negative) reads before the dither table | `cfitsio-4.8.0-zdither0-range.patch` | heap out-of-bounds read (SIGSEGV) |
+| 24 | Absolute quantization: out-of-range casts for large values and all-null tiles; `FnNoise3` miscounts good pixels | `cfitsio-4.8.0-quantize-tile-extrema.patch`, `-quantize-tile-ngood.patch` | wrong pixel values, undefined behaviour |
+| 25 | `hputcom()` parses an unterminated copy of an IRAF header card | `cfitsio-4.8.0-iraffits-terminate-card.patch` | stack out-of-bounds read |
+| 26 | `NET_SetSocketAddress` resolves hosts with `gethostbyname` | `cfitsio-4.8.0-net-address-alignment.patch` | not thread-safe |
+| 27 | RICE_1 decoders read the bit stream one byte at a time | `cfitsio-4.8.0-ricecomp-word-decode.patch` | performance |
+| 28 | A read-only file that ends inside a record: buffered reads fail where direct reads succeed | `cfitsio-4.8.0-partial-final-record.patch` | spurious read error |
+| 29 | A record whose read failed stays loaded, and the next read skips its seek | `cfitsio-4.8.0-read-error-record.patch` | wrong values without an error; a write rewrites the record |
+| 30 | The byte routines copy through a buffer that holds no record | `cfitsio-4.8.0-read-error-record.patch` | crash, file corruption |
+| 31 | A failed write of a buffer counts its record as written, and the next access skips its seek | `cfitsio-4.8.0-write-failure-position.patch` | file corruption |
+| 32 | A file open for writing that ends inside a record: its last record loads with a failed read, and records appended after it land out of place | `cfitsio-4.8.0-write-partial-final-record.patch` | file corruption |
+| 33 | `ffiblk` moves the HDU addresses when moving the blocks failed | `cfitsio-4.8.0-insert-block-failure.patch` | file corruption, data loss |
+| 34 | A quadrant without pixels: `qtree_decode` writes past its empty scratch array | `cfitsio-4.8.0-hdecompress-empty-quadrant.patch` | heap overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 35 | The size of a data unit overflows 64 bits | `cfitsio-4.8.0-unit-size-overflow.patch` | undefined behaviour, a wrong next HDU |
+| 36 | HCOMPRESS: a tile with more bit planes than a value has bits | `cfitsio-4.8.0-hdecompress-too-many-planes.patch` | undefined behaviour, wrong pixels without an error |
+| 37 | The size of a tile's pixels is not compared with the size of the tile | `cfitsio-4.8.0-ztile-size.patch` | heap overflow, crash, uninitialised pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 38 | The tile cache ignores the null value, the scaling and the null flags | `cfitsio-4.8.0-ztiles-cached.patch` | wrong pixels without an error, crash |
+| 39 | Valid compressed images that are refused or misread | `cfitsio-4.8.0-zvalid-tiles.patch` | wrong pixels without an error, uninitialised pixels, errors |
+| 40 | The message about a keyword value too large for an unsigned 64-bit integer | `cfitsio-4.8.0-unsigned-range-message.patch` | stack overflow (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 41 | The HCOMPRESS encoder reads outside a table for coefficients of 2^28 and more | `cfitsio-4.8.0-hcompress-top-bits.patch` | out-of-bounds read, crash, wrong pixels (report by e-mail, see `SECURITY.md` of CFITSIO) |
+| 42 | HCOMPRESS: 32 bits are not enough for 16-bit integers in tiles with a long side | `cfitsio-4.8.0-zwide-tiles.patch` | wrong pixels without an error |
+| 43 | Quantization: the lowest pixels of a tile get reserved integers, or come back infinite | `cfitsio-4.8.0-zquantize-range.patch` | wrong pixels without an error |
+| 44 | Image sections: `PCi_j`, SIP and missing `CRPIXn` or `CDELTn` are not changed, infinite pixels become NaN, and pixel 0 is the last one | `cfitsio-4.8.0-zsection-places.patch` | wrong coordinates and pixels without an error |
+| 45 | `fits_delete_col()` takes bytes of another column of an ASCII table if the `TBCOLn` are not in order, or if fields share bytes | `cfitsio-4.8.0-ascii-delete-column.patch` | wrong values without an error, an invalid table |
 
-Backports of upstream `develop` commits need no report; drop each with the
-first release that contains its commits (listed in each patch header):
-`copy-image-section-naxis`, `getcol-ndim`, `getcols-vla-strings`,
-`getkey-tfields`, `group-grplc-length`, `hdecompress-input-bounds`,
-`iraffits-bounds`, `ricecomp-input-bounds`.
+Not reported: `getcols-fixed-string-width` keeps a fixed-width string whole
+where 4.8.0 cuts it to its `TDISPn` width, which upstream does on purpose.
+No patch here backports an upstream commit: 4.8.0 carries all that did.
 
 ---
 
 ## 1. NAXIS >= 100 overflows `FITSfile.imgnaxis[]` in `ffpinit()`
 
-**Patch:** `extern/patches/cfitsio-4.7.0-image-naxis-cache.patch`
+**Patch:** `extern/patches/cfitsio-4.8.0-image-naxis-cache.patch`
 (the bug is still in `develop` 6b69524).
 
 **Symptom.** `ffpinit()` accepts up to 999 NAXISn values (the FITS limit) and
@@ -128,7 +142,7 @@ patch), or size `imgnaxis[]` for 999 axes.
 
 ## 2. A truncated gzip stream makes `uncompress2mem_from_mem()` loop forever
 
-**Patch:** `extern/patches/cfitsio-4.7.0-zcompress-truncated-input.patch`
+**Patch:** `extern/patches/cfitsio-4.8.0-zcompress-truncated-input.patch`
 (the bug is still in `develop` 6b69524).
 
 **Symptom.** `uncompress2mem_from_mem()` treats `Z_BUF_ERROR` as "output
@@ -175,7 +189,7 @@ int main(void) {
 
 ## 3. The HCOMPRESS encoder writes past its output buffer
 
-**Patch:** `extern/patches/cfitsio-4.7.0-hcompress-bounds.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-hcompress-bounds.patch`.
 
 **Symptom.** `output_nbits()`, `output_nybble()` and `done_outputing_bits()`
 clamp the byte counter at `noutmax` but still store `outfile[noutchar]`, one
@@ -230,7 +244,7 @@ int main(void) {
 
 ## 4. The HCOMPRESS tile buffer is too small for noisy data
 
-**Patch:** `extern/patches/cfitsio-4.7.0-hcompress-bufsize.patch` (applies on
+**Patch:** `extern/patches/cfitsio-4.8.0-hcompress-bufsize.patch` (applies on
 top of report 3's).
 
 **Symptom.** `imcomp_calc_max_elem()` sizes the compressed-tile buffer as
@@ -249,7 +263,8 @@ failing cleanly through report 3's checks.
 
 ## 5. The PLIO tile buffer is too small for incompressible data
 
-**Patch:** `extern/patches/cfitsio-4.7.0-plio-cbuf.patch`.
+**Patch:** none. Fixed in 4.8.0, which sizes the buffer for the worst case;
+torchfits patched 4.7.0.
 
 **Symptom.** `imcomp_calc_max_elem()` has no `PLIO_1` case and returns
 `nx * sizeof(int)`. `pl_p2li()` writes up to three shorts per pixel (a 2-word
@@ -291,7 +306,7 @@ int main(void) {
 
 ## 6. `BZIP2_1`: a negative buffer size for float images, and unchecked tile lengths
 
-**Patch:** `extern/patches/cfitsio-4.7.0-bzip2.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-bzip2.patch`.
 
 **Symptom.** `BZIP2_1` is a registered `ZCMPTYPE`, but the calls to
 `BZ2_bzBuffToBuffCompress` / `BZ2_bzBuffToBuffDecompress` are commented out
@@ -314,7 +329,7 @@ CMake/configure option) instead of comments, as the patch does.
 
 ## 7. An IRAF `.imh` path of 66 characters or more crashes `iraftofits()`
 
-**Patch:** `extern/patches/cfitsio-4.7.0-iraffits-header-limits.patch`
+**Patch:** `extern/patches/cfitsio-4.8.0-iraffits-header-limits.patch`
 (the bug is still in `develop` 6b69524).
 
 **Symptom.** `hputcom()` puts a keyword comment after the quoted value. When
@@ -383,7 +398,7 @@ of searching for it.
 
 ## 8. `ffflsh()` ignores the result of the final system flush
 
-**Patch:** `extern/patches/cfitsio-4.7.0-flush-write-error.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-flush-write-error.patch`.
 
 **Symptom.** `ffflsh()` calls `ffflushx()` and drops its result. The disk-file
 driver writes with `fwrite()`, which usually only fills the stdio buffer, so a
@@ -432,7 +447,7 @@ int main(void) {
 
 ## 9. `in.fits(out.fits)`: the output name is consumed by another thread's open
 
-**Patch:** `extern/patches/cfitsio-4.7.0-drvrfile-outfile-tls.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-drvrfile-outfile-tls.patch`.
 
 **Symptom.** The output name of `"in.fits(out.fits)"` travels from
 `file_checkfile()` (called by `ffopen()` outside `FFLOCK`) to `file_open()` /
@@ -515,7 +530,7 @@ int main(void) {
 
 ## 10. An `@` in an `http://` path or query is taken as `user:password@`
 
-**Patch:** `extern/patches/cfitsio-4.7.0-http-userinfo-authority.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-http-userinfo-authority.patch`.
 
 **Symptom.** `http_open_network()` splits `user:password@host` with
 `strchr(url, '@')` over the whole URL, so an `@` in the path or query (signed
@@ -537,7 +552,7 @@ python3 http_server.py 8001 &
 
 ## 11. HTTP redirects: `strstr()` finds a URL inside a relative `Location`
 
-**Patch:** `extern/patches/cfitsio-4.7.0-http-redirect-host.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-http-redirect-host.patch`.
 
 **Symptom.** On a 30x response, `http_open_network()` looks for the target
 with `strstr(location, "http://")` (and `"ftp://"`, `"https://"`), so a
@@ -557,7 +572,7 @@ the host).
 
 ## 12. The "http header short" message formats an uninitialised buffer
 
-**Patch:** `extern/patches/cfitsio-4.7.0-http-header-recbuf.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-http-header-recbuf.patch`.
 
 **Symptom.** When the server closes before sending a status line, `fgets()`
 fails and `recbuf` is formatted into the error message without ever having
@@ -649,10 +664,10 @@ while True:
 
 ## 13. Data races in the reentrant build
 
-**Patches:** `cfitsio-4.7.0-pthread-status.patch`,
-`cfitsio-4.7.0-file-close-lock.patch`, `cfitsio-4.7.0-mem-close-lock.patch`,
-`cfitsio-4.7.0-randoms-publish.patch`,
-`cfitsio-4.7.0-thread-safe-lazy-init.patch` (the bugs are still in
+**Patches:** `cfitsio-4.8.0-pthread-status.patch`,
+`cfitsio-4.8.0-file-close-lock.patch`, `cfitsio-4.8.0-mem-close-lock.patch`,
+`cfitsio-4.8.0-randoms-publish.patch`,
+`cfitsio-4.8.0-thread-safe-lazy-init.patch` (the bugs are still in
 `develop` 6b69524).
 
 **Symptoms** (each reported by ThreadSanitizer):
@@ -761,8 +776,8 @@ before these patches and none after.
 
 ## 14. The HCOMPRESS coder is serialised by the global lock
 
-**Patches:** `cfitsio-4.7.0-hcompress-reentrant.patch`,
-`cfitsio-4.7.0-hdecompress-reentrant.patch` (on top of reports 3 and the
+**Patches:** `cfitsio-4.8.0-hcompress-reentrant.patch`,
+`cfitsio-4.8.0-hdecompress-reentrant.patch` (on top of reports 3 and the
 `hdecompress-input-bounds` backport).
 
 **Symptom.** The encoder's output position and bit buffers (`noutchar`,
@@ -783,7 +798,7 @@ decoded pixels unchanged, public signatures untouched).
 
 ## 15. Build: `NIOBUF` and `MINDIRECT` cannot be overridden
 
-**Patch:** `extern/patches/cfitsio-4.7.0-niobuf-guards.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-niobuf-guards.patch`.
 
 **Request.** Wrap `#define NIOBUF 40` (`fitsio.h`) and `#define MINDIRECT 8640`
 (`fitsio2.h`) in `#ifndef` so a build can tune the buffer count and the
@@ -791,7 +806,7 @@ direct-I/O threshold with `-D` instead of editing the headers.
 
 ## 16. API: the file descriptor behind a disk-file handle
 
-**Patch:** `extern/patches/cfitsio-4.7.0-diskfile-fd.patch`.
+**Patch:** `extern/patches/cfitsio-4.8.0-diskfile-fd.patch`.
 
 **Request.** `int fits_get_diskfile_fd(fitsfile *fptr)`: the OS descriptor
 behind a handle opened through the `file://` driver, or -1 for any other
@@ -943,8 +958,8 @@ funpack -O cplx.un.fits cplx.fz
 
 ## 20. `ZNAXISn = 0` with `ZTILEn = 1` divides by zero when the HDU is opened
 
-**Patch:** `extern/patches/cfitsio-4.7.0-znaxis-zero-tiles.patch` (the bug
-is still in `develop` 6b69524). Found by torchfits' fuzz lane.
+**Patch:** none. Fixed in 4.8.0, which refuses `ZTILEn < 1` and a tile count
+below 1; torchfits patched 4.7.0. Found by torchfits' fuzz lane.
 
 **Symptom.** `imcomp_get_compressed_image_par()` (called by `ffbinit` on every
 move to a tile-compressed image HDU) computes the tiles along an axis as
@@ -996,7 +1011,7 @@ differences with HCOMPRESS_1), e.g. `fpack -r` / `fpack -h` of such a file.
 
 ## 22. `ffgttb()` returns 0 for a bad NAXIS1/NAXIS2, and `ffbinit()` carries on
 
-**Patch:** `extern/patches/cfitsio-4.7.0-getkey-naxes-status.patch` (the bug
+**Patch:** `extern/patches/cfitsio-4.8.0-getkey-naxes-status.patch` (the bug
 is still in `develop` 6b69524). Found by torchfits' fuzz lane under
 AddressSanitizer.
 
@@ -1030,9 +1045,15 @@ opened with `fits_open_file(&f, "bad.fits[1]", READONLY, &status)` in a
 
 ## 23. `ZDITHER0` near `INT32_MAX` reads before the dither table
 
-**Patch:** `extern/patches/cfitsio-4.7.0-zdither0-range.patch` (the bug is
+**Patch:** `extern/patches/cfitsio-4.8.0-zdither0-range.patch` (the bug is
 still in `develop` 6b69524). Found by torchfits' fuzz lane, 2026-11-30
 (`tests/data/fuzz_regressions/fuzz-hostile-s2026113000117-10-comp_gz2-read1-segv.fits`).
+
+4.8.0 refuses a `ZDITHER0` outside 1..10000 when the HDU is opened. That also
+refuses the placeholder CFITSIO writes itself until the first tile is
+compressed, so 4.8.0 cannot write a quantized float image with the default
+dither seed. `develop` writes them again (9d9c5fb, 2026-12-16) and keeps the
+check for files it reads. The patch takes the check out.
 
 **Symptom.** A tile's subtractive-dither offsets start at
 `fits_rand_value[(tile + ZDITHER0 - 2) % N_RANDOM]`. `imcomp_decompress_tile()`
@@ -1107,8 +1128,8 @@ report.
 
 ## 24. Absolute quantization: out-of-range casts, all-null tiles, and `FnNoise3`'s good-pixel count
 
-**Patches:** `extern/patches/cfitsio-4.7.0-quantize-tile-extrema.patch` and
-`cfitsio-4.7.0-quantize-tile-ngood.patch` (still in `develop` d462c7e,
+**Patches:** `extern/patches/cfitsio-4.8.0-quantize-tile-extrema.patch` and
+`cfitsio-4.8.0-quantize-tile-ngood.patch` (still in `develop` d462c7e,
 checked 2026-12-02). Run on 2026-12-02. Report them together: the second
 only matters once the first is applied.
 
@@ -1212,7 +1233,7 @@ extrema are not finite or `zeropt / delta` does not fit a `LONGLONG`. In
 
 ## 25. `hputcom()` parses an unterminated copy of an IRAF header card
 
-**Patch:** `extern/patches/cfitsio-4.7.0-iraffits-terminate-card.patch`
+**Patch:** `extern/patches/cfitsio-4.8.0-iraffits-terminate-card.patch`
 (still in `develop` d462c7e). Run on 2026-12-02.
 
 **Symptom.** `hputcom()` in `iraffits.c` copies a card with
@@ -1287,7 +1308,7 @@ Patched: `status=0 last pixel=11` in every build.
 
 ## 26. `NET_SetSocketAddress` resolves hosts with `gethostbyname`
 
-**Patch:** `extern/patches/cfitsio-4.7.0-net-address-alignment.patch`
+**Patch:** `extern/patches/cfitsio-4.8.0-net-address-alignment.patch`
 (still in `develop` d462c7e; the patch dates from 2026-12-01). This report
 comes from reading the code and is not reproduced: macOS's
 `gethostbyname` keeps its result per thread, and there is no Linux TSan run
@@ -1309,7 +1330,7 @@ copy and test `host == NULL` first.
 
 ## 27. The RICE_1 decoders read the bit stream one byte at a time
 
-**Patch:** `cfitsio-4.7.0-ricecomp-word-decode.patch` (on top of the
+**Patch:** `cfitsio-4.8.0-ricecomp-word-decode.patch` (on top of the
 `ricecomp-input-bounds` backport). Not a defect: a speed-up, measured on
 2026-12-04 on GitHub-hosted runners with `-O3`.
 
@@ -1353,7 +1374,7 @@ unchanged.
 
 ## 28. A file that ends inside a record fails buffered reads that direct reads serve
 
-**Patch:** `extern/patches/cfitsio-4.7.0-partial-final-record.patch` (the
+**Patch:** `extern/patches/cfitsio-4.8.0-partial-final-record.patch` (the
 code is unchanged in `develop` 639120c, 2026-12-10). Reported to torchfits as
 astroai/torchfits#296.
 
@@ -1432,7 +1453,7 @@ table's heap. Handles open for writing load such a record too (§32).
 
 ## 29. A record whose read failed stays loaded, and the next read skips its seek
 
-**Patch:** `extern/patches/cfitsio-4.7.0-read-error-record.patch` (the code
+**Patch:** `extern/patches/cfitsio-4.8.0-read-error-record.patch` (the code
 is unchanged in `develop` 639120c, 2026-12-10).
 
 **Symptom.** When `ffread` fails in `ffldrc` (`READ_ERROR` or
@@ -1531,7 +1552,7 @@ failed as written (§31).
 
 ## 30. The byte routines copy through a buffer that holds no record
 
-**Patch:** `extern/patches/cfitsio-4.7.0-read-error-record.patch` (the code
+**Patch:** `extern/patches/cfitsio-4.8.0-read-error-record.patch` (the code
 is unchanged in `develop` 639120c, 2026-12-10).
 
 **Symptom.** `ffgbyt`, `ffgbytoff`, `ffpbyt` and `ffpbytoff` reload the
@@ -1578,7 +1599,7 @@ that fails instead of copying.
 
 ## 31. A failed write of a buffer counts its record as written, and the next access skips its seek
 
-**Patch:** `extern/patches/cfitsio-4.7.0-write-failure-position.patch` (the
+**Patch:** `extern/patches/cfitsio-4.8.0-write-failure-position.patch` (the
 code is unchanged in `develop` 639120c, 2026-12-10).
 
 **Symptom.** `ffbfwt` writes a modified buffer back to the file. It then
@@ -1628,7 +1649,7 @@ failed read (§29).
 
 ## 32. A file open for writing that ends inside a record: its last record loads with a failed read, and records appended after it land out of place
 
-**Patch:** `extern/patches/cfitsio-4.7.0-write-partial-final-record.patch` (the
+**Patch:** `extern/patches/cfitsio-4.8.0-write-partial-final-record.patch` (the
 code is unchanged in `develop` 639120c, 2026-12-10). It extends the change
 of §28 to handles open for writing, which the change of §29 made fail.
 
@@ -1704,7 +1725,7 @@ the failed write left the file.
 
 ## 33. `ffiblk` moves the HDU addresses when moving the blocks failed
 
-**Patch:** `extern/patches/cfitsio-4.7.0-insert-block-failure.patch` (the
+**Patch:** `extern/patches/cfitsio-4.8.0-insert-block-failure.patch` (the
 code is unchanged in `develop` 639120c, 2026-12-10).
 
 **Symptom.** `ffiblk` inserts blocks after a header that grows (or after a
@@ -1751,3 +1772,314 @@ a move failed. When inserting a single block into a file that ends inside a
 record, load that record first, and fail before moving anything if it does
 not read (`END_OF_FILE`, for a stray end-of-file byte, ends the file as the
 loop already takes it).
+
+## 34. HCOMPRESS: `qtree_decode()` writes past the scratch array of a quadrant without pixels
+
+**Patch:** `extern/patches/cfitsio-4.8.0-hdecompress-empty-quadrant.patch`
+(4.7.0, 4.8.0 and `develop` 96aaed6 have the bug). CFITSIO's `SECURITY.md` asks
+for an e-mail to the HEASARC help desk about such reports, not for an issue.
+
+**Symptom.** `dodecode()` splits a tile of `nx` x `ny` pixels into quadrants of
+`(nx+1)/2` or `nx/2` rows, so a tile with one row has two quadrants without
+rows (with one column, two without columns). For those, `qtree_decode()` and
+`qtree_decode64()` allocate `((nqx+1)/2) * ((nqy+1)/2) = 0` bytes. If the
+stream gives them a bit plane coded as a tree, `scratch[0]`, `qtree_expand()`
+and `qtree_copy()` write into that array anyway: about `nqy/2` bytes, whose
+number and values the file chooses. CFITSIO refuses to write tiles with fewer
+than 4 rows or columns, but reads them.
+
+**Reproducer.** `test_hcompress_tile_with_one_row` in
+`tests/test_cfitsio_backports.py` puts such a stream into a compressed image.
+With AddressSanitizer, 4.8.0: `heap-buffer-overflow, WRITE of size 1 ... in
+qtree_copy`, `0 bytes after 1-byte region` allocated in `qtree_decode`.
+
+**Suggested fix.** Allocate at least one element per row and column. The codes
+of an empty quadrant never go past that, so the tiles decode: a round trip
+through `fits_hcompress()` and `fits_hdecompress()` gives back every tile of
+1 x 2 up to 70 x 70 pixels.
+
+## 35. The size of a data unit overflows 64 bits
+
+**Patch:** `extern/patches/cfitsio-4.8.0-unit-size-overflow.patch`
+
+**Symptom.** `ffpinit()`, `ffainit()` and `ffbinit()` multiply the axis
+lengths, the bytes per value and `GCOUNT`, and add `PCOUNT`; `ffgtbc()` adds up
+the column widths, `THEAP` is taken as it is, `ffgtbp()` subtracts 1 from
+`TBCOLn`, and `ffgcprll()` adds the offset of a variable-length array to the
+start of the heap. The values come from the file, so a damaged one overflows
+`LONGLONG`. That is undefined in C. In practice the size wraps: `NAXIS1 = 8`,
+`NAXIS2 = 2305843009213693954` is a data unit of 16 bytes, and `ffmahd()` goes
+on to whatever follows them. `PCOUNT = 2305843009213693952` in an image of 8-byte
+values puts the pixels where the parameters before them are.
+
+**Reproducer.** `test_data_unit_whose_size_overflows` and
+`test_parameters_before_the_pixels_whose_size_overflows` in
+`tests/test_cfitsio_backports.py`. With `-fsanitize=signed-integer-overflow`,
+opening HDU 2 of such a file reports `fitscore.c:5110: signed integer
+overflow`.
+
+**Suggested fix.** Stop the sizes at a limit past the end of any file (the patch
+takes 2**60 bytes) from which the sums cannot overflow, so that the data unit is
+one that the file does not hold.
+
+## 36. HCOMPRESS: a tile with more bit planes than a value has bits
+
+**Patch:** `extern/patches/cfitsio-4.8.0-hdecompress-too-many-planes.patch`
+
+**Symptom.** `decode()` and `decode64()` read the number of bit planes of each
+quadrant from one byte, and `qtree_bitins()` shifts by that number less one. The
+encoder writes at most 31 planes of an `int` and 63 of a `LONGLONG`, but a
+damaged tile can say up to 255. A shift by more bits than the type has is
+undefined in C; on x86 and ARM the bits of the surplus planes land in the lower
+ones, and the read returns wrong pixels without an error.
+
+**Reproducer.** `test_hcompress_tile_with_too_many_bit_planes` in
+`tests/test_cfitsio_backports.py`. With `-fsanitize=shift`:
+`fits_hdecompress.c:2153: shift exponent 84 is too large for 64-bit type`.
+
+**Suggested fix.** Refuse a tile with more than 31 planes in `decode()` and 63 in
+`decode64()`.
+
+## 37. The size of a tile's pixels is not compared with the size of the tile
+
+**Patch:** `extern/patches/cfitsio-4.8.0-ztile-size.patch`. CFITSIO's
+`SECURITY.md` asks for an e-mail to the HEASARC help desk about such reports, not
+for an issue.
+
+**Symptom.** `imcomp_decompress_tile()` fills a buffer of `tilelen` pixels, but
+takes how many there are from the file:
+
+- `UNCOMPRESSED_DATA`: it reads as many values as the descriptor says straight
+  into the buffer. A longer array is written past its end; the file chooses the
+  length and the bytes. A shorter one leaves the rest of the buffer as `malloc()`
+  gave it.
+- `GZIP_COMPRESSED_DATA` with `ZBITPIX = -64`: a tile that inflates to 4 bytes per
+  pixel takes the branch for `float` pixels, whose buffer was not allocated, and
+  `fffr4r8()` reads through a null pointer. The check of the size also leaks the
+  temporary buffer when it fails.
+- `HCOMPRESS_1`: the stream has its own `nx` and `ny`. With fewer pixels than the
+  tile, the rest of `idata` is returned as `malloc()` gave it.
+- `PLIO_1`: for a line list of length 0, `pl_l2pi()` returns 0 without setting any
+  pixel, and only a negative return counts as an error.
+- `GZIP_1` and `GZIP_2` in `COMPRESSED_DATA`: the status of
+  `uncompress2mem_from_mem()` is not checked. When it fails, `tilebytesize` keeps
+  what was on the stack, usually the size of the tile before, and
+  `fits_unshuffle_*()` and `ffswap*()` change that many bytes of `idata`, which
+  can be smaller.
+- The same with 8 bytes per pixel: `tiledatatype` is then `TDOUBLE`, for which
+  some conversions have no branch. `TBYTE`, `TSBYTE`, and quantized `TFLOAT` and
+  `TDOUBLE` output stays as `malloc()` gave it. An intact file does it, too: an
+  `int64` image (`ZBITPIX = 64`, as Astropy writes it) read as `TFLOAT` or
+  `TDOUBLE`. With 1 or 2 bytes per pixel and `ZQUANTIZ = 'NONE'`, or no `ZSCALE`
+  and `ZZERO` columns, `fffr8r4()` and `fffr8r8()` read past the end of `idata`.
+- The length in the descriptor is allocated and, for `PLIO_1`, byte-swapped before
+  the failed read is noticed: up to 4 GB for a file of a few kB.
+
+And `fits_get_compressed_img_par()` checks that the product of `ZTILEn` fits in a
+`long`, but the buffers have up to 8 bytes per pixel: with `ZTILE1 = 2**62` their
+size wraps to 0, and a tile of the 40 pixels of the image is written to them.
+
+**Reproducer.** `test_tile_of_another_size_raises` and the tests around it in
+`tests/test_cfitsio_backports.py`.
+With AddressSanitizer, 4.8.0: `heap-buffer-overflow, WRITE of size 16000 ... in
+ffgbyt`, and `load of null pointer of type 'float'` at `getcold.c:1389`.
+
+**Suggested fix.** Refuse a tile whose descriptor, inflated size, `nx * ny` or
+number of pixels from `pl_l2pi()` is not that of the tile, tiles of more than
+`LONG_MAX / 8` pixels, gzipped tiles that do not inflate, and descriptors longer
+than the file. Convert 64-bit integers with `fffi8r4()` and `fffi8r8()`.
+
+## 38. The tile cache ignores the null value, the scaling and the null flags
+
+**Patch:** `extern/patches/cfitsio-4.8.0-ztiles-cached.patch`.
+
+**Symptom.** `imcomp_decompress_tile()` keeps the last decompressed tiles, unless a
+tile is one row of the image, and gives them out by row and data type alone.
+Through one handle:
+
+- `fits_read_img()` with a null value of 100, then of 200, returns 100 for the
+  undefined pixels both times. The same for no null value and any other.
+- `fits_set_bscale()` between two reads of the same data type has no effect on the
+  second.
+- `fits_read_imgnull()` after `fits_read_img()` copies the null flags from
+  `tilenullarray[tilecol]`, which is a null pointer. So does a second
+  `fits_read_imgnull()` of an image without `ZBLANK`.
+
+`tilenullarray[tilecol]` is also allocated twice, and the first array lost.
+
+**Reproducer.** `tests/cpp/test_cfitsio_tile_cache.cpp`:
+
+```text
+4.8.0:   null value 100: 5, expected 100; null value 200: 5, expected 200;
+         scaled: 4, expected 41; Segmentation fault
+patched: all checks passed
+```
+
+**Suggested fix.** Keep the null check, the null value and `cn_bscale` and
+`cn_bzero` with the cached tiles, and drop them when a read has others.
+
+## 39. Valid compressed images that are refused or misread
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zvalid-tiles.patch`.
+
+**Symptom.** Found by comparing reads of images that astropy 7 compressed. Refused:
+
+- `ZBITPIX = 64`, read as `TLONGLONG` or `TULONGLONG`: `BAD_DATATYPE` (410). `TLONG`
+  works where `long` has 64 bits.
+- `ZCMPTYPE = 'NOCOMPRESS'` with the pixels in `COMPRESSED_DATA`:
+  `DATA_DECOMPRESSION_ERR` (414). `imcomp_write_nocompress_tile()` puts them in
+  `UNCOMPRESSED_DATA`, and those are read.
+- `fits_read_img()` and `fits_write_img()` of an image of 4 or more dimensions: 414
+  and 413. `fits_read_subset()` reads the same image.
+
+Wrong pixels without an error:
+
+- 6 dimensions: `imcomp_copy_overlap()` and `imcomp_merge_overlap()` loop over 5, so
+  `fits_read_subset()` leaves the other pixels of its array as they were.
+- A float image without `ZSCALE` and `ZZERO`, compressed with `RICE_1`, `HCOMPRESS_1` or
+  `PLIO_1`: the integers of the tile pass for `float` values (87 reads as 1.2e-43).
+  astropy writes such files for `quantize_level=0`.
+- A float image with `ZSCALE` and `ZZERO` keywords instead of columns: the same.
+- A float image with `BSCALE` or `BZERO`: not applied to the tiles in
+  `GZIP_COMPRESSED_DATA`, which are those that could not be quantized, nor with `ZSCALE` and
+  `ZZERO` keywords. In `SUBTRACTIVE_DITHER_2`, a pixel that is exactly 0 in the file reads
+  as 0 and not as `BZERO`.
+- `PLIO_1` with `BZERO = 32768`: 32768 is taken off for every type and `BSCALE`, and not
+  only for unsigned 16-bit integers.
+
+**Reproducer.** The tests from `test_compressed_int64_image` to
+`test_scaled_plio_image` in `tests/test_cfitsio_backports.py`.
+
+**Suggested fix.** As in the patch. For 6 dimensions it returns `BAD_DIMEN`; a sixth
+loop would read them.
+
+## 40. The message about a value too large for an unsigned 64-bit integer
+
+**Patch:** `extern/patches/cfitsio-4.8.0-unsigned-range-message.patch`
+
+**Symptom.** `ffc2ujj()` puts 67 characters of text and `strncat(msg, cval, 23)`
+into `char msg[81]`. A value that does not fit has at least 20 digits, so 7 to 10
+bytes of the header are written past the end of the buffer. `ffgkyujj()` and
+`fits_read_key()` with `TULONG` or `TULONGLONG` get there. torchfits reads no
+keyword that way, but `libtorchfits_core` exports the function.
+
+**Reproducer.** `test_unsigned_keyword_value_out_of_range` in
+`tests/test_cfitsio_backports.py`. A build with `-D_FORTIFY_SOURCE=2` stops with
+"buffer overflow detected".
+
+**Suggested fix.** Copy 13 characters of the value. `ffc2ii()` and `ffc2jj()` have
+shorter texts, and the 25 and 23 characters they copy fit.
+
+## 41. The HCOMPRESS encoder reads outside a table for coefficients of 2^28 and more
+
+**Patch:** `extern/patches/cfitsio-4.8.0-hcompress-top-bits.patch`. CFITSIO's
+`SECURITY.md` asks for an e-mail to the HEASARC help desk about such reports, not
+for an issue.
+
+**Symptom.** `qtree_onebit()` takes bit `bit` of four values and shifts it up by 3,
+2, 1 and 0 places in an `int`, with the masks `b3 = 1<<(bit+3)` and so on, before it
+shifts all of them down. For bit 28 of the first value, `b3` is `INT_MIN`, and the
+shift down gives `0xF8` where 8 is meant. The same holds for bit 29 of the second
+value and bit 30 of the third; one bit higher, the mask is 0. `output_huffman()` and
+`bufcopy()` use the result as an index into `code[16]` and `ncode[16]`, so they read
+outside of these tables. The tile then has other pixels, without an error, or the
+process ends with SIGSEGV.
+
+The H-transform of a tile multiplies the difference of its halves by up to its longer
+side. In 16-bit images with 16 whole rows per tile, as `fpack -h` makes them, the
+coefficients are large enough from 8193 columns on (halves at -32768 and 32767), and
+from 16385 on with values of 0 to 32767.
+
+**Reproducer.** `tests/test_compress_hcompress_top_bits.py`. With AddressSanitizer,
+4.8.0: `global-buffer-overflow ... READ of size 4` in `bufcopy()`, called by
+`qtree_encode()`, for an image of 16384x16 pixels whose halves are -32768 and 32767.
+
+**Suggested fix.** Shift the bit down first: `((a[s00]>>bit) & 1)<<3`, and so on.
+`qtree_onebit64()` has masks of 64 bits and is right for these values. With the
+change, the two encoders give the same bytes for all tiles of 16-bit integers with a
+longer side of up to 32768 and a shorter one of up to 16384 pixels (§42).
+
+## 42. HCOMPRESS: 32 bits are not enough for 16-bit integers in tiles with a long side
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zwide-tiles.patch` (the reader; torchfits asks
+the writer for shorter tiles).
+
+**Symptom.** `imcomp_compress_tile()` and `imcomp_decompress_tile()` use the coder with
+32 bits for `ZBITPIX` 8 and 16. The sums of the H-transform double with every level, so
+they overflow in tiles with a side of more than 2^15 pixels of 16 bits (2^22 of 8 bits),
+or with two sides of more than half of that. With 16 whole rows per tile, as `fpack -h`
+makes them, all pixels of an image of 70001x32 pixels with values from 9000 to 16000 come
+back as others, without an error. A file that Astropy writes with such tiles is right,
+since Astropy uses 64 bits, but CFITSIO misreads it in the same way, or stops with
+status 412.
+
+**Reproducer.** `tests/test_compress_wide_hcompress.py`.
+
+**Suggested fix.** Choose shorter tiles in `imcomp_init_table()`, so that every reader can
+read them, and refuse a request for longer ones. Read long tiles with
+`fits_hdecompress64()`; for `ZBITPIX` 16, the buffer needs 8 bytes per pixel then.
+
+## 43. Quantization: the lowest pixels of a tile get reserved integers, or come back infinite
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zquantize-range.patch`
+
+**Symptom.** `fits_quantize_float()` and `fits_quantize_double()` put the lowest pixel of
+a tile 10 steps above `NULL_VALUE`, if the tile has undefined pixels or
+`SUBTRACTIVE_DITHER_2` is used: `zeropt = minval - delta * (NULL_VALUE + 10)`. `zeropt` is
+a double, and where `delta` is much smaller than the spacing of doubles around it, it is
+rounded by many steps. The lowest pixels then get `NULL_VALUE` or `ZERO_VALUE` and are read
+as NaN or 0, or as other values. With pixels of 1e13 and a noise of 1, a `qlevel` of 1e5 is
+enough.
+
+Close to the largest number of the type, `minval + n * delta` is rounded to infinity when
+it is read, and `zeropt` itself can be infinite, which makes all pixels of the tile NaN.
+
+**Reproducer.** `tests/test_compress_fine_steps.py`.
+
+**Suggested fix.** Return 0 (do not quantize, so the tile is stored without loss) unless
+`(minval - zeropt) / delta - 1 > ZERO_VALUE`, `(maxval - zeropt) / delta + 1 <= INT_MAX`,
+`zeropt` and `delta * 2^31` are finite, and the largest absolute value plus `delta` is
+below `FLT_MAX` or `DBL_MAX`.
+
+## 44. Image sections: some world coordinates and pixels are not those of the image
+
+**Patch:** `extern/patches/cfitsio-4.8.0-zsection-places.patch`
+
+**Symptom.** `fits_copy_image_section()`, for names such as `image.fits[1:200:2,-*]`:
+
+- It changes `CRPIXj`, `CDELTj` and `CDi_j`, and only if there is a `CRPIXj`. With a step
+  or a reversed axis, the off-diagonal elements of a matrix `PCi_j` and the coefficients of
+  SIP depend on the step too, and stay as they were. A `CRPIXj` that does not exist means
+  0 and a `CDELTj` means 1, so that a section of such an image has other coordinates, also
+  without a step.
+- It reads the pixels of floating-point images with a check for null values, and writes
+  them again. That makes NaN of infinite pixels and 0 of subnormal ones.
+- `fits_get_section_range()` returns 0 for the last pixel if the range is `*` or `-*`, and
+  the same for a 0 in the text. `[0:3,*]` is then most of the image with a reversed first
+  axis, without an error.
+
+**Reproducer.** `tests/test_image_section_places.py` compares the coordinates of all pixels
+with those of astropy (wcslib).
+
+**Suggested fix.** For an axis `j` with the step `s` (negative if it is reversed): multiply
+`PCi_j` by `s` and `PCj_i` by `1/s` for `i != j`, and `A_p_q` by `s^(p-1)` and `B_p_q` by
+`s^p` for the first axis, or `s^q` and `s^(q-1)` for the second one (the same for `AP` and
+`BP`). Write `CRPIXj` and `CDELTj` if an image with coordinates lacks them. Read the pixels
+of an uncompressed image without a check for nulls. Refuse a 0 in a range.
+
+## 45. ASCII tables: `fits_delete_col()` damages other columns
+
+**Patch:** `extern/patches/cfitsio-4.8.0-ascii-delete-column.patch`
+
+**Symptom.** `ffdcol()` takes the column with the next number for the one that follows in
+the row, and deletes one byte more if that one begins further away. In an ASCII table,
+the `TBCOLn` can have any order, and fields can share bytes or leave bytes without a field
+(FITS 4.0, section 7.2.5). For `FLUX` (`F6.1`) in the bytes 4 to 9 and `ID` (`I2`) in the
+bytes 2 and 3, in this order in the header, to delete `ID` removes three bytes, and
+` 17-123.4` becomes ` 123.4`. A column inside of another one, such as a month in a date
+`2026-12-29`, takes its bytes away from the date.
+
+**Reproducer.** `tests/test_ascii_columns_side_by_side.py`.
+
+**Suggested fix.** Delete the bytes of a field only if no other field has any of them, and
+otherwise only its keywords. Delete the space after it only if no field has that byte.

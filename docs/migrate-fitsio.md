@@ -71,7 +71,7 @@ The C and C++ calls and the torchfits call that does the same job:
 | `fits_img_compress` / `fits_set_compression_type` | -- | `write(..., compress="RICE_1", tile_shape=...)` |
 | `fits_read_tblbytes` loops for out-of-core tables | -- | `table.scan()` / `table.writer()` |
 
-The bundled CFITSIO is 4.7.0 with local fixes (`extern/patches/` in the
+The bundled CFITSIO is 4.8.0 with local fixes (`extern/patches/` in the
 source tree); torchfits calls it without the global lock wherever CFITSIO is
 reentrant, so threads and DataLoader workers read in parallel.
 

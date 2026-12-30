@@ -9,6 +9,7 @@
 
 #include "core/fits_core.h"
 
+#include <pthread.h>
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -40,6 +41,8 @@
 // CFITSIO's parser for a numeric keyword value (fitsio2.h, not included
 // here): the one ffgphd reads an image's BSCALE and BZERO with.
 extern "C" int ffc2dd(const char* cval, double* dval, int* status);
+// CFITSIO's one lock (fitsio2.h too), see ForkLocks.
+extern "C" pthread_mutex_t Fitsio_Lock;
 
 namespace torchfits {
 namespace detail {
@@ -974,9 +977,10 @@ bool sync_meta_to_version(const std::shared_ptr<SharedReadMeta>& meta, const Fil
     // Re-validate now; only a path that names exactly the opened version may
     // take it over.
     if (meta->stat_base.empty()) return false;
+    // The stat is done under the lock: an older answer must not replace a newer one.
+    std::unique_lock<std::shared_mutex> lock(meta->mutex);
     struct stat st {};
     if (::stat(meta->stat_base.c_str(), &st) != 0 || file_version_of(st) != opened) return false;
-    std::unique_lock<std::shared_mutex> lock(meta->mutex);
     if (!(meta->has_stat && meta->version == opened)) {
         reset_cached_metadata(meta);
         meta->has_stat = true;
@@ -1337,6 +1341,73 @@ void touch_raw_fd_cache(const std::shared_ptr<SharedReadMeta>& meta) {
     }
 }
 
+// fork() copies this process with the forking thread alone: a mutex that another
+// thread held at that moment stays locked in the child, where the next read of
+// any file then waits for ever. So the fork waits until no thread is inside the
+// structures of this library and holds their locks. The parent releases them
+// and the child makes them anew (remake_after_fork). Python holds the GIL here;
+// no code may ask for the GIL while it holds one of these.
+//
+// The order is that of the code: the registry before an entry, the raw-fd list
+// before an entry, the locks that guard one map after both, CFITSIO last.
+struct ForkLocks {
+    // Every entry of the registry, locked.
+    std::vector<std::shared_ptr<SharedReadMeta>> metas;
+
+    void acquire() {
+        core::hold_open_files();
+        g_shared_meta_mutex.lock();
+        raw_fd_lru_mutex().lock();
+        metas.reserve(g_shared_meta.size());
+        for (const auto& item : g_shared_meta) {
+            item.second->mutex.lock();
+            metas.push_back(item.second);
+        }
+        open_handles_mutex().lock();
+        g_pending_write_mutex.lock();
+        pthread_mutex_lock(&Fitsio_Lock);
+    }
+
+    void release() {
+        pthread_mutex_unlock(&Fitsio_Lock);
+        g_pending_write_mutex.unlock();
+        open_handles_mutex().unlock();
+        for (const auto& meta : metas) meta->mutex.unlock();
+        metas.clear();
+        raw_fd_lru_mutex().unlock();
+        g_shared_meta_mutex.unlock();
+        core::release_open_files(false);
+    }
+
+    void remake() {
+        core::release_open_files(true);
+        pthread_mutexattr_t recursive;
+        pthread_mutexattr_init(&recursive);
+        pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&Fitsio_Lock, &recursive);
+        pthread_mutexattr_destroy(&recursive);
+        // The writers that waited are threads of the parent.
+        g_pending_writes.clear();
+        g_pending_write_count.store(0, std::memory_order_release);
+        remake_after_fork(g_pending_write_cv);
+        remake_after_fork(g_pending_write_mutex);
+        remake_after_fork(open_handles_mutex());
+        for (const auto& meta : metas) remake_after_fork(meta->mutex);
+        metas.clear();
+        remake_after_fork(raw_fd_lru_mutex());
+        remake_after_fork(g_shared_meta_mutex);
+    }
+};
+
+ForkLocks& fork_locks() {
+    static ForkLocks* locks = new ForkLocks();
+    return *locks;
+}
+
+[[maybe_unused]] const int g_fork_handlers =
+    pthread_atfork([] { fork_locks().acquire(); }, [] { fork_locks().release(); },
+                   [] { fork_locks().remake(); });
+
 }  // namespace
 
 std::shared_ptr<RawFdHolder> get_shared_raw_fd(
@@ -1406,6 +1477,21 @@ void invalidate_shared_meta_for_path(const std::string& filename) {
             ++it;
         }
     }
+}
+
+void forget_other_versions(const std::string& path, const FileVersion& version) {
+    {
+        // A thread that resolved the name before `version` got it, and has not
+        // stored the answer yet, must not store it over the one checked below.
+        std::lock_guard<std::mutex> lock(g_shared_meta_mutex);
+        ++g_resolved_names_generation;
+    }
+    {
+        const auto meta = get_shared_meta_for_path(path);
+        std::shared_lock<std::shared_mutex> lock(meta->mutex);
+        if (meta->has_stat && meta->version == version) return;
+    }
+    invalidate_shared_meta_for_path(path);
 }
 
 void clear_shared_meta_cache() {

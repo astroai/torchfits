@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Union
+from functools import partial
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Union
 
 from .._errors import HDUNotFoundError, UnknownColumnError
 from ._repr import render_html_table
@@ -11,6 +13,7 @@ from .header import Header, naxis2_row_count
 if TYPE_CHECKING:
     from torch import Tensor
 
+    from .hdu_list import _LazyFileHandle
     from .table_hdu import TableHDU
 
 
@@ -55,7 +58,7 @@ class TableHDURef:
         # len()/columns describe the same table read() returns.
         self._header: Optional[Header] = header
         self._source_path = source_path
-        self._source_hdu = source_hdu
+        self._first_hdu = source_hdu
         # ``columns=[]`` is a request for *no* columns, not for every column:
         # the read path treats an empty projection as unset
         # (_read_schema._validate_projection_columns), so accepting one here
@@ -69,6 +72,69 @@ class TableHDURef:
             )
         self._columns: Optional[tuple[str, ...]] = selected
         self._row_slice = row_slice
+        # The file of the HDUList that has this HDU.
+        self._opened: Optional[_LazyFileHandle] = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Another process has no such list.
+        return {**self.__dict__, "_opened": None, "_first_hdu": self._source_hdu}
+
+    @property
+    def _source_hdu(self) -> Optional[int]:
+        """The number that this HDU has in its file now."""
+        opened, first = self._opened, self._first_hdu
+        return first if opened is None or first is None else opened.place(first)
+
+    def _place_in(self) -> Optional[tuple[Any, int]]:
+        """The file of the list, and the number of this HDU when it was opened."""
+        if self._opened is None or self._first_hdu is None:
+            return None
+        return self._opened, self._first_hdu
+
+    def _of_the_opened_file(self, read: Callable[[str, int], Any]) -> Any:
+        """The result of *read* with the path and the number of the HDU, for the file
+        that this header came from."""
+
+        def work() -> Any:
+            return read(*self._require_source())
+
+        if self._opened is None or self._first_hdu is None:
+            return work()
+        return self._opened.read(self._first_hdu, work)
+
+    def _batches(self, scan: Callable[[str, int], Iterator[Any]]) -> Iterator[Any]:
+        """The batches of *scan*, for the file that this header came from.
+
+        A scan looks after its file itself, but only from its first batch on.
+        """
+        begun = [self._of_the_opened_file(scan)]
+
+        def first_batch(path: str, hdu: int) -> tuple[list[Any], Iterator[Any]]:
+            batches = begun.pop() if begun else scan(path, hdu)
+            return list(islice(batches, 1)), batches
+
+        def all_batches() -> Iterator[Any]:
+            first, rest = self._of_the_opened_file(first_batch)
+            while first:
+                yield first.pop()
+            yield from rest
+
+        return all_batches()
+
+    def _projected(
+        self,
+        columns: Optional[List[str]],
+        row_slice: Optional[slice | tuple[int, int]],
+    ) -> "TableHDURef":
+        ref = TableHDURef(
+            header=self.header,
+            source_path=self._source_path,
+            source_hdu=self._first_hdu,
+            columns=columns,
+            row_slice=row_slice,
+        )
+        ref._opened = self._opened
+        return ref
 
     @property
     def header(self) -> Header:
@@ -175,13 +241,7 @@ class TableHDURef:
                 "select() requires at least one column; an empty list reads "
                 "every column, so it cannot express the requested projection"
             )
-        return TableHDURef(
-            header=self.header,
-            source_path=self._source_path,
-            source_hdu=self._source_hdu,
-            columns=cols,
-            row_slice=self._row_slice,
-        )
+        return self._projected(cols, self._row_slice)
 
     def head(self, n: int) -> "TableHDURef":
         current_rows = self.num_rows
@@ -198,12 +258,8 @@ class TableHDURef:
             start = 0 if existing.start is None else int(existing.start)
             new_slice = slice(start, start + keep)
 
-        return TableHDURef(
-            header=self.header,
-            source_path=self._source_path,
-            source_hdu=self._source_hdu,
-            columns=list(self._columns) if self._columns is not None else None,
-            row_slice=new_slice,
+        return self._projected(
+            list(self._columns) if self._columns is not None else None, new_slice
         )
 
     def filter(self, condition: str) -> "TableHDU":
@@ -227,7 +283,6 @@ class TableHDURef:
     ) -> Dict[str, Any]:
         import torchfits
 
-        path, hdu = self._require_source()
         if columns is None:
             columns = list(self._columns) if self._columns is not None else None
         if row_slice is None:
@@ -240,9 +295,8 @@ class TableHDURef:
         effective_mmap = bool(mmap)
         if effective_mmap and self._is_ascii_table():
             effective_mmap = False
-        return torchfits.read(  # type: ignore[no-any-return]
-            path,
-            hdu=hdu,
+        read = partial(
+            torchfits.read,
             columns=columns,
             start_row=start_row,
             num_rows=num_rows,
@@ -250,6 +304,7 @@ class TableHDURef:
             device=device,
             cache_capacity=0,
         )
+        return self._of_the_opened_file(read)  # type: ignore[no-any-return]
 
     def materialize(self, *, mmap: bool = True, device: str = "cpu") -> "TableHDU":
         from .table_hdu import TableHDU
@@ -269,7 +324,6 @@ class TableHDURef:
     ) -> Iterator[dict[str, Any]]:
         import torchfits
 
-        path, hdu = self._require_source()
         # Shared row-window normalization (r5c-15 dedupe); lazy import as in
         # read() (see note there).
         from .._table.utils import _normalize_row_slice
@@ -282,17 +336,16 @@ class TableHDURef:
         # Lazy import: table_streaming → hdu is cyclic at module import time.
         from .._io_engine.table_streaming import stream_table as _engine_stream_table
 
-        for chunk in _engine_stream_table(
+        stream = partial(
+            _engine_stream_table,
             torchfits.read_header,
-            path,
-            hdu=hdu,
             columns=list(self._columns) if self._columns is not None else None,
             start_row=start_row,
             num_rows=num_rows,
             chunk_rows=batch_size,
             mmap=effective_mmap,
-        ):
-            yield chunk
+        )
+        yield from self._batches(stream)
 
     def __getitem__(self, col_name: str) -> Any:
         known = self._file_columns()
@@ -326,12 +379,14 @@ class TableHDURef:
                 f"Column '{name}' is not a uint8 (rows,width) encoded string column"
             )
         from .._string_decode import DecodeSpec, decode_byte_tensor
+        from ..fits_schema import text_widths
 
         return decode_byte_tensor(
             value,
             encoding=DecodeSpec(encoding, decode_errors),
             strip=strip,
             column=name,
+            width_of_texts=text_widths(self.header, {name}).get(name),
         )
 
     def get_vla_column(self, name: str) -> List[Tensor]:
@@ -381,14 +436,13 @@ class TableHDURef:
         _reject_forwarded_kwargs("to_arrow", kwargs)
         import torchfits
 
-        path, hdu = self._require_source()
-        return torchfits.table.read(
-            path,
-            hdu=hdu,
+        read = partial(
+            torchfits.table.read,
             columns=list(self._columns) if self._columns is not None else None,
             row_slice=self._row_slice,
             **kwargs,
         )
+        return self._of_the_opened_file(read)
 
     def scan_arrow(self, **kwargs: Any) -> Any:
         """Yield this projection as Arrow batches via ``torchfits.table.scan``.
@@ -401,14 +455,13 @@ class TableHDURef:
         _reject_forwarded_kwargs("scan_arrow", kwargs)
         import torchfits
 
-        path, hdu = self._require_source()
-        return torchfits.table.scan(
-            path,
-            hdu=hdu,
+        scan = partial(
+            torchfits.table.scan,
             columns=list(self._columns) if self._columns is not None else None,
             row_slice=self._row_slice,
             **kwargs,
         )
+        return self._batches(scan)
 
     def reader_arrow(self, **kwargs: Any) -> Any:
         """Return this projection as a batch reader via ``torchfits.table.reader``.
@@ -421,14 +474,13 @@ class TableHDURef:
         _reject_forwarded_kwargs("reader_arrow", kwargs)
         import torchfits
 
-        path, hdu = self._require_source()
-        return torchfits.table.reader(
-            path,
-            hdu=hdu,
+        reader = partial(
+            torchfits.table.reader,
             columns=list(self._columns) if self._columns is not None else None,
             row_slice=self._row_slice,
             **kwargs,
         )
+        return self._of_the_opened_file(reader)
 
     def _refresh_file_view(self, columns: Optional[List[str]] = None) -> "TableHDURef":
         import torchfits
@@ -445,9 +497,11 @@ class TableHDURef:
         # Typed cards with LONGSTRN chains reassembled; cpp.read_header gives
         # raw value strings (TFIELDS = '4').
         header = torchfits.read_header(path, hdu)
-        return TableHDURef(
-            header=header, source_path=path, source_hdu=hdu, columns=columns
+        ref = TableHDURef(
+            header=header, source_path=path, source_hdu=self._first_hdu, columns=columns
         )
+        ref._opened = self._opened
+        return ref
 
     def append_rows_file(self, rows: Dict[str, Any]) -> "TableHDURef":
         import torchfits

@@ -14,6 +14,7 @@ from ._tile_compression import (
     canonical_algorithm,
     compression_options,
 )
+from .._native_arrays import plain_cells
 from ._hdu_rewrite import (
     _write_hdus_uncompressed,
     _write_hdus_with_optional_compression,
@@ -21,6 +22,7 @@ from ._hdu_rewrite import (
 from ._file_ops import (
     _invalidate_path_caches,
     _invalidate_written_target,
+    hdus_written_again,
 )
 
 # Re-exported: _table/write.py imports the atomic publish helper from here.
@@ -43,6 +45,7 @@ from ._write_helpers import (
     _write_boundary_header,
     _without_unfit_column_cards,
     _replay_cards,
+    unwritable_columns_error,
 )
 
 from ._hdu_edit import delete_hdu
@@ -162,7 +165,10 @@ def write(
     target = (
         path if not path_exists and not os.path.islink(path) else os.path.realpath(path)
     )
-    with atomic_write_target(path, overwrite, target=target) as temp_path:
+    with (
+        hdus_written_again(path, data),
+        atomic_write_target(path, overwrite, target=target) as temp_path,
+    ):
         try:
             _write_new_file(
                 temp_path,
@@ -198,6 +204,7 @@ def _write_dict_table(
     """Write a dict table through the native CFITSIO table writer."""
     import torchfits._C as cpp
 
+    data = {name: plain_cells(values) for name, values in data.items()}
     # A header that names its columns annotates the columns of those names.
     header = _aligned_table_header(header, list(data))
     # The caller's TZEROn decides an unsigned column's storage, as in
@@ -223,11 +230,7 @@ def _write_dict_table(
         header = without_quantized_column_cards(header, list(data), packed)
     data = encode_logical_nulls(data)
     if not _can_use_cpp_table_writer(data):
-        raise ValueError(
-            "Dictionary table writes currently require CFITSIO-native column types "
-            "(numeric/bool/complex, strings, or VLA lists). Unsupported object/structure "
-            "columns should be converted before writing."
-        )
+        raise unwritable_columns_error(data)
     data, nulls = split_logical_nulls(
         _normalize_cpp_table_data(data, fixed_strings=True)
     )

@@ -9,6 +9,7 @@ from typing import Any
 import torchfits
 import torchfits.io
 from torchfits._errors import HDUNotFoundError
+from torchfits._io_engine.one_version import of_one_version
 from torchfits._io_engine.paths import has_cfitsio_filter
 
 from .common import (
@@ -130,24 +131,33 @@ def _check_box_intersects_image(
 _CRPIX_XY = re.compile(r"^CRPIX([12])([A-Z]?)$")
 
 
+# Keywords of world coordinates, with the letter of an alternate version.
+_WCS = re.compile(r"^(?:CTYPE|CUNIT|CRVAL|CDELT|(?:CD|PC)[1-9]_)[1-9]([A-Z]?)$")
+
+
 def _shift_crpix(header: Any, x1: int, y1: int) -> None:
     """Move ``CRPIX1``/``CRPIX2`` (and alternate ``CRPIXna``) to the cutout.
 
     The reference pixel is 1-based in the source frame; a cutout starting at
-    0-based ``(x1, y1)`` moves it by ``-x1`` / ``-y1``, exactly what CFITSIO
-    does to the header of an image section.
+    0-based ``(x1, y1)`` moves it by ``-x1`` / ``-y1``, as in the header of an
+    image section. World coordinates without a ``CRPIXna`` mean 0, so the
+    cutout gets one.
     """
-    for key in list(header.keys()):
-        match = _CRPIX_XY.match(str(key))
-        if match is None:
-            continue
+    shifts = {"1": x1, "2": y1}
+    keys = [str(key) for key in header.keys()]
+    for match in filter(None, map(_CRPIX_XY.match, keys)):
         try:
-            value = float(header[key])
+            value = float(header[match.group()])
         except (TypeError, ValueError):
             continue
-        header[key] = value - (x1 if match.group(1) == "1" else y1)
+        header[match.group()] = value - shifts[match.group(1)]
+    for alt in dict.fromkeys(m.group(1) for m in map(_WCS.match, keys) if m):
+        for axis, shift in shifts.items():
+            if shift and f"CRPIX{axis}{alt}" not in header:
+                header[f"CRPIX{axis}{alt}"] = -float(shift)
 
 
+@of_one_version
 def _read_box(path: str, hdu: int, box: tuple[int, int, int, int]) -> tuple[Any, Any]:
     """Header and pixel box of one image HDU.
 

@@ -254,7 +254,8 @@ private:
         // A fork while another thread holds the lock would leave the child's
         // copy locked. The child forgets the parent's blocks: unmapping them
         // there would only drop its copy-on-write view of them.
-        ::pthread_atfork([] { get().mutex_.lock(); }, [] { get().mutex_.unlock(); },
+        ::pthread_atfork([] { core::hold_open_files(); get().mutex_.lock(); },
+                         [] { get().mutex_.unlock(); },
                          [] {
                              BlockCache& c = get();
                              c.mutex_.unlock();

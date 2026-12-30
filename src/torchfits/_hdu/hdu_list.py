@@ -6,9 +6,10 @@ import operator
 import os
 import threading
 from dataclasses import dataclass
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, List, Optional, Type, Union, cast
+from typing import TYPE_CHECKING, Any, List, Optional, Type, TypeVar, Union, cast
 
 from torchfits._io_engine.paths import (
     guard_fits_path,
@@ -18,6 +19,7 @@ from torchfits._io_engine.paths import (
 
 from .._errors import FITSFileNotFoundError, HDUNotFoundError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
+from .._io_engine.one_version import File, file_of, one_version
 from ._repr import render_html_table
 from .header import Header, merge_inherited
 
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
     from .table_hdu import TableHDU
     from .table_hdu_ref import TableHDURef
     from .tensor_hdu import TensorHDU
+
+T = TypeVar("T")
 
 # The tensor-backed HDU classes are resolved on first use: ``TableHDU`` imports
 # torch, and ``torchfits.open`` on a header must not.  ``TensorHDU``/``TableHDURef``
@@ -61,33 +65,163 @@ class _HDUInfo:
 
 
 class _LazyFileHandle:
-    """Open the tensor-backed reader on first data access.
+    """The file of a list of HDUs, whose tensor-backed reader opens on first use.
 
     ``torchfits.open`` reads headers through ``torchfits._core``, so a
     header-only open never imports the data extension ``torchfits._C``.  The
     first HDU that touches its data opens
     the extension once and every file-backed HDU in the list shares it; closing
     the HDUList closes it if it was ever opened.
+
+    *file* is the one that the headers of the list, *headers*, came from.
+
+    An HDU has the number that it had then. Changes by this process say where it
+    is now (:meth:`move`), and each reader asks (:meth:`place`).
     """
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, file: Optional[File], headers: list[tuple[str, str]]):
         self._path = path
         self._handle: Any = None
         self._lock = threading.Lock()
+        self._is_closed = False
+        self.file = file  # None for a URL
+        # Of the HDUs in the file. None once this process has changed it, until
+        # the next read.
+        self._headers: Optional[list[int]] = [hash(header) for header in headers]
+        # Where each HDU of the list is now. None if it is gone.
+        self._places: list[Optional[int]] = list(range(len(headers)))
+        self._changes = 0  # one more at the start and the end of each: odd in between
 
     def get(self) -> Any:
+        """The open file. Only for the work of :meth:`read`."""
+        handle = self._handle
+        if handle is not None:
+            return handle
         with self._lock:
+            if self._is_closed:
+                raise RuntimeError("the list of HDUs is closed; open it again")
             if self._handle is None:
                 import torchfits._C as cpp
 
-                self._handle = cpp.open_fits_file(self._path, "r")
+                self._handle = self._of_one_file(
+                    None, partial(cpp.open_fits_file, self._path, "r")
+                )
             return self._handle
 
-    def close(self) -> None:
+    def place(self, hdu: int) -> int:
+        """The number that this HDU has in the file now."""
+        found = self._places[hdu]
+        if found is None:
+            raise RuntimeError(
+                f"{self._path}: HDU {hdu} is no longer in the file, or another one is "
+                "in its place, since the file was opened; open it again"
+            )
+        return found
+
+    def read(self, hdu: int, work: Callable[[], T], *, by_name: bool = True) -> T:
+        """The result of *work*, which reads *hdu* by the path, or else from :meth:`get`.
+
+        Another program can have replaced the file since the list was opened.
+        The data of the new one belong to the header in the list only if they
+        still have the same header. Another thread can change the file meanwhile:
+        *work* asks for the :meth:`place` each time that it is called.
+        """
+        before = self._changes
+        if before % 2 == 0:
+            try:
+                result = self._of_one_file(hdu, work) if by_name else work()
+            except Exception:
+                if self._changes == before:
+                    raise
+            else:
+                if self._changes == before:
+                    return result
+        from .._io_engine._file_ops import no_change_of
+
+        with no_change_of(self._path):
+            return self._of_one_file(hdu, work) if by_name else work()
+
+    def _of_one_file(self, hdu: Optional[int], work: Callable[[], T]) -> T:
+        if self.file is None:
+            return work()
+
+        def checked() -> T:
+            self._check(hdu)
+            return work()
+
+        return one_version(self._path, checked)
+
+    def _check(self, hdu: Optional[int]) -> None:
+        opened, now = self.file, file_of(self._path)
+        if opened is None or now is None:
+            return  # no file
+        if now[:2] == opened[:2]:  # the same file, perhaps changed in place
+            if self._headers is None:
+                self._headers = self._headers_now()
+            return
+        headers = self._headers_now()
+        if headers == self._headers:
+            self.file = now
+        elif hdu is None or not self._is_in(headers, hdu):
+            raise RuntimeError(
+                f"{self._path}: the file was replaced on disk after it was opened, "
+                "and the new one has other headers; open it again"
+            )
+
+    def _headers_now(self) -> list[int]:
+        from torchfits import _core_api as core
+
+        return [hash(header) for header in core.read_hdu_listing(self._path)]
+
+    def _is_in(self, headers: list[int], hdu: int) -> bool:
+        """Whether the HDU is at its place in a file with these *headers*."""
+        place, known = self._places[hdu], self._headers
+        if place is None:
+            return True  # its reader hears of that from place()
+        if known is None or headers[place : place + 1] != known[place : place + 1]:
+            return False
+        # With an HDU more or less, one with the same header may have its place.
+        return len(headers) == len(known) or headers.count(known[place]) == 1
+
+    def begin_change(self) -> None:
+        """This process is about to change the file. Nobody could tell afterwards
+        what another program had changed before."""
+        self._changes += 1
+        opened, now = self.file, file_of(self._path)
+        if opened is None or now is None or now[:2] == opened[:2]:
+            return
+        try:
+            headers = self._headers_now()
+        except Exception:
+            headers = []
+        for hdu in range(len(self._places)):
+            if not self._is_in(headers, hdu):
+                self._places[hdu] = None
+
+    def move(self, to: Callable[[int], Optional[int]]) -> None:
+        """The HDUs have other places now: *to* has the new one of each, or None."""
+        self._places = [None if at is None else to(at) for at in self._places]
+
+    def end_change(self) -> None:
+        if self.file is not None:
+            self.file, self._headers = file_of(self._path) or self.file, None
+        self.close_handle()
+        self._changes += 1
+
+    def close_handle(self) -> None:
+        """Close the file. The next read opens it again."""
         with self._lock:
             handle, self._handle = self._handle, None
         if handle is not None:
             handle.close()
+
+    def close(self) -> None:
+        self._is_closed = True
+        self.close_handle()
+
+    def in_child(self) -> None:
+        """After a fork: a thread of the parent may have had the lock."""
+        self._lock = threading.Lock()
 
 
 def _image_format(hdu: Any) -> str:
@@ -115,7 +249,6 @@ class HDUList:
         self._file_handle: Any = None
         self._lazy_handle: Any = None
         self._source_path: Optional[str] = None
-        self._registry_key: Optional[str] = None
 
     @classmethod
     def fromfile(
@@ -144,8 +277,6 @@ class HDUList:
 
         hdul = cls()
         hdul._source_path = path
-        lazy = _LazyFileHandle(path)
-        hdul._lazy_handle = lazy
 
         try:
             # Headers come from the torch-free core. Importing ``torchfits._C``
@@ -155,6 +286,12 @@ class HDUList:
             from torchfits.header_parser import fast_parse_header_cards
 
             from torchfits._table.ztable import uncompressed_header_text
+
+            file, listing = one_version(
+                path, lambda: (file_of(path), core.read_hdu_listing(path))
+            )
+            lazy = _LazyFileHandle(path, file, listing)
+            hdul._lazy_handle = lazy
 
             hdu_infos = [
                 _HDUInfo(
@@ -170,12 +307,12 @@ class HDUList:
                         else header_text
                     ),
                 )
-                for i, (hdu_type, header_text) in enumerate(core.read_hdu_listing(path))
+                for i, (hdu_type, header_text) in enumerate(listing)
             ]
 
-            from .._io_engine.caches import _register_open_hdulist
+            from .._io_engine.caches import _register_open_file
 
-            _register_open_hdulist(path, lazy, hdul)
+            _register_open_file(path, lazy)
 
             primary_header: Header | None = None
             for info in hdu_infos:
@@ -202,10 +339,12 @@ class HDUList:
                     from .groups import GroupsHDU
 
                     hdu = GroupsHDU(header=header, source_path=path)
+                    hdu._opened = lazy
                 elif hdu_type in ["ASCII_TABLE", "BINARY_TABLE"]:
                     hdu = _hdu_class("TableHDURef")(
                         header=header, source_path=path, source_hdu=i
                     )
+                    hdu._opened = lazy
                 else:
                     hdu = _hdu_class("TensorHDU")(header=header)
 
@@ -216,10 +355,6 @@ class HDUList:
         except Exception as e:
             # Translation boundary: every open failure is reported as the
             # documented RuntimeError naming the file.
-            try:
-                lazy.close()
-            except Exception:
-                pass  # cleanup only: never mask the open error
             from .._io_engine._hdu_lookup import format_error
 
             problem = format_error(path)
@@ -295,33 +430,9 @@ class HDUList:
     ) -> None:
         self.close()
 
-    def __del__(self) -> None:
-        # Only drop the registry entry: HDUs taken from this list
-        # (``torchfits.open(path)[1]``) share its lazy handle and must keep
-        # reading after the list itself is collected. The native handle
-        # closes the file when the last object using it is collected.
-        try:
-            target = self._file_handle or self._lazy_handle
-            if target:
-                from .._io_engine.caches import _unregister_open_hdulist
-
-                _unregister_open_hdulist(self._registry_key, target)
-        except Exception:
-            pass  # finalizer: exceptions here are only printed as noise
-
     def close(self) -> None:
         target = self._file_handle or self._lazy_handle
         if target:
-            # Unregister before closing so the registry doesn't hold a stale
-            # entry. The removal itself runs under the registry lock:
-            # an unlocked read-modify-write here lost concurrent registrations.
-            try:
-                from .._io_engine.caches import _unregister_open_hdulist
-
-                _unregister_open_hdulist(self._registry_key, target)
-                self._registry_key = None
-            except Exception:
-                pass  # cleanup only: the handle must still be closed below
             try:
                 target.close()
             finally:

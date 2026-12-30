@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <fitsio.h>
@@ -42,11 +43,15 @@ public:
     // for the CFITSIO writes and take it back for the header cards, so a
     // thread blocking on the lock with the GIL held would deadlock against
     // them. Callers without the GIL lock io_mutex_ directly.
-    std::unique_lock<std::recursive_mutex> lock_io_holding_gil() const {
-        std::unique_lock<std::recursive_mutex> lock(io_mutex_, std::try_to_lock);
-        if (!lock.owns_lock()) {
-            nanobind::gil_scoped_release release;
-            lock.lock();
+    std::unique_lock<core::OpenFileMutex> lock_io_holding_gil() const {
+        std::unique_lock<core::OpenFileMutex> lock(io_mutex_, std::try_to_lock);
+        while (!lock.owns_lock()) {
+            {
+                nanobind::gil_scoped_release release;
+                lock.lock();
+                lock.unlock();  // not kept while this waits for the GIL
+            }
+            lock.try_lock();
         }
         return lock;
     }
@@ -67,7 +72,7 @@ public:
     // Run fn(fitsfile*) under the handle lock; throws on a closed handle.
     template <class F>
     auto with_open_fptr(F&& fn) {
-        std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+        std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
         if (!fptr_) throw std::runtime_error("FITSFile is closed");
         return fn(fptr_);
     }
@@ -78,7 +83,7 @@ public:
     // borrower of the same handle.
     template <class F>
     auto with_io_lock(F&& fn) {
-        std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+        std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
         return fn();
     }
 
@@ -199,7 +204,7 @@ private:
     // CFITSIO exposes one mutable current-HDU cursor per fitsfile handle.
     // Persistent FITSFile objects are shared by Python threads, so every
     // public operation and close() must serialize over that cursor/cache.
-    mutable std::recursive_mutex io_mutex_;
+    mutable core::OpenFileMutex io_mutex_;
 };
 
 // Incremental tile-compressed image writer behind torchfits.image.writer(
@@ -243,6 +248,7 @@ private:
     int64_t tile_rows_ = 1;
     int64_t rows_written_ = 0;
     std::mutex mutex_;
+    const pid_t process_ = ::getpid();  // see TableStreamWriter
 };
 
 class SubsetReader {
@@ -307,7 +313,7 @@ private:
     // Serializes read()/close() when one persistent reader is shared across
     // Python threads (mirrors TableReader::io_mutex_): the CFITSIO cursor,
     // the lazy mmap init, and the closed_ flag are not thread-safe.
-    mutable std::mutex io_mutex_;
+    mutable core::OpenFileMutex io_mutex_;
 };
 
 } // namespace torchfits

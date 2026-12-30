@@ -54,6 +54,8 @@ from ._io_engine.hdu_api import read_nrows as _read_nrows_impl
 from ._io_engine.hdu_api import read_num_hdus as _read_num_hdus_impl
 from ._io_engine.hdu_api import read_shape as _read_shape_impl
 from ._io_engine.hdu_api import read_table_info as _read_table_info_impl
+from ._io_engine.one_version import of_one_version as _of_one_version
+from ._io_engine.one_version import of_one_version_by_name as _of_one_version_by_name
 from ._io_engine.paths import has_url_scheme, is_remote_read_url
 from ._io_engine.image_meta import resolve_image_mmap as _resolve_image_mmap_impl
 from ._worker_threads import share_cpus_in_worker
@@ -453,6 +455,7 @@ def read_tensor(
 ) -> tuple[Tensor, Header]: ...
 
 
+@_of_one_version_by_name
 def read_tensor(
     path: str,
     hdu: int | str = 0,
@@ -482,6 +485,7 @@ def read_tensor(
     )
 
 
+@_of_one_version
 def read_hdus(
     path: str,
     hdus: list[int | str] | tuple[int | str, ...],
@@ -511,6 +515,7 @@ def read_hdus(
     return result
 
 
+@_of_one_version_by_name
 def read_subset(
     path: str,
     hdu: int | str,
@@ -551,6 +556,7 @@ def write_subset(
     _write_subset_impl(path, data, start, hdu, atomic=atomic)
 
 
+@_of_one_version_by_name
 def open_subset_reader(
     path: str, hdu: int | str = 0, device: str = "cpu"
 ) -> SubsetReader:
@@ -561,6 +567,7 @@ def open_subset_reader(
     return _open_subset_reader_impl(path, hdu=hdu, device=device)
 
 
+@_of_one_version_by_name
 def open_table_reader(path: str, hdu: int | str = 1) -> TableReaderHandle:
     """Open a reusable table reader for repeated column/row access on one HDU.
 
@@ -773,6 +780,7 @@ def delete_hdu(
     return _delete_hdu_impl(path, hdu, compress=compress)
 
 
+@_of_one_version_by_name
 def read_header(
     path: str, hdu: Any = 0, *, inherit: bool = False, decompress: bool = False
 ) -> Header:
@@ -802,6 +810,7 @@ def read_header(
     return header
 
 
+@_of_one_version_by_name
 def read_nrows(path: str, hdu: Any = 1) -> int:
     """Return table ``NAXIS2`` / row count without materializing the full header.
 
@@ -811,6 +820,7 @@ def read_nrows(path: str, hdu: Any = 1) -> int:
     return _read_nrows_impl(path, hdu)
 
 
+@_of_one_version_by_name
 def read_keys(path: str, keys: Any, hdu: Any = 0) -> dict[str, Any]:
     """Read selected header keywords without materializing the full header.
 
@@ -822,6 +832,7 @@ def read_keys(path: str, keys: Any, hdu: Any = 0) -> dict[str, Any]:
     return _read_keys_impl(path, keys, hdu=hdu)
 
 
+@_of_one_version_by_name
 def read_shape(path: str, hdu: Any = 0) -> tuple[int, tuple[int, ...]]:
     """Return ``(bitpix, shape)`` without materializing the full header.
 
@@ -830,6 +841,7 @@ def read_shape(path: str, hdu: Any = 0) -> tuple[int, tuple[int, ...]]:
     return _read_shape_impl(path, hdu)
 
 
+@_of_one_version_by_name
 def read_hdu_type(path: str, hdu: Any = 0) -> str:
     """Return HDU type (``IMAGE`` / ``BINARY_TABLE`` / …) without a full header dump."""
     return _read_hdu_type_impl(path, hdu)
@@ -840,16 +852,19 @@ def read_num_hdus(path: str) -> int:
     return _read_num_hdus_impl(path)
 
 
+@_of_one_version_by_name
 def read_colnames(path: str, hdu: Any = 1) -> list[str]:
     """Return table column names without materializing the full header."""
     return _read_colnames_impl(path, hdu)
 
 
+@_of_one_version_by_name
 def read_extname(path: str, hdu: Any = 0) -> str | None:
     """Return ``EXTNAME`` for an HDU, or ``None`` if absent."""
     return _read_extname_impl(path, hdu)
 
 
+@_of_one_version_by_name
 def read_table_info(path: str, hdu: Any = 1) -> dict[str, Any]:
     """Return ``{nrows, colnames, tforms}`` in one open (no full header dump)."""
     return _read_table_info_impl(path, hdu)
@@ -988,6 +1003,7 @@ def write_checksums(path: str, hdu: int | str = 0) -> None:
     return _write_checksums_impl(path, hdu=hdu)
 
 
+@_of_one_version_by_name
 def verify_checksums(path: str, hdu: int | str = 0) -> dict[str, Any]:
     """Verify DATASUM and CHECKSUM for the given HDU (index or EXTNAME).
 

@@ -1,0 +1,29 @@
+# torchfits: deviation from upstream CFITSIO in getcols.c.
+#
+# ffgcls2 (fits_read_col with TSTRING) returns the whole field of a
+# fixed-width string column. cfitsio-4.8.0 (upstream 113781d) cuts it to the
+# TDISPn width when that is narrower, so a stored 'abcdefghij' with
+# TDISPn = 'A5' reads as 'abcde'. TDISPn is a display hint, not a length, and
+# torchfits sizes its buffers from TFORMn (tests/test_cfitsio_backports.py
+# pins this). torchfits reaches ffgcls2 for ASCII-table string columns.
+#
+# The rest of the 4.7.0 patch cfitsio-4.7.0-getcols-vla-strings (bounds
+# checks for variable-length strings) is in cfitsio-4.8.0.
+#
+--- a/getcols.c
++++ b/getcols.c
+@@ -960,7 +960,13 @@ int ffgcls2 ( fitsfile *fptr,   /* I - FITS file pointer                       *
+             dwidth = (int) twidth;
+     }
+     else
+-        ffgcdw(fptr, colnum, &dwidth, status);
++    {
++        /* torchfits: keep the result of cfitsio-4.7.0 and earlier for fixed-width strings,
++           the whole field, rather than cutting it to the TDISPn display
++           width (upstream 113781d): TDISPn is a display hint, and readers
++           that size their buffers from TFORMn would silently lose data. */
++        dwidth = (int) twidth;
++    }
+ 
+     if (dwidth > twidth)
+        dwidth = twidth;

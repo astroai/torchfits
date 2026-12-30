@@ -2,11 +2,13 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <fitsio.h>
+#include <unistd.h>
 
 // `cards` (a card list, or None) is written to the table HDU after its
 // mapping `header`; `checksum` stamps DATASUM/CHECKSUM on both HDUs. Both run
@@ -38,7 +40,8 @@ void update_rows_mmap(const char* filename, int hdu_num, nb::dict tensor_dict,
 // be called with the GIL already released.
 void rename_columns(const char* filename, int hdu_num,
                     const std::vector<std::pair<std::string, std::string>>& mapping);
-void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns);
+void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns,
+                  const std::unordered_map<std::string, std::string>& cards);
 
 // Incremental table writer: appends row batches to an existing table HDU on
 // one open handle. Batches are planned with the GIL held and written without
@@ -68,5 +71,12 @@ private:
     fitsfile* fptr_ = nullptr;
     long num_rows_ = 0;
     long row_bytes_ = 0;
+    // Leave nothing in memory between two batches: a child of fork() that ends with
+    // exit() writes what stdio has, at a position that it shares with this process.
+    void flush();
+
     bool busy_ = false;
+    // A child of fork() must not close the file: CFITSIO would write the blocks it
+    // still holds, and the end of the table, into the file of the parent.
+    const pid_t process_ = ::getpid();
 };

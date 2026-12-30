@@ -1,6 +1,8 @@
 """Portable low-level file I/O: POSIX calls, with a fallback where they are missing.
 
-On POSIX these are the ``os`` functions themselves (no wrapper, no cost). On
+On Linux these are the ``os`` functions themselves (no wrapper, no cost).
+macOS refuses to move more than ``INT_MAX`` bytes in one call, so there they
+move the first GiB, as the kernel of Linux moves the first 2 GiB. On
 Windows ``os.pread`` / ``os.pwrite`` / ``os.preadv`` do not exist and
 ``os.open`` defaults to text mode (CRLF translation would corrupt FITS
 bytes): ``open`` adds ``O_BINARY``, and positional I/O is emulated with
@@ -12,7 +14,9 @@ Torch-free and import-free, like :mod:`torchfits._errors`.
 
 from __future__ import annotations
 
+import io
 import os
+import sys
 import threading
 from typing import Any, Sequence
 
@@ -49,7 +53,23 @@ else:  # pragma: no cover - exercised by tests/test_posix_fallback.py
             return os.write(fd, data)
 
 
-if hasattr(os, "preadv"):
+if sys.platform == "darwin":  # exercised by tests/test_posix_fallback.py
+    _MOST = 1 << 30
+
+    def pread(fd: int, n: int, offset: int) -> bytes:
+        return os.pread(fd, min(n, _MOST), offset)
+
+    def pwrite(fd: int, data: Any, offset: int) -> int:
+        return os.pwrite(fd, memoryview(data).cast("B")[:_MOST], offset)
+
+    def preadv(fd: int, buffers: Sequence[Any], offset: int) -> int:
+        views, room = [], _MOST
+        for buffer in buffers:
+            views.append(memoryview(buffer).cast("B")[:room])
+            room -= len(views[-1])
+        return os.preadv(fd, views, offset)
+
+elif hasattr(os, "preadv"):
     preadv = os.preadv
 else:  # pragma: no cover - exercised by tests/test_posix_fallback.py
 
@@ -66,6 +86,20 @@ else:  # pragma: no cover - exercised by tests/test_posix_fallback.py
         return total
 
 
+def pread_all(fd: int, n: int, offset: int) -> bytes:
+    """Bytes ``[offset, offset + n)``: fewer only where the file ends."""
+    data = pread(fd, n, offset)
+    if len(data) == n:
+        return data
+    parts = [data]
+    done = len(data)
+    while data:
+        data = pread(fd, n - done, offset + done)
+        parts.append(data)
+        done += len(data)
+    return b"".join(parts)
+
+
 def pwrite_all(fd: int, data: Any, offset: int) -> None:
     """Write all of *data* at *offset* (``pwrite`` may write less)."""
     view = memoryview(data).cast("B")
@@ -77,6 +111,42 @@ def pwrite_all(fd: int, data: Any, offset: int) -> None:
         offset += n
 
 
+def hold_over_fork(lock: Any) -> Any:
+    """Let every fork wait for *lock*, and return it.
+
+    A child process has only the thread that forked. If another thread held the
+    lock at that moment, nobody could ever release it in the child.
+    """
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(
+            before=lock.acquire,
+            after_in_parent=lock.release,
+            after_in_child=lock.release,
+        )
+    return lock
+
+
+#: CephFS does not know which parts of a file nobody has written. They take no room, and
+#: it counts them in ``st_blocks`` nevertheless.
+_CEPH = ("ceph", "fuse.ceph", "fuse.ceph-fuse")
+
+
+def counts_holes(device: int, mounts: str = "/proc/self/mountinfo") -> bool:
+    """Whether ``st_blocks`` is the size of a file and not the room that it takes, on the
+    file system with this ``st_dev``."""
+    try:
+        wanted = f"{os.major(device)}:{os.minor(device)}"
+        with io.open(mounts, encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                about, _, source = line.partition(" - ")
+                if about.split(" ", 3)[2:3] == [wanted]:
+                    return source.split(" ", 1)[0] in _CEPH
+    except (OSError, AttributeError, OverflowError):
+        # Other systems have no such list, and the numbers of macOS can be negative.
+        pass
+    return False
+
+
 def owned_by_other_user(st: os.stat_result) -> bool:
     """*st* belongs to another user (always False where there are no uids)."""
     getuid = getattr(os, "getuid", None)
@@ -85,9 +155,12 @@ def owned_by_other_user(st: os.stat_result) -> bool:
 
 __all__ = [
     "O_BINARY",
+    "counts_holes",
+    "hold_over_fork",
     "open",
     "owned_by_other_user",
     "pread",
+    "pread_all",
     "preadv",
     "pwrite",
     "pwrite_all",

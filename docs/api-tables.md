@@ -343,7 +343,9 @@ only (no WCS); the default `None` leaves every column as stored.
 - Each converted field keeps its scale in the Arrow field metadata
   (`fits_timesys`, plus `fits_time_kind`, `fits_time_reference`,
   `fits_timeunit` and `TREFPOS` / `TREFDIR` / `PLEPHEM` when present);
-  `to_pandas` puts the scales in `DataFrame.attrs["fits_time_scales"]`.
+  `to_pandas` puts the scales in `DataFrame.attrs["fits_time_scales"]`,
+  `to_astropy` in the `meta` of the column, and `write_votable` in a `TIMESYS`
+  element.
 - Nulls and NaN read as null. A time outside 1677-2262 (the nanosecond
   range) raises `ValueError`.
 
@@ -384,18 +386,18 @@ is the column's repeat count.
 
 **String arrays.** On a string (`A`) column, `TDIM = '(w,a,b)'` describes a
 `(b, a)` array of strings of `w` characters each. By default the column
-reads as one string per row (the elements back to back, blank padded). With
-`shape_cells=True`:
+reads as one string per row: the elements back to back, each filled up with
+blanks to its `w` characters (`['ab', 'cdef']` of width 4 is `'ab  cdef'`). A
+`where=` compares this string. With `shape_cells=True`:
 
 | Call | `TDIM = '(5,2)'`, `TFORM = '10A'` |
 |---|---|
 | `read_torch`, `scan_torch` | `uint8` tensor of shape `(N, 2, 5)` (the raw bytes) |
 | `read`, `scan`, `reader`, `schema` | `FixedSizeList<string>[2]`; each element decoded and stripped like a string cell (`FixedSizeList<fixed_size_binary[5]>[2]` with `decode_bytes=False`) |
 
-Elements are cut from the raw bytes, so NUL-padded elements (astropy writes
-them) read whole. A `where=` that compares a string column decodes the rows
-first; then an element after an ASCII NUL inside the row is lost, as in a
-plain string read.
+An ASCII NUL ends its element, not the row: astropy and fitsio fill short
+elements up with NULs. The same holds for a format such as `TFORM = '10A5'`
+without a `TDIM`, which `shape_cells=True` leaves as one string per row.
 
 Writing works the other way round, with no option: a column of shape
 `(N, d1, d2, ...)` -- numpy or torch, a nested Arrow `FixedSizeList`, an
@@ -417,8 +419,11 @@ of fewer characters gives each element its share (`'4A'` for an `(N, 2)`
 array: `TDIM = '(2,2)'`) when every element fits it, and raises
 `ValueError` otherwise. A string column read back
 flat with `fits_tdim` metadata keeps its `TFORM` and `TDIM` when written.
-Row updates (`append_rows`, ...) of a string-array column take the joined
-row strings.
+`append_rows`, `insert_rows` and `update_rows` take such an array for a
+string-array column, too, or the joined row strings. A null element is blank,
+one that is too long is cut with a `RuntimeWarning`, and another number of
+elements in a row raises `ValueError`. `replace_column` keeps the layout of the
+column when the array fits it, and gives it that of the array otherwise.
 
 ```python
 import numpy as np
@@ -692,7 +697,8 @@ the row mutations; so does a value of variable-length cells (`1PJ`). The
 values are the stored integers, under `bscale` / `bzero` too, except `int8`
 and unsigned data stored under its offset convention, and the error says
 so: `uint32` `[5, 7]` under `format="I"` is stored as `value - 2**31`,
-which `I` cannot hold (`bzero=0` stores the values as they are). A fraction
+which `I` cannot hold (`bzero=0` stores the values as they are). A
+floating-point `format` stores them as they are, with no `TZERO`. A fraction
 the format drops warns (`RuntimeWarning`): a binary column truncates it
 toward zero, and an ASCII `Iw` field rounds it (CFITSIO prints the value
 with no decimals, ties to even: `1.5` and `2.5` as `2`). `table.writer`
@@ -1035,7 +1041,9 @@ with torchfits.table.writer(
   the same column names in the same order (`ValueError`), values (and
   variable-length cells) whose dtype casts safely to the first batch's
   (`TypeError`; e.g. `int16` into an `int64` column is accepted, `float64`
-  into it is not) and the same cell shape. String widths are fixed too: a longer string raises `ValueError`
+  into it is not, and 64-bit integers go into a `float64` one if it holds them
+  exactly, or rounded if `schema=` gives it a floating-point `format`) and the
+  same cell shape. String widths are fixed too: a longer string raises `ValueError`
   naming the column -- pass `schema={"NAME": {"format": "32A"}}` to size it
   up front.
 - **Nulls.** The null cells of `table.write()` (masked elements, `None`
@@ -1361,6 +1369,8 @@ ASCII table an omitted numeric column that has a `TNULLn` gets null fields
 (its `TNULLn` text), and a NaN written to an ASCII column is a null field
 too (see [Nulls in an ASCII table](#nulls-in-an-ascii-table)). Other
 omitted columns get zeros (blank strings, empty variable-length arrays).
+Astropy values in another unit than the `TUNITn` of their column raise
+`ValueError`, also in `replace_column` without `unit=`: convert them first.
 
 **Null cells** in `append_rows`, `insert_rows` and `update_rows` -- masked
 elements, `None` or `pandas.NA` among numbers, `None`, `pandas.NA` or NaN

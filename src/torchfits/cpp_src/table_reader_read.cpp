@@ -6,6 +6,7 @@
 #include <complex>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -272,7 +273,7 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
             } else {
                 shape.push_back(col.repeat);
             }
-        } else if (col.repeat > 1) {
+        } else if (col.repeat != 1) {
              shape.push_back(col.repeat);
         }
 
@@ -300,6 +301,14 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
 
         fixed_shapes.emplace_back(col_idx, std::move(shape));
     }
+
+    // A column of repeat 0 has no bytes to read: its (num_rows, 0) is complete.
+    std::vector<int> read_indices;
+    std::copy_if(
+        col_indices.begin(), col_indices.end(), std::back_inserter(read_indices),
+        [this](int i) {
+            return columns_[i].repeat > 0 || columns_[i].type == FITSColumnType::VARIABLE;
+        });
 
     // Row-buffered reads (tiled pread, else fits_read_tblbytes) for every
     // fixed-width binary projection, single columns included: CFITSIO's
@@ -436,7 +445,7 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
         }
     };
 
-    if (num_rows == 0) {
+    if (num_rows == 0 || read_indices.empty()) {
         // Nothing to read: the fixed-width tensors above are already
         // (0, ...) and go through the same dtype post-processing below.
         for (int col_idx : col_indices) {
@@ -463,17 +472,17 @@ std::vector<std::pair<std::string, TableReader::ColumnData>> TableReader::read_c
         }
     } else if (use_buffered) {
         try {
-            read_columns_buffered(col_indices, start_row, num_rows, result);
+            read_columns_buffered(read_indices, start_row, num_rows, result);
         } catch (const std::exception&) {
             // Fallback for CFITSIO edge cases where tblbytes reads fail.
-            read_column_by_column(col_indices);
+            read_column_by_column(read_indices);
         }
     } else if (is_ascii_) {
         // Every field converted from its text, with the TNULLn rule for
         // null fields (table_reader_ascii.cpp).
         read_ascii_columns(col_indices, start_row, num_rows, result, ascii_nulls);
     } else {
-        read_column_by_column(col_indices);
+        read_column_by_column(read_indices);
     }
 
     // Post-process with one map lookup per column. The per-column order

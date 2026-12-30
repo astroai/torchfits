@@ -564,6 +564,7 @@ class _CompressingTableWriter(TableWriter):
         self._overwrite = overwrite
         self._compress = compress
         self._tile_rows = tile_rows
+        self._process = os.getpid()
         self._plain = _plain_temp_path(path)
         self._inner = _StreamTableWriter(self._plain, overwrite=True, **kwargs)
 
@@ -611,6 +612,8 @@ class _CompressingTableWriter(TableWriter):
 
     def _cleanup(self) -> None:
         _invalidate_path_caches(self._plain)
+        if os.getpid() != self._process:
+            return  # the parent of this process goes on with it
         try:
             os.unlink(self._plain)
         except OSError:
@@ -633,19 +636,14 @@ def _header_cards_to_mapping(header_cards: Any) -> dict[str, Any]:
 
 
 def _column_tform_map(header_map: dict[str, Any]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    name_by_idx = _column_name_index_map(header_map)
-    tform_by_idx: dict[int, str] = {}
-    for key, value in header_map.items():
-        key_u = str(key).upper()
-        if key_u.startswith("TFORM"):
-            suffix = key_u[5:]
-            if suffix.isdigit():
-                tform_by_idx[int(suffix)] = str(value)
+    """``{column: TFORM}``, as ``12A4`` for texts of 4 characters
+    (``tform_of_texts``)."""
+    from ..fits_schema import _iter_tfields_indexed, tform_of_texts
 
-    for idx, name in name_by_idx.items():
-        out[name] = tform_by_idx.get(idx, "")
-    return out
+    return {
+        name: tform_of_texts(tform, tdim)
+        for _idx, name, tform, tdim in _iter_tfields_indexed(header_map)
+    }
 
 
 def _column_name_index_map(header_map: dict[str, Any]) -> dict[int, str]:

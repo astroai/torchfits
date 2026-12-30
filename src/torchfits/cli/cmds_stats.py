@@ -7,6 +7,7 @@ from typing import Any
 
 import torchfits
 import torchfits.io
+from torchfits._io_engine.one_version import of_one_version
 
 from .common import (
     EXIT_OK,
@@ -132,6 +133,7 @@ def _pixel_stats(tensor: Any) -> dict[str, Any]:
     }
 
 
+@of_one_version
 def _stats_one(path: str, hdu: str | None) -> list[dict[str, Any]]:
     import numpy as np
 

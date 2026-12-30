@@ -3,7 +3,7 @@
 //
 // CFITSIO's HCOMPRESS coder used to keep its bit-stream state in file-scope
 // statics under the global CFITSIO lock, so the tile-parallel paths ran its
-// tiles one at a time; extern/patches/cfitsio-4.7.0-h{,de}compress-reentrant
+// tiles one at a time; extern/patches/cfitsio-4.8.0-h{,de}compress-reentrant
 // moved that state into per-call structs. This check writes HCOMPRESS images
 // with the scale and smooth parameters the Python API does not expose --
 // lossless (scale 0), noise-relative (scale 2.5) and absolute (scale -8)

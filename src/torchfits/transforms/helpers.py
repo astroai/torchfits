@@ -110,6 +110,14 @@ def _stats_upcast(x: torch.Tensor) -> torch.Tensor:
     return x.float() if x.dtype != torch.int64 else x.double()
 
 
+def _as_float(x: torch.Tensor) -> torch.Tensor:
+    """Integers as ``float32``, ``int64`` as ``float64``; anything else unchanged."""
+    if x.dtype.is_floating_point or x.dtype.is_complex:
+        return x
+    is_wide = x.dtype == torch.int64 and x.device.type != "mps"
+    return x.to(torch.float64 if is_wide else torch.float32)
+
+
 def _mask_fill(x: torch.Tensor, mode: str) -> torch.Tensor:
     """Dtype-safe fill for masked positions in stats reductions."""
     if x.dtype.is_floating_point:
@@ -628,7 +636,8 @@ def _weighted_dispersion(
     w = _weight_flat(flat, dims=dims, ivar=None if ivar is None else ivar.expand_as(xf))
     w = torch.where(valid, w, torch.zeros_like(w))
     c = _flatten_dims(center.to(xf.dtype), dims)
-    d2 = torch.where(valid, (flat - c) ** 2, torch.zeros_like(flat))
+    # The square of a missing pixel would make NaN of every gradient.
+    d2 = torch.where(valid, flat - c, torch.zeros_like(flat)) ** 2
     num = _unflatten_result((w * d2).sum(dim=-1, keepdim=True), xf.shape, dims)
     den = _unflatten_result(w.sum(dim=-1, keepdim=True), xf.shape, dims)
     var = torch.where(
@@ -642,6 +651,16 @@ def _weighted_dispersion(
 # ---------------------------------------------------------------------------
 # Numerically stable primitives
 # ---------------------------------------------------------------------------
+
+
+def _for_gradients(x: torch.Tensor) -> torch.Tensor:
+    """*x* with 0 for its missing pixels if its gradients are asked for.
+
+    The output is blanked there, but the gradient of a function of NaN is NaN,
+    and with it that of every tensor that the pixels depend on."""
+    if not (torch.is_grad_enabled() and x.requires_grad):
+        return x
+    return torch.where(torch.isfinite(x), x, torch.zeros_like(x))
 
 
 def _upcast_for_precision(x: torch.Tensor, *, precision: str = "auto") -> torch.Tensor:

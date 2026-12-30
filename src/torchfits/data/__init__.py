@@ -45,7 +45,6 @@ from .datasets import (
     _EpochSeed,
     _label_tensor,
     _EpochStream,
-    _resolve_rank_and_world_size,
     discover_bands,
 )
 from .._worker_threads import share_cpus_in_worker
@@ -66,16 +65,18 @@ class _LazyLocalPath:
     """``path``: the source's local copy, resolved -- fetched, for a remote
     source -- on first use. A table read its ``blocks`` cache entry serves
     never uses it, so a pruned download is not fetched again and an offline
-    run needs only the entry."""
+    run needs only the entry. A copy that has left the cache since then is
+    fetched again."""
 
     _source: str
     _path: str | None
 
     @property
     def path(self) -> str:
-        if self._path is None:
-            self._path = resolve_local_path(self._source)
-        return self._path
+        path = self._path
+        if path is None or (path != self._source and not os.path.exists(path)):
+            path = self._path = resolve_local_path(self._source)
+        return path
 
     @path.setter
     def path(self, value: str) -> None:
@@ -183,9 +184,11 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
     ) -> None:
         from .._decoded import check_layout
 
+        from .._io_engine._hdu_lookup import table_path
+
         self._return_label = _check_return_label(return_label, labels)
         self.cache_layout = check_layout(cache_layout)
-        self._source = str(path)
+        self._source = str(table_path(str(path), hdu))
         self._path, blocks = _table_cache_source(self._source, self.cache_layout)
         self.hdu = hdu
         if blocks is not None and not _blocks_cover(blocks, hdu, columns, where):
@@ -329,6 +332,12 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
         else:
             row = {k: v[idx] for k, v in self._data.items()}
         if self.transform is not None:
+            # A vector cell is a view of the table: a transform that changes
+            # its row in place must not change what the next epoch reads.
+            row = {
+                k: v.clone() if isinstance(v, torch.Tensor) else v
+                for k, v in row.items()
+            }
             row = self.transform(row)
         if not self._return_label:
             return row
@@ -345,7 +354,11 @@ class FitsTableDataset(_LazyLocalPath, Dataset[Any]):
         of per-row items.
         """
         share_cpus_in_worker()
-        if self._lazy_blocks is not None or self.transform is not None:
+        if (
+            self._lazy_blocks is not None
+            or self.transform is not None
+            or type(self).__getitem__ is not FitsTableDataset.__getitem__
+        ):
             return [self[i] for i in indices]
         n = self._n_rows
         for i in indices:
@@ -1343,7 +1356,7 @@ class FitsTableIterableDataset(_LazyLocalPath, _EpochStream, IterableDataset[Any
 
     def _row_window(self) -> tuple[int, int] | None:
         """This slot's ``(start, stop)`` row window, or None for the whole table."""
-        rank, world_size = _resolve_rank_and_world_size(self.rank, self.world_size)
+        rank, world_size = self._part()
         worker_info = torch.utils.data.get_worker_info()
         worker_id = 0 if worker_info is None else worker_info.id
         num_workers = 1 if worker_info is None else worker_info.num_workers

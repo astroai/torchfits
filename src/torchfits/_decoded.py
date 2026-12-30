@@ -299,7 +299,7 @@ def ensure_derived(
             store.touch(dest)
             store.count("decoded_hits")
             if pin:
-                store.set_pinned(dest, True)
+                store.set_pinned_locked(dest, True)
             return dest, False
         if origin.local is None or not origin.local.is_file():
             raise FileNotFoundError(
@@ -955,7 +955,7 @@ def _index_of(path: Path | str, fd: int) -> BlocksIndex:
         )
     if index_offset + index_len > total:
         raise ValueError(f"{path}: blocks index lies past the end of the file")
-    raw = _posix.pread(fd, index_len, index_offset)
+    raw = _posix.pread_all(fd, index_len, index_offset)
     if zlib.crc32(raw) != crc:
         raise ValueError(f"{path}: blocks index fails its checksum")
     doc = json.loads(raw)
@@ -1244,7 +1244,7 @@ def resolve(
     *fetch(item)* returns a local path for a remote *item* whose raw entry is
     not cached (the dataset's own resolve, with its prefetch bookkeeping).
     """
-    memo_key = (item, layout, values, None if cache_dir is None else str(cache_dir))
+    memo_key = _memo_key(item, layout, values, cache_dir)
     hit = _resolve_memo.get(memo_key)
     if hit is not None:
         dest, watch, watch_stamp, dest_stamp = hit
@@ -1271,6 +1271,28 @@ def resolve(
         store.count("decoded_hits")
     _remember(memo_key, dest, origin, cache_dir)
     return dest
+
+
+def probably_derived(
+    item: str, layout: str, *, cache_dir: Path | None = None, values: str = "physical"
+) -> bool:
+    """Cheap hint that *item* has a derived entry, for what to fetch ahead."""
+    memo_key = _memo_key(item, layout, values, cache_dir)
+    if memo_key in _resolve_memo:
+        return True
+    origin = origin_of(item, cache_dir=cache_dir)
+    return derived_path(origin, layout, values, cache_dir).is_file()
+
+
+def _memo_key(
+    item: str, layout: str, values: str, cache_dir: Path | None
+) -> tuple[Any, ...]:
+    from torchfits._sources.objstore import server_env
+
+    # An object is on the server that the environment names, and a relative path in
+    # the current folder.
+    where = server_env(item) if "://" in item else os.path.abspath(item)
+    return item, layout, values, None if cache_dir is None else str(cache_dir), where
 
 
 # item -> (entry, watched file, its stamp, entry stamp): a warm read re-checks

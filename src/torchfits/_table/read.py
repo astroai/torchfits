@@ -6,6 +6,8 @@ import itertools
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
+from .._io_engine._hdu_lookup import table_path
+from .._io_engine.one_version import batches_of_one_version, of_one_version
 from .._io_engine.paths import (
     coerce_fits_path,
     guard_fits_path,
@@ -281,6 +283,7 @@ def _time_spec(spec: Any) -> Any:
     return resolved_spec(spec)
 
 
+@batches_of_one_version
 def scan(
     path: str,
     hdu: int | str = 1,
@@ -302,7 +305,7 @@ def scan(
 ) -> Iterator[Any]:
     # Eager guard: a generator body would defer this until first next().
     share_cpus_in_worker()
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     time_columns = _time_spec(time_columns)
     if time_columns is not None:
@@ -384,7 +387,7 @@ def scan(
 
     def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[Any]:
         return _scan_iter(
-            path,
+            path if windows is None else windows.path,
             hdu=hdu,
             columns=columns,
             row_slice=rows,
@@ -405,6 +408,7 @@ def scan(
     return run(row_slice)
 
 
+@of_one_version
 def read(
     path: str,
     hdu: int | str = 1,
@@ -426,7 +430,7 @@ def read(
     time_columns: TimeColumnsSpec = None,
 ) -> Any:
     share_cpus_in_worker()
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     time_columns = _time_spec(time_columns)
     if time_columns is not None:
@@ -554,6 +558,7 @@ def read(
     )
 
 
+@of_one_version
 def read_torch(
     path: str,
     hdu: int | str = 1,
@@ -603,7 +608,7 @@ def read_torch(
         from .utils import _normalize_row_slice
 
         start_row, num_rows = _normalize_row_slice(row_slice)
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     path, hdu = _localize_remote_table(
         path,
@@ -660,6 +665,7 @@ def read_torch(
     return shape_torch_columns(result, shapes)
 
 
+@batches_of_one_version
 def scan_torch(
     path: str,
     hdu: int | str = 1,
@@ -676,7 +682,7 @@ def scan_torch(
 ) -> Iterator[dict[str, Any]]:
     # Eager guard: a generator body would defer this until first next().
     share_cpus_in_worker()
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     guard_fits_path(path)
     _validate_scan_request(row_slice=row_slice, batch_size=batch_size, device=device)
     if where is not None:
@@ -705,7 +711,7 @@ def scan_torch(
 
     def run(rows: Optional[slice | tuple[int, int]]) -> Iterator[dict[str, Any]]:
         return _scan_torch_iter(
-            path,
+            path if windows is None else windows.path,
             hdu=hdu,
             columns=columns,
             row_slice=rows,
@@ -726,6 +732,7 @@ def scan_torch(
     return (shape_torch_columns(batch, shapes) for batch in batches)
 
 
+@of_one_version
 def reader(
     path: str,
     hdu: int | str = 1,
@@ -748,7 +755,7 @@ def reader(
     share_cpus_in_worker()
     pa = _require_pyarrow()
     backend = validate_table_backend(backend)
-    path = coerce_fits_path(path)
+    path = table_path(coerce_fits_path(path), hdu)
     time_columns = _time_spec(time_columns)
     time_header = _time_header(path, hdu) if time_columns is not None else None
     # A compressed table is decoded here, so the empty-result fallback below

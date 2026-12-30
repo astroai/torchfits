@@ -239,7 +239,7 @@ bool read_datatype_supported(int datatype) {
 
 // The byte ranges a handle reads next, told to its disk driver for as long as
 // this lives, so that its read-ahead windows (extern/patches/
-// cfitsio-4.7.0-readonly-read-ahead.patch) stop at their ends instead of
+// cfitsio-4.8.0-readonly-read-ahead.patch) stop at their ends instead of
 // reading on into bytes another thread's handle decodes, or past the HDU.
 // windows() is false for a handle that reads through stdio, another driver
 // or an environment CFITSIO: nothing to tell, and nothing worth computing.
@@ -486,7 +486,7 @@ bool try_parallel_read(fitsfile* fptr, int datatype, int naxis, const long* fpix
 // Tile encoding (the compute half of imcompress.c imcomp_compress_tile)
 // ---------------------------------------------------------------------------
 //
-// The functions below follow CFITSIO 4.7.0's imcomp_compress_tile() and
+// The functions below follow CFITSIO 4.8.0's imcomp_compress_tile() and
 // fits_write_compressed_img() branch for branch; they differ only in where the
 // compressed bytes go (a per-tile buffer here, the heap there). Small static
 // helpers of imcompress.c are reproduced verbatim in spirit. The parity tests
@@ -928,7 +928,7 @@ void prepare_and_encode(fitsfile* encoder_view, const TileGrid& grid, int64_t ro
 
 bool try_parallel_write(fitsfile* fptr, int datatype, LONGLONG first, LONGLONG nelements,
                         void* array, void* nulval, int* status) {
-#if CFITSIO_MAJOR == 4 && CFITSIO_MINOR == 7 && defined(TORCHFITS_CFITSIO_HAS_DISKFILE_FD)
+#if CFITSIO_MAJOR == 4 && CFITSIO_MINOR == 8 && defined(TORCHFITS_CFITSIO_HAS_DISKFILE_FD)
     if (*status > 0 || fptr == nullptr || fptr->Fptr == nullptr || array == nullptr) return false;
     // The caller's slot: tiles are stored from pool threads, which have none.
     ProgressSlot* const slot = t_progress_slot;

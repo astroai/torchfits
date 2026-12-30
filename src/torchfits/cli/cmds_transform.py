@@ -8,6 +8,7 @@ from typing import Any
 
 import torchfits
 from torchfits._errors import HDUNotFoundError
+from torchfits._io_engine.one_version import one_version
 from torchfits.hdu import Header
 
 from .common import (
@@ -117,7 +118,7 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
             "choices: " + ", ".join(CLI_TRANSFORM_NAMES)
         ),
     )
-    add_hdu_arg(parser, type=int, default=0, help="source HDU index")
+    add_hdu_arg(parser, type=int, help="source HDU index (default: the first image)")
     parser.add_argument("-o", "--out", default=None, help="output FITS path")
     parser.add_argument(
         "--out-dir",
@@ -149,12 +150,19 @@ def _build_transform(name_spec: str) -> tuple[str, Any]:
         raise UsageError(f"invalid {name} constructor: {exc}") from exc
 
 
+def _read_image(path: str, hdu: int | None) -> tuple[Any, Any]:
+    if hdu is not None:
+        return torchfits.read_tensor(path, hdu=hdu), torchfits.read_header(path, hdu)
+    # The first image: a compressed file begins with an HDU without data.
+    return torchfits.read(path, hdu="auto"), torchfits.read_header(path, "auto")
+
+
 def _transform_one(
     pair: tuple[str, str],
     *,
     name: str,
     transform: Any,
-    hdu: int,
+    hdu: int | None,
 ) -> None:
     import torch
 
@@ -162,14 +170,16 @@ def _transform_one(
 
     input_path, output_path = pair
     try:
-        tensor = torchfits.read_tensor(input_path, hdu=hdu)
+        tensor, header = one_version(input_path, lambda: _read_image(input_path, hdu))
         if not isinstance(tensor, torch.Tensor):
-            raise IoError(f"{input_path}:{hdu} read_tensor did not return a tensor")
+            raise IoError(f"{input_path}: there is no image")
+        if not tensor.numel():
+            where = "" if hdu is None else f" in HDU {hdu}"
+            raise IoError(f"{input_path}: no pixels{where}; name an image with -e")
         if not tensor.is_floating_point():
             # float32 holds every 8- and 16-bit integer, not int32 16777217.
             wide = tensor.element_size() > 2
             tensor = tensor.to(torch.float64 if wide else torch.float32)
-        header = torchfits.read_header(input_path, hdu)
         result = transform(tensor)
         if not isinstance(result, torch.Tensor):
             raise IoError(f"{name} did not return a tensor")
@@ -220,7 +230,7 @@ def run(args: argparse.Namespace) -> int:
             transform=transform
             if transform is not None
             else _build_transform(args.name)[1],
-            hdu=int(args.hdu),
+            hdu=args.hdu,
         ),
         file_jobs,
         torch_runtime=True,

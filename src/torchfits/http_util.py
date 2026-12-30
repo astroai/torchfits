@@ -12,15 +12,16 @@ CFITSIO-driver URLs (``http``/``https``/``ftp``) — CFITSIO resolves internally
 and its connections re-resolve after the check (residual TOCTOU). Public
 http(s)/ftp still go to CFITSIO; private/loopback stays blocked at the guard.
 The vendored CFITSIO http driver refuses redirects that leave the original
-host (``extern/patches/cfitsio-4.7.0-http-redirect-host.patch``) and only
+host (``extern/patches/cfitsio-4.8.0-http-redirect-host.patch``) and only
 treats an ``@`` inside the authority as a credentials separator
-(``cfitsio-4.7.0-http-userinfo-authority.patch``); libcurl
+(``cfitsio-4.8.0-http-userinfo-authority.patch``); libcurl
 (https/ftps) is not configured to follow redirects at all.
 """
 
 from __future__ import annotations
 
 from torchfits._errors import TorchFitsError
+from torchfits._posix import hold_over_fork
 import errno
 import http.client
 import ipaddress
@@ -339,7 +340,16 @@ def _connect_pinned(conn: Any) -> None:
         except OSError as exc:
             last = exc
     else:
-        raise OSError(f"failed to connect to {conn.host}: {last}") from last
+        message = f"failed to connect to {conn.host}: "
+        # The number of a refused or reset connection says that a retry can help. The
+        # system has tried a connection that timed out for long enough.
+        if (
+            last is not None
+            and last.errno is not None
+            and not isinstance(last, (TimeoutError, socket.gaierror))
+        ):
+            raise OSError(last.errno, f"{message}{last.strerror}") from last
+        raise OSError(f"{message}{last}") from last
     sys.audit("http.client.connect", conn, conn.host, conn.port)
     try:
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -706,7 +716,14 @@ class _ConnectionPool:
         self.addrs = addrs
         self._idle: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue()
 
-    def get(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    def get(
+        self, timeout: float, *, fresh: bool = False
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        """A connection, and whether it was idle. With *fresh*, after the server
+        had closed an idle one, it is new, and the other idle ones are dropped:
+        they are likely to be as old."""
+        if fresh:
+            self.close()
         try:
             idle = self._idle.get_nowait()
             idle.timeout = timeout
@@ -744,7 +761,7 @@ class _ConnectionPool:
                 return
 
 
-_pools_lock = threading.Lock()
+_pools_lock = hold_over_fork(threading.Lock())
 _pools: dict[tuple[Any, ...], _ConnectionPool] = {}
 
 
@@ -896,7 +913,7 @@ def http_open_keepalive(
         merged.update(headers)
     merged.setdefault("User-Agent", "torchfits")
     for attempt in (0, 1):
-        conn, reused = pool.get(wait)
+        conn, reused = pool.get(wait, fresh=attempt > 0)
         try:
             conn.request("GET", target, headers=merged)
             _quickack(conn)

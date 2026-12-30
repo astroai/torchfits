@@ -39,6 +39,26 @@ def is_tensor(value: Any) -> bool:
     return torch is not None and isinstance(value, torch.Tensor)
 
 
+def plain_tensor(tensor: Any) -> Any:
+    """*tensor* without its autograd graph, and with its values in memory.
+
+    PyTorch keeps the sign of some tensors in a flag (``x.conj()``,
+    ``x.conj().imag``): their memory holds the numbers with the other sign, and
+    whoever reads it, as every writer does, would store those.
+    """
+    return tensor.detach().resolve_conj().resolve_neg()
+
+
+def plain_cells(values: Any) -> Any:
+    """*values*, with :func:`plain_tensor` of its tensors if it is a list with one
+    that keeps its sign in a flag: NumPy refuses to read those."""
+    if type(values) in (list, tuple) and any(
+        is_tensor(cell) and (cell.is_neg() or cell.is_conj()) for cell in values
+    ):
+        return [plain_tensor(cell) if is_tensor(cell) else cell for cell in values]
+    return values
+
+
 def dtype_name(value: Any) -> str:
     """Element type of a tensor or numpy array: ``"int16"``, ``"float32"``...
 

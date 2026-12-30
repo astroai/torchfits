@@ -9,6 +9,7 @@ from torch import Tensor
 
 
 from .._errors import ColumnExistsError, FITSFileNotFoundError, UnknownColumnError
+from .._native_arrays import plain_tensor
 from ._repr import render_html_table
 from .header import Header, naxis2_row_count
 
@@ -38,7 +39,9 @@ def _is_sequence_cell(value: Any) -> bool:
     return isinstance(value, (list, tuple)) or hasattr(value, "ndim")
 
 
-def _predicate_array(value: Any, text: bool = True) -> Any:
+def _predicate_array(
+    value: Any, text: bool = True, width_of_texts: Optional[int] = None
+) -> Any:
     """The array a ``where`` predicate may compare a column against.
 
     Returns ``None`` when the grammar has nothing to compare: a vector (TDIM)
@@ -46,7 +49,8 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
     scalars. A packed FITS string column is a ``(rows, width)`` uint8 tensor,
     which ``pyarrow.array`` rejects, so it is decoded to text and a predicate
     sees the same strings the file holds. ``text=False`` (the header says the
-    column is not a string, e.g. ``2B``) keeps a uint8 column as bytes.
+    column is not a string, e.g. ``2B``) keeps a uint8 column as bytes;
+    *width_of_texts* is its ``fits_schema.text_width``.
     """
     import numpy as np
 
@@ -55,14 +59,14 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
             return None
         return np.asarray(value, dtype=object)
     if isinstance(value, torch.Tensor):
-        tensor = value.detach()
+        tensor = plain_tensor(value)
         if tensor.device.type != "cpu":
             tensor = tensor.cpu()
         if text and tensor.dtype == torch.uint8 and tensor.dim() == 2:
             from .._string_decode import decode_byte_tensor
 
             return np.asarray(
-                decode_byte_tensor(tensor, encoding="ascii", strip=True),
+                decode_byte_tensor(tensor, strip=True, width_of_texts=width_of_texts),
                 dtype=object,
             )
         arr: Any = tensor.numpy()
@@ -72,7 +76,9 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
             from .._string_decode import decode_byte_tensor
 
             return np.asarray(
-                decode_byte_tensor(torch.as_tensor(arr), encoding="ascii", strip=True),
+                decode_byte_tensor(
+                    torch.as_tensor(arr), strip=True, width_of_texts=width_of_texts
+                ),
                 dtype=object,
             )
     if arr.ndim == 2 and arr.shape[1] == 1:
@@ -80,6 +86,59 @@ def _predicate_array(value: Any, text: bool = True) -> Any:
     if arr.ndim > 1:
         return None
     return arr
+
+
+def _that_fit(name: str, values: Any, kind: str) -> Any:
+    """``values`` as an array of the type ``kind``. A ValueError if the column with this
+    type cannot hold one of them. Floating-point numbers are rounded."""
+    import numpy as np
+
+    from .._int_codes import CODE_DTYPE, OFFSET_CONVENTION, shifted_range
+    from .._table._mutation_coerce import _exact_int_list
+
+    if isinstance(values, np.ma.MaskedArray) and np.ma.getmaskarray(values).any():
+        raise TypeError(
+            f"Column '{name}' holds {kind}; got a masked array, in which a value is "
+            "missing"
+        )
+    # NumPy alone makes float64 of [2**63, 1].
+    given = np.asarray(_exact_int_list(values))
+    if given.dtype.name == kind:
+        return given.astype(kind)  # torch does not take NumPy's "longlong"
+    if given.dtype.kind not in "biufc":
+        raise TypeError(
+            f"Column '{name}' holds {kind}; got {given.dtype.name} values, or a "
+            "missing one"
+        )
+    fits: Any
+    if kind == "bool":
+        fits = (given == 0) | (given == 1)
+    elif given.dtype.kind == "c" and not kind.startswith("complex"):
+        fits = np.zeros(given.shape, dtype=bool)
+    elif kind.startswith(("float", "complex")):
+        with np.errstate(over="ignore"):
+            rounded = given.astype(kind)
+        fits = np.isfinite(rounded) | ~np.isfinite(given)
+    else:
+        code_of = {name: code for code, name in CODE_DTYPE.items()}
+        code, offset = OFFSET_CONVENTION.get(kind) or (code_of[kind], 0)
+        low, high = shifted_range(code, offset)
+        if given.dtype.kind == "f":
+            # Both limits are exact: the higher one is a power of two.
+            exact = given.astype(np.float64)
+            fits = (exact >= low) & (exact < float(high + 1))
+            fits &= exact == np.trunc(exact)
+        elif not given.size or low <= int(given.min()) and int(given.max()) <= high:
+            fits = np.ones(given.shape, dtype=bool)
+        else:
+            fits = (given.astype(np.float64) >= low) & (given <= high)
+    if not bool(fits.all()):
+        wrong = given.reshape(-1)[~fits.reshape(-1)]
+        raise ValueError(
+            f"Column '{name}' holds {kind}: {len(wrong)} of the new values do not fit, "
+            f"such as {wrong[:1].tolist()[0]!r}"
+        )
+    return given.astype(kind)
 
 
 class TableDataAccessor:
@@ -300,12 +359,14 @@ class TableHDU:
 
         # Numpy-free decode via shared helper.
         from .._string_decode import DecodeSpec, decode_byte_tensor
+        from ..fits_schema import text_widths
 
         return decode_byte_tensor(
             value,
             encoding=DecodeSpec(encoding, decode_errors),
             strip=strip,
             column=name,
+            width_of_texts=text_widths(self.header, {name}).get(name),
         )
 
     # ⚡ Bolt: Cache row count extraction to prevent scanning all column tensors
@@ -399,7 +460,11 @@ class TableHDU:
             return self
 
         from .._where import parse_where_expression, where_columns_from_ast
-        from ..fits_schema import column_null_sentinel_map, iter_table_columns
+        from ..fits_schema import (
+            column_null_sentinel_map,
+            iter_table_columns,
+            text_width,
+        )
 
         # Compare what table.read(where=...) compares: only the named
         # columns (a complex column elsewhere has no Arrow type), a uint8
@@ -427,7 +492,8 @@ class TableHDU:
                 continue
             col = described.get(str(name))
             text = col is None or col.tform_info.is_string
-            comparable = _predicate_array(value, text=text)
+            width = None if col is None else text_width(col.tform, col.tdim)
+            comparable = _predicate_array(value, text=text, width_of_texts=width)
             if comparable is not None:
                 eval_locals[str(name)] = comparable
 
@@ -536,10 +602,19 @@ class TableHDU:
         import numpy as np
 
         if isinstance(old_value, torch.Tensor):
-            if not isinstance(new_value, torch.Tensor):
-                new_value = torch.as_tensor(
-                    np.asarray(new_value), dtype=old_value.dtype
-                )
+            kind = str(old_value.dtype).removeprefix("torch.")
+            if not isinstance(new_value, torch.Tensor) or (
+                new_value.dtype != old_value.dtype
+            ):
+                if isinstance(new_value, torch.Tensor):
+                    if new_value.dtype == torch.bfloat16:
+                        new_value = new_value.float()  # NumPy does not know the type
+                    new_value = (
+                        new_value.detach().cpu().resolve_conj().resolve_neg().numpy()
+                    )
+                if kind == "bfloat16":
+                    kind = "float32"
+                new_value = torch.as_tensor(_that_fit(name, new_value, kind))
             if old_value.device.type != new_value.device.type:
                 new_value = new_value.to(old_value.device)
 
@@ -568,7 +643,17 @@ class TableHDU:
             return torch.cat([old_value, new_value.to(dtype=old_value.dtype)], dim=0)
 
         if isinstance(old_value, np.ndarray):
-            new_arr = np.asarray(new_value, dtype=old_value.dtype)
+            if isinstance(new_value, torch.Tensor):
+                new_value = (
+                    new_value.detach().cpu().resolve_conj().resolve_neg().numpy()
+                )
+            if old_value.dtype.kind in "biufc":
+                new_arr = _that_fit(name, new_value, old_value.dtype.name)
+            elif old_value.dtype.kind in "SU":
+                # As wide as the longest of all.
+                new_arr = np.asarray(new_value, dtype=old_value.dtype.kind)
+            else:
+                new_arr = np.asarray(new_value, dtype=old_value.dtype)
             old_arr = old_value
             if old_arr.ndim == 0:
                 old_arr = old_arr.reshape(1)
@@ -845,6 +930,9 @@ class TableHDU:
             if hasattr(self, "_raw_data")
             else self.to_tensor_dict()
         )
+        from ..fits_schema import text_widths
+
+        widths = text_widths(self.header)
         for name in self.string_columns:
             value = payload.get(name)
             if (
@@ -854,8 +942,14 @@ class TableHDU:
             ):
                 from .._string_decode import decode_byte_tensor
 
+                # (The blanks at the end belong to the last of several texts:
+                # without them the column got too narrow for its TDIM.)
                 payload[name] = decode_byte_tensor(
-                    value, encoding="ascii", strip=True, column=name
+                    value,
+                    encoding="ascii",
+                    strip=name not in widths,
+                    column=name,
+                    width_of_texts=widths.get(name),
                 )
 
         from .._io_engine._write_helpers import _fold_key_comments

@@ -12,31 +12,57 @@ A string (``A``) column's ``TDIM = '(w,a,b)'`` describes an ``(b, a)``
 array of strings of ``w`` characters each: with ``shape_cells=True`` it reads
 as nested lists of strings (Arrow) or a ``(nrows, b, a, w)`` ``uint8`` tensor,
 and an ``(nrows, b, a)`` array of strings is written as ``TFORM = 'n A'`` with
-that ``TDIM``. Without ``shape_cells`` it stays one string per row.
+that ``TDIM``. Without ``shape_cells`` it stays one string per row, with each
+of the strings filled up with blanks to its ``w`` characters.
 """
 
 from __future__ import annotations
 
 import math
-import re
 from typing import Any, Mapping, Optional
 
 from .. import fits_schema
+from ..fits_schema import parse_tdim
 
-_TDIM_RE = re.compile(r"^\s*\(\s*(\d+(?:\s*,\s*\d+)*)\s*\)\s*$")
+
+def _plain_type(pa: Any, typ: Any) -> Any:
+    """The Arrow type of the values that *typ* stands for: *typ* itself if it is
+    no dictionary, run, view or binary value of a fixed size, also in its lists."""
+    of = pa.types
+    if of.is_dictionary(typ) or of.is_run_end_encoded(typ):
+        return _plain_type(pa, typ.value_type)
+    if of.is_string_view(typ):
+        return pa.large_string()
+    if of.is_binary_view(typ):
+        return pa.large_binary()
+    if of.is_fixed_size_binary(typ):
+        return pa.binary()
+    if not (of.is_list(typ) or of.is_large_list(typ) or of.is_fixed_size_list(typ)):
+        return typ
+    inner = _plain_type(pa, typ.value_type)
+    if inner == typ.value_type:
+        return typ
+    if of.is_fixed_size_list(typ):
+        return pa.list_(inner, typ.list_size)
+    return pa.large_list(inner) if of.is_large_list(typ) else pa.list_(inner)
 
 
-def parse_tdim(tdim: Any) -> Optional[tuple[int, ...]]:
-    """``'(a,b,c)'`` -> ``(a, b, c)`` (FITS order), or None when malformed."""
-    if tdim is None:
-        return None
-    match = _TDIM_RE.match(str(tdim))
-    if match is None:
-        return None
-    dims = tuple(int(part) for part in match.group(1).split(","))
-    if any(dim <= 0 for dim in dims):
-        return None
-    return dims
+def plain_arrow(pa: Any, column: Any) -> Any:
+    """An Arrow array or chunked array as the values it stands for.
+
+    ``to_numpy`` of categories (a dictionary) gives the last one for a null, and
+    the writers knew no runs and no views."""
+    wanted = _plain_type(pa, column.type)
+    if wanted == column.type:
+        return column
+    if pa.types.is_dictionary(column.type) or not pa.types.is_nested(column.type):
+        if not pa.types.is_run_end_encoded(column.type):
+            return column.cast(wanted)
+    chunks = getattr(column, "chunks", [column])
+    plain = [pa.array(chunk.to_pylist(), type=wanted) for chunk in chunks]
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array(plain, type=wanted)
+    return plain[0]
 
 
 def tdim_for_cell_shape(shape: tuple[int, ...]) -> str:
@@ -158,6 +184,22 @@ def _decode_binary_array(pa: Any, arr: Any, encoding: str, strip: bool) -> Any:
     return _decode_uint8_matrix_to_arrow(
         pa, _uint8_rows(pa, arr, width), encoding, strip
     )
+
+
+def fill_texts(matrix: Any, width: int) -> Any:
+    """*matrix*, a row of bytes for each cell, with every text of *width* bytes
+    filled up with blanks from its first NUL on.
+
+    A NUL ends a text (FITS 4.0, 7.3.3.1). Astropy and fitsio pad with it, and
+    the first one ended the whole cell.
+    """
+    import numpy as np
+
+    texts = matrix.reshape(-1, width)
+    ended = np.logical_or.accumulate(texts == 0, axis=1)
+    if not ended.any():
+        return matrix
+    return np.where(ended, np.uint8(32), texts).reshape(matrix.shape)
 
 
 def _nested_type(pa: Any, value_type: Any, shape: tuple[int, ...]) -> Any:
@@ -342,6 +384,8 @@ def flatten_string_cells(
 
     if _ndim(value) < 2:
         return value, None
+    if isinstance(value, np.ma.MaskedArray):
+        value = value.filled("")  # a null text is blank, not what the mask hides
     arr = np.asarray(value)
     if arr.dtype.kind == "O":
         # A missing (None) element is a blank one, not the text 'None'.
@@ -383,6 +427,28 @@ def flatten_string_cells(
     joined = padded.view(f"{kind}{width * count}").reshape(nrows)
     tdim = "(" + ",".join(str(d) for d in (width, *reversed(shape))) + ")"
     return joined, tdim
+
+
+def replacement_texts(
+    name: str, value: Any, tform: str, tdim: Any
+) -> tuple[Any, Optional[str], str]:
+    """``(values, TDIM, TFORM)`` for string cells that replace those of a
+    character column: the column's own ``TFORM`` and ``TDIM`` when the array
+    has as many texts in a cell and they fit, else those it is written with.
+    ``(value, None, tform)`` for any other value or column.
+
+    The new ``TDIM`` was stored under the old ``TFORM``, which cut wider
+    texts, and readers ignored a ``TDIM`` of more than it."""
+    info = fits_schema.parse_tform(tform)
+    if _ndim(value) < 2 or not _is_string_array(value) or info.code != "A" or info.vla:
+        return value, None, tform
+    if tdim is not None:
+        try:
+            return (*flatten_string_cells(name, value, tdim), tform)
+        except ValueError:
+            pass  # another number of texts, or wider ones
+    joined, own = flatten_string_cells(name, value)
+    return joined, own, f"{_string_width(joined)}A"
 
 
 def flatten_cells(name: str, value: Any, dim: Any = None) -> tuple[Any, Optional[str]]:
@@ -442,13 +508,14 @@ def shape_cells_for_write(
 
 def _string_cells_dim(name: str, value: Any, meta: Mapping[str, Any]) -> Optional[str]:
     """The ``dim`` that fits string cells *value* (``(nrows, *cell)``) to
-    the ``rA`` format of schema entry *meta* when the elements at their
-    declared width do not fit it: ``r // prod(cell)`` characters each, the
-    width every element then gets; None when they fit, or without such a
+    the ``rA`` format of schema entry *meta* when it does not have as many
+    characters as the elements at their declared width: ``r // prod(cell)``
+    characters each, the width every element then gets; None without such a
     format. Elements longer than that raise ``ValueError``, as numeric cells
     the format's repeat does not hold do: the cells were written with a
     TDIM wider than the format (``(4,2)`` under ``4A``), so every element
-    past the first was lost."""
+    past the first was lost. Under a TDIM of less than the format, a later
+    batch (``table.writer``) had no room for its longer texts."""
     import numpy as np
 
     fmt = meta.get("format", meta.get("tform"))
@@ -460,7 +527,7 @@ def _string_cells_dim(name: str, value: Any, meta: Mapping[str, Any]) -> Optiona
     arr = np.asarray(value)
     shape = tuple(int(d) for d in arr.shape[1:])
     count = math.prod(shape)
-    if count == 0 or info.repeat >= count * _string_width(arr):
+    if count == 0 or info.repeat == count * _string_width(arr):
         return None
     each = info.repeat // count
     if arr.dtype.kind == "O":

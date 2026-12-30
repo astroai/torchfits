@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Tuple, cast
+from collections.abc import Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any, Optional, Tuple, cast
 
 from ..header_parser import _parse_fits_number
 from .header import Header
@@ -11,6 +13,8 @@ from .header import Header
 if TYPE_CHECKING:
     import torch
     from torch import Tensor
+
+    from .hdu_list import _LazyFileHandle
 
 
 def _torch() -> Any:
@@ -218,18 +222,36 @@ class DataView:
         file_handle: Any,
         hdu_index: int,
         header: Any = None,
+        opened: Optional[_LazyFileHandle] = None,
     ):
-        self._handle = file_handle
-        self._index = hdu_index
+        self._first_handle = file_handle
+        self._first_index = hdu_index
         self._header = header
+        # The file of the HDUList that has this HDU, in place of a handle.
+        self._opened = opened
+
+    @property
+    def _handle(self) -> Any:
+        return self._first_handle if self._opened is None else self._opened.get()
+
+    @property
+    def _index(self) -> int:
+        """The number that this HDU has in its file now."""
+        first = self._first_index
+        return first if self._opened is None else self._opened.place(first)
+
+    def _read(self, work: Callable[[], Any]) -> Any:
+        if self._opened is None:
+            return work()
+        return self._opened.read(self._first_index, work, by_name=False)
 
     @property
     def shape(self) -> Tuple[int, ...]:
-        return tuple(self._handle.get_shape(self._index))
+        return tuple(self._read(lambda: self._handle.get_shape(self._index)))
 
     @property
     def dtype(self) -> torch.dtype:
-        bitpix = self._handle.get_dtype(self._index)
+        bitpix = self._read(lambda: self._handle.get_dtype(self._index))
         if bitpix_to_dtype(bitpix) is None:
             return _dtype("float32")
         return _dtype(decoded_kind(bitpix, self._header))
@@ -244,7 +266,14 @@ class DataView:
         correct; the kept axis is what makes one code path serve both. Use
         ``torchfits.read`` when numpy-style indexing semantics are wanted.
         """
-        shape = self.shape
+        if self._opened is None:
+            return self._cut(slice_spec)
+        cut = partial(self._cut, slice_spec)
+        return self._opened.read(self._first_index, cut, by_name=False)
+
+    def _cut(self, slice_spec: Any) -> Tensor:
+        handle, index = self._handle, self._index
+        shape = tuple(handle.get_shape(index))
         if not shape:
             raise ValueError("The HDU has no data (NAXIS = 0): nothing to read")
         if len(shape) == 1:
@@ -259,7 +288,7 @@ class DataView:
             if slice_spec is Ellipsis:
                 slice_spec = slice(None)
             x1, x2 = _normalize_index(slice_spec, shape[0])
-            return cast("Tensor", self._handle.read_subset(self._index, x1, 0, x2, 1))
+            return cast("Tensor", handle.read_subset(index, x1, 0, x2, 1))
 
         if slice_spec is Ellipsis:
             slice_spec = (slice(None), slice(None))
@@ -278,4 +307,4 @@ class DataView:
         y1, y2 = _normalize_index(slice_spec[0], shape[-2])
         x1, x2 = _normalize_index(slice_spec[1], shape[-1])
 
-        return cast("Tensor", self._handle.read_subset(self._index, x1, y1, x2, y2))
+        return cast("Tensor", handle.read_subset(index, x1, y1, x2, y2))

@@ -43,7 +43,7 @@ torchfits setkey science.fits -k OBJECT --value "NGC 1234"
 torchfits setkey science.fits --rename OLDNAME=NEWNAME
 
 # Remote peeking (HTTP/HTTPS/VOSpace)
-torchfits probe https://example.edu/survey/image.fits --header-bytes 5760
+torchfits probe https://example.edu/survey/image.fits
 ```
 
 ---
@@ -366,7 +366,7 @@ The preview (in every output format) is strict JSON:
 
 ### `cutout`
 
-Extracts a sub-region from an image HDU and writes it to a new FITS file. The output header is a copy of the source header with the reference pixel moved to the cutout origin: `CRPIX1` / `CRPIX2` (and alternate-WCS `CRPIX1a` / `CRPIX2a`) are shifted by the cutout's offset in both coordinate formats, so the stamp stays on the sky. Other WCS cards are copied unchanged, except that a section with a step or a reversed axis (`[1:200:2,-*]`) has CFITSIO rescale or flip `CDELTn` / `CDi_j` and the reference pixel to match, as `imcopy` does. `DATAMIN` / `DATAMAX` describe the full source image and are dropped.
+Extracts a sub-region from an image HDU and writes it to a new FITS file. The output header is a copy of the source header with the reference pixel moved to the cutout origin: `CRPIX1` / `CRPIX2` (and alternate-WCS `CRPIX1a` / `CRPIX2a`) are shifted by the cutout's offset in both coordinate formats, so the stamp stays on the sky. An image with world coordinates and no `CRPIXn` gets one, as a missing one means 0. Other WCS cards are copied unchanged, except that a section with a step or a reversed axis (`[1:200:2,-*]`) also changes `CDELTn`, `CDi_j`, `PCi_j` and the polynomials of SIP to match. Lookup tables (`CPDISn`, `D2IMDISn`) and `LTV` / `LTM` cards are not changed. `DATAMIN` / `DATAMAX` describe the full source image and are dropped.
 
 Supports two coordinate formats:
 
@@ -448,6 +448,11 @@ error (exit `2`) naming the file and column; project common columns with
 (EXTNAME, column cards, other keywords) from the first input and streams the
 stored rows like a single-input convert; it does not accept variable-length
 (`P`/`Q`) columns from several inputs (convert to Parquet or Arrow instead).
+The columns must mean the same in all inputs. Another unit (`TUNITn`), another
+time scale or reference date, or another place on the sky of the pixels of an
+event list (also by a rotation, a matrix or `RADESYS`), or of the pixels in its
+cells, is a usage error (exit 2) that names the column: bring the tables to the
+same first, or leave the column out with `--columns`.
 `--row-slice` takes a single input.
 
 `--to fits` (or a `.fits` OUTPUT) copies the table HDU in its stored form:
@@ -762,6 +767,8 @@ from the shell. Supported names are `AffineTransform`, `ArcsinhStretch`,
 `MinMaxNormalize`, `PercentileClipNormalize`, `RobustNormalize`, `SigmaClip`,
 `SigmaNormalize`, `SqrtStretch`, and `ZScaleNormalize`. Constructor values after `:` are parsed as booleans,
 integers, floats, or strings; duplicate and unknown names are usage errors.
+Without `-e`, the first image of the file is taken; an image without pixels is an
+error.
 
 ```bash
 # Apply Arcsinh stretch
@@ -900,7 +907,7 @@ A local probe is the same as [`info`](#info). A remote probe reads the primary
 header only and reports one record per URL: `SIMPLE`, `BITPIX`, `NAXIS`,
 `NAXIS1` / `NAXIS2` and the source (`http` or `vos`). Local paths and URLs
 cannot be mixed in one command (exit `2`).
-`--hdu` is local-only. `--header-bytes` (default `5760`, two header blocks)
+`--hdu` is local-only. `--header-bytes` (default `115200`, room for 1,440 cards)
 and `--timeout` (default 30 seconds) are remote-only;
 `--header-bytes` must be between 2880 and 16777216. A remote response that does
 not contain a complete FITS header ending in an `END` card within that limit is
@@ -910,8 +917,8 @@ an I/O error rather than a partial result.
 # Probe local file
 torchfits probe science.fits
 
-# Peek at remote HTTP header (fetches only 5760 header bytes)
-torchfits probe https://example.edu/survey/galaxy.fits --header-bytes 5760 --timeout 15 -f json
+# Peek at a remote HTTP header (fetches at most 115,200 bytes)
+torchfits probe https://example.edu/survey/galaxy.fits --timeout 15 -f json
 
 # Probe CADC VOSpace URI
 torchfits probe vos:username/data/sample.fits

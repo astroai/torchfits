@@ -27,7 +27,7 @@ from typing import Any, Callable, Sequence
 
 import torch
 
-from .base import FITSTransform, _to_input_dtype
+from .base import FITSTransform, _same_bits, _to_input_dtype
 from .helpers import _ThreadedAttr, _finite
 from .state import Payload, get_flux
 
@@ -258,7 +258,9 @@ def _gather_fields(
     for key, t in fields.items():
         flat = _flat(t, flux, bshape, key, name)
         idx = index.to(t.device).unsqueeze(1).expand(flat.shape[0], flat.shape[1], -1)
-        out[key] = torch.gather(flat, 2, idx).reshape(*t.shape[:-2], *out_hw)
+        bits = _same_bits(flat)
+        moved = torch.gather(bits, 2, idx).reshape(*t.shape[:-2], *out_hw)
+        out[key] = moved if bits is flat else moved.view(t.dtype)
     return out
 
 
@@ -542,7 +544,9 @@ class RandomCutout(_RandomAugment):
             hw = flat.shape[-1]
             r = regions.reshape(n, 1, hw)
             fill = torch.full((), value, dtype=t.dtype, device=t.device)
-            return torch.where(r, fill, flat).reshape(t.shape)
+            bits = _same_bits(flat)
+            cut = torch.where(r, _same_bits(fill), bits).reshape(t.shape)
+            return cut if bits is flat else cut.view(t.dtype)
 
         out = dict(fields)
         flux_value = flux

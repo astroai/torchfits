@@ -1149,6 +1149,50 @@ void write_header_card_list(fitsfile* fptr, nb::handle cards) {
     }
 }
 
+namespace {
+
+// *key* as its card spells it: with HIERARCH before a name that is no plain
+// keyword. The long string routines of CFITSIO want it so: they look at the last
+// character of a short name only, and take 'A.B' for a plain one.
+std::string card_name(const std::string& key) {
+    int invalid = 0;
+    fits_write_errmark();
+    const bool plain = key.size() <= 8 && fits_test_keyword(key.c_str(), &invalid) <= 0;
+    fits_clear_errmark();
+    if (plain || key.compare(0, 9, "HIERARCH ") == 0 || key.compare(0, 9, "hierarch ") == 0) {
+        return key;
+    }
+    return "HIERARCH " + key;
+}
+
+// Columns a card has for a quoted string, its two quotes included: the card
+// of fits_make_key() without the space CFITSIO puts before the '=' of a
+// HIERARCH card where there is room.
+long string_value_room(const std::string& key) {
+    const std::string name = card_name(key);
+    return 80 - std::max<long>(static_cast<long>(name.size()), 8) - 2;
+}
+
+// The columns *text* takes on a card with its quotes: each quote in it is
+// written twice. More than string_value_room() needs CONTINUE cards, whose
+// first card must hold 8 characters, the least CFITSIO writes.
+bool string_needs_continue(const std::string& key, const std::string& text) {
+    const long quoted =
+        2 + static_cast<long>(text.size()) +
+        static_cast<long>(std::count(text.begin(), text.end(), '\''));
+    const long room = string_value_room(key);
+    if (quoted <= room) return false;
+    if (room < 10) {
+        const std::string message = "header keyword '" + key + "' leaves no room for its text (" +
+                                    std::to_string(text.size()) +
+                                    " characters): use a shorter name";
+        throw nb::value_error(message.c_str());
+    }
+    return true;
+}
+
+}  // namespace
+
 void update_header_value(fitsfile* fptr, const std::string& key, nb::handle value,
                          const char* comment, int* status, bool append) {
     switch (fits_header_value_type(value)) {
@@ -1170,13 +1214,13 @@ void update_header_value(fitsfile* fptr, const std::string& key, nb::handle valu
         }
         case TSTRING: {
             std::string val = d::require_fits_ascii(nb::cast<std::string>(value), "header value");
-            if (val.size() > 68) {
-                // fits_update_key truncates at 68 chars silently;
-                // fits_update_key_longstr splits into CONTINUE cards.
+            if (string_needs_continue(key, val)) {
+                // fits_update_key cuts the text at the end of the card without
+                // an error; fits_update_key_longstr goes on in CONTINUE cards.
                 if (append) {
-                    fits_write_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                    fits_write_key_longstr(fptr, card_name(key).c_str(), val.c_str(), comment, status);
                 } else {
-                    fits_update_key_longstr(fptr, key.c_str(), val.c_str(), comment, status);
+                    fits_update_key_longstr(fptr, card_name(key).c_str(), val.c_str(), comment, status);
                 }
                 // Declare the convention (fitsverify warns without it), once.
                 if (*status == 0) {
@@ -1262,7 +1306,12 @@ void validate_header_values(nb::dict header) {
         if (card_type == TSTRING) {
             // Same check the writer performs before choosing fits_update_key vs
             // fits_update_key_longstr, so a non-ASCII value is rejected here.
-            d::require_fits_ascii(nb::cast<std::string>(item.second), "header value");
+            const std::string text =
+                d::require_fits_ascii(nb::cast<std::string>(item.second), "header value");
+            std::string upper = header_key;
+            std::transform(upper.begin(), upper.end(), upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (upper != "HISTORY" && upper != "COMMENT") string_needs_continue(header_key, text);
         }
     }
 }

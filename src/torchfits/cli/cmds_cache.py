@@ -229,7 +229,7 @@ def _entry_json(info: Any) -> dict[str, Any]:
 
 
 def run_ls(args: argparse.Namespace) -> int:
-    entries = sorted(_entries(args), key=lambda e: e.last_used, reverse=True)
+    entries = sorted(_entries(args), key=lambda e: e.age_key, reverse=True)
     if args.json:
         print(json.dumps([_entry_json(e) for e in entries], indent=2))
         return EXIT_OK
@@ -422,7 +422,8 @@ def _parse_duration(text: str) -> float:
 
 
 def _clean_leftovers(root: Path, dry_run: bool) -> int:
-    """Stale partials (> 1 day, unlocked) and sidecars without an entry."""
+    """Stale partials (> 1 day, unlocked) and sidecars without an entry. Other files are
+    not ours: the folder can be one of the user (``stage --to``)."""
     from torchfits import _cache_store as store
 
     removed = 0
@@ -434,11 +435,15 @@ def _clean_leftovers(root: Path, dry_run: bool) -> int:
     names = {item.name for item in items}
     for item in items:
         name = item.name
-        stale_partial = (
-            ".partial" in name
-            and not name.startswith(".")
-            and item.stat(follow_symlinks=False).st_mtime < cutoff
-        )
+        if not store.begins_like_an_entry(name.removeprefix(".")):
+            continue
+        if name.endswith(".partial.meta") and name.removesuffix(".meta") in names:
+            continue  # it stays and goes with its partial
+        try:
+            is_old = item.stat(follow_symlinks=False).st_mtime < cutoff
+        except OSError:
+            continue  # another process has removed it
+        stale_partial = ".partial" in name and not name.startswith(".") and is_old
         orphan_sidecar = (
             name.startswith(".") and name.endswith(".json") and name[1:-5] not in names
         )
@@ -447,7 +452,7 @@ def _clean_leftovers(root: Path, dry_run: bool) -> int:
             name.startswith(".")
             and ".json." in name
             and name.endswith(".tmp")
-            and item.stat(follow_symlinks=False).st_mtime < cutoff
+            and is_old
         )
         if not (stale_partial or orphan_sidecar or stale_sidecar_tmp):
             continue
@@ -457,16 +462,23 @@ def _clean_leftovers(root: Path, dry_run: bool) -> int:
             # two-part suffix (.decoded.fits, .phys.tfblocks).
             keep = 3 if parts[1] in ("decoded", "phys", "stored") else 2
             entry = root / ".".join(parts[:keep])
-            fd = store._try_entry_lock(entry)
-            if fd is None:
+        else:
+            entry = root / name[1 : name.rindex(".json")]
+        # Whoever fills an entry has its lock, and can write the sidecar first.
+        fd = store._try_entry_lock(entry)
+        if fd is None:
+            continue
+        try:
+            if orphan_sidecar and entry.exists():  # it came in the meantime
                 continue
+            removed += 1
+            print(f"{'would remove' if dry_run else 'removed'} {item.path}")
+            if not dry_run:
+                Path(item.path).unlink(missing_ok=True)
+                if stale_partial:
+                    Path(item.path + ".meta").unlink(missing_ok=True)
+        finally:
             store._release(fd)
-        removed += 1
-        print(f"{'would remove' if dry_run else 'removed'} {item.path}")
-        if not dry_run:
-            Path(item.path).unlink(missing_ok=True)
-            if stale_partial:
-                Path(item.path + ".meta").unlink(missing_ok=True)
     return removed
 
 
@@ -515,10 +527,10 @@ def run_prune(args: argparse.Namespace) -> int:
             label = info.uri or info.path.name
             if args.dry_run:
                 print(f"would remove {label} ({_human(info.size)})")
-            elif store.remove_entry(info.path):
+            elif store.remove_entry(info.path, unless_pinned=True):
                 print(f"removed {label} ({_human(info.size)})")
             else:
-                print(f"busy, kept {label}")
+                print(f"kept {label}: it is in use, or pinned by now")
     return EXIT_OK
 
 

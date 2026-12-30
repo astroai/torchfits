@@ -28,7 +28,14 @@ from .._int_codes import (
     leaves,
     shifted_range,
 )
-from .._native_arrays import LazyModule, dtype_name, is_floating, is_tensor, numel
+from .._native_arrays import (
+    LazyModule,
+    dtype_name,
+    is_floating,
+    is_tensor,
+    numel,
+    plain_tensor,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -40,9 +47,13 @@ else:
     torch = LazyModule("torch")
 
 from ..fits_schema import (
+    text_width,
+    tform_of_texts,
     _ASCII_INTEGER_TNULL_RE,
-    _COLUMN_CARD_RE,
+    ColumnCard,
     _free_column_name,
+    column_card,
+    columns_with_axes,
     _tfields_count,
     ascii_field_range,
     parse_tform,
@@ -71,6 +82,7 @@ from ._caller_offset import (
 from ._blank_code import blank_as_stored_code
 from .._errors import TorchFitsError, _ColumnKindError
 from .quantize import (
+    _caller_stacklevel,
     parse_image_quantize_spec,
     parse_table_quantize_spec,
     quantize_int16_robust,
@@ -403,12 +415,13 @@ def _without_unfit_column_cards(
     # keyword, the later one's (written_values).
     tnulls: Dict[int, Any] = {}
     dropped = set()
+    with_axes = columns_with_axes(header.keys())
     for key, value in header.items():
-        card = _column_annotation(key)
+        card = _column_annotation(key, with_axes)
         if card is None:
             continue
-        key_u, _, index = card
-        if index > ncols:
+        key_u, (index, *_) = card
+        if max(card[1]) > ncols:
             dropped.add(key_u)
         elif key_u == f"TDIM{index}":
             tdims[key_u] = value
@@ -425,7 +438,7 @@ def _without_unfit_column_cards(
             dropped |= unfit
     if not tdims and not dropped and not integers:
         return header
-    from .._table._cell_shape import parse_tdim
+    from ..fits_schema import parse_tdim
 
     for index, (name, value) in enumerate(data.items(), start=1):
         key = f"TDIM{index}"
@@ -803,17 +816,17 @@ _DERIVED_COLUMN_STEMS = frozenset(("TTYPE", "TFORM", "TSCAL", "TZERO", "TBCOL"))
 
 
 @functools.lru_cache(maxsize=4096)
-def _column_annotation(key: Any) -> Optional[tuple[str, str, int]]:
-    """``(KEY, stem, n)`` of a card that annotates table column *n*, else
-    None (``fits_schema._COLUMN_CARD_RE``, the derived stems left out).
+def _column_annotation(
+    key: Any, with_axes: frozenset[int]
+) -> Optional[tuple[str, tuple[int, ...]]]:
+    """``(KEY, (n,))`` of a card that annotates table column *n*, ``(KEY, (n, k))`` if
+    two of them, else None (``fits_schema.column_card``, the derived stems left out).
     Cached: every table write with a header asks for each of its keys."""
     key_u = written_key_name(key)
-    if key_u[:1] != "T":
+    about = column_card(key_u, with_axes)
+    if about is None or about.stem in _DERIVED_COLUMN_STEMS:
         return None
-    match = _COLUMN_CARD_RE.match(key_u)
-    if match is None or match.group(1) in _DERIVED_COLUMN_STEMS:
-        return None
-    return key_u, match.group(1), int(match.group(2))
+    return key_u, about.columns
 
 
 def _parse_binary_tform(tform: Any) -> Optional[tuple[int, str, str]]:
@@ -912,6 +925,7 @@ def _preserved_table_tform_cards(
                 *(f"TTYPE{i}" for i in range(1, ncols + 1)),
                 *(f"TFORM{i}" for i in range(1, ncols + 1)),
                 *(f"ZFORM{i}" for i in range(1, ncols + 1)),
+                *(f"TDIM{i}" for i in range(1, ncols + 1)),
             }
         ),
     )
@@ -920,14 +934,16 @@ def _preserved_table_tform_cards(
     # ZFORMn: its TFORMn ('1QB(36)') described no column's cells.
     form = _column_form_key(given)
     by_index: Dict[int, list[str]] = {}
+    with_axes = columns_with_axes(src.keys())
     for key in src.keys():
-        card = _column_annotation(key)
+        card = _column_annotation(key, with_axes)
         if card is None:
             continue
-        if card[2] > ncols:
+        if max(card[1]) > ncols:
             stale.add(card[0])
         else:
-            by_index.setdefault(card[2], []).append(card[0])
+            for index in card[1]:
+                by_index.setdefault(index, []).append(card[0])
 
     for i, (name, value) in enumerate(prepared_data.items(), start=1):
         source_name = given.get(f"TTYPE{i}")
@@ -958,8 +974,9 @@ def _preserved_table_tform_cards(
                     # relabels a layout, so the caller lays them down as
                     # fixed-width strings (_char_matrices_as_strings).
                     keep = True
-                    if not s_rest and s_repeat > 0:
-                        formats[str(name)] = str(tform).strip()
+                    layout = _character_format(tform, given.get(f"TDIM{i}"))
+                    if layout is not None and s_repeat > 0:
+                        formats[str(name)] = layout
                 elif (
                     ascii_source
                     and s_code == "A"
@@ -977,7 +994,12 @@ def _preserved_table_tform_cards(
                     formats[str(name)] = str(tform).strip()
             elif kind == "vla":
                 rest = s_rest.strip().upper()
-                if s_code in ("P", "Q") and s_repeat in (0, 1) and rest[:1] == d_code:
+                if (text := _text_of_any_length(tform)) and d_code == "B":
+                    # They are read as lists of bytes. The writer decides between 'P'
+                    # and 'Q', and says how long the longest one is.
+                    formats[str(name)] = text
+                    same_cells = True
+                elif s_code in ("P", "Q") and s_repeat in (0, 1) and rest[:1] == d_code:
                     bound = rest[1:].strip()
                     if bound == "" or bound == f"({d_repeat})":
                         # The same cells. A 'Q' TFORM is the writer's to
@@ -1019,8 +1041,13 @@ def _char_matrices_as_strings(
     file stored its strings as byte vectors. The writer takes printable
     ASCII only (NUL padding ends a cell): a matrix holding other bytes stays
     one and loses its format (it is laid down as 'wB', its bytes kept).
+    A format such as '12A4' (``fits_schema.tform_of_texts``) is a cell of
+    several texts, each with its own padding: they are filled up with blanks,
+    and the format comes back as '12A'.
     """
     import numpy as np
+
+    from .._table._cell_shape import fill_texts
 
     data = dict(prepared_data)
     kept = dict(formats)
@@ -1034,9 +1061,16 @@ def _char_matrices_as_strings(
             or getattr(value, "ndim", 0) != 2
         ):
             continue
-        arr = value.detach().cpu().numpy() if is_tensor(value) else np.asarray(value)
+        arr = (
+            plain_tensor(value).cpu().numpy() if is_tensor(value) else np.asarray(value)
+        )
         if arr.dtype != np.uint8:
             continue
+        each = text_width(tform)
+        if each is not None:
+            kept[name] = f"{parsed[0]}A"
+            if arr.shape[1] % each == 0:
+                arr = fill_texts(arr, each)
         # A cell ends at its last non-NUL byte; the NULs after it are padding.
         text = np.flip(
             np.logical_or.accumulate(np.flip(arr != 0, axis=1), axis=1), axis=1
@@ -1053,13 +1087,16 @@ def _char_matrices_as_strings(
 _CHARACTER_TFORM_RE = re.compile(r"\s*(\d*)\s*[Aa](\d*)\s*")
 
 
-def _character_width(tform: Any) -> Optional[int]:
-    """The width of a fixed character format, a binary ``wA`` or an ASCII
-    ``Aw``; None for any other format."""
+def _character_format(tform: Any, tdim: Any = None) -> Optional[str]:
+    """A fixed character format, a binary ``wA`` or an ASCII ``Aw``, as ``wA``,
+    or as ``12A4`` for texts of 4 characters (``fits_schema.tform_of_texts``);
+    None for any other format."""
     match = None if tform is None else _CHARACTER_TFORM_RE.fullmatch(str(tform))
-    if match is None or (match.group(1) and match.group(2)):
+    if match is None:
         return None
-    return int(match.group(1) or match.group(2) or 1)
+    if match.group(1) and match.group(2):
+        return None if text_width(tform, tdim) is None else tform_of_texts(tform, tdim)
+    return tform_of_texts(f"{int(match.group(1) or match.group(2) or 1)}A", tdim)
 
 
 def text_bytes_for_format(value: Any, tform: Any) -> Any:
@@ -1068,10 +1105,71 @@ def text_bytes_for_format(value: Any, tform: Any) -> Any:
     writes and row mutations take it; else *value*."""
     if getattr(value, "ndim", 0) != 2 or dtype_name(value) != "uint8":
         return value
-    width = _character_width(tform)
-    if width is None:
+    layout = _character_format(tform)
+    if layout is None:
         return value
-    return _char_matrices_as_strings({"v": value}, {"v": f"{width}A"})[0]["v"]
+    return _char_matrices_as_strings({"v": value}, {"v": layout})[0]["v"]
+
+
+_LONG_TEXT_TFORM_RE = re.compile(r"\s*[01]?\s*([PQ])\s*A\s*(\(.*)?", re.IGNORECASE)
+
+
+def _text_of_any_length(tform: Any) -> str | None:
+    """``PA`` or ``QA`` for the TFORM of a column whose texts lie in the heap."""
+    match = None if tform is None else _LONG_TEXT_TFORM_RE.fullmatch(str(tform))
+    return None if match is None else f"{match.group(1).upper()}A"
+
+
+def _cells_of_any_length(tform: Any) -> str | None:
+    """``PE`` or ``QJ`` for the TFORM of a column whose cells lie in the heap."""
+    if tform is None:
+        return None
+    match = re.match(r"\s*[01]?([PQ][A-Z])", str(tform), re.IGNORECASE)
+    return None if match is None else match[1].upper()
+
+
+def is_character_codes(cell: Any) -> bool:
+    """Whether a cell has the bytes of a text. One without any has any type."""
+    import numpy as np
+
+    if isinstance(cell, np.ndarray) or is_tensor(cell):
+        return cell.ndim == 1 and (len(cell) == 0 or dtype_name(cell) == "uint8")
+    return False
+
+
+def long_texts(
+    table_dict: Dict[str, Any], schema: Any, header: Any
+) -> tuple[Dict[str, Any], Dict[str, str]]:
+    """``(data, {name: "PA"})`` for the columns with a list of bytes in each row, as text
+    of any length is read, that have no format in the *schema* and are text by their
+    ``TFORMn`` in *header* (aligned to the columns). In a table without rows, only the
+    header knows what the cells of a list would be, also if they are numbers."""
+    numbers = {
+        number: str(name)
+        for number, (name, value) in enumerate(table_dict.items(), 1)
+        if isinstance(value, (list, tuple))
+        or getattr(getattr(value, "dtype", None), "kind", "") == "O"
+    }
+    if not numbers or not header:
+        return table_dict, {}
+    keys = frozenset(f"TFORM{number}" for number in numbers)
+    cards = written_values(_as_card_header(header), keys)
+    data, formats = table_dict, {}
+    for number, name in numbers.items():
+        value, tform = table_dict.get(name), cards.get(f"TFORM{number}")
+        text = _text_of_any_length(tform)
+        if value is None:
+            continue
+        if text is None and not len(value):
+            text = _cells_of_any_length(tform)
+        if text is None or _schema_format((schema or {}).get(name)) is not None:
+            continue
+        if not len(value):
+            value = []
+        if all(map(is_character_codes, value)):
+            data = {**data, name: value}
+            formats[name] = text
+    return data, formats
 
 
 def text_byte_formats(
@@ -1093,14 +1191,21 @@ def text_byte_formats(
             candidates[index] = str(name)
     if not candidates:
         return {}
-    keys = frozenset(f"TFORM{index}" for index in candidates)
+    keys = frozenset(
+        f"{key}{index}" for key in ("TFORM", "TDIM") for index in candidates
+    )
     cards = written_values(_as_card_header(header), keys) if header else {}
     formats: Dict[str, str] = {}
     for index, name in candidates.items():
-        fmt = _schema_format((schema or {}).get(name))
-        width = _character_width(cards.get(f"TFORM{index}") if fmt is None else fmt)
-        if width is not None:
-            formats[names[index - 1]] = f"{width}A"
+        meta = (schema or {}).get(name)
+        fmt = _schema_format(meta)
+        dim = (meta.get("dim") or meta.get("tdim")) if isinstance(meta, dict) else None
+        layout = _character_format(
+            cards.get(f"TFORM{index}") if fmt is None else fmt,
+            dim or cards.get(f"TDIM{index}"),
+        )
+        if layout is not None:
+            formats[names[index - 1]] = layout
     return formats
 
 
@@ -1281,9 +1386,10 @@ def _host_tensor_for_fits_write(tensor: Tensor) -> Tensor:
         import numpy as np
 
         return np.ascontiguousarray(tensor)  # type: ignore[return-value]
-    if tensor.device.type != "cpu":
-        tensor = tensor.detach().cpu()
-    return tensor.contiguous()
+    plain: Tensor = plain_tensor(tensor)
+    if plain.device.type != "cpu":
+        plain = plain.cpu()
+    return plain.contiguous()
 
 
 def _element_nulls(pa: Any, column: Any) -> bool:
@@ -1299,6 +1405,49 @@ def _element_nulls(pa: Any, column: Any) -> bool:
         if arr.null_count:
             return True
     return False
+
+
+def refuse_rounded_lists(name: Any, column: Any) -> None:
+    """``ValueError`` for a list column of Arrow, polars or pandas (Arrow
+    types) whose integers its nulls would round: ``to_numpy`` gives float64
+    for a list with a null, NaN for the null. Any other *column* is left."""
+    dtype = getattr(column, "dtype", None)
+    if type(dtype).__name__ in ("List", "Array") and hasattr(column, "to_arrow"):
+        try:
+            column = column.to_arrow()  # polars
+        except ImportError:
+            return  # no pyarrow
+    elif getattr(dtype, "pyarrow_dtype", None) is not None:
+        column = column.array.__arrow_array__()  # pandas
+    if type(column).__module__.split(".")[0] != "pyarrow":
+        return
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    values, nulls = column, False
+    while pa.types.is_fixed_size_list(values.type) or (
+        pa.types.is_list(values.type) or pa.types.is_large_list(values.type)
+    ):
+        # A null list of any length has no values; one of a fixed length has NaN.
+        fixed = pa.types.is_fixed_size_list(values.type)
+        nulls = nulls or (fixed and values.null_count > 0)
+        values = pc.list_flatten(values)
+    if values is column or not pa.types.is_integer(values.type):
+        return
+    if (nulls or values.null_count) and values.type.bit_width == 64:
+        found = pc.min_max(values).as_py()
+        for wide in (found["max"], found["min"]):
+            if wide is not None and abs(wide) > 2**53:
+                raise _rounded_cells_error(name, wide)
+
+
+def _rounded_cells_error(name: Any, wide: int) -> ValueError:
+    return ValueError(
+        f"column {name!r}: an integer variable-length cell with a null "
+        f"is written as float64, the null as NaN, and float64 does not "
+        f"hold {wide}; write the cell without its null, or cells of one "
+        "length as a NumPy masked array"
+    )
 
 
 def _arrow_column_values(column: Any, field: Any = None, name: Any = None) -> Any:
@@ -1321,11 +1470,13 @@ def _arrow_column_values(column: Any, field: Any = None, name: Any = None) -> An
         arrow_metadata_cells,
         arrow_unnest,
         flat_slots,
+        plain_arrow,
     )
 
     try:
         import pyarrow as pa
 
+        column = plain_arrow(pa, column)
         inner = column.type
         levels = []
         while pa.types.is_fixed_size_list(inner) or pa.types.is_list(inner):
@@ -1364,6 +1515,7 @@ def _arrow_column_values(column: Any, field: Any = None, name: Any = None) -> An
             return _masked_arrow_integers(pa, column)
     except ImportError:
         pass
+    refuse_rounded_lists(field.name if field is not None else name, column)
     return arrow_metadata_cells(_arrow_flat_column_values(column), field)
 
 
@@ -1591,6 +1743,8 @@ def _normalize_table_input(data: Any) -> Any:
         }
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         _refuse_duplicate_names(list(data.columns))
+        for col in data.columns:
+            refuse_rounded_lists(col, data[col])
     # Polars DataFrame
     if hasattr(data, "columns") and hasattr(data, "to_dict"):
         try:
@@ -1633,6 +1787,7 @@ def _dict_column(value: Any, name: Any = None) -> Any:
             return _arrow_column_values(value, name=name)
         return value
     if package in ("pandas", "polars") and type(value).__name__ == "Series":
+        refuse_rounded_lists(name, value)
         return _frame_column(value)
     if package == "pandas":
         import pandas as pd
@@ -1641,6 +1796,8 @@ def _dict_column(value: Any, name: Any = None) -> Any:
             # pd.array(..., dtype="Int64") and the like: as a Series of it
             # (every writer but table.writer refused one).
             return _frame_column(pd.Series(value, copy=False))
+    if isinstance(value, list):
+        return _without_masked_constants(value)
     return value
 
 
@@ -1651,12 +1808,22 @@ def _frame_column(series: Any) -> Any:
     import numpy as np
 
     masked = _masked_frame_column(series)
+    if masked is None and str(getattr(series, "dtype", "")) == "category":
+        masked = _masked_categories(series)
     if masked is not None:
         return masked
     no_rows = _frame_empty_list_cells(series)
     if no_rows is not None:
         return no_rows
     dtype = getattr(series, "dtype", None)
+    if (type(dtype).__name__ == "Array" and "Boolean" in str(dtype)) or (
+        type(dtype).__name__ == "List" and series.null_count() == len(series)
+    ):
+        # polars cells of booleans, and lists: with nulls only they became texts.
+        try:
+            return _dict_column(series.to_arrow(), series.name)
+        except ImportError:
+            pass  # no pyarrow
     if str(dtype) == "Null":
         # A polars column of nulls only: None cells, as an Arrow null
         # column's (to_numpy gave float32 NaN, a '1E' column, where
@@ -1679,6 +1846,20 @@ def _frame_column(series: Any) -> Any:
         return values  # no nulls: a plain bool array
     nulls = [_is_null(v) for v in values]
     return logical_nulls([not m and bool(v) for v, m in zip(values, nulls)], nulls)
+
+
+def _masked_categories(series: Any) -> Any:
+    """A pandas column of categories that are integers, with missing cells, as a NumPy
+    masked array, None for any other. ``to_numpy`` gives ``float64``, which has not
+    every integer beyond 2**53."""
+    import numpy as np
+
+    kinds, codes = series.cat.categories, np.asarray(series.cat.codes)
+    dtype = getattr(kinds.dtype, "numpy_dtype", kinds.dtype)
+    missing = codes < 0
+    if not len(kinds) or getattr(dtype, "kind", "") not in "iu" or not missing.any():
+        return None
+    return np.ma.MaskedArray(kinds.to_numpy(dtype=dtype)[codes], mask=missing)
 
 
 def _masked_frame_column(series: Any) -> Any:
@@ -1834,7 +2015,7 @@ def _without_float_blank(header: Any) -> Any:
             "dropped BLANK from the header of a floating-point image: FITS "
             "allows BLANK only on integer images (NaN marks undefined pixels)",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
     return _without_cards(header, ("BLANK",))
 
@@ -2023,6 +2204,13 @@ def _is_header_only_image_hdu(hdu: Any, header: Any = None) -> bool:
             "header-only HDU"
         )
     return True
+
+
+def _reads_as_no_axes(hdu: Any, data: Any) -> bool:
+    """True for *data* read from a file-backed HDU with ``NAXIS = 0``, the
+    usual primary of a file with extensions: the empty array it reads as was
+    written as ``NAXIS = 1``, ``NAXIS1 = 0``."""
+    return hdu._data is None and 0 in data.shape and hdu.header.get("NAXIS") == 0
 
 
 def _header_only_hdu_dict(header: Any, *, native: bool = False) -> Dict[str, Any]:
@@ -2351,9 +2539,9 @@ def _decode_col_string(x: Any) -> str:
 
 
 def _is_null(value: Any) -> bool:
-    """A null cell or element: ``None``, ``pandas.NA``, or a float NaN (how
-    pandas marks a missing value in an object column)."""
-    if value is None or type(value).__name__ == "NAType":
+    """A null cell or element: ``None``, ``pandas.NA``, ``numpy.ma.masked``, or
+    a float NaN (how pandas marks a missing value in an object column)."""
+    if value is None or type(value).__name__ in ("NAType", "MaskedConstant"):
         return True
     return isinstance(value, float) and value != value  # np.float64 too
 
@@ -2486,11 +2674,32 @@ def null_element_cells(name: str, cells: Any, *, booleans: bool = False) -> Any:
         raise _variable_logical_nulls_error(name)
     if out is None:
         return cells
+    if any(map(_has_complex, out)):
+        # Among complex cells a null is NaN in both parts, also in a cell of
+        # nulls only or of real numbers.
+        for index, cell in enumerate(cells):
+            filled = out[index]
+            if filled is not cell and filled.dtype.kind == "f":
+                dtype = np.result_type(filled.dtype, np.complex64)
+                out[index] = real_as_complex(filled, dtype)
     if isinstance(cells, np.ndarray):
         array = np.empty(len(out), dtype=object)
         array[:] = out
         return array
     return out
+
+
+def _has_complex(cell: Any) -> bool:
+    """Whether a cell (a list, tuple, array or tensor) has complex numbers."""
+    import numpy as np
+
+    if is_tensor(cell):
+        return bool(cell.is_complex())
+    if isinstance(cell, np.ndarray) and cell.dtype != np.object_:
+        return bool(cell.dtype.kind == "c")
+    if not isinstance(cell, (list, tuple, np.ndarray)):
+        return False
+    return any(isinstance(x, (complex, np.complexfloating)) for x in cell)
 
 
 _LOGICAL_CELL = object()  # a cell of booleans with a null (null_element_cells)
@@ -2566,11 +2775,7 @@ def _nan_cell(name: str, data: Any, mask: Any) -> Any:
         values = data[~mask]
         if values.size and (int(values.max()) > 2**53 or int(values.min()) < -(2**53)):
             wide = next(int(v) for v in values if abs(int(v)) > 2**53)
-            raise ValueError(
-                f"column {name!r}: an integer variable-length cell with a null "
-                f"is written as float64, the null as NaN, and float64 does not "
-                f"hold {wide}; write the cell without its null"
-            )
+            raise _rounded_cells_error(name, wide)
         out = data.astype(np.float64)
     else:
         out = data.astype(data.dtype, copy=True)
@@ -2594,6 +2799,11 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
         return carried.astype(np.uint8).ravel(), item.shape, bool(mask.any()), True
     if isinstance(item, np.ndarray) and item.dtype == np.bool_:
         return item.astype(np.uint8).ravel(), item.shape, False, item.size > 0
+    if type(item) is np.ndarray and item.dtype.kind in "iuf" and item.size:
+        # An array of numbers can have millions: do not walk through them.
+        if item.dtype.kind != "f" or not np.isnan(item).all():
+            return None
+        return np.full(item.size, 2, dtype=np.uint8), item.shape, True, False
     codes: list[int] = []
     has_null = has_bool = False
 
@@ -2603,10 +2813,13 @@ def _logical_cell(item: Any) -> tuple[Any, tuple[int, ...], bool, bool] | None:
             # An element of an array cell: a masked one is a null.
             node = None if node is np.ma.masked else node[()]
         if isinstance(node, (list, tuple, np.ndarray)):
-            shapes = {walk(child) for child in node}
-            if len(shapes) > 1 or None in shapes:
-                return None
-            inner = shapes.pop() if shapes else ()
+            inner: tuple[int, ...] | None = None
+            for child in node:
+                shape = walk(child)
+                # Stop at the first number: an array can have millions.
+                if shape is None or (inner is not None and shape != inner):
+                    return None
+                inner = shape
             return (len(node), *(inner or ()))
         if isinstance(node, (bool, np.bool_)):
             codes.append(int(node))
@@ -2709,6 +2922,17 @@ def encode_logical_nulls(table_dict: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def unwritable_columns_error(data: Dict[str, Any]) -> ValueError:
+    """The error for a table that :func:`_can_use_cpp_table_writer` refuses."""
+    names = [n for n, v in data.items() if not _can_use_cpp_table_writer({n: v})]
+    which = f"cannot write column {names[0]!r}: " if names else ""
+    return ValueError(
+        f"{which}tables have CFITSIO-native column types, which are numbers, "
+        "booleans, strings, and lists of numbers or booleans (a variable-length "
+        "column); convert dates, objects and structured values before writing"
+    )
+
+
 def _can_use_cpp_table_writer(table_dict: Dict[str, Any]) -> bool:
     """Return True when all table columns can use the fast C++ writer.
 
@@ -2788,7 +3012,7 @@ def _normalize_vla_item(item: Any) -> np.ndarray:
     import numpy as np
 
     if is_tensor(item):
-        t = item.detach()
+        t = plain_tensor(item)
         if t.device.type != "cpu":
             t = t.cpu()
         if t.dim() == 0:
@@ -2916,6 +3140,23 @@ def _uniform_numpy_cells(cells: Any) -> Any:
     return np.dtype(object) if shared is None else shared
 
 
+def _typed_by_empty_cells(value: Any, cells: List[Any]) -> Any:
+    """*value*, whose *cells* are arrays or tensors of one dtype or None: when
+    no cell has a value and the first is None, an empty array for each. The
+    native writer lays such a column out by its first cell, and None gives
+    ``1PE``: a uint64 column of Arrow lost its type, and rows appended to it
+    were rounded."""
+    import numpy as np
+
+    if not cells or cells[0] is not None:
+        return value
+    typed = [cell for cell in cells if cell is not None]
+    if not typed or any(numel(cell) for cell in typed):
+        return value
+    dtype = _cell_dtype(typed[0])
+    return [np.empty(0, dtype=dtype) for _ in cells]
+
+
 def _typed_cells(name: str, value: Any) -> Any:
     """The cells of variable-length column *value* (a list, tuple or 1-D
     object array with an array, tensor, list or tuple cell) as 1-D arrays of
@@ -2938,8 +3179,9 @@ def _typed_cells(name: str, value: Any) -> Any:
 
     items = list(value)
     if _uniform_numpy_cells(items) is not None:
-        return value  # the common case, kept to one cheap pass
-    filled = null_element_cells(name, items)
+        # the common case, kept to one cheap pass
+        return _typed_by_empty_cells(value, items)
+    given, filled = items, null_element_cells(name, items)
     if filled is not items:
         value = items = filled
     numbers: List[Any] = []
@@ -2965,7 +3207,7 @@ def _typed_cells(name: str, value: Any) -> Any:
             flat = False
         dtypes.append(dtype)
     if flat:
-        return value
+        return _typed_by_empty_cells(value, items)
     number_dtype = None  # the dtype the Python numbers are typed to
     if numbers:
         try:
@@ -2989,7 +3231,7 @@ def _typed_cells(name: str, value: Any) -> Any:
             cells.append(None)
             continue
         if is_tensor(cell):
-            cell = cell.detach().cpu().numpy()
+            cell = plain_tensor(cell).cpu().numpy()
         # Python numbers as typed together: alone, NumPy makes [1, 2**64 - 1]
         # float64 (stored as [1, 0]) and [1.5, 2**64] an object array.
         number = isinstance(cell, (list, tuple, bool, int, float, complex))
@@ -3002,6 +3244,13 @@ def _typed_cells(name: str, value: Any) -> Any:
         if arr.ndim > 1:
             raise cell_shape_error(name, index, arr.shape)
         cells.append(arr.reshape(-1))
+    if filled is not given and common == np.float64:
+        # The nulls of other cells make float64 of the integers of this one.
+        for cell in cells:
+            if cell is not None and cell.dtype.kind in "iu" and cell.size:
+                for wide in (int(cell.max()), int(cell.min())):
+                    if abs(wide) > 2**53:
+                        raise _rounded_cells_error(name, wide)
     if common.kind in "fc" and all(dtype.kind in "biu" for dtype in dtypes):
         common = _exact_cells_dtype(name, [c for c in cells if c is not None])
     try:
@@ -3135,7 +3384,7 @@ def _convention_storage(value: Any) -> tuple[Any, str, int] | None:
     code, offset = convention
     if is_tensor(value):
         stored = getattr(torch, CODE_DTYPE[code])
-        return value.detach().contiguous().view(stored) ^ -offset, code, offset
+        return plain_tensor(value).contiguous().view(stored) ^ -offset, code, offset
     dtype = np.dtype(CODE_DTYPE[code])
     raw = np.ascontiguousarray(value).view(dtype) ^ dtype.type(-offset)
     return raw, code, offset
@@ -3154,7 +3403,7 @@ def _ascii_signed_integer_column(name: str, value: Any) -> Any | None:
     if storage is None or storage[0] == dtype:
         return None
     if is_tensor(value):
-        value = value.detach().cpu().numpy()
+        value = plain_tensor(value).cpu().numpy()
     # No uint64 value past int64 reaches here: _check_ascii_table_columns
     # refuses those past ASCII_INT_EXACT.
     return value.astype(storage[0])
@@ -3354,7 +3603,7 @@ def _string_column_width(value: Any) -> Optional[int]:
 
 
 def _warn_clipped_string_columns(
-    data: Dict[str, Any], schema: Optional[Dict[str, Any]], *, stacklevel: int = 3
+    data: Dict[str, Any], schema: Optional[Dict[str, Any]]
 ) -> None:
     """Warn when a string value is longer than its column's schema width.
 
@@ -3395,7 +3644,7 @@ def _warn_clipped_string_columns(
                 f"{clipped} value(s) were silently clipped to fit. "
                 "Shorten values or widen the column to silence.",
                 RuntimeWarning,
-                stacklevel=stacklevel,
+                stacklevel=_caller_stacklevel(),
             )
 
 
@@ -3637,6 +3886,8 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
         items = list(value)
     else:
         return value
+    if (rest := _without_masked_constants(items)) is not items:
+        items = value = rest
     if not _may_mark_nulls(items) or _has_array_cells(items):
         return value
     text = _null_marked_text(items)
@@ -3666,6 +3917,16 @@ def null_marked_column(value: Any, name: Optional[str] = None) -> Any:
     if data.dtype.kind not in "iufc":
         return value
     return np.ma.MaskedArray(data, mask=np.asarray(nulls, dtype=bool))
+
+
+def _without_masked_constants(items: list[Any]) -> list[Any]:
+    """*items* with None for each ``numpy.ma.masked``, which ``list()`` of a
+    masked array has: NumPy makes NaN of it, and rounds the integers beside it."""
+    import numpy as np
+
+    if np.ma.core.MaskedConstant not in set(map(type, items)):
+        return items
+    return [None if x is np.ma.masked else x for x in items]
 
 
 def _may_mark_nulls(items: list[Any]) -> bool:
@@ -4115,7 +4376,7 @@ def vla_value_cells(value: Any, *, rows: bool = True) -> Optional[List[Any]]:
         if value.dim() not in (1, 2):
             return None
         try:
-            value = value.detach().cpu().numpy()
+            value = plain_tensor(value).cpu().numpy()
         except TypeError:  # a dtype NumPy has not (bfloat16)
             return None
     elif not isinstance(value, np.ndarray) or value.dtype == np.object_:
@@ -4137,6 +4398,17 @@ def vla_value_cells(value: Any, *, rows: bool = True) -> Optional[List[Any]]:
     return [None if null else data[i : i + 1] for i, null in enumerate(mask)]
 
 
+def real_as_complex(values: Any, dtype: Any) -> Any:
+    """Real array *values* in complex *dtype*, its NaN the complex null
+    (:func:`null_float`)."""
+    import numpy as np
+
+    out = values.astype(dtype)
+    if values.dtype.kind == "f":
+        out[np.isnan(values)] = null_float(dtype)
+    return out
+
+
 def _complex_cells(value: Any, code: str) -> Any:
     """The cells of a complex variable-length column (*code* ``C`` or
     ``M``) in its complex dtype: a real cell's values with a zero imaginary
@@ -4151,16 +4423,13 @@ def _complex_cells(value: Any, code: str) -> Any:
             return None
         if is_tensor(cell):
             try:
-                cell = cell.detach().cpu().numpy()
+                cell = plain_tensor(cell).cpu().numpy()
             except TypeError:
                 return cell
         arr = np.asarray(cell)
         if arr.dtype.kind not in "iufc" or arr.dtype == dtype:
             return cell
-        out = arr.astype(dtype)
-        if arr.dtype.kind == "f":
-            out[np.isnan(arr)] = null_float(dtype)
-        return out
+        return real_as_complex(arr, dtype)
 
     if is_tensor(value) or (
         isinstance(value, np.ndarray) and value.dtype != np.object_
@@ -4178,18 +4447,29 @@ def _complex_cells(value: Any, code: str) -> Any:
 
 
 def _stacked_cells(value: Any) -> Any:
-    """Cells of one shape, none of them null, as one ``(rows, ...)`` array;
-    None when *value* is not such cells."""
+    """Cells of one shape as one ``(rows, ...)`` array, masked where a cell
+    of numbers is null; None when *value* is not such cells."""
     import numpy as np
 
     items = _kind_items(value)
     if not items:
         return None
+    # The native writer wrote a null cell as zeros.
+    nulls = [cell is None or type(cell).__name__ == "NAType" for cell in items]
+    if any(nulls):
+        valid = _stacked_cells([c for c, null in zip(items, nulls) if not null])
+        if valid is None or valid.dtype.kind not in "iufc":
+            return None
+        mask = np.asarray(nulls)
+        stacked = np.zeros((len(items), *valid.shape[1:]), valid.dtype)
+        stacked[~mask] = valid
+        rows = np.broadcast_to(mask.reshape(-1, *[1] * (valid.ndim - 1)), stacked.shape)
+        return np.ma.MaskedArray(stacked, mask=rows)
     cells = []
     for cell in items:
         if is_tensor(cell):
             try:
-                cell = cell.detach().cpu().numpy()
+                cell = plain_tensor(cell).cpu().numpy()
             except TypeError:
                 return None
         elif not isinstance(cell, np.ndarray):
@@ -4330,7 +4610,7 @@ def _complex_format_values(
             if value.is_complex():
                 marked: Any = None if target_complex else value
             elif target_complex:
-                marked = value.detach().cpu().numpy()
+                marked = plain_tensor(value).cpu().numpy()
             else:
                 continue
         else:
@@ -4395,7 +4675,7 @@ def _integer_format_nulls(
         if is_tensor(value):
             if not value.is_floating_point():
                 continue
-            data = value.detach().cpu().numpy()
+            data = plain_tensor(value).cpu().numpy()
         elif isinstance(value, np.ndarray) and value.dtype.kind == "f":
             data = value
         else:
@@ -4479,7 +4759,6 @@ def _check_integer_payload(
 
     from ..fits_schema import parse_tform
     from .._table._int_checks import _check_numeric_coercion, _check_vla_integers
-    from .quantize import _caller_stacklevel
 
     info = parse_tform(str(tform))
     code = (info.code or "").upper()
@@ -4529,7 +4808,6 @@ def _check_integer_payload(
             arr,
             str(tform),
             ascii_table=ascii_table,
-            stacklevel=_caller_stacklevel() + 1,
         )
     except ValueError as exc:
         if shifted is None:
@@ -4565,7 +4843,7 @@ def _numpy_cell(cell: Any) -> Any:
     import numpy as np
 
     if is_tensor(cell):
-        return np.asarray(cell.detach().cpu().numpy())
+        return np.asarray(plain_tensor(cell).cpu().numpy())
     return np.asarray(cell)
 
 
@@ -4647,7 +4925,7 @@ def _ascii_null_cells(
             mask = np.ma.getmaskarray(value)
             data = np.asarray(value.data)
         elif is_tensor(value):
-            data = value.detach().cpu().numpy()
+            data = plain_tensor(value).cpu().numpy()
         elif isinstance(value, np.ndarray):
             data = value
         elif isinstance(value, (list, tuple)) and not _has_array_cells(value):
@@ -4854,7 +5132,7 @@ def _past_ascii_int_exact(value: Any) -> bool:
     if is_tensor(value):
         if value.dtype not in (torch.int64, torch.uint64):
             return False
-        value = value.detach().cpu().numpy()
+        value = plain_tensor(value).cpu().numpy()
     if value.dtype.kind not in "iu" or value.dtype.itemsize < 8 or not value.size:
         return False
     return int(value.max()) > ASCII_INT_EXACT or int(value.min()) < -ASCII_INT_EXACT
@@ -4879,7 +5157,7 @@ def _ascii_table_header(header: Any) -> Any:
         f"dropped {', '.join(str(k) for k in stale)} from the header: ASCII "
         "tables have no TDIM (cell shape) keywords",
         UserWarning,
-        stacklevel=3,
+        stacklevel=_caller_stacklevel(),
     )
     out = Header(header)
     for key in stale:
@@ -4915,6 +5193,39 @@ def _schema_scaled(meta: Dict[str, Any], zero: Optional[int]) -> bool:
     return meta.get("bzero") is not None and zero is None
 
 
+def _floating_storage(
+    name: str, value: Any, tform: Any, zero: Optional[int]
+) -> Optional[_Storage]:
+    """int8 / uint16 / uint32 / uint64 values, or variable-length cells of
+    those, under a floating-point TFORM: the values themselves, as those of
+    any other integer dtype (:func:`scaled_storage`). An offset costs their
+    last digits: of uint64 values stored as ``value - 2**63``, 3 read back as
+    0. Under a schema's own *zero*, ``value - zero`` is stored if that gives
+    every value back. None for a column of another dtype."""
+    import numpy as np
+
+    plain = scaled_storage(name, value, tform)
+    if plain is None or zero is None:
+        return None if plain is None else _Storage(plain[0])
+    stored = _convention_storage(value) or _convention_vla_storage(value)
+    if stored is None or stored[2] != zero:
+        caller_offset_storage(name, value, tform, zero)  # refuses this offset
+        return _Storage(plain[0])
+    held = "float32" if parse_tform(str(tform)).code == "E" else "float64"
+    pairs = [(stored[0], plain[0])]
+    if isinstance(plain[0], list):
+        pairs = list(zip(stored[0], plain[0], strict=True))
+    codes: Any
+    for codes, number in pairs:
+        codes = codes.cpu().numpy() if is_tensor(codes) else np.asarray(codes)
+        if not (codes.astype(held).astype(np.float64) + zero == number).all():
+            raise ValueError(
+                f"column {name!r}: its values less TZERO = {zero} do not fit "
+                f"{held}, the type of its format {tform!r}; leave out bzero"
+            )
+    return _Storage(stored[0], stored[1], zero)
+
+
 def _column_storage(
     name: str,
     value: Any,
@@ -4923,19 +5234,22 @@ def _column_storage(
     ascii_table: bool,
     zero: Optional[int],
     scaled: bool = False,
+    schema_zero: bool = False,
 ) -> Optional[_Storage]:
     """How ``_prepare_unsigned_table_data_for_write`` writes a column, or
     None to write it as given. *tform* is the caller's TFORM, *zero* the
-    caller's integral TZERO (``caller_zero``), or None, and *scaled* whether
-    the caller scales the column (:func:`_schema_scaled`).
+    caller's integral TZERO (``caller_zero``), or None, *scaled* whether
+    the caller scales the column (:func:`_schema_scaled`), and *schema_zero*
+    whether *zero* is the schema's ``bzero`` and not a header's card.
 
     The first strategy that applies wins: a numpy string dtype's width; in
     an ASCII table, int8 and unsigned values in a signed dtype that holds
     them (an ``Iw`` field is text, with no offset convention) and nothing
     else; in a scaled column, int8 and unsigned values as the stored
-    integers they are (:func:`scaled_storage`); the caller's TZERO on an
-    int8 / uint16 / uint32 / uint64 column or variable-length cells of those
-    dtypes; that dtype's offset convention, for the column or for its
+    integers they are (:func:`scaled_storage`); under a floating-point TFORM,
+    those values as they are (:func:`_floating_storage`); the caller's TZERO
+    on an int8 / uint16 / uint32 / uint64 column or variable-length cells of
+    those dtypes; that dtype's offset convention, for the column or for its
     variable-length cells.
     """
     if is_empty_cells(value):
@@ -4971,6 +5285,8 @@ def _column_storage(
         if isinstance(stored, list) or code is None:
             return _Storage(stored)
         return _Storage(stored, infer_format=_unsigned_table_tform(value, code))
+    if tform is not None and parse_tform(str(tform)).code in ("E", "D"):
+        return _floating_storage(name, value, tform, zero if schema_zero else None)
     if zero is not None:
         caller = caller_offset_storage(name, value, tform, zero)
         if caller is not None:
@@ -4992,6 +5308,17 @@ def _column_storage(
 
 _NAMING_KEY_PARTS = ("TTYPE", "TFORM", "TDIM", "TFIELDS")
 _NAMING_CARD_RE = re.compile(r"(TTYPE|TFORM|TDIM)([0-9]{1,3})\Z")
+
+
+@functools.lru_cache(maxsize=4096)
+def _columns_of_card(
+    key: str, with_axes: frozenset[int]
+) -> tuple[tuple[int, ...], bool]:
+    """The columns that a card of this name is about, and whether the name has
+    one of ``_NAMING_KEY_PARTS`` in it."""
+    about = column_card(written_key_name(key), with_axes)
+    numbers = () if about is None else about.columns
+    return numbers, any(part in key.upper() for part in _NAMING_KEY_PARTS)
 
 
 def _header_column_positions(
@@ -5029,11 +5356,11 @@ def _header_column_positions(
         return None
     named: List[Any] = []
     carded: set[int] = set()
+    with_axes = columns_with_axes(keys)
     for key in keys:
-        match = _COLUMN_CARD_RE.match(written_key_name(key))
-        if match is not None:
-            carded.add(int(match.group(2)))
-        if any(part in key.upper() for part in _NAMING_KEY_PARTS):
+        numbers, is_naming = _columns_of_card(key, with_axes)
+        carded.update(numbers)
+        if is_naming:
             named.append(Card(key, header[key], ""))
     naming = Header(written_cards(named))
     ttypes: Dict[int, Any] = {}
@@ -5099,9 +5426,19 @@ def _header_column_positions(
 # compares each written column with (the write drops them afterwards).
 # Left in place, a reordered or subset table's TNULLn was checked against
 # another column's ZFORMn.
-_ALIGNED_CARD_RE = re.compile(
-    _COLUMN_CARD_RE.pattern.replace("(TTYPE|", "(ZFORM|ZCTYP|TTYPE|", 1)
-)
+_ZTABLE_CARD_RE = re.compile(r"(ZFORM|ZCTYP)([0-9]{1,3})\Z")
+
+
+def _aligned_card(name: str, with_axes: frozenset[int]) -> Optional[ColumnCard]:
+    match = _ZTABLE_CARD_RE.match(name)
+    if match is not None:
+        return ColumnCard(match.group(1), int(match.group(2)), "")
+    return column_card(name, with_axes)
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_aligned_card(key: str, with_axes: frozenset[int]) -> bool:
+    return _aligned_card(written_key_name(key), with_axes) is not None
 
 
 def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
@@ -5148,10 +5485,11 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
     # Only the column cards move: every other card stays as given, for the
     # writers to write as they write a header returned above. Rebuilding
     # the whole header cost about 80 ms for 100k HISTORY cards.
+    with_axes = columns_with_axes(source.keys())
     column_keys = {
         key
         for key in source
-        if isinstance(key, str) and _ALIGNED_CARD_RE.match(written_key_name(key))
+        if isinstance(key, str) and _is_aligned_card(key, with_axes)
     }
     slots = [at for at, card in enumerate(cards) if card[0] in column_keys]
     # Of two spellings of TUNIT1, the later gives its value to the first
@@ -5161,18 +5499,19 @@ def _aligned_table_header(header: Any, columns: List[Any]) -> Any:
         first.setdefault(written_key_name(cards[at][0]), at)
     moved = []
     for name, card in named_written_cards([cards[at] for at in slots]):
-        match = _ALIGNED_CARD_RE.match(name)
-        if match is None:
+        about = _aligned_card(name, with_axes)
+        if about is None:
             continue
-        stem, index, alt = match.groups()
-        target = positions.get(int(index))
-        if target is None:
+        targets = [positions[n] for n in about.columns if n in positions]
+        if len(targets) < len(about.columns):
             continue
+        target = targets[0]
         # The column's own name: the writer writes TTYPEn from the data,
         # and the rewrites match a source card to its column by it.
-        value = columns[target - 1] if stem == "TTYPE" and not alt else card[1]
+        named = about.stem == "TTYPE" and not about.rest
+        value = columns[target - 1] if named else card[1]
         moved.append(
-            (target, first[name], Card(f"{stem}{target}{alt}", value, card[2]))
+            (target, first[name], Card(about.for_columns(targets), value, card[2]))
         )
     # The cards kept take the places of the cards kept, in the order of the
     # written columns: renumbered in place, TUNIT2 came before TUNIT1.
@@ -5276,6 +5615,9 @@ def _prepare_unsigned_table_data_for_write(
     # as the native writer takes them (values_for_format). A byte matrix
     # under a character format is text (text_byte_columns).
     table_dict = text_byte_columns(table_dict, prepared_schema, header)
+    table_dict, of_long_texts = long_texts(table_dict, prepared_schema, header)
+    for name, form in of_long_texts.items():
+        prepared_schema.setdefault(name, {})["format"] = form
     table_dict = {
         name: values_for_format(
             str(name),
@@ -5295,7 +5637,7 @@ def _prepare_unsigned_table_data_for_write(
         )
         for name, value in table_dict.items()
     }
-    changed = False
+    changed = bool(of_long_texts)
     if ascii_table:
         table_dict = {
             name: null_marked_column(value, str(name))
@@ -5314,9 +5656,9 @@ def _prepare_unsigned_table_data_for_write(
         _check_ascii_table_columns(table_dict, prepared_schema)
     else:
         table_dict, complexed = _complex_format_values(table_dict, prepared_schema)
-        table_dict, changed = _binary_null_cells(table_dict, prepared_schema)
+        table_dict, marked = _binary_null_cells(table_dict, prepared_schema)
         table_dict, converted = _integer_format_nulls(table_dict, prepared_schema)
-        changed = changed or converted or complexed
+        changed = changed or marked or converted or complexed
     if zeros is None:
         zeros = _caller_zeros(header, list(table_dict))
 
@@ -5341,6 +5683,7 @@ def _prepare_unsigned_table_data_for_write(
             ascii_table=ascii_table,
             zero=zero,
             scaled=_schema_scaled(meta, zero),
+            schema_zero=meta.get("bzero") is not None,
         )
         payload = value if storage is None else storage.value
         if check_payloads:
@@ -5439,8 +5782,9 @@ def _normalize_cpp_table_data(
         elif isinstance(value, (list, tuple)):
             out[name] = _normalize_list_sequence(list(value))
         elif is_tensor(value):
+            value = plain_tensor(value)
             if value.device.type != "cpu":
-                value = value.detach().cpu()
+                value = value.cpu()
             out[name] = value
         elif isinstance(value, np.ndarray) or hasattr(value, "__array__"):
             arr = _native_byte_order(np.asarray(value))
@@ -5527,7 +5871,10 @@ def _hdu_with_header(hdu: Any, header: Any) -> Any:
             # raised "No file handle available". Written as NAXIS = 0, as
             # without header=, unless the new header declares axes.
             return TensorHDU(header=header)
-        return TensorHDU(data=hdu.to_tensor("cpu"), header=header)
+        data = hdu.to_tensor("cpu")
+        if _reads_as_no_axes(hdu, data):
+            return TensorHDU(header=header)
+        return TensorHDU(data=data, header=header)
     if isinstance(hdu, TableHDU):
         return TableHDU(dict(getattr(hdu, "_raw_data", {})), header=header)
     if isinstance(hdu, TableHDURef):

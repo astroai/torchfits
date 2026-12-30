@@ -28,7 +28,8 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NoReturn, Optional, Self
 
-from .._native_arrays import dtype_name, is_tensor
+from .._io_engine._file_ops import require_process
+from .._native_arrays import dtype_name, is_tensor, plain_cells, plain_tensor
 
 __all__ = ["TableWriter", "is_batch_stream", "write_batches"]
 
@@ -85,7 +86,7 @@ def _canonical_column(value: Any, name: str = "") -> Any:
     import numpy as np
 
     if is_tensor(value):
-        value = value.detach()
+        value = plain_tensor(value)
         if value.device.type != "cpu":
             value = value.cpu()
         return value.numpy()
@@ -98,7 +99,7 @@ def _canonical_column(value: Any, name: str = "") -> Any:
         # integers exactly ([1, 2**64 - 1] went to float64), and a sequence
         # of arrays as a VLA column even when every cell has the same length,
         # its Python-list cells typed together.
-        typed = typed_list_column(name, value)
+        typed = typed_list_column(name, plain_cells(value))
         return typed if isinstance(typed, np.ndarray) else list(typed)
     if isinstance(value, (str, bytes)):
         return [value]
@@ -136,7 +137,9 @@ def _vla_batch_cells(name: str, value: Any) -> Any:
             None if x is None or type(x).__name__ == "NAType" else x for x in value
         ]
         return list(_typed_cells(name, items))
-    return vla_value_cells(value)
+    cells = vla_value_cells(value)
+    # Typed too: the masked values of a row were written as if they were none.
+    return None if cells is None else list(_typed_cells(name, cells))
 
 
 def _arrow_of_frame_column(value: Any) -> Any:
@@ -302,6 +305,30 @@ def _vla_element_dtypes(cells: Any) -> set[Any]:
     return found
 
 
+def _keeps_values(dtype: Any, want: Any, arrays: Any) -> bool:
+    """Whether values of *dtype* can be stored as *want* without loss. NumPy
+    calls it safe to make float64 of 64-bit integers, which rounds many past
+    2**53: for those, whether it gives back the values of each of *arrays*
+    that has this dtype."""
+    import numpy as np
+
+    if not np.can_cast(dtype, want, "safe"):
+        return False
+    if dtype.kind not in "iu" or dtype.itemsize < 8 or want.kind not in "fc":
+        return True
+    limit = 2.0 ** (63 if dtype.kind == "i" else 64)
+    for values in arrays:
+        if is_tensor(values):
+            values = plain_tensor(values).cpu().numpy()
+        values = np.asarray(values)
+        if values.dtype != dtype:
+            continue
+        floats = values.astype(np.float64)
+        if not (floats < limit).all() or (floats.astype(dtype) != values).any():
+            return False
+    return True
+
+
 def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
     """Every cell of a VLA column as a numpy array of *dtype* (None kept)."""
     import numpy as np
@@ -309,9 +336,18 @@ def _cast_vla_cells(cells: Any, dtype: Any) -> list[Any]:
     out: list[Any] = []
     for cell in cells:
         if is_tensor(cell):
-            cell = cell.detach().cpu().numpy()
-        out.append(None if cell is None else np.asarray(cell).astype(dtype))
+            cell = plain_tensor(cell).cpu().numpy()
+        out.append(None if cell is None else _cast_values(np.asarray(cell), dtype))
     return out
+
+
+def _cast_values(values: Any, dtype: Any) -> Any:
+    """Array *values* in *dtype*, the NaN of real ones a complex null."""
+    if dtype.kind != "c" or values.dtype.kind == "c":
+        return values.astype(dtype)
+    from .._io_engine._write_helpers import real_as_complex
+
+    return real_as_complex(values, dtype)
 
 
 def _all_null_logical(name: str, value: Any, cell: tuple[int, ...]) -> Any:
@@ -422,6 +458,7 @@ class _StreamTableWriter(TableWriter):
         from .._io_engine.paths import edit_path, guard_edit_path, guard_write_path
 
         self._closed = True  # until the temp target is set up
+        self._process = os.getpid()
         path = os.fspath(path)
         # Appending to an existing file edits it, and an edit opens "!x.fits"
         # as a file of that name; anything else creates the file.
@@ -491,6 +528,8 @@ class _StreamTableWriter(TableWriter):
         )
         # Integer columns whose nulls are stored as a TNULL this writer chose.
         self._auto_tnull: dict[str, int] = {}
+        # The TNULL each column was laid out with, whoever chose it.
+        self._stored_tnull: dict[str, Any] = {}
         # Integer columns stored as floats under a floating-point schema
         # format (their nulls are NaN): integers to quantize=, which skips them.
         self._float_integers: set[str] = set()
@@ -558,6 +597,7 @@ class _StreamTableWriter(TableWriter):
         """Finish the table (NAXIS2, checksums) and publish it at ``path``."""
         if self._closed:
             return
+        self._check_open()
         from .._io_engine._file_ops import (
             _invalidate_path_caches,
             _invalidate_written_target,
@@ -611,6 +651,8 @@ class _StreamTableWriter(TableWriter):
         self._hdu = len(existing)
 
     def _remove_scratch(self) -> None:
+        if os.getpid() != self._process:
+            return  # the parent of this process goes on with it
         try:
             os.unlink(self._temp)
         except FileNotFoundError:
@@ -643,6 +685,7 @@ class _StreamTableWriter(TableWriter):
     def _check_open(self) -> None:
         if self._closed:
             raise ValueError("TableWriter is closed")
+        require_process(self._process, self._path)
 
     def _user_tnull(self, name: str) -> Any:
         meta = (self._schema or {}).get(name) or {}
@@ -1000,6 +1043,7 @@ class _StreamTableWriter(TableWriter):
             null_float,
         )
         from ..fits_schema import _ASCII_INTEGER_TNULL_RE
+        from ._cell_shape import plain_arrow
 
         names = [str(n) for n in batch.column_names]
         if len(set(names)) != len(names):
@@ -1009,7 +1053,7 @@ class _StreamTableWriter(TableWriter):
         header_names = all_names if all_names is not None else names
         out: dict[str, Any] = {}
         for i, name in enumerate(names):
-            col = batch.column(i)
+            col = plain_arrow(pa, batch.column(i))
             typ = col.type
             if (
                 self._is_vla_column(name)
@@ -1101,20 +1145,26 @@ class _StreamTableWriter(TableWriter):
         if self._text_formats is None:
             self._text_formats = {}
             if any(
-                getattr(value, "ndim", 0) == 2 and dtype_name(value) == "uint8"
+                isinstance(value, list)
+                or (getattr(value, "ndim", 0) == 2 and dtype_name(value) == "uint8")
                 for value in cols.values()
             ):
                 # (Only then: _begin names the header's columns once.)
                 from .._io_engine._write_helpers import (
                     _aligned_table_header,
+                    long_texts,
                     text_byte_formats,
                 )
 
-                self._text_formats = text_byte_formats(
-                    cols,
-                    self._schema,
-                    _aligned_table_header(self._caller_header, names),
-                )
+                header = _aligned_table_header(self._caller_header, names)
+                self._text_formats = text_byte_formats(cols, self._schema, header)
+                cols, of_long_texts = long_texts(cols, self._schema, header)
+                for name, form in of_long_texts.items():
+                    meta = (self._schema or {}).get(name) or {}
+                    self._schema = {
+                        **(self._schema or {}),
+                        name: {**meta, "format": form},
+                    }
         if self._text_formats:
             from .._io_engine._write_helpers import _char_matrices_as_strings
 
@@ -1130,6 +1180,8 @@ class _StreamTableWriter(TableWriter):
         if len(lengths) != 1:
             raise ValueError("batch columns have different lengths")
         nrows = lengths.pop()
+        if not nrows:
+            self._text_formats = None  # the first batch with rows says it
         if self._quantize is not None and nrows:
             cols = self._quantize_columns(cols)
         if self._native is None:
@@ -1157,6 +1209,7 @@ class _StreamTableWriter(TableWriter):
 
         from .._io_engine._write_helpers import QuantizeError, _unsigned_table_tform
         from .._io_engine.quantize import (
+            _caller_stacklevel,
             BLANK_CODE,
             _pack_codes,
             parse_table_quantize_spec,
@@ -1205,7 +1258,7 @@ class _StreamTableWriter(TableWriter):
                         "representative batch, or leave the column out of "
                         "quantize=",
                         UserWarning,
-                        stacklevel=4,
+                        stacklevel=_caller_stacklevel(),
                     )
                 params[name] = (
                     packed.scale,
@@ -1267,6 +1320,7 @@ class _StreamTableWriter(TableWriter):
             _write_boundary_header,
             _write_header_cards_if_supported,
             split_logical_nulls,
+            unwritable_columns_error,
         )
         from .write import _encode_text_vla_cells, _resolve_table_hdu_index_and_columns
 
@@ -1297,6 +1351,9 @@ class _StreamTableWriter(TableWriter):
             header=self._caller_header if self._ascii else None,
         )
         self._keep_picked_tnulls(flat, schema)
+        self._stored_tnull = {
+            k: (v or {}).get("tnull") for k, v in (schema or {}).items()
+        }
         # A schema (the caller's, or the TDIM of N-D cells) may lay out what
         # the native writer would not infer on its own.
         if (
@@ -1304,13 +1361,9 @@ class _StreamTableWriter(TableWriter):
             and flat is given
             and not _can_use_cpp_table_writer(prepared)
         ):
-            raise ValueError(
-                "Dictionary table writes currently require CFITSIO-native column "
-                "types (numeric/bool/complex, strings, or VLA lists). Unsupported "
-                "object/structure columns should be converted before writing."
-            )
+            raise unwritable_columns_error(prepared)
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
-        _warn_clipped_string_columns(data, schema, stacklevel=5)
+        _warn_clipped_string_columns(data, schema)
         header = self._header
         if self._qparams:
             from .._io_engine.quantize import without_quantized_column_cards
@@ -1357,12 +1410,16 @@ class _StreamTableWriter(TableWriter):
         self._tforms = {name: tforms[name] for name in cols if name in tforms}
         for name, value in cols.items():
             kind = _column_kind(value)
-            if kind[0] == "vla" and kind[1] is None:
-                # Only None cells: no cell typed the column, which holds what
-                # the writer laid out (1PE, or the schema's format). Unchecked,
-                # later int8 cells went in as their convention codes (-1 read
-                # 127) and complex ones lost their imaginary part.
-                kind = ("vla", _laid_out_vla_dtype(header_map, name, tforms))
+            if kind[0] == "vla" and not _vla_element_dtypes(value):
+                # Only None or empty cells: none typed the column, which holds
+                # what the writer laid out (1PE, or the schema's format).
+                # Unchecked, later int8 cells went in as their convention codes
+                # (-1 read 127) and complex ones lost their imaginary part; and
+                # an empty list is float64 to NumPy, which rounded the int64
+                # cells of the next batch.
+                laid_out = _laid_out_vla_dtype(header_map, name, tforms)
+                if laid_out is not None:
+                    kind = ("vla", laid_out)
             self._kinds[name] = kind
             if kind[0] == "str":
                 self._widths[name] = _string_width(tforms.get(name, ""), self._ascii)
@@ -1426,13 +1483,19 @@ class _StreamTableWriter(TableWriter):
                             f"stored in the column's {want[1]} (laid out by "
                             "the first batch or schema); fill the nulls"
                         )
-                    if not np.can_cast(got[1], want[1], "safe"):
+                    # A floating-point format of the schema takes integers
+                    # rounded, as table.write does.
+                    if not (
+                        np.can_cast(got[1], want[1], "safe")
+                        if self._takes_rounded(name)
+                        else _keeps_values(got[1], want[1], [value])
+                    ):
                         raise TypeError(
                             f"column {name!r}: dtype {got[1]} cannot be stored "
                             f"in the column's {want[1]} (fixed by the first "
                             "batch or schema) without loss"
                         )
-                    cols[name] = value.astype(want[1])
+                    cols[name] = _cast_values(value, want[1])
             elif got[0] != want[0] and not (
                 want[0] == "vla" and _column_len(value) == 0
             ):
@@ -1451,7 +1514,11 @@ class _StreamTableWriter(TableWriter):
                 found = _vla_element_dtypes(value)
                 if found - {want[1]}:
                     for dtype in sorted(found, key=str):
-                        if not np.can_cast(dtype, want[1], "safe"):
+                        if not (
+                            np.can_cast(dtype, want[1], "safe")
+                            if self._takes_rounded(name)
+                            else _keeps_values(dtype, want[1], value)
+                        ):
                             raise TypeError(
                                 f"column {name!r}: variable-length cells of "
                                 f"dtype {dtype} cannot be stored in the "
@@ -1460,13 +1527,11 @@ class _StreamTableWriter(TableWriter):
                             )
                     cols[name] = _cast_vla_cells(value, want[1])
 
-        from ._cell_shape import flatten_cells
-
-        cols = {name: flatten_cells(name, value)[0] for name, value in cols.items()}
+        cols = {name: self._flat_cells(name, value) for name, value in cols.items()}
         # The first batch's schema and the header's TZEROn: a caller's TZERO
         # stores every batch alike. Looked up again per batch, a header of
         # many cards was searched for every batch.
-        prepared, _, _ = _prepare_unsigned_table_data_for_write(
+        prepared, schema, _ = _prepare_unsigned_table_data_for_write(
             cols,
             self._schema,
             ascii_table=self._ascii,
@@ -1474,10 +1539,48 @@ class _StreamTableWriter(TableWriter):
             header=self._caller_header if self._ascii else None,
             laid_out=True,
         )
+        for name, meta in ({} if self._ascii else schema or {}).items():
+            # A cell that is None got a TNULL here, which the column has only if the
+            # first batch had such a cell: its elements read as -2**63 otherwise.
+            tnull = (meta or {}).get("tnull")
+            if tnull is not None and tnull != self._stored_tnull.get(name):
+                if self._known_tnull(name) != tnull:
+                    raise ValueError(
+                        f"column {name!r} has cells that are None, for which this "
+                        "stream needs to know the column's TNULL; pass "
+                        f"schema={{{name!r}: {{'tnull': <sentinel>}}}}"
+                    )
         data, nulls = split_logical_nulls(_normalize_cpp_table_data(prepared))
         for name, width in self._widths.items():
             self._check_strings(name, data[name], width)
         self._native.write_rows(data, nulls)
+
+    def _takes_rounded(self, name: str) -> bool:
+        """Column *name* has a floating-point format in ``schema=``."""
+        from .._io_engine._write_helpers import _schema_format
+        from ..fits_schema import parse_tform
+
+        tform = _schema_format((self._schema or {}).get(name))
+        if tform is None:
+            return False
+        if self._ascii:
+            return str(tform).strip().upper()[:1] in ("E", "D", "F")
+        return parse_tform(str(tform)).code in ("E", "D", "C", "M")
+
+    def _flat_cells(self, name: str, value: Any) -> Any:
+        """The cells of *value* under the ``TDIM`` that the first batch gave the
+        column. Cells of another shape, or shorter texts, were stored by their
+        own: their elements came to be in other places of the cell."""
+        from ._cell_shape import flatten_cells
+
+        meta = (self._schema or {}).get(name) or {}
+        try:
+            return flatten_cells(name, value, meta.get("dim", meta.get("tdim")))[0]
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}. The first batch fixed the layout: pass "
+                f"schema={{{name!r}: {{'format': ..., 'dim': ...}}}} for another"
+            ) from None
 
     def _check_strings(self, name: str, values: list[str], width: int) -> None:
         longest = 0

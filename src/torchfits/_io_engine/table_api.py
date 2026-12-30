@@ -7,7 +7,8 @@ from typing import Any, Callable, NamedTuple, Optional, Union
 
 import torch
 
-from ._hdu_lookup import raise_hdu_index_error
+from .._posix import hold_over_fork
+from ._hdu_lookup import raise_hdu_index_error, table_path
 from .paths import coerce_fits_path
 from .hdu_api import _resolve_hdu_index, autodetect_hdu
 from .device import move_table_columns
@@ -528,7 +529,7 @@ _WHERE_PLANS_MAX = 64
 # at once, and the eviction's iterator raised "dictionary changed size during
 # iteration" (and let the cache outgrow its bound) without it. The planning
 # itself runs outside the lock.
-_WHERE_PLANS_LOCK = threading.Lock()
+_WHERE_PLANS_LOCK = hold_over_fork(threading.Lock())
 
 
 def _where_plan(
@@ -549,10 +550,10 @@ def _where_plan(
     from torchfits._table._read_schema import _validate_where_columns
     from torchfits._table._read_where import _native_where_output_columns
 
-    from .caches import path_version
+    from .one_version import file_of
 
     key = (path, hdu, where, tuple(columns) if columns is not None else None)
-    version = path_version(path)
+    version = file_of(path)
     with _WHERE_PLANS_LOCK:
         plan = _WHERE_PLANS.get(key)
     if plan is not None and version is not None and plan.version == version:
@@ -572,7 +573,7 @@ def _where_plan(
         ),
         flat_vla=_flat_vla_outputs(header, read_cols, predicates),
     )
-    if version is not None:
+    if version is not None and version == file_of(path):
         with _WHERE_PLANS_LOCK:
             _WHERE_PLANS.pop(key, None)
             while len(_WHERE_PLANS) >= _WHERE_PLANS_MAX:
@@ -655,6 +656,7 @@ def read_table(
             "hdu must be a non-negative integer or EXTNAME string "
             "(not None/'auto'); pass an explicit table HDU"
         )
+    path = table_path(coerce_fits_path(path), hdu)
     if isinstance(hdu, int):
         if hdu < 0:
             raise_hdu_index_error(coerce_fits_path(path), hdu)

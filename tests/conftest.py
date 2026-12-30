@@ -31,6 +31,9 @@ from torchfits.cache import CACHE_ENV_SENTINELS  # noqa: E402
 _CACHE_POLICY_ENV = (
     "SLURM_TMPDIR",
     "TORCHFITS_LOCAL_CACHE",
+    "TORCHFITS_RANGE_CACHE",
+    "TORCHFITS_REMOTE_CACHE",
+    "TORCHFITS_SAMPLE_CACHE",
     "TORCHFITS_OFFLINE",
     "TORCHFITS_CACHE_MAX_BYTES",
     "TORCHFITS_CACHE_VERIFY",
@@ -38,6 +41,18 @@ _CACHE_POLICY_ENV = (
     "TORCHFITS_CACHE_KEY_IGNORE_PARAMS",
     "TORCHFITS_LOCK_TIMEOUT",
 )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _cache_of_the_tests(tmp_path_factory):
+    """The tests fill the cache and clear it with all that is in it, which must never
+    be the cache of whoever runs them. For the fixtures of modules, too."""
+    with pytest.MonkeyPatch.context() as patch:
+        for var in _CACHE_POLICY_ENV:
+            patch.delenv(var, raising=False)
+        folder = tmp_path_factory.getbasetemp() / "cache-of-the-tests"
+        patch.setenv("TORCHFITS_CACHE_DIR", str(folder))
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -101,3 +116,27 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "performance" in item.keywords:
             item.add_marker(skip)
+
+
+@pytest.fixture
+def web(tmp_path, monkeypatch):
+    """A server in a thread, with an empty cache for its files."""
+    from _web import serve
+    from torchfits import http_util
+    from torchfits._io_engine import range_fetch
+
+    monkeypatch.setattr(http_util, "_resolve_public_addrs", lambda url: ("127.0.0.1",))
+    monkeypatch.setenv("TORCHFITS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TORCHFITS_LOCAL_CACHE", "off")
+    # Python then does not ask macOS for its proxies, which can crash a forked child.
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    for name in (
+        "TORCHFITS_RANGE_CACHE",
+        "TORCHFITS_REMOTE_CACHE",
+        "TORCHFITS_OFFLINE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    range_fetch.close_connection_pools()
+    with serve() as server:
+        yield server
+    range_fetch.close_connection_pools()

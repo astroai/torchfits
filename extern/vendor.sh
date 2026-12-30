@@ -277,8 +277,8 @@ if [[ -d "${PATCH_DIR}" ]]; then
   done
   # A patch is named "<tag>-<name>.patch" and is applied only to that exact
   # tag, so vendoring any other tag silently yields an UNPATCHED tree. Some of
-  # those patches are security fixes (cfitsio-4.7.0-plio-cbuf is a CFITSIO heap
-  # overflow on PLIO-compressed incompressible data), so say what was left out
+  # those patches are security fixes (cfitsio-4.8.0-hcompress-bounds is a CFITSIO
+  # heap overflow on HCOMPRESS-compressed noise), so say what was left out
   # instead of letting it disappear into a passing build.
   skipped=0
   for p in "${PATCH_DIR}"/*.patch; do

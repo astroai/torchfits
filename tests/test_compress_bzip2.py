@@ -1,4 +1,4 @@
-"""BZIP2_1 tile compression (enabled by extern/patches/cfitsio-4.7.0-bzip2.patch).
+"""BZIP2_1 tile compression (enabled by extern/patches/cfitsio-4.8.0-bzip2.patch).
 
 - Float tiles >= 149 px wide failed to write: the output buffer size used the
   signed zbitpix (-32/-64), so it went negative (status 113) or too small.

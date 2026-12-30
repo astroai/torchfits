@@ -25,7 +25,7 @@ only. ``TORCHFITS_LOCAL_CACHE=off`` disables it.
 
 Safety. A transfer writes a partial file under an exclusive ``flock`` on the
 entry, so one process per node fetches and every other waits and then reuses
-the result; on the shared tier partial names carry the host name, so nodes
+the result; except in the local tier, partial names carry the host name, so nodes
 whose filesystem does not propagate ``flock`` never write one partial. A
 payload is promoted with an atomic rename only after it is proven complete
 (framing, FITS structure walk, ``DATASUM`` when present); a kill at any point
@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -443,27 +444,28 @@ def partial_path(entry: Path) -> Path:
     """In-flight download file for *entry*.
 
     Shared canonical name under the cross-process lock so later processes
-    can resume an interrupted transfer (host-qualified on the shared tier,
-    whose filesystem may not carry ``flock`` between nodes); unique
-    per-attempt names where no lock primitive exists (no ``fcntl``, or a
-    filesystem that refuses ``flock``).
+    can resume an interrupted transfer. It has the name of the host, as the
+    filesystem may not carry ``flock`` between nodes, except in the node-local
+    tier. Unique per-attempt names where no lock primitive exists (no
+    ``fcntl``, or a filesystem that refuses ``flock``).
     """
     if _fcntl is not None and str(entry.parent) not in _lockless_dirs:
         tier = tier_of(entry)
-        if tier is not None and tier.kind == "shared" and _HOST_TOKEN:
+        if _HOST_TOKEN and (tier is None or tier.kind != "local"):
             return entry.with_suffix(entry.suffix + f".{_HOST_TOKEN}.partial")
         return entry.with_suffix(entry.suffix + ".partial")
     token = f"{os.getpid()}.{threading.get_ident():x}"
     return entry.with_suffix(entry.suffix + f".{token}.partial")
 
 
+def begins_like_an_entry(name: str) -> bool:
+    """As the names of entries, of their parts and of what stands beside them do."""
+    digits, dot = name[:32], name[32:33]
+    return dot == "." and len(name) > 33 and not set(digits) - set("0123456789abcdef")
+
+
 def is_entry_name(name: str) -> bool:
-    if name.startswith(".") or len(name) < 34:
-        return False
-    head, dot = name[:32], name[32:33]
-    if dot != "." or any(c not in "0123456789abcdef" for c in head):
-        return False
-    return not (name.endswith(".partial") or name.endswith(".meta"))
+    return begins_like_an_entry(name) and not name.endswith((".partial", ".meta"))
 
 
 # --------------------------------------------------------------------------
@@ -514,6 +516,29 @@ class HeldLock:
             lock.release()
 
 
+def _open_lock(entry: Path) -> int:
+    """The file of the lock of *entry*, for all whom the umask lets write.
+
+    A user who may only read it can take the lock, too, except on NFS."""
+    path = lock_path(entry)
+    try:
+        return _posix.open(path, _LOCK_FLAGS, 0o666)
+    except PermissionError:
+        try:
+            fd = _posix.open(path, _LOCK_FLAGS & ~(os.O_CREAT | os.O_RDWR))
+        except OSError:
+            pass
+        else:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                return fd
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    return fd  # someone has it: the caller waits
+            os.close(fd)
+        raise
+
+
 def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock:
     """Take :func:`entry_lock` without a ``with`` block (see :class:`HeldLock`)."""
     with _thread_locks_guard:
@@ -523,10 +548,9 @@ def acquire_entry_lock(entry: Path, make_dir: MakeDir | None = None) -> HeldLock
         if _lockless(entry):
             return HeldLock(lock, None)
         _ensure_dir(entry.parent, make_dir)
-        path = lock_path(entry)
-        fd = _posix.open(path, _LOCK_FLAGS, 0o644)
+        fd = _open_lock(entry)
         try:
-            locked = _base.flock_exclusive(_fcntl, fd, path)
+            locked = _base.flock_exclusive(_fcntl, fd, lock_path(entry))
         except BaseException:
             os.close(fd)
             raise
@@ -561,10 +585,11 @@ def _reset_thread_locks_in_child() -> None:
     # state the parent's threads held them, e.g. mid-prefetch: a held one
     # would block the child forever. The child has no such threads; start
     # with fresh locks (the cross-process flock still serialises writers).
-    global _thread_locks_guard, _stats_lock
+    global _thread_locks_guard, _stats_lock, _verified_lock
     _thread_locks_guard = threading.Lock()
     _thread_locks.clear()
     _stats_lock = threading.Lock()
+    _verified_lock = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -576,7 +601,7 @@ def _try_entry_lock(entry: Path) -> int | None:
     if _lockless(entry):
         return -1
     try:
-        fd = _posix.open(lock_path(entry), _LOCK_FLAGS, 0o644)
+        fd = _open_lock(entry)
     except OSError:
         return None
     try:
@@ -1077,6 +1102,14 @@ class EntryInfo:
     fetched: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def age_key(self) -> tuple[float, float]:
+        """Sorts entries from the least recently used one to the newest. A file system
+        moves its clock in steps of some milliseconds, or even seconds. The time that
+        the sidecar names tells apart entries that were made within one step."""
+        made = self.extra.get("derived", self.fetched)
+        return self.last_used, made if isinstance(made, (int, float)) else 0.0
+
 
 def list_entries(tier: Tier) -> list[EntryInfo]:
     out: list[EntryInfo] = []
@@ -1144,12 +1177,14 @@ def tier_usage(tier: Tier) -> int:
     return total
 
 
-def remove_entry(entry: Path) -> bool:
+def remove_entry(entry: Path, *, unless_pinned: bool = False) -> bool:
     """Unlink *entry* and its sidecar if nobody holds its lock."""
     fd = _try_entry_lock(entry)
     if fd is None:
         return False
     try:
+        if unless_pinned and is_pinned(entry):
+            return False
         entry.unlink(missing_ok=True)
         sidecar_path(entry).unlink(missing_ok=True)
         with _verified_lock:
@@ -1175,7 +1210,7 @@ def evict(
     *free_bytes* were released. Pinned entries, *keep*, and entries whose lock
     is held (being fetched) are never removed.
     """
-    entries = sorted(list_entries(tier), key=lambda e: e.last_used)
+    entries = sorted(list_entries(tier), key=lambda e: e.age_key)
     usage = tier_usage(tier)
     freed = 0
     removed: list[Path] = []
@@ -1185,7 +1220,8 @@ def evict(
             break
         if info.pinned or (keep is not None and info.path == keep):
             continue
-        if remove_entry(info.path):
+        # Somebody may have pinned it since the list was made.
+        if remove_entry(info.path, unless_pinned=True):
             count("remote_evictions")
             usage -= info.size
             freed += info.size
@@ -1205,6 +1241,19 @@ def evict(
     return removed
 
 
+def can_refill(entry: Path) -> bool:
+    """Whether *entry*, once removed, can be filled again: offline, only a
+    local-tier copy that the shared tier still holds."""
+    if not offline():
+        return True
+    managed = tiers()
+    return (
+        len(managed) == 2
+        and _same_dir(entry.parent, managed[0].root)
+        and (managed[1].root / entry.name).is_file()
+    )
+
+
 def enforce_budget(entry: Path) -> None:
     tier = tier_of(entry)
     if tier is None or tier.max_bytes is None:
@@ -1213,15 +1262,33 @@ def enforce_budget(entry: Path) -> None:
         evict(tier, target_bytes=tier.max_bytes, keep=entry)
 
 
+def is_pinned(entry: Path) -> bool:
+    return bool(read_sidecar(entry).get("pinned"))
+
+
 def set_pinned(entry: Path, pinned: bool) -> None:
+    """Say whether the budget may evict *entry*. This can come before the entry
+    itself, which keeps what is said here when it arrives."""
     with entry_lock(entry):
-        meta = read_sidecar(entry)
-        meta["pinned"] = bool(pinned)
-        write_sidecar(entry, meta)
+        set_pinned_locked(entry, pinned)
+
+
+def set_pinned_locked(entry: Path, pinned: bool) -> None:
+    """:func:`set_pinned` for a caller that holds the lock of *entry*."""
+    meta = read_sidecar(entry)
+    meta["pinned"] = bool(pinned)
+    write_sidecar(entry, meta)
 
 
 # --------------------------------------------------------------------------
 # Fetch, validate, promote.
+
+
+def forget_missing(entry: Path) -> None:
+    """Remove the sidecar of an *entry* that is not there."""
+    with entry_lock(entry):
+        if not entry.is_file():
+            sidecar_path(entry).unlink(missing_ok=True)
 
 
 def _cleanup_partial(tmp: Path) -> None:
@@ -1260,6 +1327,16 @@ def _validate_payload(
     except FileNotFoundError:
         raise OSError(f"{shown}: download produced no file") from None
     with handle:
+        size = (
+            len(payload) if payload is not None else os.fstat(handle.fileno()).st_size
+        )
+        announced = result.version.size if result.version is not None else None
+        if result.framed and announced is not None and size != announced:
+            # Somebody else has written to it, too.
+            _cleanup_partial(tmp)
+            raise _base.TransientFetchError(
+                errno.EIO, f"{shown}: {size} bytes arrived instead of {announced}"
+            )
         head = handle.read(9)
         magic = head.startswith(FITS_PAYLOAD_MAGIC)
         plain = head.startswith(b"SIMPLE  =")
@@ -1271,9 +1348,6 @@ def _validate_payload(
                 f"{shown}: response is not a FITS file (no 'SIMPLE  =' "
                 "header or gzip/bzip2 signature); not cached"
             )
-        size = (
-            len(payload) if payload is not None else os.fstat(handle.fileno()).st_size
-        )
         try:
             if plain:
                 # One handle for the completeness walk and the DATASUMs.
@@ -1329,6 +1403,8 @@ def fetch_once(
         # Elsewhere the caller's entry lock already made the directory.
         _ensure_dir(dest.parent, make_dir)
     tmp = partial_path(dest)
+    if tmp.exists() and not os.access(tmp, os.W_OK):
+        _cleanup_partial(tmp)  # of another user, who may be able to go on with it
     try:
         if prefetched is not None and prefetched.payload is not None:
             _write_file(tmp, prefetched.payload)
@@ -1340,10 +1416,11 @@ def fetch_once(
         size, datasum = _validate_payload(source, tmp, result)
         if check is not None:
             check()
+        pinned = is_pinned(dest)
         os.replace(tmp, dest)
         if result.resume_state:
             _unlink(str(tmp) + ".meta")
-        meta = _entry_meta(source, result, size, datasum, pinned=False)
+        meta = _entry_meta(source, result, size, datasum, pinned=pinned)
         write_sidecar(dest, meta, fresh=True)
         _fresh.entry = (str(dest), _mark_verified(dest), meta)
         return dest
@@ -1666,7 +1743,7 @@ def copy_between_tiers(
         tmp.unlink(missing_ok=True)
         raise
     meta = read_sidecar(upstream)
-    meta["pinned"] = False
+    meta["pinned"] = is_pinned(dest)
     write_sidecar(dest, meta)
     enforce_budget(dest)
     return dest
@@ -1693,13 +1770,15 @@ def fill(
     make_dir: MakeDir | None = None,
     progress: Progress | None = None,
     attempt_fn: Callable[[Path], Path] | None = None,
+    refresh: bool = False,
 ) -> Path:
     """Make *dest* hold *source* (caller holds *dest*'s lock).
 
     *attempt_fn(path)* replaces :func:`fetch_once` for one transfer attempt.
 
     For a local-tier *dest*, the shared tier is consulted first and filled
-    (one fetch, under its own lock) before the copy to node-local storage.
+    (one fetch, under its own lock) before the copy to node-local storage. With
+    *refresh*, what it holds has to be the source's current version.
     """
     upstream = upstream_for(source.cache_key, dest)
     if upstream is None:
@@ -1711,20 +1790,42 @@ def fill(
             progress=progress,
             attempt_fn=attempt_fn,
         )
-    with entry_lock(upstream):
-        if not (upstream.is_file() and entry_is_complete_for(source, upstream)):
-            if upstream.is_file():
-                remove_entry_locked(upstream)
-            fetch_with_retries(
-                source,
-                upstream,
-                check=check,
-                progress=progress,
-                attempt_fn=attempt_fn,
-            )
-        else:
+    copy = functools.partial(
+        copy_between_tiers, upstream, dest, check=check, make_dir=make_dir
+    )
+    left = 3
+    while True:
+        if (
+            left
+            and not refresh
+            and upstream.is_file()
+            and entry_is_complete_for(source, upstream)
+        ):
+            # Without its lock, which only the user who has fetched it may be able to take.
             touch(upstream)
-    return copy_between_tiers(upstream, dest, check=check, make_dir=make_dir)
+        else:
+            with entry_lock(upstream):
+                usable = upstream.is_file()
+                if usable and not entry_is_complete_for(source, upstream):
+                    remove_entry_locked(upstream)
+                    usable = False
+                if not usable or refresh and not revalidate(source, upstream):
+                    fetch_with_retries(
+                        source,
+                        upstream,
+                        check=check,
+                        progress=progress,
+                        attempt_fn=attempt_fn,
+                    )
+                    return copy()
+                touch(upstream)
+                if not left:
+                    return copy()
+        try:
+            return copy()
+        except FileNotFoundError:
+            # Another computer has evicted it, which it cannot do while it is locked.
+            left -= 1
 
 
 def entry_is_complete_for(source: Source, entry: Path) -> bool:
@@ -1909,6 +2010,30 @@ def fill_small_file(
     return True
 
 
+def _stat_with_retries(source: Source) -> SourceVersion:
+    """``source.stat()``, again after a failure that can pass, as often as a transfer."""
+    retries = _base.fetch_retries()
+    for attempt in range(retries):
+        try:
+            return source.stat()
+        except Exception as exc:
+            if not is_transient(exc):
+                raise
+            count("remote_retries")
+            delay = _base.backoff_delay(attempt, _base.retry_after_of(exc))
+            _log.warning(
+                "transient failure asking for the version of %s (%s); retry %d/%d in "
+                "%.1fs",
+                source.display,
+                _base.scrub_secrets(str(exc)),
+                attempt + 1,
+                retries,
+                delay,
+            )
+            _base.sleep(delay)
+    return source.stat()
+
+
 def revalidate(source: Source, entry: Path) -> bool:
     """True when *entry* still holds the source's current version."""
     from torchfits._sources.fs import FileSource
@@ -1918,7 +2043,7 @@ def revalidate(source: Source, entry: Path) -> bool:
     recorded = SourceVersion.from_json(read_sidecar(entry).get("version"))
     if recorded is None:
         return False
-    return source.stat().matches(recorded)
+    return _stat_with_retries(source).matches(recorded)
 
 
 def ensure(
@@ -1947,25 +2072,25 @@ def ensure(
         return dest, False
     with entry_lock(dest, make_dir):
         if dest.is_file():
-            usable = entry_is_complete_for(source, dest)
-            if usable and refresh and not offline():
-                usable = revalidate(source, dest)
-            if usable:
+            if not entry_is_complete_for(source, dest):
+                remove_entry_locked(dest)
+            elif not refresh or offline() or revalidate(source, dest):
                 touch(dest)
                 return dest, False
-            remove_entry_locked(dest)
+            # A complete copy of an older version stays until the new one is here.
         if offline():
             upstream = upstream_for(source.cache_key, dest)
             if upstream is not None and upstream.is_file():
                 return copy_between_tiers(upstream, dest, check=check), True
             require_online(source.display)
-        if refresh:
-            upstream = upstream_for(source.cache_key, dest)
-            if upstream is not None and upstream.is_file():
-                with entry_lock(upstream):
-                    if not revalidate(source, upstream):
-                        remove_entry_locked(upstream)
-        fill(source, dest, check=check, make_dir=make_dir, progress=progress)
+        fill(
+            source,
+            dest,
+            check=check,
+            make_dir=make_dir,
+            progress=progress,
+            refresh=refresh,
+        )
         return dest, True
 
 

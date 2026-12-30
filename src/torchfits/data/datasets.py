@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import glob as _glob
+import hashlib
+import multiprocessing.context
 import os
 import random
 import shutil
@@ -19,6 +22,7 @@ from torch.utils.data import Dataset, IterableDataset
 
 from .._errors import TruncatedFITSError
 from .._fits_structure import BINARY_TABLE_XTENSIONS
+from .._io_engine.one_version import of_one_version
 from .._worker_threads import share_cpus_in_worker
 from .remote import (
     _quiet_cached_path,
@@ -36,44 +40,46 @@ HduRef = int | str
 HduSpec = HduRef | Sequence[HduRef]
 
 
+# The number of a process and how many there are, as whoever starts them says it.
+_RANK_VARIABLES = (
+    ("RANK", "WORLD_SIZE"),  # torchrun, DeepSpeed, Accelerate
+    ("OMPI_COMM_WORLD_RANK", "OMPI_COMM_WORLD_SIZE"),  # mpirun of Open MPI
+    ("PMI_RANK", "PMI_SIZE"),  # and that of MPICH
+    # srun. SLURM_NTASKS is also there in the script of a job and in the shell of
+    # salloc, which are one process, whatever the job has asked for.
+    ("SLURM_PROCID", "SLURM_STEP_NUM_TASKS"),
+    ("LOCAL_RANK", "WORLD_SIZE"),
+)
+
+
+def _process_group() -> tuple[int, int] | None:
+    """Rank and size of the initialized process group of ``torch.distributed``."""
+    group = torch.distributed
+    if not (group.is_available() and group.is_initialized()):
+        return None
+    return group.get_rank(), group.get_world_size()
+
+
+def _group_of_environment() -> tuple[int, int] | None:
+    for names in _RANK_VARIABLES:
+        rank, world_size = (os.environ.get(name, "") for name in names)
+        if rank.isdigit() and world_size.isdigit():
+            return int(rank), int(world_size)
+    # An error if it is not 0: nobody says how many there are.
+    rank = os.environ.get("RANK", "")
+    return (int(rank), 1) if rank.isdigit() else None
+
+
 def _resolve_rank_and_world_size(
-    rank: int | None = None, world_size: int | None = None
+    rank: int | None, world_size: int | None, of_parent: tuple[int, int] | None = None
 ) -> tuple[int, int]:
-    """Resolve distributed rank and world size across explicit inputs, env vars, and torch.distributed."""
-    if rank is not None and world_size is not None:
-        return _checked_rank_and_world_size(int(rank), int(world_size))
-
-    r = rank
-    w = world_size
-
-    # 1. Standard distributed cluster env vars (torchrun / DeepSpeed / FSDP / SLURM)
-    if r is None:
-        for env_var in ("RANK", "SLURM_PROCID", "LOCAL_RANK"):
-            val = os.environ.get(env_var)
-            if val is not None and val.isdigit():
-                r = int(val)
-                break
-    if w is None:
-        for env_var in ("WORLD_SIZE", "SLURM_NTASKS", "SLURM_NPROCS"):
-            val = os.environ.get(env_var)
-            if val is not None and val.isdigit():
-                w = int(val)
-                break
-
-    # 2. torch.distributed if initialized
-    if (
-        (r is None or w is None)
-        and torch.distributed.is_available()
-        and torch.distributed.is_initialized()
-    ):
-        if r is None:
-            r = torch.distributed.get_rank()
-        if w is None:
-            w = torch.distributed.get_world_size()
-
-    return _checked_rank_and_world_size(
-        0 if r is None else int(r), 1 if w is None else int(w)
-    )
+    """The part of this process: what the user says, the process group, that of the
+    process which has started this one (*of_parent*), or the environment."""
+    if rank is None or world_size is None:
+        found = _process_group() or of_parent or _group_of_environment() or (0, 1)
+        rank = found[0] if rank is None else rank
+        world_size = found[1] if world_size is None else world_size
+    return _checked_rank_and_world_size(int(rank), int(world_size))
 
 
 def _checked_rank_and_world_size(rank: int, world_size: int) -> tuple[int, int]:
@@ -122,8 +128,8 @@ def _worker_shard(
 
 def _shard_work_plan(
     seq: list[Any],
-    rank: int | None,
-    world_size: int | None,
+    rank: int,
+    world_size: int,
     seed: int,
     shuffle: bool,
 ) -> tuple[list[Any], list[int], int, int, int]:
@@ -134,7 +140,6 @@ def _shard_work_plan(
     first workers), permuted when *shuffle*, and ``worker_seed`` is
     ``seed + worker_id`` so shuffles are deterministic per worker and epoch.
     """
-    rank, world_size = _resolve_rank_and_world_size(rank, world_size)
     sharded, indices, worker_seed = _worker_shard(seq, rank, world_size, seed)
     if shuffle:
         g = torch.Generator()
@@ -171,21 +176,42 @@ class _EpochSeed:
     forked worker. Two datasets built with the same ``seed`` in the same
     process still replay the same sequence of epochs, so a run remains
     reproducible.
+
+    ``initial_seed()`` is another one in each worker, and ranks have the same one if all
+    begin with the same ``torch.manual_seed``, so the rank is a source, too. A hash mixes
+    them: with sums of small numbers, two workers often had the same seed. A single
+    process has no other to differ from, and keeps the seeds that it always had.
     """
 
-    __slots__ = ("_base", "_epoch")
+    __slots__ = ("_base", "_epoch", "group")
 
     def __init__(self, base: int) -> None:
         self._base = int(base)
         self._epoch = 0
+        # Rank and size of the process group of the process that has started this one.
+        self.group: tuple[int, int] | None = None
 
-    def next(self) -> int:
+    def __getstate__(self) -> tuple[Any, ...]:
+        # A worker that starts fresh has no process group, and only the environment
+        # would tell it the rank. A copy for later, as in a file, may not have this one.
+        group = self.group
+        if multiprocessing.context.get_spawning_popen() is not None:
+            group = _process_group() or group
+        return self._base, self._epoch, group
+
+    def __setstate__(self, state: tuple[Any, ...]) -> None:
+        self._base, self._epoch, self.group = state
+
+    def next(self, rank: int = 0) -> int:
         """Return this epoch's seed and advance the counter."""
         self._epoch += 1
-        mixed = (self._base * 1_000_003 + self._epoch) ^ (
-            torch.initial_seed() & 0x7FFFFFFF
-        )
-        return mixed & 0x7FFFFFFF
+        if rank == 0 and torch.utils.data.get_worker_info() is None:
+            mixed_sum = (self._base * 1_000_003 + self._epoch) ^ torch.initial_seed()
+            return mixed_sum & 0x7FFFFFFF
+        sources = repr((self._base, self._epoch, torch.initial_seed(), rank)).encode()
+        mixed = hashlib.blake2b(sources, digest_size=8).digest()
+        # PyTorch takes signed numbers of 64 bits, and the number of a worker is added.
+        return int.from_bytes(mixed, "little") >> 2
 
 
 def _buffered_shuffle(
@@ -229,8 +255,16 @@ class _EpochStream:
     """
 
     shuffle_buffer_size: int | None
+    rank: int | None
+    world_size: int | None
     _epoch_seed: _EpochSeed
     _epoch: int
+
+    def _part(self) -> tuple[int, int]:
+        """The rank of this process, and the size of the world."""
+        return _resolve_rank_and_world_size(
+            self.rank, self.world_size, self._epoch_seed.group
+        )
 
     def _generate(self) -> Iterator[Any]:
         raise NotImplementedError
@@ -245,7 +279,7 @@ class _EpochStream:
 
     def __iter__(self) -> Iterator[Any]:
         share_cpus_in_worker()
-        self._epoch = self._epoch_seed.next()
+        self._epoch = self._epoch_seed.next(self._part()[0])
         stream = self._items(self._generate())
         size = self.shuffle_buffer_size
         if size is not None and size > 1:
@@ -349,7 +383,9 @@ def _local_read_path(
 
 
 def _item_read_path(dataset: Any, idx: int, *, quiet: bool = False) -> str:
-    """Local path of map-style item *idx*, prefetching the next remote files.
+    """Local path of map-style item *idx*. While items are read one after the
+    other, this prefetches the next remote files, more of them the longer it
+    goes on; any other order is known only with each batch (_fetch_batch).
 
     Whether *this* item is remote is checked on every call (a prefix test),
     so an entry edited in place (``ds.files[i] = "vos:..."``) is still
@@ -367,15 +403,16 @@ def _item_read_path(dataset: Any, idx: int, *, quiet: bool = False) -> str:
             dataset.__dict__["_all_local_files"] = cached
         if cached[2]:
             return path  # type: ignore[no-any-return]
-    # Sequential reads (the common DataLoader order) only add the files that
-    # entered the look-ahead window since the previous item, instead of
-    # re-checking the whole window on every item.
-    end = idx + 1 + prefetch_window()
-    start = idx + 1
+    # Sequential reads only add the files that entered the look-ahead window
+    # since the previous item, instead of re-checking the whole window on
+    # every item. A sampler gives neighbours by chance now and then, which
+    # must not cost many files that nobody asked for.
+    start, run = idx + 1, 0
     mark = dataset.__dict__.get("_prefetch_mark")
     if mark is not None and mark[0] is files and mark[1] == idx - 1:
-        start = max(start, min(mark[2], end))
-    dataset.__dict__["_prefetch_mark"] = (files, idx, max(start, end))
+        start, run = max(start, mark[2]), mark[3] + 1
+    end = idx + 1 + min(prefetch_window(), 2 * run)
+    dataset.__dict__["_prefetch_mark"] = (files, idx, max(start, end), run)
     return _local_read_path(
         path,
         prefetch_ahead=files[start:end],
@@ -384,7 +421,32 @@ def _item_read_path(dataset: Any, idx: int, *, quiet: bool = False) -> str:
     )
 
 
+def _fetch_batch(dataset: Any, sources: Sequence[str]) -> None:
+    """Begin to fetch the remote files of a batch, all at the same time: a loader
+    that shuffles, or that has a sampler, tells the next files only by batch."""
+    remote = [source for source in sources if is_remote_url(source)]
+    layout = dataset.__dict__.get("cache_layout")
+    if len(remote) > 1 and layout is not None:
+        from torchfits._decoded import probably_derived
+
+        remote = [
+            source
+            for source in remote
+            if not probably_derived(source, layout, cache_dir=dataset.cache_dir)
+        ]
+    if len(remote) > 1:
+        prefetch_urls(remote, cache_dir=dataset.cache_dir)
+
+
 _R = TypeVar("_R")
+
+
+def _was_gone(exc: Exception) -> bool:
+    """Whether a file was not there, or was cut short. If another process had written it
+    again before the error was explained, it still is the one of CFITSIO."""
+    return isinstance(exc, (FileNotFoundError, TruncatedFITSError)) or (
+        "failed to find or open the following file" in str(exc)
+    )
 
 
 def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
@@ -400,13 +462,45 @@ def _read_item(dataset: Any, idx: int, load: Callable[[str], _R]) -> _R:
     path = _item_read_path(dataset, idx, quiet=True)
     try:
         return load(path)
-    except (FileNotFoundError, TruncatedFITSError):
+    except (OSError, RuntimeError) as exc:
         source = dataset.files[idx]
-        if path == source or not is_remote_url(source):
+        if path == source or not (_was_gone(exc) and is_remote_url(source)):
             raise
         _store_forget(path)
-        dataset.__dict__.pop("_prefetch_mark", None)  # prefetch the window again
+        # What was fetched ahead can be gone as well: begin again, with few files.
+        dataset.__dict__.pop("_prefetch_mark", None)
         return load(_item_read_path(dataset, idx))
+
+
+def _read_again(
+    source: str,
+    read: Callable[[Callable[[], str]], _R],
+    find: Callable[[], str],
+    find_again: Callable[[], Callable[[], str]] | None = None,
+) -> _R:
+    """``read(find)``, where ``find()`` gives the local path of *source*, as
+    :func:`_read_item` does it: once more if the cached copy that it found
+    vanished or was cut short. ``find_again()`` is for a *find* that keeps its
+    answer."""
+    found: list[str | None] = []
+
+    def found_by() -> str:
+        found.append(None)
+        path = find()
+        found[-1] = path
+        return path
+
+    try:
+        return read(found_by)
+    except (OSError, RuntimeError) as exc:
+        if not (_was_gone(exc) and is_remote_url(source)):
+            raise
+        if found:
+            path = found[-1]
+            if path is None:
+                raise  # the server has no such file
+            _store_forget(path)
+        return read(find if find_again is None else find_again())
 
 
 def _label_tensor(value: Any) -> torch.Tensor:
@@ -542,8 +636,14 @@ def _decoded_entry(
     from torchfits import _decoded
     from torchfits._sources import redact_uri
 
+    def derive(find: Callable[[], str]) -> str:
+        entry = _decoded.resolve(
+            item, layout, cache_dir=cache_dir, fetch=lambda _item: find()
+        )
+        return str(entry)
+
     try:
-        return str(_decoded.resolve(item, layout, cache_dir=cache_dir, fetch=fetch))
+        return _read_again(item, derive, lambda: fetch(item))
     except (FileNotFoundError, PermissionError):
         raise
     except Exception as exc:
@@ -806,6 +906,7 @@ def _band_role(name: str) -> str:
     return "flux"
 
 
+@of_one_version
 def discover_bands(
     path: str | Path,
     *,
@@ -985,6 +1086,16 @@ def _check_companion_shape(
     )
 
 
+def _require_pixels(flux: torch.Tensor, path: str, hdu: Any) -> None:
+    """Raise when *hdu* is empty: a batch of its tensors fails only in the model."""
+    if flux.shape == (0,):
+        from .._io_engine._hdu_lookup import no_image_error
+
+        error = no_image_error(path, hdu, 1)
+        if error is not None:
+            raise error
+
+
 def _load_image_payload(
     path: str,
     *,
@@ -1010,6 +1121,7 @@ def _load_image_payload(
         # One flux HDU, no companions (the common image dataset): the same
         # tensor the general path below builds, without its bookkeeping.
         flux = _read_image(path, hdus[0], device=device, mmap=mmap)
+        _require_pixels(flux, path, hdus[0])
         if add_channel_dim and flux.ndim == 2:
             flux = flux.unsqueeze(0)
         return flux
@@ -1190,6 +1302,7 @@ class FitsTensorDataset(Dataset[Any]):
         ``__getitem__``. The items are the same.
         """
         share_cpus_in_worker()
+        _fetch_batch(self, [self.files[i] for i in indices])
         if (
             self.__dict__.get("cache_layout") is not None
             or self.ivar_hdus is not None
@@ -1222,6 +1335,7 @@ class FitsTensorDataset(Dataset[Any]):
                 raise TypeError(
                     f"expected IMAGE tensor from {path} hdu={hdu!r}, got {type(flux)}"
                 )
+            _require_pixels(flux, path, hdu)
             return flux
 
         out: list[Any] = []
@@ -1520,9 +1634,25 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
         """The item from its read payload: ``transform`` applied, if any."""
         return payload if self.transform is None else self.transform(payload)
 
+    def _read(self, decoded: tuple[str, str] | None, find: Callable[[], str]) -> Any:
+        """One item, from its decoded cache entry or from the copy *find* gives."""
+        return _load_image_payload(
+            decoded[0] if decoded is not None else find(),
+            layout=decoded[1] if decoded is not None else None,
+            fallback=find if decoded is not None else None,
+            hdus=self.hdus,
+            ivar_hdus=self.ivar_hdus,
+            mask_hdus=self.mask_hdus,
+            device=self.device,
+            mmap=self.mmap,
+            add_channel_dim=self.add_channel_dim,
+            mask_is_dq=self.mask_is_dq,
+            bad_bits=self.bad_bits,
+        )
+
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
-            self.files, self.rank, self.world_size, self._epoch, self.shuffle
+            self.files, *self._part(), self._epoch, self.shuffle
         )
         # Positional shard of the label list (same split as the files) so a
         # label follows its file through rank/worker sharding and shuffling.
@@ -1545,20 +1675,9 @@ class FitsTensorIterableDataset(_EpochStream, IterableDataset[Any]):
                 )
 
             decoded = _decoded_item(self, item, local)
-            payload = _load_image_payload(
-                decoded[0] if decoded is not None else local(),
-                layout=decoded[1] if decoded is not None else None,
-                fallback=local if decoded is not None else None,
-                hdus=self.hdus,
-                ivar_hdus=self.ivar_hdus,
-                mask_hdus=self.mask_hdus,
-                device=self.device,
-                mmap=self.mmap,
-                add_channel_dim=self.add_channel_dim,
-                mask_is_dq=self.mask_is_dq,
-                bad_bits=self.bad_bits,
+            payload = self._finish(
+                _read_again(item, functools.partial(self._read, decoded), local)
             )
-            payload = self._finish(payload)
             if sharded_labels is None:
                 yield payload
             else:
@@ -1863,6 +1982,11 @@ class FitsSpectrumDataset(Dataset[Any]):
             return payload
         return payload, _label_tensor(self.labels[idx])
 
+    def __getitems__(self, indices: Sequence[int]) -> list[Any]:
+        """``[self[i] for i in indices]``. Remote files are fetched together."""
+        _fetch_batch(self, [self.files[i] for i in indices])
+        return [self[i] for i in indices]
+
     def __repr__(self) -> str:
         return (
             f"FitsSpectrumDataset(n={len(self.files)}, hdu={self.hdu!r}, "
@@ -1950,9 +2074,16 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
             bad_bits=bad_bits,
         )
 
+    def _read(self, find: Callable[[], str]) -> Any:
+        """One item, from the local copy that *find* gives."""
+        reader, path = self._spec_reader, find()
+        if self.column is not None:
+            return reader._read_table_arm(path)
+        return reader._layout_arms(reader._read_image_arms(path))
+
     def _generate(self) -> Iterator[Any]:
         sharded_files, indices, worker_seed, rank, world_size = _shard_work_plan(
-            self.files, self.rank, self.world_size, self._epoch, self.shuffle
+            self.files, *self._part(), self._epoch, self.shuffle
         )
         # Positional shard of the label list (same split as the files) so
         # duplicate paths keep their own labels.
@@ -1967,15 +2098,11 @@ class FitsSpectrumIterableDataset(_EpochStream, IterableDataset[Any]):
             end = min(i + 1 + prefetch_window(), len(indices))
             ahead = [sharded_files[indices[j]] for j in range(max(i + 1, mark), end)]
             mark = max(mark, end)
-            path = _local_read_path(
-                sharded_files[idx], prefetch_ahead=ahead, cache_dir=self.cache_dir
+            item = sharded_files[idx]
+            find = functools.partial(
+                _local_read_path, item, prefetch_ahead=ahead, cache_dir=self.cache_dir
             )
-            if self.column is not None:
-                payload = self._spec_reader._read_table_arm(path)
-            else:
-                payload = self._spec_reader._layout_arms(
-                    self._spec_reader._read_image_arms(path)
-                )
+            payload = _read_again(item, self._read, find)
             if self.transform is not None:
                 payload = self.transform(payload)
             if sharded_labels is None:
@@ -2120,6 +2247,7 @@ class FitsStagedCutoutIterableDataset(_EpochStream, IterableDataset[Any]):
     def _generate(self) -> Iterator[Any]:
         root, stage_root = self._stage_root()
         scope = PrefetchScope()
+        process = os.getpid()
         try:
             yield from self._cutout_stream(stage_root, scope)
         finally:
@@ -2127,7 +2255,8 @@ class FitsStagedCutoutIterableDataset(_EpochStream, IterableDataset[Any]):
             # they neither recreate the removed stage directory nor leave
             # their (staging-gone) errors behind for the next iterator.
             still_running = retire_prefetches(scope)
-            if self.cleanup and stage_root != root:
+            # A forked child has a copy of this iterator, but not of its files.
+            if self.cleanup and stage_root != root and os.getpid() == process:
                 shutil.rmtree(stage_root, ignore_errors=True)
                 if still_running:
                     # A transfer blocked in a network read stops at its next
@@ -2144,7 +2273,7 @@ class FitsStagedCutoutIterableDataset(_EpochStream, IterableDataset[Any]):
         from torchfits.io import open_subset_reader
 
         sharded_files, indices, worker_seed, _, _ = _shard_work_plan(
-            self.files, self.rank, self.world_size, self._epoch, self.shuffle_files
+            self.files, *self._part(), self._epoch, self.shuffle_files
         )
 
         rng = random.Random(worker_seed)

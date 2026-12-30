@@ -44,9 +44,11 @@ From the shell: `torchfits cache stage @files.txt -j 16 --pin` (see
 [`torchfits cache`](cli.md#cache)).
 
 Without staging, a dataset over remote URLs fetches each file on first
-access and prefetches the next ones in the background: 16 ahead, or 64 once
-the files turn out to be small (1 MiB or less, where the link's latency
-rather than its bandwidth sets the pace), at most 64 transfers per process.
+access. The files of a batch are fetched at the same time, whatever the sampler
+picks. While items are read one after the other, the next ones are prefetched
+in the background: up to 16 ahead, or 64 once the files turn out to be small
+(1 MiB or less, where the link's latency rather than its bandwidth sets the
+pace), at most 64 transfers per process.
 HTTP(S) files reuse keep-alive connections (no TCP/TLS handshake per file),
 each still dialled at the addresses the SSRF guard checked.
 
@@ -123,7 +125,10 @@ with torchfits.stage(urls, to="/tmp/job", cleanup=True, progress=report) as stag
 
 In a multi-rank job every rank may call `stage()` on the same list: ranks on
 one node start at different offsets (`LOCAL_RANK`, `SLURM_LOCALID`), each
-file is fetched once per node, and the others wait for it and reuse it.
+file is fetched once per node, and the others wait for it and reuse it. With
+`cleanup=True`, the rank that has fetched a file removes it when its `with` block
+ends. Let all ranks come to that end together, so that none still reads the file:
+make `torch.distributed.barrier()` the last line of the block.
 
 `make_loader(ds, stage=True)` stages `ds.files` (pinned) before the first
 epoch and points the dataset at the local copies: remote URLs go to the cache
@@ -249,7 +254,9 @@ Cloud instance NVMe has no portable marker: set
 `TORCHFITS_LOCAL_CACHE=/mnt/nvme/torchfits-cache` (or wherever the instance
 disk is mounted). With a local tier, a miss is fetched once into the shared
 tier and copied to the local one; a shared-tier hit is only copied. Without
-one, the shared tier is read directly. A dataset's explicit `cache_dir=` is a
+one, the shared tier is read directly. Several users can share it, and need write
+access to the folder only to fetch what it lacks. The byte ranges of
+[partial reads](#partial-reads-and-whole-downloads) are kept for each user. A dataset's explicit `cache_dir=` is a
 single directory with neither tiers nor budget.
 
 Each tier holds flat entries named `<sha256(uri)[:32]><suffix>`, keyed by the
@@ -358,7 +365,7 @@ logging.getLogger("torchfits.cache").setLevel(logging.DEBUG)
 
 ## Integrity and failures
 
-A transfer writes `<entry>.partial` (host-qualified on the shared tier) under
+A transfer writes `<entry>.<host>.partial` (without the host in the local tier) under
 an exclusive `flock` on the entry, then promotes it with an atomic rename only
 once it is proven complete: the transfer length matched (Content-Length,
 Content-Range, object size, file size), every HDU its headers declare is

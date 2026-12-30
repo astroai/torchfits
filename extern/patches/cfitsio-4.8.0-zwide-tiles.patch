@@ -1,0 +1,59 @@
+# torchfits: fix in imcompress.c, not (yet) upstream.
+#
+# imcomp_decompress_tile() undoes the H-transform of 8- and 16-bit integers in
+# 32 bits. They are enough for tiles with sides of up to 2^22 and 2^15 pixels
+# only: the sums of longer ones overflow, and pixels are read as others without
+# an error, or give error 412. Astropy writes such tiles (16 rows of an image
+# that is wider than 32768 pixels) with 64 bits. They are now read with 64 bits.
+#
+# imcomp_compress_tile() has the same limit, so that such tiles of CFITSIO are
+# wrong in the file. torchfits asks for shorter ones.
+#
+# Report draft: extern/patches/UPSTREAM.md §42.
+#
+--- a/imcompress.c
++++ b/imcompress.c
+@@ -6067,7 +6067,7 @@
+     double dnulval=0;
+     double bscale, bzero, actual_bzero, dummy = 0;    /* scaling parameters */
+     long tilesize;      /* number of bytes */
+-    int smooth, nx, ny, scale;  /* hcompress parameters */
++    int smooth, nx, ny, scale, hcomp64 = 0;  /* hcompress parameters */
+     LONGLONG nelemll = 0, offset = 0;
+     LONGLONG filebytes;
+ 
+@@ -6464,9 +6464,18 @@
+     /* allocate memory for the uncompressed array of tile integers */
+     /* The size depends on the datatype and the compression type. */
+     
+-    if ((infptr->Fptr)->compress_type == HCOMPRESS_1 &&
+-          ((infptr->Fptr)->zbitpix != BYTE_IMG &&
+-	   (infptr->Fptr)->zbitpix != SHORT_IMG) ) {
++    /* torchfits: 32 bits are enough to undo the H-transform of integers of 1 */
++    /* and 2 bytes in tiles with sides of up to 2^22 and 2^15 pixels */
++    if ((infptr->Fptr)->compress_type == HCOMPRESS_1) {
++        hcomp64 = ((infptr->Fptr)->zbitpix != BYTE_IMG &&
++                   (infptr->Fptr)->zbitpix != SHORT_IMG);
++        for (ii = 0; ii < (infptr->Fptr)->zndim; ii++)
++            if ((infptr->Fptr)->tilesize[ii] >
++                  ((infptr->Fptr)->zbitpix == BYTE_IMG ? 1L << 22 : 1L << 15))
++                hcomp64 = 1;
++    }
++
++    if (hcomp64) {
+ 
+            idatalen = tilelen * sizeof(LONGLONG);  /* 8 bytes per pixel */
+ 
+@@ -6566,10 +6575,10 @@
+ 
+         smooth = (infptr->Fptr)->hcomp_smooth;
+ 
+-        if ( ((infptr->Fptr)->zbitpix == BYTE_IMG || (infptr->Fptr)->zbitpix == SHORT_IMG)) {
++        if (!hcomp64) {
+             *status = fits_hdecompress(cbuf, nelemll, smooth, idata, tilelen, &nx, &ny,
+ 	        &scale, status);
+-        } else {  /* zbitpix = LONG_IMG (32) */
++        } else {  /* zbitpix = LONG_IMG (32), or a long tile */
+             /* idata must have been allocated twice as large for this to work */
+             *status = fits_hdecompress64(cbuf, nelemll, smooth, (LONGLONG *) idata, tilelen, &nx, &ny,
+ 	        &scale, status);

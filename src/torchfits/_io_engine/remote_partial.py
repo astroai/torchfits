@@ -29,6 +29,7 @@ VOSpace: see :func:`whole_file`).
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -715,6 +716,17 @@ class Localized:
         self._check_version()
         self.entry.ensure(ranges, defer=defer)
 
+    def into_one_file(self, fetch: Callable[[], _T]) -> _T:
+        """*fetch()*, and once more if the local copy was another file in the end:
+        when somebody has evicted it, a new one begins without what earlier
+        requests of the same read have put into the old one."""
+        for _ in range(MOST_NEW_COPIES):
+            before = self.entry.data_path
+            fetched = fetch()
+            if self.entry.data_path == before:
+                return fetched
+        raise PartialUnsupported("somebody removes the local copy again and again")
+
 
 def _run(
     url: str,
@@ -733,7 +745,7 @@ def _run(
             entry = open_entry(url, stream=stream, head_bytes=head_bytes)
             local = Localized(url, entry)
             local.get(0)  # a plain FITS file at all? (gzip etc. fall back)
-            return plan(local)
+            return local.into_one_file(functools.partial(plan, local))
         except RangeSourceChanged:
             if attempt == 0:
                 continue
@@ -1026,6 +1038,8 @@ SCAN_WINDOW_BYTES = 8 * 1024 * 1024
 
 
 _FILL_RACE_RETRIES = FILL_RACE_RETRIES
+# So often in a row can a local copy be gone before a scan is through with it.
+MOST_NEW_COPIES = 4
 
 
 def is_fill_race(exc: BaseException) -> bool:
@@ -1061,17 +1075,21 @@ class RemoteScan:
         return self.local.path
 
     def _ensure(self, a: int, b: int) -> None:
-        # Publish what the prefetch fetched while the previous window's
-        # native reader was open, then fetch whatever is still missing.
-        self.local.entry.commit_staged()
-        ensure_table_rows(
-            self.local, self.index, columns=self.columns, row_ranges=[(a, b)]
-        )
+        def fetch() -> None:
+            # Publish what the prefetch fetched while the previous window's
+            # native reader was open, then fetch whatever is still missing.
+            self.local.entry.commit_staged()
+            ensure_table_rows(
+                self.local, self.index, columns=self.columns, row_ranges=[(a, b)]
+            )
+
+        self.local.into_one_file(fetch)
 
     def iterate(
         self, run: Callable[[Any], Iterable[_T]], row_slice: Any
     ) -> Iterator[_T]:
-        """Yield ``run((a, b))`` over each window, prefetching the next one.
+        """Yield ``run((a, b))`` over each window, prefetching the next one. *run*
+        has to read :attr:`path`, which can be another file for each window.
 
         Windows are whole multiples of the batch size starting at the scan's
         first row, so the batches are exactly those of a local scan.
@@ -1102,19 +1120,20 @@ class RemoteScan:
                     daemon=True,
                 )
                 ahead.start()
-            # Fetched by the previous window's prefetch (waits for it while it
-            # runs); an error there is raised here, by the read's own fetch.
-            self._ensure(a, b)
             pos = a
             races = 0
             while True:
+                # Fetched by the previous window's prefetch (waits for it while it
+                # runs); an error there is raised here, by the read's own fetch.
+                self._ensure(pos, b)
+                path = self.path
                 try:
                     for batch in run((pos, b)):
                         yield batch
                         pos += _batch_rows(batch)
                         races = 0  # progress: the budget is per stall
                     break
-                except RuntimeError as exc:
+                except (RuntimeError, FileNotFoundError) as exc:
                     # Another reader of this URL (thread or process) filled
                     # other ranges of the cache file under the scan's open
                     # handle, which then reports the file as replaced. The
@@ -1122,7 +1141,12 @@ class RemoteScan:
                     # (batches stay aligned to the batch size). A busy
                     # neighbour can do that between any two batches, so only
                     # refusals without progress in between count.
-                    if races == _FILL_RACE_RETRIES or not is_fill_race(exc):
+                    # Another program can also evict that file, at any time. The
+                    # rows then go on in a new one, which self.path names.
+                    was_evicted = not os.path.exists(path)
+                    if races == _FILL_RACE_RETRIES or not (
+                        was_evicted or is_fill_race(exc)
+                    ):
                         raise
                     races += 1
         if ahead is not None:

@@ -19,7 +19,7 @@ the built-in types shown, so an `except` clause on any of them catches it:
 | `torchfits.HDUTypeError` | an image HDU given to a table call (`read_nrows`, `read_colnames`, `read_table_info`, `table.*`, `read(mode="table")`) or a table HDU given to an image call (`read_shape`, `read(mode="image")`) | `TypeError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.KeywordNotFoundError` | `read_keys`, `header[key]` or `update_header(delete=/rename=)` names a keyword the HDU does not carry | `KeyError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.FITSFormatError` | the file is empty, does not start with `SIMPLE`, has an unparseable header, or is compressed as a whole in a format CFITSIO cannot read (zip, pack, LZH) | `OSError`, `RuntimeError`, `TorchFitsError` |
-| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy); an edit made in place of such a data unit raises it before it writes. A file that ends inside the fill after its last data unit holds all its data, reads and takes edits | `FITSFormatError` |
+| `torchfits.TruncatedFITSError` | the file ends inside a header or data unit (an interrupted download or copy); an edit made in place of such a data unit, or one that would move it, raises it before it writes. A file that ends inside the fill after its last data unit holds all its data, reads and takes edits | `FITSFormatError` |
 | `torchfits.UnknownColumnError` / `torchfits.ColumnExistsError` | see [Column errors](api-tables.md#column-errors) | `KeyError`, `ValueError`, `TorchFitsError` |
 | `UnsupportedURLSchemeError` | a `scheme://` path no torchfits source or CFITSIO driver reads (`sftp://`, a typo); the message names the scheme and the supported ones. Not exported: catch `ValueError` | `ValueError`, `OSError`, `RuntimeError`, `TorchFitsError` |
 | `torchfits.TorchFitsError` | the base of every exception on this page; catches any error torchfits raises on purpose | `Exception` |
@@ -418,6 +418,8 @@ users expect from `imcopy` / CFITSIO, e.g.
 `torchfits cutout 'mosaic.fits[1:256,1:256]' out.fits`. For Python /
 NumPy-style windows use `read_subset` or CLI `--box` (0-based half-open).
 Do not stack a path section with `read_subset` / `--box` on the same call.
+The first pixel is 1, and a 0 is an error. In a compressed image, a section has
+NaN for infinite pixels; `read_subset` and `--box` keep them.
 Binspec and other CFITSIO filters are unsupported; use `where=`.
 
 A section is recognised only when it ends the file name. A `[` elsewhere, for
@@ -580,7 +582,13 @@ TableHDURef(name='CAT', rows=3, cols=2)
 
 Paths may include a CFITSIO **image section** (`file.fits[10:100,20:200]`);
 existence checks use the base path before `[`. Use `hdu=` instead of
-`file.fits[1]`.
+`file.fits[1]`. A function that reads or changes a table raises `ValueError` when
+the name selects another HDU than `hdu=`.
+
+The list stays right when the same process changes its file: an HDU is found
+again after `insert_hdu()`, `delete_hdu()` or a write of the list over its own
+file. One that is gone raises `RuntimeError`, and so does one that another
+program has given another header.
 
 !!! warning "The open model is read-oriented"
     `TensorHDU.data` is a read-oriented `DataView`; `HDUList` has no
@@ -816,7 +824,7 @@ torchfits.write(
 | `compress` | `bool` or `str` | `False` | codec name or `True` (`RICE_1`) for the image HDUs; see [Tile-compression controls](#tile-compression-controls). A table is written uncompressed, as `fpack` leaves one without `-table`: [`table.write(compress=)`](api-tables.md#tile-compressed-tables) writes a tile-compressed table |
 | `quantize` | `None` or `str` or `dict` | `None` | Opt-in robust `BITPIX=16` pack for float images (`"robust"` or `{"lo_q", "hi_q", "keep_zero"}`). Default keeps native float. |
 | `checksum` | `bool` | `False` | Stamp `DATASUM`/`CHECKSUM` on every HDU of the new file (see [Checksums](#checksums)) |
-| `tile_shape` | sequence of `int` or `None` | `None` | Compression tile size per image axis, in **tensor axis order** (`(rows, cols)` for a 2-D image), like `fpack -t`. It covers the trailing axes; leading axes it leaves out get size 1. `-1` (or a size past the axis length) means the whole axis. Default: one image row per tile (16 rows for `HCOMPRESS_1`). `HCOMPRESS_1` tiles must span exactly two axes of at least 4 pixels. Applies to every image HDU written; requires `compress=`. Keyword-only. |
+| `tile_shape` | sequence of `int` or `None` | `None` | Compression tile size per image axis, in **tensor axis order** (`(rows, cols)` for a 2-D image), like `fpack -t`. It covers the trailing axes; leading axes it leaves out get size 1. `-1` (or a size past the axis length) means the whole axis. Default: one image row per tile (16 rows for `HCOMPRESS_1`, or up to 30 where 16 leave too few for the last tile, and in parts if a row of 16-bit integers is longer than 32768 pixels). `HCOMPRESS_1` tiles must span exactly two axes of at least 4 pixels, and for 16-bit integers of at most 32768 pixels (the other axis at most 16384). Applies to every image HDU written; requires `compress=`. Keyword-only. |
 | `quantize_level` | `float` or `None` | `None` | How float images are quantized in a tile-compressed write, like `fpack -q`. `> 0`: step = tile noise sigma / level (larger = finer); `< 0`: absolute step `abs(level)`; `0`: lossless (only `GZIP_1`/`GZIP_2`). `None`: lossless for `GZIP_1`, `4.0` for the other codecs. Not the same as `quantize=`. Keyword-only. |
 | `quantize_method` | `str` or `None` | `None` | `"subtractive_dither_1"` (CFITSIO default), `"subtractive_dither_2"` (also keeps exact zeros; not with `HCOMPRESS_1`) or `"no_dither"` (default level `16`). Recorded as `ZQUANTIZ`. Keyword-only. |
 | `dither_seed` | `int` or `None` | `None` | Dither seed `1..10000`, recorded as `ZDITHER0`; fixing it makes repeated writes byte-identical. `None`: CFITSIO picks one from the clock. Keyword-only. |
@@ -1517,8 +1525,9 @@ read-ahead does, from 16 KiB to that block, instead of through stdio's 8 KiB
 buffer. A tile-compressed image then takes tens of read calls instead of
 about one per tile, and no more bytes: a parallel decode keeps each
 thread's windows to its own band of tiles, and every window stops at the
-end of the image's data. Local file systems keep stdio, and so does a build
-against an environment CFITSIO. `TORCHFITS_READ_BLOCK` overrides it for
+end of the image's data. Local file systems get windows of 8 KiB, so that a
+process and its forked children can read one open file. A build against an
+environment CFITSIO keeps stdio. `TORCHFITS_READ_BLOCK` overrides it for
 files opened afterwards: `0` or `off` keeps stdio everywhere, a byte count
 forces that block
 ([Environment variables](architecture.md#environment-variables)).

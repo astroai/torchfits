@@ -362,6 +362,22 @@ NB_MODULE(_core, m) {
                "Row-major means NAXISn reversed, matching ``Metadata.shape()``\n"
                "and the tensor paths -- not ``Metadata.image_info()``.");
 
+    m.def("forget_other_versions",
+          [](const std::string& path, int64_t dev, uint64_t ino, int64_t size,
+             int64_t mtime_ns, int64_t ctime_ns) {
+              d::FileVersion version;
+              version.dev = static_cast<dev_t>(dev);
+              version.ino = static_cast<ino_t>(ino);
+              version.size = static_cast<off_t>(size);
+              version.mtime_ns = mtime_ns;
+              version.ctime_ns = ctime_ns;
+              d::forget_other_versions(path, version);
+          },
+          nb::arg("filename"), nb::arg("dev"), nb::arg("ino"), nb::arg("size"),
+          nb::arg("mtime_ns"), nb::arg("ctime_ns"),
+          "Drop what is remembered about a file unless it describes this version,\n"
+          "which path_version() found under the name.");
+
       m.def("clear_shared_read_meta_cache", []() {
         d::clear_shared_meta_cache();
     });

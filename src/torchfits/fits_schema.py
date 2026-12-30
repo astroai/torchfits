@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import functools
+import math
 import re
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, NamedTuple
 
 from ._hdu.card import written_key_name
 from ._int_codes import CODE_RANGE, CONVENTION_OFFSET, convention_dtype_of
@@ -92,6 +93,59 @@ def _parse_tform_text(raw: str) -> TformInfo:
         return TformInfo(tform=text, repeat=repeat, vla=False, code=code)
 
     return TformInfo(tform=text, repeat=1, vla=False, code=None)
+
+
+_TDIM_RE = re.compile(r"^\s*\(\s*(\d+(?:\s*,\s*\d+)*)\s*\)\s*$")
+_TEXTS_TFORM_RE = re.compile(r"^\d+\s*A\s*(\d+)$")
+
+
+def parse_tdim(tdim: Any) -> tuple[int, ...] | None:
+    """``'(a,b,c)'`` -> ``(a, b, c)`` (FITS order), or None when malformed."""
+    if tdim is None:
+        return None
+    match = _TDIM_RE.match(str(tdim))
+    if match is None:
+        return None
+    dims = tuple(int(part) for part in match.group(1).split(","))
+    if any(dim <= 0 for dim in dims):
+        return None
+    return dims
+
+
+def text_width(tform: Any, tdim: Any = None) -> int | None:
+    """The width of each text in a character column with several of them in a
+    cell: the first axis of its ``TDIM``, or the 4 of a ``TFORM`` such as
+    ``12A4``. None for a column of one text per cell, and any other.
+
+    A ``TDIM`` of less than the whole cell leaves its last characters
+    undefined (FITS 4.0, 7.3.2)."""
+    info = parse_tform(tform)
+    if info.code != "A" or info.vla:
+        return None
+    dims = parse_tdim(tdim)
+    match = _TEXTS_TFORM_RE.match(info.tform)
+    width = int(match.group(1)) if match else 0
+    if dims is not None and len(dims) > 1 and math.prod(dims) <= info.repeat:
+        width = dims[0]
+    return width if 0 < width < info.repeat and info.repeat % width == 0 else None
+
+
+def tform_of_texts(tform: str, tdim: Any = None) -> str:
+    """*tform*, as ``12A4`` for a character column with texts of 4 characters
+    in a cell (:func:`text_width`)."""
+    width = text_width(tform, tdim)
+    return tform if width is None else f"{parse_tform(tform).repeat}A{width}"
+
+
+def text_widths(
+    header: Mapping[str, Any] | None, selected: set[str] | None = None
+) -> dict[str, int]:
+    """``{column: text_width}`` of the columns that have one."""
+    widths = {
+        col.name: text_width(col.tform, col.tdim)
+        for col in iter_table_columns(header or {}, selected=selected)
+    }
+    return {name: width for name, width in widths.items() if width is not None}
 
 
 def tform_code_and_repeat(tform: Any) -> tuple[str, int] | None:
@@ -481,19 +535,109 @@ def stored_null_map(header_map: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-# Keywords indexed by table column (FITS 4.0 sec. 7.2-7.3, WCS paper III),
-# optionally followed by a WCS alternate-version letter. Such a keyword has
+# Keywords indexed by table column (FITS 4.0 sec. 7.2-7.3 and table 22, and
+# the description, UCD and utype that VizieR and STILTS write), optionally
+# followed by a WCS alternate-version letter. Such a keyword has
 # at most 8 characters and a column index of 1 to 3 ASCII digits (TFIELDS
 # <= 999): a longer name is written as a HIERARCH card of its own, and \d
 # also matches a non-ASCII digit, which the writers refuse ("TNULL\u0663").
 # \Z, not $: "$" also matches before a trailing newline, so "TUNIT9\n" was
 # taken for column 9's card and dropped, where the writers refuse the key.
 _COLUMN_CARD_RE = re.compile(
-    r"^(?=.{1,8}\Z)"
-    r"(TTYPE|TFORM|TUNIT|TNULL|TSCAL|TZERO|TDISP|TDIM|TBCOL|TLMIN|TLMAX|TDMIN"
-    r"|TDMAX|TCTYP|TCUNI|TCRPX|TCRVL|TCDLT|TCROT|TCRDE|TCSYE|TCNAM|TRPOS)"
-    r"([0-9]{1,3})([A-Z]?)\Z"
+    r"""(?x) ^(?=.{1,8}\Z) (?:
+    (TTYPE|TFORM|TUNIT|TNULL|TSCAL|TZERO|TDISP|TDIM|TBCOL|TLMIN|TLMAX|TDMIN|TDMAX
+      |TCTYP|TCUNI|TCRPX|TCRVL|TCDLT|TCROT|TCRDE|TCSYE|TCNAM|TCRD|TCSY|TCNA|TWCS
+      |TRPOS|TRDIR|TCOMM|TUCD|TUTYP
+      # axis 1 of the images in column 5 (1CTYP5), and its axes 1 and 2 (12PC5)
+      |[1-9][0-9]?(?:CTYP|CUNI|CRPX|CRVL|CDLT|CROT|CNA|CRD|CSY)|[1-9][1-9](?:PC|CD)
+    ) ([0-9]{1,3}) ([A-Z]?)
+    # Short ones, which need the letter.
+    |(T(?:CTY|CUN|CRP|CRV|CDE)|[1-9][0-9]?(?:CTY|CUN|CRP|CRV|CDE)
+    ) ([0-9]{1,3}) ([A-Z])
+    # Parameter 1 of the projection of column 5: TPV5_1, 2PV5_1.
+    |((?:T|[1-9][0-9]?)(?:PV|V|PS|S)) ([0-9]{1,3}) (_[0-9]{1,2}[A-Z]?)
+    # Columns 5 and 6 are the axes of a plane: TPC5_6, TCD5_6.
+    |(TPC?|TCD?) ([0-9]{1,3}) (_[0-9]{1,3}[A-Z]?)
+    )\Z"""
 )
+_PAIR_STEMS = frozenset(("TP", "TPC", "TC", "TCD"))
+# The other names of table 22, for column numbers that leave no room for these: behind
+# the T or the number of an axis, and whole ones.
+_SHORTER_ENDS = {
+    **{"CTYP": "CTY", "CUNI": "CUN", "CRPX": "CRP", "CRVL": "CRV", "CDLT": "CDE"},
+    **{"PV": "V", "PS": "S"},
+}
+_SHORTER_STEMS = {
+    **{
+        f"{axis}{end}": f"{axis}{short}"
+        for axis in ("T", *map(str, range(1, 100)))
+        for end, short in _SHORTER_ENDS.items()
+    },
+    **{"TPC": "TP", "TCD": "TC", "TCNAM": "TCNA", "TCRDE": "TCRD", "TCSYE": "TCSY"},
+}
+# The frame, the times and the place of the observer. These names of table 22 begin
+# with neither a T nor the number of an axis, so other programs may have cards of the
+# same name for something else. They are about a column if this has axes of its own.
+_FRAME_CARD_RE = re.compile(
+    r"(?=.{1,8}\Z)(LONP|LATP|WCAX|WCSN|RADE|EQUI|SPEC|SSYS|SOBS|SSRC|VSYS|ZSOU|VANG"
+    r"|RFRQ|RWAV|MJDOB|MJDA|DAVG|DOBS|OBSG[XYZ])([0-9]{1,3})([A-Z]?)\Z"
+)
+_AXIS_STEM_RE = re.compile(r"(?:T|[1-9][0-9]?)(?:CTYP?|CRVL?|CRPX?)\Z")
+
+
+class ColumnCard(NamedTuple):
+    """The name of a card that is about a column, in its parts."""
+
+    stem: str
+    column: int
+    #: A letter, or ``_`` and the number of a parameter, or of the second column.
+    rest: str
+
+    @property
+    def columns(self) -> tuple[int, ...]:
+        """This column, and the one behind the ``_`` of ``TPCn_k`` and ``TCDn_k``."""
+        if self.stem not in _PAIR_STEMS:
+            return (self.column,)
+        return (self.column, int(self.rest.strip("_ABCDEFGHIJKLMNOPQRSTUVWXYZ")))
+
+    def for_columns(self, columns: Sequence[int]) -> str:
+        """The name of this card if its columns had these numbers."""
+        column, rest = columns[0], self.rest
+        if self.stem in _PAIR_STEMS:
+            letter = rest[-1] if rest[-1].isalpha() else ""
+            rest = f"_{columns[1]}{letter}"
+        name = f"{self.stem}{column}{rest}"
+        if len(name) > 8 and self.stem in _SHORTER_STEMS:
+            name = f"{_SHORTER_STEMS[self.stem]}{column}{rest}"
+        return name
+
+
+def columns_with_axes(keys: Iterable[Any]) -> frozenset[int]:
+    """The columns that have cards about their axes, among cards with these keys."""
+    keys = list(map(str, keys))
+    text = "\n".join(keys).upper()
+    if not ("CTY" in text or "CRV" in text or "CRP" in text):
+        return frozenset()
+    cards = (column_card(written_key_name(key)) for key in keys)
+    abouts = [about for about in cards if about is not None]
+    return frozenset(it.column for it in abouts if _AXIS_STEM_RE.match(it.stem))
+
+
+@functools.lru_cache(maxsize=4096)
+def column_card(
+    name: str, with_axes: frozenset[int] = frozenset()
+) -> ColumnCard | None:
+    """The parts of the name of a card, as the writers write it, if it is about a
+    column, so that it goes with this column. *with_axes* has the
+    :func:`columns_with_axes` of the table."""
+    match = _COLUMN_CARD_RE.match(name)
+    if match is None:
+        frame = _FRAME_CARD_RE.match(name) if with_axes else None
+        if frame is not None and int(frame[2]) in with_axes:
+            return ColumnCard(frame[1], int(frame[2]), frame[3])
+        return None
+    stem, column, rest = (part for part in match.groups() if part is not None)
+    return ColumnCard(stem, int(column), rest)
 
 
 def remap_table_column_cards(
@@ -515,23 +659,54 @@ def remap_table_column_cards(
     out: list[Any] = []
     keys = [str(card[0]) for card in cards]
     name_of = _same_name if _spelled_as_written(keys) else written_key_name
+    with_axes = columns_with_axes(keys)
     for card in cards:
         key, value, comment = card[0], card[1], card[2]
         # Matched by the keyword the writers write: a padded or HIERARCH
         # spelling is that column's card too, and a key that is not printable
         # ASCII is none ("tunıt1".upper() is "TUNIT1"); the writers refuse it.
-        match = _COLUMN_CARD_RE.match(name_of(key))
-        if match is None:
+        about = column_card(name_of(key), with_axes)
+        if about is None:
             out.append(card)
             continue
-        stem, index, alt = match.groups()
-        if stem in drop:
+        if about.stem in drop:
             continue
-        target = new_index.get(old_names.get(int(index), ""))
-        if target is None:
-            continue
-        out.append(type(card)(f"{stem}{target}{alt}", value, comment))
+        targets = [
+            place
+            for column in about.columns
+            if (place := new_index.get(old_names.get(column, ""))) is not None
+        ]
+        if len(targets) == len(about.columns):
+            out.append(type(card)(about.for_columns(targets), value, comment))
     return out
+
+
+# CFITSIO gives these the new number of their column when it deletes one before it.
+_RENUMBERED_BY_CFITSIO = frozenset(
+    ("TTYPE", "TFORM", "TUNIT", "TNULL", "TSCAL", "TZERO", "TDISP", "TDIM", "TBCOL")
+    + ("TLMIN", "TLMAX", "TDMIN", "TDMAX")
+    + ("TCTYP", "TCUNI", "TCRPX", "TCRVL", "TCDLT", "TCROT")
+)
+
+
+def cards_left_by_cfitsio(
+    keys: Iterable[Any], places: Mapping[int, int]
+) -> dict[str, str]:
+    """``{name: new name}`` of the cards of columns that ``fits_delete_col`` leaves
+    alone, with an empty new name for those that go away. *places* has the new number of
+    each column that stays, among those with these *keys*."""
+    keys = list(keys)
+    with_axes = columns_with_axes(keys)
+    found = {}
+    for key in keys:
+        name = written_key_name(key)
+        about = column_card(name, with_axes)
+        if about is None or (about.stem in _RENUMBERED_BY_CFITSIO and not about.rest):
+            continue
+        targets = [places[column] for column in about.columns if column in places]
+        is_kept = len(targets) == len(about.columns)
+        found[name] = about.for_columns(targets) if is_kept else ""
+    return found
 
 
 # An ASCII table's TNULLn that is an integer: blanks, a sign and decimal

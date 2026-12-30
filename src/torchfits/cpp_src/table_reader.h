@@ -87,7 +87,7 @@ public:
     // borrowed handle, under the handle's guard. The GIL must be released.
     template <class F>
     void run_io(F&& fn) {
-        std::lock_guard<std::mutex> io_lock(io_mutex_);
+        std::lock_guard<core::OpenFileMutex> io_lock(io_mutex_);
         if (io_guard_) {
             io_guard_(std::function<void()>(std::forward<F>(fn)));
         } else {
@@ -161,7 +161,7 @@ public:
     //
     // INVARIANT: any binding that accepts a TableReader capsule must hold
     // io_mutex_ for the whole call, with the GIL released.
-    mutable std::mutex io_mutex_;
+    mutable core::OpenFileMutex io_mutex_;
 
 private:
     // --- layout (table_reader_layout.cpp) ---

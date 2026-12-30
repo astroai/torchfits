@@ -347,6 +347,22 @@ def test_derived_entries_count_in_the_budget(shared, tmp_path, monkeypatch):
     assert pinned.exists()
 
 
+def test_the_older_of_two_entries_goes_first_within_one_step_of_the_clock(
+    shared, tmp_path
+):
+    """The time of a file moves in steps of some milliseconds, or even seconds."""
+    entries = []
+    for i in range(6):
+        p = tmp_path / f"s{i}.fits"
+        torchfits.write(str(p), torch.full((64, 64), float(i)), compress="RICE_1")
+        entries.append(_derive(p, "blocks"))
+    for entry in entries:
+        os.utime(store.sidecar_path(entry), (1e9, 1e9))
+    tier = store.tiers()[0]
+    size = entries[0].stat().st_size
+    assert store.evict(tier, target_bytes=2 * size + 100) == entries[:4]
+
+
 # ------------------------------------------------------ integrity / errors
 
 
@@ -739,3 +755,18 @@ def test_a_missing_hdu_is_the_requests_error_not_a_damaged_entry(
             0
         ]
     assert entry.exists()  # not dropped
+
+
+@pytest.mark.parametrize("layout", ["raw", "fits", "blocks"])
+def test_a_relative_path_is_in_the_current_folder(tmp_path, monkeypatch, layout):
+    """What this process has noted about a name belongs to one folder."""
+    for value, folder in enumerate(("a", "b")):
+        (tmp_path / folder).mkdir()
+        torchfits.write(
+            str(tmp_path / folder / "x.fits"), torch.full((4, 4), float(value))
+        )
+    images = FitsImageDataset(["x.fits"], return_label=False, cache_layout=layout)
+    for _again in range(3):
+        for value, folder in enumerate(("a", "b")):
+            monkeypatch.chdir(tmp_path / folder)
+            assert images[0].unique().tolist() == [value]

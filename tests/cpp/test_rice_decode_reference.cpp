@@ -1,6 +1,6 @@
 // The vendored RICE_1 decoders must behave exactly like CFITSIO's own.
 //
-// extern/patches/cfitsio-4.7.0-ricecomp-word-decode.patch gives ricecomp.c
+// extern/patches/cfitsio-4.8.0-ricecomp-word-decode.patch gives ricecomp.c
 // word-wise decoders (built with GCC and Clang) that read the bit stream
 // through a 64-bit register instead of one byte at a time. This check runs
 // them against a copy of the byte-wise decoders they replace (cfitsio-4.7.0

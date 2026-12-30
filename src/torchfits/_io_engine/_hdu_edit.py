@@ -10,7 +10,11 @@ from typing import Any, List, Tuple, Union
 
 from .._errors import HDUNotFoundError
 from ..hdu import Header
-from ._file_ops import _resolve_compression_algorithm
+from ._file_ops import (
+    _resolve_compression_algorithm,
+    hdus_moved,
+    one_change_at_a_time,
+)
 from ._hdu_splice import (
     Piece,
     header_has_card,
@@ -73,6 +77,7 @@ def _nonempty(pieces: List[Piece]) -> List[Piece]:
     return [p for p in pieces if isinstance(p, bytes) or p[2] is None or p[2] > p[1]]
 
 
+@one_change_at_a_time
 def delete_hdu(
     path: str,
     hdu: Union[int, str],
@@ -123,7 +128,7 @@ def delete_hdu(
             _nonempty([image_extension_as_primary(next_raw), (path, next_data, end)]),
             restamp=restamp,
         )
-        return
-
-    start, _data, stop, _raw = hdus[target]
-    publish_spliced(path, _nonempty([(path, 0, start), (path, stop, end)]))
+    else:
+        start, _data, stop, _raw = hdus[target]
+        publish_spliced(path, _nonempty([(path, 0, start), (path, stop, end)]))
+    hdus_moved(path, lambda at: None if at == target else at - (at > target))

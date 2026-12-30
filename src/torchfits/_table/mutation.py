@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from typing import Any, Callable, Optional
 
 from .._compression import sniff
 from .._errors import ColumnExistsError, UnknownColumnError
-from ._cell_shape import flatten_cells
+from .._native_arrays import plain_cells
+from ._cell_shape import flatten_cells, replacement_texts
+from .._io_engine._file_ops import one_change_at_a_time
+from .._io_engine._hdu_lookup import refuse_cut_file, table_path
 from .._io_engine._write_helpers import (
     _validate_schema_numerics,
     check_column_kind,
@@ -34,6 +38,7 @@ from .._table.utils import (
 )
 from .._table.write import (
     _scaled_columns_as_stored,
+    _column_name_index_map,
     _extract_table_schema_from_header,
     _ordered_dict_for_columns,
     _resolve_table_hdu_index_and_columns,
@@ -48,6 +53,7 @@ from ._mutation_coerce import (
     _check_tnull_column,
     _column_null_cells,
     _column_scaling_map,
+    ascii_fields,
     _coerce_rows_from_arrow,
     _exact_int_list,
     nulls_of_format,
@@ -117,10 +123,32 @@ def _reject_unknown_columns(
         )
 
 
+def _refuse_other_units(rows: dict[str, Any], header_map: dict[str, Any]) -> None:
+    """``ValueError`` for astropy values (a ``Quantity``, a ``Column``) in another
+    unit than the ``TUNITn`` of their column: they were stored as they are."""
+    index = {name: idx for idx, name in _column_name_index_map(header_map).items()}
+    for name, value in rows.items():
+        unit = getattr(value, "unit", None)
+        stored = str(header_map.get(f"TUNIT{index.get(str(name))}") or "").strip()
+        if not stored or not type(unit).__module__.startswith("astropy.units"):
+            continue
+        units = sys.modules["astropy.units"]  # loaded: the values have a unit
+        known = units.Unit(stored, parse_strict="silent")
+        if units.UnrecognizedUnit in (type(known), type(unit)):
+            continue  # nothing says how the two compare
+        if unit != known:
+            raise ValueError(
+                f"Column {name!r} is in {stored}, and its new values are in "
+                f"{str(unit) or 'no unit'}: give them in {stored} "
+                f"(.to({stored!r})); nothing was written"
+            )
+
+
 def _is_binary_table(header_map: dict[str, Any]) -> bool:
     return str(header_map.get("XTENSION", "")).strip().upper() != "TABLE"
 
 
+@one_change_at_a_time
 def insert_column(
     path: str,
     name: str,
@@ -135,7 +163,7 @@ def insert_column(
     tscal: Optional[float] = None,
     tzero: Optional[float] = None,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
 
@@ -169,7 +197,9 @@ def insert_column(
         else "binary"
     )
     ascii_table = table_type == "ascii"
-    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
+    values, format, tzero = _empty_list_layout(
+        plain_cells(values), format, tscal, tzero
+    )
     # Nulls only, which have no type of their own, are the nulls of format=,
     # else blank strings, as table.write writes them (nulls_for_format; a
     # list went in as float64 NaN, and Arrow nulls were refused).
@@ -287,6 +317,7 @@ def _empty_list_layout(
     return np.asarray(no_rows), fmt, tzero
 
 
+@one_change_at_a_time
 def replace_column(
     path: str,
     name: str,
@@ -300,7 +331,7 @@ def replace_column(
     tscal: Optional[float] = None,
     tzero: Optional[float] = None,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(name, str) or not name:
         raise ValueError("name must be a non-empty string")
 
@@ -316,11 +347,15 @@ def replace_column(
         raise UnknownColumnError.for_names(
             [name], columns, path=path, hdu=target_hdu, prefix="replace_column: "
         )
+    if unit is None:
+        _refuse_other_units({name: values}, header_map)
 
     num_rows = _naxis2_row_count(header_map, path)
     existing_schema = _extract_table_schema_from_header(header_map, columns)
     existing_meta = dict(existing_schema.get(name, {}))
-    values, format, tzero = _empty_list_layout(values, format, tscal, tzero)
+    values, format, tzero = _empty_list_layout(
+        plain_cells(values), format, tscal, tzero
+    )
     fmt = (
         str(format).strip().upper()
         if format is not None
@@ -341,6 +376,10 @@ def replace_column(
     values, nulls = _vla_column_nulls(name, values, fmt) or _split_null_cells(
         name, values, _is_logical_tform(fmt), booleans=not fmt
     )
+    if format is None and dim is None and not ascii_table:
+        values, dim, fmt = replacement_texts(
+            name, values, fmt, existing_meta.get("dim")
+        )
     values, cell_tdim = flatten_cells(name, values, dim)
     if dim is None:
         dim = cell_tdim
@@ -483,6 +522,18 @@ def _restamp_checksums(path: str, hdu: int, header_map: dict[str, Any]) -> None:
         write_checksums(path, hdu=hdu)
 
 
+def _refuse_moving_a_cut_hdu(
+    path: str, header_map: dict[str, Any], tform_map: dict[str, str], rows: int
+) -> None:
+    """:func:`refuse_cut_file` when *rows* more rows, or cells in the heap, may
+    need 2880-byte blocks that move the HDUs behind the table."""
+    width = int(header_map.get("NAXIS1", 0))
+    size = width * int(header_map.get("NAXIS2", 0)) + int(header_map.get("PCOUNT", 0))
+    heap = any(parse_tform(tform).vla for tform in tform_map.values() if tform)
+    if heap or rows * width > -size % 2880:
+        refuse_cut_file(path)
+
+
 def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
     """Run a native row mutator (``write(target, widen_in_place)``) on ``path``.
 
@@ -512,12 +563,13 @@ def _commit_rows(path: str, write: Callable[[str, bool], bool]) -> None:
     _invalidate_written_target(path, target)
 
 
+@one_change_at_a_time
 def append_rows(
     path: str,
     rows: dict[str, Any],
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -525,9 +577,11 @@ def append_rows(
 
     target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
     _reject_unknown_columns(rows, columns, path, target_hdu, "append_rows")
+    _refuse_other_units(rows, header_map)
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
     scaling = _column_scaling_map(header_map, unsigned)
+    is_binary = _is_binary_table(header_map)
     normalized, expected_rows, stored = _normalize_mutation_rows(
         rows,
         columns,
@@ -536,10 +590,12 @@ def append_rows(
         allow_partial=True,
         unsigned_dtypes=unsigned,
         scaling=scaling,
-        binary_table=_is_binary_table(header_map),
+        binary_table=is_binary,
+        fields=None if is_binary else ascii_fields(header_map, columns),
     )
     if expected_rows <= 0:
         return
+    _refuse_moving_a_cut_hdu(path, header_map, tform_map, expected_rows)
     data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
     _commit_rows(
@@ -552,6 +608,7 @@ def append_rows(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def insert_rows(
     path: str,
     rows: dict[str, Any],
@@ -559,7 +616,7 @@ def insert_rows(
     row: int,
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -576,9 +633,11 @@ def insert_rows(
         )
 
     _reject_unknown_columns(rows, columns, path, target_hdu, "insert_rows")
+    _refuse_other_units(rows, header_map)
     tnull_map = _column_tnull_map(header_map)
     unsigned = unsigned_column_dtype_names_from_header(header_map)
     scaling = _column_scaling_map(header_map, unsigned)
+    is_binary = _is_binary_table(header_map)
     normalized, expected_rows, stored = _normalize_mutation_rows(
         rows,
         columns,
@@ -587,10 +646,12 @@ def insert_rows(
         allow_partial=True,
         unsigned_dtypes=unsigned,
         scaling=scaling,
-        binary_table=_is_binary_table(header_map),
+        binary_table=is_binary,
+        fields=None if is_binary else ascii_fields(header_map, columns),
     )
     if expected_rows <= 0:
         return
+    _refuse_moving_a_cut_hdu(path, header_map, tform_map, expected_rows)
     start_row = row + 1
     data, nulls = split_logical_nulls(normalized)
     _mutation_cache_barrier(path)
@@ -604,13 +665,14 @@ def insert_rows(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def delete_rows(
     path: str,
     row_slice: int | slice | tuple[int, int],
     *,
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if row_slice is None:
         # None used to mean "every row"; deleting a whole table must be asked
         # for explicitly, e.g. slice(0, None).
@@ -647,6 +709,7 @@ def delete_rows(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def update_rows(
     path: str,
     rows: dict[str, Any],
@@ -655,7 +718,7 @@ def update_rows(
     *,
     mmap: bool | str = "auto",
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     rows = _coerce_rows_from_arrow(rows)
     if not isinstance(rows, dict) or not rows:
         raise ValueError("rows must be a non-empty dictionary")
@@ -664,6 +727,7 @@ def update_rows(
 
     target_hdu, header_map, columns, tform_map = _resolve_mutable_table(path, hdu)
     _reject_unknown_columns(rows, columns, path, target_hdu, "update_rows")
+    _refuse_other_units(rows, header_map)
     from ..fits_schema import unsigned_column_dtype_names_from_header
 
     unsigned_names = unsigned_column_dtype_names_from_header(header_map)
@@ -724,6 +788,8 @@ def update_rows(
             "use append_rows to add rows"
         )
 
+    if set(codes.vla) & set(normalized):
+        refuse_cut_file(path)
     _write_row_update(
         path,
         target_hdu,
@@ -734,6 +800,7 @@ def update_rows(
         mmap=mmap,
         vla_names=set(codes.vla),
         stored=stored,
+        uint64_names={n for n, dtype in unsigned_names.items() if dtype == "uint64"},
     )
 
 
@@ -748,12 +815,15 @@ def _write_row_update(
     mmap: bool | str,
     vla_names: set[str],
     stored: list[str] | None = None,
+    uint64_names: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Write a validated, normalized update window (mmap writer, then CFITSIO).
 
     ``stored`` names columns that already hold stored codes (see
     ``_check_numeric_coercion``).
     """
+    import numpy as np
+
     import torchfits._C as cpp
 
     _mutation_cache_barrier(path)
@@ -770,9 +840,20 @@ def _write_row_update(
     if use_mmap:
         has_string = any(isinstance(v, (list, tuple)) for v in normalized.values())
         if not has_string:
+            # This writer takes a uint64 column's int64 cells as values, and
+            # shifted the stored codes of cells with nulls by 2**63 once more.
+            values = {
+                name: np.asarray(normalized[name]).view(np.uint64) ^ np.uint64(2**63)
+                for name in uint64_names & set(stored or ())
+            }
             try:
                 cpp.update_fits_table_rows_mmap(
-                    path, target_hdu, normalized, start_row, num_rows, nulls
+                    path,
+                    target_hdu,
+                    {**normalized, **values},
+                    start_row,
+                    num_rows,
+                    nulls,
                 )
                 _mutation_cache_barrier(path)
                 _restamp_checksums(path, target_hdu, header_map)
@@ -811,12 +892,13 @@ def _write_row_update(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def rename_columns(
     path: str,
     mapping: dict[str, str],
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError("mapping must be a non-empty dictionary")
 
@@ -857,12 +939,13 @@ def rename_columns(
     _restamp_checksums(path, target_hdu, header_map)
 
 
+@one_change_at_a_time
 def drop_columns(
     path: str,
     columns: list[str] | tuple[str, ...],
     hdu: int | str = 1,
 ) -> None:
-    path = edit_path(path)
+    path = table_path(edit_path(path), hdu)
     if not isinstance(columns, (list, tuple)) or not columns:
         raise ValueError("columns must be a non-empty list of column names")
 
@@ -886,8 +969,11 @@ def drop_columns(
         )
 
     import torchfits._C as cpp
+    from ..fits_schema import cards_left_by_cfitsio
 
+    kept = [n for n, name in enumerate(existing_columns, 1) if name not in normalized]
+    left = cards_left_by_cfitsio(header_map, {n: at for at, n in enumerate(kept, 1)})
     _mutation_cache_barrier(path)
-    cpp.drop_fits_table_columns(path, target_hdu, normalized)
+    cpp.drop_fits_table_columns(path, target_hdu, normalized, left)
     _mutation_cache_barrier(path)
     _restamp_checksums(path, target_hdu, header_map)

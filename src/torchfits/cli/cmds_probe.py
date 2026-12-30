@@ -43,7 +43,7 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-_DEFAULT_HEADER_BYTES = 2880 * 2
+_DEFAULT_HEADER_BYTES = 2880 * 40  # 1,440 cards; headers of archives are long
 _DEFAULT_TIMEOUT = 30.0
 _MAX_HEADER_BYTES = 16 * 1024 * 1024
 

@@ -10,8 +10,10 @@ if TYPE_CHECKING:
 
 # -- imported from the parent table module (resolved via bottom-of-file import) -----
 
+from .._native_arrays import plain_tensor  # noqa: E402
 from .._table.utils import _fits_tform_is_bit, _require_pyarrow  # noqa: E402
-from ..fits_schema import parse_tform  # noqa: E402
+from ..fits_schema import parse_tform, text_width  # noqa: E402
+from ._cell_shape import fill_texts  # noqa: E402
 
 # Dtypes supported by the torch buffer-protocol fast path. Tensor values keep
 # their explicit torch boundary; raw native columns use the string map below.
@@ -303,7 +305,7 @@ def _uint8_matrix_to_fixed_bool_list(pa: Any, value: "np.ndarray") -> Any:
         return _pa_array(pa, arr.astype(np.bool_, copy=False))
     width = int(arr.shape[1])
     if width <= 0:
-        return _pa_array(pa, [[] for _ in range(int(arr.shape[0]))])
+        return _pa_array(pa, [[]] * len(arr), type=pa.list_(pa.bool_()))
     values = _pa_array(pa, arr.astype(np.bool_, copy=False).reshape(-1))
     if width == 1:
         # Repeat-1 bit columns map to scalar booleans.
@@ -422,6 +424,9 @@ def _numpy_to_arrow_array(
                 # strings/bytes contract; numeric byte ('B') vectors fall
                 # through to the generic vector mapping below so the data
                 # path agrees with the schema (FixedSizeList<uint8>[w]).
+                width = text_width(fits_tform) if decode_bytes else None
+                if width is not None and arr.shape[1] % width == 0:
+                    arr = fill_texts(arr, width)
                 return (
                     _decode_uint8_matrix_to_arrow(pa, arr, encoding, strip)
                     if decode_bytes
@@ -443,6 +448,9 @@ def _numpy_to_arrow_array(
                 values = _numpy_buffer_to_arrow(pa, flat)
                 if values is None:
                     values = _pa_array(pa, flat)
+        if arr.shape[1] == 0:
+            # A column of repeat 0; Arrow has no fixed-size list of 0 values.
+            return _pa_array(pa, [[]] * len(arr), type=pa.list_(values.type))
         return pa.FixedSizeListArray.from_arrays(values, int(arr.shape[1]))
     return _pa_array(pa, arr.tolist())
 
@@ -472,7 +480,7 @@ def _tensor_to_arrow_array(
 
     # General path: detach, CPU, contiguous, then delegate to numpy-based
     # conversion for null masks, unsigned dtype casting, 2-D decode, etc.
-    t = tensor.detach()
+    t = plain_tensor(tensor)
     if t.device.type != "cpu":
         t = t.cpu()
     if not t.is_contiguous():
@@ -727,7 +735,7 @@ def _chunk_to_record_batch(
                     converted = []
                     for item in value:
                         if _is_torch_tensor(item):
-                            t = item.detach()
+                            t = plain_tensor(item)
                             if t.device.type != "cpu":
                                 t = t.cpu()
                             if not t.is_contiguous():
@@ -803,7 +811,7 @@ def _chunk_to_record_batch(
                 converted = []
                 for item in value:
                     if _is_torch_tensor(item):
-                        t = item.detach()
+                        t = plain_tensor(item)
                         if t.device.type != "cpu":
                             t = t.cpu()
                         if not t.is_contiguous():

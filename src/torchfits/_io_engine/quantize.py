@@ -11,6 +11,7 @@ as a default — it is the failure mode this helper avoids. Torch-only (no numpy
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import sys
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Any, Collection, Final, Mapping, Optional
 
-from .._native_arrays import LazyModule, is_tensor
+from .._native_arrays import LazyModule, is_tensor, plain_tensor
 
 if TYPE_CHECKING:
     import torch
@@ -237,7 +238,9 @@ def _as_work_flat(values: Tensor | Any) -> tuple[Tensor, tuple[int, ...], torch.
             f"quantize_int16_robust requires floating values, got dtype={tensor.dtype}"
         )
     work_dtype = torch.float64 if tensor.dtype == torch.float64 else torch.float32
-    host = tensor.detach().to(device="cpu", dtype=work_dtype).reshape(-1).contiguous()
+    host = (
+        plain_tensor(tensor).to(device="cpu", dtype=work_dtype).reshape(-1).contiguous()
+    )
     return host, tuple(tensor.shape), tensor.device
 
 
@@ -496,7 +499,11 @@ def _caller_stacklevel() -> int:
     frame: Optional[FrameType] = sys._getframe(1)
     level = 1
     prefix = _PACKAGE_DIR + os.sep
-    while frame is not None and frame.f_code.co_filename.startswith(prefix):
+    # contextlib: a generator of torchfits that a "with" statement runs.
+    while frame is not None and (
+        frame.f_code.co_filename.startswith(prefix)
+        or frame.f_code.co_filename == contextlib.__file__
+    ):
         frame = frame.f_back
         level += 1
     return level

@@ -13,15 +13,22 @@ Objects of :data:`PARALLEL_MIN_BYTES` or more are fetched as concurrent Range
 GETs pinned to the object's ETag (``If-Match``), written in place with
 ``pwrite``; smaller ones stream, resuming a partial with an offset GET pinned
 to the same ETag.
+
+obstore works with threads of its own, which a forked child does not have: there, a
+copy of it is loaded that starts anew (:func:`_load_anew`).
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
+import sys
+import tempfile
 import threading
 import urllib.parse
 from datetime import timedelta
@@ -32,6 +39,7 @@ from typing import Any
 from torchfits import _posix
 from torchfits._io_engine.paths import cfitsio_open_name
 from .base import (
+    _URL_IN_TEXT,
     O_CLOEXEC,
     O_NOFOLLOW,
     SECRET_ENV_VARS,
@@ -71,10 +79,26 @@ _REQUEST_TIMEOUT = timedelta(seconds=600)
 
 #: Ranged parts in flight per process, across objects (bounds memory:
 #: each holds up to PART_BYTES).
-_part_slots = threading.BoundedSemaphore(32)
+_PARTS_AT_ONCE = 32
+_part_slots = threading.BoundedSemaphore(_PARTS_AT_ONCE)
 
 _stores: dict[tuple[str, str, str], Any] = {}
-_stores_lock = threading.Lock()
+_stores_lock = _posix.hold_over_fork(threading.Lock())
+_loading = threading.Lock()
+_is_of_parent = False  # obstore is loaded, but its threads are those of the parent
+
+
+def _start_child() -> None:
+    # A forked worker must not wait for what threads of its parent have.
+    global _part_slots, _loading, _is_of_parent
+    _part_slots = threading.BoundedSemaphore(_PARTS_AT_ONCE)
+    _loading = threading.Lock()
+    _stores.clear()
+    _is_of_parent = "obstore" in sys.modules
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_start_child)
 
 
 def is_object_store_url(path: str) -> bool:
@@ -84,7 +108,72 @@ def is_object_store_url(path: str) -> bool:
     return bool(sep) and bool(rest) and scheme.lower() in OBJECT_STORE_SCHEMES
 
 
+def _library_of(package: Any) -> str | None:
+    """The file with the compiled code of obstore."""
+    for folder in getattr(package, "__path__", ()):
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES:
+            path = os.path.join(folder, "_obstore" + suffix)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def _load_anew() -> None:
+    """Load obstore once more in a forked child of a process that has loaded it.
+
+    Its requests run on threads that it starts once in a process. In a child, they seem
+    to be there and are not, so that the first request would never end. The compiled code
+    keeps that in its memory, and the system loads a file only once. So the child loads a
+    copy of the file, which takes some 6 ms.
+    """
+    parents = {
+        name: sys.modules[name]
+        for name in list(sys.modules)
+        if name.partition(".")[0] == "obstore"
+    }
+    library = _library_of(parents["obstore"])
+    if library is None:
+        return
+    full_name = "obstore._obstore"
+    descriptor, path = -1, ""
+    try:
+        if hasattr(os, "memfd_create"):  # no folder has to allow programs in it
+            descriptor = os.memfd_create("obstore", os.MFD_CLOEXEC)
+            path = f"/proc/self/fd/{descriptor}"
+        else:
+            descriptor, path = tempfile.mkstemp(suffix=os.path.basename(library))
+        with open(library, "rb") as file:
+            _posix.pwrite_all(descriptor, file.read(), 0)
+        for name in parents:
+            del sys.modules[name]
+        loader = importlib.machinery.ExtensionFileLoader(full_name, path)
+        spec = importlib.util.spec_from_file_location(full_name, path, loader=loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        sys.modules[full_name] = module
+        importlib.import_module("obstore")
+    except (OSError, ImportError) as exc:
+        sys.modules.update(parents)
+        raise RuntimeError(
+            "obstore cannot be used in a process that was forked from one that has "
+            "used it. Start the workers with multiprocessing_context='forkserver' "
+            f"or 'spawn' ({exc})"
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if path and not path.startswith("/proc/"):
+            os.unlink(path)
+
+
 def obstore_module() -> Any:
+    global _is_of_parent
+    if _is_of_parent:
+        with _loading:
+            if _is_of_parent:
+                _load_anew()
+                _is_of_parent = False
     try:
         return importlib.import_module("obstore")
     except ImportError as exc:
@@ -94,12 +183,44 @@ def obstore_module() -> Any:
         ) from exc
 
 
+# What says on which server a bucket is. If there are several, the first one counts.
+_ENDPOINT_ENV = {
+    "s3": ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"),
+    "gs": ("GOOGLE_BASE_URL",),
+    "az": ("AZURE_STORAGE_ENDPOINT", "AZURE_ENDPOINT"),
+}
+_SERVER_ENV = (
+    *_ENDPOINT_ENV["s3"],
+    *_ENDPOINT_ENV["gs"],
+    *_ENDPOINT_ENV["az"],
+    "AZURE_STORAGE_ACCOUNT_NAME",
+    "AZURE_STORAGE_USE_EMULATOR",
+)
+
+
+def _provider(scheme: str) -> str:
+    return scheme[:2] if scheme in ("s3", "s3a", "gs") else "az"
+
+
+def _endpoint(scheme: str) -> str | None:
+    """The server that the environment names, or None for the usual one."""
+    for name in _ENDPOINT_ENV[_provider(scheme)]:
+        value = os.environ.get(name, "").strip().rstrip("/")
+        if value:
+            return value
+    return None
+
+
+def server_env(url: str) -> tuple[Any, ...] | None:
+    """The variables that say on which server the object *url* is, or None if *url*
+    is not in an object store."""
+    return env_snapshot(_SERVER_ENV) if is_object_store_url(url) else None
+
+
 # The environment a store's configuration and credentials come from.
 _STORE_ENV = (
     *SECRET_ENV_VARS,
-    "AWS_ENDPOINT",
-    "AWS_ENDPOINT_URL",
-    "AWS_ENDPOINT_URL_S3",
+    *_SERVER_ENV,
     "AWS_REGION",
     "AWS_DEFAULT_REGION",
     "AWS_ALLOW_HTTP",
@@ -114,14 +235,11 @@ _STORE_ENV = (
     "GOOGLE_SERVICE_ACCOUNT",
     "GOOGLE_SERVICE_ACCOUNT_PATH",
     "GOOGLE_ALLOW_HTTP",
-    "AZURE_STORAGE_ACCOUNT_NAME",
     "AZURE_STORAGE_ACCOUNT",
     "AZURE_CLIENT_ID",
     "AZURE_TENANT_ID",
     "AZURE_FEDERATED_TOKEN_FILE",
     "AZURE_ALLOW_HTTP",
-    "AZURE_STORAGE_USE_EMULATOR",
-    "AZURE_ENDPOINT",
 )
 
 
@@ -222,12 +340,24 @@ _AUTH_STATUSES = ("401", "403")
 _TRANSIENT_STATUSES = ("429", "500", "502", "503", "504")
 
 
+# "status code: 503", "HTTP status server error (503 ...)", "HTTP/1.1 503".
+_STATUS_IN_TEXT = re.compile(
+    r"\b(?:status|code|http(?:/[0-9.]+)?)"
+    r"(?:[\s:=(\">]|status|code|client|server|error)*([0-9]{3})(?![0-9a-z])"
+)
+
+
 def _has_status(text: str, codes: tuple[str, ...]) -> bool:
-    """*text* names one of the HTTP status *codes* as a number of its own:
-    "offset 4012" or "got 1500 bytes" name none."""
-    return any(
-        re.search(rf"(?<![0-9]){code}(?![0-9])", text) is not None for code in codes
-    )
+    """*text*, in small letters, names one of the HTTP status *codes*. A number in
+    the id of a request, a size or a time such as "in 403.2ms" is none."""
+    return any(match[1] in codes for match in _STATUS_IN_TEXT.finditer(text))
+
+
+def _without_names(text: str) -> str:
+    """*text* without the names in it: an object can be called ``timeout-403.fits``."""
+    text = _URL_IN_TEXT.sub("", text)
+    text = re.sub(r"(?s)<(Key|Resource|BucketName)>.*?</\1>", "", text)
+    return re.sub(r"Object at location .*? not found", "Object not found", text)
 
 
 def _map_error(exc: BaseException, shown: str) -> OSError:
@@ -257,7 +387,7 @@ def _map_error(exc: BaseException, shown: str) -> OSError:
         if isinstance(exc, obx.PreconditionError):
             # The object changed between parts (ETag no longer matches).
             return TransientFetchError(message + " (object changed during fetch)")
-    text = detail.lower()
+    text = _without_names(detail).lower()
     if any(
         marker in text
         for marker in (
@@ -287,6 +417,7 @@ def _map_error(exc: BaseException, shown: str) -> OSError:
             "incomplete",
             "unexpected eof",
             "error decoding response body",
+            "request or response body error",
         )
     ) or _has_status(text, _TRANSIENT_STATUSES):
         return TransientFetchError(message)
@@ -313,15 +444,30 @@ class ObjectStoreSource(Source):
 
     @property
     def cache_key(self) -> str:
-        scheme = "s3" if self.scheme == "s3a" else self.scheme
-        key = f"{scheme}://{self.bucket}/{self.key}"
-        if self.version is not None:
-            key += "?versionId=" + urllib.parse.quote(self.version, safe="")
-        return key
+        """The name of the object, and of the server if the environment names one: on
+        another server, or for another account, the same name is another object."""
+        endpoint, owner = _endpoint(self.scheme), ""
+        if _provider(self.scheme) == "az":
+            account = os.environ.get("AZURE_STORAGE_ACCOUNT_NAME", "").strip()
+            owner = f"+{account}" if account else ""
+            if os.environ.get("AZURE_STORAGE_USE_EMULATOR", "").strip():
+                endpoint = endpoint or "http://emulator"
+        if endpoint is None:
+            return self._named(f"{owner}://{self.bucket}")
+        scheme, mark, address = endpoint.rpartition("://")
+        address = address.rpartition("@")[2]
+        return self._named(f"{owner}+{scheme}{mark}{address}/{self.bucket}")
 
     @property
     def display(self) -> str:
-        return self.cache_key
+        return self._named(f"://{self.bucket}")
+
+    def _named(self, bucket: str) -> str:
+        scheme = "s3" if self.scheme == "s3a" else self.scheme
+        name = f"{scheme}{bucket}/{self.key}"
+        if self.version is not None:
+            name += "?versionId=" + urllib.parse.quote(self.version, safe="")
+        return name
 
     # The first ranged response fetch_small opened for a large object.
     _primed: Any = None

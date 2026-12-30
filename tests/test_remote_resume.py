@@ -113,7 +113,7 @@ def test_416_on_resume_restarts_instead_of_wedging(tmp_path):
     cache.mkdir()
     url = "https://example.test/wedged.fits"
     dest = remote.cache_path_for_url(url, cache_dir=cache)
-    partial = dest.with_suffix(dest.suffix + ".partial")
+    partial = remote._partial_path_for(dest)
     partial.write_bytes(body)  # interrupted after the last byte, before promote
     Path(str(partial) + ".meta").write_text(json.dumps({"etag": '"v1"'}))
 
@@ -456,10 +456,10 @@ def test_failed_download_keeps_resume_state_with_fcntl(tmp_path, monkeypatch):
     with mock.patch("torchfits._sources.http.http_open", return_value=resp):
         with pytest.raises(OSError, match="connection reset"):
             remote._download_http(url, dest)
-    partial = dest.with_suffix(dest.suffix + ".partial")
+    partial = remote._partial_path_for(dest)
     assert partial.exists()
     assert Path(str(partial) + ".meta").read_text() == json.dumps(
-        {"etag": '"v1"', "last_modified": None}
+        {"etag": '"v1"', "last_modified": None, "size": 4096}
     )
     assert not dest.exists()
 
@@ -748,6 +748,8 @@ def test_make_loader_workers_fetch_each_remote_once(tmp_path, monkeypatch):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(hu, "_is_blocked_ip", lambda ip: False)
+    # Python then does not ask macOS for its proxies, which can crash a forked child.
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     urls = [f"http://127.0.0.1:{server.server_port}/f{i}.fits" for i in range(4)]
     try:
         datasets = [

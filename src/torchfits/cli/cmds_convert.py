@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import math
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import torchfits
 from torchfits._errors import HDUNotFoundError
+from torchfits._io_engine.one_version import one_version
 
 from .common import (
+    Inputs,
     EXIT_OK,
     IoError,
     UsageError,
@@ -344,6 +347,7 @@ def _convert_table_to_fits(
     """
     from torchfits._table.write import _resolve_table_hdu_index_and_columns
 
+    inputs = Inputs(path, *(extra_path for extra_path, _ in more or []))
     target_hdu, header_map, all_columns, _ = _resolve_table_hdu_index_and_columns(
         path, hdu
     )
@@ -369,10 +373,10 @@ def _convert_table_to_fits(
                 "parquet or arrow instead"
             )
         _convert_table_to_fits_materialized(
-            path, output, target_hdu, header_map, selected, where, row_range
+            path, output, target_hdu, header_map, selected, where, row_range, inputs
         )
         return
-    _convert_table_to_fits_streamed(sources, output, selected, where, row_range)
+    _convert_table_to_fits_streamed(sources, output, selected, where, row_range, inputs)
 
 
 def _check_same_stored_columns(
@@ -490,7 +494,8 @@ def _convert_table_to_fits_streamed(
     output: str,
     selected: list[str],
     where: str | None,
-    row_range: tuple[int, int | None] | None = None,
+    row_range: tuple[int, int | None] | None,
+    inputs: Inputs,
 ) -> None:
     """Stream the stored rows of each ``(path, hdu, header)`` source in turn.
 
@@ -539,6 +544,7 @@ def _convert_table_to_fits_streamed(
                 (where, ast, refs),
                 row_range,
             )
+        inputs.check()
 
 
 def _append_stored_rows(
@@ -608,7 +614,8 @@ def _convert_table_to_fits_materialized(
     header_map: dict[str, Any],
     selected: list[str],
     where: str | None,
-    row_range: tuple[int, int | None] | None = None,
+    row_range: tuple[int, int | None] | None,
+    inputs: Inputs,
 ) -> None:
     """Whole-table rewrite for selections the byte copy cannot stream."""
     import numpy as np
@@ -654,6 +661,7 @@ def _convert_table_to_fits_materialized(
         if str(header_map.get("XTENSION", "")).strip().upper() == "TABLE"
         else "binary"
     )
+    inputs.check()
     with staged_output(output) as temp_path:
         write(
             temp_path,
@@ -665,6 +673,41 @@ def _convert_table_to_fits_materialized(
         # Card by card, as the in-place column rewrites do: keeps every
         # HISTORY/COMMENT line and typed values.
         _write_header_cards_if_supported(temp_path, 1, header)
+
+
+def _header_of_table(name: str, path: str, hdu: Any) -> Any:
+    """The header, or an error if this HDU is no table: a primary HDU without data
+    has no rows either, and became an empty file."""
+    header = torchfits.read_header(path, hdu)
+    if "TFIELDS" not in header:
+        raise IoError(f"{name}: HDU {hdu} is not a table; name one with -e")
+    return header
+
+
+def _check_same_meaning(
+    paths: list[str], headers: list[Any], columns: list[str] | None
+) -> None:
+    """Refuse to append rows whose numbers mean something else than those of a table
+    before: another unit, another time scale or reference date, other places."""
+    from torchfits._table.same_meaning import Meanings, difference
+
+    # All that differ in any card. A table that says nothing about a column agrees with
+    # every other, and these need not agree with each other.
+    known: dict[str, dict[Any, tuple[str, Meanings]]] = {}
+    for path, header in zip(paths, headers):
+        meanings = Meanings(header)
+        for name in columns or list(meanings.columns):
+            others, said = known.setdefault(name, {}), meanings.of(name)
+            if said is None or said in others:
+                continue
+            for other, there in others.values():
+                found = difference(meanings, there, name)
+                if found is not None:
+                    raise UsageError(
+                        f"{path}: column {name} {found} in {other}; bring the tables "
+                        "to the same first, or leave the column out with --columns"
+                    )
+            others[said] = path, meanings
 
 
 def _convert_table(args: argparse.Namespace, fmt: str) -> int:
@@ -692,13 +735,19 @@ def _convert_table(args: argparse.Namespace, fmt: str) -> int:
     # holds the same table at the same HDU index.
     from torchfits._table import ztable
 
-    tables = [ztable.localize(src, hdu) for src in args.inputs]
+    tables = [
+        one_version(src, partial(ztable.localize, src, hdu)) for src in args.inputs
+    ]
     for src, src_hdu in tables:
         if columns or where:
             # A bad --columns / --where is a usage error (exit 2), raised
             # before the output is touched; an unreadable file or HDU stays
             # exit 3.
             _validate_selection(src, src_hdu, columns, where)
+    headers = [
+        _header_of_table(name, *table) for name, table in zip(args.inputs, tables)
+    ]
+    _check_same_meaning(args.inputs, headers, columns)
     path, hdu = tables[0]
     if fmt == "fits":
         _convert_table_to_fits(
@@ -902,6 +951,7 @@ def _convert_png(args: argparse.Namespace) -> int:
 
     if args.hdu is not None:
         raise UsageError("--hdu applies only to table convert; use --bands for png")
+    inputs = Inputs(*args.inputs)
     recipe = "auto" if args.recipe is None else args.recipe
     if args.where or args.columns or args.row_slice is not None:
         raise UsageError(
@@ -923,6 +973,7 @@ def _convert_png(args: argparse.Namespace) -> int:
             Q=8.0 if args.q is None else args.q,
             stretch=0.5 if args.stretch is None else args.stretch,
         )
+        inputs.check()
         write_rgb_image(args.output, _orient(image, args))
         return EXIT_OK
 
@@ -950,6 +1001,7 @@ def _convert_png(args: argparse.Namespace) -> int:
         saturation=2.0 if args.saturation is None else args.saturation,
         zeropoints=zps,
     )
+    inputs.check()
     write_rgb_image(args.output, _orient(image, args))
     return EXIT_OK
 

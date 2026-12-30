@@ -462,13 +462,68 @@ def _stream_ipc(dest: Any, data: Any, ipc: Any, write_options: Any) -> None:
             writer.close()
 
 
+def _large_integers_with_nulls(table: Any) -> list[str]:
+    """The columns of integers, or of cells with several of them, with nulls that
+    ``float64``, which pandas takes for them, cannot hold: beyond 2**53 it has not every
+    integer."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    found = []
+    for about, column in zip(table.schema, table.columns):
+        while pa.types.is_nested(column.type) and hasattr(column.type, "value_type"):
+            column = pc.list_flatten(column)
+        if column.null_count and column.type in (pa.int64(), pa.uint64()):
+            ends = pc.min_max(column).as_py()
+            if ends["max"] is not None and (
+                ends["max"] > 2**53 or ends["min"] < -(2**53)
+            ):
+                found.append(about.name)
+    return found
+
+
+def _set_index_level(frame: Any, level: int, values: Any) -> None:
+    """Give one level of the index of a frame these values."""
+    import pandas as pd
+
+    index = frame.index
+    if index.nlevels == 1:
+        frame.index = pd.Index(values.array, name=index.name)
+        return
+    levels = [index.get_level_values(at) for at in range(index.nlevels)]
+    levels[level] = values.array
+    frame.index = pd.MultiIndex.from_arrays(levels, names=index.names)
+
+
 def _pandas_with_time_scales(table: Any, pandas_kwargs: dict[str, Any]) -> Any:
     """``table.to_pandas()``; converted time columns' scales (which pandas
-    drops with the Arrow field metadata) go to ``DataFrame.attrs``."""
+    drops with the Arrow field metadata) go to ``DataFrame.attrs``. Large integers
+    with nulls get a nullable type of pandas, or are Python's own in cells with several
+    of them, and keep their values."""
     from .time_columns import time_scales
 
+    # With ``self_destruct=True``, nobody may look at the table after pandas has it.
+    scales, columns = time_scales(table), {}
+    in_index = (table.schema.pandas_metadata or {}).get("index_columns") or []
+    if not {"types_mapper", "integer_object_nulls"} & pandas_kwargs.keys():
+        for name in _large_integers_with_nulls(table):
+            import pandas as pd
+            import pyarrow as pa
+
+            column = table.column(name)
+            if column.type in (pa.int64(), pa.uint64()):
+                nullable = {pa.int64(): pd.Int64Dtype(), pa.uint64(): pd.UInt64Dtype()}
+                columns[name] = column.to_pandas(types_mapper=nullable.get)
+            else:
+                columns[name] = column.to_pandas(integer_object_nulls=True)
     frame = table.to_pandas(**pandas_kwargs)
-    scales = time_scales(table)
+    for name, column in columns.items():
+        if name in in_index:
+            _set_index_level(frame, in_index.index(name), column)
+    for name, column in columns.items():
+        if name not in in_index:
+            column.index = frame.index
+            frame[name] = column
     if scales:
         frame.attrs["fits_time_scales"] = scales
     return frame
@@ -529,19 +584,19 @@ def to_pandas(
     if hasattr(data, "to_pandas"):
         return data.to_pandas(**pandas_kwargs)
 
-    frames = [
-        _pandas_with_time_scales(pa.Table.from_batches([batch]), pandas_kwargs)
-        for batch in data
-    ]
-    if not frames:
+    batches: list[Any] = list(data)
+    if not batches:
         schema = getattr(data, "schema", None)
         if schema is not None:
             return pa.Table.from_batches([], schema=schema).to_pandas(**pandas_kwargs)
         return pd.DataFrame()
-    out = pd.concat(frames, ignore_index=True)
-    if frames[0].attrs:
-        out.attrs = dict(frames[0].attrs)
-    return out
+    # At once: which type a column gets in pandas depends on all of its values.
+    if all(batch.schema.equals(batches[0].schema) for batch in batches):
+        table = pa.Table.from_batches(batches)
+    else:
+        tables = [pa.Table.from_batches([batch]) for batch in batches]
+        table = pa.concat_tables(tables, promote_options="permissive")
+    return _pandas_with_time_scales(table, pandas_kwargs)
 
 
 def to_polars(
@@ -779,6 +834,9 @@ def _arrow_column_to_astropy(
         filled = chunked_arr.fill_null(0)
     elif pa.types.is_boolean(arr_type):
         filled = chunked_arr.fill_null(False)
+    elif pa.types.is_timestamp(arr_type):
+        # The smallest number is NumPy's "not a time".
+        filled = chunked_arr.fill_null(pa.scalar(-(2**63), pa.int64()).cast(arr_type))
     elif pa.types.is_string(arr_type) or pa.types.is_large_string(arr_type):
         filled = chunked_arr.fill_null("")
     else:
@@ -846,7 +904,14 @@ def to_astropy(
             raw_unit = field_metadata.get(b"fits_tunit")
             if raw_unit:
                 meta.setdefault("unit", raw_unit.decode("utf-8").strip())
+        if pa.types.is_timestamp(schema_field.type):
+            # Dates, whatever unit the numbers of the file have. NumPy knows no scale.
+            meta = {key: value for key, value in meta.items() if key != "unit"}
         cols[name] = _arrow_column_to_astropy(pa, pa_table[name], name, meta)
+        if pa.types.is_timestamp(schema_field.type):
+            for key, note in (field_metadata or {}).items():
+                if key in (b"fits_timesys", b"fits_trefpos", b"fits_trefdir"):
+                    cols[name].meta[key.decode()] = note.decode("utf-8", "replace")
     return Table(cols)
 
 

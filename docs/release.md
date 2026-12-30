@@ -17,8 +17,9 @@ and new features wait for 2.0 (direct-to-GPU reads). There is no 1.5.
 **CFITSIO updates.** Each local patch is dropped once the new upstream
 release carries it; `extern/patches/UPSTREAM.md` lists the drafted upstream
 reports. `src/torchfits/cpp_src/core/tile_parallel.cpp` mirrors CFITSIO
-4.7.0's `imcomp_compress_tile()` and re-declares CFITSIO internals, so
-re-check it against the new release too.
+4.8.0's `imcomp_compress_tile()` and re-declares CFITSIO internals, so
+re-check it against the new release too, and only then raise the version it
+asks for: with any other CFITSIO, compressed writes run on one thread.
 
 ## 0. Supported PyTorch range
 
@@ -81,7 +82,8 @@ strings (`scripts/check_release_rc.py`, which `build_wheels.yml` runs too).
 So every other change, including deleting the temporary files in
 `docs/work/`, lands before the final rc. The wheel, Comprehensive CI and
 sanitizer runs must pass for the rc commit on `main` before a stable build
-can proceed.
+can proceed. The last two do not start at a push to `main`: start `ci.yml` and
+`sanitizer.yml` by hand on `main`, right after the merge of the rc.
 
 `check-lane` fails unless all four files agree with
 `scripts/torch_support.json`, and when a workflow hard-codes a torch pin

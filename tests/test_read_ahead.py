@@ -4,8 +4,8 @@ CFITSIO reads disk files through stdio, whose buffer glibc caps at 8 KiB, so
 a tile-compressed image costs about one read() per tile. Read-only handles
 on a file system that prefers larger I/O (st_blksize above 8 KiB: Lustre and
 CephFS report 4 MiB) read with pread() through read-ahead windows instead
-(extern/patches/cfitsio-4.7.0-readonly-read-ahead.patch). Local file systems
-keep stdio, so these tests force the windows with ``set_read_block_bytes``:
+(extern/patches/cfitsio-4.8.0-readonly-read-ahead.patch). Local file systems
+get small ones, so these tests force the size with ``set_read_block_bytes``:
 every byte must come back the same, in far fewer read calls, and no more
 bytes than stdio reads.
 """

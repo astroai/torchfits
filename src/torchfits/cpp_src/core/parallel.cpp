@@ -257,6 +257,28 @@ int resolve_thread_count() {
     return threads;
 }
 
+// The threads that have an OpenFileMutex, or wait for one.
+std::atomic<int> g_threads_in_files{0};
+std::atomic<bool> g_fork_waits{false};
+// How many this thread has. A thread that is inside a file may need another.
+thread_local int t_files_held = 0;
+
+bool enter_files(bool wait) {
+    while (t_files_held == 0) {
+        g_threads_in_files.fetch_add(1);
+        if (!g_fork_waits.load()) break;
+        g_threads_in_files.fetch_sub(1);
+        if (!wait) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    ++t_files_held;
+    return true;
+}
+
+void leave_files() {
+    if (--t_files_held == 0) g_threads_in_files.fetch_sub(1);
+}
+
 // The pool pointer lives at namespace scope rather than inside a function-local
 // static so the fork handlers below can drop it. Creation is double-checked
 // under g_pool_mutex: two threads making their first parallel_for call at once
@@ -272,7 +294,10 @@ std::mutex g_pool_mutex;
 // guards it. The mutex is held across fork() so the child never inherits it
 // locked by a thread that does not exist there; the forking thread owns it on
 // both sides and releases it after the child has dropped the pool.
-void lock_pool_before_fork() { g_pool_mutex.lock(); }
+void lock_pool_before_fork() {
+    hold_open_files();
+    g_pool_mutex.lock();
+}
 void unlock_pool_in_parent() { g_pool_mutex.unlock(); }
 void drop_pool_in_forked_child() {
     g_pool.store(nullptr, std::memory_order_relaxed);
@@ -398,5 +423,38 @@ void run_chunks(
 }
 
 }  // namespace detail
+
+void OpenFileMutex::lock() {
+    if (reads_) enter_files(true);
+    mutex_.lock();
+}
+
+bool OpenFileMutex::try_lock() {
+    if (reads_ && !enter_files(false)) return false;
+    if (mutex_.try_lock()) return true;
+    if (reads_) leave_files();
+    return false;
+}
+
+void OpenFileMutex::unlock() {
+    mutex_.unlock();
+    if (reads_) leave_files();
+}
+
+void hold_open_files() {
+    if (g_fork_waits.exchange(true)) return;
+    const int mine = t_files_held > 0 ? 1 : 0;
+    // A minute at most, in case that one never comes out.
+    for (int i = 0; g_threads_in_files.load() > mine && i < 600'000; ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
+void release_open_files(bool in_child) {
+    // The other threads that were inside a file, if the fork did not wait for them.
+    if (in_child) g_threads_in_files.store(t_files_held > 0 ? 1 : 0);
+    g_fork_waits.store(false);
+}
+
 }  // namespace core
 }  // namespace torchfits

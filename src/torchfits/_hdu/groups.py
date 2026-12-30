@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from .._compression import open_wrapped, sniff
@@ -26,6 +27,8 @@ from .header import Header
 if TYPE_CHECKING:
     import numpy as np
     from torch import Tensor
+
+    from .hdu_list import _LazyFileHandle
 
 _BITPIX_DTYPE = {8: "u1", 16: "i2", 32: "i4", 64: "i8", -32: "f4", -64: "f8"}
 # BZERO of the integer conventions an image read decodes to an integer
@@ -326,6 +329,8 @@ class GroupsHDU:
         self.header = header
         self._source_path = source_path
         self._data: Optional[RandomGroups] = None
+        # The file of the HDUList that has this HDU.
+        self._opened: Optional[_LazyFileHandle] = None
 
     @property
     def geometry(self) -> GroupsGeometry:
@@ -336,7 +341,8 @@ class GroupsHDU:
         if self._data is None:
             if self._source_path is None:
                 raise ValueError("GroupsHDU has no file to read from")
-            self._data = read_random_groups(self._source_path, self.header)
+            read = partial(read_random_groups, self._source_path, self.header)
+            self._data = self._opened.read(0, read) if self._opened else read()
         return self._data
 
     def to_tensor(self, device: Any = "cpu") -> "Tensor":

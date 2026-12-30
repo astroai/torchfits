@@ -361,7 +361,7 @@ class HttpRangeSource:
         headers.setdefault("User-Agent", "torchfits")
         timeout = http_timeout()
         for attempt in (0, 1):
-            conn, reused = pool.get(timeout)
+            conn, reused = pool.get(timeout, fresh=attempt > 0)
             try:
                 conn.request("GET", target, headers=headers)
                 _quickack(conn)

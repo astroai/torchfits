@@ -25,8 +25,9 @@ def test_rewrite_during_read_is_not_pinned(tmp_path, monkeypatch):
         return data
 
     monkeypatch.setattr(cpp, "read_full", read_then_rewrite)
-    old, _ = torchfits.read(path, return_header=True)
-    assert fired and old.shape == (4, 4)
+    data, header = torchfits.read(path, return_header=True)
+    # The pixels and the header are of one file, whichever of the two it is.
+    assert fired and data.shape == (header["NAXIS2"], header["NAXIS1"])
     monkeypatch.setattr(cpp, "read_full", original)
     new, header = torchfits.read(path, return_header=True)
     assert new.shape == (5, 5) and int(header["NAXIS1"]) == 5

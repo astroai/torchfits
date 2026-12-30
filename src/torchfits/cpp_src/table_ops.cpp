@@ -1,4 +1,5 @@
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 #include <cstdint>
@@ -899,9 +900,12 @@ std::vector<PlannedColumn> plan_rows(fitsfile* fptr, nb::dict tensor_dict, long 
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt && dt.bits == 8) {
             fits_type = TBYTE;
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 8) {
-            // Int8 payloads keep their bit pattern on a plain 'B' column; on a
-            // signed-byte column (TZERO = -128) CFITSIO must apply the offset.
-            fits_type = column_is_signed_byte(fptr, colnum) ? TSBYTE : TBYTE;
+            // Int8 payloads keep their bit pattern on a plain 'B' column only:
+            // on a signed-byte column (TZERO = -128) CFITSIO must apply the
+            // offset, and on any other one convert by value (as TBYTE, -1 was
+            // stored as 255 in an integer or floating-point column).
+            fits_type = typecode == TBYTE && !column_is_signed_byte(fptr, colnum)
+                            ? TBYTE : TSBYTE;
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::Int && dt.bits == 16) {
             fits_type = TSHORT;
         } else if (dt.code == (uint8_t)nb::dlpack::dtype_code::UInt &&
@@ -1505,7 +1509,39 @@ void rename_columns(const char* filename, int hdu_num,
     }
 }
 
-void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns) {
+// Cards of columns that fits_delete_col leaves alone, such as TPCn_k: *cards* has the
+// new name for each of them, or an empty one if it goes away with its column.
+static void rename_left_cards(fitsfile* fptr,
+                              const std::unordered_map<std::string, std::string>& cards,
+                              int* status) {
+    int count = 0;
+    fits_get_hdrspace(fptr, &count, nullptr, status);
+    for (int at = 1; at <= count && *status == 0; ++at) {
+        char card[FLEN_CARD] = {0};
+        fits_read_record(fptr, at, card, status);
+        std::string name(card, strnlen(card, 8));
+        name.erase(name.find_last_not_of(' ') + 1);
+        const auto found = cards.find(name);
+        if (*status != 0 || found == cards.end() || found->second == name) continue;
+        if (!found->second.empty()) {
+            name = found->second;
+            name.resize(8, ' ');
+            std::memcpy(card, name.data(), 8);
+            fits_modify_record(fptr, at, card, status);
+            continue;
+        }
+        do {  // with the CONTINUE cards of a long text
+            fits_delete_record(fptr, at, status);
+            --count;
+            card[0] = '\0';
+            if (at <= count) fits_read_record(fptr, at, card, status);
+        } while (*status == 0 && std::strncmp(card, "CONTINUE", 8) == 0);
+        --at;
+    }
+}
+
+void drop_columns(const char* filename, int hdu_num, const std::vector<std::string>& columns,
+                  const std::unordered_map<std::string, std::string>& cards) {
     // Takes plain strings (converted by the binding), so the column deletes --
     // CFITSIO rewrites every row -- run without the GIL.
     fitsfile* fptr;
@@ -1552,6 +1588,11 @@ void drop_columns(const char* filename, int hdu_num, const std::vector<std::stri
             close_file_ignore_status(fptr);
             throw std::runtime_error("Failed to delete column");
         }
+    }
+    rename_left_cards(fptr, cards, &status);
+    if (status != 0) {
+        close_file_ignore_status(fptr);
+        throw std::runtime_error("Failed to renumber the cards of the columns");
     }
 
     fits_close_file(fptr, &status);
@@ -1602,7 +1643,7 @@ TableStreamWriter::TableStreamWriter(const std::string& filename, int hdu_num)
 TableStreamWriter::~TableStreamWriter() {
     // An unclosed writer is an abandoned stream: its file is discarded by the
     // caller, so the close status does not matter.
-    close_file_ignore_status(fptr_);
+    if (::getpid() == process_) close_file_ignore_status(fptr_);
     fptr_ = nullptr;
 }
 
@@ -1676,6 +1717,7 @@ void TableStreamWriter::write_rows(nb::dict tensor_dict) {
                 throw;
             }
         }
+        flush();
     }
     num_rows_ += nrows;
     // A batch that widened 'P' descriptors to 'Q' changed the row length.
@@ -1701,13 +1743,20 @@ void TableStreamWriter::write_raw_rows(const uint8_t* data, long nrows) {
     if (status != 0) {
         throw std::runtime_error("Failed to write raw table rows");
     }
+    flush();
     num_rows_ += nrows;
+}
+
+void TableStreamWriter::flush() {
+    int status = 0;
+    fits_flush_buffer(fptr_, 0, &status);
+    if (status != 0) throw std::runtime_error("Failed to write the rows to the file");
 }
 
 void TableStreamWriter::close() {
     // Called with the GIL released. The close writes the final NAXIS2 (and
     // PCOUNT/TFORM maxima for variable-length columns) and flushes.
-    if (fptr_ == nullptr) {
+    if (fptr_ == nullptr || ::getpid() != process_) {
         return;
     }
     int status = 0;

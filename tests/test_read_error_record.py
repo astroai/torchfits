@@ -2,7 +2,7 @@
 
 CFITSIO recorded a 2880-byte record as loaded even when reading it failed,
 and advanced its idea of the file position as if the read had succeeded
-(extern/patches/cfitsio-4.7.0-read-error-record.patch). Through a handle
+(extern/patches/cfitsio-4.8.0-read-error-record.patch). Through a handle
 held open across the failure, a later read:
 
 - of the same record served the bytes the failed read left in the buffer,
@@ -16,7 +16,7 @@ handle. A file rewritten in place while a handle has it open, or a network
 file system that fails a read once, gives the same sequence.
 
 Each runs through stdio and through read-ahead windows
-(extern/patches/cfitsio-4.7.0-readonly-read-ahead.patch), forced to a
+(extern/patches/cfitsio-4.8.0-readonly-read-ahead.patch), forced to a
 4 KiB block: larger windows would hold the whole file from the first read
 and serve it, cut or not, as CFITSIO's own buffer does a record it holds.
 """

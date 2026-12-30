@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ._hdu_lookup import call_with_lookup, raise_hdu_index_error, resolve_hdu_name
+from ._hdu_lookup import (
+    call_with_lookup,
+    raise_hdu_index_error,
+    resolve_hdu_name,
+    table_path,
+)
 from .device import validate_device
 
 
@@ -26,7 +31,7 @@ class TableReaderHandle:
         import torchfits._C as cpp
         from .paths import coerce_fits_path, guard_fits_path
 
-        path = coerce_fits_path(path)
+        path = table_path(coerce_fits_path(path), hdu)
         if not isinstance(path, str):
             raise ValueError("path must be a string")
         guard_fits_path(path)

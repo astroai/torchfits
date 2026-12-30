@@ -93,7 +93,8 @@ struct BScaleGuard {
 // ===========================================================================
 // FITSFile implementation
 // ===========================================================================
-FITSFile::FITSFile(const char* filename, int mode) : filename_(filename), mode_(mode) {
+FITSFile::FITSFile(const char* filename, int mode)
+    : filename_(filename), mode_(mode), io_mutex_(mode == 0) {
     check_fits_filename_security(filename_);
     int status = 0;
     if (mode == 0) {
@@ -227,7 +228,7 @@ void FITSFile::publish_compressed(int hdu_num, bool compressed) const {
 }
 
 void FITSFile::close() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     const bool was_open = fptr_ != nullptr && fptr_owner_ != nullptr;
     const bool borrowed = was_open && fptr_owner_.use_count() > 1;
     // A write handle that never got an HDU: CFITSIO reports closing it as
@@ -264,7 +265,7 @@ void FITSFile::close() {
 }
 
 void FITSFile::ensure_hdu(int hdu_num, int* status) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!fptr_) throw std::runtime_error("FITSFile is closed");
     int target_hdu = hdu_num + start_hdu_;
     // Ask CFITSIO where the cursor is instead of trusting current_hdu_:
@@ -292,7 +293,7 @@ void FITSFile::ensure_hdu_checked(int hdu_num, const char* what) {
 }
 
 const FITSFile::ScaleInfo& FITSFile::get_scale_info(int hdu_num, int bitpix) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     auto it = scale_cache_.find(hdu_num);
     if (it != scale_cache_.end()) return it->second;
     if (shared_meta_) {
@@ -313,13 +314,13 @@ const FITSFile::ScaleInfo& FITSFile::get_scale_info(int hdu_num, int bitpix) {
 }
 
 FITSFile::ScaleInfo FITSFile::get_scale_info_for_hdu(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     const auto& info = get_image_info(hdu_num);
     return get_scale_info(hdu_num, std::get<0>(info));
 }
 
 bool FITSFile::is_compressed_image_cached(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     auto it = compressed_cache_.find(hdu_num);
     if (it != compressed_cache_.end()) return it->second;
     if (shared_meta_) {
@@ -340,7 +341,7 @@ bool FITSFile::is_compressed_image_cached(int hdu_num) {
 }
 
 const std::tuple<int, int, std::array<LONGLONG, 9>>& FITSFile::get_image_info(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     auto it = image_info_cache_.find(hdu_num);
     if (it != image_info_cache_.end()) return it->second;
     if (shared_meta_) {
@@ -365,7 +366,7 @@ const std::tuple<int, int, std::array<LONGLONG, 9>>& FITSFile::get_image_info(in
 }
 
 native::Tensor FITSFile::read_tensor(int hdu_num, bool use_mmap) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -454,7 +455,7 @@ std::string normalize_hdu_name_key(const std::string& s) {
 }  // namespace
 
 int FITSFile::resolve_hdu_name(const std::string& name) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!fptr_) throw std::runtime_error("FITSFile is closed");
     if (name.empty()) throw std::runtime_error("HDU name cannot be empty");
     // Same key and same answer as resolve_hdu_name_cached(path, name); an
@@ -494,7 +495,7 @@ int FITSFile::resolve_hdu_name(const std::string& name) {
 }
 
 native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -563,9 +564,9 @@ native::Tensor FITSFile::read_image_raw(int hdu_num, bool use_mmap) {
     const detail::SiblingOpener siblings = sibling_opener_for(*this);
     detail::read_float_image_pixels(
         fptr_, bitpix, datatype, tensor.data_ptr(), nelements,
-        [&](void* nulval, void* out, int* st) {
+        [&](int type, void* nulval, void* out, int* st) {
             int anynul = 0;
-            detail::read_image_pixels(fptr_, datatype, 1, nelements, nulval, out, &anynul, st,
+            detail::read_image_pixels(fptr_, type, 1, nelements, nulval, out, &anynul, st,
                                       siblings);
         },
         &status);
@@ -750,7 +751,7 @@ void FITSFile::write_image_hdu(nb::ndarray<> tensor, nb::handle header_obj,
 }
 
 std::vector<std::tuple<std::string, std::string, std::string>> FITSFile::get_header(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -758,7 +759,7 @@ std::vector<std::tuple<std::string, std::string, std::string>> FITSFile::get_hea
 }
 
 std::vector<long> FITSFile::get_shape(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -766,7 +767,7 @@ std::vector<long> FITSFile::get_shape(int hdu_num) {
 }
 
 int FITSFile::get_dtype(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -774,7 +775,7 @@ int FITSFile::get_dtype(int hdu_num) {
 }
 
 native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, long y2) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -842,9 +843,9 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
     const detail::SiblingOpener siblings = sibling_opener_for(*this);
     detail::read_float_image_pixels(
         fptr_, bitpix, datatype, tensor.data_ptr(), tensor.numel(),
-        [&](void* nulval, void* out, int* st) {
+        [&](int type, void* nulval, void* out, int* st) {
             int anynul = 0;
-            detail::read_image_subset(fptr_, datatype, naxis, fpixel.data(), lpixel.data(),
+            detail::read_image_subset(fptr_, type, naxis, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
         &status, scale.blank);
@@ -855,7 +856,7 @@ native::Tensor FITSFile::read_subset(int hdu_num, long x1, long y1, long x2, lon
 }
 
 int FITSFile::get_num_hdus() {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!fptr_) throw std::runtime_error("FITSFile is closed");
     int status = 0, nhdus = 0;
     fits_get_num_hdus(fptr_, &nhdus, &status);
@@ -864,7 +865,7 @@ int FITSFile::get_num_hdus() {
 }
 
 std::string FITSFile::get_hdu_type(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -1076,12 +1077,31 @@ void compressed_image_type(const nb::dlpack::dtype& dt, int* bitpix, int* dataty
     else throw std::runtime_error("Unsupported tensor dtype for compressed write");
 }
 
+// Rows of a default HCOMPRESS tile: 16, as fpack. CFITSIO makes a tile longer,
+// once, when it leaves fewer than 4 rows for the last one, and fails when that
+// is not enough (imcomp_init_table). Then take the first of its own defaults
+// that is.
+long default_hcompress_rows(long height) {
+    if (height <= 16) return height;
+    for (long rows : {16L, 24L, 20L, 30L, 28L, 26L, 22L, 18L, 14L}) {
+        long rest = height % rows;
+        if (rest > 0 && rest < 4) {
+            rows += (rest - 1) / (height / rows) + 1;
+            rest = height % rows;
+        }
+        if (rest == 0 || rest >= 4) return rows;
+    }
+    return 17;
+}
+
 // Set the codec, quantization and tile geometry the next fits_create_img on
 // `fptr` uses; returns the quantize level in effect. CFITSIO work only (no
 // GIL needed).
 float configure_image_compression(fitsfile* fptr, int compression_type,
-                                  const ImageCompressionRequest& req, bool float_pixels,
+                                  const ImageCompressionRequest& req,
+                                  const nb::dlpack::dtype& pixel,
                                   const std::vector<long>& naxes, bool empty_image) {
+    const bool float_pixels = pixel.code == (uint8_t)nb::dlpack::dtype_code::Float;
     const int naxis = static_cast<int>(naxes.size());
     int status = 0;
     fits_set_compression_type(fptr, empty_image ? 0 : compression_type, &status);
@@ -1124,10 +1144,26 @@ float configure_image_compression(fitsfile* fptr, int compression_type,
         if (naxis < 2)
             throw std::runtime_error(
                 "HCOMPRESS compression requires a 2D or higher-dimensional image");
-        tilesize[0] = naxes[0];
-        tilesize[1] = naxes[1] < 16 ? naxes[1] : 16;
+        // CFITSIO adds up pixels of 8 and 16 bits in 32 bits, which are enough
+        // for tiles with sides of at most 2^22 and 2^15 pixels (as
+        // _HCOMPRESS_MOST_SIDE in _tile_compression.py): split longer rows.
+        const long most = pixel.bits == 8 ? 1L << 22 : pixel.bits == 16 ? 1L << 15 : naxes[0];
+        const long parts = naxes[0] > most ? (naxes[0] - 1) / (most / 2) + 1 : 1;
+        tilesize[0] = (naxes[0] - 1) / parts + 1;
+        tilesize[1] = default_hcompress_rows(naxes[1]);
     }
     if (!empty_image) {
+        // Offsets of 32 bits into the tiles hold up to 2 GiB (astropy reads them
+        // as signed), or 4 GiB here. Use 64 bits (1QB) where the tiles may need
+        // more: noise grows, and small tiles have a header each.
+        double bytes = compression_type == PLIO_1 ? 4.0 : pixel.bits / 8.0;
+        if (compression_type == HCOMPRESS_1) bytes *= 2.0;
+        double tiles = 1.0;
+        for (int i = 0; i < naxis; ++i) {
+            bytes *= static_cast<double>(naxes[i]);
+            tiles *= static_cast<double>((naxes[i] - 1) / tilesize[i] + 1);
+        }
+        fits_set_huge_hdu(fptr, bytes * 1.125 + tiles * 64.0 > 2147483647.0, &status);
         fits_set_tile_dim(fptr, naxis, tilesize.data(), &status);
         if (status != 0) throw std::runtime_error("Failed to set tile dimensions");
     }
@@ -1237,7 +1273,6 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
             if (d.contains("_compression")) request = parse_image_compression(d["_compression"], naxis);
         }
         const nb::dlpack::dtype dt = tensor.dtype();
-        const bool float_pixels = dt.code == (uint8_t)nb::dlpack::dtype_code::Float;
         // CFITSIO cannot tile an image with a zero-length axis: it divides by
         // the tile count and the process dies of SIGFPE. Like fpack, store
         // such an HDU uncompressed (it has no pixels to compress). 0 clears
@@ -1251,7 +1286,7 @@ bool FITSFile::write_hdus_compressed_images(nb::list hdus, int compression_type)
         std::optional<nb::gil_scoped_release> release;
         release.emplace();
         const float quantize_level = configure_image_compression(
-            fptr, compression_type, request, float_pixels, naxes, empty_image);
+            fptr, compression_type, request, dt, naxes, empty_image);
         int bitpix = FLOAT_IMG, datatype = TFLOAT;
         compressed_image_type(dt, &bitpix, &datatype);
         status = 0;
@@ -1319,17 +1354,9 @@ ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<
     for (int i = 0; i < naxis; ++i) naxes[i] = static_cast<long>(shape_[naxis - 1 - i]);
     const ImageCompressionRequest request = parse_image_compression(options, naxis);
     if (header.is_valid() && !header.is_none()) validate_header_values(nb::cast<nb::dict>(header));
-    const bool float_pixels = dtype_.code == (uint8_t)nb::dlpack::dtype_code::Float;
     compressed_image_type(dtype_, &bitpix_, &datatype_);
     row_pixels_ = 1;
     for (int i = 1; i < naxis; ++i) row_pixels_ *= shape_[i];
-    const long slow_tile = request.tile.empty()
-        ? (naxis == 1 ? naxes[0] : 1)
-        : request.tile[naxis - 1];
-    long tile_rows = slow_tile;
-    if (request.tile.empty() && compression_type == HCOMPRESS_1 && naxis == 2)
-        tile_rows = naxes[1] < 16 ? naxes[1] : 16;
-    tile_rows_ = std::min<int64_t>(tile_rows, shape_[0]);
     {
         nb::gil_scoped_release release;
         int status = create_fits_file(&fptr_, path_);
@@ -1345,16 +1372,22 @@ ImageStreamWriter::ImageStreamWriter(const std::string& path, const std::vector<
         }
         try {
             quantize_level_ = configure_image_compression(fptr_, compression_type, request,
-                                                          float_pixels, naxes, false);
+                                                          dtype_, naxes, false);
         } catch (...) {
             abandon();
             throw;
         }
         fits_create_img(fptr_, bitpix_, naxis, naxes.data(), &status);
+        // The tile height in the file: CFITSIO makes some HCOMPRESS tiles longer.
+        char key[FLEN_KEYWORD];
+        long tile_rows = 1;
+        fits_make_keyn("ZTILE", naxis, key, &status);
+        fits_read_key(fptr_, TLONG, key, &tile_rows, nullptr, &status);
         if (status != 0) {
             abandon();
             throw_compressed_status("Error creating compressed image", status);
         }
+        tile_rows_ = std::min<int64_t>(tile_rows, shape_[0]);
     }
     try {
         write_compressed_header_mapping(fptr_, header);
@@ -1377,7 +1410,7 @@ ImageStreamWriter::~ImageStreamWriter() { abandon(); }
 void ImageStreamWriter::abandon() {
     if (fptr_ == nullptr) return;
     int status = 0;
-    fits_close_file(fptr_, &status);
+    if (::getpid() == process_) fits_close_file(fptr_, &status);
     fptr_ = nullptr;
 }
 
@@ -1415,6 +1448,7 @@ void ImageStreamWriter::write_rows(nb::ndarray<> block, int64_t first_row) {
     {
         nb::gil_scoped_release release;
         write_compressed_pixels(fptr_, datatype_, first, nelements, data, quantize_level_, &status);
+        fits_flush_buffer(fptr_, 0, &status);  // see TableStreamWriter::flush
     }
     if (status != 0) throw_compressed_status("Error writing compressed image band", status);
     rows_written_ += nrows;
@@ -1423,7 +1457,7 @@ void ImageStreamWriter::write_rows(nb::ndarray<> block, int64_t first_row) {
 void ImageStreamWriter::close() {
     std::unique_lock<std::mutex> guard(mutex_, std::try_to_lock);
     if (!guard.owns_lock()) throw std::runtime_error("ImageStreamWriter is in use by another thread");
-    if (fptr_ == nullptr) return;
+    if (fptr_ == nullptr || ::getpid() != process_) return;
     int status = 0;
     {
         nb::gil_scoped_release release;
@@ -1434,7 +1468,7 @@ void ImageStreamWriter::close() {
 }
 
 std::string FITSFile::read_header_to_string(int hdu_num) {
-    std::lock_guard<std::recursive_mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     int status = 0;
     ensure_hdu(hdu_num, &status);
     if (status != 0) throw std::runtime_error("Could not move to HDU");
@@ -1556,15 +1590,11 @@ bool on_network_filesystem(int fd) {
     if (!internal::env_flag_default_true(kForce)) return false;
     struct stat sb {};
     if (fstat(fd, &sb) != 0) return false;
-    static std::mutex known_mutex;
-    static std::unordered_map<dev_t, bool> known;
-    {
-        std::lock_guard<std::mutex> lock(known_mutex);
-        auto it = known.find(sb.st_dev);
-        if (it != known.end()) return it->second;
-    }
+    // Per thread: a lock here would have to be held over fork().
+    static thread_local std::unordered_map<dev_t, bool> known;
+    auto it = known.find(sb.st_dev);
+    if (it != known.end()) return it->second;
     const bool network = statfs_is_network(fd);
-    std::lock_guard<std::mutex> lock(known_mutex);
     known.emplace(sb.st_dev, network);
     return network;
 }
@@ -1783,7 +1813,7 @@ bool SubsetReader::try_read_via_pread(
 }
 
 native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
-    std::lock_guard<std::mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (closed_) throw std::runtime_error("SubsetReader is closed");
     if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
     if (x2 > max_x_) x2 = max_x_; if (y2 > max_y_) y2 = max_y_;
@@ -1822,9 +1852,9 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
     const detail::SiblingOpener siblings = sibling_opener_for(file_);
     detail::read_float_image_pixels(
         fptr, bitpix_, datatype_, tensor.data_ptr(), tensor.numel(),
-        [&](void* nulval, void* out, int* st) {
+        [&](int type, void* nulval, void* out, int* st) {
             int anynul = 0;
-            detail::read_image_subset(fptr, datatype_, naxis_, fpixel.data(), lpixel.data(),
+            detail::read_image_subset(fptr, type, naxis_, fpixel.data(), lpixel.data(),
                                       nulval, out, &anynul, st, siblings);
         },
         &status, blank_);
@@ -1835,7 +1865,7 @@ native::Tensor SubsetReader::read(long x1, long y1, long x2, long y2) {
 }
 
 void SubsetReader::close() {
-    std::lock_guard<std::mutex> lock(io_mutex_);
+    std::lock_guard<core::OpenFileMutex> lock(io_mutex_);
     if (!closed_) {
         release_data_mmap();
         file_.close();
