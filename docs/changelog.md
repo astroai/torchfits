@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.4.2] — 2026-12-30
+
+Final release of 1.4.2rc1, with no code changes. It fixes bugs of 1.4.1 and
+bundles CFITSIO 4.8.0 with 46 local patches (1.4.1: 4.7.0 with 43). The public
+API is unchanged.
+
+See **1.4.2rc1** below for the fixes. The
+[upgrade guide](compatibility.md#upgrading-from-141) describes the results that
+change.
+
+The full wheel matrix was built and tested from the candidate, with PyTorch
+2.12 and 2.15:
+- Linux x86_64 and aarch64, and macOS arm64;
+- one `cp311` wheel and one `cp312-abi3` wheel per platform.
+
 ## [1.4.2rc1] — 2026-12-30
 
 1.4.2 is a bug-fix release of 1.4.1 with a newer CFITSIO. The public API is
@@ -3611,7 +3626,8 @@ README, API reference, roadmap, and parity matrix for supported behavior.
 [0.2.1]: https://github.com/astroai/torchfits/releases/tag/v0.2.1
 [0.3.0]: https://github.com/astroai/torchfits/releases/tag/v0.3.0
 [0.3.1]: https://github.com/astroai/torchfits/releases/tag/v0.3.1
-[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.2rc1...HEAD
+[Unreleased]: https://github.com/astroai/torchfits/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/astroai/torchfits/compare/v1.4.1...v1.4.2
 [1.4.2rc1]: https://github.com/astroai/torchfits/compare/v1.4.1...v1.4.2rc1
 [1.4.1]: https://github.com/astroai/torchfits/compare/v1.4.0...v1.4.1
 [1.4.1rc1]: https://github.com/astroai/torchfits/compare/v1.4.0...v1.4.1rc1
