@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+- data: Wait for the copies to the GPU of a Mac
+
+  With PyTorch 2.12 on a Mac's GPU (`"mps"`), batches from
+  `make_loader(device=)`, `DevicePrefetcher`, `read_batch()` and
+  `table.scan_torch()` could have the numbers of other images or rows, without
+  an error. PyTorch 2.13 and 2.14 were right in the same trial.
+
 ## [1.4.2] — 2026-12-30
 
 Final release of 1.4.2rc1, with no code changes. It fixes bugs of 1.4.1 and
