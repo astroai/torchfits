@@ -38,19 +38,22 @@ def to_device(
     *,
     non_blocking: bool = False,
 ) -> Tensor:
-    """Move a tensor to a device, adapting MPS-unsupported dtypes (float64/complex128)."""
+    """Move a tensor to a device, adapting MPS-unsupported dtypes (float64/complex128).
+
+    Copies to MPS and to the CPU always wait, whatever *non_blocking* says. PyTorch 2.12
+    does not hold the host memory that an asynchronous copy to MPS reads from, so the
+    device gets other numbers if that memory is reused first (2.13 has been seen to be
+    right). And nothing says when a copy to the CPU has arrived.
+    """
     # Fast path: the overwhelmingly common str-device cases without building
     # torch.device objects or touching dtype tables.
     import torch
 
     dev_str = device if type(device) is str else str(device)
     if dev_str == "cpu":
-        return (
-            tensor
-            if tensor.device.type == "cpu"
-            else tensor.to("cpu", non_blocking=non_blocking)
-        )
+        return tensor if tensor.device.type == "cpu" else tensor.to("cpu")
     if dev_str == "mps" or dev_str.startswith("mps:"):
+        non_blocking = False
         if tensor.dtype == torch.float64:
             warnings.warn(_MPS_F64_WARNING, UserWarning, stacklevel=2)
             tensor = tensor.float()
@@ -72,6 +75,8 @@ def batch_to_device(tensors: list[Tensor], device: str | torch.device) -> list[T
     if not tensors:
         return []
     dev_str = str(device)
+    # See to_device(): copies to MPS and to the CPU have to wait.
+    may_go_on = not dev_str.startswith(("mps", "cpu"))
     if dev_str == "mps" or dev_str.startswith("mps:"):
         # Warn once per call (and thus once per site under the default warning
         # filters) instead of once per tensor.
@@ -92,7 +97,7 @@ def batch_to_device(tensors: list[Tensor], device: str | torch.device) -> list[T
                 downcast.append(t)
         tensors = downcast
     if len(tensors) == 1:
-        return [tensors[0].to(device, non_blocking=True)]
+        return [tensors[0].to(device, non_blocking=may_go_on)]
 
     first = tensors[0]
     shape = first.shape
@@ -103,11 +108,11 @@ def batch_to_device(tensors: list[Tensor], device: str | torch.device) -> list[T
     ):
         # Small same-shape tensors: one transfer beats many per-call
         # latencies, and the host copy / shared device storage is cheap.
-        return list(torch.stack(tensors).to(device, non_blocking=True).unbind(0))
+        return list(torch.stack(tensors).to(device, non_blocking=may_go_on).unbind(0))
     # Large tensors move one by one: stacking first copies the whole batch on
     # the host, and unbind() views keep the whole stacked batch resident on
     # the device for as long as any one of them is alive.
-    return [t.to(device, non_blocking=True) for t in tensors]
+    return [t.to(device, non_blocking=may_go_on) for t in tensors]
 
 
 # Host bytes gathered into one transfer when moving a list of VLA row
